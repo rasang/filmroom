@@ -142,6 +142,9 @@ enum class ExportFormat(val mimeType: String, val extension: String, val compres
     JPEG("image/jpeg", "jpg", Bitmap.CompressFormat.JPEG),
     PNG("image/png", "png", Bitmap.CompressFormat.PNG),
     TIFF16("image/tiff", "tif", null),
+    ULTRA_HDR("image/jpeg", "jpg", null);
+
+    val usesJpegQuality get() = this==JPEG || this==ULTRA_HDR
 }
 
 data class ExportResult(
@@ -549,8 +552,10 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }finally{if(!completed)target.delete()}
     }
 
-    suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
-        OutputColorSpace.parse(outputColorSpace)
+    suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrHighlightWhite:Float?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
+        val colorSpace=OutputColorSpace.parse(outputColorSpace)
+        require((format==ExportFormat.ULTRA_HDR)==(hdrSource!=null))
+        require(hdrHighlightWhite==null || hdrSource!=null)
         val committed:(ExportResult)->Unit={result->trace.committed();onCommitted(result)}
         trace.mark(Stage.ENCODE_START)
         val gpsDiagnostic:(GpsDiagnosticInfo)->Unit={info->Diagnostics.event(trace.id,Stage.ENCODE_PROGRESS,SafeInfo(gps=info))}
@@ -559,7 +564,18 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         val input=privateFile(file)
         require(input.length()==LinearRgb.byteCount(width,height))
         val encoded=File(input.parentFile,"codec-output-${UUID.randomUUID()}.${format.extension}")
+        var gainMap:File?=null
         try{
+            val peak=if(hdrSource==null)0f else {
+                val target=File.createTempFile("hdr-gain-", ".jpg", input.parentFile)
+                gainMap=target
+                withContext(Dispatchers.IO) {
+                    val job=currentCoroutineContext()
+                    UltraHdrJpeg.encodeGainMap(input,privateFile(hdrSource),width,height,colorSpace,target,{job.ensureActive()},hdrHighlightWhite){
+                        onWork("gain",it.toLong(),height.toLong(),false)
+                    }.also { onWork("gain",1,1,true) }
+                }
+            }
             trace.mark(Stage.NATIVE_ENTER)
             // Preserve lexical input for symlink rejection; native receives canonical paths after scoped validation.
             val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
@@ -573,11 +589,15 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             if(dev.filmroom.export.EncodedPayloadProof.valid(report,encoded,width,height,format,outputColorSpace))
                 onEncodedPayload(encoded)
             currentCoroutineContext().ensureActive()
-            applyMetadata(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
+            // Insert EXIF before the JPEG/R index fixes the byte offsets of both images.
+            applyMetadata(encoded,if(gainMap==null)format else ExportFormat.JPEG,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
             return@run exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
-                encoded.inputStream().buffered().use{stream->val bytes=ByteArray(64*1024);var written=0L;val total=encoded.length();onWork("copy",0,total,false);while(true){job.ensureActive();val n=stream.read(bytes);if(n<0)break;out.write(bytes,0,n);written+=n;onWork("copy",written,total,false)}};true
+                val gain=gainMap
+                if(gain!=null)UltraHdrJpeg.write(encoded,gain,peak,out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
+                else encoded.inputStream().buffered().use{stream->val bytes=ByteArray(64*1024);var written=0L;val total=encoded.length();onWork("copy",0,total,false);while(true){job.ensureActive();val n=stream.read(bytes);if(n<0)break;out.write(bytes,0,n);written+=n;onWork("copy",written,total,false)}}
+                true
             }
-        }finally{encoded.delete()}
+        }finally{encoded.delete();gainMap?.delete()}
     }
 
     /** Consumes a fresh job-private COPY, never the cache artifact. Always reapply this job's

@@ -3180,9 +3180,14 @@ impl Pipeline {
                 *v = spektrafilm_math::precision::srgb_encode((*v).clamp(zero, one));
             });
         } else {
+            let ceiling = if self.params.io.preserve_output_highlights {
+                from_f64(f64::INFINITY)
+            } else {
+                one
+            };
             rgb.data
                 .par_iter_mut()
-                .for_each(|v| *v = (*v).clamp(zero, one));
+                .for_each(|v| *v = (*v).clamp(zero, ceiling));
         }
         rgb
     }

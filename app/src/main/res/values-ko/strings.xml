@@ -332,6 +332,8 @@
     <string name="text_8cfce0f46112" formatted="false">JPEG 품질, 95</string>
     <string name="text_7190cce2fd40" formatted="true">JPEG 품질 · %1$s</string>
     <string name="text_59df7ac272da" formatted="true">JPEG 품질, %1$s</string>
+    <string name="export_ultra_hdr">Ultra HDR(JPEG)</string>
+    <string name="export_ultra_hdr_help">HDR을 지원하는 갤러리에서 밝은 영역의 계조를 더 넓게 표시합니다. 그 외에는 일반 JPEG 이미지가 표시됩니다.</string>
     <string name="text_6e539699fdb0" formatted="false">16비트 TIFF는 추가 색 보정에 적합하며 파일이 큽니다. Downloads/暗房에 저장되며 일부 갤러리에서는 표시되지 않을 수 있습니다. 8비트 원본을 RAW로 복원하지는 않습니다.</string>
     <string name="text_20f14d321daa" formatted="false">출력 색 공간</string>
     <string name="text_df0877ff9634" formatted="false">일반 공유에는 sRGB를 선택하세요. 넓은 색역 출력은 색 관리를 지원하는 뷰어가 필요합니다. 미리보기는 계속 sRGB로 표시됩니다. 넓은 색역을 선택하면 sRGB 전용 색역 압축이 자동으로 꺼집니다.</string>

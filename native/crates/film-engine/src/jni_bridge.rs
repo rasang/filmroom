@@ -411,6 +411,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeExportFil
         // Only completed, actually accelerated GPU pixels are cache eligible. CPU fallback
         // under a GPU request and checkpoint-only restorations have no equivalent receipt.
         let encoded_reuse=mobile::encoded_reuse_probe(params.use_gpu).filter(|probe| {
+            if params.preserve_output_highlights {return false;}
             if params.use_gpu {metrics.gpu.backend=="wgpu" && metrics.gpu.active && metrics.gpu.cpu_fallbacks==0 && probe["algorithm"].as_str()==Some(metrics.algorithm)}
             else {metrics.gpu.backend=="cpu" && !metrics.gpu.active}
         }).map(|probe|serde_json::json!({"probe":probe,"algorithm":metrics.algorithm,"tiles":metrics.gpu_tiles,"chunkRows":metrics.pointwise_chunk_rows,"budgetMiB":metrics.memory_budget_mi_b}));

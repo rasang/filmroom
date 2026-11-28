@@ -100,6 +100,8 @@ pub struct MobileParams {
     /// Queue-owned complete existing disk reservation, never a scientific setting.
     #[serde(skip_serializing)]
     pub export_reuse_reserve_bytes:Option<u64>,
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    pub preserve_output_highlights:bool,
     pub schema_version: u32, pub film_stock: String, pub paper_stock: String, pub output_route:String,
     pub film_exposure_ev: f64, pub brightness_ev: f64, pub contrast: f64,
     pub warmth: f64, pub saturation: f64, pub grain_amount: f64, pub grain_size: f64,
@@ -161,7 +163,7 @@ pub struct MobileParams {
 
 }
 impl Default for MobileParams {
-    fn default() -> Self { Self { zoom_refinement_edge:None,pre_imaging:None,preview_source:None,export_reuse_reserve_bytes:None,preview_metering:None,checkpoint_directory:None,schema_version:1,film_stock:"kodak_portra_400".into(),paper_stock:"kodak_portra_endura".into(),output_route:"print".into(),film_exposure_ev:0.,brightness_ev:0.,contrast:1.,warmth:0.,saturation:1.,grain_amount:1.,grain_size:1.,halation_amount:1.,halation_size:1.,diffusion_filter:"off".into(),diffusion_strength:0.5,diffusion_size:1.,print_diffusion_filter:"off".into(),print_diffusion_strength:0.5,print_diffusion_size:1.,print_yellow:0.,print_magenta:0.,preflash:0.,scan_sharpen_amount:0.,scan_sharpen_radius:0.7,film_format_mm:35.,lens_blur_um:0.,scan_blur:0.,scatter_amount:1.,scatter_size:1.,halation_bounces:3,halation_decay:0.5,halation_normalize:true,dir_amount:1.,dir_diffusion_um:20.,dir_same_layer:1.,dir_inter_layer:1.,grain_sublayers:true,grain_layers:1,grain_blur:0.65,grain_dye_cloud:1.,grain_uniformity:1.,seed:42,mode:"preview".into(),memory_budget_mi_b:384,output_color_space:"sRGB".into(),output_gamut:true,print_exposure_ev:0.,print_illuminant:"TH-KG3".into(),print_compensation:true,normalize_print_exposure:true,preflash_yellow:0.,preflash_magenta:0.,scan_white_correction:false,scan_black_correction:false,scan_white_level:0.98,scan_black_level:0.01,auto_exposure:false,metering:"center_weighted".into(),highlight_boost_ev:0.,highlight_boost_range:0.3,highlight_protect_ev:4.,scan_glare_percent:0.,scan_glare_roughness:0.7,scan_glare_blur:0.5,grain_clump_size_um:0.2,grain_clump_strength_nm:30.,use_gpu:true,_legacy_gpu_render_mode:None,grain_red_scale:1.,grain_green_scale:1.,grain_blue_scale:1.,halation_color:"stock".into(),neutral_filters_from_database:true,neutral_cyan:0.,neutral_magenta:65.,neutral_yellow:55.,film_gamma:1.,paper_gamma:1.,paper_gamma_fast:1.,paper_gamma_slow:1.,paper_gamma_red:1.,paper_gamma_green:1.,paper_gamma_blue:1.,paper_developer_exhaustion:0.,film_development_time:0.,paper_development_time:0., } }
+    fn default() -> Self { Self { zoom_refinement_edge:None,preserve_output_highlights:false,pre_imaging:None,preview_source:None,export_reuse_reserve_bytes:None,preview_metering:None,checkpoint_directory:None,schema_version:1,film_stock:"kodak_portra_400".into(),paper_stock:"kodak_portra_endura".into(),output_route:"print".into(),film_exposure_ev:0.,brightness_ev:0.,contrast:1.,warmth:0.,saturation:1.,grain_amount:1.,grain_size:1.,halation_amount:1.,halation_size:1.,diffusion_filter:"off".into(),diffusion_strength:0.5,diffusion_size:1.,print_diffusion_filter:"off".into(),print_diffusion_strength:0.5,print_diffusion_size:1.,print_yellow:0.,print_magenta:0.,preflash:0.,scan_sharpen_amount:0.,scan_sharpen_radius:0.7,film_format_mm:35.,lens_blur_um:0.,scan_blur:0.,scatter_amount:1.,scatter_size:1.,halation_bounces:3,halation_decay:0.5,halation_normalize:true,dir_amount:1.,dir_diffusion_um:20.,dir_same_layer:1.,dir_inter_layer:1.,grain_sublayers:true,grain_layers:1,grain_blur:0.65,grain_dye_cloud:1.,grain_uniformity:1.,seed:42,mode:"preview".into(),memory_budget_mi_b:384,output_color_space:"sRGB".into(),output_gamut:true,print_exposure_ev:0.,print_illuminant:"TH-KG3".into(),print_compensation:true,normalize_print_exposure:true,preflash_yellow:0.,preflash_magenta:0.,scan_white_correction:false,scan_black_correction:false,scan_white_level:0.98,scan_black_level:0.01,auto_exposure:false,metering:"center_weighted".into(),highlight_boost_ev:0.,highlight_boost_range:0.3,highlight_protect_ev:4.,scan_glare_percent:0.,scan_glare_roughness:0.7,scan_glare_blur:0.5,grain_clump_size_um:0.2,grain_clump_strength_nm:30.,use_gpu:true,_legacy_gpu_render_mode:None,grain_red_scale:1.,grain_green_scale:1.,grain_blue_scale:1.,halation_color:"stock".into(),neutral_filters_from_database:true,neutral_cyan:0.,neutral_magenta:65.,neutral_yellow:55.,film_gamma:1.,paper_gamma:1.,paper_gamma_fast:1.,paper_gamma_slow:1.,paper_gamma_red:1.,paper_gamma_green:1.,paper_gamma_blue:1.,paper_developer_exhaustion:0.,film_development_time:0.,paper_development_time:0., } }
 }
 impl MobileParams {
     pub fn parse(json: &str) -> Result<Self> {
@@ -173,6 +175,9 @@ impl MobileParams {
         p.validate()?; Ok(p)
     }
     pub fn validate(&self)->Result<()> {
+        if self.preserve_output_highlights && self.mode!="export" {
+            return Err(EngineError::new("INVALID_PARAMS","Highlight preservation requires linear export"));
+        }
         if let Some(edge)=self.zoom_refinement_edge {
             if !matches!(edge,2048|3072) || self.mode!="preview" || !self.use_gpu {
                 return Err(EngineError::new("INVALID_PARAMS","Zoom refinement requires an explicit 2048/3072 GPU preview grid"));
@@ -236,7 +241,11 @@ impl MobileParams {
         p.camera.exposure_compensation_ev=self.film_exposure_ev as f32;
         p.io.scan_film=if self.paper_stock=="none" {true}else if self.film_stock=="none" {false}else{self.output_route=="direct"};p.io.input_color_space="sRGB".into(); p.io.output_color_space=self.output_color_space.clone();
         p.io.output_gamut_compress.algorithm=if self.output_gamut{"cam16ucs"}else{"off"}.into();
+        // The extended rendition keeps the chroma mapping and leaves its luminance
+        // available above reference white. Its SDR base is rendered with the normal knee.
+        if self.preserve_output_highlights {p.io.output_gamut_compress.lightness_compression=None;}
         p.io.input_cctf_decoding=false; p.io.output_cctf_encoding=false;
+        p.io.preserve_output_highlights=self.preserve_output_highlights;
         p.scanner.unsharp_mask=if self.scan_sharpen_amount>0. {[self.scan_sharpen_radius as f32,self.scan_sharpen_amount as f32]}else{[0.,0.]};
         p.camera.diffusion_filter.active=self.diffusion_filter!="off" && self.diffusion_strength>0.;
         p.camera.diffusion_filter.filter_family=self.diffusion_filter.clone();
@@ -1212,6 +1221,39 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]
+    #[cfg(feature="precision-f64")]
+    fn linear_hdr_export_preserves_highlights_and_the_sdr_ceiling() {
+        assert!(MobileParams::parse(r#"{"preserveOutputHighlights":true}"#).is_err());
+        let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory=std::env::temp_dir().join(format!("filmroom-hdr-export-{stamp}"));
+        std::fs::create_dir(&directory).unwrap();
+        let input=directory.join("source.rgb");
+        let values:Vec<u8>=(0..8*8*3).flat_map(|i|if i%24<12 {0.18f32.to_le_bytes()} else {3f32.to_le_bytes()}).collect();
+        std::fs::write(&input, values).unwrap();
+        let decode=|path:&Path|std::fs::read(path).unwrap().chunks_exact(4)
+            .map(|word|f32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+        for output_gamut in [false,true] {
+            let mut renditions=Vec::new();
+            for preserve_output_highlights in [false,true] {
+                let name=format!("{output_gamut}-{preserve_output_highlights}");
+                let output=directory.join(format!("{name}.rgb"));
+                let params=MobileParams{film_stock:"none".into(),paper_stock:"none".into(),mode:"export".into(),
+                    output_gamut,preserve_output_highlights,grain_amount:0.,halation_amount:0.,scatter_amount:0.,
+                    auto_exposure:false,..MobileParams::default()};
+                crate::streamed::export_file(&data,"none","none",params.runtime(),&input,&output,&directory.join(name),
+                    8,8,256,-1.,||false,|_,_,_|{}).unwrap();
+                renditions.push(decode(&output));
+            }
+            let sdr=&renditions[0];
+            let hdr=&renditions[1];
+            assert!(hdr.iter().any(|&value| value>0.5), "expected headroom above dimmed SDR white");
+            assert!(sdr.iter().all(|&value| value<=0.5));
+            if !output_gamut {assert_eq!(*sdr,hdr.iter().map(|value|value.min(0.5)).collect::<Vec<_>>());}
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test] fn export_reuse_admission_is_not_a_scientific_parameter_or_diagnostic() {
         let original=MobileParams::default();let mut admitted=original.clone();admitted.export_reuse_reserve_bytes=Some(123456789);
         assert_eq!(serde_json::to_string(&original).unwrap(),serde_json::to_string(&admitted).unwrap());

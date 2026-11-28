@@ -19,6 +19,7 @@ object PhotoMetadataContainer {
                 ExportFormat.JPEG -> jpeg(file, temp, tiffExif)
                 ExportFormat.PNG -> png(file, temp, tiffExif, exportMillis)
                 ExportFormat.TIFF16 -> tiff(file, temp, metadata)
+                ExportFormat.ULTRA_HDR -> error("Ultra HDR metadata must be written to the base JPEG before packaging")
             }
             FileOutputStream(temp, true).use { it.fd.sync() }
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)

@@ -332,6 +332,8 @@
     <string name="text_8cfce0f46112" formatted="false">JPEG品質、95</string>
     <string name="text_7190cce2fd40" formatted="true">JPEG品質 · %1$s</string>
     <string name="text_59df7ac272da" formatted="true">JPEG品質、%1$s</string>
+    <string name="export_ultra_hdr">Ultra HDR（JPEG）</string>
+    <string name="export_ultra_hdr_help">HDR 対応のギャラリーではハイライトの階調が広がります。その他のギャラリーでは通常の JPEG 画像を表示します。</string>
     <string name="text_6e539699fdb0" formatted="false">16ビットTIFFは引き続き色調整をする場合に適していますが、ファイルが大きくなります。「ダウンロード/暗房」に保存され、一部のギャラリーアプリでは表示できません。8ビットの元画像をRAWに復元するものではありません。</string>
     <string name="text_20f14d321daa" formatted="false">出力色空間</string>
     <string name="text_df0877ff9634" formatted="false">通常の共有にはsRGBを選択してください。広色域出力にはカラーマネジメント対応のビューアーが必要です。プレビューは引き続きsRGBで表示します。広色域を選択すると、sRGB専用の色域圧縮は自動的にオフになります。</string>

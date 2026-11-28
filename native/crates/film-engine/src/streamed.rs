@@ -372,6 +372,8 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
  let glare=if pipe.params.io.scan_film{&pipe.params.film_render.glare}else{&pipe.params.print_render.glare};
  let has_glare=glare.active&&glare.percent>0.;
  let sharpening=(sharp_radius>0. && sharp_amount>0.) || pipe.params.scanner.lens_blur>0.;
+ let preserve_highlights=pipe.params.io.preserve_output_highlights;
+ let scan_ceiling=if preserve_highlights {f64::INFINITY} else {1.};
  let finish_work=1+2*u64::from(print_diffusion)+u64::from(has_glare)*(1+u64::from(glare.blur>0.))+
    if sharpening {1+3*u64::from(pipe.params.scanner.lens_blur>0.)+3*u64::from(sharp_radius>0.&&sharp_amount>0.)}else{0};
  progress.begin_stage(6,finish_work,"printing_scanning");
@@ -412,8 +414,8 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
    let developed=if print_diffusion{Some(prepared.develop_print_raw_chunk(&image,&CpuBackend).map_err(|e|error("PIPELINE_ERROR",e))?)}else{None};
    let mut rgb=if let Some(developed)=developed.as_ref(){
      if let Some(field)=glare_input.as_mut(){let values:Vec<Scalar>=read64(field,width as usize*hh as usize)?.into_iter().map(from_f64).collect();prepared.scan_print_density_chunk_unclipped_with_glare(developed,&values).map_err(|e|error("PIPELINE_ERROR",e))?}else{prepared.scan_print_density_chunk_unclipped(developed).map_err(|e|error("PIPELINE_ERROR",e))?}
-   }else if let Some(field)=glare_input.as_mut(){let values:Vec<Scalar>=read64(field,width as usize*hh as usize)?.into_iter().map(from_f64).collect();prepared.process_density_chunk_unclipped_with_glare(&image,&values,&CpuBackend).map_err(|e|error("PIPELINE_ERROR",e))?}else if sharpening {prepared.process_density_chunk_unclipped(&image,&CpuBackend)}else{prepared.process_density_chunk(&image,&CpuBackend)};
-   if !sharpening&&(glare_input.is_some()||print_diffusion){for v in &mut rgb.data{*v=(*v).clamp(from_f64(0.),from_f64(1.));}}
+   }else if let Some(field)=glare_input.as_mut(){let values:Vec<Scalar>=read64(field,width as usize*hh as usize)?.into_iter().map(from_f64).collect();prepared.process_density_chunk_unclipped_with_glare(&image,&values,&CpuBackend).map_err(|e|error("PIPELINE_ERROR",e))?}else if sharpening||preserve_highlights {prepared.process_density_chunk_unclipped(&image,&CpuBackend)}else{prepared.process_density_chunk(&image,&CpuBackend)};
+   if !sharpening&&(preserve_highlights||glare_input.is_some()||print_diffusion){for v in &mut rgb.data{*v=(*v).clamp(from_f64(0.),from_f64(scan_ceiling));}}
    if scan_preview.as_mut().is_some_and(|preview|preview.capture(y,&rgb).is_err()){scan_preview=None;}
    if sharpening {write_image_planes(&mut scan_files,&rgb)?;}else{write_output_rgb(&mut output,&rgb,exposure)?;}
    progress.pass("printing_scanning",(y+hh)as u64,height as u64);
@@ -429,9 +431,9 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
      if sharp_amount>0. && sharp_radius>0. {
        let blurred=scratch.blur(&scan_paths[ch],width,height,sharp_radius,"scan_sharpen",&mut cancelled,&mut progress)?;
        let amount=from_f32(sharp_amount) as f64;
-       inplace_with(&scan_paths[ch],&[&blurred],n,&mut cancelled,|original,x|(original+amount*(original-x[0])).clamp(0.,1.))?;
+       inplace_with(&scan_paths[ch],&[&blurred],n,&mut cancelled,|original,x|(original+amount*(original-x[0])).clamp(0.,scan_ceiling))?;
        scratch.remove(&blurred)?;
-     }else{inplace_with(&scan_paths[ch],&[],n,&mut cancelled,|original,_|original.clamp(0.,1.))?;}
+     }else{inplace_with(&scan_paths[ch],&[],n,&mut cancelled,|original,_|original.clamp(0.,scan_ceiling))?;}
    }
    let mut scans=scan_paths.iter().map(|p|File::open(p).map_err(io)).collect::<Result<Vec<_>>>()?;
    progress.begin_work(if sharp_amount>0.&&sharp_radius>0.{"scan_sharpen"}else{"scan_blur"});for y in(0..height).step_by(rows as usize){cancel(&mut cancelled)?;let hh=rows.min(height-y);let mut planes=Vec::new();for f in &mut scans{planes.push(read64(f,width as usize*hh as usize)?);}write_output_rgb(&mut output,&image_from_planes(&planes,width,hh),exposure)?;progress.pass(if sharp_amount>0.&&sharp_radius>0.{"scan_sharpen"}else{"scan_blur"},(y+hh)as u64,height as u64);}

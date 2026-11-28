@@ -332,6 +332,8 @@
     <string name="text_8cfce0f46112" formatted="false">JPEG quality, 95</string>
     <string name="text_7190cce2fd40" formatted="true">JPEG quality · %1$s</string>
     <string name="text_59df7ac272da" formatted="true">JPEG quality, %1$s</string>
+    <string name="export_ultra_hdr">Ultra HDR (JPEG)</string>
+    <string name="export_ultra_hdr_help">HDR-capable galleries can display additional highlight detail. Other galleries show the standard JPEG image.</string>
     <string name="text_6e539699fdb0" formatted="false">16-bit TIFF is suitable for further color editing and creates larger files. Saved in Downloads/暗房; some galleries cannot display it. It does not turn an 8-bit original back into RAW.</string>
     <string name="text_20f14d321daa" formatted="false">Output color space</string>
     <string name="text_df0877ff9634" formatted="false">Choose sRGB for general sharing. Wide-gamut output requires a color-managed viewer; the preview still uses sRGB. Selecting wide gamut automatically disables sRGB-only gamut compression.</string>

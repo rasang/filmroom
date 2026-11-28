@@ -27,6 +27,7 @@ import java.nio.ByteOrder
 class EncodedExportQueueHostTest {
     private class Processor:ExportProcessing {
         var renders=0;var healthy=true;var request="science-v1:budget256:data-sha:gpu-owner";var receipt:EncodedReuseIdentity?=null
+        var hdrRenders=0
         var onLookup:suspend ()->Unit={}
         var onPlan:suspend ()->Unit={}
         var afterRender:(File)->Unit={}
@@ -37,6 +38,12 @@ class EncodedExportQueueHostTest {
         override suspend fun render(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,onProgress:(EngineProgress)->Unit):File {
             renders++;receipt=EncodedReuseIdentity(request,"{\"probe\":{\"backend\":\"wgpu\"},\"tiles\":{\"coreWidth\":2,\"coreHeight\":2}}")
             return File(workspace,"film-result-${java.util.UUID.randomUUID()}.rgb").also{input.copyTo(it,true);afterRender(input)}
+        }
+        override suspend fun renderHdr(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:JSONObject?,checkpointed:Boolean,onProgress:(EngineProgress)->Unit):File {
+            hdrRenders++
+            val pixels=ByteBuffer.allocate(width*height*12).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(width*height*3){pixels.putFloat(2f)}
+            return File(workspace,"film-result-${java.util.UUID.randomUUID()}.rgb").apply{writeBytes(pixels.array())}
         }
         override suspend fun encodedReuseIdentity(width:Int,height:Int,parameters:EditorState):String? {onLookup();return request.takeIf{healthy}}
         override fun completedEncodedReuseIdentity()=receipt
@@ -83,6 +90,24 @@ class EncodedExportQueueHostTest {
         return f.queue.store.get(item.id)!!.also{assertEquals(it.message,ExportJobState.COMPLETED,it.state)}
     }
     private fun bytes(f:Fixture,job:ExportJob)=File(f.app.cacheDir,"provider-${android.net.Uri.parse(job.mediaUri).lastPathSegment}.bin").readBytes().also{assertTrue("Published ${job.format} row must retain encoded bytes after thumbnail read",it.isNotEmpty())}
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun hdrRoundTripsThroughTheQueueAsItsOwnJpegFormat()=runBlocking {
+        val f=setup()
+        val sdr=run(f)
+        val hdr=run(f,ExportFormat.ULTRA_HDR,EditorState(brightness=-1f))
+        assertEquals(1,f.processor.hdrRenders)
+        assertEquals(2,f.processor.renders)
+        assertEquals(2,f.api.calls)
+        val row=f.provider.rows.values.single{it.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)==hdr.outputName}
+        assertEquals("image/jpeg",row.getAsString(MediaStore.MediaColumns.MIME_TYPE))
+        assertEquals(0,row.getAsInteger(MediaStore.MediaColumns.IS_PENDING))
+        val reloaded=ExportJobStore(f.queue.store.root).get(hdr.id)
+        assertEquals(ExportFormat.ULTRA_HDR,reloaded?.format)
+        assertFalse(bytes(f,sdr).toString(Charsets.ISO_8859_1).contains("urn:iso:std:iso:ts:21496:-1"))
+        assertTrue(bytes(f,hdr).toString(Charsets.ISO_8859_1).contains("urn:iso:std:iso:ts:21496:-1"))
+        assertTrue(f.queue.store.directory(hdr.id).listFiles().orEmpty().none{it.name.startsWith("hdr-gain-") || it.name.startsWith("film-result-")})
+    }
     @Test fun twoJobsReusePayloadButPublishSeparateRowsWithFreshExifAndColdIdenticalBytes()=runBlocking {
         for(format in listOf(ExportFormat.JPEG,ExportFormat.TIFF16,ExportFormat.PNG)) {
             val f=setup();val first=run(f,format);delay(5);val second=run(f,format)

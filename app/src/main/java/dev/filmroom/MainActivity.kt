@@ -1759,7 +1759,12 @@ class MainActivity:ComponentActivity() {
         content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c69504e36552, p.originalWidth, p.originalHeight),14f,muted))
         content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_42a85b8d8038),16f).apply{setPadding(0,dp(16),0,dp(4))})
         val formats=model.availableExportFormats
-        fun formatLabel(value:ExportFormat)=when(value){ExportFormat.JPEG->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b4a83add8f8c);ExportFormat.PNG->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_82aa50547f13);ExportFormat.TIFF16->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ba4b003cfd7c)}
+        fun formatLabel(value:ExportFormat)=when(value){
+            ExportFormat.JPEG->getString(R.string.text_b4a83add8f8c)
+            ExportFormat.PNG->getString(R.string.text_82aa50547f13)
+            ExportFormat.TIFF16->getString(R.string.text_ba4b003cfd7c)
+            ExportFormat.ULTRA_HDR->getString(R.string.export_ultra_hdr)
+        }
         val formatChoices=RadioGroup(this)
         val formatIds=formats.mapIndexed{index,_->HapticRadioButton(this).apply{
             id=View.generateViewId();text=formatLabel(formats[index]);minHeight=dp(48);setTextColor(ink);textSize=14f
@@ -1782,14 +1787,15 @@ class MainActivity:ComponentActivity() {
                 seek.contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_59df7ac272da, quality)
             }
         })
-        qualityBox.addView(qualityLabel);qualityBox.addView(qualitySeek);qualityBox.visibility=if(format==ExportFormat.JPEG)View.VISIBLE else View.GONE;content.addView(qualityBox)
+        qualityBox.addView(qualityLabel);qualityBox.addView(qualitySeek);qualityBox.visibility=if(format.usesJpegQuality)View.VISIBLE else View.GONE;content.addView(qualityBox)
         formatChoices.setOnCheckedChangeListener{_,checked->
             val index=formatIds.indexOf(checked);if(index>=0)format=formats[index]
-            qualityBox.visibility=if(format==ExportFormat.JPEG)View.VISIBLE else View.GONE
+            qualityBox.visibility=if(format.usesJpegQuality)View.VISIBLE else View.GONE
             formatHelp.text=when(format){
                 ExportFormat.JPEG->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7a6dd5919b20)
                 ExportFormat.PNG->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8d15e79b0441)
                 ExportFormat.TIFF16->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6e539699fdb0)
+                ExportFormat.ULTRA_HDR->getString(R.string.export_ultra_hdr_help)
             }
         }
         content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_20f14d321daa),16f).apply{setPadding(0,dp(12),0,dp(4))})

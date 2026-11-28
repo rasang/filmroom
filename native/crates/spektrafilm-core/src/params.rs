@@ -591,6 +591,9 @@ pub struct IoParams {
     pub output_color_space: String,
     #[serde(default = "default_true")]
     pub output_cctf_encoding: bool,
+    /// Retain linear values above SDR white at the final export boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_output_highlights: bool,
     #[serde(default)]
     pub crop: bool,
     #[serde(default = "default_crop_center")]
@@ -614,6 +617,7 @@ impl Default for IoParams {
             input_cctf_decoding: false,
             output_color_space: "sRGB".into(),
             output_cctf_encoding: true,
+            preserve_output_highlights: false,
             crop: false,
             crop_center: [0.5, 0.5],
             crop_size: [0.1, 0.1],

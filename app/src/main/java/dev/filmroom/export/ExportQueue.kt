@@ -36,6 +36,8 @@ internal interface ExportProcessing {
         throw EngineException(EngineFailure.UNAVAILABLE)
     suspend fun renderPreImaging(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:org.json.JSONObject,onProgress:(EngineProgress)->Unit):File =
         throw EngineException(EngineFailure.UNAVAILABLE)
+    suspend fun renderHdr(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:org.json.JSONObject?,checkpointed:Boolean,onProgress:(EngineProgress)->Unit):File =
+        throw EngineException(EngineFailure.UNAVAILABLE)
     fun trimCacheForReserve(bytes:Long) {}
     /** Optional feature: older/fake processors never acquire a cache identity implicitly. */
     suspend fun encodedReuseIdentity(width:Int,height:Int,parameters:EditorState):String?=null
@@ -50,6 +52,8 @@ private class NativeExportProcessing(context:Context):ExportProcessing {
     override suspend fun planPreImaging(width:Int,height:Int,parameters:EditorState,preImaging:org.json.JSONObject)=engine.planExport(width,height,parameters,preImaging)
     override suspend fun renderPreImaging(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:org.json.JSONObject,onProgress:(EngineProgress)->Unit)=
         engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,preImaging=preImaging,onProgress=onProgress)
+    override suspend fun renderHdr(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:org.json.JSONObject?,checkpointed:Boolean,onProgress:(EngineProgress)->Unit)=
+        engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,preImaging=preImaging,preserveHighlights=true,checkpointed=checkpointed,onProgress=onProgress)
     override fun trimCacheForReserve(bytes:Long)=engine.trimExportReuse(bytes)
     override suspend fun encodedReuseIdentity(width:Int,height:Int,parameters:EditorState)=engine.encodedReuseIdentity(width,height,parameters)
     override fun completedEncodedReuseIdentity()=engine.completedEncodedReuseIdentity()
@@ -74,6 +78,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null):ExportJob=withContext(Dispatchers.IO) {
         require(quality in 1..100)
+        require(format!=ExportFormat.ULTRA_HDR || liveEffect==null)
         require(source.rawProfileCorrections==null || source.rawProfileCorrections==parameters.profileCorrections)
         val size=if(maxEdge==null)PhotoLimits.Dimensions(source.originalWidth,source.originalHeight)else source.outputSize(maxEdge)
         val border=if(parameters.filmBorder)borderProvider.snapshot(dev.filmroom.border.BorderCatalog.frameStock(parameters.filmStock,parameters.paperStock,parameters.outputRoute),size.width,size.height,source.originalWidth,source.originalHeight,parameters.composition,parameters.negativeWhiteHoles,parameters.outputRoute,parameters.effectiveMediumFormat,parameters.effectiveMediumPortrait)else null
@@ -223,9 +228,20 @@ class ExportQueue internal constructor(private val context:Context,private val p
         ExportWorkAdmissions.withQueueActivity { runOneActive(initial,onChanged) }
     private suspend fun runOneActive(initial:ExportJob,onChanged:(ExportJob)->Unit) {
         val id=initial.id;val dir=store.directory(id)
+        val ultraHdr=initial.format==ExportFormat.ULTRA_HDR
+        val finalCrop=initial.crop?.takeUnless{it.isIdentity && !initial.parameters.imprint.enabled}
+        val hasPresentation=initial.border!=null || finalCrop!=null
+        val separateHdrRender=ultraHdr && initial.parameters.outputGamut && initial.parameters.outputColorSpace=="sRGB"
+        val needsSdrSource=ultraHdr && !separateHdrRender && (hasPresentation || initial.parameters.brightness<0f)
+        val preImaging=initial.border?.takeIf{initial.parameters.preImagingBorder}
+        val renderWidth=preImaging?.outputWidth ?: initial.width
+        val renderHeight=preImaging?.outputHeight ?: initial.height
         fun update(transform:(ExportJob)->ExportJob){store.change(id,transform)?.let{changed->runCatching{onChanged(changed)}}}
         var output:File?=null
         var framedOutput:File?=null
+        var sdrSource:File?=null
+        var extendedOutput:File?=null
+        var hdrFramedOutput:File?=null
         var preImagingInput:File?=null
         var reusedPayload:File?=null
         var reusedBackend:dev.filmroom.diagnostics.GpuBackend?=null
@@ -253,12 +269,14 @@ class ExportQueue internal constructor(private val context:Context,private val p
             if(existing==null) {
                 if(initial.liveEffect!=null)update{it.copy(mediaUri=null,livePublishedUris=emptyList(),livePublishedNames=emptyList())}
                 val input=File(dir,"input.rgb")
+                var companionInput:File?=null
                 // No framed result is ever a resume checkpoint or a source for another border.
                 for(name in listOf("border-output.rgb","border-output.rgb.part")) {
                     val stale=File(dir,name);check(!stale.exists() || stale.delete())
                 }
                 initial.border?.let{BorderExportPolicy.validate(it,initial.format);borderProvider.verifySnapshot(it)}
                 dir.listFiles()?.filter{it.isFile && it.name.matches(Regex("film-result-[0-9a-f-]{36}\\.rgb(\\.part)?"))}?.forEach{check(it.delete()){ dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_29367795aabb) }}
+                if(ultraHdr)dir.listFiles()?.filter{it.isFile && it.name.startsWith("hdr-gain-") && it.extension=="jpg"}?.forEach{it.delete()}
                 val captureMetadata=initial.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
                 val sourceSnapshot=File(dir,when(initial.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
                 val cacheJob=currentCoroutineContext()
@@ -295,7 +313,11 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val sourceReady=input.length()==initial.width.toLong()*initial.height*12
                     val inputAndNative=if(pre!=null)PreImagingInput.nativeAndPendingSourceDiskBytes(plan,pre,sourceReady)
                         else if(sourceReady)ExportStoragePolicy.afterInput(plan)else ExportStoragePolicy.beforeInput(plan)
-                    val required=inputAndNative+plan.checkpointReserveBytes+(initial.border?.let{BorderExportPolicy.additionalDiskBytes(it)+(if(initial.parameters.preImagingBorder)PreImagingInput.additionalDiskBytes(it) else 0L)} ?: initial.crop?.let{CropCompositor.additionalDiskBytes(it,initial.parameters.imprint.enabled)} ?: 0L)
+                    val hdrDisk=if(ultraHdr) {
+                        (if(needsSdrSource || separateHdrRender)plan.outputBytes else 0L) +
+                            (if(hasPresentation)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L) + 8L*1024*1024
+                    } else 0L
+                    val required=inputAndNative+plan.checkpointReserveBytes+hdrDisk+(initial.border?.let{BorderExportPolicy.additionalDiskBytes(it)+(if(initial.parameters.preImagingBorder)PreImagingInput.additionalDiskBytes(it) else 0L)} ?: initial.crop?.let{CropCompositor.additionalDiskBytes(it,initial.parameters.imprint.enabled)} ?: 0L)
                     encodedCache.trimForReserve(required){android.os.StatFs(dir.path).availableBytes}
                     processing.trimCacheForReserve(required)
                     if(!ExportStoragePolicy.hasSpace(android.os.StatFs(dir.path).availableBytes,required))throw EngineException(EngineFailure.STORAGE)
@@ -346,11 +368,20 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     }
                     update{if(p.display.stage==1 && it.progress.stage==1 && it.progress.measured)it else it.copy(progress=p.display)}
                 }
-                output=if(pre==null)processing.renderReserved(nativeInput,initial.width,initial.height,initial.parameters,dir,reservedBytes.get(),onNativeProgress)
+                output=if(ultraHdr && !separateHdrRender)processing.renderHdr(nativeInput,renderWidth,renderHeight,initial.parameters,dir,reservedBytes.get(),pre?.let{PreImagingInput.nativeJson(it,input)},true,onNativeProgress)
+                    else if(pre==null)processing.renderReserved(nativeInput,initial.width,initial.height,initial.parameters,dir,reservedBytes.get(),onNativeProgress)
                     else processing.renderPreImaging(nativeInput,pre.outputWidth,pre.outputHeight,initial.parameters,dir,reservedBytes.get(),PreImagingInput.nativeJson(pre,input),onNativeProgress)
+                if(separateHdrRender)companionInput=nativeInput
                 }
-                val hasComposition=reusedPayload==null && (initial.border!=null || initial.crop?.let{!it.isIdentity || initial.parameters.imprint.enabled}==true)
-                val tailSteps=buildList {if(hasComposition)add("compose");if(reusedPayload==null)add("encode");add("publish")}
+                val hasComposition=reusedPayload==null && hasPresentation
+                val tailSteps=buildList {
+                    if(separateHdrRender)add("hdr")
+                    if(needsSdrSource)add("sdr")
+                    if(hasComposition)add("compose")
+                    if(ultraHdr)add("gain")
+                    if(reusedPayload==null)add("encode")
+                    add("publish")
+                }
                 tailWork=MeasuredStageWork(7,tailSteps){p->update{it.copy(progress=p)}}.also{it.start()}
                 val onTailWork:(String,Long,Long,Boolean)->Unit={step,d,t,finished->
                     val name=if(step=="copy")"publish" else step
@@ -367,6 +398,39 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         initial.parameters.outputColorSpace,captureMetadata,checkNotNull(exportRecord.exportMillis),prepared,committed,cacheSourceBackend=reusedBackend,
                         onMetadataWarning={warning->update{it.copy(metadataWarning=warning)}},onWork=onTailWork)
                 } else {
+                val render=checkNotNull(output)
+                val extended=if(separateHdrRender) {
+                    processing.renderHdr(checkNotNull(companionInput),renderWidth,renderHeight,initial.parameters,dir,reservedBytes.get(),
+                        preImaging?.let{PreImagingInput.nativeJson(it,input)},false){progress->
+                        val display=progress.display
+                        val done=(display.displayStage.coerceIn(1,6)-1)*100+(display.displayPercent ?: 0)
+                        tailWork?.report("hdr",done.toLong(),600)
+                    }.also{extendedOutput=it;tailWork?.finish("hdr")}
+                } else render
+                val baseSource=if(needsSdrSource) {
+                    val target=File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb")
+                    sdrSource=target
+                    withContext(Dispatchers.IO) {
+                        val job=currentCoroutineContext()
+                        UltraHdrJpeg.writeSdrSource(render,target,renderWidth,renderHeight,initial.parameters.brightness.toDouble(),{job.ensureActive()}){
+                            tailWork?.report("sdr",it.toLong(),renderHeight.toLong())
+                        }
+                    }
+                    tailWork?.finish("sdr")
+                    target
+                } else render
+                fun composeBoth(composite:(File,File,(Int,Int)->Unit)->Unit):File {
+                    val target=File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb")
+                    framedOutput=target
+                    composite(baseSource,target){d,t->tailWork?.report("compose",d.toLong(),if(ultraHdr)2L*t else t.toLong())}
+                    if(ultraHdr) {
+                        val hdrTarget=File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb")
+                        hdrFramedOutput=hdrTarget
+                        composite(extended,hdrTarget){d,t->tailWork?.report("compose",d.toLong()+t,2L*t)}
+                    }
+                    return target
+                }
+                val hdrPresentBytes=if(ultraHdr && hasComposition)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L
                 val imprintBudget=if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
                 val encodingInput=initial.border?.let{border->
                     // Resolve only for final legacy composition or the new clear-hole mask; no second image/border pass.
@@ -374,29 +438,30 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val asset=withContext(Dispatchers.IO){borderProvider.resolve(border){borderContext.ensureActive()}}
                     val memory=android.app.ActivityManager.MemoryInfo().also{(context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(it)}
                     if(memory.lowMemory || memory.availMem-memory.threshold<(BorderCompositor.workingBytes(border,asset)+imprintBudget)*4)throw OutOfMemoryError("border admission")
-                    if(android.os.StatFs(dir.path).availableBytes<BorderExportPolicy.additionalDiskBytes(border)+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
-                    File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb").also{target->
-                        framedOutput=target
-                        val coroutine=currentCoroutineContext()
-                        BorderMemoryAdmission.withBudget(BorderCompositor.workingBytes(border,asset)+imprintBudget,{NativeWorkReservations.snapshot(context)}) {
-                            if(initial.parameters.preImagingBorder)PreImagingInput.restoreHoles(checkNotNull(output),target,border,asset,onProgress={d,t->tailWork?.report("compose",d.toLong(),t.toLong())}){coroutine.ensureActive()}
-                            else {
-                                val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,border.outputWidth,border.outputHeight,border)
-                                BorderCompositor.composite(checkNotNull(output),target,border,asset,OutputColorSpace.parse(initial.parameters.outputColorSpace),imprint,onProgress={d,t->tailWork?.report("compose",d.toLong(),t.toLong())}){coroutine.ensureActive()}
+                    if(android.os.StatFs(dir.path).availableBytes<BorderExportPolicy.additionalDiskBytes(border)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
+                    val coroutine=currentCoroutineContext()
+                    BorderMemoryAdmission.withBudget(BorderCompositor.workingBytes(border,asset)+imprintBudget,{NativeWorkReservations.snapshot(context)}) {
+                        if(initial.parameters.preImagingBorder)composeBoth{source,target,progress->
+                            PreImagingInput.restoreHoles(source,target,border,asset,onProgress=progress){coroutine.ensureActive()}
+                        } else {
+                            val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,border.outputWidth,border.outputHeight,border)
+                            val color=OutputColorSpace.parse(initial.parameters.outputColorSpace)
+                            composeBoth{source,target,progress->
+                                BorderCompositor.composite(source,target,border,asset,color,imprint,onProgress=progress){coroutine.ensureActive()}
                             }
                         }
                     }
-                } ?: initial.crop?.takeUnless{it.isIdentity && !initial.parameters.imprint.enabled}?.let{crop->
-                    if(android.os.StatFs(dir.path).availableBytes<CropCompositor.additionalDiskBytes(crop,initial.parameters.imprint.enabled)+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
-                    File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb").also{target->
-                        framedOutput=target
-                        val coroutine=currentCoroutineContext()
-                        BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
-                            val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight)
-                            CropCompositor.composite(checkNotNull(output),target,crop,imprint,OutputColorSpace.parse(initial.parameters.outputColorSpace),onProgress={d,t->tailWork?.report("compose",d.toLong(),t.toLong())}){coroutine.ensureActive()}
+                } ?: finalCrop?.let{crop->
+                    if(android.os.StatFs(dir.path).availableBytes<CropCompositor.additionalDiskBytes(crop,initial.parameters.imprint.enabled)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
+                    val coroutine=currentCoroutineContext()
+                    BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
+                        val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight)
+                        val color=OutputColorSpace.parse(initial.parameters.outputColorSpace)
+                        composeBoth{source,target,progress->
+                            CropCompositor.composite(source,target,crop,imprint,color,onProgress=progress){coroutine.ensureActive()}
                         }
                     }
-                } ?: checkNotNull(output)
+                } ?: baseSource
                 if(hasComposition)tailWork?.finish("compose")
                 if(!initial.parameters.preImagingBorder && initial.format==ExportFormat.PNG && sourceDigest!=null && (initial.inputKind=="LINEAR" || freshlyPreparedInput))optionalCache {
                     val completion=processing.completedEncodedReuseIdentity() ?: return@optionalCache null
@@ -433,6 +498,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     onMetadataWarning={warning->update{it.copy(metadataWarning=warning)}},
                     pngPixelPayload=pngCacheStream,
                     onWork=onTailWork,
+                    hdrSource=if(ultraHdr)hdrFramedOutput ?: extended else null,
+                    hdrHighlightWhite=if(separateHdrRender)UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()) else null,
                     onEncodedPayload={encoded->
                         // Old prepared spools/checkpoint resumes are not certified as a new
                         // decoding of source.image. Direct LINEAR is itself content-hashed.
@@ -500,7 +567,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             else->(t as? EngineException)?.uiMessage ?: (t as? PhotoException)?.uiMessage ?: UiMessage.of(R.string.text_c42a34760d85)
         })}}
         catch(t:OutOfMemoryError){negativeDiagnostics?.jobTerminal();ScanPreviewStore.clear(dir);ExportPresentationStore.clear(context,id);update{it.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_84d1e185592a),messageUi=UiMessage.of(R.string.text_84d1e185592a))}}
-        finally {negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){output?.delete();framedOutput?.delete();preImagingInput?.delete();reusedPayload?.delete();cacheTicket?.close();pngCacheStream?.close()}}
+        finally {negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){output?.delete();framedOutput?.delete();sdrSource?.delete();extendedOutput?.delete();hdrFramedOutput?.delete();preImagingInput?.delete();reusedPayload?.delete();cacheTicket?.close();pngCacheStream?.close()}}
     }
     /** A Live pair is successful only when every linked row is owned and published.
      * Never turn a half-published pair into success or retry into a duplicate. */

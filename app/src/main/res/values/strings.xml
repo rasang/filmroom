@@ -333,6 +333,8 @@
     <string name="text_8cfce0f46112" formatted="false">JPEG 质量，95</string>
     <string name="text_7190cce2fd40" formatted="true">JPEG 质量 · %1$s</string>
     <string name="text_59df7ac272da" formatted="true">JPEG 质量，%1$s</string>
+    <string name="export_ultra_hdr">Ultra HDR（JPEG）</string>
+    <string name="export_ultra_hdr_help">支持 HDR 的相册可显示额外的高光层次。普通相册显示 JPEG 底图。</string>
     <string name="text_6e539699fdb0" formatted="false">16 位 TIFF 适合继续调色，文件较大。保存在“下载/暗房”，部分相册无法显示；不会把 8 位原片恢复成 RAW。</string>
     <string name="text_20f14d321daa" formatted="false">输出色彩空间</string>
     <string name="text_df0877ff9634" formatted="false">一般分享选 sRGB。宽色域输出需要支持色彩管理的查看器；预览仍按 sRGB 显示。选择宽色域时自动关闭仅适用于 sRGB 的色域压缩。</string>

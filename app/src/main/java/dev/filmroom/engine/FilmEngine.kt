@@ -507,7 +507,7 @@ class FilmEngine(private val context: Context) {
                 else value
             }
     }.getOrNull()
-    private suspend fun exportWithProgress(created:Long,input:File,output:File,width:Int,height:Int,parameters:EditorState,budget:Int,trace:OperationTrace,onProgress:((EngineProgress)->Unit)?,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null):String = coroutineScope {
+    private suspend fun exportWithProgress(created:Long,input:File,output:File,width:Int,height:Int,parameters:EditorState,budget:Int,trace:OperationTrace,onProgress:((EngineProgress)->Unit)?,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true):String = coroutineScope {
         // A warmed handle has monotonic native job IDs; only active progress is published.
         // Filename derives exclusively from this Kotlin-owned output, never a native supplied path.
         val scanPreview=scanPreviewForOutput(output,workspace)
@@ -541,7 +541,17 @@ class FilmEngine(private val context: Context) {
                 if(onProgress!=null){if(progressOnMain)withContext(Dispatchers.Main.immediate){onProgress(value)}else onProgress(value)}
             }
         }
-        val result=try {currentCoroutineContext().ensureActive();NativeFilmBridge.nativeExportFile(created,input.absolutePath,output.absolutePath,width,height,JSONObject(exportParameters(parameters,budget,preImaging)).apply{workspace?.let{put("checkpointDirectory",File(it,"checkpoint").absolutePath);if(cacheDiskReserveBytes>0)put("exportReuseReserveBytes",cacheDiskReserveBytes)}}.toString())}
+        val result=try {
+            currentCoroutineContext().ensureActive()
+            val request=JSONObject(exportParameters(parameters,budget,preImaging)).apply {
+                if(preserveHighlights)put("preserveOutputHighlights",true)
+                workspace?.let {
+                    if(checkpointed)put("checkpointDirectory",File(it,"checkpoint").absolutePath)
+                    if(cacheDiskReserveBytes>0)put("exportReuseReserveBytes",cacheDiskReserveBytes)
+                }
+            }
+            NativeFilmBridge.nativeExportFile(created,input.absolutePath,output.absolutePath,width,height,request.toString())
+        }
         finally {withContext(NonCancellable){
             polling.cancelAndJoin()
             // A short/failed/cancelled job can end before the first 400ms poll.
@@ -612,7 +622,7 @@ class FilmEngine(private val context: Context) {
     }
 
     /** Returns an owned, private linear-RGB output spool. Caller deletes it after encoding. */
-    suspend fun exportSpool(input: File, width:Int, height:Int, parameters:EditorState,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,onProgress:((EngineProgress)->Unit)?=null):File = ownedFile { capture -> OperationTrace.run(Operation.EXPORT_RENDER,parameters.safeInfo(width,height)) { trace ->
+    suspend fun exportSpool(input: File, width:Int, height:Int, parameters:EditorState,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true,onProgress:((EngineProgress)->Unit)?=null):File = ownedFile { capture -> OperationTrace.run(Operation.EXPORT_RENDER,parameters.safeInfo(width,height)) { trace ->
         var produced:File?=null;var handedOff=false
         try {
             cancelPrewarm()
@@ -628,14 +638,22 @@ class FilmEngine(private val context: Context) {
                 trace.mark(Stage.NATIVE_ENTER,SafeInfo(width=width,height=height,memoryBudgetMiB=budget))
                 val created=ensureHandle(data)
                 val raw:String
-                try {job.ensureActive();val plan=planForHandle(created,width,height,parameters,budget,preImaging);requireExportSpace(plan,true,workspace);raw=withExportReservation(plan.workingBytes){exportWithProgress(created,input,output,width,height,parameters,budget,trace,onProgress,workspace,progressOnMain,cacheDiskReserveBytes,preImaging)}}
+                try {
+                    job.ensureActive()
+                    val plan=planForHandle(created,width,height,parameters,budget,preImaging)
+                    requireExportSpace(plan,true,workspace.takeIf{checkpointed})
+                    raw=withExportReservation(plan.workingBytes){
+                        exportWithProgress(created,input,output,width,height,parameters,budget,trace,onProgress,
+                            workspace,progressOnMain,cacheDiskReserveBytes,preImaging,preserveHighlights,checkpointed)
+                    }
+                }
                 catch(t:Throwable){resetHandle();throw t}
                 job.ensureActive()
                 val result=JSONObject(raw)
                 trace.mark(Stage.NATIVE_EXIT,ExportExecutionInfo.fromNativeResult(result))
                 checkNativeResult(result)
                 check(output.length()==count*12){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7c774a3bd73)}
-                completedEncodedReuse=if(preImaging!=null)null else optionalEncodedReuse {
+                completedEncodedReuse=if(preImaging!=null || preserveHighlights)null else optionalEncodedReuse {
                     val receipt=result.optJSONObject("encodedReuse") ?: return@optionalEncodedReuse null
                     val probe=receipt.optJSONObject("probe") ?: return@optionalEncodedReuse null
                     val identity=encodedIdentity(data,width,height,parameters,budget,probe) ?: return@optionalEncodedReuse null
