@@ -318,13 +318,25 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     Ok((bytes_read,written))
 }
 
-fn spatial_tiles(pipe:&Pipeline,width:u32,height:u32,plan:TilePlan)->Result<u32>{
- let (components,_,_)=pipe.gpu_physical_components(width,height).ok_or_else(||err("INVALID_PARAMETERS"))?;
- let pixels=u64::from(plan.expanded_width)*u64::from(plan.expanded_rows);let mut total=0u64;
- for c in components {for sigma in c.sigma_px {let radius=spektrafilm_gpu::back_reflection_fir_radius(sigma).ok_or_else(||err("INVALID_PARAMETERS"))?;
-  for axis in [crate::gpu_spatial::Axis::Horizontal,crate::gpu_spatial::Axis::Vertical] {total=total.checked_add(crate::gpu_spatial::plan(width,height,radius,axis,crate::gpu_spatial::directional_pixel_cap(radius,pixels)).map_err(io)?.tiles).ok_or_else(||err("INVALID_PARAMETERS"))?;}
- }}u32::try_from(total).map_err(|_|err("INVALID_PARAMETERS"))
+fn spatial_tiles(pipe: &Pipeline, width: u32, height: u32, plan: TilePlan) -> Result<u32> {
+    use crate::gpu_spatial::{Axis, PhysicalBlurPlan, directional_pixel_cap};
+    let (components, _, _) = pipe.gpu_physical_components(width, height).ok_or_else(|| err("INVALID_PARAMETERS"))?;
+    let pixels = u64::from(plan.expanded_width) * u64::from(plan.expanded_rows);
+    let multiscale = !pipe.params.gpu_render_mode.is_reference();
+    let mut total = 0u64;
+    for component in components {
+        for sigma in component.sigma_px {
+            let blur = PhysicalBlurPlan::new(width, height, sigma, multiscale).ok_or_else(|| err("INVALID_PARAMETERS"))?;
+            for axis in [Axis::Horizontal, Axis::Vertical] {
+                let tile = crate::gpu_spatial::plan(blur.width, blur.height, blur.radius, axis,
+                    directional_pixel_cap(blur.radius, pixels)).map_err(io)?;
+                total = total.checked_add(tile.tiles).ok_or_else(|| err("INVALID_PARAMETERS"))?;
+            }
+        }
+    }
+    u32::try_from(total).map_err(|_| err("INVALID_PARAMETERS"))
 }
+
 #[allow(clippy::too_many_arguments)]
 fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
  fields:Option<&spektrafilm_core::pipeline::DiffusionScatteredFields>,input:&Path,output:&Path,
@@ -351,17 +363,26 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
  // The RGB chain's conservative 272 B/expanded pixel covers scalar backend
  // 48 B/px, caller's 8 B/px, row/chunk scratch and live kernels/fields.
  let max_pixels=u64::from(plan.expanded_width)*u64::from(plan.expanded_rows);
- let mut directional_plans=std::collections::BTreeMap::new();
- for component in components {for sigma in component.sigma_px {let radius=spektrafilm_gpu::back_reflection_fir_radius(sigma).ok_or_else(||err("INVALID_PARAMETERS"))?;
-  for axis in [crate::gpu_spatial::Axis::Horizontal,crate::gpu_spatial::Axis::Vertical] {directional_plans.insert((radius,axis==crate::gpu_spatial::Axis::Horizontal),crate::gpu_spatial::plan(width,height,radius,axis,crate::gpu_spatial::directional_pixel_cap(radius,max_pixels)).map_err(io)?);}
- }}
+ let multiscale = !pipe.params.gpu_render_mode.is_reference();
+ use crate::gpu_spatial::{Axis, PhysicalBlurPlan, directional_pixel_cap};
+ let mut directional_plans = std::collections::BTreeMap::new();
+ for (component, params) in components.iter().enumerate() {
+     for (channel, &sigma) in params.sigma_px.iter().enumerate() {
+         let blur = PhysicalBlurPlan::new(width, height, sigma, multiscale).ok_or_else(|| err("INVALID_PARAMETERS"))?;
+         for axis in [Axis::Horizontal, Axis::Vertical] {
+             let tile = crate::gpu_spatial::plan(blur.width, blur.height, blur.radius, axis,
+                 directional_pixel_cap(blur.radius, max_pixels)).map_err(io)?;
+             directional_plans.insert((component as u32, channel as u32, axis == Axis::Horizontal), (tile, blur.radius));
+         }
+     }
+ }
  let cancellation=std::cell::RefCell::new(&mut *cancelled);
- let spatial_metrics=crate::gpu_spatial::physical(&scattered,&physical,width,height,&components,scale,renormalize,max_pixels,
+ let spatial_metrics=crate::gpu_spatial::physical(&scattered,&physical,width,height,&components,scale,renormalize,max_pixels,multiscale,
   &mut||(*cancellation.borrow_mut())(),&mut|v,w,h,sigma,axis,component,channel|{
    *index+=1;
-   let stage=if axis==crate::gpu_spatial::Axis::Horizontal{"physical_halation_h"}else{"physical_halation_v"};
-   let radius=spektrafilm_gpu::back_reflection_fir_radius(sigma).unwrap_or(0);
-   let directional=directional_plans.get(&(radius,axis==crate::gpu_spatial::Axis::Horizontal)).ok_or_else(||std::io::Error::new(std::io::ErrorKind::Other,"Missing directional plan"))?;
+   let stage=if axis==Axis::Horizontal{"physical_halation_h"}else{"physical_halation_v"};
+   let &(directional, radius) = directional_plans.get(&(component, channel, axis == Axis::Horizontal))
+       .ok_or_else(||std::io::Error::new(std::io::ErrorKind::Other,"Missing directional plan"))?;
    progress.gpu_event(GpuWorkProgress{tile_phase:Some(stage),tile_index:*index,tile_total:total,core_width:directional.core_width,core_height:directional.core_height,expanded_width:w,expanded_height:h,halo:radius,expanded_ratio:directional.expanded_pixels as f64/(u64::from(width)*u64::from(height))as f64,plan_bytes:plan.estimated_bytes,reserved_bytes:plan.estimated_bytes.saturating_sub(FIXED_BYTES).saturating_sub(max_pixels*BAND_BYTES_PER_PIXEL),completed_submits:gpu.thread_submits().saturating_sub(submits),..GpuWorkProgress::default()});
    let out=gpu.physical_blur_axis_with_context(v,w,h,sigma,axis==crate::gpu_spatial::Axis::Horizontal,max_pixels*64+1024*1024,
     &mut||!(*cancellation.borrow_mut())(),Some((component,channel))).ok_or_else(||std::io::Error::new(if (*cancellation.borrow_mut())(){std::io::ErrorKind::Interrupted}else{std::io::ErrorKind::Other},"GPU physical pass failed"))?;

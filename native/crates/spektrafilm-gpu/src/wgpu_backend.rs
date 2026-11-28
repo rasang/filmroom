@@ -2114,6 +2114,7 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
+                    p.multiscale_origin,
                 )
             })
         } else {
@@ -2296,6 +2297,7 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
+                    p.multiscale_origin,
                 )
             })
         } else {
@@ -2462,7 +2464,7 @@ impl WgpuBackend {
         //     scatter outputs and halation accumulator.
         if let Some(hs) = halation_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            if !hs.encode_passes_batched(&mut encoder, n_pixels, workgroup_size, wg_xy, stop == crate::ChainStop::ScatteredRaw,
+            if !hs.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy, stop == crate::ChainStop::ScatteredRaw,
                 &mut |enc| finish_batch(enc, ResidentStage::Halation)) { return None; }
         }
         // 2. log10 in-place on buf_b: raw → log_raw (3 channels per thread).
@@ -2503,7 +2505,7 @@ impl WgpuBackend {
         //     re-interps density curve back into buf_a).
         if let Some(ds) = dir_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            if !ds.encode_passes_batched(&mut encoder, n_pixels, workgroup_size, wg_xy,
+            if !ds.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy,
                 &mut |enc| finish_batch(enc, ResidentStage::Dir)) { return None; }
         }
         // Preserve the CPU stage-4 preview semantics: corrected density,
@@ -3391,7 +3393,14 @@ struct HalationState {
 }
 
 #[cfg(feature = "wgpu-backend")]
+#[path = "wgpu_optical_resample.rs"]
+mod optical_resample;
+#[cfg(feature = "wgpu-backend")]
+use optical_resample::OpticalResampling;
+
+#[cfg(feature = "wgpu-backend")]
 struct BlurJob {
+    resampling: Option<OpticalResampling>,
     _kernel_buf: AuditBuffer,
     _params_buf: AuditBuffer,
     bg_h: AuditBindGroup,
@@ -3496,6 +3505,7 @@ fn build_halation_state(
     buf_a: &AuditBuffer,
     buf_b: &AuditBuffer,
     backend: &WgpuBackend,
+    origin: Option<[u32; 2]>,
 ) -> HalationState {
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
@@ -3540,7 +3550,15 @@ fn build_halation_state(
             let blur_pipe_v = if full_support { physical_blur_pipe_v.as_ref().unwrap() } else { &blur_pipe_v };
             let sigma = sigma.max(0.01);
             let radius = if full_support { crate::back_reflection_fir_radius(sigma).expect("validated physical PSF") } else { fir_blur_radius(sigma) };
-            let kernel_f32 = physical_fir_kernel(sigma, radius);
+            let factor = if full_support && origin.is_some() {
+                crate::optical_blur_factor(sigma)
+            } else { 1 };
+            let resampling = origin.filter(|_| factor > 1).map(|origin|
+                OpticalResampling::new(backend, [width, height], origin, factor, channel, src, buf_a, out));
+            let radius = radius.div_ceil(factor);
+            let kernel_f32 = physical_fir_kernel(sigma / factor as f32, radius);
+            let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
+            let blur_src = if resampling.is_some() { out } else { src };
 
             let kernel_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("halation_blur_kernel_{label}")),
@@ -3576,7 +3594,7 @@ fn build_halation_state(
                     },
                     AuditBindGroupEntry {
                         binding: 1,
-                        resource: src.as_entire_binding(),
+                        resource: blur_src.as_entire_binding(),
                     },
                     AuditBindGroupEntry {
                         binding: 2,
@@ -3611,6 +3629,7 @@ fn build_halation_state(
                 ],
             });
             BlurJob {
+                resampling,
                 _kernel_buf: kernel_buf,
                 _params_buf: params_buf,
                 bg_h,
@@ -3952,6 +3971,7 @@ impl HalationState {
     fn encode_passes_batched(
         &self,
         encoder: &mut AuditCommandEncoder,
+        mid: &AuditBuffer,
         n_pixels: u32,
         workgroup_size: u32,
         wg_xy: (u32, u32),
@@ -3960,6 +3980,7 @@ impl HalationState {
     ) -> bool {
         let _ = (&self.buf_c, &self.buf_d); // owned, just keepalive
         let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob, physical: bool| {
+            let groups = job.reduce(enc, wg_xy);
             let h = if physical { self.physical_blur_pipe_h.as_ref().unwrap_or(&self.blur_pipe_h) } else { &self.blur_pipe_h };
             let v = if physical { self.physical_blur_pipe_v.as_ref().unwrap_or(&self.blur_pipe_v) } else { &self.blur_pipe_v };
             {
@@ -3969,7 +3990,7 @@ impl HalationState {
                 });
                 pass.set_pipeline(&h.pipeline);
                 pass.set_bind_group(0, &job.bg_h, &[]);
-                pass.dispatch_workgroups(wg_xy.0, wg_xy.1, 1);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3978,8 +3999,9 @@ impl HalationState {
                 });
                 pass.set_pipeline(&v.pipeline);
                 pass.set_bind_group(0, &job.bg_v, &[]);
-                pass.dispatch_workgroups(wg_xy.0, wg_xy.1, 1);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
+            job.expand(enc, wg_xy, n_pixels, mid, &self.buf_c);
         };
         let dispatch_linear = |enc: &mut AuditCommandEncoder, job: &DispatchJob| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -4286,6 +4308,7 @@ fn build_diffusion_state(
             ],
         });
         blur_jobs.push(BlurJob {
+            resampling: None,
             _kernel_buf: kernel_buf,
             _params_buf: bp,
             bg_h,
@@ -4769,6 +4792,7 @@ fn build_simple_blur_state(
     SimpleBlurState {
         _dst: dst,
         blur: BlurJob {
+            resampling: None,
             _kernel_buf: kernel_buf,
             _params_buf: params_buf,
             bg_h,
@@ -5220,6 +5244,7 @@ fn build_dir_state(
     buf_a: &AuditBuffer,
     buf_b: &AuditBuffer,
     backend: &WgpuBackend,
+    origin: Option<[u32; 2]>,
 ) -> DirState {
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
@@ -5334,7 +5359,13 @@ fn build_dir_state(
     let make_blur_job =
         |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str| -> BlurJob {
             let sigma = sigma.max(0.01);
-            let radius = fir_blur_radius(sigma);
+            let factor = if origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
+            let resampling = origin.filter(|_| factor > 1).map(|origin|
+                OpticalResampling::new(backend, [width, height], origin, factor, 3, src, buf_a, out));
+            let radius = fir_blur_radius(sigma).div_ceil(factor);
+            let sigma = sigma / factor as f32;
+            let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
+            let blur_src = if resampling.is_some() { out } else { src };
             let kernel_size = (2 * radius + 1) as usize;
             let sigma_f64 = sigma as f64;
             let two_sigma_sq = 2.0 * sigma_f64 * sigma_f64;
@@ -5381,7 +5412,7 @@ fn build_dir_state(
                     },
                     AuditBindGroupEntry {
                         binding: 1,
-                        resource: src.as_entire_binding(),
+                        resource: blur_src.as_entire_binding(),
                     },
                     AuditBindGroupEntry {
                         binding: 2,
@@ -5416,6 +5447,7 @@ fn build_dir_state(
                 ],
             });
             BlurJob {
+                resampling,
                 _kernel_buf: kernel_buf,
                 _params_buf: params_buf,
                 bg_h,
@@ -5647,6 +5679,7 @@ impl DirState {
     fn encode_passes_batched(
         &self,
         encoder: &mut AuditCommandEncoder,
+        mid: &AuditBuffer,
         n_pixels: u32,
         workgroup_size: u32,
         wg_xy: (u32, u32),
@@ -5663,6 +5696,7 @@ impl DirState {
         };
         let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob,
             finish_batch: &mut dyn FnMut(&mut AuditCommandEncoder) -> bool| -> bool {
+            let groups = job.reduce(enc, wg_xy);
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("dir_blur_h"),
@@ -5670,7 +5704,7 @@ impl DirState {
                 });
                 pass.set_pipeline(&self.blur_pipe_h.pipeline);
                 pass.set_bind_group(0, &job.bg_h, &[]);
-                pass.dispatch_workgroups(wg_xy.0, wg_xy.1, 1);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
             // Full-resolution DIR can exceed the map deadline when both
             // FIR axes share a batch. Preserve the intermediate on GPU and
@@ -5683,8 +5717,9 @@ impl DirState {
                 });
                 pass.set_pipeline(&self.blur_pipe_v.pipeline);
                 pass.set_bind_group(0, &job.bg_v, &[]);
-                pass.dispatch_workgroups(wg_xy.0, wg_xy.1, 1);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
+            job.expand(enc, wg_xy, n_pixels, mid, &self._buf_gaussian);
             true
         };
 
@@ -5855,6 +5890,7 @@ fn build_unsharp_state(
         ],
     });
     let blur = BlurJob {
+        resampling: None,
         _kernel_buf: kernel_buf,
         _params_buf: params_buf,
         bg_h,
@@ -6191,6 +6227,7 @@ fn build_noise_state(
             ],
         });
         Some(BlurJob {
+            resampling: None,
             _kernel_buf: kernel_buf,
             _params_buf: params_buf,
             bg_h,
@@ -6551,7 +6588,7 @@ fn build_grain_state(
             monochrome: u32,
             n_points: u32,
             sign: f32,
-            _pad0: f32,
+            fast_sampling: u32,
             _pad1: f32,
             _pad2: f32,
             density_min: [f32; 4],
@@ -6569,7 +6606,7 @@ fn build_grain_state(
             monochrome: gp.monochrome as u32,
             n_points: sl.n_points,
             sign: sl.sign,
-            _pad0: 0.0,
+            fast_sampling: u32::from(gp.fast_sublayer_sampling),
             _pad1: 0.0,
             _pad2: 0.0,
             density_min: [gp.density_min[0], gp.density_min[1], gp.density_min[2], 0.0],
@@ -6817,6 +6854,7 @@ fn build_grain_state(
             ],
         });
         Some(BlurJob {
+            resampling: None,
             _kernel_buf: kernel_buf,
             _params_buf: params_buf,
             bg_h,
@@ -6947,7 +6985,8 @@ mod resident_dispatch_tests {
         const MATRIX:[[f64;3];3]=[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
         crate::FilmChainParams {
             neutral_media:None,
-            start_at:crate::ChainStart::Rgb,stage_batched:true,image:crate::ChainImage::F32(data,w,h),
+            start_at:crate::ChainStart::Rgb,multiscale_origin: None,
+            stage_batched:true,image:crate::ChainImage::F32(data,w,h),
             front:crate::FrontPass::Mallett2019{matrix:MATRIX},
             film_log_exposure:&AXIS,film_density_curves_normalized:&CURVES,film_gamma:1.,
             film_channel_density:&SPECTRAL,film_base_density:&BASE,print_illuminant:&LIGHT,
@@ -6962,7 +7001,7 @@ mod resident_dispatch_tests {
             dir_couplers:Some(crate::DirCouplersGpuParams{couplers_matrix_scaled:[[0.01;3];3],
                 density_max:[2.2;3],is_positive:false,diffusion_size_px:0.8,diffusion_tail_px:1.3,
                 diffusion_tail_weight:0.2,density_curves_0:&CURVES,log_exposure:&AXIS,gamma_factor:1.}),
-            grain:Some(crate::GrainGpuParams{density_min:[0.;3],density_max:[2.2;3],
+            grain:Some(crate::GrainGpuParams{fast_sublayer_sampling:false,density_min:[0.;3],density_max:[2.2;3],
                 n_particles_per_pixel:[128.;3],grain_uniformity:[0.8;3],n_sub_layers:1,
                 base_seed:42,grain_blur:0.65,microstructure:None,monochrome:false,
                 pixel_offset:0,full_width:w,sublayers:None}),

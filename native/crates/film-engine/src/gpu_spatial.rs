@@ -107,13 +107,141 @@ pub fn pass(input:&Path,output:&Path,width:u32,height:u32,radius:u32,axis:Axis,m
 #[derive(Clone,Copy,Debug,Default)]
 pub struct PhysicalMetrics {pub bytes_read:u64,pub bytes_written:u64,pub directional_tiles:u64,pub expanded_pixels:u64}
 
+#[derive(Clone, Copy)]
+pub(crate) struct PhysicalBlurPlan {
+    pub width: u32,
+    pub height: u32,
+    pub radius: u32,
+    pub sigma: f32,
+    factor: u32,
+}
+
+impl PhysicalBlurPlan {
+    pub(crate) fn new(width: u32, height: u32, sigma: f32, multiscale: bool) -> Option<Self> {
+        let radius = spektrafilm_gpu::back_reflection_fir_radius(sigma)?;
+        let factor = if multiscale { spektrafilm_gpu::optical_blur_factor(sigma) } else { 1 };
+        Some(Self {
+            width: width.div_ceil(factor),
+            height: height.div_ceil(factor),
+            radius: radius.div_ceil(factor),
+            sigma: sigma / factor as f32,
+            factor,
+        })
+    }
+}
+
+/// Area-average a scalar plane in bounded batches of at most four rows.
+fn reduce_plane(
+    input: &Path, output: &Path, width: u32, height: u32, plan: PhysicalBlurPlan,
+    check: &mut impl FnMut() -> bool, metrics: &mut PhysicalMetrics,
+) -> io::Result<()> {
+    let mut input = File::open(input)?;
+    let mut output = OpenOptions::new().create_new(true).write(true).open(output)?;
+    let row_bytes = width as usize * 4;
+    let mut source = vec![0u8; row_bytes * plan.factor as usize];
+    let mut reduced = vec![0u8; plan.width as usize * 4];
+    for y0 in (0..height).step_by(plan.factor as usize) {
+        cancelled(check)?;
+        let rows = plan.factor.min(height - y0);
+        let read_bytes = row_bytes * rows as usize;
+        input.read_exact(&mut source[..read_bytes])?;
+        for (i, dest) in reduced.chunks_exact_mut(4).enumerate() {
+            let x0 = i * plan.factor as usize;
+            let cols = (plan.factor as usize).min(width as usize - x0);
+            let mut sum = 0.0f32;
+            for row in source[..read_bytes].chunks_exact(row_bytes) {
+                for value in row[x0 * 4..(x0 + cols) * 4].chunks_exact(4) {
+                    sum += f32::from_le_bytes(value.try_into().unwrap());
+                }
+            }
+            dest.copy_from_slice(&(sum * (1.0 / (rows as usize * cols) as f32)).to_le_bytes());
+        }
+        output.write_all(&reduced)?;
+        metrics.bytes_read += read_bytes as u64;
+        metrics.bytes_written += reduced.len() as u64;
+    }
+    output.flush()
+}
+
+fn sample_axis(px: u32, length: u32, factor: u32) -> (usize, usize, f32) {
+    let position = ((px as f32 + 0.5) / factor as f32 - 0.5).clamp(0., (length - 1) as f32);
+    let first = position as usize;
+    (first, (first + 1).min(length as usize - 1), position - first as f32)
+}
+
+struct SampleRow {
+    index: Option<usize>,
+    bytes: Vec<u8>,
+}
+
+impl SampleRow {
+    fn new(width: u32) -> Self {
+        Self { index: None, bytes: vec![0; width as usize * 4] }
+    }
+
+    fn load(&mut self, file: &mut File, index: usize) -> io::Result<u64> {
+        if self.index == Some(index) {
+            return Ok(0);
+        }
+        file.seek(SeekFrom::Start((index * self.bytes.len()) as u64))?;
+        file.read_exact(&mut self.bytes)?;
+        self.index = Some(index);
+        Ok(self.bytes.len() as u64)
+    }
+
+    fn get(&self, index: usize) -> f32 {
+        let start = index * 4;
+        f32::from_le_bytes(self.bytes[start..start + 4].try_into().unwrap())
+    }
+}
+
+/// Interpolate the completed small plane into the signed full-size sum.
+/// Retain two small rows and one destination row, even for very large images.
+fn accumulate_reduced(
+    term: &mut File, accumulator: &mut File, width: u32, height: u32,
+    plan: PhysicalBlurPlan, weight: f32, check: &mut impl FnMut() -> bool,
+    metrics: &mut PhysicalMetrics,
+) -> io::Result<()> {
+    let mut current = SampleRow::new(plan.width);
+    let mut next = SampleRow::new(plan.width);
+    let columns: Vec<_> = (0..width).map(|x| sample_axis(x, plan.width, plan.factor)).collect();
+    let mut row = vec![0u8; width as usize * 4];
+    for y in 0..height {
+        cancelled(check)?;
+        let (top, bottom, wy) = sample_axis(y, plan.height, plan.factor);
+        if current.index != Some(top) && next.index == Some(top) {
+            std::mem::swap(&mut current, &mut next);
+        }
+        metrics.bytes_read += current.load(term, top)?;
+        metrics.bytes_read += next.load(term, bottom)?;
+        let offset = u64::from(y) * row.len() as u64;
+        accumulator.seek(SeekFrom::Start(offset))?;
+        accumulator.read_exact(&mut row)?;
+        for (dest, &(left, right, wx)) in row.chunks_exact_mut(4).zip(&columns) {
+            let upper = current.get(left) * (1.0 - wx) + current.get(right) * wx;
+            let lower = next.get(left) * (1.0 - wx) + next.get(right) * wx;
+            let value = upper * (1.0 - wy) + lower * wy;
+            let sum = f32::from_le_bytes(dest.try_into().unwrap()) + weight * value;
+            if !sum.is_finite() {
+                return Err(invalid("Nonfinite physical accumulator"));
+            }
+            dest.copy_from_slice(&sum.to_le_bytes());
+        }
+        accumulator.seek(SeekFrom::Start(offset))?;
+        accumulator.write_all(&row)?;
+        metrics.bytes_read += row.len() as u64;
+        metrics.bytes_written += row.len() as u64;
+    }
+    Ok(())
+}
+
 /// Assemble the four signed physical PSF components, preserving per-channel
 /// component order, final-only clamp, and optional normalization. All images
 /// remain disk-backed; each channel reuses three scalar scratch planes.
 /// This routine does not perform the front/scatter or log operations.
 pub fn physical(input:&Path,output:&Path,width:u32,height:u32,
  components:&[spektrafilm_gpu::HalationComponentGpu;4],scale:[f32;3],renormalize:bool,
- max_pixels:u64,check:&mut impl FnMut()->bool,
+ max_pixels:u64,multiscale:bool,check:&mut impl FnMut()->bool,
  blur:&mut impl FnMut(&[f32],u32,u32,f32,Axis,u32,u32)->io::Result<Vec<f32>>)->io::Result<PhysicalMetrics> {
  let mut metrics=PhysicalMetrics::default();
  use std::sync::atomic::{AtomicU64,Ordering};static NEXT:AtomicU64=AtomicU64::new(0);
@@ -127,7 +255,7 @@ pub fn physical(input:&Path,output:&Path,width:u32,height:u32,
  // Output opens only once, so errors cannot delete another writer's artifact.
  let mut dst=OpenOptions::new().create_new(true).read(true).write(true).open(output)?;
  let mut owner=OwnedOutput(output.to_owned(),false);dst.set_len(count*12)?;
- let plane=root.join("source");let mid=root.join("horizontal");let term=root.join("vertical");let acc=root.join("accumulator");
+ let plane=root.join("source");let mid=root.join("horizontal");let term=root.join("vertical");let reduced=root.join("reduced");let acc=root.join("accumulator");
  // Keep row conversion memory explicitly bounded and independent of megapixels.
  const CHUNK:usize=4096;
  let mut rgb=vec![0u8;CHUNK*12];let mut scalar=vec![0u8;CHUNK*4];let mut accum=vec![0u8;CHUNK*4];
@@ -140,13 +268,34 @@ pub fn physical(input:&Path,output:&Path,width:u32,height:u32,
    plane_file.write_all(&scalar[..n*4])?;metrics.bytes_read+=n as u64*12;metrics.bytes_written+=n as u64*4;pos+=n as u64;
   }drop(plane_file);
   for (component_index,component) in components.iter().enumerate() {
-   let sigma=component.sigma_px[channel];let weight=component.weight[channel];
+   let weight=component.weight[channel];
    if !weight.is_finite(){return Err(invalid("Nonfinite physical component"));}
-   let radius=spektrafilm_gpu::back_reflection_fir_radius(sigma).ok_or_else(||invalid("Invalid physical sigma"))?;
-   for (from,to,axis) in [(&plane,&mid,Axis::Horizontal),(&mid,&term,Axis::Vertical)] {
-    let p=pass(from,to,width,height,radius,axis,directional_pixel_cap(radius,max_pixels),check,&mut|v,w,h,a|blur(v,w,h,sigma,a,component_index as u32,channel as u32))?;
-    metrics.bytes_read+=p.expanded_pixels*4;metrics.bytes_written+=count*4;
-    metrics.directional_tiles+=p.tiles;metrics.expanded_pixels+=p.expanded_pixels;
+   let resolution = PhysicalBlurPlan::new(width, height, component.sigma_px[channel], multiscale)
+       .ok_or_else(|| invalid("Invalid physical sigma"))?;
+   let source = if resolution.factor > 1 {
+       reduce_plane(&plane, &reduced, width, height, resolution, check, &mut metrics)?;
+       &reduced
+   } else {
+       &plane
+   };
+   for (from, to, axis) in [(source, &mid, Axis::Horizontal), (&mid, &term, Axis::Vertical)] {
+       let p = pass(from, to, resolution.width, resolution.height, resolution.radius, axis,
+           directional_pixel_cap(resolution.radius, max_pixels), check,
+           &mut |v, w, h, a| blur(v, w, h, resolution.sigma, a, component_index as u32, channel as u32))?;
+       metrics.bytes_read += p.expanded_pixels * 4;
+       metrics.bytes_written += u64::from(resolution.width) * u64::from(resolution.height) * 4;
+       metrics.directional_tiles += p.tiles;
+       metrics.expanded_pixels += p.expanded_pixels;
+   }
+   if resolution.factor > 1 {
+       let mut blurred = File::open(&term)?;
+       accumulate_reduced(&mut blurred, &mut accumulator, width, height, resolution,
+           weight, check, &mut metrics)?;
+       drop(blurred);
+       std::fs::remove_file(&reduced)?;
+       std::fs::remove_file(&mid)?;
+       std::fs::remove_file(&term)?;
+       continue;
    }
    let mut component_file=File::open(&term)?;accumulator.seek(SeekFrom::Start(0))?;let mut pos=0;
    while pos<count {cancelled(check)?;let n=(count-pos).min(CHUNK as u64)as usize;component_file.read_exact(&mut scalar[..n*4])?;accumulator.read_exact(&mut accum[..n*4])?;
@@ -174,20 +323,60 @@ pub fn physical(input:&Path,output:&Path,width:u32,height:u32,
 
 #[cfg(test)]mod physical_tests{
  use super::*;
+
+ #[test]
+ fn reduced_physical_blur_preserves_partial_cells_and_signed_weights() {
+     let root = std::env::temp_dir().join(format!("filmroom-multiscale-{}", std::process::id()));
+     std::fs::create_dir(&root).unwrap();
+     struct RemoveDirectory(PathBuf);
+     impl Drop for RemoveDirectory {
+         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+     }
+     let _cleanup = RemoveDirectory(root.clone());
+     let (w, h) = (27u32, 15u32);
+     let input = root.join("input");
+     let output = root.join("output");
+     let mut data = vec![0.0f32; (w * h * 3) as usize];
+     for pixel in data.chunks_exact_mut(3) { pixel[0] = 0.25; }
+     data[((h - 1) * w * 3 + (w - 1) * 3 + 1) as usize] = 1.0;
+     std::fs::write(&input, data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+     let components = [1.0, -0.5, 0.75, -0.25].map(|weight| spektrafilm_gpu::HalationComponentGpu {
+         weight: [weight; 3],
+         sigma_px: [24., 12., 24.],
+     });
+     let metrics = physical(
+         &input, &output, w, h, &components, [1.; 3], true, 100, true, &mut || false,
+         &mut |values, width, height, sigma, _, _, channel| {
+             assert_eq!(sigma, 6.0);
+             let limit = if channel == 1 { (14, 8) } else { (7, 4) };
+             assert!(width <= limit.0 && height <= limit.1);
+             Ok(values.to_vec())
+         },
+     ).unwrap();
+     let bytes = std::fs::read(&output).unwrap();
+     let pixels = bytes.chunks_exact(4).map(|rgb| f32::from_le_bytes(rgb.try_into().unwrap())).collect::<Vec<_>>();
+     for rgb in pixels.chunks_exact(3) {
+         assert_eq!((rgb[0], rgb[2]), (0.25, 0.0));
+     }
+     let last = pixels.len() - 2;
+     assert_eq!(pixels[last], 0.78125); // Single-pixel corner cell × 0.75 on both axes, blended with the source.
+     assert_eq!(metrics.expanded_pixels, 8 * (7 * 4 + 14 * 8 + 7 * 4));
+ }
+
  #[test]fn signed_components_accumulate_before_clamp_and_renormalize(){
   let root=std::env::temp_dir().join(format!("gpu-physical-test-{}",std::process::id()));std::fs::create_dir_all(&root).unwrap();
   let input=root.join("input");let output=root.join("output");let values:Vec<f32>=(0..7*9*3).map(|i|i as f32*0.01).collect();
   std::fs::write(&input,values.iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
   let components=[1.,-2.,3.,-1.].map(|weight|spektrafilm_gpu::HalationComponentGpu{weight:[weight;3],sigma_px:[1.;3]});
-  let metrics=physical(&input,&output,7,9,&components,[0.2,0.3,0.4],true,25,&mut||false,&mut|v,_,_,_,_,_,_|Ok(v.to_vec())).unwrap();
+  let metrics=physical(&input,&output,7,9,&components,[0.2,0.3,0.4],true,25,false,&mut||false,&mut|v,_,_,_,_,_,_|Ok(v.to_vec())).unwrap();
   assert_eq!(metrics.bytes_read,7*9*276);assert_eq!(metrics.bytes_written,7*9*192);assert_eq!(metrics.expanded_pixels,7*9*24);
   let bytes=std::fs::read(&output).unwrap();for (i,b) in bytes.chunks_exact(4).enumerate(){let got=f32::from_le_bytes(b.try_into().unwrap());assert!((got-values[i]).abs()<1e-6,"{i}: {got} != {}",values[i]);}
   assert_eq!(std::fs::read_dir(&root).unwrap().count(),2);
   let failing=root.join("failing");let mut calls=0;
-  let result=physical(&input,&failing,7,9,&components,[0.2,0.3,0.4],true,25,&mut||false,
+  let result=physical(&input,&failing,7,9,&components,[0.2,0.3,0.4],true,25,false,&mut||false,
     &mut|v,_,_,_,_,_,_|{calls+=1;if calls>2{Err(invalid("injected backend failure"))}else{Ok(v.to_vec())}});
   assert!(result.is_err());assert!(!failing.exists());assert_eq!(std::fs::read_dir(&root).unwrap().count(),2);
-  assert!(physical(&input,&output,7,9,&components,[0.2,0.3,0.4],true,25,&mut||false,&mut|v,_,_,_,_,_,_|Ok(v.to_vec())).is_err());
+  assert!(physical(&input,&output,7,9,&components,[0.2,0.3,0.4],true,25,false,&mut||false,&mut|v,_,_,_,_,_,_|Ok(v.to_vec())).is_err());
   assert_eq!(std::fs::read(&output).unwrap(),bytes);assert_eq!(std::fs::read_dir(&root).unwrap().count(),2);
   std::fs::remove_dir_all(root).unwrap();
  }

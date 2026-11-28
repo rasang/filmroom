@@ -1,0 +1,5 @@
+<resources>
+    <string name="gpu_render_reference">原算法</string>
+    <string name="gpu_render_optimized">多尺度优化</string>
+    <string name="gpu_render_fast">多尺度 + 快速颗粒</string>
+</resources>

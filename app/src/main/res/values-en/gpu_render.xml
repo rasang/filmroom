@@ -1,0 +1,5 @@
+<resources>
+    <string name="gpu_render_reference">Reference</string>
+    <string name="gpu_render_optimized">Multiscale</string>
+    <string name="gpu_render_fast">Multiscale + fast grain</string>
+</resources>

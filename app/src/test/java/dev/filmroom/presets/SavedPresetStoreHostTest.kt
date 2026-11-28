@@ -7,6 +7,7 @@ import dev.filmroom.model.CompositionTransform
 import dev.filmroom.model.CropMode
 import dev.filmroom.model.CropSettings
 import dev.filmroom.model.EditorState
+import dev.filmroom.model.GpuRenderMode
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -106,6 +107,7 @@ class SavedPresetStoreHostTest {
         grainUniformity = .85f,
         outputRoute = "direct",
         useGpu = false,
+        gpuRenderMode = GpuRenderMode.OPTIMIZED,
         outputColorSpace = "Display P3",
         outputGamut = false,
         printExposureEv = .6f,
@@ -165,13 +167,13 @@ class SavedPresetStoreHostTest {
         profileCorrections = false,
     )
 
-    @Test fun all90NonDefaultFieldsAndNestedPresentationRoundTripExactly() {
+    @Test fun allNonDefaultFieldsAndNestedPresentationRoundTripExactly() {
         val input = fullState()
         val defaults = EditorState()
         val fields = EditorState::class.java.declaredFields.filter {
             !Modifier.isStatic(it.modifiers) && !it.isSynthetic
         }
-        assertEquals("Update this fixture when the editor gains a parameter", 91, fields.size)
+        assertEquals("Update this fixture when the editor gains a parameter", 92, fields.size)
         fields.forEach { field ->
             field.isAccessible = true
             assertNotEquals("Fixture must exercise ${field.name}", field.get(defaults), field.get(input))

@@ -2306,6 +2306,7 @@ impl ComputeBackend for CudaBackend {
         // decline so the caller falls back instead of silently running the
         // wrong chain.
         if params.start_at != crate::ChainStart::Rgb || params.stop_after != crate::ChainStop::Full
+            || params.multiscale_origin.is_some()
             || params.diffusion_scattered.is_some()
             || params.enlarger_scattered.is_some()
             || params.glare.as_ref().is_some_and(|g| g.pixel_offset != 0 || g.full_width != params.image.width())

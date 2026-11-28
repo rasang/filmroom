@@ -735,6 +735,22 @@ impl Default for SettingsParams {
     }
 }
 
+/// GPU algorithms chosen independently from the device admission rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuRenderMode {
+    #[default]
+    Reference,
+    Optimized,
+    Fast,
+}
+
+impl GpuRenderMode {
+    pub fn is_reference(&self) -> bool {
+        *self == Self::Reference
+    }
+}
+
 /// Top-level runtime parameters. Combines all sub-parameter groups.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeParams {
@@ -752,6 +768,8 @@ pub struct RuntimeParams {
     pub io: IoParams,
     #[serde(default)]
     pub settings: SettingsParams,
+    #[serde(default, skip_serializing_if = "GpuRenderMode::is_reference")]
+    pub gpu_render_mode: GpuRenderMode,
 }
 
 impl Default for RuntimeParams {
@@ -764,6 +782,7 @@ impl Default for RuntimeParams {
             print_render: PrintRenderingParams::default(),
             io: IoParams::default(),
             settings: SettingsParams::default(),
+            gpu_render_mode: GpuRenderMode::default(),
         }
     }
 }

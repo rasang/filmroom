@@ -1,0 +1,93 @@
+use super::{AuditBindGroupDescriptor, AuditBindGroupEntry, AuditBuffer, AuditCommandEncoder,
+    BlurJob, CensusDeviceExt, AuditDeviceExt, DispatchJob, WgpuBackend};
+
+pub(super) struct OpticalResampling {
+    reduce: DispatchJob,
+    expand: DispatchJob,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+impl OpticalResampling {
+    pub(super) fn new(
+        backend: &WgpuBackend, size: [u32; 2], origin: [u32; 2], factor: u32,
+        channel: u32, source: &AuditBuffer, mid: &AuditBuffer, out: &AuditBuffer,
+    ) -> Self {
+        let [width, height] = size;
+        let [phase_x, phase_y] = origin.map(|value| value % factor);
+        let small_width = (width + phase_x).div_ceil(factor);
+        let small_height = (height + phase_y).div_ceil(factor);
+        let pipeline = backend.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/optical_resample.wgsl"),
+            &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ],
+        );
+        let job = |expand, input: &AuditBuffer, output: &AuditBuffer| {
+            let params = [
+                width, height, small_width, small_height, phase_x, phase_y,
+                factor, channel, expand, 0, 0, 0,
+            ];
+            let uniform = backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("optical_resampling_params"),
+                contents: bytemuck::cast_slice(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = backend.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label: Some("optical_resampling"),
+                layout: &pipeline.layout,
+                entries: &[
+                    AuditBindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    AuditBindGroupEntry { binding: 1, resource: input.as_entire_binding() },
+                    AuditBindGroupEntry { binding: 2, resource: output.as_entire_binding() },
+                ],
+            });
+            DispatchJob { _params_buf: uniform, pipeline: pipeline.clone(), bg }
+        };
+        // Downsample and both FIR axes reuse the start of the two full-size
+        // scratch buffers. Reconstruct into mid and copy out before accumulation.
+        Self {
+            reduce: job(0, source, out),
+            expand: job(1, out, mid),
+            width: small_width,
+            height: small_height,
+        }
+    }
+}
+
+fn encode(encoder: &mut AuditCommandEncoder, job: &DispatchJob, groups: (u32, u32)) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("optical_resampling"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(&job.pipeline.pipeline);
+    pass.set_bind_group(0, &job.bg, &[]);
+    pass.dispatch_workgroups(groups.0, groups.1, 1);
+}
+
+impl BlurJob {
+    pub(super) fn reduce(
+        &self, encoder: &mut AuditCommandEncoder, full_groups: (u32, u32),
+    ) -> (u32, u32) {
+        match &self.resampling {
+            None => full_groups,
+            Some(r) => {
+                let groups = (r.width.div_ceil(16), r.height.div_ceil(16));
+                encode(encoder, &r.reduce, groups);
+                groups
+            }
+        }
+    }
+
+    pub(super) fn expand(
+        &self, encoder: &mut AuditCommandEncoder, full_groups: (u32, u32),
+        n_pixels: u32, mid: &AuditBuffer, out: &AuditBuffer,
+    ) {
+        if let Some(r) = &self.resampling {
+            encode(encoder, &r.expand, full_groups);
+            encoder.copy_buffer_to_buffer(mid, 0, out, 0, u64::from(n_pixels) * 12);
+        }
+    }
+}

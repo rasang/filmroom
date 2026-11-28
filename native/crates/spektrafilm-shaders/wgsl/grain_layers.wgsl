@@ -19,7 +19,7 @@ struct Params {
     n_points: u32,
     // +1.0 for negative film, -1.0 for positive (reversal) film.
     sign: f32,
-    _pad0: f32,
+    fast_sampling: u32,
     _pad1: f32,
     _pad2: f32,
     density_min: vec4<f32>,            // .xyz used
@@ -112,6 +112,28 @@ fn poisson_sample(state: ptr<function, u32>, lam: f32) -> u32 {
     return u32(max(0.0, round(lam + sqrt(lam) * z)));
 }
 
+// Poisson thinning collapses the two draws to one. For low counts use one
+// uniform with a short inverse-CDF walk. Large counts use the existing normal
+// approximation. This mode changes the draw sequence for a given seed.
+fn poisson_single(state: ptr<function, u32>, lam: f32) -> u32 {
+    if lam >= 30.0 {
+        return poisson_sample(state, lam);
+    }
+    var remaining = next_unit(state);
+    var mass = exp(-lam);
+    var count = 0u;
+    while remaining > mass && count < 100u {
+        remaining -= mass;
+        count += 1u;
+        mass *= lam / f32(count);
+    }
+    if count == 100u {
+        // A rounded cumulative probability can miss the final interval.
+        return poisson_mult(state, lam);
+    }
+    return count;
+}
+
 // Exact Binomial(n, p) for small n·p via inverse-CDF inversion — the same
 // algorithm numpy's `rk_binomial_inversion` uses. Only invoked when
 // n·min(p,1−p) ≤ 30, so the PMF walk is short and `qn = (1−p)^n` stays
@@ -175,17 +197,22 @@ fn binomial_sample(state: ptr<function, u32>, n: u32, p: f32) -> u32 {
     return binomial_normal(state, n, p);
 }
 
-// Interpolate `layers[:, sl, ch]` over `axis[:, ch]` at `q`, matching the CPU
-// `partition_point` + linear-lerp exactly (clamped at both ends).
-fn interp_layer(q: f32, ch: u32, sl: u32) -> f32 {
+struct LayerInterval {
+    lo: u32,
+    hi: u32,
+    fraction: f32,
+}
+
+// All three layers of a channel share one density axis.
+fn layer_interval(q: f32, ch: u32) -> LayerInterval {
     let np = params.n_points;
     let a_first = axis[0u][ch];
     let a_last = axis[np - 1u][ch];
     if q <= a_first {
-        return layers[sl][ch];
+        return LayerInterval(0u, 0u, 0.0);
     }
     if q >= a_last {
-        return layers[(np - 1u) * 3u + sl][ch];
+        return LayerInterval(np - 1u, np - 1u, 0.0);
     }
     // hi = partition_point(axis <= q), clamped to np-1; lo = hi-1.
     var lo = 0u;
@@ -207,9 +234,16 @@ fn interp_layer(q: f32, ch: u32, sl: u32) -> f32 {
     if dx != 0.0 {
         t = (q - ax_lo) / dx;
     }
-    let v_lo = layers[l * 3u + sl][ch];
-    let v_hi = layers[h * 3u + sl][ch];
-    return v_lo + t * (v_hi - v_lo);
+    return LayerInterval(l, h, t);
+}
+
+fn interp_layer(interval: LayerInterval, ch: u32, sl: u32) -> f32 {
+    let v_lo = layers[interval.lo * 3u + sl][ch];
+    if interval.lo == interval.hi {
+        return v_lo;
+    }
+    let v_hi = layers[interval.hi * 3u + sl][ch];
+    return v_lo + interval.fraction * (v_hi - v_lo);
 }
 
 @compute @workgroup_size(256)
@@ -225,7 +259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let seed_idx = params.pixel_offset + (idx / params.tile_width) * params.full_width + idx % params.tile_width;
     for (var ch = 0u; ch < 3u; ch = ch + 1u) {
         let d_in = density_cmy[base + ch];
-        let q = params.sign * d_in;
+        let interval = layer_interval(params.sign * d_in, ch);
         let gu = params.grain_uniformity[ch];
         var sum = 0.0;
         for (var sl = 0u; sl < 3u; sl = sl + 1u) {
@@ -234,7 +268,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let od_particle = sp.y;
             let particles = sp.z;
             let dmin_sl = sp.w;
-            let value = interp_layer(q, ch, sl) + dmin_sl;
+            let value = interp_layer(interval, ch, sl) + dmin_sl;
             let p = clamp(value / dmax, 1e-6, 1.0 - 1e-6);
             let saturation = 1.0 - p * gu * (1.0 - 1e-6);
             let lambda = particles / saturation;
@@ -244,8 +278,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let layer_seed = seed_ch + sl * 10u + params.base_seed;
             var rng = splitmix32(layer_seed) ^ splitmix32(seed_idx);
-            let n_seeds = poisson_sample(&rng, lambda);
-            let developed = binomial_sample(&rng, n_seeds, p);
+            var developed: u32;
+            if params.fast_sampling == 1u {
+                developed = poisson_single(&rng, lambda * p);
+            } else {
+                let n_seeds = poisson_sample(&rng, lambda);
+                developed = binomial_sample(&rng, n_seeds, p);
+            }
             sum = sum + f32(developed) * od_particle * saturation;
         }
         density_cmy[base + ch] = sum - params.density_min[ch];

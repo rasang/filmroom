@@ -2,6 +2,16 @@ package dev.filmroom.model
 
 import org.json.JSONObject
 
+enum class GpuRenderMode(val wireValue: String) {
+    REFERENCE("reference"),
+    OPTIMIZED("optimized"),
+    FAST("fast");
+
+    companion object {
+        fun fromWire(value: String) = entries.firstOrNull { it.wireValue == value } ?: REFERENCE
+    }
+}
+
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
     val filmStock: String = "kodak_portra_400",
@@ -42,6 +52,7 @@ data class EditorState(
     val grainUniformity: Float = 1f,
     val outputRoute: String = "print",
     val useGpu: Boolean = true,
+    val gpuRenderMode: GpuRenderMode = GpuRenderMode.REFERENCE,
     val outputColorSpace: String = "sRGB",
     val outputGamut: Boolean = true,
     val printExposureEv: Float = 0f,
@@ -165,7 +176,7 @@ data class EditorState(
     fun processingDefaults(defaultPaper:String,defaultRoute:String)=EditorState(
         filmStock=filmStock,paperStock=defaultPaper,outputRoute=defaultRoute,filmFormatMm=if(filmStock=="kodak_trix")8f else 35f,
         imprint=imprint,filmBorder=filmBorder,filmBorderStage=filmBorderStage,mediumFormat=mediumFormat,mediumPortrait=mediumPortrait,negativeWhiteHoles=negativeWhiteHoles,composition=composition,crop=crop,
-        useGpu=useGpu,outputColorSpace=outputColorSpace,outputGamut=outputGamut,
+        useGpu=useGpu,gpuRenderMode=gpuRenderMode,outputColorSpace=outputColorSpace,outputGamut=outputGamut,
     )
     /** Only the active editor session is upgraded. Saved recipes and frozen queues use fromJson unchanged. */
     fun forLiveSessionRestore():EditorState = when {
@@ -236,6 +247,7 @@ data class EditorState(
         put("grainUniformity", grainUniformity)
         put("outputRoute", outputRoute)
         put("useGpu", useGpu)
+        if (gpuRenderMode != GpuRenderMode.REFERENCE) put("gpuRenderMode", gpuRenderMode.wireValue)
         put("outputColorSpace", outputColorSpace)
         put("outputGamut", outputGamut)
         put("printExposureEv", printExposureEv)
@@ -335,6 +347,7 @@ data class EditorState(
                 grainUniformity=j.optDouble("grainUniformity",1.0).toFloat(),
                 outputRoute=if(storedKind==dev.filmroom.border.FrameAppearanceContext.FilmKind.REVERSAL)"direct" else storedRoute,
                 useGpu=j.optBoolean("useGpu",true),
+                gpuRenderMode=GpuRenderMode.fromWire(j.optString("gpuRenderMode")),
                 outputColorSpace=j.optString("outputColorSpace","sRGB"),
                 outputGamut=j.optBoolean("outputGamut",true),
                 printExposureEv=j.optDouble("printExposureEv",0.0).toFloat(),

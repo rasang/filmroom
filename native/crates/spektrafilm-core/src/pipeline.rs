@@ -1523,8 +1523,8 @@ impl Pipeline {
             stages::filming::pixel_size_um(self.params.camera.film_format_mm, width, height)
         });
         let cam_plan = if cam_active {
-            spektrafilm_model::diffusion::diffusion_gpu_plan(
-                &self.params.camera.diffusion_filter.to_model(),
+            self.gpu_diffusion_plan(
+                &self.params.camera.diffusion_filter,
                 pitch_um as f64,
                 width,
                 height,
@@ -1533,8 +1533,8 @@ impl Pipeline {
             None
         };
         let enl_plan = if enl_active {
-            spektrafilm_model::diffusion::diffusion_gpu_plan(
-                &self.params.enlarger.diffusion_filter.to_model(),
+            self.gpu_diffusion_plan(
+                &self.params.enlarger.diffusion_filter,
                 pitch_um as f64,
                 width,
                 height,
@@ -1759,6 +1759,7 @@ impl Pipeline {
         film_log_exact_key(serde_json::json!({
             "version": 1, "data": scientific_data_revision, "front": front,
             "camera": camera,
+            "multiscaleOptics": !self.params.gpu_render_mode.is_reference(),
             "pitch": self.params.camera.pixel_size_um_override.into_iter().collect::<Vec<_>>(),
             "meteredEv": self.params.camera.preview_metered_ev.into_iter().collect::<Vec<_>>(),
             "halation": self.params.film_render.halation,
@@ -2068,14 +2069,24 @@ impl Pipeline {
         Some(())
     }
 
+    fn gpu_diffusion_plan(
+        &self, filter: &crate::params::DiffusionFilterParams, pitch: f64, width: u32, height: u32,
+    ) -> Option<spektrafilm_gpu::DiffusionGpuPlan> {
+        let filter = filter.to_model();
+        let mut plan = spektrafilm_model::diffusion::diffusion_gpu_plan(&filter, pitch, width, height)?;
+        if !self.params.gpu_render_mode.is_reference() {
+            spektrafilm_model::diffusion::compact_black_pro_mist(&filter, &mut plan);
+        }
+        Some(plan)
+    }
+
     /// Global geometry plans, shared by bounded prepass and memory admission.
     pub fn gpu_diffusion_plans(&self, width: u32, height: u32)
         -> (Option<spektrafilm_gpu::DiffusionGpuPlan>, Option<spektrafilm_gpu::DiffusionGpuPlan>) {
         if width == 0 || height == 0 { return (None, None); }
         let pitch = self.full_image_pitch(width, height);
         let plan = |active, filter: &crate::params::DiffusionFilterParams| {
-            if active { spektrafilm_model::diffusion::diffusion_gpu_plan(
-                &filter.to_model(), pitch as f64, width, height) } else { None }
+            if active { self.gpu_diffusion_plan(filter, pitch as f64, width, height) } else { None }
         };
         (plan(self.params.camera.diffusion_filter.active, &self.params.camera.diffusion_filter),
          plan(!self.params.io.scan_film && self.params.enlarger.diffusion_filter.active, &self.params.enlarger.diffusion_filter))
@@ -2197,7 +2208,7 @@ impl Pipeline {
             (!self.params.io.scan_film && self.params.enlarger.diffusion_filter.active, &self.params.enlarger.diffusion_filter),
         ] {
             if !active { continue; }
-            if let Some(plan) = spektrafilm_model::diffusion::diffusion_gpu_plan(&filter.to_model(), pitch as f64, width, height) {
+            if let Some(plan) = self.gpu_diffusion_plan(filter, pitch as f64, width, height) {
                 bytes = bytes.checked_add(u64::from(plan.small_w).checked_mul(u64::from(plan.small_h))?.checked_mul(192)?)?;
             }
         }
@@ -2230,6 +2241,10 @@ impl Pipeline {
     pub fn gpu_split_halo_pixels(&self, pitch_um: f32) -> (u32, u32) {
         let p = &self.params;
         let pitch = pitch_um as f64;
+        let support = |radius, sigma| {
+            if self.params.gpu_render_mode.is_reference() { radius }
+            else { spektrafilm_gpu::optical_blur_support(radius, sigma) }
+        };
         // GPU FIR Gaussian half-width: ceil(3σ), hard-capped at 256
         // (mirrors `fir_blur_radius` in spektrafilm-gpu).
         let fir = |sigma_px: f64| -> u32 {
@@ -2256,7 +2271,8 @@ impl Pipeline {
                 let components = spektrafilm_math::halation::back_reflection_components(
                     h.base_thickness_um, h.halation_spatial_scale, h.halation_amount, pitch);
                 components.iter().flat_map(|c| c.sigma_px).map(|sigma|
-                    spektrafilm_gpu::back_reflection_fir_radius(sigma as f32).unwrap_or(u32::MAX / 2)).max().unwrap_or(0)
+                    support(spektrafilm_gpu::back_reflection_fir_radius(sigma as f32).unwrap_or(u32::MAX / 2), sigma as f32))
+                    .max().unwrap_or(0)
             } else { fir(first_px * (h.halation_n_bounces.max(1) as f64).sqrt()) });
         }
         let prefix_radius = radius;
@@ -2271,7 +2287,10 @@ impl Pipeline {
             } else {
                 0.0
             };
-            radius += fir(core_px.max(tail_px));
+            let widest = core_px.max(tail_px);
+            // One additional pixel protects the f64 planning to f32 dispatch boundary.
+            let margin = u32::from(!self.params.gpu_render_mode.is_reference() && widest >= 11.999_999);
+            radius += support(fir(widest) + margin, (widest as f32).max(0.0));
         }
         // Grain post-blur (film density).
         let g = &p.film_render.grain;
@@ -2858,6 +2877,7 @@ impl Pipeline {
             let microstructure = (g.sublayers_active && micro_sigma > 0.05)
                 .then_some([micro_sigma, g.micro_structure[0] / pix_um]);
             Some(spektrafilm_gpu::GrainGpuParams {
+                fast_sublayer_sampling: self.params.gpu_render_mode == crate::params::GpuRenderMode::Fast,
                 density_min: [
                     g.density_min[0] as f32,
                     g.density_min[1] as f32,
@@ -2981,8 +3001,8 @@ impl Pipeline {
         let whole_frame_camera = band.is_none() && chain_start == spektrafilm_gpu::ChainStart::Rgb
             && matches!(chain_stop, spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::FilmLog);
         let diffusion = if whole_frame_camera && self.params.camera.diffusion_filter.active {
-            spektrafilm_model::diffusion::diffusion_gpu_plan(
-                &self.params.camera.diffusion_filter.to_model(),
+            self.gpu_diffusion_plan(
+                &self.params.camera.diffusion_filter,
                 pix_um as f64,
                 image.width(),
                 image.height(),
@@ -2995,8 +3015,8 @@ impl Pipeline {
             && !self.params.io.scan_film
             && self.params.enlarger.diffusion_filter.active
         {
-            spektrafilm_model::diffusion::diffusion_gpu_plan(
-                &self.params.enlarger.diffusion_filter.to_model(),
+            self.gpu_diffusion_plan(
+                &self.params.enlarger.diffusion_filter,
                 pix_um as f64,
                 image.width(),
                 image.height(),
@@ -3029,6 +3049,7 @@ impl Pipeline {
 
         let mut params = spektrafilm_gpu::FilmChainParams {
             neutral_media,
+            multiscale_origin: (!self.params.gpu_render_mode.is_reference()).then_some([band_x0, band_y0]),
             start_at: chain_start,
             // Bounded preview tiles retain GPU gamut but need the same phase-local
             // scratch retirement as export. Ordinary whole preview stays unchanged.

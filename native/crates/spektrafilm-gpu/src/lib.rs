@@ -317,6 +317,8 @@ pub struct FilmChainParams<'a> {
     pub start_at: ChainStart,
     /// Large export and bounded preview tiles: fence spatial batches, preserving GPU intermediates.
     pub stage_batched: bool,
+    /// Global top-left of the input when wide optical blurs use a coarser grid.
+    pub multiscale_origin: Option<[u32; 2]>,
     pub image: ChainImage<'a>,
     /// RGB → film-raw front pass (the configured upsampler).
     pub front: FrontPass<'a>,
@@ -619,6 +621,7 @@ pub struct GrainGpuParams {
     pub n_sub_layers: u32,
     pub base_seed: u32,
     pub grain_blur: f32,
+    pub fast_sublayer_sampling: bool,
     /// Active lognormal microstructure: (standard deviation, blur spread px).
     pub microstructure: Option<[f32; 2]>,
     /// One shared noise field across all channels (B&W single emulsion)
@@ -695,6 +698,21 @@ pub fn back_reflection_fir_radius(sigma_px: f32) -> Option<u32> {
     let radius = if sigma_px < 3.0 { (3.0 * sigma + 0.5).floor() } else { (3.0 * sigma).ceil() };
     (sigma_px.is_finite() && sigma_px >= 0.0 && radius < (i32::MAX / 4) as f64)
         .then_some(radius as u32)
+}
+
+/// Wide, low-frequency components use a half or quarter size working grid.
+pub fn optical_blur_factor(sigma: f32) -> u32 {
+    if sigma >= 24.0 { 4 } else if sigma >= 12.0 { 2 } else { 1 }
+}
+
+/// Source support in original pixels, including box cells and bilinear taps.
+pub fn optical_blur_support(radius: u32, sigma: f32) -> u32 {
+    let factor = optical_blur_factor(sigma);
+    if factor == 1 {
+        radius
+    } else {
+        radius.div_ceil(factor).saturating_add(2).saturating_mul(factor)
+    }
 }
 
 /// Conservative twelve-kernel storage plus construction/upload scratch.

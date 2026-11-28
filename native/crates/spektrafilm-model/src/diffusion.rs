@@ -898,6 +898,49 @@ pub fn diffusion_gpu_plan(
     })
 }
 
+/// Compress the stock Black Pro-Mist mixture on its existing small grid.
+pub fn compact_black_pro_mist(
+    filter: &DiffusionFilter<'_>,
+    plan: &mut spektrafilm_gpu::DiffusionGpuPlan,
+) {
+    if filter.family != "black_pro_mist" || filter.halo_warmth != 0.0
+        || [filter.core_intensity, filter.halo_intensity, filter.bloom_intensity,
+            filter.core_size, filter.halo_size, filter.bloom_size] != [1.0; 6]
+        || plan.sigmas.len() != 54
+    {
+        return;
+    }
+    let max_sigma = plan.sigmas.iter().copied().fold(0.0, f32::max);
+    if !(24.0..=64.0).contains(&max_sigma) {
+        return;
+    }
+
+    // Fit the reference truncated, separable FIR frequency response over
+    // multiple working scales (max sigma 24–64 px). Widths are expressed
+    // relative to max_sigma. Keep each channel's original DC gain exactly
+    // up to coefficient rounding, including at partial edge cells.
+    const FIT: [(f32, [f32; 3]); 9] = [
+        (0.005211212, [0.18330459, 0.18604846, 0.18986597]),
+        (0.010053596, [0.14678681, 0.15791072, 0.17338718]),
+        (0.019395638, [0.11284687, 0.16480969, 0.23710452]),
+        (0.03741853,  [0.10790707, 0.14969068, 0.20782340]),
+        (0.07218873,  [0.24711098, 0.19453354, 0.12138358]),
+        (0.13926822,  [0.17726204, 0.12398069, 0.04985141]),
+        (0.2686796,   [0.01800655, 0.01642812, 0.01423207]),
+        (0.51834315,  [0.00655800, 0.00625884, 0.00584263]),
+        (1.0,         [0.00019808, 0.00032025, 0.00049023]),
+    ];
+    let gain: [f32; 3] = std::array::from_fn(|channel| {
+        let original = plan.coeffs.iter().map(|c| c[channel]).sum::<f32>();
+        let fitted = FIT.iter().map(|(_, c)| c[channel]).sum::<f32>();
+        original / fitted
+    });
+    plan.sigmas = FIT.iter().map(|(sigma, _)| max_sigma * sigma).collect();
+    plan.coeffs = FIT.iter().map(|(_, weight)| {
+        std::array::from_fn(|ch| weight[ch] * gain[ch])
+    }).collect();
+}
+
 /// GPU-friendly diffusion filter via sum-of-Gaussians, computed at a
 /// downsampled working resolution so the blur kernels stay small.
 ///
