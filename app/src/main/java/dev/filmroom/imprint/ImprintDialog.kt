@@ -10,6 +10,10 @@ import android.view.View
 import android.widget.*
 import dev.filmroom.io.PhotoMetadata
 import dev.filmroom.model.EditorState
+import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.HapticDetents
+import dev.filmroom.ui.HapticRadioButton
+import dev.filmroom.ui.haptic
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -169,7 +173,7 @@ internal object ImprintDialog {
         val group = RadioGroup(context).apply { tag = "imprint-style" }
         column.addView(group)
         val names = listOf(ImprintText.SEGMENT, ImprintText.DOT, ImprintText.STROKE, ImprintText.KANJI)
-        val buttons = names.map { key -> RadioButton(context).apply {
+        val buttons = names.map { key -> HapticRadioButton(context).apply {
             id = View.generateViewId(); text = t(key); textSize = 14f; minHeight = dp(48)
             maxLines = Int.MAX_VALUE; ellipsize = null; setHorizontallyScrolling(false)
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -351,32 +355,53 @@ internal object ImprintDialog {
             savedState?.let(picker::onRestoreInstanceState)
             picker.show()
         }
-        dateValue.setOnClickListener { openPicker("date") }
+        dateValue.setOnClickListener {
+            if (dialog.isShowing && dateEnabled.isChecked && scroll.picker?.isShowing != true) it.haptic()
+            openPicker("date")
+        }
         restore.setOnClickListener {
+            if (values.manual || showDateError) it.haptic(Haptic.DETENT)
             values.date = original?.toLocalDate(); values.time = original?.toLocalTime()
             values.manual = false; showDateError = false; refresh()
         }
-        exposure.setOnCheckedChangeListener { _, checked ->
-            if (!exposure.isEnabled && checked != old.exposure) exposure.isChecked = old.exposure
+        exposure.setOnCheckedChangeListener { button, checked ->
+            if (!button.isEnabled && checked != old.exposure) exposure.isChecked = old.exposure
+            button.haptic()
             refresh()
         }
-        dateEnabled.setOnCheckedChangeListener { _, checked ->
+        dateEnabled.setOnCheckedChangeListener { button, checked ->
+            button.haptic()
             if (!checked) { scroll.dismissPicker(); showDateError = false }
             refresh()
         }
         group.setOnCheckedChangeListener { _, _ -> refresh() }
-        placement.setOnCheckedChangeListener { _, _ -> refresh() }
+        placement.setOnCheckedChangeListener { button, _ -> button.haptic(); refresh() }
         val fade = ImprintAdjustmentFade(dialog)
         scroll.interrupted = { adjusting = false; fade.finishImmediately() }
-        val sliderListener = object: SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) { refresh() }
-            override fun onStartTrackingTouch(bar: SeekBar?) { adjusting = true; bar?.let(fade::begin) }
-            override fun onStopTrackingTouch(bar: SeekBar?) { adjusting = false; fade.end() }
+        fun bindSlider(bar: SeekBar, neutral: Int) {
+            val detents = HapticDetents(0, bar.max, 5, neutral)
+            var previous = bar.progress
+            bar.setOnSeekBarChangeListener(object: SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) detents.move(bar, previous, value, discrete = !adjusting)
+                    previous = value
+                    refresh()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) { adjusting = true; fade.begin(bar) }
+                override fun onStopTrackingTouch(bar: SeekBar) { adjusting = false; fade.end() }
+            })
         }
-        size.setOnSeekBarChangeListener(sliderListener)
-        glow.setOnSeekBarChangeListener(sliderListener)
+        bindSlider(size, 40)
+        bindSlider(glow, 100)
+        // This Spinner has no framework state ID. Its only programmatic selection is
+        // the draft set above, which Android first reports after layout.
+        var previousCorner = corner.selectedItemPosition
         corner.onItemSelectedListener = object: AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { refresh() }
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position != previousCorner) corner.haptic()
+                previousCorner = position
+                refresh()
+            }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
         dialog.setOnDismissListener { fade.finishImmediately(); scroll.dismissPicker(); onPreview(null) }
@@ -396,6 +421,7 @@ internal object ImprintDialog {
                     error.announceForAccessibility(error.text)
                     return@setOnClickListener
                 }
+                it.haptic(Haptic.CONFIRM)
                 onApply(settings())
                 dialog.dismiss()
             }

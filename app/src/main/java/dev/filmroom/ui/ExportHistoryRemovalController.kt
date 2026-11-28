@@ -204,7 +204,10 @@ internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAc
     val message=listOfNotNull(scope.text(activity,count),note.text(activity),if(hasFailures)HistoryText.RETRY_WARNING.text(activity)else null).joinToString("\n\n")
     return AlertDialog.Builder(activity).setTitle(title.text(activity)).setMessage(message)
         .setNegativeButton(HistoryText.CANCEL.text(activity),null)
-        .setPositiveButton((if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR else HistoryText.DELETE).text(activity)){_,_->onConfirm(mode,false)}
+        .setPositiveButton((if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR else HistoryText.DELETE).text(activity)){dialog,_->
+            (dialog as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).haptic(Haptic.CONFIRM)
+            onConfirm(mode,false)
+        }
         .show().also{it.window?.setBackgroundDrawableResource(dev.filmroom.R.drawable.filmroom_dialog_background)}
 }
 
@@ -215,7 +218,7 @@ internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAc
     body.addView(label(if(count>1)HistoryText.PHOTO_MANY else HistoryText.PHOTO_ONE,15f))
     body.addView(label(if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR_NOTE else HistoryText.SINGLE_NOTE,14f))
     val group=RadioGroup(activity);val only=View.generateViewId();val both=View.generateViewId()
-    listOf(only to (if(action==ExportHistoryAction.CLEAR)HistoryText.ONLY_CLEAR else HistoryText.ONLY),both to HistoryText.BOTH).forEach{(key,copy)->group.addView(RadioButton(activity).apply{id=key;text=copy.text(activity);textSize=15f;minHeight=dp(48);setTextColor(FilmroomPalette.ink);buttonTintList=ColorStateList.valueOf(FilmroomPalette.accent)})}
+    listOf(only to (if(action==ExportHistoryAction.CLEAR)HistoryText.ONLY_CLEAR else HistoryText.ONLY),both to HistoryText.BOTH).forEach{(key,copy)->group.addView(HapticRadioButton(activity).apply{id=key;text=copy.text(activity);textSize=15f;minHeight=dp(48);setTextColor(FilmroomPalette.ink);buttonTintList=ColorStateList.valueOf(FilmroomPalette.accent)})}
     group.check(if(initialMode==ExportHistoryMode.RECORDS_AND_PHOTOS)both else only);body.addView(group)
     if(hasFailures)body.addView(label(HistoryText.RETRY_WARNING,12f))
     val remember=CheckBox(activity).apply{text=HistoryText.REMEMBER.text(activity);textSize=14f;minHeight=dp(48);setTextColor(FilmroomPalette.ink);buttonTintList=ColorStateList.valueOf(FilmroomPalette.accent);tag="history-remember"}
@@ -224,6 +227,9 @@ internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAc
     val scroll=ScrollView(activity).apply{addView(body)}
     return AlertDialog.Builder(activity).setTitle((if(action==ExportHistoryAction.SINGLE)HistoryText.SINGLE_TITLE else if(count==1)HistoryText.CLEAR_ONE_TITLE else HistoryText.CLEAR_TITLE).text(activity)).setView(scroll)
         .setNegativeButton(HistoryText.CANCEL.text(activity),null)
-        .setPositiveButton((if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR else HistoryText.DELETE).text(activity)){_,_->onConfirm(if(group.checkedRadioButtonId==both)ExportHistoryMode.RECORDS_AND_PHOTOS else ExportHistoryMode.RECORDS_ONLY,remember.isChecked)}
+        .setPositiveButton((if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR else HistoryText.DELETE).text(activity)){dialog,_->
+            (dialog as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).haptic(Haptic.CONFIRM)
+            onConfirm(if(group.checkedRadioButtonId==both)ExportHistoryMode.RECORDS_AND_PHOTOS else ExportHistoryMode.RECORDS_ONLY,remember.isChecked)
+        }
         .show().also{it.window?.setBackgroundDrawableResource(dev.filmroom.R.drawable.filmroom_dialog_background)}
 }

@@ -12,6 +12,7 @@ import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.CropMode
 import dev.filmroom.model.EditorState
+import dev.filmroom.ui.Haptic
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
@@ -164,7 +165,17 @@ class LandscapeParametersHostTest {
             assertNotNull(title.compoundDrawablesRelative[0]);assertFalse(title.isClickable)
             assertTrue(tagged("crop-adjust").isEnabled)
             scroll(a).scrollTo(0,section(a,"composition").top);val y=scroll(a).scrollY
-            tagged("crop-adjust").performClick();await{model.state.value.compositionEditing};layout(a)
+            val adjust=tagged("crop-adjust")
+            val forwarded=field(a,"compositionButton") as View
+            val adjustShadow=Shadows.shadowOf(adjust)
+            val forwardedShadow=Shadows.shadowOf(forwarded)
+            val priorAdjust=adjustShadow.lastHapticFeedbackPerformed()
+            val priorForward=forwardedShadow.lastHapticFeedbackPerformed()
+            adjust.performClick()
+            assertEquals(Haptic.CLICK.constant,Shadows.shadowOf(root(a)).lastHapticFeedbackPerformed())
+            assertEquals(priorAdjust,adjustShadow.lastHapticFeedbackPerformed())
+            assertEquals(priorForward,forwardedShadow.lastHapticFeedbackPerformed())
+            await{model.state.value.compositionEditing};layout(a)
             assertEquals(y,scroll(a).scrollY);assertTrue(modes().all{it.isEnabled})
             assertFalse(all(section(a,"composition")).any{it.tag=="crop-adjust"})
             for(tag in listOf("crop-cancel","crop-confirm")){

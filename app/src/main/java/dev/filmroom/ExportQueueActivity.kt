@@ -1,5 +1,8 @@
 package dev.filmroom
 
+import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.haptic
+
 import dev.filmroom.ui.FilmroomPalette
 
 import dev.filmroom.ui.ExportHistoryRemovalController
@@ -211,7 +214,17 @@ class ExportQueueActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val loaded=withContext(Dispatchers.IO){ExportQueue.get(applicationContext)};queue=loaded;historyFlow.attach(loaded)
-                repeatOnLifecycle(Lifecycle.State.STARTED){loaded.jobs.collect{render(it)}}
+                repeatOnLifecycle(Lifecycle.State.STARTED){
+                    var previous=emptyList<ExportJob>()
+                    loaded.jobs.collect{jobs->
+                        if(hasWindowFocus() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                            previous.any{old->old.state==ExportJobState.RUNNING && jobs.any{it.id==old.id && it.state==ExportJobState.COMPLETED}}){
+                            scroll.haptic(Haptic.CONFIRM)
+                        }
+                        previous=jobs
+                        render(jobs)
+                    }
+                }
             } catch(c:CancellationException){throw c}
             catch(e:Exception){empty.text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3cd263a38563);toast(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.toast_queue_read))}
         }
@@ -297,7 +310,12 @@ class ExportQueueActivity : ComponentActivity() {
         val q=queue ?: return
         val card=cards[id] ?: return
         if(card.working)return
-        card.working=true;card.bind(q.jobs.value.firstOrNull{it.id==id} ?: return)
+        val job=q.jobs.value.firstOrNull{it.id==id} ?: return
+        val presentation=ExportJobPresentation.from(job)
+        val allowed=if(retry)presentation.canRetry else presentation.canCancel
+        if(!allowed)return
+        card.container.haptic()
+        card.working=true;card.bind(job)
         lifecycleScope.launch {
             var started=false
             var intake:java.io.Closeable?=null
@@ -346,7 +364,8 @@ class ExportQueueActivity : ComponentActivity() {
             effectEntry?.close()
             val entry=dev.filmroom.effects.EffectPreviewEntry(this@ExportQueueActivity,job).also{effectEntry=it}
             var selected=false
-            android.app.AlertDialog.Builder(this@ExportQueueActivity).setTitle(if(dev.filmroom.i18n.L10n.language(this@ExportQueueActivity).startsWith("zh"))"照片动效"else "Photo effects").setAdapter(dev.filmroom.effects.EffectPickerAdapter(this@ExportQueueActivity,names)){_,which->
+            android.app.AlertDialog.Builder(this@ExportQueueActivity).setTitle(if(dev.filmroom.i18n.L10n.language(this@ExportQueueActivity).startsWith("zh"))"照片动效"else "Photo effects").setAdapter(dev.filmroom.effects.EffectPickerAdapter(this@ExportQueueActivity,names)){dialog,which->
+                (dialog as android.app.AlertDialog).listView.haptic()
                 selected=true
                 entry.launch(if(which==0)dev.filmroom.effects.EffectKind.LIGHT_TABLE else dev.filmroom.effects.EffectKind.OPTICAL_LEAK)
             }.setOnDismissListener{if(!selected)entry.close()}.show()
@@ -524,6 +543,7 @@ class ExportQueueActivity : ComponentActivity() {
             open.setOnClickListener {
                 val ready=latest?.takeIf{it.state==ExportJobState.COMPLETED && (it.mediaUri!=null || it.archivedHistory) && !presentingCompletion(it)} ?: return@setOnClickListener
                 if(archivedOpenPending) return@setOnClickListener
+                it.haptic()
                 archivedOpenPending=true
                 lifecycleScope.launch {
                     try {

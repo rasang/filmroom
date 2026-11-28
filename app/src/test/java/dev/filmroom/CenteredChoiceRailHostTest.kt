@@ -5,11 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.filmroom.ui.CenteredChoiceRail
+import dev.filmroom.ui.Haptic
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -86,6 +88,7 @@ class CenteredChoiceRailHostTest {
     @Test(timeout=30000) fun fingerReleaseAnimatesToNearestItemRatherThanJumping() {
         Robolectric.buildActivity(Activity::class.java).setup().use { c ->
             val changes=mutableListOf<Int>();val v=rail(c.get(),changes);c.get().setContentView(v);layout(v)
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             touch(v,MotionEvent.ACTION_DOWN,280f,android.os.SystemClock.uptimeMillis())
             repeat(6){i->waitMs(48);touch(v,MotionEvent.ACTION_MOVE,280f-(i+1)*28f,android.os.SystemClock.uptimeMillis())}
             repeat(3){waitMs(120);touch(v,MotionEvent.ACTION_MOVE,112f,android.os.SystemClock.uptimeMillis())}
@@ -95,8 +98,29 @@ class CenteredChoiceRailHostTest {
             waitMs(48)
             assertTrue("Immediate intermediate animation: released=$released target=$target actual=${v.scrollX}",v.scrollX in (minOf(released,target)+1) until maxOf(released,target))
             assertTrue(changes.isEmpty())
+            assertEquals(HapticFeedbackConstants.CONTEXT_CLICK, shadowOf(v as View).lastHapticFeedbackPerformed())
             waitMs(1200)
             assertEquals(target,v.scrollX);assertEquals(listOf(target/100),changes)
+            assertEquals(Haptic.DETENT.constant, shadowOf(v as View).lastHapticFeedbackPerformed())
+        }
+    }
+    @Test(timeout=30000) fun rapidTapOnPendingChoiceDoesNotBuzzAgainWhenItSettles() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { c ->
+            val changes=mutableListOf<Int>()
+            val v=rail(c.get(),changes)
+            c.get().setContentView(v)
+            layout(v)
+            val shadow=shadowOf(v as View)
+
+            v.select(1)
+            assertEquals(Haptic.CLICK.constant,shadow.lastHapticFeedbackPerformed())
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            v.select(1)
+            assertTrue(changes.isEmpty())
+            waitMs(400)
+
+            assertEquals(listOf(1),changes)
+            assertEquals(HapticFeedbackConstants.CONTEXT_CLICK,shadow.lastHapticFeedbackPerformed())
         }
     }
     @Test(timeout=30000) fun touchInterruptsSnapAndCancelledGestureCannotCommitOldTarget() {

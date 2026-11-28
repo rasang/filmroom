@@ -1,5 +1,7 @@
 package dev.filmroom.effects
 
+import dev.filmroom.ui.haptic
+
 import android.content.Context
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
@@ -46,7 +48,7 @@ internal class HomeMotionPreview(context: Context, private val kind: EffectKind,
     fun saveViewport() = viewport.save()
     fun restoreViewport(state: HomeMotionViewport.State) { viewport.restore(state); requestRender() }
     val viewportScale: Float get() = viewport.scale()
-    private val gestures = HomeMotionGestures(context,viewport) { scale,moving ->
+    private val gestures = HomeMotionGestures(context,viewport,zoomToggled={haptic()}) { scale,moving ->
         viewportMoving=moving; onViewportChanged?.invoke(scale,moving); requestRender()
     }
     fun handleViewportTouch(event: MotionEvent): Boolean = gestures.touch(event)

@@ -12,6 +12,7 @@ import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.export.ExportQueue
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
+import dev.filmroom.ui.Haptic
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
@@ -67,13 +68,17 @@ class OriginalSizeExportDefaultHostTest {
                 }
                 val firstDialog=dialog()
                 val firstRadios=all(firstDialog.window!!.decorView).filterIsInstance<RadioButton>()
-                assertTrue(firstRadios.single{it.text.toString().startsWith("原尺寸")}.isChecked)
+                val original=firstRadios.single{it.text.toString().startsWith("原尺寸")}
+                assertTrue(original.isChecked)
+                assertNotEquals(Haptic.CLICK.constant,shadowOf(original as View).lastHapticFeedbackPerformed())
                 val first=submit(firstDialog)
                 assertNull(first.maxEdge);assertEquals(3000,first.width);assertEquals(2000,first.height)
                 val secondDialog=dialog()
                 val radios=all(secondDialog.window!!.decorView).filterIsInstance<RadioButton>()
                 assertTrue("Each fresh dialog defaults to original",radios.single{it.text.toString().startsWith("原尺寸")}.isChecked)
-                radios.single{it.text.toString().contains("2560")}.performClick()
+                val smaller=radios.single{it.text.toString().contains("2560")}
+                smaller.performClick()
+                assertEquals(Haptic.CLICK.constant,shadowOf(smaller as View).lastHapticFeedbackPerformed())
                 val second=submit(secondDialog)
                 assertEquals(2560,second.maxEdge);assertEquals(2560,second.width)
                 assertNull("Existing original job remains immutable",queue!!.store.get(first.id)!!.maxEdge)

@@ -15,6 +15,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.filmroom.R
 import dev.filmroom.i18n.L10n
+import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.haptic
 import kotlinx.coroutines.launch
 
 /** Scanner returns to the editor; importing never applies parameters to its photo. */
@@ -28,6 +30,7 @@ internal class RecipeImportDialog(
     private var input: EditText? = null
     private var preserving = false
     private var restoredName: String? = null
+    private var feedbackOnRead = false
     init {
         val restored = activity.savedStateRegistry.consumeRestoredStateForKey("recipe-import")
         activity.savedStateRegistry.registerSavedStateProvider("recipe-import") {
@@ -50,11 +53,16 @@ internal class RecipeImportDialog(
         }
     }
     fun accept(resultCode: Int, data: Intent?) {
-        if (resultCode != Activity.RESULT_OK) return
+        if (resultCode != Activity.RESULT_OK || model.state.value.phase == "working") return
         when {
-            data?.data != null -> model.read(data.data!!, data.getLongExtra(RecipeScannerActivity.EXTRA_CORRELATION, 0))
-            data?.getStringExtra(RecipeScannerActivity.EXTRA_QR_TEXT) != null ->
+            data?.data != null -> {
+                feedbackOnRead = true
+                model.read(data.data!!, data.getLongExtra(RecipeScannerActivity.EXTRA_CORRELATION, 0))
+            }
+            data?.getStringExtra(RecipeScannerActivity.EXTRA_QR_TEXT) != null -> {
+                feedbackOnRead = true
                 model.read(data.getStringExtra(RecipeScannerActivity.EXTRA_QR_TEXT)!!, dev.filmroom.diagnostics.RecipeInput.CAMERA, data.getLongExtra(RecipeScannerActivity.EXTRA_CORRELATION, 0))
+            }
         }
     }
     private fun text(id: Int) = L10n.text(id)
@@ -64,7 +72,10 @@ internal class RecipeImportDialog(
         preserving = false
     }
     private fun render(screen: PresetQrViewModel.Screen) {
+        val scanned = feedbackOnRead && screen.phase == "confirm" && screen.error == null
+        if (screen.phase != "working") feedbackOnRead = false
         if (screen.phase == "saved") {
+            dialog?.window?.decorView?.takeIf { it.hasWindowFocus() }?.haptic(Haptic.CONFIRM)
             dismissPreserving()
             model.home()
             Toast.makeText(activity, text(R.string.saved_preset_saved), Toast.LENGTH_SHORT).show()
@@ -109,6 +120,7 @@ internal class RecipeImportDialog(
                 if (model.state.value.phase == "confirm") model.save(name.text.toString())
             }
         }
+        if (scanned) dialog?.window?.decorView?.haptic(Haptic.CONFIRM)
         val busy = screen.phase == "working"
         dialog?.let {
             it.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !busy

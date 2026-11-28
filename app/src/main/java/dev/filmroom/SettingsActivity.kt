@@ -1,5 +1,7 @@
 package dev.filmroom
 
+import dev.filmroom.ui.haptic
+
 import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.HistoryText
 import dev.filmroom.model.ExportHistoryPreferences
@@ -97,7 +99,7 @@ class SettingsActivity : ComponentActivity() {
             val toggle=Switch(this).apply{contentDescription=title;isChecked=checked;minimumHeight=dp(48);minimumWidth=dp(48);showText=false;tag="settings-preference-switch"
                 thumbTintList=ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(accent,muted))
                 trackTintList=ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(Color.rgb(104,76,46),FilmroomPalette.track))
-                setOnCheckedChangeListener{_,value->onChange(value)}
+                setOnCheckedChangeListener{button,value->button.haptic();onChange(value)}
             }
             labels.setOnClickListener{toggle.toggle()};row.addView(toggle,LinearLayout.LayoutParams(-2,dp(48)))
             photoSection.addView(row)

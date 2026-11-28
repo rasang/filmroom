@@ -1,5 +1,8 @@
 package dev.filmroom.effects
 
+import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.haptic
+
 import android.app.AlertDialog
 import java.io.File
 import dev.filmroom.diagnostics.*
@@ -277,7 +280,7 @@ class PhotoEffectActivity : ComponentActivity() {
             init { holdReplay=EffectHoldReplayGesture(ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
                 {task,delay->postDelayed(task,delay);Unit},{task->removeCallbacks(task);Unit},
                 {canDragPage() && !pageBusy},
-                {tracking=false;horizontal=false;clearVelocity();preview?.replay()},
+                {haptic(Haptic.HOLD);tracking=false;horizontal=false;clearVelocity();preview?.replay()},
                 {stopPreviewAudio();preview?.reset()}) }
             private fun clearVelocity(){velocity?.recycle();velocity=null}
             override fun onDetachedFromWindow(){holdReplay?.cancel();clearVelocity();super.onDetachedFromWindow()}
@@ -317,6 +320,7 @@ class PhotoEffectActivity : ComponentActivity() {
                 setOnCheckedChangeListener { button,enabled ->
                     if(enabled==liveOriginalAudioEnabled)return@setOnCheckedChangeListener
                     if(working||liveChecking||pageBusy){button.isChecked=liveOriginalAudioEnabled;return@setOnCheckedChangeListener}
+                    button.haptic()
                     liveOriginalAudioEnabled=enabled
                     EffectOriginalAudioPreference.write(this@PhotoEffectActivity,enabled)
                     // Restart this preview so image and the retained shutter/ambience stay in sync.
@@ -329,8 +333,8 @@ class PhotoEffectActivity : ComponentActivity() {
         }
         root.addView(options,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
         val actions=EffectActionBar(this)
-        replayButton=EffectControls.button(this,t("重播","Replay"),"replay"){replayPreview()}.apply{isEnabled=false}
-        exportButton=EffectControls.button(this,t("导出视频","Export video"),"video",false){if(working)cancelled.set(true)else export()}.apply{isEnabled=false}
+        replayButton=EffectControls.button(this,t("重播","Replay"),"replay"){if(preview!=null)replayButton.haptic();replayPreview()}.apply{isEnabled=false}
+        exportButton=EffectControls.button(this,t("导出视频","Export video"),"video",false){if(working){if(!cancelled.getAndSet(true))exportButton.haptic()}else export()}.apply{isEnabled=false}
         livePhotoButton=EffectControls.button(this,t("导出 Live Photo","Export Live Photo"),"live",true){exportLivePhoto()}.apply{isEnabled=false}
         actions.addView(replayButton);actions.addView(exportButton);actions.addView(livePhotoButton)
         root.addView(actions,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(8)})
@@ -352,6 +356,7 @@ class PhotoEffectActivity : ComponentActivity() {
         val options=EffectExportQuality.values()
         AlertDialog.Builder(this).setTitle(t("导出清晰度","Export quality"))
             .setSingleChoiceItems(arrayOf(t("原图（默认）","Original (default)"),t("长边 1920","Long edge 1920"),t("长边 1080","Long edge 1080")),options.indexOf(selectedQuality)){dialog,index->
+                if(selectedQuality!=options[index])(dialog as AlertDialog).listView.haptic()
                 selectedQuality=options[index];qualityButton.text=qualityLabel();dialog.dismiss()
             }.setNegativeButton(t("取消","Cancel"),null).show()
     }
@@ -586,6 +591,7 @@ class PhotoEffectActivity : ComponentActivity() {
         val lightTable=kind==EffectKind.LIGHT_TABLE
         val nextPreview=if(lightTable)preview else incomingPreview
         if(nextPreview==null)return
+        stage.haptic(Haptic.DETENT)
         stopPreviewAudio()
         if(!lightTable)preview?.let{it.onPause();stage.removeView(it)}
         val oldSource=source;val oldResult=result;val oldMotion=sourceMotionFile
@@ -749,10 +755,11 @@ class PhotoEffectActivity : ComponentActivity() {
     private fun exportLivePhoto(){
         holdReplay?.cancel()
         if(pairAssociating||pairPermissionSource!=null||loadJob?.isActive==true)return
-        if(working){if(liveExport)cancelled.set(true);return}
+        if(working){if(liveExport && !cancelled.getAndSet(true))livePhotoButton.haptic();return}
         if(liveChecking||pageBusy)return
         if(source==null||result==null)return
         if(missingPair())return
+        livePhotoButton.haptic()
         liveChecking=true
         val parentCorrelationId=correlationId
         val correlationId=EffectCorrelation.next()
@@ -795,6 +802,7 @@ class PhotoEffectActivity : ComponentActivity() {
                 // saved result authoritative, but never show a dialog on a dead/leaving Activity.
                 if(!isActive || isDestroyed || isFinishing)return@launch
                 status.text=t("Live Photo 已保存，请在相册确认播放效果","Live Photo saved. Check playback in your gallery")+resolutionMessage(report)
+                if(hasWindowFocus())stage.haptic(Haptic.CONFIRM)
                 AlertDialog.Builder(this@PhotoEffectActivity).setMessage(status.text).setNegativeButton(t("完成","Done"),null).setPositiveButton(t("查看","View")){_,_->saved.publishedUris.firstOrNull()?.let{uri->runCatching{startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"image/jpeg").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply{saved.selection?.environment?.galleryPackage?.let{setPackage(it)}})}.onFailure{showLiveMessage(t("请打开系统相册查看","Open your gallery to view it"))}}}.show()
             }catch(e:CancellationException){if(!isActive)throw e;status.text=t("已取消导出","Export cancelled")}
             catch(e:EffectMotionExportException){status.text=t("原 Live 视频解码失败，未保存，请重试", "Original Live video could not be decoded. Nothing was saved; please retry")}
@@ -808,6 +816,7 @@ class PhotoEffectActivity : ComponentActivity() {
         if(working||liveChecking||pageBusy||pairAssociating||pairPermissionSource!=null||loadJob?.isActive==true)return
         if(source==null||result==null)return
         if(missingPair())return
+        exportButton.haptic()
         val slow=selectedSlow
         val parentCorrelationId=correlationId
         val correlationId=EffectCorrelation.next()
@@ -825,6 +834,7 @@ class PhotoEffectActivity : ComponentActivity() {
                     motion=openExportMotion()
                     EffectVideoExporter.export(applicationContext,kind,images.source,images.result,{p->runOnUiThread{if(!isDestroyed){val percent=(p*100).toInt();status.visibility=android.view.View.VISIBLE;status.text=t("导出中 $percent%","Exporting $percent%")}}}, {cancelled.get()||!isActive},slow=slow,quality=quality,requestedSize=images.requested,onResolution={report=it},readout=cameraReadout,motionSource=motion,motionAudioFile=motionAudio,correlationId=correlationId,parentCorrelationId=parentCorrelationId)}
                 status.visibility=android.view.View.VISIBLE;status.text=t("视频已保存到相册","Video saved to gallery")+resolutionMessage(report)
+                if(hasWindowFocus())stage.haptic(Haptic.CONFIRM)
                 AlertDialog.Builder(this@PhotoEffectActivity).setMessage(status.text).setNegativeButton(t("完成","Done"),null).setPositiveButton(t("查看视频","View video")){_,_->runCatching{startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))}.onFailure{Toast.makeText(this@PhotoEffectActivity,t("没有可播放视频的应用","No video player available"),Toast.LENGTH_SHORT).show()}}.show()
             }catch(e:CancellationException){if(!isActive)throw e;status.visibility=android.view.View.VISIBLE;status.text=t("已取消导出","Export cancelled")}
             catch(e:EffectMotionExportException){status.visibility=android.view.View.VISIBLE;status.text=t("原 Live 视频解码失败，未保存，请重试", "Original Live video could not be decoded. Nothing was saved; please retry")}

@@ -27,6 +27,7 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
     private var ignoreTouchUntilDown = false
     private var userScroll = false
     private var snapping: ValueAnimator? = null
+    private var acknowledgedSelection: Int? = null
     private var listener: ((Int) -> Unit)? = null
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = FilmroomPalette.accent; style = Paint.Style.STROKE; strokeWidth = dp(1.5f) }
     private val mask = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
@@ -52,7 +53,9 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
     }
 
     fun select(index: Int) {
-        if (!isEnabled) return
+        if (!isEnabled || items.childCount == 0) return
+        val target = index.coerceIn(0, items.childCount - 1)
+        if (target == acknowledgedSelection && snapping != null) return
         if (touching) {
             // Keyboard/accessibility selection takes ownership from an active finger.
             val time=android.os.SystemClock.uptimeMillis()
@@ -62,7 +65,9 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
             touching=false
             ignoreTouchUntilDown=true
         }
-        snapTo(index)
+        if (target != selectedIndex && target != acknowledgedSelection) haptic()
+        acknowledgedSelection = target.takeIf { it != selectedIndex }
+        snapTo(target)
     }
 
     private fun stopAnimation() {
@@ -73,6 +78,7 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
     }
     private fun cancelPending() {
         stopAnimation()
+        acknowledgedSelection = null
         touching = false
         ignoreTouchUntilDown = false
         userScroll = false
@@ -92,7 +98,11 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_UP -> if (userScroll && snapping == null)
                 snapTo((scrollX.toFloat()/itemWidth).roundToInt())
-            MotionEvent.ACTION_CANCEL -> { userScroll = false; snapTo(selectedIndex, false) }
+            MotionEvent.ACTION_CANCEL -> {
+                userScroll = false
+                acknowledgedSelection = null
+                snapTo(selectedIndex, false)
+            }
         }
         return handled
     }
@@ -130,8 +140,11 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
         val end = target*itemWidth
         fun finish() {
             scrollTo(end,0)
+            val needsFeedback = target != acknowledgedSelection
+            acknowledgedSelection = null
             if (commit && isEnabled && target != selectedIndex) {
                 selectedIndex = target
+                if (needsFeedback) haptic(Haptic.DETENT)
                 listener?.invoke(target)
             }
         }

@@ -14,6 +14,9 @@ import kotlin.math.roundToInt
  * Ticks are visual divisions of the configured range, not labels or invented parameter values.
  */
 class RulerSeekBar(context: Context) : SeekBar(context) {
+    internal companion object {
+        const val DIVISIONS = 20
+    }
     private val density = resources.displayMetrics.density
     private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = FilmroomPalette.ruler
@@ -36,8 +39,8 @@ class RulerSeekBar(context: Context) : SeekBar(context) {
         val span = (width - paddingLeft - paddingRight).toFloat()
         if (span > 0f) {
             val centerY = paddingTop + (height - paddingTop - paddingBottom) / 2f
-            for (i in 0..20) {
-                val x = paddingLeft + span * i / 20f
+            for (i in 0..DIVISIONS) {
+                val x = paddingLeft + span * i / DIVISIONS
                 val length = when {
                     i == 10 -> 24f
                     i % 5 == 0 -> 18f

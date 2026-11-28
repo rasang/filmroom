@@ -13,6 +13,7 @@ import dev.filmroom.model.CompositionTransform
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.round
+import kotlin.math.roundToInt
 
 /** Relative horizontal wheel: a gesture moves 0.08 degrees per dp; no bitmap work on MOVE. */
 class StraightenDialView(context:Context,private val ink:Int,private val muted:Int,private val accent:Int):View(context) {
@@ -24,12 +25,16 @@ class StraightenDialView(context:Context,private val ink:Int,private val muted:I
     private var startX=0f
     private var startAngle=0.0
     private var dragging=false
+    private val maxTick = (CompositionTransform.MAX_STRAIGHTEN * 10).roundToInt()
+    private val detents = HapticDetents(-maxTick, maxTick, 5, 0)
     init{isFocusable=true;isClickable=true;importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_YES;minimumHeight=maxOf(68*density,13*resources.displayMetrics.scaledDensity+55*density).toInt();angle=0.0}
     private fun label()=String.format(Locale.ROOT,if(angle==0.0)"%.1f°" else "%+.1f°",angle)
-    private fun update(value:Double,commit:Boolean){
+    private fun update(value:Double,commit:Boolean,feedback:Boolean=false){
         if(!value.isFinite())return
+        val previous = (angle * 10).roundToInt()
         val rounded=round(value.coerceIn(-CompositionTransform.MAX_STRAIGHTEN,CompositionTransform.MAX_STRAIGHTEN)*10)/10
         angle=if(abs(rounded)<.05)0.0 else rounded
+        if (feedback) detents.move(this, previous, (angle * 10).roundToInt(), discrete = commit)
         onAngleChanged?.invoke(angle,commit)
     }
     override fun onMeasure(widthSpec:Int,heightSpec:Int){setMeasuredDimension(MeasureSpec.getSize(widthSpec),resolveSize(minimumHeight,heightSpec))}
@@ -40,7 +45,7 @@ class StraightenDialView(context:Context,private val ink:Int,private val muted:I
         val labelBaseline=maxOf(18*density,-paint.fontMetrics.ascent+3*density)
         canvas.drawText(context.getString(R.string.composition_straighten_value,label()),cx,labelBaseline,paint)
         val top=labelBaseline+12*density;val gap=9*density
-        for(tick in -150..150){
+        for(tick in -maxTick..maxTick){
             val x=cx+(tick-angle*10).toFloat()*gap
             if(x<12*density || x>width-12*density)continue
             val fade=(1-abs(x-cx)/(width/2f)).coerceIn(.12f,1f)
@@ -54,14 +59,14 @@ class StraightenDialView(context:Context,private val ink:Int,private val muted:I
         if(!isEnabled)return false
         when(event.actionMasked){
             MotionEvent.ACTION_DOWN->{dragging=true;startX=event.x;startAngle=angle;parent?.requestDisallowInterceptTouchEvent(true)}
-            MotionEvent.ACTION_MOVE->if(dragging)update(startAngle+(event.x-startX)/density*.08,false)
+            MotionEvent.ACTION_MOVE->if(dragging)update(startAngle+(event.x-startX)/density*.08,false,feedback=true)
             MotionEvent.ACTION_UP->{if(dragging){dragging=false;update(angle,true);performClick()};parent?.requestDisallowInterceptTouchEvent(false)}
             MotionEvent.ACTION_CANCEL->{if(dragging){dragging=false;update(startAngle,true)};parent?.requestDisallowInterceptTouchEvent(false)}
         };return true
     }
     override fun performClick():Boolean{super.performClick();return true}
     override fun onKeyDown(keyCode:Int,event:KeyEvent):Boolean {
-        if(isEnabled && keyCode in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT)){update(angle+if(keyCode==KeyEvent.KEYCODE_DPAD_RIGHT).1 else -.1,true);return true}
+        if(isEnabled && keyCode in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT)){update(angle+if(keyCode==KeyEvent.KEYCODE_DPAD_RIGHT).1 else -.1,true,feedback=true);return true}
         return super.onKeyDown(keyCode,event)
     }
     override fun onInitializeAccessibilityNodeInfo(info:AccessibilityNodeInfo){
@@ -71,9 +76,9 @@ class StraightenDialView(context:Context,private val ink:Int,private val muted:I
     }
     override fun performAccessibilityAction(action:Int,args:Bundle?):Boolean {
         if(isEnabled)when(action){
-            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD->{update(angle+1,true);return true}
-            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD->{update(angle-1,true);return true}
-            AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id->{if(args?.containsKey(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE)!=true)return false;val value=args.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE);update(value.toDouble(),true);return true}
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD->{update(angle+1,true,feedback=true);return true}
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD->{update(angle-1,true,feedback=true);return true}
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id->{if(args?.containsKey(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE)!=true)return false;val value=args.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE);update(value.toDouble(),true,feedback=true);return true}
         }
         return super.performAccessibilityAction(action,args)
     }

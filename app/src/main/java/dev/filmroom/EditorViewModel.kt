@@ -13,7 +13,9 @@ import dev.filmroom.io.*
 import dev.filmroom.model.*
 import dev.filmroom.diagnostics.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
@@ -62,6 +64,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private val recoveryGate=(application as? FilmroomApplication)?.recoveryGate
     private val mutable=MutableStateFlow(EditorUiState(engineUnavailable=engine.unavailable,startupReady=recoveryGate==null,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3d05fc7cf7e4),busy=if(recoveryGate!=null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3d05fc7cf7e4)else null))
     val state=mutable.asStateFlow()
+    private val mutableExportQueued = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    internal val exportQueued = mutableExportQueued.asSharedFlow()
     private var renderJob: Job?=null
     private var operationJob: Job?=null
     private var generation=0L
@@ -738,6 +742,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     }
                 }
                 resultUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_bb8990972dce);result=resultUi.render()
+                if (durable.get() && !cancellation.requested) mutableExportQueued.tryEmit(Unit)
             } catch(c:CancellationException) {
                 resultUi=dev.filmroom.i18n.UiMessage.of(when{cancellation.requested->dev.filmroom.R.string.text_afb4ebeb2c42;cancellation.wasAccepted||durable.get()->dev.filmroom.R.string.text_f9957f03a610;else->dev.filmroom.R.string.text_9f9e68d602d6})
                 result=resultUi.render();throw c

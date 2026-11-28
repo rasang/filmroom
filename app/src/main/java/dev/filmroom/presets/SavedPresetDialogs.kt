@@ -1,5 +1,8 @@
 package dev.filmroom.presets
 
+import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.haptic
+
 import dev.filmroom.diagnostics.*
 import android.app.AlertDialog
 import android.os.Bundle
@@ -99,7 +102,11 @@ internal class SavedPresetDialogs(
             activity.lifecycleScope.launch {
                 try {
                     withContext(Dispatchers.IO) { store.save(name, parameters) }
-                    if (active(target)) { Toast.makeText(activity, text(R.string.saved_preset_saved), Toast.LENGTH_SHORT).show(); target.dismiss() }
+                    if (active(target)) {
+                        target.window?.decorView?.takeIf(View::hasWindowFocus)?.haptic(Haptic.CONFIRM)
+                        Toast.makeText(activity, text(R.string.saved_preset_saved), Toast.LENGTH_SHORT).show()
+                        target.dismiss()
+                    }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { if (active(target)) input.error = problem(error) }
                 finally { if (dialog === target) {
@@ -229,6 +236,7 @@ internal class SavedPresetDialogs(
         }
         qrMenu.setOnClickListener {
             if (working || !active(target) || shareDialog != null || confirmation != null) return@setOnClickListener
+            it.haptic()
             target.dismiss()
             scanRecipe()
         }
@@ -284,7 +292,14 @@ internal class SavedPresetDialogs(
                 } }
             }
         }
-        list.setOnItemClickListener { _, _, position, _ -> if (!working) { selection = items.getOrNull(position)?.id; buttons() } }
+        list.setOnItemClickListener { _, _, position, _ ->
+            if (!working) {
+                val id = items.getOrNull(position)?.id
+                if (id != null && id != selection) list.haptic()
+                selection = id
+                buttons()
+            }
+        }
         list.setOnItemLongClickListener { _, row, position, _ -> items.getOrNull(position)?.let { actions(row, it) } ?: false }
         list.setOnKeyListener { _, code, event ->
             if (event.action == KeyEvent.ACTION_UP && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_F10 && event.isShiftPressed)) {
@@ -311,7 +326,11 @@ internal class SavedPresetDialogs(
                     val parameters = withContext(Dispatchers.IO) { measured("apply parse and stocks") { item.parameters().also(::validateStocks) } }
                     if (!active(target)) { log.end(Outcome.CANCELLED, RecipeReason.INACTIVE); return@launch }
                     log.at(RecipeStep.COMMIT)
-                    if (unchanged() && apply(checkNotNull(source), checkNotNull(baseline), parameters)) { log.end(Outcome.SUCCESS); target.dismiss() }
+                    if (unchanged() && apply(checkNotNull(source), checkNotNull(baseline), parameters)) {
+                        target.window?.decorView?.takeIf(View::hasWindowFocus)?.haptic(Haptic.CONFIRM)
+                        log.end(Outcome.SUCCESS)
+                        target.dismiss()
+                    }
                     else { log.end(Outcome.FAILED, RecipeReason.STALE); status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale) }
                 } catch (cancelled: CancellationException) { log.failed(cancelled); throw cancelled }
                 catch (error: Exception) { log.failed(error); if (active(target)) { status.visibility = View.VISIBLE; status.text = problem(error) } }

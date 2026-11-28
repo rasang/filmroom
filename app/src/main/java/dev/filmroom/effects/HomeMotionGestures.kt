@@ -6,6 +6,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 
 internal class HomeMotionGestures(context: Context, private val viewport: HomeMotionViewport,
+    private val zoomToggled: () -> Unit = {},
     private val changed: (Float, Boolean) -> Unit) {
     private var multiple = false
     private val scale = ScaleGestureDetector(context,object: ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -17,7 +18,12 @@ internal class HomeMotionGestures(context: Context, private val viewport: HomeMo
     private val gestures = GestureDetector(context,object: GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            viewport.doubleTap(e.x,e.y); changed(viewport.scale(),false); return true
+            val before = viewport.scale()
+            viewport.doubleTap(e.x,e.y)
+            val after = viewport.scale()
+            if (before != after) zoomToggled()
+            changed(after,false)
+            return true
         }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (!multiple && !scale.isInProgress) {
