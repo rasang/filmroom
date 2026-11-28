@@ -432,10 +432,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 val hdrPresentBytes=if(ultraHdr && hasComposition)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L
                 val imprintBudget=if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
+                var hdrPhotoArea: ((Double, Double) -> Boolean)? = null
                 val encodingInput=initial.border?.let{border->
                     // Resolve only for final legacy composition or the new clear-hole mask; no second image/border pass.
                     val borderContext=currentCoroutineContext()
                     val asset=withContext(Dispatchers.IO){borderProvider.resolve(border){borderContext.ensureActive()}}
+                    if(ultraHdr)hdrPhotoArea=BorderCompositor.hdrPhotoArea(border,asset)
                     val memory=android.app.ActivityManager.MemoryInfo().also{(context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(it)}
                     if(memory.lowMemory || memory.availMem-memory.threshold<(BorderCompositor.workingBytes(border,asset)+imprintBudget)*4)throw OutOfMemoryError("border admission")
                     if(android.os.StatFs(dir.path).availableBytes<BorderExportPolicy.additionalDiskBytes(border)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
@@ -499,7 +501,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     pngPixelPayload=pngCacheStream,
                     onWork=onTailWork,
                     hdrSource=if(ultraHdr)hdrFramedOutput ?: extended else null,
-                    hdrHighlightWhite=if(separateHdrRender)UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()) else null,
+                    hdrReferenceWhite=UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()),
+                    hdrRestoreAboveReferenceWhiteOnly=separateHdrRender,
+                    hdrPhotoArea=hdrPhotoArea,
                     onEncodedPayload={encoded->
                         // Old prepared spools/checkpoint resumes are not certified as a new
                         // decoding of source.image. Direct LINEAR is itself content-hashed.

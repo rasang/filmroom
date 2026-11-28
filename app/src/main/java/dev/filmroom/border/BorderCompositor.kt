@@ -14,6 +14,17 @@ import java.nio.file.StandardCopyOption
 object BorderCompositor {
     const val MAX_ATLAS_BYTES=16L*1024*1024
     fun workingBytes(s:BorderSnapshot,raster:BorderRaster):Long=s.sourceWidth*36L+s.outputWidth*36L+raster.residentBytes+128L*1024+if(s.composition.straightenDegrees!=0.0)FinalImageTileCache.workingBytes(s.sourceWidth,s.sourceHeight)+s.outputWidth*12L else 0L
+    internal fun hdrPhotoArea(s: BorderSnapshot, raster: BorderRaster): (Double, Double) -> Boolean {
+        val left = s.apertureLeft + s.featherRadius
+        val top = s.apertureTop + s.featherRadius
+        val right = s.apertureLeft + s.photoWidth - s.featherRadius
+        val bottom = s.apertureTop + s.photoHeight - s.featherRadius
+        return { x, y ->
+            x >= left && x <= right && y >= top && y <= bottom &&
+                (raster.photoCoverage(s, x, y) ?: 1.0) >= 1.0
+        }
+    }
+
     fun composite(source:File,destination:File,s:BorderSnapshot,raster:BorderRaster,color:OutputColorSpace,imprint:dev.filmroom.imprint.ImprintPlan?=null,checkActive:()->Unit={}) = composite(source,destination,s,raster,color,imprint,null,checkActive)
     /** Reports successfully written rows, not completion of flush/sync/rename. */
     fun composite(source:File,destination:File,s:BorderSnapshot,raster:BorderRaster,color:OutputColorSpace,imprint:dev.filmroom.imprint.ImprintPlan?=null,onProgress:((Int,Int)->Unit)?,checkActive:()->Unit={}) {

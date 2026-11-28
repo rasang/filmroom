@@ -15,6 +15,8 @@ import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.log2
+import kotlin.math.pow
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -43,10 +45,10 @@ class UltraHdrJpegHostTest {
         PhotoMetadataContainer.inject(base, ExportFormat.JPEG, metadata.exifBytes(width, height, "sRGB", 1000))
 
         val gain = files.newFile()
-        val stops = UltraHdrJpeg.encodeGainMap(sdr, hdr, width, height, OutputColorSpace.SRGB, gain, {}) {}
-        assertTrue(stops in 1.5f..2f)
+        val range = UltraHdrJpeg.encodeGainMap(sdr, hdr, width, height, OutputColorSpace.SRGB, gain, {}) {}
+        assertTrue(range.maxGainStops in 1.5f..2f)
         val output = files.newFile()
-        output.outputStream().use { UltraHdrJpeg.write(base, gain, stops, it, {}, { _, _ -> }) }
+        output.outputStream().use { UltraHdrJpeg.write(base, gain, range, it, {}, { _, _ -> }) }
         val sdrDecoded = checkNotNull(BitmapFactory.decodeFile(base.path))
         assertEquals("Test Camera", ExifInterface(output.path).getAttribute("Make"))
 
@@ -69,7 +71,8 @@ class UltraHdrJpegHostTest {
             val iso = "urn:iso:std:iso:ts:21496:-1\u0000"
             val descriptor = bytes.location(iso, baseSize) + iso.length
             assertEquals(.0f, data.getInt(descriptor + 5).toFloat(), .0f)
-            assertEquals(stops, data.getInt(descriptor + 13).toFloat() / data.getInt(descriptor + 17), .000001f)
+            assertEquals(range.displayHeadroomStops, data.getInt(descriptor + 13).toFloat() / data.getInt(descriptor + 17), .000001f)
+            assertEquals(range.maxGainStops, data.getInt(descriptor + 29).toFloat() / data.getInt(descriptor + 33), .000001f)
             // The Robolectric native bitmap shadow does not extract platform Gainmap objects.
             val samples = checkNotNull(BitmapFactory.decodeByteArray(bytes, baseSize, gainSize))
             try {
@@ -115,18 +118,49 @@ class UltraHdrJpegHostTest {
         }
     }
 
-    @Test fun restoringAboveWhiteLeavesTheSdrShoulderAlone() {
+    @Test fun flatSdrHighlightsOnlyGainWhenTheScanHasRealHeadroom() {
         val sdr = linear(32, 16) { .7f }
         val hdr = linear(32, 16) { if (it < 16) .9f else 1.7f }
         val gain = files.newFile()
-        val stops = UltraHdrJpeg.encodeGainMap(sdr, hdr, 32, 16, OutputColorSpace.SRGB, gain, {}, highlightWhite = 1f) {}
-        assertEquals(1f, stops, .001f)
+        val range = UltraHdrJpeg.encodeGainMap(sdr, hdr, 32, 16, OutputColorSpace.SRGB, gain, {},
+            restoreAboveReferenceWhiteOnly = true) {}
+        assertEquals(1f, range.maxGainStops, .001f)
         val map = checkNotNull(BitmapFactory.decodeFile(gain.path))
         try {
             assertEquals(0, map.getPixel(0, 0) and 255)
             assertTrue((map.getPixel(7, 0) and 255) >= 253)
         } finally {
             map.recycle()
+        }
+    }
+
+    @Test fun rolledOffPrintHighlightsReachHdrWithoutBoostingTheFrameOrShadows() {
+        val width = 96
+        val height = 32
+        val sdr = linear(width, height) { x ->
+            when (x) {
+                in 0..11, in 84..95 -> 1f
+                in 48..63 -> .38f
+                in 64..79 -> .64f
+                else -> .18f
+            }
+        }
+        // This scan has no unclipped RGB signal above reference white.
+        val gain = files.newFile()
+        val range = UltraHdrJpeg.encodeGainMap(sdr, sdr, width, height, OutputColorSpace.SRGB, gain, {},
+            restoreAboveReferenceWhiteOnly = true, isPhoto = { x, _ -> x in 12.0..84.0 }) {}
+        assertTrue(range.maxGainStops > range.displayHeadroomStops)
+        val samples = checkNotNull(BitmapFactory.decodeFile(gain.path))
+        try {
+            fun level(x: Int) = samples.getPixel(x, 4) and 255
+            assertTrue("White frame gained HDR brightness", level(1) <= 2)
+            assertTrue("Shadow gained HDR brightness", level(6) <= 2)
+            assertTrue("The highlight shoulder has no gradation", level(13) < level(17))
+            val displayWeight = (log2(1.75f) / range.displayHeadroomStops).coerceAtMost(1f)
+            val hdrY = .64f * 2f.pow((level(17) / 255f) * range.maxGainStops * displayWeight)
+            assertTrue("The print highlight should exceed SDR white, got $hdrY", hdrY > 1.45f)
+        } finally {
+            samples.recycle()
         }
     }
 

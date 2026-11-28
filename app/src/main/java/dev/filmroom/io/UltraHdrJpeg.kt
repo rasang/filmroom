@@ -17,12 +17,17 @@ import kotlin.math.roundToInt
 /** Full-size JPEG/R with an independently encoded, bounded luminance gain map. */
 internal object UltraHdrJpeg {
     private const val MAX_GAIN_STOPS = 2f
+    private const val MAX_GAIN_RATIO = 4f
+    private const val MIN_METADATA_STOPS = .05f
     private const val MAX_GAIN_SIDE = 1536
     private const val MAX_GAIN_PIXELS = 1_048_576
+    private const val LUMINANCE_BINS = 1024
     private const val MPF_PAYLOAD_BYTES = 86
     private const val XMP_NAMESPACE = "http://ns.adobe.com/xap/1.0/\u0000"
     private const val GAIN_NAMESPACE = "http://ns.adobe.com/hdr-gain-map/1.0/"
     private const val ISO_NAMESPACE = "urn:iso:std:iso:ts:21496:-1\u0000"
+
+    data class GainRange(val maxGainStops: Float, val displayHeadroomStops: Float)
 
     private fun scanCeiling(brightnessEv: Double) = 2.0.pow(brightnessEv).toFloat()
 
@@ -54,10 +59,12 @@ internal object UltraHdrJpeg {
         checkActive()
     }
 
-    /** Average log gain over each map pixel. Shadows and unchanged luminance have unit gain. */
+    /** Preserve scan headroom and expand the upper tones of the finished photograph. */
     fun encodeGainMap(sdr: File, hdr: File, width: Int, height: Int, colorSpace: OutputColorSpace,
-                      jpeg: File, checkActive: () -> Unit, highlightWhite: Float? = null, onRow: (Int) -> Unit): Float {
-        require(highlightWhite == null || highlightWhite in 0f..1f)
+                      jpeg: File, checkActive: () -> Unit, referenceWhite: Float = 1f,
+                      restoreAboveReferenceWhiteOnly: Boolean = false, isPhoto: ((Double, Double) -> Boolean)? = null,
+                      onRow: (Int) -> Unit): GainRange {
+        require(referenceWhite > 0f && referenceWhite <= 1f)
         val byteCount = LinearRgb.byteCount(width, height)
         require(sdr.length() == byteCount && hdr.length() == byteCount)
         var sample = 4
@@ -70,6 +77,8 @@ internal object UltraHdrJpeg {
         val columnCounts = IntArray(mapWidth)
         val rowCounts = IntArray(mapHeight)
         val stops = FloatArray(mapWidth * mapHeight)
+        val luminance = FloatArray(stops.size)
+        val peakChannel = FloatArray(stops.size)
         columns.forEach { columnCounts[it]++ }
         val (rY, gY, bY) = when (colorSpace) {
             OutputColorSpace.SRGB -> Triple(.2126f, .7152f, .0722f)
@@ -92,31 +101,89 @@ internal object UltraHdrJpeg {
                     rowCounts[mapY]++
                     val rowOffset = mapY * mapWidth
                     for (x in 0 until width) {
-                        val r = base.getFloat()
-                        val g = base.getFloat()
-                        val b = base.getFloat()
-                        val hr = extended?.getFloat() ?: r
-                        val hg = extended?.getFloat() ?: g
-                        val hb = extended?.getFloat() ?: b
-                        val sdrY = rY * r.coerceIn(0f, 1f) + gY * g.coerceIn(0f, 1f) + bY * b.coerceIn(0f, 1f)
+                        val baseR = base.getFloat()
+                        val baseG = base.getFloat()
+                        val baseB = base.getFloat()
+                        val hr = extended?.getFloat() ?: baseR
+                        val hg = extended?.getFloat() ?: baseG
+                        val hb = extended?.getFloat() ?: baseB
+                        val r = baseR.coerceIn(0f, 1f)
+                        val g = baseG.coerceIn(0f, 1f)
+                        val b = baseB.coerceIn(0f, 1f)
+                        val sdrY = rY * r + gY * g + bY * b
                         val hdrY = rY * hr.coerceAtLeast(0f) + gY * hg.coerceAtLeast(0f) + bY * hb.coerceAtLeast(0f)
                         if (!sdrY.isFinite() || !hdrY.isFinite()) throw IOException("Nonfinite HDR luminance")
+                        val at = rowOffset + columns[x]
+                        luminance[at] += sdrY
+                        peakChannel[at] = maxOf(peakChannel[at], maxOf(r, g, b))
                         // An unrolled tone curve also changes the shoulder below white.
                         // Add only its above-white signal to the matching SDR rendition.
-                        val targetY = if (highlightWhite == null) hdrY else sdrY + (hdrY - highlightWhite).coerceAtLeast(0f)
+                        val targetY = if (restoreAboveReferenceWhiteOnly) {
+                            sdrY + (hdrY - maxOf(sdrY, referenceWhite)).coerceAtLeast(0f)
+                        } else hdrY
                         if (targetY > sdrY) {
-                            stops[rowOffset + columns[x]] += log2((targetY / sdrY.coerceAtLeast(.0001f)).coerceIn(1f, 4f))
+                            stops[at] += log2((targetY / sdrY.coerceAtLeast(.0001f)).coerceIn(1f, MAX_GAIN_RATIO))
                         }
                     }
                     onRow(y + 1)
                 }
             }
         }
-        var peak = .05f // A neutral gain map still needs a nonzero metadata range.
-        for (y in 0 until mapHeight) for (x in 0 until mapWidth) {
-            val at = y * mapWidth + x
-            stops[at] = (stops[at] / (rowCounts[y] * columnCounts[x])).coerceAtMost(MAX_GAIN_STOPS)
-            peak = maxOf(peak, stops[at])
+        val histogram = IntArray(LUMINANCE_BINS + 1)
+        var photoCells = 0
+        val cellWidth = width.toDouble() / mapWidth
+        val cellHeight = height.toDouble() / mapHeight
+        for (y in 0 until mapHeight) {
+            checkActive()
+            for (x in 0 until mapWidth) {
+                val at = y * mapWidth + x
+                val count = rowCounts[y] * columnCounts[x]
+                stops[at] = (stops[at] / count).coerceAtMost(MAX_GAIN_STOPS)
+                // Keep the entire bilinear footprint of a boosted sample inside the aperture.
+                if (isPhoto != null) {
+                    val left = (x - .5) * cellWidth
+                    val right = (x + 1.5) * cellWidth
+                    val top = (y - .5) * cellHeight
+                    val bottom = (y + 1.5) * cellHeight
+                    if (!isPhoto(left, top) || !isPhoto(right, top) ||
+                        !isPhoto(left, bottom) || !isPhoto(right, bottom)) {
+                        stops[at] = 0f
+                        luminance[at] = 0f
+                        continue
+                    }
+                }
+                val level = (luminance[at] / count / referenceWhite).coerceIn(0f, 1f)
+                luminance[at] = level
+                histogram[(level * LUMINANCE_BINS).roundToInt()]++
+                photoCells++
+            }
+        }
+        // Print and direct-scan profiles can have different white levels even with
+        // identical exposure. Anchor the expansion to the finished photo's top 0.2%.
+        val white = maxOf(.35f, percentile(histogram, photoCells, .998f))
+        val knee = maxOf(.24f, .60f * white, percentile(histogram, photoCells, .50f) + .065f)
+        val span = (white - knee).coerceAtLeast(.075f)
+        val whiteLift = minOf(1.65f - white, (MAX_GAIN_RATIO - 1f) * white)
+        var peak = MIN_METADATA_STOPS
+        var displayPeak = 1f
+        for (y in 0 until mapHeight) {
+            checkActive()
+            for (x in 0 until mapWidth) {
+                val at = y * mapWidth + x
+                val level = luminance[at]
+                if (level > knee) {
+                    val t = ((level - knee) / span).coerceAtMost(1f)
+                    val lift = whiteLift * t * t * (3f - 2f * t)
+                    val expansion = log2((1f + lift / level).coerceAtMost(MAX_GAIN_RATIO))
+                    stops[at] = maxOf(stops[at], expansion)
+                }
+                if (stops[at] > 0f) {
+                    peak = maxOf(peak, stops[at])
+                    // A dim pixel can need a large gain without needing that much
+                    // display headroom. Estimate headroom from reconstructed RGB.
+                    displayPeak = maxOf(displayPeak, peakChannel[at] * 2f.pow(stops[at]))
+                }
+            }
         }
         val bitmap = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
         try {
@@ -136,23 +203,33 @@ internal object UltraHdrJpeg {
             bitmap.recycle()
         }
         checkActive()
-        return peak
+        return GainRange(peak, log2(displayPeak).coerceIn(MIN_METADATA_STOPS, MAX_GAIN_STOPS))
+    }
+
+    private fun percentile(histogram: IntArray, count: Int, fraction: Float): Float {
+        var index = ((count - 1) * fraction).toInt()
+        for ((bin, frequency) in histogram.withIndex()) {
+            index -= frequency
+            if (index < 0) return bin.toFloat() / LUMINANCE_BINS
+        }
+        return 0f
     }
 
     /** Add metadata and an auxiliary JPEG without re-encoding either JPEG's image data. */
-    fun write(base: File, gainMap: File, peak: Float, out: OutputStream,
+    fun write(base: File, gainMap: File, range: GainRange, out: OutputStream,
               checkActive: () -> Unit, onBytes: (Long, Long) -> Unit) {
-        require(peak.isFinite() && peak > 0f && peak <= MAX_GAIN_STOPS)
+        require(range.maxGainStops in MIN_METADATA_STOPS..MAX_GAIN_STOPS)
+        require(range.displayHeadroomStops in MIN_METADATA_STOPS..MAX_GAIN_STOPS)
         val basePrefix = jpegMetadataEnd(base)
         val gainPrefix = jpegMetadataEnd(gainMap)
-        val gainStops = peak.toString()
+        val gainStops = range.maxGainStops
         val gainXmp = xmp("""
             <rdf:Description xmlns:hdrgm="$GAIN_NAMESPACE" hdrgm:Version="1.0"
                 hdrgm:BaseRenditionIsHDR="False" hdrgm:GainMapMin="0" hdrgm:GainMapMax="$gainStops"
                 hdrgm:Gamma="1" hdrgm:OffsetSDR="0" hdrgm:OffsetHDR="0"
-                hdrgm:HDRCapacityMin="0" hdrgm:HDRCapacityMax="$gainStops"/>
+                hdrgm:HDRCapacityMin="0" hdrgm:HDRCapacityMax="${range.displayHeadroomStops}"/>
         """.trimIndent())
-        val gainIso = segment(0xe2, isoGainMetadata(peak))
+        val gainIso = segment(0xe2, isoGainMetadata(range))
         val gainBytes = gainMap.length() + gainXmp.size + gainIso.size
         val primaryXmp = xmp("""
             <rdf:Description xmlns:Container="http://ns.google.com/photos/1.0/container/"
@@ -221,17 +298,16 @@ internal object UltraHdrJpeg {
         """<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">$description</rdf:RDF></x:xmpmeta>"""
         ).toByteArray(Charsets.UTF_8))
 
-    private fun isoGainMetadata(peak: Float) = binary {
+    private fun isoGainMetadata(range: GainRange) = binary {
         writeBytes(ISO_NAMESPACE)
         writeInt(0) // Minimum and writer versions, each uint16.
         writeByte(0x40) // Single channel, in the primary image's color space.
         val denominator = 1_000_000
         fun fraction(n: Int, d: Int = 1) { writeInt(n); writeInt(d) }
-        val peakNumerator = (peak * denominator).roundToInt()
         fraction(0) // Base headroom.
-        fraction(peakNumerator, denominator) // Alternate headroom.
+        fraction((range.displayHeadroomStops * denominator).roundToInt(), denominator)
         fraction(0) // Minimum log2 gain.
-        fraction(peakNumerator, denominator)
+        fraction((range.maxGainStops * denominator).roundToInt(), denominator)
         fraction(1) // Gamma.
         fraction(0) // Base offset.
         fraction(0) // Alternate offset.

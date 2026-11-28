@@ -552,10 +552,9 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }finally{if(!completed)target.delete()}
     }
 
-    suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrHighlightWhite:Float?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
+    suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrReferenceWhite:Float=1f,hdrRestoreAboveReferenceWhiteOnly:Boolean=false,hdrPhotoArea:((Double,Double)->Boolean)?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
         val colorSpace=OutputColorSpace.parse(outputColorSpace)
         require((format==ExportFormat.ULTRA_HDR)==(hdrSource!=null))
-        require(hdrHighlightWhite==null || hdrSource!=null)
         val committed:(ExportResult)->Unit={result->trace.committed();onCommitted(result)}
         trace.mark(Stage.ENCODE_START)
         val gpsDiagnostic:(GpsDiagnosticInfo)->Unit={info->Diagnostics.event(trace.id,Stage.ENCODE_PROGRESS,SafeInfo(gps=info))}
@@ -566,12 +565,13 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         val encoded=File(input.parentFile,"codec-output-${UUID.randomUUID()}.${format.extension}")
         var gainMap:File?=null
         try{
-            val peak=if(hdrSource==null)0f else {
+            val gainRange=hdrSource?.let { hdr ->
                 val target=File.createTempFile("hdr-gain-", ".jpg", input.parentFile)
                 gainMap=target
                 withContext(Dispatchers.IO) {
                     val job=currentCoroutineContext()
-                    UltraHdrJpeg.encodeGainMap(input,privateFile(hdrSource),width,height,colorSpace,target,{job.ensureActive()},hdrHighlightWhite){
+                    UltraHdrJpeg.encodeGainMap(input,privateFile(hdr),width,height,colorSpace,target,{job.ensureActive()},
+                        hdrReferenceWhite,hdrRestoreAboveReferenceWhiteOnly,hdrPhotoArea){
                         onWork("gain",it.toLong(),height.toLong(),false)
                     }.also { onWork("gain",1,1,true) }
                 }
@@ -593,7 +593,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             applyMetadata(encoded,if(gainMap==null)format else ExportFormat.JPEG,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
             return@run exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
                 val gain=gainMap
-                if(gain!=null)UltraHdrJpeg.write(encoded,gain,peak,out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
+                if(gain!=null)UltraHdrJpeg.write(encoded,gain,checkNotNull(gainRange),out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
                 else encoded.inputStream().buffered().use{stream->val bytes=ByteArray(64*1024);var written=0L;val total=encoded.length();onWork("copy",0,total,false);while(true){job.ensureActive();val n=stream.read(bytes);if(n<0)break;out.write(bytes,0,n);written+=n;onWork("copy",written,total,false)}}
                 true
             }
