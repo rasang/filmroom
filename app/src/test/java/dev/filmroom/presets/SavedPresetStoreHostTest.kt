@@ -171,7 +171,7 @@ class SavedPresetStoreHostTest {
         val fields = EditorState::class.java.declaredFields.filter {
             !Modifier.isStatic(it.modifiers) && !it.isSynthetic
         }
-        assertEquals("Update this fixture when the editor gains a parameter", 92, fields.size)
+        assertEquals("Update this fixture when the editor parameters change", 91, fields.size)
         fields.forEach { field ->
             field.isAccessible = true
             assertNotEquals("Fixture must exercise ${field.name}", field.get(defaults), field.get(input))
