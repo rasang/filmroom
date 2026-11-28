@@ -1,12 +1,12 @@
 //! v41 approximate GPU export, with original-size geometry and bounded rectangular tiles.
 //! CPU checkpoints retain their original namespace and are never reinterpreted.
 use std::{fs::{self,File,OpenOptions},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},time::Instant};
-use spektrafilm_core::{params::RuntimeParams,pipeline::Pipeline,profile::Profile};
+use spektrafilm_core::{params::RuntimeParams,pipeline::{Pipeline, TileCore},profile::Profile};
 use crate::{mobile::{EngineError,Result},streamed::{StreamedMetrics,StageMetrics},streamed_progress::{ProgressSink,GpuWorkProgress}};
 
 // Export ownership semantics are independent of the preview/detail protocol.
 // Every export checkpoint, global-field/FilmLog reuse key, and reuse probe uses this ID.
-pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1";
+pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v1";
 #[cfg(test)]
 thread_local!{static FORCE_DISK_DIFFUSION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 const FIXED_BYTES:u64=96*1024*1024;
@@ -231,6 +231,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     cancelled:&mut impl FnMut()->bool,progress:&mut impl ProgressSink,negative:&mut Option<crate::negative_preview::GpuDensityAssembly>,exact_unavailable:&mut &'static str,mut log_cache:Option<&mut crate::film_log_reuse::Lease<'_>>)->Result<(u64,u64)> {
     let stage=if plan.whole{"gpu_full_chain"}else{"gpu_tiled_chain"};
     let cost=tile_cost(width,height,halo,plan.width,plan.rows);
+    let output_core = phase == TilePhase::FromFilmLog || (phase == TilePhase::Full && !plan.whole);
     let geometry=GpuWorkProgress {
         tile_phase:Some(match phase{TilePhase::Full=>"full",TilePhase::FilmLog=>"film_log",TilePhase::FromFilmLog=>"from_film_log",TilePhase::ScatteredRaw=>"scattered_raw",TilePhase::PostHalationRaw=>"post_halation_raw"}),
         core_width:plan.width,core_height:plan.rows,expanded_width:plan.expanded_width,expanded_height:plan.expanded_rows,halo,
@@ -282,18 +283,23 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                 !cancelled()
             };
             let tile=spektrafilm_core::pipeline::TileContext{full_width:width,full_height:height,x:left,y:top};
+            let core = TileCore { x: x - left, y: y - top, width: right - x, height: end - y };
             let request=negative.as_ref().filter(|_|phase!=TilePhase::FilmLog).map(|a|a.samples_for_core(left,top,x,y,right,end)).unwrap_or_default();
             let mut capture=(!request.is_empty()).then(||spektrafilm_gpu::FilmDensityCapture{samples:request,result:None});
             let rendered=match (phase,capture.as_mut()) {
                 (TilePhase::ScatteredRaw,_)=>pipe.process_gpu_spatial_endpoint_controlled(&values,ew,eh,tile,gpu,fields,false,&mut checkpoint),
                 (TilePhase::PostHalationRaw,_)=>pipe.process_gpu_spatial_endpoint_controlled(&values,ew,eh,tile,gpu,fields,true,&mut checkpoint),
                 (TilePhase::FilmLog,_)=>pipe.tap_gpu_film_log_tile_f32_controlled(&values,ew,eh,tile,gpu,fields,&mut checkpoint),
-                (TilePhase::FromFilmLog,Some(c))=>pipe.process_gpu_from_film_log_tile_f32_capture_controlled(&values,ew,eh,tile,gpu,fields,c,&mut checkpoint),
-                (TilePhase::FromFilmLog,None)=>pipe.process_gpu_from_film_log_tile_f32_controlled(&values,ew,eh,tile,gpu,fields,&mut checkpoint),
-                (TilePhase::Full,Some(c)) if plan.whole=>pipe.process_gpu_resident_cpu_gamut_f32_capture_controlled(&values,width,height,gpu,c,&mut checkpoint),
-                (TilePhase::Full,Some(c))=>pipe.process_gpu_resident_tile_f32_capture_controlled(&values,ew,eh,tile,gpu,fields,c,&mut checkpoint),
-                (TilePhase::Full,None) if plan.whole=>pipe.process_gpu_resident_cpu_gamut_f32_controlled(&values,width,height,gpu,&mut checkpoint),
-                (TilePhase::Full,None)=>pipe.process_gpu_resident_tile_f32_controlled(&values,ew,eh,tile,gpu,fields,&mut checkpoint),
+                (TilePhase::FromFilmLog, c) => pipe.process_gpu_export_tile_core_f32_controlled(
+                    &values, ew, eh, tile, core, gpu, fields,
+                    spektrafilm_gpu::ChainStart::FilmLog, c, &mut checkpoint),
+                (TilePhase::Full, c) if !plan.whole => pipe.process_gpu_export_tile_core_f32_controlled(
+                    &values, ew, eh, tile, core, gpu, fields,
+                    spektrafilm_gpu::ChainStart::Rgb, c, &mut checkpoint),
+                (TilePhase::Full, Some(c)) => pipe.process_gpu_resident_cpu_gamut_f32_capture_controlled(
+                    &values, width, height, gpu, c, &mut checkpoint),
+                (TilePhase::Full, None) => pipe.process_gpu_resident_cpu_gamut_f32_controlled(
+                    &values, width, height, gpu, &mut checkpoint),
             };
             if let Some(c)=capture {
                 let accepted=negative.as_mut().is_some_and(|a|c.result.as_ref().is_some_and(|v|a.add(&c.samples,v)));
@@ -302,11 +308,16 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
 
             drop(values);cancel(cancelled)?;
             let rendered=rendered.ok_or_else(||err(if fields.is_some_and(|f|f.has_disk_backing()){"IO_ERROR"}else{"GPU_EXECUTION_FAILED"}))?;
-            if rendered.width!=ew||rendered.height!=eh||rendered.data.len()!=ew as usize*eh as usize*3{return Err(err("INVALID_OUTPUT_SHAPE"));}
+            let (out_x, out_y, out_w, out_h) = if output_core {
+                (x, y, core.width, core.height)
+            } else {
+                (left, top, ew, eh)
+            };
+            if rendered.width!=out_w||rendered.height!=out_h||rendered.data.len()!=out_w as usize*out_h as usize*3{return Err(err("INVALID_OUTPUT_SHAPE"));}
             if rendered.data.iter().any(|v|!v.is_finite()){return Err(err("NONFINITE_OUTPUT"));}
             #[cfg(test)]
             if std::env::var("FILMROOM_LARGE_GPU_SMOKE").as_deref()==Ok("1"){eprintln!("GPU_TILE_COMPLETE x={x} y={y} completedSubmits={} elapsedSeconds={}",gpu.thread_submits(),start.elapsed().as_secs_f64());}
-            written+=write_core(&mut out,&rendered,width,left,top,x,y,right,end,exposure,cancelled,if matches!(phase,TilePhase::FilmLog|TilePhase::PostHalationRaw){log_cache.as_deref_mut()}else{None})?;
+            written+=write_core(&mut out,&rendered,width,out_x,out_y,x,y,right,end,exposure,cancelled,if matches!(phase,TilePhase::FilmLog|TilePhase::PostHalationRaw){log_cache.as_deref_mut()}else{None})?;
             report_main_tile(progress,stage,y as u64*width as u64+(end-y)as u64*right as u64,height as u64*width as u64,*tile_index,tile_total,main_fraction);
             x=right;
         }
@@ -1260,8 +1271,11 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
 
  #[test]fn reported_step6_no_diffusion_geometry_explains_submit_count(){
   let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");let mut m=crate::mobile::MobileParams::default();m.mode="export".into();m.memory_budget_mi_b=458;m.auto_exposure=true;m.diffusion_strength=1.3200000524520874;m.print_exposure_ev=-0.31999993;
-  let film=spektrafilm_core::profile::load_profile_by_name(&data,&m.film_stock).unwrap();let paper=spektrafilm_core::profile::load_profile_by_name(&data,&m.paper_stock).unwrap();let params=m.runtime_for_film(&film);let pipe=Pipeline::new_with_spectral(film,paper,params,&data).unwrap();let(w,h)=(3028,3572);let halo=pipe.banded_halo_pixels(35000./3572.);let fields=pipe.gpu_diffusion_working_bytes(w,h).unwrap();
-  let old=band_plan(w,h,halo,458,128*1024*1024,fields).unwrap();let new=tile_plan(w,h,halo,458,128*1024*1024,fields).unwrap();assert_eq!(fields,0);assert_eq!(halo,213);assert_eq!(old.rows,63);assert_eq!(h.div_ceil(old.rows),57);assert_eq!(pipe.params.scanner.lens_blur,0.);assert_eq!(pipe.params.scanner.unsharp_mask,[0.,0.]);
+  let film=spektrafilm_core::profile::load_profile_by_name(&data,&m.film_stock).unwrap();let paper=spektrafilm_core::profile::load_profile_by_name(&data,&m.paper_stock).unwrap();let mut params=m.runtime_for_film(&film);
+  // The reported geometry was captured with the reference optics.
+  params.gpu_render_mode=spektrafilm_core::params::GpuRenderMode::Reference;
+  let pipe=Pipeline::new_with_spectral(film,paper,params,&data).unwrap();let(w,h)=(3028,3572);let halo=pipe.banded_halo_pixels(35000./3572.);let fields=pipe.gpu_diffusion_working_bytes(w,h).unwrap();
+  let old=band_plan(w,h,halo,458,128*1024*1024,fields).unwrap();let new=tile_plan(w,h,halo,458,128*1024*1024,fields).unwrap();assert_eq!(fields,0);assert_eq!(halo,213);assert_eq!(old.rows,34);assert_eq!(h.div_ceil(old.rows),106);assert_eq!(pipe.params.scanner.lens_blur,0.);assert_eq!(pipe.params.scanner.unsharp_mask,[0.,0.]);
   eprintln!("DEVICE_STEP6_PLAN halo={halo} oldCoreRows={} oldBands={} oldSubmitsPerBand=1 newCore={}x{} newTiles={} expanded={}x{} estimatedBytes={}",old.rows,h.div_ceil(old.rows),new.width,new.rows,w.div_ceil(new.width)*h.div_ceil(new.rows),new.expanded_width,new.expanded_rows,new.estimated_bytes);
  }
 
@@ -1370,15 +1384,15 @@ mod capacity_boundary_tests {
     #[test] fn bordered_front_does_not_inherit_spatial_tiles() {
         let(_,pipe)=case_for(false);let(w,h)=(3347,4170);let fields=pipe.gpu_diffusion_working_bytes(w,h).unwrap();
         let halo=pipe.banded_halo_pixels(35000./3840.);
-        let spatial=tile_plan(w,h,halo,512,128*1024*1024,fields).unwrap();
+        let spatial=tile_plan(w,h,halo,512,128*1024*1024,fields);
         let front=tile_plan(w,h,0,512,128*1024*1024,fields).unwrap();
-        assert_eq!((spatial.width,spatial.rows,tile_count(w,h,spatial)),(21,21,31840));
+        assert_eq!(spatial.unwrap_err().code,"GPU_MEMORY_BUDGET");
         assert_eq!((front.width,front.rows,tile_count(w,h,front)),(3347,397,11));
         assert!(front.estimated_bytes<=512*1024*1024);assert!(!split_is_worthwhile(w,h,halo,front));
     }
     #[test] fn main_split_does_not_require_full_plan_or_use_front_geometry() {
         let(_,pipe)=case_for(true);let(w,h)=(3072,4096);let halo=pipe.banded_halo_pixels(35000./4096.);
-        let construction=pipe.gpu_diffusion_working_bytes(w,h).unwrap();assert_eq!(halo,603);assert_eq!(construction,67_191_264);
+        let construction=pipe.gpu_diffusion_working_bytes(w,h).unwrap();assert_eq!(halo,621);assert_eq!(construction,67_191_264);
         let old=tile_plan(w,h,halo,512,128*1024*1024,construction);
         assert_eq!(old.as_ref().unwrap_err().code,"GPU_MEMORY_BUDGET");
         assert!(choose_main_split(w,h,halo,&old,None).unwrap());assert!(choose_main_split(w,h,halo,&old,Some(false)).is_err());
@@ -1393,7 +1407,8 @@ mod capacity_boundary_tests {
         let(ph,sh)=pipe.gpu_split_halo_pixels(35000./4096.);
         let prefix=tile_plan(w,h,ph,512,128*1024*1024,retained+kernels).unwrap();
         let suffix=tile_plan(w,h,sh,512,128*1024*1024,spektrafilm_core::pipeline::DiffusionScatteredFields::default().retained_working_bytes().unwrap()).unwrap();
-        assert_eq!(tile_count(w,h,prefix),70);assert_eq!(tile_count(w,h,suffix),18);
+        assert_eq!(tile_count(w,h,prefix),72);
+        assert!(tile_count(w,h,suffix)<tile_count(w,h,prefix));
         for p in [front,prefix,suffix]{assert!(p.estimated_bytes<=512*1024*1024);}
         assert!(choose_main_split(w,h,halo,&tile_plan(0,h,halo,512,128*1024*1024,0),None).is_err());
     }

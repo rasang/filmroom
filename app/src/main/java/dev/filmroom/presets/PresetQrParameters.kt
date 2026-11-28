@@ -74,7 +74,6 @@ internal object PresetQrParameters {
         "diffusionFilter" to setOf("off", "glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"),
         "printDiffusionFilter" to setOf("off", "glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"),
         "outputRoute" to setOf("print", "direct"),
-        "gpuRenderMode" to dev.filmroom.model.GpuRenderMode.entries.map { it.wireValue }.toSet(),
         "preferredOutputRoute" to setOf("print", "direct"),
         "outputColorSpace" to setOf("sRGB", "Display P3", "Adobe RGB (1998)"),
         "printIlluminant" to setOf("TH-KG3", "D50", "D55", "D65"),
@@ -138,11 +137,14 @@ internal object PresetQrParameters {
             if (path == "parameters" && key == "noFilmGrainEnabled") {
                 require(value is Boolean); continue
             }
+            if (path == "parameters" && key == "gpuRenderMode") {
+                require(value is String && value in setOf("reference", "optimized", "fast"))
+                continue
+            }
             val special = when {
                 path == "parameters" && key == "preferredOutputRoute" -> "nullableString"
                 path == "parameters.imprint" && key == "manualDateTime" -> "nullableString"
                 path == "parameters" && key == "mediumFormat" -> "string"
-                path == "parameters" && key == "gpuRenderMode" -> "gpuMode"
                 (path == "parameters.composition" || path == "parameters.crop.transform") && key == "targetAspect" -> "number"
                 (path == "parameters.composition" || path == "parameters.crop.transform") && key == "straightenDegrees" -> "finiteNumber"
                 else -> null
@@ -152,7 +154,6 @@ internal object PresetQrParameters {
             when {
                 special == "nullableString" -> require(value === JSONObject.NULL || value is String && value.length <= 128)
                 special == "string" -> require(value is String || frozenNulls && value === JSONObject.NULL)
-                special == "gpuMode" -> require(value is String && value in choices.getValue(key))
                 special == "finiteNumber" -> require(value is Number && value.toDouble().isFinite())
                 special == "number" -> require(value is Number && value.toDouble().isFinite() || frozenNulls && value === JSONObject.NULL)
                 base is JSONObject -> { require(value is JSONObject); result.put(key, merge(value, base, "$path.$key", frozenNulls)); continue }

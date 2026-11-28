@@ -7,7 +7,6 @@ import dev.filmroom.model.CompositionTransform
 import dev.filmroom.model.CropMode
 import dev.filmroom.model.CropSettings
 import dev.filmroom.model.EditorState
-import dev.filmroom.model.GpuRenderMode
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -71,7 +70,6 @@ class SavedPresetCoverageHostTest {
         probe("grainUniformity") { it.copy(grainUniformity = .85f) },
         probe("outputRoute") { it.copy(outputRoute = "direct") },
         probe("useGpu") { it.copy(useGpu = false) },
-        probe("gpuRenderMode") { it.copy(gpuRenderMode = GpuRenderMode.FAST) },
         probe("outputColorSpace") { it.copy(outputColorSpace = "Display P3") },
         probe("outputGamut") { it.copy(outputGamut = false) },
         probe("printExposureEv") { it.copy(printExposureEv = .6f) },

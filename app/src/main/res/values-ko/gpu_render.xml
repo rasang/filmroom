@@ -1,5 +1,0 @@
-<resources>
-    <string name="gpu_render_reference">기존 알고리즘</string>
-    <string name="gpu_render_optimized">멀티스케일</string>
-    <string name="gpu_render_fast">멀티스케일 + 빠른 입자</string>
-</resources>

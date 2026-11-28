@@ -38,6 +38,16 @@ class PresetQrCompactHostTest {
             assertEquals(PresetQrCodec.Draft(name,state),PresetQrCodec.decode(text))
         }
     }
+    @Test fun legacyGpuModesAreAcceptedAndDroppedOnImport() {
+        val state = EditorState(useGpu = false, brightness = .5f)
+        val snapshot = SavedPresetStore.snapshot(state)
+        for (mode in listOf("reference", "optimized", "fast")) {
+            val legacy = JSONObject(snapshot).put("gpuRenderMode", mode)
+            val restored = PresetQrParameters.read(legacy, frozenNulls = true)
+            assertEquals(state, restored)
+            assertFalse(JSONObject(SavedPresetStore.snapshot(restored)).has("gpuRenderMode"))
+        }
+    }
     @Test fun realPresetsAndExactFloatDoubleValuesRoundTrip() {
         for ((name,state) in samples()) {
             val encoded=PresetQrCodec.encode(name,state)

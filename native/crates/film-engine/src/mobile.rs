@@ -139,8 +139,9 @@ pub struct MobileParams {
     pub grain_clump_size_um:f64,
     pub grain_clump_strength_nm:f64,
     pub use_gpu:bool,
-    #[serde(skip_serializing_if = "GpuRenderMode::is_reference")]
-    pub gpu_render_mode: GpuRenderMode,
+    // Accept the field written by older editor and export versions.
+    #[serde(rename = "gpuRenderMode", skip_serializing)]
+    _legacy_gpu_render_mode: Option<GpuRenderMode>,
     pub grain_red_scale:f64,pub grain_green_scale:f64,pub grain_blue_scale:f64,pub halation_color:String,
     pub neutral_filters_from_database:bool,
     pub neutral_cyan:f64,
@@ -160,7 +161,7 @@ pub struct MobileParams {
 
 }
 impl Default for MobileParams {
-    fn default() -> Self { Self { zoom_refinement_edge:None,pre_imaging:None,preview_source:None,export_reuse_reserve_bytes:None,preview_metering:None,checkpoint_directory:None,schema_version:1,film_stock:"kodak_portra_400".into(),paper_stock:"kodak_portra_endura".into(),output_route:"print".into(),film_exposure_ev:0.,brightness_ev:0.,contrast:1.,warmth:0.,saturation:1.,grain_amount:1.,grain_size:1.,halation_amount:1.,halation_size:1.,diffusion_filter:"off".into(),diffusion_strength:0.5,diffusion_size:1.,print_diffusion_filter:"off".into(),print_diffusion_strength:0.5,print_diffusion_size:1.,print_yellow:0.,print_magenta:0.,preflash:0.,scan_sharpen_amount:0.,scan_sharpen_radius:0.7,film_format_mm:35.,lens_blur_um:0.,scan_blur:0.,scatter_amount:1.,scatter_size:1.,halation_bounces:3,halation_decay:0.5,halation_normalize:true,dir_amount:1.,dir_diffusion_um:20.,dir_same_layer:1.,dir_inter_layer:1.,grain_sublayers:true,grain_layers:1,grain_blur:0.65,grain_dye_cloud:1.,grain_uniformity:1.,seed:42,mode:"preview".into(),memory_budget_mi_b:384,output_color_space:"sRGB".into(),output_gamut:true,print_exposure_ev:0.,print_illuminant:"TH-KG3".into(),print_compensation:true,normalize_print_exposure:true,preflash_yellow:0.,preflash_magenta:0.,scan_white_correction:false,scan_black_correction:false,scan_white_level:0.98,scan_black_level:0.01,auto_exposure:false,metering:"center_weighted".into(),highlight_boost_ev:0.,highlight_boost_range:0.3,highlight_protect_ev:4.,scan_glare_percent:0.,scan_glare_roughness:0.7,scan_glare_blur:0.5,grain_clump_size_um:0.2,grain_clump_strength_nm:30.,use_gpu:true,gpu_render_mode:GpuRenderMode::Reference,grain_red_scale:1.,grain_green_scale:1.,grain_blue_scale:1.,halation_color:"stock".into(),neutral_filters_from_database:true,neutral_cyan:0.,neutral_magenta:65.,neutral_yellow:55.,film_gamma:1.,paper_gamma:1.,paper_gamma_fast:1.,paper_gamma_slow:1.,paper_gamma_red:1.,paper_gamma_green:1.,paper_gamma_blue:1.,paper_developer_exhaustion:0.,film_development_time:0.,paper_development_time:0., } }
+    fn default() -> Self { Self { zoom_refinement_edge:None,pre_imaging:None,preview_source:None,export_reuse_reserve_bytes:None,preview_metering:None,checkpoint_directory:None,schema_version:1,film_stock:"kodak_portra_400".into(),paper_stock:"kodak_portra_endura".into(),output_route:"print".into(),film_exposure_ev:0.,brightness_ev:0.,contrast:1.,warmth:0.,saturation:1.,grain_amount:1.,grain_size:1.,halation_amount:1.,halation_size:1.,diffusion_filter:"off".into(),diffusion_strength:0.5,diffusion_size:1.,print_diffusion_filter:"off".into(),print_diffusion_strength:0.5,print_diffusion_size:1.,print_yellow:0.,print_magenta:0.,preflash:0.,scan_sharpen_amount:0.,scan_sharpen_radius:0.7,film_format_mm:35.,lens_blur_um:0.,scan_blur:0.,scatter_amount:1.,scatter_size:1.,halation_bounces:3,halation_decay:0.5,halation_normalize:true,dir_amount:1.,dir_diffusion_um:20.,dir_same_layer:1.,dir_inter_layer:1.,grain_sublayers:true,grain_layers:1,grain_blur:0.65,grain_dye_cloud:1.,grain_uniformity:1.,seed:42,mode:"preview".into(),memory_budget_mi_b:384,output_color_space:"sRGB".into(),output_gamut:true,print_exposure_ev:0.,print_illuminant:"TH-KG3".into(),print_compensation:true,normalize_print_exposure:true,preflash_yellow:0.,preflash_magenta:0.,scan_white_correction:false,scan_black_correction:false,scan_white_level:0.98,scan_black_level:0.01,auto_exposure:false,metering:"center_weighted".into(),highlight_boost_ev:0.,highlight_boost_range:0.3,highlight_protect_ev:4.,scan_glare_percent:0.,scan_glare_roughness:0.7,scan_glare_blur:0.5,grain_clump_size_um:0.2,grain_clump_strength_nm:30.,use_gpu:true,_legacy_gpu_render_mode:None,grain_red_scale:1.,grain_green_scale:1.,grain_blue_scale:1.,halation_color:"stock".into(),neutral_filters_from_database:true,neutral_cyan:0.,neutral_magenta:65.,neutral_yellow:55.,film_gamma:1.,paper_gamma:1.,paper_gamma_fast:1.,paper_gamma_slow:1.,paper_gamma_red:1.,paper_gamma_green:1.,paper_gamma_blue:1.,paper_developer_exhaustion:0.,film_development_time:0.,paper_development_time:0., } }
 }
 impl MobileParams {
     pub fn parse(json: &str) -> Result<Self> {
@@ -224,7 +225,7 @@ impl MobileParams {
     }
     pub(crate) fn runtime(&self)->RuntimeParams {
         let mut p=RuntimeParams::default();
-        p.gpu_render_mode = self.gpu_render_mode;
+        p.gpu_render_mode = GpuRenderMode::Optimized;
         if let Some(frame)=&self.pre_imaging {
             p.camera.pre_imaging_version=Some(frame.version);
             p.camera.pixel_size_um_override=Some((self.film_format_mm*1000./frame.photo_width.max(frame.photo_height) as f64) as f32);
@@ -1285,6 +1286,21 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         for (i,&v) in out.iter().enumerate() {assert!((v-expect).abs()<1e-6,"sample {i}: {v} != {expect}");}
     }
     #[test] fn rejects_invalid_parameters() {for j in [r#"{"unknown":1}"#,r#"{"filmStock":"../../secret"}"#,r#"{"grainAmount":-1}"#,r#"{"schemaVersion":2}"#,r#"{"contrast":2}"#] {assert!(MobileParams::parse(j).is_err(),"{j}");}}
+    #[test]
+    fn mobile_rendering_uses_builtin_multiscale_for_legacy_and_current_requests() {
+        for (json, use_gpu) in [
+            ("{}", true),
+            (r#"{"gpuRenderMode":"reference"}"#, true),
+            (r#"{"gpuRenderMode":"optimized"}"#, true),
+            (r#"{"gpuRenderMode":"fast","useGpu":false}"#, false),
+        ] {
+            let params = MobileParams::parse(json).unwrap();
+            assert_eq!(params.runtime().gpu_render_mode, GpuRenderMode::Optimized);
+            assert_eq!(params.use_gpu, use_gpu);
+            assert!(serde_json::to_value(&params).unwrap().get("gpuRenderMode").is_none());
+        }
+    }
+
     #[test] fn accepts_documented_defaults() {let p=MobileParams::parse("{}").unwrap();assert_eq!(p.seed,42);assert_eq!(p.film_stock,"kodak_portra_400");}
     #[test] fn cancelled_generation_does_not_poison_next_job() {let e=Engine {data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};let old=e.cancel_generation.load(Ordering::Acquire);e.cancel_generation.fetch_add(1,Ordering::AcqRel);assert!(check_cancellation(&e,old).is_err());let new=e.cancel_generation.load(Ordering::Acquire);assert!(check_cancellation(&e,new).is_ok());}
     #[test] fn missing_data_cannot_create_engine() {assert!(create("/does/not/exist/film-engine-data").is_err());assert!(get(-1).is_err());destroy(-1);cancel(-1);}
@@ -1645,7 +1661,10 @@ mod encoded_reuse_probe_tests {
     fn cinestill_optical_revision_invalidates_encoded_payload_reuse() {
         assert_eq!(super::encoded_reuse_probe(false).unwrap()["algorithm"],"streamed-cpu-v1-cinestill4g-v1");
         #[cfg(feature="adreno-gpu")]
-        assert!(crate::gpu_export::ALGORITHM.ends_with("-cinestill4g-v1-donor-portra-v1"));
+        {
+            assert!(crate::gpu_export::ALGORITHM.contains("-cinestill4g-v1-donor-portra-v1-"));
+            assert!(crate::gpu_export::ALGORITHM.ends_with("-multiscale-default-v1"));
+        }
     }
     #[test]
     fn cpu_probe_is_versioned_and_never_claims_gpu() {

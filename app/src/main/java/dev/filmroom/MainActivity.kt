@@ -986,10 +986,8 @@ class MainActivity:ComponentActivity() {
         "printIlluminant"->listOf("TH-KG3","D50","D55","D65").map{it to it}
         "autoExposure"->dev.filmroom.ui.AutoExposureChoice.options
         "useGpu" -> listOf(
-            "off" to dev.filmroom.i18n.L10n.text(R.string.text_3fd47edce45b),
-            "reference" to dev.filmroom.i18n.L10n.text(R.string.gpu_render_reference),
-            "optimized" to dev.filmroom.i18n.L10n.text(R.string.gpu_render_optimized),
-            "fast" to dev.filmroom.i18n.L10n.text(R.string.gpu_render_fast)
+            "false" to dev.filmroom.i18n.L10n.text(R.string.text_3fd47edce45b),
+            "true" to dev.filmroom.i18n.L10n.text(R.string.text_7eb336e42cb5)
         )
         "neutralFiltersFromDatabase","halationNormalize","grainSublayers","printCompensation","normalizePrintExposure","scanWhiteCorrection","scanBlackCorrection","outputGamut"->listOf("false" to dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3fd47edce45b),"true" to dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8da97ddda990))
         "profileCorrections"->listOf("false" to dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3fd47edce45b),"true" to dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.profile_corrections_on))
@@ -1002,7 +1000,7 @@ class MainActivity:ComponentActivity() {
         "halationNormalize"->p.halationNormalize.toString();"grainSublayers"->p.grainSublayers.toString();"autoExposure"->dev.filmroom.ui.AutoExposureChoice.value(p)
         "printCompensation"->p.printCompensation.toString();"normalizePrintExposure"->p.normalizePrintExposure.toString()
         "scanWhiteCorrection"->p.effectiveScanWhiteCorrection.toString();"scanBlackCorrection"->p.effectiveScanBlackCorrection.toString();"outputGamut"->p.outputGamut.toString()
-        "useGpu" -> if (p.useGpu) p.gpuRenderMode.wireValue else "off"
+        "useGpu" -> p.useGpu.toString()
         "profileCorrections"->p.profileCorrections.toString()
         else->""
     }
@@ -1014,10 +1012,7 @@ class MainActivity:ComponentActivity() {
         "halationNormalize"->p.copy(halationNormalize=value.toBoolean());"grainSublayers"->p.copy(grainSublayers=value.toBoolean());"autoExposure"->dev.filmroom.ui.AutoExposureChoice.choose(p,value)
         "printCompensation"->p.copy(printCompensation=value.toBoolean());"normalizePrintExposure"->p.copy(normalizePrintExposure=value.toBoolean())
         "scanWhiteCorrection"->p.copy(scanWhiteCorrection=value.toBoolean());"scanBlackCorrection"->p.copy(scanBlackCorrection=value.toBoolean());"outputGamut"->p.copy(outputGamut=value.toBoolean())
-        "useGpu" -> if (value == "off") p.copy(useGpu = false) else p.copy(
-            useGpu = true,
-            gpuRenderMode = dev.filmroom.model.GpuRenderMode.fromWire(value)
-        )
+        "useGpu" -> p.copy(useGpu = value.toBoolean())
         "profileCorrections"->p.copy(profileCorrections=value.toBoolean())
         else->p
     }

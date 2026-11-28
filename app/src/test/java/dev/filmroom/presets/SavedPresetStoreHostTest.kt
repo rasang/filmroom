@@ -7,7 +7,6 @@ import dev.filmroom.model.CompositionTransform
 import dev.filmroom.model.CropMode
 import dev.filmroom.model.CropSettings
 import dev.filmroom.model.EditorState
-import dev.filmroom.model.GpuRenderMode
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -107,7 +106,6 @@ class SavedPresetStoreHostTest {
         grainUniformity = .85f,
         outputRoute = "direct",
         useGpu = false,
-        gpuRenderMode = GpuRenderMode.OPTIMIZED,
         outputColorSpace = "Display P3",
         outputGamut = false,
         printExposureEv = .6f,

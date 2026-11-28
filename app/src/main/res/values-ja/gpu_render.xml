@@ -1,5 +1,0 @@
-<resources>
-    <string name="gpu_render_reference">従来方式</string>
-    <string name="gpu_render_optimized">マルチスケール</string>
-    <string name="gpu_render_fast">マルチスケール + 高速粒子</string>
-</resources>
