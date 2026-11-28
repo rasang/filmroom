@@ -3,7 +3,7 @@
 //! and columns through disk_spatial's exact FIR/IIR operator. Files remain local.
 use std::{fs::{self,File,OpenOptions},io::{Read,Write,Seek,SeekFrom},path::{Path,PathBuf},time::Instant};
 use serde::Serialize;
-use spektrafilm_core::{params::RuntimeParams,pipeline::Pipeline,profile::load_profile_by_name};
+use spektrafilm_core::{params::{GpuRenderMode,RuntimeParams},pipeline::Pipeline,profile::load_profile_by_name};
 use spektrafilm_gpu::{ComputeBackend,cpu_backend::CpuBackend};
 use spektrafilm_math::{image::ImageBuf,precision::{Scalar,from_f64,from_f32}};
 use crate::{mobile::{EngineError,Result},disk_spatial};
@@ -291,10 +291,22 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
  }else{memory_budget_mib};
  if let Some(reason)=resident_fallback {progress.diagnostic(reason);}
  cancel(&mut cancelled)?;
+ // The GPU mode never affects the CPU pipeline or its checkpoint identity.
+ params.gpu_render_mode=GpuRenderMode::Reference;
  let mut checkpoints=if let Some(root)=checkpoint_dir {
-   let config=serde_json::to_string(&(film_stock,paper_stock,&params,brightness_ev,use_gpu)).map_err(|_|error("INVALID_PARAMETERS","Checkpoint configuration serialization failed"))?;
-   let identity=crate::checkpoint::Identity::new(data_dir,input_path,width,height,config,&mut cancelled).map_err(checkpoint_error)?;
-   Some(crate::checkpoint::Checkpoints::open(root,identity,&mut cancelled).map_err(checkpoint_error)?)
+   let config=|p:&RuntimeParams| serde_json::to_string(&(film_stock,paper_stock,p,brightness_ev,use_gpu))
+       .map_err(|_|error("INVALID_PARAMETERS","Checkpoint configuration serialization failed"));
+   let identity=crate::checkpoint::Identity::new(data_dir,input_path,width,height,config(&params)?,&mut cancelled).map_err(checkpoint_error)?;
+   let mut compatible=Vec::new();
+   if root.join("manifest.json").exists() {
+       // Earlier 0.1.23 betas recorded GPU modes even after falling back to CPU.
+       let mut legacy=params.clone();
+       for mode in [GpuRenderMode::Optimized,GpuRenderMode::Fast] {
+           legacy.gpu_render_mode=mode;
+           compatible.push(config(&legacy)?);
+       }
+   }
+   Some(crate::checkpoint::Checkpoints::open_with_compatible_configurations(root,identity,&compatible,&mut cancelled).map_err(checkpoint_error)?)
  }else{None};
  let resume_stage=checkpoints.as_ref().map_or(0,|c|c.stage());
  let pipe=Pipeline::new_with_spectral(film,paper,params,data_dir).map_err(|e|error("PIPELINE_ERROR",e))?;let prepared=pipe.prepare_streamed_finish_spatial(&CpuBackend).map_err(|e|error("PIPELINE_ERROR",e))?;let setup_ms=start.elapsed().as_secs_f64()*1000.;let backend=crate::adreno::AdrenoDensityBackend::with_enabled(use_gpu&&resident_fallback.is_none());cancel(&mut cancelled)?;let mut scratch=Scratch::new(scratch_dir)?;let mut stages=Vec::new();

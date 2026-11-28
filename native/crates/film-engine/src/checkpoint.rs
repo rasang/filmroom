@@ -130,6 +130,15 @@ pub struct Checkpoints {
 }
 impl Checkpoints {
     pub fn open(root: &Path, identity: Identity, c: &mut impl FnMut() -> bool) -> io::Result<Self> {
+        Self::open_with_compatible_configurations(root, identity, &[], c)
+    }
+
+    pub(crate) fn open_with_compatible_configurations(
+        root: &Path,
+        identity: Identity,
+        compatible: &[String],
+        c: &mut impl FnMut() -> bool,
+    ) -> io::Result<Self> {
         if root.exists() {
             if !fs::symlink_metadata(root)?.is_dir() {
                 return Err(invalid());
@@ -144,8 +153,11 @@ impl Checkpoints {
             if !m.is_file() || m.len() > 128 * 1024 {
                 return Err(invalid());
             }
-            let manifest: Manifest =
+            let mut manifest: Manifest =
                 serde_json::from_slice(&fs::read(&path)?).map_err(|_| invalid())?;
+            if compatible.contains(&manifest.identity.configuration) {
+                manifest.identity.configuration.clone_from(&identity.configuration);
+            }
             if manifest.identity != identity
                 || !(2..=6).contains(&manifest.stage)
                 || manifest.metered_ev.is_some_and(|x| !x.is_finite())

@@ -1,6 +1,6 @@
 #![cfg(all(feature = "wgpu-backend", feature = "precision-f64"))]
 //! Actual-device rectangular coordinate, crop, prepass and seam contracts.
-use spektrafilm_core::{params::RuntimeParams, pipeline::{Pipeline, TileContext, DiffusionScatteredFields}, profile::load_profile_by_name};
+use spektrafilm_core::{params::{GpuRenderMode, RuntimeParams}, pipeline::{Pipeline, TileContext, TileCore, DiffusionScatteredFields}, profile::load_profile_by_name};
 use spektrafilm_gpu::{wgpu_backend::WgpuBackend, DiffusionScatteredGpu, ComputeBackend};
 use std::path::Path;
 
@@ -39,6 +39,53 @@ fn crop_fields(fields:&DiffusionScatteredFields,tile:TileContext,w:u32,h:u32)->D
     }
     out
 }
+#[test]
+fn multiscale_dir_matches_whole_frame_with_reference_halo() {
+    let Some(gpu)=WgpuBackend::new() else {
+        assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(),Ok("1"),"Required GPU unavailable");
+        return;
+    };
+    let base=pipeline(false);
+    let mut params=base.params.clone();
+    let dir=&mut params.film_render.dir_couplers;
+    dir.active=true;
+    dir.diffusion_size_um=600.;
+    dir.diffusion_tail_um=460.;
+    params.film_render.grain.active=false;
+    params.print_render.glare.active=false;
+    params.scanner.lens_blur=0.;
+    params.scanner.unsharp_mask=[0.;2];
+    let reference=base.with_params(params.clone());
+    let halo=reference.gpu_split_halo_pixels(50.).1;
+    params.gpu_render_mode=GpuRenderMode::Optimized;
+    let optimized=reference.with_params(params);
+    assert_eq!(optimized.gpu_split_halo_pixels(50.).1,halo);
+
+    let (w,h)=(239,231);
+    let input:Vec<f32>=(0..w*h*3).map(|i| -1.2+((i*37+i/(w*3)*11)%251) as f32/140.).collect();
+    let full_tile=TileContext{full_width:w,full_height:h,x:0,y:0};
+    let whole=optimized.process_gpu_from_film_log_tile_f32_controlled(
+        &input,w,h,full_tile,&gpu,None,||true).unwrap();
+    let (x,y)=(3,5);
+    let core=TileCore{x:halo,y:halo,width:17,height:19};
+    let (tw,th)=(core.width+2*halo,core.height+2*halo);
+    let tile=rect(&input,w,x,y,tw,th);
+    let out=optimized.process_gpu_export_tile_core_f32_controlled(
+        &tile,tw,th,TileContext{x,y,..full_tile},core,&gpu,None,
+        spektrafilm_gpu::ChainStart::FilmLog,None,||true).unwrap();
+    let mut maximum=0.0_f64;
+    for row in 0..core.height {
+        let full=((y+core.y+row)*w+x+core.x) as usize*3;
+        let local=(row*core.width) as usize*3;
+        let count=core.width as usize*3;
+        for (&a,&b) in whole.data[full..full+count].iter().zip(&out.data[local..local+count]) {
+            maximum=maximum.max((a-b).abs());
+        }
+    }
+    assert!(maximum<1e-5,"multiscale DIR halo seam error {maximum}");
+    eprintln!("Multiscale DIR full/tile max {maximum}; reference halo {halo}");
+}
+
 #[test]
 fn rectangular_tiles_preserve_rng_and_global_diffusion_sampling() {
     let Some(gpu)=WgpuBackend::new() else {

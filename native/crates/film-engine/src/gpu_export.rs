@@ -1,12 +1,17 @@
 //! v41 approximate GPU export, with original-size geometry and bounded rectangular tiles.
 //! CPU checkpoints retain their original namespace and are never reinterpreted.
 use std::{fs::{self,File,OpenOptions},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},time::Instant};
-use spektrafilm_core::{params::RuntimeParams,pipeline::{Pipeline, TileCore},profile::Profile};
+use spektrafilm_core::{params::{GpuRenderMode, RuntimeParams},pipeline::{Pipeline, TileCore},profile::Profile};
 use crate::{mobile::{EngineError,Result},streamed::{StreamedMetrics,StageMetrics},streamed_progress::{ProgressSink,GpuWorkProgress}};
+use crate::checkpoint::{Checkpoints, Identity};
 
 // Export ownership semantics are independent of the preview/detail protocol.
 // Every export checkpoint, global-field/FilmLog reuse key, and reuse probe uses this ID.
-pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v1";
+pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v2";
+pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v5";
+const LEGACY_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v4";
+const LEGACY_GPU_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1";
+const LEGACY_MULTISCALE_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v1";
 #[cfg(test)]
 thread_local!{static FORCE_DISK_DIFFUSION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 const FIXED_BYTES:u64=96*1024*1024;
@@ -420,6 +425,49 @@ fn split_field_reservations(retained:u64,suffix_retained:u64,early:u64,kernels:u
     Some((retained.checked_add(early)?.checked_add(kernels)?,suffix_retained.checked_add(early)?))
 }
 
+fn checkpoint_configuration(
+    algorithm: &str, film: &str, paper: &str, params: &RuntimeParams, brightness: f64,
+) -> Result<String> {
+    serde_json::to_string(&(algorithm, film, paper, params, brightness))
+        .map_err(|_| err("INVALID_PARAMETERS"))
+}
+
+fn open_gpu_checkpoint(
+    root: &Path, identity: Identity, film: &str, paper: &str, params: &RuntimeParams,
+    brightness: f64, cancelled: &mut impl FnMut() -> bool,
+) -> Result<(Checkpoints, &'static str)> {
+    let path = root.join(GPU_CHECKPOINT_DIR);
+    let legacy_path = root.join(LEGACY_GPU_CHECKPOINT_DIR);
+    if !path.join("manifest.json").try_exists().map_err(io)?
+        && legacy_path.join("manifest.json").try_exists().map_err(io)?
+    {
+        // Recover completed pixels for this job using their original identity.
+        // Current renders always commit to the current namespace.
+        let mut legacy_params = params.clone();
+        for (algorithm, mode) in [
+            (LEGACY_GPU_ALGORITHM, GpuRenderMode::Reference),
+            (LEGACY_GPU_ALGORITHM, GpuRenderMode::Optimized),
+            (LEGACY_GPU_ALGORITHM, GpuRenderMode::Fast),
+            (LEGACY_MULTISCALE_ALGORITHM, GpuRenderMode::Optimized),
+        ] {
+            cancel(cancelled)?;
+            legacy_params.gpu_render_mode = mode;
+            let config = checkpoint_configuration(algorithm, film, paper, &legacy_params, brightness)?;
+            let legacy_identity = identity.with_configuration(config).map_err(io)?;
+            match Checkpoints::open(&legacy_path, legacy_identity, cancelled) {
+                Ok(checkpoint) if checkpoint.stage() == 6 => return Ok((checkpoint, algorithm)),
+                Ok(_) => break,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound) => {},
+                Err(e) => return Err(io(e)),
+            }
+        }
+    }
+    let checkpoint = Checkpoints::open(&path, identity, cancelled).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData { err("CHECKPOINT_INVALID") } else { io(e) }
+    })?;
+    Ok((checkpoint, ALGORITHM))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn export(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,budget:u32,brightness:f64,cancelled:&mut impl FnMut()->bool,progress:&mut impl ProgressSink,early_preview:&mut Option<crate::early_negative_preview::PreviewHandle>)->Result<StreamedMetrics> {
     export_impl(params,film_stock,paper_stock,film,paper,data_dir,input,output,checkpoint_dir,width,height,budget,brightness,cancelled,progress,None,early_preview)
@@ -437,14 +485,15 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     // Checkpoint configuration explicitly includes the algorithm. CPU manifests
     // live one level above and are selected before this entry is called.
     let mut current_identity=None;
-    let mut checkpoints=if let Some(root)=checkpoint_dir {
+    let (mut checkpoints, checkpoint_algorithm)=if let Some(root)=checkpoint_dir {
         if !root.exists(){fs::create_dir(root).map_err(io)?;}
         if !fs::symlink_metadata(root).map_err(io)?.is_dir(){return Err(err("CHECKPOINT_INVALID"));}
-        let config=serde_json::to_string(&(ALGORITHM,film_stock,paper_stock,params,brightness)).map_err(|_|err("INVALID_PARAMETERS"))?;
-        let identity=crate::checkpoint::Identity::new(data_dir,input,width,height,config,cancelled).map_err(io)?;
+        let config=checkpoint_configuration(ALGORITHM,film_stock,paper_stock,params,brightness)?;
+        let identity=Identity::new(data_dir,input,width,height,config,cancelled).map_err(io)?;
         current_identity=Some(identity.clone());
-        Some(crate::checkpoint::Checkpoints::open(&root.join("gpu-v41-approx-filmlog-ae-v4"),identity,cancelled).map_err(io)?)
-    }else{None};
+        let (checkpoint, version)=open_gpu_checkpoint(root,identity,film_stock,paper_stock,params,brightness,cancelled)?;
+        (Some(checkpoint),version)
+    }else{(None,ALGORITHM)};
     if let Some(c)=checkpoints.as_ref().filter(|c|c.stage()==6) {
         progress.begin_stage(6,1,"output");progress.begin_work("output");
         restore_output(c,output,cancelled)?;
@@ -453,7 +502,9 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         let mut gpu=crate::adreno::AdrenoDensityBackend::with_enabled(false).diagnostics();gpu.requested=true;gpu.reason="gpu_checkpoint_restored".into();gpu.accelerated_stage="tiled-chain";
         if let Err(e)=crate::scan_preview::publish_restored(output,width,height,&params.io.output_color_space,cancelled){if e.kind()==std::io::ErrorKind::Interrupted{return Err(io(e));}}
         output_guard.keep=true;
-        return Ok(metric(width,height,budget,start,0.,c.metered_ev(),gpu,TilePlan{width:0,rows:0,expanded_width:0,expanded_rows:0,estimated_bytes:0,whole:false},0,width as u64*height as u64*12,vec![]));
+        let mut metrics=metric(width,height,budget,start,0.,c.metered_ev(),gpu,TilePlan{width:0,rows:0,expanded_width:0,expanded_rows:0,estimated_bytes:0,whole:false},0,width as u64*height as u64*12,vec![]);
+        metrics.algorithm=checkpoint_algorithm;
+        return Ok(metrics);
     }
     let gpu=crate::mobile::full_chain_gpu().filter(|g|g.is_healthy()).ok_or_else(||err(if crate::mobile::full_chain_unsupported(){"GPU_UNSUPPORTED_ADAPTER"}else{"GPU_UNAVAILABLE"}))?;
     let mut p=params.clone();let mut stages=Vec::new();
@@ -812,6 +863,79 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
 
 #[cfg(test)]mod tests {
  use super::*;
+ #[test]
+ fn old_gpu_checkpoints_restore_only_matching_completed_exports() {
+    let root=std::env::temp_dir().join(format!("gpu-checkpoint-upgrade-{}",std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(root.clone());
+    let data=root.join("data");
+    fs::create_dir(&data).unwrap();
+    let input=root.join("input");
+    let pixels=[0.25f32.to_le_bytes();3].concat();
+    fs::write(&input,&pixels).unwrap();
+    let film="kodak_portra_400";
+    let paper="kodak_portra_endura";
+    let mut params=RuntimeParams::default();
+    params.gpu_render_mode=GpuRenderMode::Optimized;
+    let identity=|algorithm,params:&RuntimeParams,brightness|{
+        let config=checkpoint_configuration(algorithm,film,paper,params,brightness).unwrap();
+        Identity::new(&data,&input,1,1,config,&mut ||false).unwrap()
+    };
+    for (index,(algorithm,mode)) in [
+        (LEGACY_GPU_ALGORITHM,GpuRenderMode::Reference),
+        (LEGACY_GPU_ALGORITHM,GpuRenderMode::Optimized),
+        (LEGACY_GPU_ALGORITHM,GpuRenderMode::Fast),
+        (LEGACY_MULTISCALE_ALGORITHM,GpuRenderMode::Optimized),
+    ].into_iter().enumerate() {
+        let job=root.join(format!("job-{index}"));
+        fs::create_dir(&job).unwrap();
+        let legacy=job.join(LEGACY_GPU_CHECKPOINT_DIR);
+        let mut previous=params.clone();
+        previous.gpu_render_mode=mode;
+        let mut checkpoint=Checkpoints::open(&legacy,identity(algorithm,&previous,0.),&mut ||false).unwrap();
+        checkpoint.commit(6,std::slice::from_ref(&input),None,&mut ||false).unwrap();
+
+        let (checkpoint,restored_version)=open_gpu_checkpoint(
+            &job,identity(ALGORITHM,&params,0.),film,paper,&params,0.,&mut ||false).unwrap();
+        assert_eq!(checkpoint.stage(),6);
+        assert_eq!(restored_version,algorithm);
+        assert!(!job.join(GPU_CHECKPOINT_DIR).exists());
+        let output=job.join("output");
+        restore_output(&checkpoint,&output,&mut ||false).unwrap();
+        assert_eq!(fs::read(output).unwrap(),pixels);
+
+        let (checkpoint,fresh_version)=open_gpu_checkpoint(
+            &job,identity(ALGORITHM,&params,0.5),film,paper,&params,0.5,&mut ||false).unwrap();
+        assert_eq!(checkpoint.stage(),0);
+        assert_eq!(fresh_version,ALGORITHM);
+        assert!(job.join(GPU_CHECKPOINT_DIR).is_dir());
+        assert!(legacy.join("manifest.json").is_file());
+    }
+ }
+
+ #[test]
+ fn multiscale_dir_fits_the_reference_suffix_budget() {
+    let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let mobile=crate::mobile::MobileParams::default();
+    let film=spektrafilm_core::profile::load_profile_by_name(&data,&mobile.film_stock).unwrap();
+    let paper=spektrafilm_core::profile::load_profile_by_name(&data,&mobile.paper_stock).unwrap();
+    let params=mobile.runtime_for_film(&film);
+    let (width,height)=(3072,4096);
+    let pitch=35000./height as f32;
+    let optimized=Pipeline::new(film,paper,params.clone());
+    let mut reference_params=params;
+    reference_params.gpu_render_mode=GpuRenderMode::Reference;
+    let optimized_halo=optimized.gpu_split_halo_pixels(pitch).1;
+    let reference_halo=optimized.with_params(reference_params).gpu_split_halo_pixels(pitch).1;
+    assert_eq!(optimized_halo,reference_halo);
+    for (budget,expected_tiles) in [(140,95_488),(150,4_028)] {
+        let plan=tile_plan(width,height,optimized_halo,budget,128*1024*1024,0).unwrap();
+        assert_eq!(tile_count(width,height,plan),expected_tiles);
+    }
+ }
+
  #[test]
  fn optional_reservations_never_amplify_authoritative_work() {
   for (w,h,halo) in [(2000,3000,297),(3072,4096,405),(4000,6000,591),(6000,8000,787)] {
@@ -1384,15 +1508,15 @@ mod capacity_boundary_tests {
     #[test] fn bordered_front_does_not_inherit_spatial_tiles() {
         let(_,pipe)=case_for(false);let(w,h)=(3347,4170);let fields=pipe.gpu_diffusion_working_bytes(w,h).unwrap();
         let halo=pipe.banded_halo_pixels(35000./3840.);
-        let spatial=tile_plan(w,h,halo,512,128*1024*1024,fields);
+        let spatial=tile_plan(w,h,halo,512,128*1024*1024,fields).unwrap();
         let front=tile_plan(w,h,0,512,128*1024*1024,fields).unwrap();
-        assert_eq!(spatial.unwrap_err().code,"GPU_MEMORY_BUDGET");
+        assert!(split_is_worthwhile(w,h,halo,spatial));
         assert_eq!((front.width,front.rows,tile_count(w,h,front)),(3347,397,11));
         assert!(front.estimated_bytes<=512*1024*1024);assert!(!split_is_worthwhile(w,h,halo,front));
     }
     #[test] fn main_split_does_not_require_full_plan_or_use_front_geometry() {
         let(_,pipe)=case_for(true);let(w,h)=(3072,4096);let halo=pipe.banded_halo_pixels(35000./4096.);
-        let construction=pipe.gpu_diffusion_working_bytes(w,h).unwrap();assert_eq!(halo,621);assert_eq!(construction,67_191_264);
+        let construction=pipe.gpu_diffusion_working_bytes(w,h).unwrap();assert_eq!(halo,612);assert_eq!(construction,67_191_264);
         let old=tile_plan(w,h,halo,512,128*1024*1024,construction);
         assert_eq!(old.as_ref().unwrap_err().code,"GPU_MEMORY_BUDGET");
         assert!(choose_main_split(w,h,halo,&old,None).unwrap());assert!(choose_main_split(w,h,halo,&old,Some(false)).is_err());

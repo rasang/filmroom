@@ -2335,10 +2335,8 @@ impl Pipeline {
             } else {
                 0.0
             };
-            let widest = core_px.max(tail_px);
-            // One additional pixel protects the f64 planning to f32 dispatch boundary.
-            let margin = u32::from(!self.params.gpu_render_mode.is_reference() && widest >= 11.999_999);
-            radius += support(fir(widest) + margin, (widest as f32).max(0.0));
+            // Reduced DIR kernels reserve the resampling taps inside the original FIR support.
+            radius += fir(core_px.max(tail_px));
         }
         // Grain post-blur (film density).
         let g = &p.film_render.grain;

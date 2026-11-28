@@ -17,7 +17,7 @@ fn gpu_export_ae_is_separate_from_manual_print_compensation(){
  // then optical-model and donor-grain revisions which invalidate older payloads.
  let resident_and_optics=crate::gpu_export::ALGORITHM.strip_prefix("export-ae-owned-v2-")
   .expect("GPU export must retain the AE-owned v2 identity");
- let resident=resident_and_optics.strip_suffix("-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v1")
+ let resident=resident_and_optics.strip_suffix("-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v2")
   .expect("GPU export must invalidate payloads from older optical and grain algorithms");
  assert_eq!(resident,spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,
   "The complete resident approximation identity must remain unchanged");
@@ -47,7 +47,7 @@ fn gpu_export_resolved_ae_keeps_early_negative_and_ignores_legacy_checkpoint(){
  let checkpoint=dir.0.join("checkpoint");let legacy=checkpoint.join("gpu-v41-approx-filmlog-v3/manifest.json");fs::create_dir_all(legacy.parent().unwrap()).unwrap();fs::write(&legacy,b"legacy brightness-bug checkpoint").unwrap();
  let out=dir.0.join("out.rgb");let metrics=streamed::export_file_checkpointed(&data(),"kodak_portra_400","kodak_portra_endura",p.clone(),&src,&out,&dir.0.join("scratch"),Some(&checkpoint),w,h,384,0.,true,||false,|_|{}).unwrap();
  if !metrics.gpu.active {assert!(!gpu_required(),"GPU required");return;}
- assert_ne!(metrics.gpu.reason,"gpu_checkpoint_restored");assert_eq!(fs::read(&legacy).unwrap(),b"legacy brightness-bug checkpoint");assert!(checkpoint.join("gpu-v41-approx-filmlog-ae-v4/manifest.json").is_file());
+ assert_ne!(metrics.gpu.reason,"gpu_checkpoint_restored");assert_eq!(fs::read(&legacy).unwrap(),b"legacy brightness-bug checkpoint");assert!(checkpoint.join(crate::gpu_export::GPU_CHECKPOINT_DIR).join("manifest.json").is_file());
  let early=dir.0.join(format!("negative-preview-early-{token}.png"));let until=std::time::Instant::now()+std::time::Duration::from_secs(15);
  while (!early.exists()||crate::early_negative_preview::active_reservation_bytes()!=0)&&std::time::Instant::now()<until{std::thread::sleep(std::time::Duration::from_millis(10));}
  assert!(fs::read(&early).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));assert_eq!(crate::early_negative_preview::active_reservation_bytes(),0);

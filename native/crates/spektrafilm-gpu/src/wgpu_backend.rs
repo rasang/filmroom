@@ -5362,7 +5362,11 @@ fn build_dir_state(
             let factor = if origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
             let resampling = origin.filter(|_| factor > 1).map(|origin|
                 OpticalResampling::new(backend, [width, height], origin, factor, 3, src, buf_a, out));
-            let radius = fir_blur_radius(sigma).div_ceil(factor);
+            // Include the farthest box cell read by the two bilinear taps
+            // in the original FIR halo. The largest offset for an even
+            // factor is factor + factor / 2 - 1 original pixels.
+            let resample_halo = if factor > 1 { factor + factor / 2 - 1 } else { 0 };
+            let radius = fir_blur_radius(sigma).saturating_sub(resample_halo) / factor;
             let sigma = sigma / factor as f32;
             let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
             let blur_src = if resampling.is_some() { out } else { src };

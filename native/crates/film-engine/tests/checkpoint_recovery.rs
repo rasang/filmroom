@@ -5,7 +5,7 @@ use film_engine::{
     streamed,
     streamed_progress::ExportProgress,
 };
-use spektrafilm_core::params::RuntimeParams;
+use spektrafilm_core::params::{GpuRenderMode, RuntimeParams};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,13 +28,21 @@ fn params() -> RuntimeParams {
 fn render(
     root: &Path,
     checkpoint: bool,
-    mut event: impl FnMut(ExportProgress),
+    event: impl FnMut(ExportProgress),
+) -> film_engine::mobile::Result<streamed::StreamedMetrics> {
+    render_with_params(root, checkpoint, params(), event)
+}
+fn render_with_params(
+    root: &Path,
+    checkpoint: bool,
+    params: RuntimeParams,
+    event: impl FnMut(ExportProgress),
 ) -> film_engine::mobile::Result<streamed::StreamedMetrics> {
     streamed::export_file_checkpointed(
         &data(),
         "kodak_portra_400",
         "kodak_portra_endura",
-        params(),
+        params,
         &root.join("input.rgb"),
         &root.join("output.rgb"),
         &root.join("scratch"),
@@ -45,7 +53,7 @@ fn render(
         0.,
         false,
         || false,
-        |e| event(e),
+        event,
     )
 }
 struct Temp(PathBuf);
@@ -159,6 +167,38 @@ fn planes(root: &Path) -> [PathBuf; 3] {
         fs::write(&p, vec![0u8; W as usize * H as usize * 8]).unwrap();
         p
     })
+}
+#[test]
+fn cpu_checkpoint_survives_gpu_mode_changes_across_releases() {
+    let r = root("gpu-mode");
+    let mut current = params();
+    current.gpu_render_mode = GpuRenderMode::Optimized;
+    render_with_params(&r.0, true, current.clone(), |_| {}).unwrap();
+    let output = r.0.join("output.rgb");
+    let expected = fs::read(&output).unwrap();
+    fs::remove_file(&output).unwrap();
+
+    let path = r.0.join("checkpoint/manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let config = manifest["identity"]["configuration"].as_str().unwrap();
+    assert!(!config.contains("gpu_render_mode"));
+    let (film, paper, mut saved, brightness, use_gpu): (String, String, RuntimeParams, f64, bool) =
+        serde_json::from_str(config).unwrap();
+    for mode in [GpuRenderMode::Reference, GpuRenderMode::Optimized, GpuRenderMode::Fast] {
+        saved.gpu_render_mode = mode;
+        manifest["identity"]["configuration"] =
+            serde_json::to_string(&(&film, &paper, &saved, brightness, use_gpu)).unwrap().into();
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let result = render_with_params(&r.0, true, current.clone(), |_| {}).unwrap();
+        assert!(result.stages.is_empty(), "checkpoint with {mode:?} must resume");
+        assert_eq!(fs::read(&output).unwrap(), expected);
+        fs::remove_file(&output).unwrap();
+    }
+    current.film_render.grain.seed += 1;
+    let error = render_with_params(&r.0, true, current, |_| {}).err().unwrap();
+    assert_eq!(error.code, "CHECKPOINT_INVALID");
+    assert!(!output.exists());
 }
 #[test]
 fn interrupted_commit_preserves_previous_and_discards_partial_generation() {
