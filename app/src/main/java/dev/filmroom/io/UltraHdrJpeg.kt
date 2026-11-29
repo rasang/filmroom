@@ -26,8 +26,9 @@ internal object UltraHdrJpeg {
     private const val MIN_METADATA_STOPS = .05f
     private const val MAX_GAIN_SIDE = 1536
     private const val MAX_GAIN_PIXELS = 1_048_576
-    private const val LUMINANCE_BINS = 1024
-    private const val METERING_SAMPLES_PER_AXIS = 256
+    private const val HIGHLIGHT_KNEE = .60f
+    private const val KNEE_HALF_WIDTH = .05f
+    private const val HIGHLIGHT_SLOPE = 2.3f
     private const val MPF_PAYLOAD_BYTES = 86
     private const val XMP_NAMESPACE = "http://ns.adobe.com/xap/1.0/\u0000"
     private const val GAIN_NAMESPACE = "http://ns.adobe.com/hdr-gain-map/1.0/"
@@ -118,50 +119,69 @@ internal object UltraHdrJpeg {
         return accepted
     }
 
-    private class HighlightCurve(val knee: Float, val span: Float, val whiteLift: Float) {
-        fun extend(luminance: Float, referenceWhite: Float): Float {
-            val level = (luminance / referenceWhite).coerceAtMost(1f)
-            if (level <= knee) return luminance
-            val t = ((level - knee) / span).coerceAtMost(1f)
-            return luminance + referenceWhite * whiteLift * t * t * (3f - 2f * t)
+    // ITU-R BT.2446-1 §5.1.3 display-light knee and slope, relative to the JPEG/R
+    // base white. The quadratic transition matches the value and slope on both sides.
+    private fun highlightGain(level: Float): Float {
+        val x = minOf(level, 1f)
+        if (x <= HIGHLIGHT_KNEE - KNEE_HALF_WIDTH) return 1f
+        val above = x - HIGHLIGHT_KNEE
+        val shoulder = if (above >= KNEE_HALF_WIDTH) above else {
+            val rise = above + KNEE_HALF_WIDTH
+            rise * rise / (4f * KNEE_HALF_WIDTH)
         }
-    }
-
-    private fun measureHighlightCurve(sdr: File, width: Int, height: Int, mapWidth: Int, mapHeight: Int,
-                                      columns: IntArray, weights: Triple<Float, Float, Float>,
-                                      referenceWhite: Float, photoMask: BooleanArray?, checkActive: () -> Unit): HighlightCurve {
-        val histogram = IntArray(LUMINANCE_BINS + 1)
-        var count = 0
-        val stepX = (width + METERING_SAMPLES_PER_AXIS - 1) / METERING_SAMPLES_PER_AXIS
-        val stepY = (height + METERING_SAMPLES_PER_AXIS - 1) / METERING_SAMPLES_PER_AXIS
-        val row = ByteArray(width * 12)
-        val values = ByteBuffer.wrap(row).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-        val (rY, gY, bY) = weights
-        RandomAccessFile(sdr, "r").use { input ->
-            for (y in stepY / 2 until height step stepY) {
-                checkActive()
-                input.seek(y.toLong() * row.size)
-                input.readFully(row)
-                val offset = mapIndex(y, height, mapHeight) * mapWidth
-                for (x in stepX / 2 until width step stepX) {
-                    if (photoMask?.get(offset + columns[x]) == false) continue
-                    val r = values.get(x * 3).coerceIn(0f, 1f)
-                    val g = values.get(x * 3 + 1).coerceIn(0f, 1f)
-                    val b = values.get(x * 3 + 2).coerceIn(0f, 1f)
-                    val level = ((rY * r + gY * g + bY * b) / referenceWhite).coerceAtMost(1f)
-                    if (!level.isFinite()) throw IOException("Nonfinite SDR luminance")
-                    histogram[(level * LUMINANCE_BINS).roundToInt()]++
-                    count++
-                }
-            }
-        }
-        val white = maxOf(.35f, percentile(histogram, count, .998f))
-        val knee = maxOf(.24f, .60f * white, percentile(histogram, count, .50f) + .065f)
-        return HighlightCurve(knee, (white - knee).coerceAtLeast(.075f),
-            minOf(1.65f - white, (MAX_GAIN_RATIO - 1f) * white))
+        return 1f + (HIGHLIGHT_SLOPE - 1f) * shoulder / level
     }
 
     private fun mapIndex(pixel: Int, size: Int, mapSize: Int) = (2 * pixel + 1) * mapSize / (2 * size)
+
+    // Local luminance distinguishes colored lights from broad patches of the same
+    // color. A rolling box uses every valid sample with only one row of scratch.
+    private fun weightColoredHighlights(gain: FloatArray, luminance: FloatArray, columns: IntArray,
+                                        rows: IntArray, photoMask: BooleanArray?, checkActive: () -> Unit) {
+        val width = columns.size
+        val radius = maxOf(1, maxOf(width, rows.size) / 64)
+        val columnLuminance = DoubleArray(width)
+        val columnSamples = IntArray(width)
+        fun includeRow(row: Int, direction: Int) {
+            for (x in columns.indices) {
+                val at = row * width + x
+                if (photoMask?.get(at) == false) continue
+                columnLuminance[x] += direction * luminance[at].toDouble()
+                columnSamples[x] += direction * columns[x] * rows[row]
+            }
+        }
+        for (y in 0 until minOf(radius, rows.size)) includeRow(y, 1)
+        for (y in rows.indices) {
+            checkActive()
+            if (y + radius in rows.indices) includeRow(y + radius, 1)
+            if (y > radius) includeRow(y - radius - 1, -1)
+
+            var localLuminance = 0.0
+            var localSamples = 0
+            for (x in 0 until minOf(radius, width)) {
+                localLuminance += columnLuminance[x]
+                localSamples += columnSamples[x]
+            }
+            for (x in columns.indices) {
+                val right = x + radius
+                if (right < width) {
+                    localLuminance += columnLuminance[right]
+                    localSamples += columnSamples[right]
+                }
+                if (x > radius) {
+                    val left = x - radius - 1
+                    localLuminance -= columnLuminance[left]
+                    localSamples -= columnSamples[left]
+                }
+                val at = y * width + x
+                if (gain[at] > 0f) {
+                    val center = luminance[at].toDouble() / (columns[x] * rows[y])
+                    val surround = localLuminance / localSamples
+                    gain[at] *= (1.0 - surround / center).coerceIn(0.0, 1.0).toFloat()
+                }
+            }
+        }
+    }
 
     /** Compute the highlight lift at source resolution before filtering to the gain map. */
     fun encodeGainMap(sdr: File, hdr: File, width: Int, height: Int, colorSpace: OutputColorSpace,
@@ -175,8 +195,13 @@ internal object UltraHdrJpeg {
         val cells = mapWidth * mapHeight
         require(photoMask == null || photoMask.size == cells)
         val columns = IntArray(width) { mapIndex(it, width, mapWidth) }
+        val samplesPerColumn = IntArray(mapWidth)
+        val samplesPerRow = IntArray(mapHeight)
+        for (column in columns) samplesPerColumn[column]++
+        for (y in 0 until height) samplesPerRow[mapIndex(y, height, mapHeight)]++
         val sdrLuminance = FloatArray(cells)
         val hdrLuminance = FloatArray(cells)
+        val coloredHighlights = FloatArray(cells)
         val peakChannel = FloatArray(cells)
         val weights = when (colorSpace) {
             OutputColorSpace.SRGB -> Triple(.2126f, .7152f, .0722f)
@@ -184,8 +209,7 @@ internal object UltraHdrJpeg {
             OutputColorSpace.ADOBE_RGB -> Triple(.297345f, .627364f, .075291f)
         }
         val (rY, gY, bY) = weights
-        val curve = measureHighlightCurve(sdr, width, height, mapWidth, mapHeight, columns, weights,
-            referenceWhite, photoMask, checkActive)
+        val inverseWhite = 1f / referenceWhite
         val baseRow = ByteArray(width * 12)
         val base = ByteBuffer.wrap(baseRow).order(ByteOrder.LITTLE_ENDIAN)
         val hdrRow = if (sdr == hdr) null else ByteArray(width * 12)
@@ -215,29 +239,38 @@ internal object UltraHdrJpeg {
                         val hdrY = rY * hr.coerceAtLeast(0f) + gY * hg.coerceAtLeast(0f) + bY * hb.coerceAtLeast(0f)
                         if (!sdrY.isFinite() || !hdrY.isFinite()) throw IOException("Nonfinite HDR luminance")
                         sdrLuminance[at] += sdrY
-                        peakChannel[at] = maxOf(peakChannel[at], maxOf(r, g, b))
+                        val peak = maxOf(r, g, b)
+                        peakChannel[at] = maxOf(peakChannel[at], peak)
                         // An unrolled tone curve also changes the shoulder below white.
                         // Add only its above-white signal to the matching SDR rendition.
                         val recoveredY = if (restoreAboveReferenceWhiteOnly) {
                             sdrY + (hdrY - maxOf(sdrY, referenceWhite)).coerceAtLeast(0f)
                         } else hdrY
-                        val targetY = maxOf(recoveredY, curve.extend(sdrY, referenceWhite))
-                        hdrLuminance[at] += targetY.coerceAtMost(MAX_GAIN_RATIO * sdrY)
+                        val targetY = maxOf(recoveredY, sdrY * highlightGain(sdrY * inverseWhite))
+                        val boundedY = targetY.coerceAtMost(MAX_GAIN_RATIO * sdrY)
+                        hdrLuminance[at] += boundedY
+                        val colorTarget = sdrY * highlightGain(peak * inverseWhite)
+                        coloredHighlights[at] += (colorTarget - boundedY).coerceAtLeast(0f)
                     }
                     onRow(y + 1)
                 }
             }
         }
+        if (coloredHighlights.any { it > 0f }) weightColoredHighlights(coloredHighlights, sdrLuminance,
+            samplesPerColumn, samplesPerRow, photoMask, checkActive)
         // Reuse the accumulated HDR array once each cell becomes a log gain.
         val stops = hdrLuminance
         var peak = MIN_METADATA_STOPS
-        var displayPeak = 1f
+        // A crop should also keep the same gain on a display with limited headroom.
+        // Larger measured HDR peaks can still use a wider range.
+        var displayPeak = highlightGain(1f)
         for (y in 0 until mapHeight) {
             checkActive()
             for (x in 0 until mapWidth) {
                 val at = y * mapWidth + x
                 val base = sdrLuminance[at]
-                val ratio = if (base > 0f) (hdrLuminance[at] / base).coerceIn(1f, MAX_GAIN_RATIO) else 1f
+                if (base <= 0f) continue
+                val ratio = ((hdrLuminance[at] + coloredHighlights[at]) / base).coerceIn(1f, MAX_GAIN_RATIO)
                 val gain = log2(ratio)
                 stops[at] = gain
                 peak = maxOf(peak, gain)
@@ -263,15 +296,6 @@ internal object UltraHdrJpeg {
         }
         checkActive()
         return GainRange(peak, log2(displayPeak).coerceIn(MIN_METADATA_STOPS, MAX_GAIN_STOPS))
-    }
-
-    private fun percentile(histogram: IntArray, count: Int, fraction: Float): Float {
-        var index = ((count - 1) * fraction).toInt()
-        for ((bin, frequency) in histogram.withIndex()) {
-            index -= frequency
-            if (index < 0) return bin.toFloat() / LUMINANCE_BINS
-        }
-        return 0f
     }
 
     /** Add metadata and an auxiliary JPEG without re-encoding either JPEG's image data. */

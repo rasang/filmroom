@@ -129,7 +129,7 @@ class UltraHdrJpegHostTest {
         }
     }
 
-    @Test fun flatSdrHighlightsOnlyGainWhenTheScanHasRealHeadroom() {
+    @Test fun renderedHeadroomTakesPriorityOverTheSdrCurve() {
         val sdr = linear(32, 16) { .7f }
         val hdr = linear(32, 16) { if (it < 16) .9f else 1.7f }
         val gain = files.newFile()
@@ -138,7 +138,8 @@ class UltraHdrJpegHostTest {
         assertEquals(1f, range.maxGainStops, .001f)
         val map = checkNotNull(BitmapFactory.decodeFile(gain.path))
         try {
-            assertEquals(0, map.getPixel(0, 0) and 255)
+            val synthetic = .7f * 2f.pow((map.getPixel(0, 0) and 255) / 255f * range.maxGainStops)
+            assertEquals(.83f, synthetic, .01f)
             assertTrue((map.getPixel(31, 0) and 255) >= 253)
         } finally {
             map.recycle()
@@ -152,7 +153,7 @@ class UltraHdrJpegHostTest {
             when (x) {
                 in 0..11, in 84..95 -> 1f
                 in 48..63 -> .38f
-                in 64..79 -> .64f
+                in 64..79 -> .86f
                 else -> .18f
             }
         }
@@ -161,7 +162,7 @@ class UltraHdrJpegHostTest {
         val photoMask = UltraHdrJpeg.photoMask(width, height, { x, _ -> x in 12.0..84.0 }, null) {}
         val range = UltraHdrJpeg.encodeGainMap(sdr, sdr, width, height, OutputColorSpace.SRGB, gain, {},
             restoreAboveReferenceWhiteOnly = true, photoMask = photoMask) {}
-        assertTrue(range.maxGainStops > range.displayHeadroomStops)
+        assertEquals(log2(1.52f), range.displayHeadroomStops, .001f)
         val samples = checkNotNull(BitmapFactory.decodeFile(gain.path))
         try {
             fun level(x: Int) = samples.getPixel(x, 4) and 255
@@ -169,10 +170,64 @@ class UltraHdrJpegHostTest {
             assertTrue("Shadow gained HDR brightness", level(24) <= 2)
             assertTrue("The highlight shoulder has no gradation", level(54) < level(69))
             val displayWeight = (log2(1.75f) / range.displayHeadroomStops).coerceAtMost(1f)
-            val hdrY = .64f * 2f.pow((level(69) / 255f) * range.maxGainStops * displayWeight)
-            assertTrue("The print highlight should exceed SDR white, got $hdrY", hdrY > 1.45f)
+            val hdrY = .86f * 2f.pow((level(69) / 255f) * range.maxGainStops * displayWeight)
+            assertEquals("The print highlight should reach the fixed HDR shoulder", 1.198f, hdrY, .015f)
         } finally {
             samples.recycle()
+        }
+    }
+
+    @Test fun addingABrighterObjectDoesNotChangeAnExistingSdrHighlight() {
+        fun gains(withWhiteWall: Boolean): Triple<Float, Float, Float> {
+            val source = linear(96, 32) { x ->
+                when (x) {
+                    in 16..31 -> .40f
+                    in 40..55 -> .88f
+                    in 72..95 -> if (withWhiteWall) .98f else .15f
+                    else -> .15f
+                }
+            }
+            val gain = files.newFile()
+            val range = UltraHdrJpeg.encodeGainMap(source, source, 96, 32, OutputColorSpace.SRGB, gain, {}) {}
+            val bitmap = checkNotNull(BitmapFactory.decodeFile(gain.path))
+            try {
+                fun stops(x: Int) = (bitmap.getPixel(x, 16) and 255) / 255f * range.maxGainStops
+                return Triple(stops(24), stops(47), range.displayHeadroomStops)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        val before = gains(false)
+        val after = gains(true)
+        assertEquals(0f, before.first, .01f)
+        assertEquals(0f, after.first, .01f)
+        assertEquals(log2(1.244f / .88f), before.second, .01f)
+        assertEquals(before.second, after.second, .01f)
+        assertEquals(before.third, after.third, .001f)
+    }
+
+    @Test fun saturatedOrangeLightGainsMoreThanTheSameColorOnAFlatSurface() {
+        val width = 128
+        val height = 48
+        val pixels = ByteBuffer.allocate(width * height * 12).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(height) { y ->
+            for (x in 0 until width) {
+                if ((x in 15..17 && y in 23..25) || x in 72..103)
+                    pixels.putFloat(1f).putFloat(.20f).putFloat(.02f)
+                else repeat(3) { pixels.putFloat(.06f) }
+            }
+        }
+        val source = files.newFile().apply { writeBytes(pixels.array()) }
+        val gain = files.newFile()
+        val range = UltraHdrJpeg.encodeGainMap(source, source, width, height, OutputColorSpace.SRGB, gain, {}) {}
+        val bitmap = checkNotNull(BitmapFactory.decodeFile(gain.path))
+        try {
+            fun stops(x: Int) = (bitmap.getPixel(x, 24) and 255) / 255f * range.maxGainStops
+            assertTrue(stops(16) > .25f)
+            assertEquals(0f, stops(88), .01f)
+            assertEquals(0f, stops(20), .01f)
+        } finally {
+            bitmap.recycle()
         }
     }
 
