@@ -33,7 +33,13 @@ internal object UltraHdrJpeg {
     private const val GAIN_NAMESPACE = "http://ns.adobe.com/hdr-gain-map/1.0/"
     private const val ISO_NAMESPACE = "urn:iso:std:iso:ts:21496:-1\u0000"
 
-    data class GainRange(val maxGainStops: Float, val displayHeadroomStops: Float)
+    data class GainRange(
+        val maxGainStops: Float,
+        val displayHeadroomStops: Float,
+        val displayMinStops: Float = 0f,
+        val offset: Float = 0f,
+        val rgb: Boolean = false,
+    )
 
     private fun scanCeiling(brightnessEv: Double) = 2.0.pow(brightnessEv).toFloat()
 
@@ -74,10 +80,11 @@ internal object UltraHdrJpeg {
 
     /** Work in final output coordinates so the same mask can protect both render passes. */
     fun photoMask(width: Int, height: Int, isPhoto: ((Double, Double) -> Boolean)?,
-                  imprint: ImprintPlan?, checkActive: () -> Unit): BooleanArray? {
+                  imprint: ImprintPlan?, dimensions: Pair<Int, Int> = gainMapDimensions(width, height),
+                  checkActive: () -> Unit): BooleanArray? {
         val stamps = imprint?.stamps.orEmpty()
         if (isPhoto == null && stamps.isEmpty()) return null
-        val (mapWidth, mapHeight) = gainMapDimensions(width, height)
+        val (mapWidth, mapHeight) = dimensions
         val accepted = BooleanArray(mapWidth * mapHeight)
         val cellWidth = width.toDouble() / mapWidth
         val cellHeight = height.toDouble() / mapHeight
@@ -270,19 +277,22 @@ internal object UltraHdrJpeg {
     /** Add metadata and an auxiliary JPEG without re-encoding either JPEG's image data. */
     fun write(base: File, gainMap: File, range: GainRange, out: OutputStream,
               checkActive: () -> Unit, onBytes: (Long, Long) -> Unit) {
-        require(range.maxGainStops in MIN_METADATA_STOPS..MAX_GAIN_STOPS)
-        require(range.displayHeadroomStops in MIN_METADATA_STOPS..MAX_GAIN_STOPS)
+        require(range.maxGainStops in MIN_METADATA_STOPS..8f)
+        require(range.displayMinStops in 0f..<range.displayHeadroomStops && range.displayHeadroomStops <= 8f)
+        require(range.offset in 0f..1f)
         val basePrefix = jpegMetadataEnd(base)
         val gainPrefix = jpegMetadataEnd(gainMap)
+        val gainHeader = if (range.rgb) gainHeaderWithoutProfile(gainMap, gainPrefix) else null
         val gainStops = range.maxGainStops
         val gainXmp = xmp("""
             <rdf:Description xmlns:hdrgm="$GAIN_NAMESPACE" hdrgm:Version="1.0"
                 hdrgm:BaseRenditionIsHDR="False" hdrgm:GainMapMin="0" hdrgm:GainMapMax="$gainStops"
-                hdrgm:Gamma="1" hdrgm:OffsetSDR="0" hdrgm:OffsetHDR="0"
-                hdrgm:HDRCapacityMin="0" hdrgm:HDRCapacityMax="${range.displayHeadroomStops}"/>
+                hdrgm:Gamma="1" hdrgm:OffsetSDR="${range.offset}" hdrgm:OffsetHDR="${range.offset}"
+                hdrgm:HDRCapacityMin="${range.displayMinStops}" hdrgm:HDRCapacityMax="${range.displayHeadroomStops}"/>
         """.trimIndent())
         val gainIso = segment(0xe2, isoGainMetadata(range))
-        val gainBytes = gainMap.length() + gainXmp.size + gainIso.size
+        val gainBytes = gainMap.length() + gainXmp.size + gainIso.size +
+            (gainHeader?.let { it.size - gainPrefix } ?: 0L)
         val primaryXmp = xmp("""
             <rdf:Description xmlns:Container="http://ns.google.com/photos/1.0/container/"
                 xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
@@ -300,8 +310,11 @@ internal object UltraHdrJpeg {
         val total = baseBytes + gainBytes
         var written = 0L
         val buffer = ByteArray(64 * 1024)
-        fun copy(file: File, prefix: Long, metadata: List<ByteArray>) {
-            file.inputStream().buffered().use { input ->
+        fun copy(file: File, prefix: Long, metadata: List<ByteArray>, newHeader: ByteArray? = null) {
+            file.inputStream().let { stream ->
+                if (newHeader != null) stream.channel.position(prefix)
+                stream.buffered()
+            }.use { input ->
                 fun bytes(count: Long) {
                     var remaining = count
                     while (remaining > 0) {
@@ -314,7 +327,11 @@ internal object UltraHdrJpeg {
                         onBytes(written, total)
                     }
                 }
-                bytes(prefix)
+                if (newHeader == null) bytes(prefix) else {
+                    checkActive()
+                    out.write(newHeader)
+                    written += newHeader.size
+                }
                 for (part in metadata) {
                     checkActive()
                     out.write(part)
@@ -324,8 +341,27 @@ internal object UltraHdrJpeg {
             }
         }
         copy(base, basePrefix, listOf(primaryXmp, primaryIso, index))
-        copy(gainMap, gainPrefix, listOf(gainXmp, gainIso))
+        copy(gainMap, gainPrefix, listOf(gainXmp, gainIso), gainHeader)
         check(written == total)
+    }
+
+    /** Auxiliary samples are numeric gain codes and use the primary's gamut. */
+    private fun gainHeaderWithoutProfile(jpeg: File, end: Long): ByteArray {
+        require(end in 2..(2L * 1024 * 1024))
+        val header = ByteArray(end.toInt())
+        DataInputStream(jpeg.inputStream().buffered()).use { it.readFully(header) }
+        val icc = "ICC_PROFILE\u0000".toByteArray(Charsets.US_ASCII)
+        val output = ByteArrayOutputStream(header.size)
+        output.write(header, 0, 2)
+        var at = 2
+        while (at < header.size) {
+            val length = ((header[at + 2].toInt() and 255) shl 8) or (header[at + 3].toInt() and 255)
+            val hasProfile = (header[at + 1].toInt() and 255) == 0xe2 && length >= 2 + icc.size &&
+                icc.indices.all { header[at + 4 + it] == icc[it] }
+            if (!hasProfile) output.write(header, at, length + 2)
+            at += length + 2
+        }
+        return output.toByteArray()
     }
 
     private fun jpegMetadataEnd(file: File): Long = RandomAccessFile(file, "r").use { input ->
@@ -353,16 +389,19 @@ internal object UltraHdrJpeg {
     private fun isoGainMetadata(range: GainRange) = binary {
         writeBytes(ISO_NAMESPACE)
         writeInt(0) // Minimum and writer versions, each uint16.
-        writeByte(0x40) // Single channel, in the primary image's color space.
+        writeByte(if (range.rgb) 0xc0 else 0x40) // Gain is applied in the primary color space.
         val denominator = 1_000_000
         fun fraction(n: Int, d: Int = 1) { writeInt(n); writeInt(d) }
-        fraction(0) // Base headroom.
+        fraction((range.displayMinStops * denominator).roundToInt(), denominator)
         fraction((range.displayHeadroomStops * denominator).roundToInt(), denominator)
-        fraction(0) // Minimum log2 gain.
-        fraction((range.maxGainStops * denominator).roundToInt(), denominator)
-        fraction(1) // Gamma.
-        fraction(0) // Base offset.
-        fraction(0) // Alternate offset.
+        val offset = (range.offset * denominator).roundToInt()
+        repeat(if (range.rgb) 3 else 1) {
+            fraction(0) // Minimum log2 gain.
+            fraction((range.maxGainStops * denominator).roundToInt(), denominator)
+            fraction(1) // Gamma.
+            fraction(offset, denominator)
+            fraction(offset, denominator)
+        }
     }
 
     private fun mpf(baseBytes: Long, gainBytes: Long, gainOffset: Long): ByteArray {

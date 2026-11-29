@@ -231,8 +231,6 @@ class ExportQueue internal constructor(private val context:Context,private val p
         val ultraHdr=initial.format==ExportFormat.ULTRA_HDR
         val finalCrop=initial.crop?.takeUnless{it.isIdentity && !initial.parameters.imprint.enabled}
         val hasPresentation=initial.border!=null || finalCrop!=null
-        val separateHdrRender=ultraHdr && initial.parameters.outputGamut && initial.parameters.outputColorSpace=="sRGB"
-        val needsSdrSource=ultraHdr && !separateHdrRender && (hasPresentation || initial.parameters.brightness<0f)
         val preImaging=initial.border?.takeIf{initial.parameters.preImagingBorder}
         val renderWidth=preImaging?.outputWidth ?: initial.width
         val renderHeight=preImaging?.outputHeight ?: initial.height
@@ -277,10 +275,18 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 initial.border?.let{BorderExportPolicy.validate(it,initial.format);borderProvider.verifySnapshot(it)}
                 dir.listFiles()?.filter{it.isFile && it.name.matches(Regex("film-result-[0-9a-f-]{36}\\.rgb(\\.part)?"))}?.forEach{check(it.delete()){ dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_29367795aabb) }}
-                if(ultraHdr)dir.listFiles()?.filter{it.isFile && it.name.startsWith("hdr-gain-") && it.extension=="jpg"}?.forEach{it.delete()}
+                if(ultraHdr)dir.listFiles()?.filter{it.isFile && it.name.matches(Regex("(hdr-gain|codec-output)-[0-9a-f-]{36}\\.jpg"))}?.forEach{it.delete()}
                 val captureMetadata=initial.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
                 val sourceSnapshot=File(dir,when(initial.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
                 val cacheJob=currentCoroutineContext()
+                val cameraGain=if(ultraHdr && initial.inputKind=="ENCODED")withContext(Dispatchers.IO) {
+                    CameraHdrJpeg.read(sourceSnapshot,initial.sourceWidth,initial.sourceHeight){cacheJob.ensureActive()}
+                }else null
+                val generatedHdr=ultraHdr && cameraGain==null
+                val separateHdrRender=generatedHdr && initial.parameters.outputGamut && initial.parameters.outputColorSpace=="sRGB"
+                val needsSdrSource=generatedHdr && !separateHdrRender && (hasPresentation || initial.parameters.brightness<0f)
+                val gainDimensions=if(ultraHdr)cameraGain?.dimensions(initial.outputWidth,initial.outputHeight)
+                    ?: UltraHdrJpeg.gainMapDimensions(initial.outputWidth,initial.outputHeight) else null
                 val sourceHasher=EncodedSourceHash(initial.inputKind,
                     if(initial.inputKind=="LINEAR")initial.width else initial.sourceWidth,
                     if(initial.inputKind=="LINEAR")initial.height else initial.sourceHeight,sourceHashNanoTime)
@@ -314,7 +320,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val sourceReady=input.length()==initial.width.toLong()*initial.height*12
                     val inputAndNative=if(pre!=null)PreImagingInput.nativeAndPendingSourceDiskBytes(plan,pre,sourceReady)
                         else if(sourceReady)ExportStoragePolicy.afterInput(plan)else ExportStoragePolicy.beforeInput(plan)
-                    val hdrDisk=if(ultraHdr) {
+                    val hdrDisk=if(cameraGain!=null) {
+                        val (w,h)=checkNotNull(gainDimensions)
+                        LinearRgb.byteCount(w,h)+8L*1024*1024
+                    } else if(generatedHdr) {
                         (if(needsSdrSource || separateHdrRender)plan.outputBytes else 0L) +
                             (if(hasPresentation)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L) + 8L*1024*1024
                     } else 0L
@@ -357,7 +366,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                             val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,pre.outputWidth,pre.outputHeight,pre)
                             if (ultraHdr) {
                                 hdrPhotoMask = UltraHdrJpeg.photoMask(pre.outputWidth, pre.outputHeight,
-                                    BorderCompositor.hdrPhotoArea(pre, asset), imprint) { coroutine.ensureActive() }
+                                    BorderCompositor.hdrPhotoArea(pre, asset), imprint, checkNotNull(gainDimensions)) { coroutine.ensureActive() }
                             }
                             PreImagingInput.file(input,target,pre,asset,imprint,onProgress={d,t->headWork?.report("pre",d.toLong(),t.toLong())}){coroutine.ensureActive()}
                             headWork?.finish("pre")
@@ -373,7 +382,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     }
                     update{if(p.display.stage==1 && it.progress.stage==1 && it.progress.measured)it else it.copy(progress=p.display)}
                 }
-                output=if(ultraHdr && !separateHdrRender)processing.renderHdr(nativeInput,renderWidth,renderHeight,initial.parameters,dir,reservedBytes.get(),pre?.let{PreImagingInput.nativeJson(it,input)},true,onNativeProgress)
+                output=if(generatedHdr && !separateHdrRender)processing.renderHdr(nativeInput,renderWidth,renderHeight,initial.parameters,dir,reservedBytes.get(),pre?.let{PreImagingInput.nativeJson(it,input)},true,onNativeProgress)
                     else if(pre==null)processing.renderReserved(nativeInput,initial.width,initial.height,initial.parameters,dir,reservedBytes.get(),onNativeProgress)
                     else processing.renderPreImaging(nativeInput,pre.outputWidth,pre.outputHeight,initial.parameters,dir,reservedBytes.get(),PreImagingInput.nativeJson(pre,input),onNativeProgress)
                 if(separateHdrRender)companionInput=nativeInput
@@ -427,15 +436,15 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 fun composeBoth(composite:(File,File,(Int,Int)->Unit)->Unit):File {
                     val target=File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb")
                     framedOutput=target
-                    composite(baseSource,target){d,t->tailWork?.report("compose",d.toLong(),if(ultraHdr)2L*t else t.toLong())}
-                    if(ultraHdr) {
+                    composite(baseSource,target){d,t->tailWork?.report("compose",d.toLong(),if(generatedHdr)2L*t else t.toLong())}
+                    if(generatedHdr) {
                         val hdrTarget=File(dir,"film-result-${java.util.UUID.randomUUID()}.rgb")
                         hdrFramedOutput=hdrTarget
                         composite(extended,hdrTarget){d,t->tailWork?.report("compose",d.toLong()+t,2L*t)}
                     }
                     return target
                 }
-                val hdrPresentBytes=if(ultraHdr && hasComposition)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L
+                val hdrPresentBytes=if(generatedHdr && hasComposition)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L
                 val imprintBudget=if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
                 val encodingInput=initial.border?.let{border->
                     // Resolve only for final legacy composition or the new clear-hole mask; no second image/border pass.
@@ -452,7 +461,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                             val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,border.outputWidth,border.outputHeight,border)
                             if (ultraHdr) {
                                 hdrPhotoMask = UltraHdrJpeg.photoMask(border.outputWidth, border.outputHeight,
-                                    BorderCompositor.hdrPhotoArea(border, asset), imprint) { coroutine.ensureActive() }
+                                    BorderCompositor.hdrPhotoArea(border, asset), imprint, checkNotNull(gainDimensions)) { coroutine.ensureActive() }
                             }
                             val color=OutputColorSpace.parse(initial.parameters.outputColorSpace)
                             composeBoth{source,target,progress->
@@ -466,7 +475,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
                         val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight)
                         if (ultraHdr) {
-                            hdrPhotoMask = UltraHdrJpeg.photoMask(crop.outputWidth, crop.outputHeight, null, imprint) { coroutine.ensureActive() }
+                            hdrPhotoMask = UltraHdrJpeg.photoMask(crop.outputWidth, crop.outputHeight, null, imprint,
+                                checkNotNull(gainDimensions)) { coroutine.ensureActive() }
                         }
                         val color=OutputColorSpace.parse(initial.parameters.outputColorSpace)
                         composeBoth{source,target,progress->
@@ -510,7 +520,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     onMetadataWarning={warning->update{it.copy(metadataWarning=warning)}},
                     pngPixelPayload=pngCacheStream,
                     onWork=onTailWork,
-                    hdrSource=if(ultraHdr)hdrFramedOutput ?: extended else null,
+                    hdrSource=if(generatedHdr)hdrFramedOutput ?: extended else null,
+                    cameraHdr=cameraGain,
+                    cameraHdrPresentation=if(cameraGain!=null)initial.border?.let(::BorderSampling)
+                        ?: finalCrop?.let(CropCompositor::map) else null,
                     hdrReferenceWhite=UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()),
                     hdrRestoreAboveReferenceWhiteOnly=separateHdrRender,
                     hdrPhotoMask=hdrPhotoMask,

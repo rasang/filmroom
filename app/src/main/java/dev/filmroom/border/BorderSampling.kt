@@ -36,13 +36,25 @@ internal open class FinalImageSampling(
         return Row(first,minOf(first+1,sourceHeight-1),value-first)
     }
     fun rowHasPhoto(y:Int):Boolean=allRows || minOf(y+.5-apertureTop,apertureTop+apertureHeight-y-.5)>=-featherRadius
+    private fun rotatedX(fx:Double,fy:Double) = origin.first + fx*u.first + fy*v.first
+    private fun rotatedY(fx:Double,fy:Double) = origin.second + fx*u.second + fy*v.second
+
+    /** The same output-to-source transform for auxiliary images sampled on their own grid. */
+    fun normalizedSourcePoint(x:Double,y:Double,destination:DoubleArray) {
+        val fx=repeat(x-apertureLeft,repeatX,apertureWidth)/apertureWidth
+        val fy=repeat(y-apertureTop,repeatY,apertureHeight)/apertureHeight
+        val sx=if(rotated)rotatedX(fx,fy) else crop.left+fx*crop.width
+        val sy=if(rotated)rotatedY(fx,fy) else crop.top+fy*crop.height
+        destination[0]=sx.coerceIn(.5/sourceWidth,1.0-.5/sourceWidth)
+        destination[1]=sy.coerceIn(.5/sourceHeight,1.0-.5/sourceHeight)
+    }
     fun prepareRotatedRow(y:Int,source:FinalImageTileCache) {
         val row=rotatedRow ?: return
         val fy=repeat(y+.5-apertureTop,repeatY,apertureHeight)/apertureHeight
         for(x in x0.indices){
             val fx=repeat(x+.5-apertureLeft,repeatX,apertureWidth)/apertureWidth
-            val sx=((origin.first+fx*u.first+fy*v.first)*sourceWidth-.5).coerceIn(0.0,sourceWidth-1.0)
-            val sy=((origin.second+fx*u.second+fy*v.second)*sourceHeight-.5).coerceIn(0.0,sourceHeight-1.0)
+            val sx=(rotatedX(fx,fy)*sourceWidth-.5).coerceIn(0.0,sourceWidth-1.0)
+            val sy=(rotatedY(fx,fy)*sourceHeight-.5).coerceIn(0.0,sourceHeight-1.0)
             source.sample(sx,sy,row,x*3)
         }
     }
