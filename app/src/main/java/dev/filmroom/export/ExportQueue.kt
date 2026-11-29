@@ -242,6 +242,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         var sdrSource:File?=null
         var extendedOutput:File?=null
         var hdrFramedOutput:File?=null
+        var hdrPhotoMask: BooleanArray? = null
         var preImagingInput:File?=null
         var reusedPayload:File?=null
         var reusedBackend:dev.filmroom.diagnostics.GpuBackend?=null
@@ -354,6 +355,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         preImagingInput=target
                         BorderMemoryAdmission.withBudget(bytes,{NativeWorkReservations.snapshot(context)}){
                             val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,pre.outputWidth,pre.outputHeight,pre)
+                            if (ultraHdr) {
+                                hdrPhotoMask = UltraHdrJpeg.photoMask(pre.outputWidth, pre.outputHeight,
+                                    BorderCompositor.hdrPhotoArea(pre, asset), imprint) { coroutine.ensureActive() }
+                            }
                             PreImagingInput.file(input,target,pre,asset,imprint,onProgress={d,t->headWork?.report("pre",d.toLong(),t.toLong())}){coroutine.ensureActive()}
                             headWork?.finish("pre")
                         }
@@ -432,12 +437,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 val hdrPresentBytes=if(ultraHdr && hasComposition)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L
                 val imprintBudget=if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
-                var hdrPhotoArea: ((Double, Double) -> Boolean)? = null
                 val encodingInput=initial.border?.let{border->
                     // Resolve only for final legacy composition or the new clear-hole mask; no second image/border pass.
                     val borderContext=currentCoroutineContext()
                     val asset=withContext(Dispatchers.IO){borderProvider.resolve(border){borderContext.ensureActive()}}
-                    if(ultraHdr)hdrPhotoArea=BorderCompositor.hdrPhotoArea(border,asset)
                     val memory=android.app.ActivityManager.MemoryInfo().also{(context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(it)}
                     if(memory.lowMemory || memory.availMem-memory.threshold<(BorderCompositor.workingBytes(border,asset)+imprintBudget)*4)throw OutOfMemoryError("border admission")
                     if(android.os.StatFs(dir.path).availableBytes<BorderExportPolicy.additionalDiskBytes(border)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
@@ -447,6 +450,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                             PreImagingInput.restoreHoles(source,target,border,asset,onProgress=progress){coroutine.ensureActive()}
                         } else {
                             val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,border.outputWidth,border.outputHeight,border)
+                            if (ultraHdr) {
+                                hdrPhotoMask = UltraHdrJpeg.photoMask(border.outputWidth, border.outputHeight,
+                                    BorderCompositor.hdrPhotoArea(border, asset), imprint) { coroutine.ensureActive() }
+                            }
                             val color=OutputColorSpace.parse(initial.parameters.outputColorSpace)
                             composeBoth{source,target,progress->
                                 BorderCompositor.composite(source,target,border,asset,color,imprint,onProgress=progress){coroutine.ensureActive()}
@@ -458,6 +465,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val coroutine=currentCoroutineContext()
                     BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
                         val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight)
+                        if (ultraHdr) {
+                            hdrPhotoMask = UltraHdrJpeg.photoMask(crop.outputWidth, crop.outputHeight, null, imprint) { coroutine.ensureActive() }
+                        }
                         val color=OutputColorSpace.parse(initial.parameters.outputColorSpace)
                         composeBoth{source,target,progress->
                             CropCompositor.composite(source,target,crop,imprint,color,onProgress=progress){coroutine.ensureActive()}
@@ -503,7 +513,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     hdrSource=if(ultraHdr)hdrFramedOutput ?: extended else null,
                     hdrReferenceWhite=UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()),
                     hdrRestoreAboveReferenceWhiteOnly=separateHdrRender,
-                    hdrPhotoArea=hdrPhotoArea,
+                    hdrPhotoMask=hdrPhotoMask,
                     onEncodedPayload={encoded->
                         // Old prepared spools/checkpoint resumes are not certified as a new
                         // decoding of source.image. Direct LINEAR is itself content-hashed.

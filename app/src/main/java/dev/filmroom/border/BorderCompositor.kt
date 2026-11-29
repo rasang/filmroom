@@ -13,6 +13,7 @@ import java.nio.file.StandardCopyOption
  */
 object BorderCompositor {
     const val MAX_ATLAS_BYTES=16L*1024*1024
+    private const val COVERAGE_ROUNDING = 1e-6
     fun workingBytes(s:BorderSnapshot,raster:BorderRaster):Long=s.sourceWidth*36L+s.outputWidth*36L+raster.residentBytes+128L*1024+if(s.composition.straightenDegrees!=0.0)FinalImageTileCache.workingBytes(s.sourceWidth,s.sourceHeight)+s.outputWidth*12L else 0L
     internal fun hdrPhotoArea(s: BorderSnapshot, raster: BorderRaster): (Double, Double) -> Boolean {
         val left = s.apertureLeft + s.featherRadius
@@ -21,7 +22,8 @@ object BorderCompositor {
         val bottom = s.apertureTop + s.photoHeight - s.featherRadius
         return { x, y ->
             x >= left && x <= right && y >= top && y <= bottom &&
-                (raster.photoCoverage(s, x, y) ?: 1.0) >= 1.0
+                (raster.photoCoverage(s, x, y) ?: 1.0) >= 1.0 - COVERAGE_ROUNDING &&
+                raster.holeCoverage(s, x, y) <= COVERAGE_ROUNDING
         }
     }
 

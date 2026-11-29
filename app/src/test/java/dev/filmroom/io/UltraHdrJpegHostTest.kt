@@ -4,12 +4,23 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.exifinterface.media.ExifInterface
+import dev.filmroom.border.BorderCatalog
+import dev.filmroom.border.BorderCompositor
+import dev.filmroom.border.PreImagingInput
+import dev.filmroom.engine.NativeMemorySnapshot
+import dev.filmroom.imprint.ImprintPlan
+import dev.filmroom.imprint.ImprintSettings
+import dev.filmroom.model.CompositionTransform
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -76,10 +87,10 @@ class UltraHdrJpegHostTest {
             // The Robolectric native bitmap shadow does not extract platform Gainmap objects.
             val samples = checkNotNull(BitmapFactory.decodeByteArray(bytes, baseSize, gainSize))
             try {
-                assertEquals(16, samples.width)
-                assertEquals(8, samples.height)
+                assertEquals(width, samples.width)
+                assertEquals(height, samples.height)
                 val shadow = samples.getPixel(0, 4) and 255
-                val bright = samples.getPixel(15, 4) and 255
+                val bright = samples.getPixel(width - 1, 4) and 255
                 assertTrue("Shadows must have unit gain, got $shadow", shadow <= 2)
                 assertTrue("Upper highlight must keep the measured gain, got $bright", bright >= 250)
             } finally {
@@ -110,8 +121,8 @@ class UltraHdrJpegHostTest {
         UltraHdrJpeg.encodeGainMap(base, base, 3, 2, OutputColorSpace.DISPLAY_P3, gain, {}) {}
         val map = checkNotNull(BitmapFactory.decodeFile(gain.path))
         try {
-            assertEquals(1, map.width)
-            assertEquals(1, map.height)
+            assertEquals(3, map.width)
+            assertEquals(2, map.height)
             assertEquals(0, map.getPixel(0, 0) and 0x00ffffff)
         } finally {
             map.recycle()
@@ -128,7 +139,7 @@ class UltraHdrJpegHostTest {
         val map = checkNotNull(BitmapFactory.decodeFile(gain.path))
         try {
             assertEquals(0, map.getPixel(0, 0) and 255)
-            assertTrue((map.getPixel(7, 0) and 255) >= 253)
+            assertTrue((map.getPixel(31, 0) and 255) >= 253)
         } finally {
             map.recycle()
         }
@@ -147,20 +158,116 @@ class UltraHdrJpegHostTest {
         }
         // This scan has no unclipped RGB signal above reference white.
         val gain = files.newFile()
+        val photoMask = UltraHdrJpeg.photoMask(width, height, { x, _ -> x in 12.0..84.0 }, null) {}
         val range = UltraHdrJpeg.encodeGainMap(sdr, sdr, width, height, OutputColorSpace.SRGB, gain, {},
-            restoreAboveReferenceWhiteOnly = true, isPhoto = { x, _ -> x in 12.0..84.0 }) {}
+            restoreAboveReferenceWhiteOnly = true, photoMask = photoMask) {}
         assertTrue(range.maxGainStops > range.displayHeadroomStops)
         val samples = checkNotNull(BitmapFactory.decodeFile(gain.path))
         try {
             fun level(x: Int) = samples.getPixel(x, 4) and 255
             assertTrue("White frame gained HDR brightness", level(1) <= 2)
-            assertTrue("Shadow gained HDR brightness", level(6) <= 2)
-            assertTrue("The highlight shoulder has no gradation", level(13) < level(17))
+            assertTrue("Shadow gained HDR brightness", level(24) <= 2)
+            assertTrue("The highlight shoulder has no gradation", level(54) < level(69))
             val displayWeight = (log2(1.75f) / range.displayHeadroomStops).coerceAtMost(1f)
-            val hdrY = .64f * 2f.pow((level(17) / 255f) * range.maxGainStops * displayWeight)
+            val hdrY = .64f * 2f.pow((level(69) / 255f) * range.maxGainStops * displayWeight)
             assertTrue("The print highlight should exceed SDR white, got $hdrY", hdrY > 1.45f)
         } finally {
             samples.recycle()
+        }
+    }
+
+    @Test fun thinLightsStayOnTheirPixelsAtOddDimensionsAndAlongTheAperture() {
+        val width = 129
+        val height = 73
+        val sdr = linear(width, height) { x ->
+            when (x) {
+                in 0..15 -> 1f
+                16, 47 -> .88f
+                else -> .19f
+            }
+        }
+        val gain = files.newFile()
+        val mask = UltraHdrJpeg.photoMask(width, height, { x, _ -> x >= 16 }, null) {}
+        UltraHdrJpeg.encodeGainMap(sdr, sdr, width, height, OutputColorSpace.SRGB, gain, {}, photoMask = mask) {}
+        val map = checkNotNull(BitmapFactory.decodeFile(gain.path))
+        try {
+            assertEquals(width, map.width)
+            assertEquals(height, map.height)
+            fun level(x: Int) = map.getPixel(x, 37) and 255
+            assertTrue("Light touching the aperture lost HDR", level(16) >= 250)
+            assertTrue("White border was boosted", level(15) <= 4)
+            assertTrue("Light shifted horizontally", level(47) >= 250)
+            assertTrue("Gain spilled left into a midtone", level(46) <= 4)
+            assertTrue("Gain spilled right into a midtone", level(48) <= 4)
+        } finally {
+            map.recycle()
+        }
+    }
+
+    @Test fun highResolutionMapUsesTheFinestScaleWithinItsExistingBudget() {
+        val (width, height) = UltraHdrJpeg.gainMapDimensions(6001, 4001)
+        assertTrue(width * height in 1_040_000..1_048_576)
+        assertEquals(height to width, UltraHdrJpeg.gainMapDimensions(4001, 6001))
+        val (nearWidth, nearHeight) = UltraHdrJpeg.gainMapDimensions(1501, 769)
+        assertTrue(nearWidth > 1400 && nearHeight > 700)
+        assertTrue(nearWidth * nearHeight <= 1_048_576)
+    }
+
+    @Test fun actual135FrameKeepsHolesAndDateNeutralBeforeAndAfterImaging() {
+        val app = RuntimeEnvironment.getApplication()
+        BorderCatalog.initialize(app.assets) { NativeMemorySnapshot(4L shl 30, 128L shl 20, false) }
+        val source = linear(180, 120) { x -> if (x in 87..92) .88f else .19f }
+        val metadata = PhotoMetadata.fromAttributes(mapOf("DateTimeOriginal" to "2025:04:28 12:34:56"))
+        try {
+            for (aspect in listOf(1.5, 2.0 / 3.0)) {
+                val border = BorderCatalog.snapshot("kodak_portra_400", 180, 120, 180, 120,
+                    CompositionTransform(targetAspect = aspect), true, "direct")
+                val raster = runBlocking { withContext(Dispatchers.Default) { BorderCatalog.resolve(border) } }
+                val width = border.outputWidth
+                val height = border.outputHeight
+                val photo = BorderCompositor.hdrPhotoArea(border, raster)
+                val imprint = ImprintPlan.create(ImprintSettings("contax_t2"), metadata, width, height, border)
+                assertFalse("Fixture needs an actual in-photo date", imprint.isEmpty)
+                val mask = checkNotNull(UltraHdrJpeg.photoMask(width, height, photo, imprint) {})
+                for (preImaging in listOf(false, true)) {
+                    val sdr = File(files.newFolder(), "framed.rgb")
+                    if (preImaging) {
+                        val frameInput = File(files.newFolder(), "pre-imaging.rgb")
+                        PreImagingInput.file(source, frameInput, border, raster, imprint)
+                        PreImagingInput.restoreHoles(frameInput, sdr, border, raster)
+                    } else {
+                        BorderCompositor.composite(source, sdr, border, raster, OutputColorSpace.SRGB, imprint)
+                    }
+                    val gain = files.newFile()
+                    UltraHdrJpeg.encodeGainMap(sdr, sdr, width, height, OutputColorSpace.SRGB, gain, {},
+                        photoMask = mask) {}
+                    val map = checkNotNull(BitmapFactory.decodeFile(gain.path))
+                    try {
+                        var holes = 0
+                        var datePixels = 0
+                        var brightestPhoto = 0
+                        for (y in 0 until height) for (x in 0 until width) {
+                            val value = map.getPixel(x, y) and 255
+                            if (raster.holeCoverage(border, x + .5, y + .5) >= .999) {
+                                holes++
+                                assertTrue("Perforation gained brightness ($preImaging, $aspect)", value <= 5)
+                            }
+                            if (photo(x + .5, y + .5) && !mask[y * width + x]) {
+                                datePixels++
+                                assertTrue("Date gained brightness ($preImaging, $aspect)", value <= 5)
+                            }
+                            if (mask[y * width + x]) brightestPhoto = maxOf(brightestPhoto, value)
+                        }
+                        assertTrue("Fixture has no perforations", holes > 0)
+                        assertTrue("Fixture has no masked date pixels", datePixels > 0)
+                        assertTrue("Photo highlight was lost", brightestPhoto >= 245)
+                    } finally {
+                        map.recycle()
+                    }
+                }
+            }
+        } finally {
+            BorderCatalog.clearCache()
         }
     }
 

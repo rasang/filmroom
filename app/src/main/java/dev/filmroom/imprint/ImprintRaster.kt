@@ -14,6 +14,19 @@ class ImprintRaster private constructor(
     private val tone:ImprintTone
 ) {
     val residentBytes: Long get() = core.size.toLong()+bloom.size+halo.size
+    internal fun hasInk(firstX: Int, firstY: Int, lastX: Int, lastY: Int): Boolean {
+        val left = maxOf(0, firstX)
+        val right = minOf(width - 1, lastX)
+        if (left > right) return false
+        for (y in maxOf(0, firstY)..minOf(height - 1, lastY)) {
+            for (x in left..right) {
+                val i = y * width + x
+                if (core[i] != 0.toByte() || bloom[i] != 0.toByte() || halo[i] != 0.toByte()) return true
+            }
+        }
+        return false
+    }
+
     /** Immutable raster; safe to reuse across frames and concurrent export readers. */
     fun blendRow(y: Int, row: FloatArray, left: Int, colorSpace: OutputColorSpace) {
         require(row.size%3==0)

@@ -1,6 +1,7 @@
 package dev.filmroom.io
 
 import android.graphics.Bitmap
+import dev.filmroom.imprint.ImprintPlan
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -10,9 +11,13 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** Full-size JPEG/R with an independently encoded, bounded luminance gain map. */
 internal object UltraHdrJpeg {
@@ -22,6 +27,7 @@ internal object UltraHdrJpeg {
     private const val MAX_GAIN_SIDE = 1536
     private const val MAX_GAIN_PIXELS = 1_048_576
     private const val LUMINANCE_BINS = 1024
+    private const val METERING_SAMPLES_PER_AXIS = 256
     private const val MPF_PAYLOAD_BYTES = 86
     private const val XMP_NAMESPACE = "http://ns.adobe.com/xap/1.0/\u0000"
     private const val GAIN_NAMESPACE = "http://ns.adobe.com/hdr-gain-map/1.0/"
@@ -59,32 +65,120 @@ internal object UltraHdrJpeg {
         checkActive()
     }
 
-    /** Preserve scan headroom and expand the upper tones of the finished photograph. */
+    internal fun gainMapDimensions(width: Int, height: Int): Pair<Int, Int> {
+        require(width > 0 && height > 0)
+        val scale = minOf(1.0, MAX_GAIN_SIDE.toDouble() / maxOf(width, height),
+            sqrt(MAX_GAIN_PIXELS / (width.toDouble() * height)))
+        return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
+    }
+
+    /** Work in final output coordinates so the same mask can protect both render passes. */
+    fun photoMask(width: Int, height: Int, isPhoto: ((Double, Double) -> Boolean)?,
+                  imprint: ImprintPlan?, checkActive: () -> Unit): BooleanArray? {
+        val stamps = imprint?.stamps.orEmpty()
+        if (isPhoto == null && stamps.isEmpty()) return null
+        val (mapWidth, mapHeight) = gainMapDimensions(width, height)
+        val accepted = BooleanArray(mapWidth * mapHeight)
+        val cellWidth = width.toDouble() / mapWidth
+        val cellHeight = height.toDouble() / mapHeight
+        val fullSize = mapWidth == width && mapHeight == height
+        // Some CPU decoders sample at the grid origin and use the horizontal
+        // scale for both axes when the aspect ratios are close.
+        val decoderHeight = if (abs(cellHeight - cellWidth) <= .01 * cellWidth) cellWidth else cellHeight
+        for (y in 0 until mapHeight) {
+            checkActive()
+            val top = if (fullSize) y + .5 else minOf((y - .5) * cellHeight, (y - 1) * decoderHeight + .5)
+            val bottom = if (fullSize) y + .5 else maxOf((y + 1.5) * cellHeight, (y + 1) * decoderHeight + .5)
+            for (x in 0 until mapWidth) {
+                val left = if (fullSize) x + .5 else minOf((x - .5) * cellWidth, (x - 1) * cellWidth + .5)
+                val right = if (fullSize) x + .5 else (x + 1.5) * cellWidth
+                if (isPhoto != null) {
+                    if (!isPhoto(left, top)) continue
+                    if (!fullSize && (!isPhoto(right, top) || !isPhoto(left, bottom) || !isPhoto(right, bottom))) continue
+                }
+                if (stamps.isNotEmpty()) {
+                    val firstX = ceil(left - .5).toInt()
+                    val firstY = ceil(top - .5).toInt()
+                    val lastX = floor(right - .5).toInt()
+                    val lastY = floor(bottom - .5).toInt()
+                    if (stamps.any {
+                        it.raster.hasInk(firstX - it.left, firstY - it.top, lastX - it.left, lastY - it.top)
+                    }) continue
+                }
+                accepted[y * mapWidth + x] = true
+            }
+        }
+        return accepted
+    }
+
+    private class HighlightCurve(val knee: Float, val span: Float, val whiteLift: Float) {
+        fun extend(luminance: Float, referenceWhite: Float): Float {
+            val level = (luminance / referenceWhite).coerceAtMost(1f)
+            if (level <= knee) return luminance
+            val t = ((level - knee) / span).coerceAtMost(1f)
+            return luminance + referenceWhite * whiteLift * t * t * (3f - 2f * t)
+        }
+    }
+
+    private fun measureHighlightCurve(sdr: File, width: Int, height: Int, mapWidth: Int, mapHeight: Int,
+                                      columns: IntArray, weights: Triple<Float, Float, Float>,
+                                      referenceWhite: Float, photoMask: BooleanArray?, checkActive: () -> Unit): HighlightCurve {
+        val histogram = IntArray(LUMINANCE_BINS + 1)
+        var count = 0
+        val stepX = (width + METERING_SAMPLES_PER_AXIS - 1) / METERING_SAMPLES_PER_AXIS
+        val stepY = (height + METERING_SAMPLES_PER_AXIS - 1) / METERING_SAMPLES_PER_AXIS
+        val row = ByteArray(width * 12)
+        val values = ByteBuffer.wrap(row).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val (rY, gY, bY) = weights
+        RandomAccessFile(sdr, "r").use { input ->
+            for (y in stepY / 2 until height step stepY) {
+                checkActive()
+                input.seek(y.toLong() * row.size)
+                input.readFully(row)
+                val offset = mapIndex(y, height, mapHeight) * mapWidth
+                for (x in stepX / 2 until width step stepX) {
+                    if (photoMask?.get(offset + columns[x]) == false) continue
+                    val r = values.get(x * 3).coerceIn(0f, 1f)
+                    val g = values.get(x * 3 + 1).coerceIn(0f, 1f)
+                    val b = values.get(x * 3 + 2).coerceIn(0f, 1f)
+                    val level = ((rY * r + gY * g + bY * b) / referenceWhite).coerceAtMost(1f)
+                    if (!level.isFinite()) throw IOException("Nonfinite SDR luminance")
+                    histogram[(level * LUMINANCE_BINS).roundToInt()]++
+                    count++
+                }
+            }
+        }
+        val white = maxOf(.35f, percentile(histogram, count, .998f))
+        val knee = maxOf(.24f, .60f * white, percentile(histogram, count, .50f) + .065f)
+        return HighlightCurve(knee, (white - knee).coerceAtLeast(.075f),
+            minOf(1.65f - white, (MAX_GAIN_RATIO - 1f) * white))
+    }
+
+    private fun mapIndex(pixel: Int, size: Int, mapSize: Int) = (2 * pixel + 1) * mapSize / (2 * size)
+
+    /** Compute the highlight lift at source resolution before filtering to the gain map. */
     fun encodeGainMap(sdr: File, hdr: File, width: Int, height: Int, colorSpace: OutputColorSpace,
                       jpeg: File, checkActive: () -> Unit, referenceWhite: Float = 1f,
-                      restoreAboveReferenceWhiteOnly: Boolean = false, isPhoto: ((Double, Double) -> Boolean)? = null,
+                      restoreAboveReferenceWhiteOnly: Boolean = false, photoMask: BooleanArray? = null,
                       onRow: (Int) -> Unit): GainRange {
         require(referenceWhite > 0f && referenceWhite <= 1f)
         val byteCount = LinearRgb.byteCount(width, height)
         require(sdr.length() == byteCount && hdr.length() == byteCount)
-        var sample = 4
-        fun reduced(size: Int) = (size + sample - 1) / sample
-        while (maxOf(reduced(width), reduced(height)) > MAX_GAIN_SIDE ||
-            reduced(width).toLong() * reduced(height) > MAX_GAIN_PIXELS) sample *= 2
-        val mapWidth = reduced(width)
-        val mapHeight = reduced(height)
-        val columns = IntArray(width) { it * mapWidth / width }
-        val columnCounts = IntArray(mapWidth)
-        val rowCounts = IntArray(mapHeight)
-        val stops = FloatArray(mapWidth * mapHeight)
-        val luminance = FloatArray(stops.size)
-        val peakChannel = FloatArray(stops.size)
-        columns.forEach { columnCounts[it]++ }
-        val (rY, gY, bY) = when (colorSpace) {
+        val (mapWidth, mapHeight) = gainMapDimensions(width, height)
+        val cells = mapWidth * mapHeight
+        require(photoMask == null || photoMask.size == cells)
+        val columns = IntArray(width) { mapIndex(it, width, mapWidth) }
+        val sdrLuminance = FloatArray(cells)
+        val hdrLuminance = FloatArray(cells)
+        val peakChannel = FloatArray(cells)
+        val weights = when (colorSpace) {
             OutputColorSpace.SRGB -> Triple(.2126f, .7152f, .0722f)
             OutputColorSpace.DISPLAY_P3 -> Triple(.228975f, .691739f, .079287f)
             OutputColorSpace.ADOBE_RGB -> Triple(.297345f, .627364f, .075291f)
         }
+        val (rY, gY, bY) = weights
+        val curve = measureHighlightCurve(sdr, width, height, mapWidth, mapHeight, columns, weights,
+            referenceWhite, photoMask, checkActive)
         val baseRow = ByteArray(width * 12)
         val base = ByteBuffer.wrap(baseRow).order(ByteOrder.LITTLE_ENDIAN)
         val hdrRow = if (sdr == hdr) null else ByteArray(width * 12)
@@ -97,9 +191,7 @@ internal object UltraHdrJpeg {
                     hdrRow?.let { checkNotNull(hdrInput).readFully(it) }
                     base.rewind()
                     extended?.rewind()
-                    val mapY = y * mapHeight / height
-                    rowCounts[mapY]++
-                    val rowOffset = mapY * mapWidth
+                    val rowOffset = mapIndex(y, height, mapHeight) * mapWidth
                     for (x in 0 until width) {
                         val baseR = base.getFloat()
                         val baseG = base.getFloat()
@@ -107,82 +199,42 @@ internal object UltraHdrJpeg {
                         val hr = extended?.getFloat() ?: baseR
                         val hg = extended?.getFloat() ?: baseG
                         val hb = extended?.getFloat() ?: baseB
+                        val at = rowOffset + columns[x]
+                        if (photoMask?.get(at) == false) continue
                         val r = baseR.coerceIn(0f, 1f)
                         val g = baseG.coerceIn(0f, 1f)
                         val b = baseB.coerceIn(0f, 1f)
                         val sdrY = rY * r + gY * g + bY * b
                         val hdrY = rY * hr.coerceAtLeast(0f) + gY * hg.coerceAtLeast(0f) + bY * hb.coerceAtLeast(0f)
                         if (!sdrY.isFinite() || !hdrY.isFinite()) throw IOException("Nonfinite HDR luminance")
-                        val at = rowOffset + columns[x]
-                        luminance[at] += sdrY
+                        sdrLuminance[at] += sdrY
                         peakChannel[at] = maxOf(peakChannel[at], maxOf(r, g, b))
                         // An unrolled tone curve also changes the shoulder below white.
                         // Add only its above-white signal to the matching SDR rendition.
-                        val targetY = if (restoreAboveReferenceWhiteOnly) {
+                        val recoveredY = if (restoreAboveReferenceWhiteOnly) {
                             sdrY + (hdrY - maxOf(sdrY, referenceWhite)).coerceAtLeast(0f)
                         } else hdrY
-                        if (targetY > sdrY) {
-                            stops[at] += log2((targetY / sdrY.coerceAtLeast(.0001f)).coerceIn(1f, MAX_GAIN_RATIO))
-                        }
+                        val targetY = maxOf(recoveredY, curve.extend(sdrY, referenceWhite))
+                        hdrLuminance[at] += targetY.coerceAtMost(MAX_GAIN_RATIO * sdrY)
                     }
                     onRow(y + 1)
                 }
             }
         }
-        val histogram = IntArray(LUMINANCE_BINS + 1)
-        var photoCells = 0
-        val cellWidth = width.toDouble() / mapWidth
-        val cellHeight = height.toDouble() / mapHeight
-        for (y in 0 until mapHeight) {
-            checkActive()
-            for (x in 0 until mapWidth) {
-                val at = y * mapWidth + x
-                val count = rowCounts[y] * columnCounts[x]
-                stops[at] = (stops[at] / count).coerceAtMost(MAX_GAIN_STOPS)
-                // Keep the entire bilinear footprint of a boosted sample inside the aperture.
-                if (isPhoto != null) {
-                    val left = (x - .5) * cellWidth
-                    val right = (x + 1.5) * cellWidth
-                    val top = (y - .5) * cellHeight
-                    val bottom = (y + 1.5) * cellHeight
-                    if (!isPhoto(left, top) || !isPhoto(right, top) ||
-                        !isPhoto(left, bottom) || !isPhoto(right, bottom)) {
-                        stops[at] = 0f
-                        luminance[at] = 0f
-                        continue
-                    }
-                }
-                val level = (luminance[at] / count / referenceWhite).coerceIn(0f, 1f)
-                luminance[at] = level
-                histogram[(level * LUMINANCE_BINS).roundToInt()]++
-                photoCells++
-            }
-        }
-        // Print and direct-scan profiles can have different white levels even with
-        // identical exposure. Anchor the expansion to the finished photo's top 0.2%.
-        val white = maxOf(.35f, percentile(histogram, photoCells, .998f))
-        val knee = maxOf(.24f, .60f * white, percentile(histogram, photoCells, .50f) + .065f)
-        val span = (white - knee).coerceAtLeast(.075f)
-        val whiteLift = minOf(1.65f - white, (MAX_GAIN_RATIO - 1f) * white)
+        // Reuse the accumulated HDR array once each cell becomes a log gain.
+        val stops = hdrLuminance
         var peak = MIN_METADATA_STOPS
         var displayPeak = 1f
         for (y in 0 until mapHeight) {
             checkActive()
             for (x in 0 until mapWidth) {
                 val at = y * mapWidth + x
-                val level = luminance[at]
-                if (level > knee) {
-                    val t = ((level - knee) / span).coerceAtMost(1f)
-                    val lift = whiteLift * t * t * (3f - 2f * t)
-                    val expansion = log2((1f + lift / level).coerceAtMost(MAX_GAIN_RATIO))
-                    stops[at] = maxOf(stops[at], expansion)
-                }
-                if (stops[at] > 0f) {
-                    peak = maxOf(peak, stops[at])
-                    // A dim pixel can need a large gain without needing that much
-                    // display headroom. Estimate headroom from reconstructed RGB.
-                    displayPeak = maxOf(displayPeak, peakChannel[at] * 2f.pow(stops[at]))
-                }
+                val base = sdrLuminance[at]
+                val ratio = if (base > 0f) (hdrLuminance[at] / base).coerceIn(1f, MAX_GAIN_RATIO) else 1f
+                val gain = log2(ratio)
+                stops[at] = gain
+                peak = maxOf(peak, gain)
+                if (ratio > 1f) displayPeak = maxOf(displayPeak, peakChannel[at] * ratio)
             }
         }
         val bitmap = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
