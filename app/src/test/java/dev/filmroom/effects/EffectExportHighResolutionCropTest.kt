@@ -74,9 +74,6 @@ class EffectExportHighResolutionCropTest {
         source.recycle()
     }
     @Test fun memoryBudgetIsNotReplacedByPreviewLimit() {
-        val heap=268435456L;val remaining=225620944L
-        assertEquals(2168,EffectExportImages.decodeBudgetEdge(heap,remaining,false,true))
-        assertTrue(EffectExportImages.decodeBudgetEdge(heap,remaining,true,true)<2048)
-        assertTrue(EffectExportImages.decodeBudgetEdge(heap,remaining/2,false,true)<2168)
+        assertEquals(3200, EffectExportImages.decodeEdge(8000, .4, 4096, persistentPreview=false))
     }
 }

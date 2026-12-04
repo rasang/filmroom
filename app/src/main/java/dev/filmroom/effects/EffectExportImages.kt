@@ -3,85 +3,139 @@ package dev.filmroom.effects
 import dev.filmroom.diagnostics.*
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.ColorSpace
-import android.graphics.ImageDecoder
-import android.net.Uri
+import dev.filmroom.engine.NativeWorkReservations
+import dev.filmroom.engine.NativeWorkUnavailable
 import kotlinx.coroutines.CancellationException
-import kotlin.math.sqrt
+import java.io.IOException
+import kotlin.math.ceil
 
 /** Export owns these bitmaps; preview textures/bitmaps are never reused as export inputs. */
 internal class EffectExportImages : AutoCloseable {
     lateinit var source: Bitmap; private set
     lateinit var result: Bitmap; private set
     lateinit var requested: EffectExportSize; private set
+    var sizeLimit: Int = 0; private set
     private val owned = mutableListOf<Bitmap>()
+    private var reservation: AutoCloseable? = null
 
     suspend fun load(context:Context, kind:EffectKind, sourceUri:String?, resultUri:String,
-             quality:EffectExportQuality, live:Boolean=false, composition:EffectSourceComposition?=null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null, sourceRecord:dev.filmroom.export.ExportJob?=null, cancelled:()->Boolean) = EffectExportLog.trace(EffectExportScope.INPUT_DECODE,correlationId,parentCorrelationId) { log ->
+             quality:EffectExportQuality, live:Boolean=false, composition:EffectSourceComposition?=null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null, sourceRecord:dev.filmroom.export.ExportJob?=null,
+             maxLongEdge: Int = EffectExportResolution.MAX_LONG_EDGE, cancelled:()->Boolean) = EffectExportLog.trace(EffectExportScope.INPUT_DECODE,correlationId,parentCorrelationId) { log ->
         fun checkCancel(){if(cancelled())throw CancellationException("Image decode cancelled")}
         checkCancel()
         log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.INPUT_FORMAT,parentCorrelationId=parentCorrelationId,inputFormat=dev.filmroom.io.formats.PhotoFormat.UNKNOWN))
         checkCancel()
-        val decoder=EffectImageDecoder(context,correlationId,cancelled,sourceRecord=sourceRecord,preferNativeRaw=true)
+        val decoder = EffectImageDecoder(context, correlationId, cancelled, sourceRecord=sourceRecord, preferNativeRaw=true)
+        var loaded = false
         try {
-        suspend fun bounds(uri:String):EffectExportSize {
-            checkCancel()
-            val size=decoder.bounds(uri,allowRawFallback=uri!=resultUri) { mime ->
-                log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.INPUT_FORMAT,step=if(uri==resultUri)EffectExportStep.DECODE_RESULT else EffectExportStep.DECODE_SOURCE,inputFormat=EffectInputFormat.fromDecodedHeader(mime)))
+            suspend fun bounds(uri: String): EffectExportSize {
+                checkCancel()
+                val source = uri != resultUri
+                return decoder.bounds(uri, allowRawFallback=source) { mime ->
+                    log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.INPUT_FORMAT,
+                        step=if (source) EffectExportStep.DECODE_SOURCE else EffectExportStep.DECODE_RESULT,
+                        inputFormat=EffectInputFormat.fromDecodedHeader(mime)))
+                }
             }
-            checkCancel();return size
+            log.phase(EffectExportStep.IMAGE_BOUNDS)
+            val output = bounds(resultUri)
+            val originalUri = if (kind == EffectKind.LIGHT_TABLE) null else requireNotNull(sourceUri)
+            val input = originalUri?.let { bounds(it) }
+            val composed = input?.let { composition?.size(it.width, it.height) ?: it } ?: output
+            requested = EffectExportResolution.desired(kind, composed.width, composed.height, output.width, output.height, quality)
+            suspend fun read(uri: String, edge: Int): Bitmap {
+                checkCancel()
+                val bitmap = decoder.read(uri, edge, allowRawFallback=uri != resultUri)
+                owned.add(bitmap)
+                checkCancel()
+                return bitmap
+            }
+
+            NativeWorkReservations.preemptIdle()
+            var hadCandidate = false
+            var decodeFailure: Throwable? = null
+            var retryLimit = maxLongEdge
+            for (canvas in EffectVideoExporter.supportedInputSizes(requested, maxLongEdge, ::checkCancel)) {
+                checkCancel()
+                if (canvas.longEdge > retryLimit) continue
+                hadCandidate = true
+                val resultScale = EffectExportResolution.imageScale(kind, canvas, output, output)
+                val sourceScale = EffectExportResolution.imageScale(kind, canvas, output, composed)
+                val resultEdge = decodeEdge(output.longEdge, resultScale, canvas.longEdge, persistentPreview=false)
+                val sourceEdge = input?.let { decodeEdge(it.longEdge, sourceScale, canvas.longEdge,
+                    decoder.usesPersistentPreview(requireNotNull(originalUri))) }
+                val sourceSize = input?.limitedTo(requireNotNull(sourceEdge))
+                val composedSize = sourceSize?.let { composition?.size(it.width, it.height) }
+                val bytes = EffectExportMemory.peakBytes(canvas, output.limitedTo(resultEdge), sourceSize, composedSize, live)
+                val memory = NativeWorkReservations.snapshot(context)
+                reservation = try { NativeWorkReservations.retain(bytes, { memory }) }
+                catch (_: NativeWorkUnavailable) { null }
+                log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.DECODE_BUDGET,
+                    if (reservation == null) EffectExportReason.DECODE_MEMORY_BUDGET else EffectExportReason.NONE,
+                    requestedWidth=requested.width, requestedHeight=requested.height, width=canvas.width, height=canvas.height,
+                    sourceWidth=input?.width, sourceHeight=input?.height, resultWidth=output.width, resultHeight=output.height,
+                    budgetEdge=canvas.longEdge, bytes=bytes, systemAvailableBytes=memory.availableBytes,
+                    systemThresholdBytes=memory.thresholdBytes))
+                if (reservation == null) continue
+                try {
+                    log.phase(EffectExportStep.DECODE_RESULT)
+                    result = read(resultUri, resultEdge)
+                    source = if (originalUri == null) result else {
+                        log.phase(EffectExportStep.DECODE_SOURCE)
+                        val raw = read(originalUri, requireNotNull(sourceEdge))
+                        log.phase(EffectExportStep.COMPOSE_SOURCE)
+                        val transformed = composition?.applyForExport(raw, ::checkCancel) ?: raw
+                        if (transformed !== raw) {
+                            owned.add(transformed)
+                            owned.remove(raw)
+                            raw.recycle()
+                        }
+                        transformed
+                    }
+                } catch (error: Throwable) {
+                    if (error !is OutOfMemoryError && error !is NativeWorkUnavailable) throw error
+                    val reason = if (error is OutOfMemoryError) EffectExportReason.OUT_OF_MEMORY else EffectExportReason.DECODE_MEMORY_BUDGET
+                    log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.ATTEMPT_FAILED,
+                        reason, log.step, width=canvas.width, height=canvas.height))
+                    close()
+                    retryLimit = EffectExportResolution.nextSmallerSize(canvas)?.longEdge ?: throw error
+                    decodeFailure = error
+                    continue
+                }
+                sizeLimit = canvas.longEdge
+                log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.INPUT_DECODED,
+                    sourceWidth=source.width, sourceHeight=source.height, resultWidth=result.width, resultHeight=result.height,
+                    requestedWidth=requested.width, requestedHeight=requested.height, budgetEdge=sizeLimit))
+                loaded = true
+                return@trace
+            }
+            decodeFailure?.let { throw it }
+            if (hadCandidate) throw NativeWorkUnavailable()
+            throw IOException("No usable H.264 export size on this device")
+        } finally {
+            try { decoder.close() } finally { if (!loaded) close() }
         }
-        log.phase(EffectExportStep.IMAGE_BOUNDS)
-        val output=bounds(resultUri)
-        val input=if(kind==EffectKind.LIGHT_TABLE)output else bounds(requireNotNull(sourceUri))
-        val composed=if(kind==EffectKind.LIGHT_TABLE)input else composition?.size(input.width,input.height) ?: input
-        requested=EffectExportResolution.desired(kind,composed.width,composed.height,output.width,output.height,quality)
-        val native=EffectExportResolution.desired(kind,composed.width,composed.height,output.width,output.height,EffectExportQuality.ORIGINAL)
-        val runtime=Runtime.getRuntime()
-        val remaining=(runtime.maxMemory()-(runtime.totalMemory()-runtime.freeMemory())).coerceAtLeast(0)
-        val budget=decodeBudgetEdge(runtime.maxMemory(),remaining,live,composition!=null && kind!=EffectKind.LIGHT_TABLE)
-        val qualityScale=minOf(1.0,requested.longEdge.toDouble()/native.longEdge)
-        val memoryScale=budget.toDouble()/maxOf(input.longEdge,output.longEdge)
-        log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.DECODE_BUDGET,
-            if(memoryScale<qualityScale)EffectExportReason.DECODE_MEMORY_BUDGET else EffectExportReason.NONE,
-            requestedWidth=requested.width,requestedHeight=requested.height,
-            sourceWidth=input.width,sourceHeight=input.height,resultWidth=output.width,resultHeight=output.height,
-            maxHeapBytes=runtime.maxMemory(),remainingBytes=remaining,budgetEdge=budget))
-        check(budget>=480){"Not enough memory to decode export photos"}
-        val scale=minOf(1.0,requested.longEdge.toDouble()/native.longEdge,
-            budget.toDouble()/maxOf(input.longEdge,output.longEdge))
-        suspend fun read(uri:String,size:EffectExportSize):Bitmap {
-            checkCancel()
-            val edge=decodeEdge(size.longEdge,scale,budget,decoder.usesPersistentPreview(uri))
-            val bitmap=decoder.read(uri,edge,allowRawFallback=uri!=resultUri)
-            owned.add(bitmap);checkCancel();return bitmap
-        }
-        log.phase(EffectExportStep.DECODE_RESULT)
-        result=read(resultUri,output)
-        source=if(kind==EffectKind.LIGHT_TABLE)result else {
-            log.phase(EffectExportStep.DECODE_SOURCE)
-            val raw=read(requireNotNull(sourceUri),input)
-            log.phase(EffectExportStep.COMPOSE_SOURCE)
-            val transformed=composition?.applyForExport(raw,::checkCancel) ?: raw
-            if(transformed!==raw){owned.add(transformed);owned.remove(raw);raw.recycle()}
-            transformed
-        }
-        log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.INPUT_DECODED,
-            sourceWidth=source.width,sourceHeight=source.height,resultWidth=result.width,resultHeight=result.height,
-            requestedWidth=requested.width,requestedHeight=requested.height))
-        } finally { decoder.close() }
     }
-    override fun close(){owned.forEach{if(!it.isRecycled)it.recycle()};owned.clear()}
+
+    override fun close() {
+        try {
+            releaseBitmaps()
+        } finally {
+            reservation?.close()
+            reservation = null
+        }
+    }
+
+    internal fun releaseBitmaps() {
+        owned.forEach { if (!it.isRecycled) it.recycle() }
+        owned.clear()
+    }
+
     companion object {
         /** A saved preview is already downsampled. Do not shrink it a second time by the
          * full-size result's scale; retain available detail within the same decode budget. */
-        internal fun decodeEdge(availableEdge:Int, scale:Double, budget:Int, persistentPreview:Boolean):Int =
-            (if(persistentPreview)minOf(availableEdge,budget) else (availableEdge*scale).toInt()).coerceIn(1,6144)
-
-        /** Live additionally reserves space for video frame extraction and an SDR cover copy. */
-        internal fun decodeBudgetEdge(maxHeap:Long, remaining:Long, live:Boolean=false, composing:Boolean=false):Int {
-            val safeBytes=(remaining/2).coerceAtLeast(0)
-            return minOf(EffectExportResolution.budgetEdge(maxHeap),sqrt(safeBytes/((if(live)24.0 else 16.0)+(if(composing)8.0 else 0.0))).toInt()).coerceAtLeast(1)
-        }
+        internal fun decodeEdge(availableEdge:Int, scale:Double, canvasEdge:Int, persistentPreview:Boolean):Int =
+            (if (persistentPreview) minOf(availableEdge, canvasEdge) else ceil(availableEdge * scale).toInt())
+                .coerceIn(1, EffectExportResolution.MAX_LONG_EDGE)
     }
 }

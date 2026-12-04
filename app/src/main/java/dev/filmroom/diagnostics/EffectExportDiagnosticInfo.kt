@@ -23,6 +23,7 @@ data class EffectExportDiagnosticInfo(
     val correlationId:Long?=null,
     val parentCorrelationId:Long?=null,
     val inputFormat:dev.filmroom.io.formats.PhotoFormat?=null,
+    val systemAvailableBytes:Long?=null, val systemThresholdBytes:Long?=null,
 ) {
     internal fun fields():Map<String,Any> = linkedMapOf<String,Any>(
         "effectScope" to scope.name,"effectEvent" to event.name,"effectReason" to reason.name,"effectStep" to step.name
@@ -37,6 +38,7 @@ data class EffectExportDiagnosticInfo(
         number("SourceWidth",sourceWidth?.toLong());number("SourceHeight",sourceHeight?.toLong())
         number("ResultWidth",resultWidth?.toLong());number("ResultHeight",resultHeight?.toLong())
         number("MaxHeapBytes",maxHeapBytes,1L shl 40);number("RemainingBytes",remainingBytes,1L shl 40)
+        number("SystemAvailableBytes",systemAvailableBytes,1L shl 40);number("SystemThresholdBytes",systemThresholdBytes,1L shl 40)
         number("BudgetEdge",budgetEdge?.toLong());number("CodecIndex",codecIndex?.toLong(),10000)
         number("Attempt",attempt?.toLong(),10000);number("TextureLimit",textureLimit?.toLong())
         number("ViewportWidth",viewportWidth?.toLong());number("ViewportHeight",viewportHeight?.toLong())
@@ -58,7 +60,8 @@ data class EffectExportDiagnosticInfo(
                 i("RequestedWidth"),i("RequestedHeight"),i("Width"),i("Height"),i("AvailableWidth"),i("AvailableHeight"),
                 i("SourceWidth"),i("SourceHeight"),i("ResultWidth"),i("ResultHeight"),n("MaxHeapBytes"),n("RemainingBytes"),
                 i("BudgetEdge"),i("CodecIndex"),i("Attempt"),i("TextureLimit"),i("ViewportWidth"),i("ViewportHeight"),i("CodecErrorCode"),n("ElapsedMs"),i("Count"),n("Bytes"),i("ProfileIndex"),i("SupportIndex"),i("MediaErrorExtra"),n("CorrelationId")?.takeIf{it>0},n("ParentCorrelationId")?.takeIf{it>0},
-                fields["effectInputFormat"]?.let{v->dev.filmroom.io.formats.PhotoFormat.entries.firstOrNull{it.name==v}?:dev.filmroom.io.formats.PhotoFormat.UNKNOWN})
+                fields["effectInputFormat"]?.let{v->dev.filmroom.io.formats.PhotoFormat.entries.firstOrNull{it.name==v}?:dev.filmroom.io.formats.PhotoFormat.UNKNOWN},
+                n("SystemAvailableBytes"),n("SystemThresholdBytes"))
         }
     }
 }

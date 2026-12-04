@@ -17,6 +17,8 @@ import java.util.concurrent.CancellationException
 import kotlin.math.ceil
 import kotlin.math.max
 
+internal class EffectVideoEncodingException(cause: Exception?) : IOException("No usable H.264 export size on this device", cause)
+
 /** Native H.264 + AAC effect export. Invoke on a worker thread; bitmaps remain owned by the caller. */
 object EffectVideoExporter {
     private const val FPS = 30
@@ -30,23 +32,24 @@ object EffectVideoExporter {
         requestedSize: EffectExportSize? = null,
         onResolution: (EffectExportReport) -> Unit = {},
         readout: EffectCameraReadout = EffectCameraReadout(),
-        motionSource: EffectMotionSource? = null, motionAudioFile: java.io.File? = null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null
+        motionSource: EffectMotionSource? = null, motionAudioFile: java.io.File? = null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null,
+        sizeLimit: Int = EffectExportResolution.MAX_LONG_EDGE, retrySmaller: Boolean = true
     ): Uri = EffectExportLog.trace(EffectExportScope.VIDEO,correlationId,parentCorrelationId) { log ->
         val requested = requestedSize ?: EffectExportResolution.desired(kind,source.width,source.height,result.width,result.height,quality)
         val available = EffectExportResolution.desired(kind,source.width,source.height,result.width,result.height,quality)
         var failure: Exception? = null
         var attempts = 0
         val tried=mutableSetOf<String>()
-        val budget=EffectExportResolution.budgetEdge(Runtime.getRuntime().maxMemory())
         log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.START,
             if(available.longEdge<requested.longEdge)EffectExportReason.INPUT_RESOLUTION_LIMIT else EffectExportReason.NONE,
             requestedWidth=requested.width,requestedHeight=requested.height,
-            availableWidth=available.width,availableHeight=available.height,budgetEdge=budget))
-        for(size in EffectExportResolution.candidates(requested,available,budget)) {
+            availableWidth=available.width,availableHeight=available.height,budgetEdge=sizeLimit))
+        val encoders = surfaceEncoders(log)
+        val candidates = EffectExportResolution.candidates(requested, available, sizeLimit)
+        for(size in if (retrySmaller) candidates else candidates.take(1)) {
             log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.CANDIDATE,
-                if(budget<minOf(requested.longEdge,available.longEdge))EffectExportReason.HEAP_EDGE_CAP else EffectExportReason.NONE,
-                requestedWidth=requested.width,requestedHeight=requested.height,width=size.width,height=size.height,budgetEdge=budget))
-            val choices=encoders(size.width,size.height,log)
+                requestedWidth=requested.width,requestedHeight=requested.height,width=size.width,height=size.height,budgetEdge=sizeLimit))
+            val choices = encoders.mapNotNull { it.choose(size, log) }.sortedByDescending { it.width.toLong() * it.height }
             if(choices.isEmpty())log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.CODEC_REJECTED,
                 EffectExportReason.NO_ENCODER_FOR_SIZE,width=size.width,height=size.height))
             for(choice in choices) {
@@ -71,7 +74,7 @@ object EffectVideoExporter {
                   catch(e: Exception) { logFailure(log,e,choice,attempts+1); failure=e; attempts++ }
             }
         }
-        throw IOException("No usable H.264 export size on this device",failure)
+        throw EffectVideoEncodingException(failure)
     }
 
     private fun logFailure(log:EffectExportLog,error:Throwable,choice:EncoderChoice,attempt:Int) {
@@ -291,30 +294,56 @@ object EffectVideoExporter {
                else even(1080.0 * aspect) to 1080
     }
 
-    private fun encoders(width: Int, height: Int,log:EffectExportLog): List<EncoderChoice> {
-        val result = mutableListOf<EncoderChoice>()
-        for ((codecIndex,codec) in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.withIndex()) {
-            if (!codec.isEncoder || !codec.supportedTypes.any { it.equals(MIME, true) }) continue
-            fun rejected(reason:EffectExportReason,w:Int=width,h:Int=height){log.record(EffectExportDiagnosticInfo(
-                log.scope,EffectExportEvent.CODEC_REJECTED,reason,width=w,height=h,codecIndex=codecIndex))}
-            val caps = runCatching { codec.getCapabilitiesForType(MIME) }.getOrNull()
-            if(caps==null){rejected(EffectExportReason.CODEC_CAPABILITIES_UNAVAILABLE);continue}
-            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats){rejected(EffectExportReason.CODEC_NO_SURFACE);continue}
-            val video = caps.videoCapabilities
-            if(video==null){rejected(EffectExportReason.CODEC_NO_VIDEO_CAPABILITIES);continue}
-            val aw = max(2, video.widthAlignment); val ah = max(2, video.heightAlignment)
-            val w = width / aw * aw; val h = height / ah * ah
-            if (w<2 || h<2){rejected(EffectExportReason.CODEC_ALIGNMENT,w,h);continue}
-            val supported=runCatching{video.areSizeAndRateSupported(w,h,FPS.toDouble())}
-            if(supported.getOrDefault(false)) {
-                val bitrate=(w.toLong()*h*8).coerceIn(2_000_000L,100_000_000L).toInt()
-                    .coerceIn(video.bitrateRange.lower,video.bitrateRange.upper)
-                result += EncoderChoice(codec.name,w,h,bitrate,codecIndex)
-                log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.CODEC_ACCEPTED,
-                    if(w!=width || h!=height)EffectExportReason.CODEC_ALIGNMENT else EffectExportReason.NONE,
-                    requestedWidth=width,requestedHeight=height,width=w,height=h,codecIndex=codecIndex))
-            } else rejected(if(supported.isFailure)EffectExportReason.CODEC_CAPABILITY_QUERY_FAILED else EffectExportReason.CODEC_SIZE_RATE_UNSUPPORTED,w,h)
+    internal fun supportedInputSizes(requested: EffectExportSize, sizeLimit: Int, checkActive: () -> Unit): Sequence<EffectExportSize> {
+        val encoders = surfaceEncoders()
+        return EffectExportResolution.inputCandidates(requested, sizeLimit).filter { size ->
+            checkActive()
+            encoders.any { it.choose(size) != null }
         }
-        return result
     }
+
+    private data class SurfaceEncoder(val name: String, val index: Int, val video: MediaCodecInfo.VideoCapabilities) {
+        fun choose(size: EffectExportSize, log: EffectExportLog? = null): EncoderChoice? {
+            val widthAlignment = max(2, video.widthAlignment)
+            val heightAlignment = max(2, video.heightAlignment)
+            val width = size.width / widthAlignment * widthAlignment
+            val height = size.height / heightAlignment * heightAlignment
+            fun record(event: EffectExportEvent, reason: EffectExportReason) {
+                log?.record(EffectExportDiagnosticInfo(log.scope, event, reason,
+                    requestedWidth=size.width, requestedHeight=size.height, width=width, height=height, codecIndex=index))
+            }
+            if (width < 2 || height < 2) {
+                record(EffectExportEvent.CODEC_REJECTED, EffectExportReason.CODEC_ALIGNMENT)
+                return null
+            }
+            val supported = runCatching { video.areSizeAndRateSupported(width, height, FPS.toDouble()) }
+            if (!supported.getOrDefault(false)) {
+                record(EffectExportEvent.CODEC_REJECTED, if (supported.isFailure) EffectExportReason.CODEC_CAPABILITY_QUERY_FAILED
+                    else EffectExportReason.CODEC_SIZE_RATE_UNSUPPORTED)
+                return null
+            }
+            val bitrate = (width.toLong() * height * 8).coerceIn(2_000_000L, 100_000_000L).toInt()
+                .coerceIn(video.bitrateRange.lower, video.bitrateRange.upper)
+            record(EffectExportEvent.CODEC_ACCEPTED, if (width != size.width || height != size.height) EffectExportReason.CODEC_ALIGNMENT
+                else EffectExportReason.NONE)
+            return EncoderChoice(name, width, height, bitrate, index)
+        }
+    }
+
+    private fun surfaceEncoders(log: EffectExportLog? = null): List<SurfaceEncoder> =
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.mapIndexedNotNull { index, codec ->
+            if (!codec.isEncoder || !codec.supportedTypes.any { it.equals(MIME, true) }) return@mapIndexedNotNull null
+            val caps = runCatching { codec.getCapabilitiesForType(MIME) }.getOrNull()
+            val reason = when {
+                caps == null -> EffectExportReason.CODEC_CAPABILITIES_UNAVAILABLE
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats -> EffectExportReason.CODEC_NO_SURFACE
+                caps.videoCapabilities == null -> EffectExportReason.CODEC_NO_VIDEO_CAPABILITIES
+                else -> null
+            }
+            if (reason == null) SurfaceEncoder(codec.name, index, requireNotNull(caps?.videoCapabilities))
+            else {
+                log?.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.CODEC_REJECTED, reason, codecIndex=index))
+                null
+            }
+        }
 }

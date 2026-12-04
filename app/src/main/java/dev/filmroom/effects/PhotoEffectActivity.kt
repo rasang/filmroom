@@ -790,14 +790,22 @@ class PhotoEffectActivity : ComponentActivity() {
         val quality=selectedQuality
         val motionAudio=EffectOriginalAudioPreference.source(kind,liveOriginalAudioEnabled,sourceMotionFile)
         lifecycleScope.launch {
-            val images=EffectExportImages()
             var report:EffectExportReport?=null
             var motion:EffectMotionSource?=null
             try{
-                withContext(Dispatchers.IO){images.load(this@PhotoEffectActivity,kind,sourceUri,requireNotNull(resultUri),quality,live=true,composition=sourceComposition,correlationId=correlationId,parentCorrelationId=parentCorrelationId,sourceRecord=currentRecord){cancelled.get()||!isActive}}
-                val captureMetadata=withContext(Dispatchers.IO){EffectCaptureMetadata.read(contentResolver,currentRecord?.photoMetadata,sourceUri,resultUri)}
+                val original=sourceUri
+                val edited=requireNotNull(resultUri)
+                val record=currentRecord
+                val composition=sourceComposition
+                val captureMetadata=withContext(Dispatchers.IO){EffectCaptureMetadata.read(contentResolver,record?.photoMetadata,original,edited)}
                 withContext(Dispatchers.IO){motion=openExportMotion()}
-                val saved=EffectLivePhotoExporter.export(applicationContext,kind,images.source,images.result,check,slow=selectedSlow,cancelled={cancelled.get()},onProgress={p->runOnUiThread{if(!isDestroyed){status.text=t("导出中 ${(p*100).toInt()}%","Exporting ${(p*100).toInt()}%")}}},quality=quality,requestedSize=images.requested,onResolution={report=it},readout=cameraReadout,motionSource=motion,motionAudioFile=motionAudio,photoMetadata=captureMetadata,correlationId=correlationId,parentCorrelationId=parentCorrelationId)
+                val saved=EffectLivePhotoExporter.export(applicationContext,kind,check,
+                    loadImages={ limit ->
+                        load(this@PhotoEffectActivity,kind,original,edited,quality,live=true,composition=composition,
+                            correlationId=correlationId,parentCorrelationId=parentCorrelationId,sourceRecord=record,maxLongEdge=limit){cancelled.get()||!isActive}
+                    },slow=selectedSlow,cancelled={cancelled.get()},onProgress={p->runOnUiThread{if(!isDestroyed){status.text=t("导出中 ${(p*100).toInt()}%","Exporting ${(p*100).toInt()}%")}}},
+                    quality=quality,onResolution={report=it},readout=cameraReadout,motionSource=motion,motionAudioFile=motionAudio,
+                    photoMetadata=captureMetadata,correlationId=correlationId,parentCorrelationId=parentCorrelationId)
                 // Publication may have completed just as the Activity was cancelled. Keep the
                 // saved result authoritative, but never show a dialog on a dead/leaving Activity.
                 if(!isActive || isDestroyed || isFinishing)return@launch
@@ -808,7 +816,7 @@ class PhotoEffectActivity : ComponentActivity() {
             catch(e:EffectMotionExportException){status.text=t("原 Live 视频解码失败，未保存，请重试", "Original Live video could not be decoded. Nothing was saved; please retry")}
             catch(e:OutOfMemoryError){status.text=t("内存不足，请选择较低清晰度后重试","Not enough memory. Choose a lower quality and retry")}
             catch(e:Exception){status.text=if(cancelled.get())t("已取消导出","Export cancelled")else t("Live Photo 导出失败，请重试或导出视频","Live Photo export failed. Retry or export a video")}
-            finally{withContext(NonCancellable){withContext(Dispatchers.IO){motion?.close()}};images.close();working=false;liveExport=false;qualityButton.isEnabled=true;if(!isDestroyed){livePhotoButton.text=t("导出 Live Photo","Export Live Photo");replayButton.isEnabled=true;exportButton.isEnabled=true}}
+            finally{withContext(NonCancellable){withContext(Dispatchers.IO){motion?.close()}};working=false;liveExport=false;qualityButton.isEnabled=true;if(!isDestroyed){livePhotoButton.text=t("导出 Live Photo","Export Live Photo");replayButton.isEnabled=true;exportButton.isEnabled=true}}
         }
     }
     private fun export(){
@@ -832,7 +840,7 @@ class PhotoEffectActivity : ComponentActivity() {
                 val uri=withContext(Dispatchers.IO){
                     images.load(this@PhotoEffectActivity,kind,sourceUri,requireNotNull(resultUri),quality,composition=sourceComposition,correlationId=correlationId,parentCorrelationId=parentCorrelationId,sourceRecord=currentRecord){cancelled.get()||!isActive}
                     motion=openExportMotion()
-                    EffectVideoExporter.export(applicationContext,kind,images.source,images.result,{p->runOnUiThread{if(!isDestroyed){val percent=(p*100).toInt();status.visibility=android.view.View.VISIBLE;status.text=t("导出中 $percent%","Exporting $percent%")}}}, {cancelled.get()||!isActive},slow=slow,quality=quality,requestedSize=images.requested,onResolution={report=it},readout=cameraReadout,motionSource=motion,motionAudioFile=motionAudio,correlationId=correlationId,parentCorrelationId=parentCorrelationId)}
+                    EffectVideoExporter.export(applicationContext,kind,images.source,images.result,{p->runOnUiThread{if(!isDestroyed){val percent=(p*100).toInt();status.visibility=android.view.View.VISIBLE;status.text=t("导出中 $percent%","Exporting $percent%")}}}, {cancelled.get()||!isActive},slow=slow,quality=quality,requestedSize=images.requested,onResolution={report=it},readout=cameraReadout,motionSource=motion,motionAudioFile=motionAudio,correlationId=correlationId,parentCorrelationId=parentCorrelationId,sizeLimit=images.sizeLimit)}
                 status.visibility=android.view.View.VISIBLE;status.text=t("视频已保存到相册","Video saved to gallery")+resolutionMessage(report)
                 if(hasWindowFocus())stage.haptic(Haptic.CONFIRM)
                 AlertDialog.Builder(this@PhotoEffectActivity).setMessage(status.text).setNegativeButton(t("完成","Done"),null).setPositiveButton(t("查看视频","View video")){_,_->runCatching{startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))}.onFailure{Toast.makeText(this@PhotoEffectActivity,t("没有可播放视频的应用","No video player available"),Toast.LENGTH_SHORT).show()}}.show()

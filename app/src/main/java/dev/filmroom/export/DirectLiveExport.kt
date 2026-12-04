@@ -49,12 +49,9 @@ internal object DirectLiveExport:DirectLiveProcessing {
         check(!preflight.unsupported){"Live Photo export is unavailable on this device"}
         val clean=requireNotNull(CleanResultStore.resolve(context,job)){"Clean processed photo is unavailable"}
         val composition=EffectSourceComposition.from(job)
-        val images=EffectExportImages()
         var motionFile:File?=null
         var motion:EffectMotionSource?=null
         try {
-            images.load(context,kind,job.originalUri,Uri.fromFile(clean).toString(),EffectExportQuality.ORIGINAL,
-                live=true,composition=composition,sourceRecord=job){!coroutine.isActive}
             if(kind==EffectKind.OPTICAL_LEAK) {
                 motionFile=EffectMotionInput.prepare(context,job.originalUri){coroutine.ensureActive()}
                 val snapshot=File(File(File(context.filesDir,"export-jobs"),job.id),"source.image")
@@ -63,14 +60,17 @@ internal object DirectLiveExport:DirectLiveProcessing {
                 check(motionFile!=null || (!EffectMotionInput.needsPair(job.originalUri) && !EffectMotionInput.needsPair(snapshotUri))){"Original Live companion video is unavailable"}
                 motion=motionFile?.let{EffectMotionSource(it,composition)}
             }
-            EffectLivePhotoExporter.export(context,kind,images.source,images.result,preflight,
-                cancelled={!coroutine.isActive},onProgress=onProgress,quality=EffectExportQuality.ORIGINAL,
-                requestedSize=images.requested,readout=EffectCameraReadout.fromSnapshot(job.photoMetadata),
+            EffectLivePhotoExporter.export(context,kind,preflight,
+                loadImages={ limit ->
+                    load(context,kind,job.originalUri,Uri.fromFile(clean).toString(),EffectExportQuality.ORIGINAL,
+                        live=true,composition=composition,sourceRecord=job,maxLongEdge=limit){!coroutine.isActive}
+                },cancelled={!coroutine.isActive},onProgress=onProgress,quality=EffectExportQuality.ORIGINAL,
+                readout=EffectCameraReadout.fromSnapshot(job.photoMetadata),
                 motionSource=motion,motionAudioFile=EffectOriginalAudioPreference.source(kind,EffectOriginalAudioPreference.read(context),motionFile),
                 photoMetadata=job.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable(),
                 onCommitted=onCommitted,onPrepared=onPrepared)
         } finally {
-            withContext(NonCancellable){motion?.close();motionFile?.delete();images.close()}
+            withContext(NonCancellable){motion?.close();motionFile?.delete()}
         }
     }
 }

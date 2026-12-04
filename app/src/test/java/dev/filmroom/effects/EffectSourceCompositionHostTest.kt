@@ -63,7 +63,11 @@ class EffectSourceCompositionHostTest {
         assertEquals(a.size(1200,800),b.size(1200,800))
     }
     @Test fun compositionReservesAdditionalDecodeMemory() {
-        assertTrue(EffectExportImages.decodeBudgetEdge(512L*1024*1024,128L*1024*1024,false,true)<
-            EffectExportImages.decodeBudgetEdge(512L*1024*1024,128L*1024*1024,false,false))
+        val canvas = EffectExportSize(1080, 720)
+        val input = EffectExportSize(6000, 4000)
+        val tightCrop = EffectExportSize(640, 480)
+        val looseCrop = EffectExportSize(2560, 1920)
+        assertTrue(EffectExportMemory.peakBytes(canvas, canvas, input, looseCrop, live=true) >
+            EffectExportMemory.peakBytes(canvas, canvas, input, tightCrop, live=true))
     }
 }
