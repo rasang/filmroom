@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="effect_export_live_title">Live Photo 내보내기</string>
+    <string name="effect_export_video_title">동영상 내보내기</string>
+    <string name="effect_export_size_estimating">내보내기 크기 계산 중…</string>
+    <string name="effect_export_size_estimated">예상 내보내기 크기</string>
+    <string name="effect_export_size_unavailable">크기는 내보낼 때 결정됩니다</string>
+    <string name="effect_export_size_maximum">최대 크기</string>
+    <string name="effect_export_size_large">고화질</string>
+    <string name="effect_export_size_standard">표준</string>
+    <string name="effect_export_size_small">작은 크기</string>
+    <string name="effect_export_size_option">%1$s · %2$d × %3$d</string>
+</resources>

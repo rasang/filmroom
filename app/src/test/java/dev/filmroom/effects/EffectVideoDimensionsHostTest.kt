@@ -6,6 +6,27 @@ import org.junit.Test
 import kotlin.math.abs
 
 class EffectVideoDimensionsHostTest {
+    @Test fun exportOptionsKeepTheMaximumAndHideLargerOrDuplicateTiers() {
+        val image = EffectExportSize(2700, 4800)
+        val bounds = EffectExportBounds(null, image)
+        fun requested(quality: EffectExportQuality) = bounds.requested(EffectKind.OPTICAL_LEAK, quality)
+        val options = EffectExportResolution.options(::requested) {
+            EffectExportResolution.fit(it.width.toDouble() / it.height, minOf(it.longEdge, 1920))
+        }
+        assertEquals(listOf(EffectExportQuality.ORIGINAL, EffectExportQuality.P1080), options.map { it.quality })
+        assertEquals(listOf(1920, 1080), options.map { it.size.height })
+        assertTrue(options.all { it.size.width < it.size.height })
+    }
+
+    @Test fun exportOptionsOfferAllTiersOnASupportedLargeCanvas() {
+        val image = EffectExportSize(7200, 2800)
+        val bounds = EffectExportBounds(null, image)
+        val options = EffectExportResolution.options({ bounds.requested(EffectKind.OPTICAL_LEAK, it) }) { it }
+        assertEquals(EffectExportQuality.entries, options.map { it.quality })
+        assertEquals(listOf(3840, 1920, 1080), options.drop(1).map { it.size.width })
+        assertTrue(options.all { it.size.width > it.size.height })
+    }
+
     @Test fun lightTableStaysFixedForEverySourceOrientation() {
         for(aspect in listOf(.5f,1f,2f))
             assertEquals(1080 to 970,EffectVideoExporter.sceneDimensions(EffectKind.LIGHT_TABLE,aspect))

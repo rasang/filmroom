@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="effect_export_live_title">导出 Live Photo</string>
+    <string name="effect_export_video_title">导出视频</string>
+    <string name="effect_export_size_estimating">正在估算导出尺寸…</string>
+    <string name="effect_export_size_estimated">预计导出尺寸</string>
+    <string name="effect_export_size_unavailable">尺寸将在导出时确定</string>
+    <string name="effect_export_size_maximum">最大尺寸</string>
+    <string name="effect_export_size_large">高清</string>
+    <string name="effect_export_size_standard">标准</string>
+    <string name="effect_export_size_small">小尺寸</string>
+    <string name="effect_export_size_option">%1$s · %2$d × %3$d</string>
+</resources>

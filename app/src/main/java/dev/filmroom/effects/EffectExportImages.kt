@@ -5,8 +5,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.engine.NativeWorkUnavailable
+import dev.filmroom.export.ExportJob
 import dev.filmroom.livephoto.core.SdkLimits
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import kotlin.math.ceil
 
@@ -20,7 +23,7 @@ internal class EffectExportImages : AutoCloseable {
     private var reservation: AutoCloseable? = null
 
     suspend fun load(context:Context, kind:EffectKind, sourceUri:String?, resultUri:String,
-             quality:EffectExportQuality, live:Boolean=false, composition:EffectSourceComposition?=null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null, sourceRecord:dev.filmroom.export.ExportJob?=null,
+             quality:EffectExportQuality, live:Boolean=false, composition:EffectSourceComposition?=null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null, sourceRecord:ExportJob?=null,
              maxLongEdge: Int = Int.MAX_VALUE, cancelled:()->Boolean) = EffectExportLog.trace(EffectExportScope.INPUT_DECODE,correlationId,parentCorrelationId) { log ->
         fun checkCancel(){if(cancelled())throw CancellationException("Image decode cancelled")}
         checkCancel()
@@ -29,21 +32,17 @@ internal class EffectExportImages : AutoCloseable {
         val decoder = EffectImageDecoder(context, correlationId, cancelled, sourceRecord=sourceRecord, preferNativeRaw=true)
         var loaded = false
         try {
-            suspend fun bounds(uri: String): EffectExportSize {
-                checkCancel()
-                val source = uri != resultUri
-                return decoder.bounds(uri, allowRawFallback=source) { mime ->
-                    log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.INPUT_FORMAT,
-                        step=if (source) EffectExportStep.DECODE_SOURCE else EffectExportStep.DECODE_RESULT,
-                        inputFormat=EffectInputFormat.fromDecodedHeader(mime)))
-                }
-            }
             log.phase(EffectExportStep.IMAGE_BOUNDS)
-            val output = bounds(resultUri)
+            val bounds = readBounds(decoder, kind, sourceUri, resultUri, composition, ::checkCancel) { source, mime ->
+                log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.INPUT_FORMAT,
+                    step=if (source) EffectExportStep.DECODE_SOURCE else EffectExportStep.DECODE_RESULT,
+                    inputFormat=EffectInputFormat.fromDecodedHeader(mime)))
+            }
+            val output = bounds.result
+            val input = bounds.source
+            val composed = bounds.composedSource ?: output
             val originalUri = if (kind == EffectKind.LIGHT_TABLE) null else requireNotNull(sourceUri)
-            val input = originalUri?.let { bounds(it) }
-            val composed = input?.let { composition?.size(it.width, it.height) ?: it } ?: output
-            requested = EffectExportResolution.desired(kind, composed.width, composed.height, output.width, output.height, quality)
+            requested = bounds.requested(kind, quality)
             suspend fun read(uri: String, edge: Int): Bitmap {
                 checkCancel()
                 val bitmap = decoder.read(uri, edge, allowRawFallback=uri != resultUri)
@@ -136,6 +135,30 @@ internal class EffectExportImages : AutoCloseable {
     }
 
     companion object {
+        private suspend fun readBounds(decoder: EffectImageDecoder, kind: EffectKind, sourceUri: String?,
+                                       resultUri: String, composition: EffectSourceComposition?,
+                                       checkActive: () -> Unit,
+                                       report: (Boolean, String) -> Unit = { _, _ -> }): EffectExportBounds {
+            suspend fun bounds(uri: String): EffectExportSize {
+                checkActive()
+                val source = uri != resultUri
+                return decoder.bounds(uri, allowRawFallback=source) { report(source, it) }
+            }
+            val result = bounds(resultUri)
+            val source = if (kind == EffectKind.LIGHT_TABLE) null else bounds(requireNotNull(sourceUri))
+            return EffectExportBounds(source, result, source?.let { composition?.size(it.width, it.height) ?: it })
+        }
+
+        internal suspend fun exportOptions(context: Context, kind: EffectKind, sourceUri: String?, resultUri: String,
+                                           live: Boolean, composition: EffectSourceComposition?,
+                                           sourceRecord: ExportJob?): List<EffectExportOption> {
+            val coroutine = currentCoroutineContext()
+            val bounds = EffectImageDecoder(context, sourceRecord=sourceRecord, preferNativeRaw=true).use { decoder ->
+                readBounds(decoder, kind, sourceUri, resultUri, composition, checkActive={ coroutine.ensureActive() })
+            }
+            return EffectVideoExporter.exportOptions(kind, bounds, live) { coroutine.ensureActive() }
+        }
+
         /** A saved preview is already downsampled. Do not shrink it a second time by the
          * full-size result's scale; retain available detail within the same decode budget. */
         internal fun decodeEdge(availableEdge:Int, scale:Double, canvasEdge:Int, persistentPreview:Boolean):Int =

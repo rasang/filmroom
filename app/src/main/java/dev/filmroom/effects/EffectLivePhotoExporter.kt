@@ -50,7 +50,7 @@ object EffectLivePhotoExporter {
         readout: EffectCameraReadout = EffectCameraReadout(),
         motionSource: EffectMotionSource? = null, motionAudioFile: File? = null,
         photoMetadata: PhotoMetadata = PhotoMetadata.unavailable(),
-        onCommitted: (ConversionResult) -> Unit = {}, onPrepared: (List<Uri>, List<String>) -> Unit = { _, _ -> },
+        onCommitted: (ConversionResult, EffectExportSize) -> Unit = { _, _ -> }, onPrepared: (List<Uri>, List<String>) -> Unit = { _, _ -> },
         correlationId: Long = EffectCorrelation.next(), parentCorrelationId: Long? = null,
     ): ConversionResult = EffectExportLog.trace(EffectExportScope.LIVE_PHOTO, correlationId, parentCorrelationId) { log ->
         require(!preflight.deviceUnsupported) { preflight.selection.deviceExportBlockedReason.orEmpty() }
@@ -161,7 +161,7 @@ object EffectLivePhotoExporter {
                     continue
                 }
 
-                onCommitted(saved)
+                onCommitted(saved, report.actual)
                 saved.publishedUris.firstOrNull()?.let { imageUri ->
                     withContext(NonCancellable) { withContext(Dispatchers.IO) {
                         runCatching { log.gps(photoMetadata.gpsReadback { app.contentResolver.openInputStream(imageUri)?.use(PhotoMetadata::readCaptureMetadata) }) }

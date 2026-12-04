@@ -130,9 +130,10 @@ class ExportQueueHostTest {
         val fake=object:DirectLiveProcessing {
             override suspend fun recover(context:android.content.Context) {}
             override suspend fun saveClean(context:android.content.Context,dir:File,job:ExportJob,linear:File,onProgress:(Long,Long)->Unit)=DirectLiveExport.saveClean(context,dir,job,linear,onProgress)
-            override suspend fun publish(context:android.content.Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<android.net.Uri>,List<String>)->Unit,onCommitted:(dev.filmroom.livephoto.ConversionResult)->Unit) {
+            override suspend fun publish(context:android.content.Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<android.net.Uri>,List<String>)->Unit,onCommitted:(dev.filmroom.livephoto.ConversionResult,dev.filmroom.effects.EffectExportSize)->Unit) {
                 assertEquals("LIGHT_TABLE",job.liveEffect)
                 assertEquals(1.25f,job.parameters.filmExposure)
+                assertEquals(dev.filmroom.effects.EffectExportQuality.P1920,job.liveExportQuality)
                 assertNotNull(CleanResultStore.resolve(context,job))
                 // No ordinary output existed before entering the Live publisher.
                 assertNull(job.mediaUri)
@@ -142,8 +143,11 @@ class ExportQueueHostTest {
             }
         }
         val queue=ExportQueue(app,processor,liveProcessing=fake)
-        val item=queue.enqueue(source(app),EditorState().copy(filmExposure=1.25f),ExportFormat.PNG,null,100,liveEffect=dev.filmroom.effects.EffectKind.LIGHT_TABLE)
-        assertEquals("LIGHT_TABLE",ExportJobStore(File(app.filesDir,"export-jobs")).get(item.id)!!.liveEffect)
+        val item=queue.enqueue(source(app),EditorState().copy(filmExposure=1.25f),ExportFormat.PNG,null,100,
+            liveEffect=dev.filmroom.effects.EffectKind.LIGHT_TABLE,liveExportQuality=dev.filmroom.effects.EffectExportQuality.P1920)
+        val reloaded=ExportJobStore(File(app.filesDir,"export-jobs")).get(item.id)!!
+        assertEquals("LIGHT_TABLE",reloaded.liveEffect)
+        assertEquals(dev.filmroom.effects.EffectExportQuality.P1920,reloaded.liveExportQuality)
         queue.runPending{}
         val done=queue.store.get(item.id)!!
         assertEquals(ExportJobState.COMPLETED,done.state);assertEquals(1,published)
@@ -158,7 +162,7 @@ class ExportQueueHostTest {
         val fake=object:DirectLiveProcessing {
             override suspend fun recover(context:android.content.Context) {}
             override suspend fun saveClean(context:android.content.Context,dir:File,job:ExportJob,linear:File,onProgress:(Long,Long)->Unit)=DirectLiveExport.saveClean(context,dir,job,linear,onProgress)
-            override suspend fun publish(context:android.content.Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<android.net.Uri>,List<String>)->Unit,onCommitted:(dev.filmroom.livephoto.ConversionResult)->Unit) { error("codec failed") }
+            override suspend fun publish(context:android.content.Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<android.net.Uri>,List<String>)->Unit,onCommitted:(dev.filmroom.livephoto.ConversionResult,dev.filmroom.effects.EffectExportSize)->Unit) { error("codec failed") }
         }
         val queue=ExportQueue(app,processor,liveProcessing=fake)
         val item=queue.enqueue(source(app),EditorState(),ExportFormat.PNG,null,100,liveEffect=dev.filmroom.effects.EffectKind.OPTICAL_LEAK)
@@ -174,7 +178,7 @@ class ExportQueueHostTest {
         var beforeCancel:()->Unit={}
         override suspend fun recover(context:android.content.Context) {}
         override suspend fun saveClean(context:android.content.Context,dir:File,job:ExportJob,linear:File,onProgress:(Long,Long)->Unit)=DirectLiveExport.saveClean(context,dir,job,linear,onProgress)
-        override suspend fun publish(context:android.content.Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<android.net.Uri>,List<String>)->Unit,onCommitted:(dev.filmroom.livephoto.ConversionResult)->Unit) {
+        override suspend fun publish(context:android.content.Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<android.net.Uri>,List<String>)->Unit,onCommitted:(dev.filmroom.livephoto.ConversionResult,dev.filmroom.effects.EffectExportSize)->Unit) {
             calls++
             val names=listOf("Filmroom_01234567890123456789012345678901_MP.jpg","Filmroom_01234567890123456789012345678901_MP.mp4")
             val uris=names.mapIndexed { index,name ->

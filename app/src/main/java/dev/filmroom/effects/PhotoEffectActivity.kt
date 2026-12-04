@@ -52,7 +52,6 @@ class PhotoEffectActivity : ComponentActivity() {
     private var holdReplay:EffectHoldReplayGesture?=null
     private lateinit var replayButton:Button
     private lateinit var livePhotoButton:Button
-    private lateinit var qualityButton:Button
     private var pairVideoButton:Button?=null
     private var pairPickerSource:String?=null
     private var pairAssociating=false
@@ -61,7 +60,6 @@ class PhotoEffectActivity : ComponentActivity() {
     private var pairAccessSnapshot:Int?=null
     @Volatile private var liveOriginalAudioEnabled=true
     private var liveOriginalAudioSwitch:android.widget.Switch?=null
-    private var selectedQuality=EffectExportQuality.ORIGINAL
     @Volatile private var selectedSlow=false
     private var preview:EffectPreview?=null
     private var pageLoad:Job?=null
@@ -118,7 +116,7 @@ class PhotoEffectActivity : ComponentActivity() {
     private var working=false
     private var livePreflight:EffectLivePhotoExporter.Preflight?=null
     private var liveExport=false
-    private var liveChecking=false
+    private var exportChecking=false
     private val cancelled=AtomicBoolean(false)
     private var loadJob:Job?=null
     // Distinct stable registry keys survive picker-triggered Activity/process recreation.
@@ -151,13 +149,13 @@ class PhotoEffectActivity : ComponentActivity() {
             EffectMotionInput.needsPair(sourceUri),sourceMotionFile!=null)
         pairAccessSnapshot=access
         if(changed && kind==EffectKind.OPTICAL_LEAK && source!=null && result!=null &&
-            !working && !liveChecking && !pageBusy && !pairAssociating && pairPermissionSource==null && loadJob?.isActive!=true) {
+            !working && !exportChecking && !pageBusy && !pairAssociating && pairPermissionSource==null && loadJob?.isActive!=true) {
             clearAdjacentPhotos();load(autoPlay=true)
         }
     }
     private fun requestPairPermissionIfNeeded(){
         val image=sourceUri ?: return
-        if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || working || liveChecking || pageBusy || pairAssociating || loadJob?.isActive==true || source==null || result==null)return
+        if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || working || exportChecking || pageBusy || pairAssociating || loadJob?.isActive==true || source==null || result==null)return
         if(!EffectPairPermissionPolicy.shouldRequest(kind==EffectKind.OPTICAL_LEAK,
             EffectMotionInput.needsPair(image),sourceMotionFile!=null,
             EffectMotionPairAccess.hasFullVideoAccess(this),pairPermissionAttempts.isNotEmpty(),pairPermissionSource!=null))return
@@ -192,7 +190,7 @@ class PhotoEffectActivity : ComponentActivity() {
         }
     }
     private fun selectPairVideo(){
-        if(working||liveChecking||pageBusy||pairAssociating||pairPermissionSource!=null||sourceUri==null)return
+        if(working||exportChecking||pageBusy||pairAssociating||pairPermissionSource!=null||sourceUri==null)return
         pairPickerSource=sourceUri
         pairVideoPicker.launch(arrayOf("video/mp4"))
     }
@@ -267,7 +265,6 @@ class PhotoEffectActivity : ComponentActivity() {
         sourceTemporary=state?.getBoolean("source_temporary") ?: false
         resultTemporary=state?.getBoolean("result_temporary") ?: false
         selectedSlow=state?.getBoolean("effect_slow") ?: false
-        selectedQuality=runCatching{EffectExportQuality.valueOf(state?.getString("effect_quality").orEmpty())}.getOrDefault(EffectExportQuality.ORIGINAL)
         val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Palette.background);setPadding(dp(16),dp(12),dp(16),dp(20))}
         val header=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL}
         header.addView(EffectControls.button(this,"", "back"){leave()}.apply{contentDescription=t("返回","Back");setPadding(dp(13),dp(13),dp(13),dp(13))},LinearLayout.LayoutParams(dp(48),dp(48)))
@@ -310,16 +307,14 @@ class PhotoEffectActivity : ComponentActivity() {
             }
         };root.addView(stage,LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(12);bottomMargin=dp(12)})
         status=TextView(this).apply{setTextColor(Palette.muted);textSize=14f;gravity=Gravity.CENTER;visibility=android.view.View.GONE;setPadding(0,dp(8),0,dp(12))};root.addView(status)
-        qualityButton=EffectControls.button(this,qualityLabel(),"video",false){chooseQuality()}
-        val options=EffectActionBar(this)
-        options.addView(qualityButton)
         if(kind==EffectKind.OPTICAL_LEAK) {
+            val options=EffectActionBar(this)
             liveOriginalAudioSwitch=EffectControls.audioToggle(this,t("Live 原声","Live original audio")).apply {
                 isChecked=liveOriginalAudioEnabled
                 visibility=android.view.View.GONE // Unknown/ordinary input must not flash a Live-only control.
                 setOnCheckedChangeListener { button,enabled ->
                     if(enabled==liveOriginalAudioEnabled)return@setOnCheckedChangeListener
-                    if(working||liveChecking||pageBusy){button.isChecked=liveOriginalAudioEnabled;return@setOnCheckedChangeListener}
+                    if(working||exportChecking||pageBusy){button.isChecked=liveOriginalAudioEnabled;return@setOnCheckedChangeListener}
                     button.haptic()
                     liveOriginalAudioEnabled=enabled
                     EffectOriginalAudioPreference.write(this@PhotoEffectActivity,enabled)
@@ -330,12 +325,12 @@ class PhotoEffectActivity : ComponentActivity() {
             options.addView(liveOriginalAudioSwitch)
             pairVideoButton=EffectControls.button(this,t("选择原 Live 视频","Select original Live video"),"live",false){selectPairVideo()}.apply{visibility=android.view.View.GONE}
             options.addView(pairVideoButton)
+            root.addView(options,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
         }
-        root.addView(options,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
         val actions=EffectActionBar(this)
         replayButton=EffectControls.button(this,t("重播","Replay"),"replay"){if(preview!=null)replayButton.haptic();replayPreview()}.apply{isEnabled=false}
-        exportButton=EffectControls.button(this,t("导出视频","Export video"),"video",false){if(working){if(!cancelled.getAndSet(true))exportButton.haptic()}else export()}.apply{isEnabled=false}
-        livePhotoButton=EffectControls.button(this,t("导出 Live Photo","Export Live Photo"),"live",true){exportLivePhoto()}.apply{isEnabled=false}
+        exportButton=EffectControls.button(this,t("导出视频","Export video"),"video",false){chooseExport(live=false)}.apply{isEnabled=false}
+        livePhotoButton=EffectControls.button(this,t("导出 Live Photo","Export Live Photo"),"live",true){chooseExport(live=true)}.apply{isEnabled=false}
         actions.addView(replayButton);actions.addView(exportButton);actions.addView(livePhotoButton)
         root.addView(actions,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(8)})
         setContentView(root)
@@ -344,27 +339,11 @@ class PhotoEffectActivity : ComponentActivity() {
         refreshLiveSupport()
         load(refreshLinks=true,autoPlay=state==null)
     }
-    private fun qualityLabel()=t("清晰度：","Quality: ")+when(selectedQuality){
-        EffectExportQuality.ORIGINAL->t("原图","Original")
-        EffectExportQuality.P1920->t("长边 1920","Long edge 1920")
-        EffectExportQuality.P1080->t("长边 1080","Long edge 1080")
-    }
     private fun replayPreview(){holdReplay?.cancel();preview?.replay()}
-    private fun chooseQuality(){
-        holdReplay?.cancel()
-        if(working||liveChecking||pageBusy)return
-        val options=EffectExportQuality.values()
-        AlertDialog.Builder(this).setTitle(t("导出清晰度","Export quality"))
-            .setSingleChoiceItems(arrayOf(t("原图（默认）","Original (default)"),t("长边 1920","Long edge 1920"),t("长边 1080","Long edge 1080")),options.indexOf(selectedQuality)){dialog,index->
-                if(selectedQuality!=options[index])(dialog as AlertDialog).listView.haptic()
-                selectedQuality=options[index];qualityButton.text=qualityLabel();dialog.dismiss()
-            }.setNegativeButton(t("取消","Cancel"),null).show()
-    }
     private fun resolutionMessage(report:EffectExportReport?):String {
         if(report==null)return ""
         val pixels="${report.actual.width} × ${report.actual.height}"
-        return "\n"+if(report.reduced)t("实际导出：$pixels（受设备能力或内存限制，已降低清晰度）","Exported at $pixels (reduced by device or memory limits)")
-            else t("实际导出：$pixels","Exported at $pixels")
+        return "\n"+t("实际导出：$pixels","Exported at $pixels")
     }
     private fun button(label:String,action:()->Unit)=Button(this).apply{text=label;isAllCaps=false;textSize=14f;minWidth=dp(64);setPadding(dp(20),0,dp(20),0);setTextColor(Palette.ink);setOnClickListener{action()}}
     private suspend fun decode(uri:String,maxEdge:Int=1600,diagnosticId:Long=correlationId,allowRawFallback:Boolean=true,sourceRecord:dev.filmroom.export.ExportJob?=null):Bitmap =
@@ -463,11 +442,10 @@ class PhotoEffectActivity : ComponentActivity() {
             return EffectPagePhoto(record,requireNotNull(input),requireNotNull(output),composition,readout,motionFile,correlationId).also{input=null;output=null;motionFile=null}
         }finally{motionFile?.delete();input?.takeUnless{it.isRecycled}?.recycle();if(output!==input)output?.takeUnless{it.isRecycled}?.recycle()}
     }
-    private fun canDragPage()=preview?.isFrameReady()==true && pairPermissionSource==null && !pageCommitPending && !working && !liveChecking && pageAnimator==null && !pageRequested && loadJob?.isActive!=true && selectionJob?.isActive!=true
+    private fun canDragPage()=preview?.isFrameReady()==true && pairPermissionSource==null && !pageCommitPending && !working && !exportChecking && pageAnimator==null && !pageRequested && loadJob?.isActive!=true && selectionJob?.isActive!=true
     private fun setPageControls(enabled:Boolean){
         replayButton.isEnabled=enabled&&source!=null&&result!=null&&preview?.hasFailed()!=true
         livePhotoButton.isEnabled=replayButton.isEnabled;exportButton.isEnabled=replayButton.isEnabled
-        qualityButton.isEnabled=enabled
     }
     /** Keep the current rendered photo on screen until the adjacent page has a real GL frame. */
     private fun dragPage(dx:Float){
@@ -647,7 +625,7 @@ class PhotoEffectActivity : ComponentActivity() {
         holdReplay?.cancel()
         val animator=pageAnimator;pageAnimator=null;animator?.cancel()
         discardIncoming();preview?.translationX=0f;displayedPageOffset=0f;draggingPage=false;pageRequested=false;pageDrag=0f
-        if(::replayButton.isInitialized && !working && !liveChecking && loadJob?.isActive!=true)setPageControls(true)
+        if(::replayButton.isInitialized && !working && !exportChecking && loadJob?.isActive!=true)setPageControls(true)
     }
     private fun clearPreview(){
         cancelPageTransition()
@@ -752,42 +730,73 @@ class PhotoEffectActivity : ComponentActivity() {
             EffectControls.setPrimary(exportButton,"video",unavailable)
         }
     }
-    private fun exportLivePhoto(){
+    private fun chooseExport(live: Boolean) {
         holdReplay?.cancel()
-        if(pairAssociating||pairPermissionSource!=null||loadJob?.isActive==true)return
-        if(working){if(liveExport && !cancelled.getAndSet(true))livePhotoButton.haptic();return}
-        if(liveChecking||pageBusy)return
-        if(source==null||result==null)return
-        if(missingPair())return
-        livePhotoButton.haptic()
-        liveChecking=true
-        val parentCorrelationId=correlationId
-        val correlationId=EffectCorrelation.next()
+        val button = if (live) livePhotoButton else exportButton
+        if (working) {
+            if (live == liveExport && !cancelled.getAndSet(true)) button.haptic()
+            return
+        }
+        if (exportChecking || pageBusy || pairAssociating || pairPermissionSource != null || loadJob?.isActive == true) return
+        if (source == null || result == null || missingPair()) return
+        val edited = resultUri ?: return
+        val original = sourceUri
+        val composition = sourceComposition
+        val record = currentRecord
+        val parentCorrelationId = correlationId
+        val exportCorrelationId = EffectCorrelation.next()
+        button.haptic()
+        exportChecking = true
         lifecycleScope.launch {
-            val check=runCatching{EffectLivePhotoExporter.preflight(this@PhotoEffectActivity,correlationId=correlationId,parentCorrelationId=parentCorrelationId)}.getOrNull()
-            livePreflight=check
-            liveChecking=false
-            if(isDestroyed)return@launch
-            EffectControls.setLiveAvailability(livePhotoButton,check?.unsupported!=true,check?.deviceUnsupported==true)
-            EffectControls.setPrimary(exportButton,"video",check?.unsupported==true)
-            if(check==null){showLiveMessage(t("无法检查 Live Photo 支持情况，请重试","Unable to check Live Photo support. Try again"));return@launch}
-            if(check.deviceUnsupported){Toast.makeText(this@PhotoEffectActivity,t("当前设备未满足 Live 导出条件，请导出视频。","This device does not meet the Live export requirements. Export a video instead."),Toast.LENGTH_SHORT).show();return@launch}
-            if(LivePhotoExportNotice(applicationContext).consumeFirstNotice()) {
-                Toast.makeText(this@PhotoEffectActivity,t("部分设备可能不支持。可导出视频，尝试相册的转实况功能。","Playback may vary. Try video export and gallery conversion if available."),Toast.LENGTH_LONG).show()
+            try {
+                val support = if (live) checkLiveExport(exportCorrelationId, parentCorrelationId) ?: return@launch else null
+                val quality = chooseEffectExportSize(live) {
+                    EffectExportImages.exportOptions(this@PhotoEffectActivity, kind, original, edited, live, composition, record)
+                } ?: return@launch
+                if (isFinishing || isDestroyed || correlationId != parentCorrelationId || resultUri != edited || sourceUri != original) return@launch
+                if (support != null) startLiveExport(support, quality, exportCorrelationId, parentCorrelationId)
+                else startVideoExport(quality, exportCorrelationId, parentCorrelationId)
+            } finally {
+                exportChecking = false
             }
-            if(check.selection.selectedProfile==null){showLiveMessage(t("暂无可生成的 Live Photo 格式，请导出视频","No Live Photo format can be generated. Export a video instead"));return@launch}
-            startLiveExport(check,correlationId,parentCorrelationId)
-
         }
     }
+    private suspend fun checkLiveExport(correlationId: Long, parentCorrelationId: Long): EffectLivePhotoExporter.Preflight? {
+        val check = try {
+            EffectLivePhotoExporter.preflight(this, correlationId=correlationId, parentCorrelationId=parentCorrelationId)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        if (isFinishing || isDestroyed) return null
+        livePreflight = check
+        EffectControls.setLiveAvailability(livePhotoButton, check?.unsupported != true, check?.deviceUnsupported == true)
+        EffectControls.setPrimary(exportButton, "video", check?.unsupported == true)
+        if (check == null) {
+            showLiveMessage(t("无法检查 Live Photo 支持情况，请重试", "Unable to check Live Photo support. Try again"))
+            return null
+        }
+        if (check.deviceUnsupported) {
+            Toast.makeText(this, t("当前设备未满足 Live 导出条件，请导出视频。", "This device does not meet the Live export requirements. Export a video instead."), Toast.LENGTH_SHORT).show()
+            return null
+        }
+        if (LivePhotoExportNotice(applicationContext).consumeFirstNotice()) {
+            Toast.makeText(this, t("部分设备可能不支持。可导出视频，尝试相册的转实况功能。", "Playback may vary. Try video export and gallery conversion if available."), Toast.LENGTH_LONG).show()
+        }
+        if (check.selection.selectedProfile == null) {
+            showLiveMessage(t("暂无可生成的 Live Photo 格式，请导出视频", "No Live Photo format can be generated. Export a video instead"))
+            return null
+        }
+        return check
+    }
     private fun showLiveMessage(message:String){AlertDialog.Builder(this).setMessage(message).setPositiveButton(t("完成","Done"),null).show()}
-    private fun startLiveExport(check:EffectLivePhotoExporter.Preflight,correlationId:Long,parentCorrelationId:Long){
+    private fun startLiveExport(check:EffectLivePhotoExporter.Preflight,quality:EffectExportQuality,correlationId:Long,parentCorrelationId:Long){
         if(working)return
         stopPreviewAudio();preview?.reset()
-        qualityButton.isEnabled=false;working=true;liveExport=true;cancelled.set(false);replayButton.isEnabled=false;exportButton.isEnabled=false
+        working=true;liveExport=true;cancelled.set(false);replayButton.isEnabled=false;exportButton.isEnabled=false
         livePhotoButton.text=t("取消导出","Cancel export")
         status.visibility=android.view.View.VISIBLE;status.text=t("导出中 0%","Exporting 0%")
-        val quality=selectedQuality
         val motionAudio=EffectOriginalAudioPreference.source(kind,liveOriginalAudioEnabled,sourceMotionFile)
         lifecycleScope.launch {
             var report:EffectExportReport?=null
@@ -816,21 +825,13 @@ class PhotoEffectActivity : ComponentActivity() {
             catch(e:EffectMotionExportException){status.text=t("原 Live 视频解码失败，未保存，请重试", "Original Live video could not be decoded. Nothing was saved; please retry")}
             catch(e:OutOfMemoryError){status.text=t("内存不足，请选择较低清晰度后重试","Not enough memory. Choose a lower quality and retry")}
             catch(e:Exception){status.text=if(cancelled.get())t("已取消导出","Export cancelled")else t("Live Photo 导出失败，请重试或导出视频","Live Photo export failed. Retry or export a video")}
-            finally{withContext(NonCancellable){withContext(Dispatchers.IO){motion?.close()}};working=false;liveExport=false;qualityButton.isEnabled=true;if(!isDestroyed){livePhotoButton.text=t("导出 Live Photo","Export Live Photo");replayButton.isEnabled=true;exportButton.isEnabled=true}}
+            finally{withContext(NonCancellable){withContext(Dispatchers.IO){motion?.close()}};working=false;liveExport=false;if(!isDestroyed){livePhotoButton.text=t("导出 Live Photo","Export Live Photo");replayButton.isEnabled=true;exportButton.isEnabled=true}}
         }
     }
-    private fun export(){
-        holdReplay?.cancel()
-        if(working||liveChecking||pageBusy||pairAssociating||pairPermissionSource!=null||loadJob?.isActive==true)return
-        if(source==null||result==null)return
-        if(missingPair())return
-        exportButton.haptic()
+    private fun startVideoExport(quality: EffectExportQuality, correlationId: Long, parentCorrelationId: Long) {
         val slow=selectedSlow
-        val parentCorrelationId=correlationId
-        val correlationId=EffectCorrelation.next()
         stopPreviewAudio();preview?.reset()
-        qualityButton.isEnabled=false;working=true;liveExport=false;cancelled.set(false);exportButton.text=t("取消导出","Cancel export");replayButton.isEnabled=false;livePhotoButton.isEnabled=false
-        val quality=selectedQuality
+        working=true;liveExport=false;cancelled.set(false);exportButton.text=t("取消导出","Cancel export");replayButton.isEnabled=false;livePhotoButton.isEnabled=false
         val motionAudio=EffectOriginalAudioPreference.source(kind,liveOriginalAudioEnabled,sourceMotionFile)
         lifecycleScope.launch{
             val images=EffectExportImages()
@@ -848,7 +849,7 @@ class PhotoEffectActivity : ComponentActivity() {
             catch(e:EffectMotionExportException){status.visibility=android.view.View.VISIBLE;status.text=t("原 Live 视频解码失败，未保存，请重试", "Original Live video could not be decoded. Nothing was saved; please retry")}
             catch(e:OutOfMemoryError){status.visibility=android.view.View.VISIBLE;status.text=t("内存不足，请选择较低清晰度后重试","Not enough memory. Choose a lower quality and retry")}
             catch(e:Exception){status.visibility=android.view.View.VISIBLE;status.text=if(cancelled.get())t("已取消导出","Export cancelled")else t("视频导出失败，请重试","Video export failed. Try again")}
-            finally{withContext(NonCancellable+Dispatchers.IO){motion?.close()};images.close();working=false;qualityButton.isEnabled=true;if(!isDestroyed){exportButton.text=t("导出视频","Export video");replayButton.isEnabled=true;livePhotoButton.isEnabled=true}}
+            finally{withContext(NonCancellable+Dispatchers.IO){motion?.close()};images.close();working=false;if(!isDestroyed){exportButton.text=t("导出视频","Export video");replayButton.isEnabled=true;livePhotoButton.isEnabled=true}}
         }
     }
     private fun openExportMotion():EffectMotionSource? {
@@ -857,7 +858,7 @@ class PhotoEffectActivity : ComponentActivity() {
         return try{EffectMotionSource(file,sourceComposition)}catch(e:Exception){throw EffectMotionExportException(e)}
     }
     private fun leave(){holdReplay?.cancel();if(!working)finish()else AlertDialog.Builder(this).setMessage(t("取消导出并返回？","Cancel export and return?")).setNegativeButton(t("继续导出","Keep exporting"),null).setPositiveButton(t("返回","Leave")){_,_->cancelled.set(true);finish()}.show()}
-    override fun onSaveInstanceState(out:Bundle){pairAccessSnapshot?.let{out.putInt("pair_access_snapshot",it)};out.putString("pair_permission_source",pairPermissionSource);out.putStringArrayList("pair_permission_attempts",ArrayList(pairPermissionAttempts));out.putString("pair_picker_source",pairPickerSource);out.putLong(CORRELATION_ID,correlationId);out.putString("record_source_uri",recordSourceUri);out.putString("record_result_uri",recordResultUri);out.putBoolean("source_temporary",sourceTemporary);out.putBoolean("result_temporary",resultTemporary);out.putString(JOB_ID,jobId);out.putBoolean("effect_slow",selectedSlow);out.putString("effect_quality",selectedQuality.name);out.putString(RESULT_URI,resultUri);out.putString(SOURCE_URI,sourceUri);super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){pairAccessSnapshot?.let{out.putInt("pair_access_snapshot",it)};out.putString("pair_permission_source",pairPermissionSource);out.putStringArrayList("pair_permission_attempts",ArrayList(pairPermissionAttempts));out.putString("pair_picker_source",pairPickerSource);out.putLong(CORRELATION_ID,correlationId);out.putString("record_source_uri",recordSourceUri);out.putString("record_result_uri",recordResultUri);out.putBoolean("source_temporary",sourceTemporary);out.putBoolean("result_temporary",resultTemporary);out.putString(JOB_ID,jobId);out.putBoolean("effect_slow",selectedSlow);out.putString(RESULT_URI,resultUri);out.putString(SOURCE_URI,sourceUri);super.onSaveInstanceState(out)}
     override fun onResume(){super.onResume();preview?.onResume();refreshPairAccessOnResume();requestPairPermissionIfNeeded();if(source!=null)preloadAdjacentPhotos()}
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)clearAdjacentPhotos()}
     override fun onPause(){holdReplay?.cancel();cancelPageTransition();clearAdjacentPhotos();stopPreviewAudio();preview?.reset();preview?.onPause();super.onPause()}

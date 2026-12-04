@@ -37,6 +37,7 @@ import dev.filmroom.ui.Haptic
 import dev.filmroom.ui.HapticDetents
 import dev.filmroom.ui.HapticRadioButton
 import dev.filmroom.ui.haptic
+import dev.filmroom.ui.showReadable
 import dev.filmroom.ui.ProcessingVisualStage
 import dev.filmroom.ui.ProcessingAnimationView
 import dev.filmroom.ui.RulerSeekBar
@@ -46,6 +47,7 @@ import dev.filmroom.ui.DiagnosticShareIntents
 import dev.filmroom.diagnostics.Diagnostics
 import dev.filmroom.ui.ExportQueueEntry
 import dev.filmroom.ui.ExportQueueSummary
+import dev.filmroom.export.DirectLiveExport
 import dev.filmroom.export.ExportQueue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1685,24 +1687,6 @@ class MainActivity:ComponentActivity() {
         }
         AlertDialog.Builder(this).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_564eb6dfeaca)).setView(ScrollView(this).apply{addView(content)}).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3fd47edce45b),null).showReadable()
     }
-    private fun AlertDialog.Builder.showReadable():AlertDialog = create().also{it.showReadable()}
-    private fun AlertDialog.showReadable(){
-        show()
-        val titleId=resources.getIdentifier("alertTitle","id","android")
-        if(titleId!=0)findViewById<TextView>(titleId)?.apply{maxLines=Int.MAX_VALUE;ellipsize=null;setSingleLine(false)}
-        val buttons=listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE,AlertDialog.BUTTON_NEUTRAL).mapNotNull{getButton(it)}.filter{it.visibility==View.VISIBLE}
-        val available=resources.displayMetrics.widthPixels-dp(80)
-        val needsStack=buttons.sumOf{(it.paint.measureText(it.text.toString())+it.compoundPaddingLeft+it.compoundPaddingRight).toInt()} > available
-        if(needsStack){
-            val bar=buttons.firstOrNull()?.parent as? LinearLayout
-            if(bar!=null && buttons.all{it.parent===bar}){
-                bar.orientation=LinearLayout.VERTICAL
-                buttons.forEach{it.layoutParams=LinearLayout.LayoutParams(-1,-2)}
-            }
-        }
-        buttons.forEach{it.setSingleLine(false);it.maxLines=Int.MAX_VALUE;it.ellipsize=null;it.setHorizontallyScrolling(false)
-            it.layoutParams=it.layoutParams.apply{height=ViewGroup.LayoutParams.WRAP_CONTENT}}
-    }
     private fun choiceAdapter(labels:List<String>,singleChoice:Boolean=false)=object:ArrayAdapter<String>(this,
         if(singleChoice)android.R.layout.simple_list_item_single_choice else android.R.layout.simple_list_item_1,labels){
         override fun getView(position:Int,convertView:View?,parent:ViewGroup):View =
@@ -1730,18 +1714,22 @@ class MainActivity:ComponentActivity() {
             if(kind==EffectKind.OPTICAL_LEAK && homePairAccess.requireCompanion(homeMotionMissingPair)){exportBackgroundGuidance.finish();return}
             if(homeLiveChecking){exportBackgroundGuidance.finish();return}
             val snapshot=model.state.value
-            if(!snapshot.canExport){exportBackgroundGuidance.finish();return}
+            val photo=snapshot.photo
+            if(photo==null || !snapshot.canExport){exportBackgroundGuidance.finish();return}
             homeLiveChecking=true
             lifecycleScope.launch {
                 try {
                     val support=EffectLivePhotoExporter.preflight(this@MainActivity)
                     ensureActive()
                     if(support.unsupported){toast(getString(R.string.home_live_unsupported));return@launch}
+                    val quality=chooseEffectExportSize(live=true) {
+                        DirectLiveExport.exportOptions(photo,snapshot.parameters,kind)
+                    } ?: return@launch
                     val current=model.state.value
-                    if(current.photo!==snapshot.photo || current.parameters!=snapshot.parameters || !current.canExport){
+                    if(current.photo!==photo || current.parameters!=snapshot.parameters || !current.canExport || homeMotionKind!=kind){
                         toast(getString(R.string.home_live_changed));return@launch
                     }
-                    model.exportLive(kind)
+                    model.exportLive(kind,quality)
                 } catch(e:CancellationException){throw e}
                 catch(_:Exception){toast(getString(R.string.home_live_check_failed))}
                 finally{homeLiveChecking=false;exportBackgroundGuidance.finish()}

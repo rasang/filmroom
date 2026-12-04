@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="effect_export_live_title">Live Photoを書き出す</string>
+    <string name="effect_export_video_title">動画を書き出す</string>
+    <string name="effect_export_size_estimating">書き出しサイズを計算中…</string>
+    <string name="effect_export_size_estimated">書き出しサイズの目安</string>
+    <string name="effect_export_size_unavailable">サイズは書き出し時に決まります</string>
+    <string name="effect_export_size_maximum">最大サイズ</string>
+    <string name="effect_export_size_large">高画質</string>
+    <string name="effect_export_size_standard">標準</string>
+    <string name="effect_export_size_small">小サイズ</string>
+    <string name="effect_export_size_option">%1$s · %2$d × %3$d</string>
+</resources>

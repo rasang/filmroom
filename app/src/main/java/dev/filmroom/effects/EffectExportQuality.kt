@@ -4,7 +4,7 @@ import dev.filmroom.engine.NativeMemoryPolicy
 import kotlin.math.*
 
 /** Resolution is the scene canvas, not a claim of lossless video or gallery compatibility. */
-enum class EffectExportQuality(val longEdge: Int) { ORIGINAL(0), P1920(1920), P1080(1080) }
+enum class EffectExportQuality(val longEdge: Int) { ORIGINAL(0), P3840(3840), P1920(1920), P1080(1080) }
 data class EffectExportSize(val width: Int, val height: Int) {
     val longEdge get() = max(width,height)
     internal val pixelCount get() = width.toLong() * height
@@ -19,6 +19,16 @@ data class EffectExportReport(val requested: EffectExportSize, val actual: Effec
     val inputLimited: Boolean, val fallback: Boolean) {
     val reduced get() = inputLimited || fallback || actual.width < requested.width || actual.height < requested.height
 }
+internal data class EffectExportOption(val quality: EffectExportQuality, val size: EffectExportSize)
+
+internal data class EffectExportBounds(val source: EffectExportSize?, val result: EffectExportSize,
+                                       val composedSource: EffectExportSize? = source) {
+    fun requested(kind: EffectKind, quality: EffectExportQuality): EffectExportSize {
+        val input = composedSource ?: result
+        return EffectExportResolution.desired(kind, input.width, input.height, result.width, result.height, quality)
+    }
+}
+
 object EffectExportResolution {
     private const val MIN_FALLBACK_EDGE = 240
 
@@ -67,6 +77,20 @@ object EffectExportResolution {
         return generateSequence(minOf(requested.longEdge, sizeLimit, pixelEdge)) { edge ->
             if (edge > MIN_FALLBACK_EDGE) (edge - 64).coerceAtLeast(MIN_FALLBACK_EDGE) else null
         }.map { fit(aspect, it) }.filter { it.pixelCount <= maxPixels }.distinct()
+    }
+
+    internal fun options(requested: (EffectExportQuality) -> EffectExportSize,
+                         estimate: (EffectExportSize) -> EffectExportSize?): List<EffectExportOption> {
+        val maximum = estimate(requested(EffectExportQuality.ORIGINAL)) ?: return emptyList()
+        val sizes = mutableSetOf(maximum)
+        return buildList {
+            add(EffectExportOption(EffectExportQuality.ORIGINAL, maximum))
+            for (quality in EffectExportQuality.entries) {
+                if (quality.longEdge !in 1 until maximum.longEdge) continue
+                val size = estimate(requested(quality)) ?: continue
+                if (sizes.add(size)) add(EffectExportOption(quality, size))
+            }
+        }
     }
 
     fun candidates(requested:EffectExportSize, available:EffectExportSize, sizeLimit:Int):List<EffectExportSize> {

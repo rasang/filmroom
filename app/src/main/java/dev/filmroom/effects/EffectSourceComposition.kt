@@ -1,6 +1,7 @@
 package dev.filmroom.effects
 
 import android.graphics.Bitmap
+import dev.filmroom.border.BorderSnapshot
 import dev.filmroom.crop.CropBitmapCompositor
 import dev.filmroom.crop.CropPreview
 import dev.filmroom.crop.CropSnapshot
@@ -26,11 +27,12 @@ internal data class EffectSourceComposition(val canonicalWidth:Int,val canonical
         return if(frozen.isIdentity)input else CropBitmapCompositor.compose(input,frozen,checkActive=checkActive)
     }
     companion object {
-        fun from(job:ExportJob?):EffectSourceComposition? {
-            job ?: return null
-            job.border?.let { return fromBorder(it) }
-            return job.crop?.let{EffectSourceComposition(it.canonicalWidth,it.canonicalHeight,it.settings)}
-        }
+        fun from(job: ExportJob?): EffectSourceComposition? = from(job?.border, job?.crop)
+
+        fun from(border: BorderSnapshot?, crop: CropSnapshot?): EffectSourceComposition? =
+            if (border != null) fromBorder(border) else crop?.let {
+                EffectSourceComposition(it.canonicalWidth, it.canonicalHeight, it.settings)
+            }
         internal fun fromBorder(border:dev.filmroom.border.BorderSnapshot):EffectSourceComposition? {
                 if(border.geometryVersion==1)return null // Legacy uncropped borders.
                 val transform=border.composition.copy(targetAspect=border.composition.aspect(border.canonicalWidth,border.canonicalHeight))

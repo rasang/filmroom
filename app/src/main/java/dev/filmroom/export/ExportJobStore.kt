@@ -6,6 +6,8 @@ import dev.filmroom.i18n.L10n
 import dev.filmroom.R
 import dev.filmroom.border.BorderSnapshot
 import dev.filmroom.crop.CropSnapshot
+import dev.filmroom.effects.EffectExportQuality
+import dev.filmroom.effects.EffectExportSize
 import dev.filmroom.engine.ExportDisplayProgress
 import dev.filmroom.io.ExportFormat
 import dev.filmroom.model.EditorState
@@ -36,6 +38,8 @@ data class ExportJob(
     val liveEffect:String?=null,
     val livePublishedUris:List<String> = emptyList(),
     val livePublishedNames:List<String> = emptyList(),
+    val liveExportQuality: EffectExportQuality = EffectExportQuality.ORIGINAL,
+    val liveOutputSize: EffectExportSize? = null,
 ) {
     /** Render app-owned messages in the current language; legacy prose is diagnostics only. */
     val localizedMessage:String? get() {
@@ -61,6 +65,12 @@ data class ExportJob(
     val outputHeight get()=border?.outputHeight ?: crop?.outputHeight ?: height
     init {
         require(liveEffect == null || liveEffect in setOf("LIGHT_TABLE", "OPTICAL_LEAK"))
+        require(liveEffect != null || (liveExportQuality == EffectExportQuality.ORIGINAL && liveOutputSize == null))
+        liveOutputSize?.let {
+            require(it.width in 1..dev.filmroom.livephoto.core.SdkLimits.MAX_JPEG_EDGE &&
+                it.height in 1..dev.filmroom.livephoto.core.SdkLimits.MAX_JPEG_EDGE &&
+                it.pixelCount <= dev.filmroom.livephoto.core.SdkLimits.MAX_JPEG_PIXELS)
+        }
         require(livePublishedUris.size <= 2 && livePublishedUris.distinct().size == livePublishedUris.size)
         require(livePublishedUris.isEmpty() || liveEffect != null)
         require(livePublishedUris.all { it.startsWith("content://media/") })
@@ -276,6 +286,8 @@ class ExportJobStore(val root:File) {
         private fun encode(j:ExportJob)=JSONObject().apply {
             put("originalUri",j.originalUri);put("outputName",j.outputName);put("border",j.border?.json());put("crop",j.crop?.json());put("photoMetadata",j.photoMetadata);put("exportMillis",j.exportMillis);put("metadataWarning",j.metadataWarning);
             put("liveEffect",j.liveEffect);if(j.livePublishedUris.isNotEmpty())put("livePublishedUris",org.json.JSONArray(j.livePublishedUris));if(j.livePublishedNames.isNotEmpty())put("livePublishedNames",org.json.JSONArray(j.livePublishedNames))
+            if (j.liveExportQuality != EffectExportQuality.ORIGINAL) put("liveExportQuality", j.liveExportQuality.name)
+            j.liveOutputSize?.let { put("liveOutputSize", JSONObject().put("width", it.width).put("height", it.height)) }
             val geometrySchema=if(j.parameters.imprint.enabled)7 else if(j.border?.geometryVersion==5)6 else if(j.border?.appearance!=null)5 else if(j.crop!=null || j.border?.geometryVersion==3)4 else when(j.border?.geometryVersion){null->1;1->2;else->3}
             put("completionViewed",j.completionViewed);put("version",if(j.liveEffect!=null)8 else geometrySchema);if(j.liveEffect!=null)put("geometrySchema",geometrySchema);put("id",j.id);put("createdAt",j.createdAt);put("parameters",j.parameters.json("export"));put("width",j.width);put("height",j.height)
             put("format",j.format.name);put("quality",j.quality);put("state",j.state.name);put("stage",j.progress.stage);put("done",j.progress.done);put("total",j.progress.total);put("measuredProgress",j.progress.measured);put("gpuProgress",j.progress.gpu?.toJson());put("visualProgress",j.progress.visual?.let{JSONObject().put("stage",it.stage).put("percent",it.percent)})
@@ -315,7 +327,9 @@ class ExportJobStore(val root:File) {
                 j.optString("photoMetadata").takeIf{it.isNotEmpty()}?.let{dev.filmroom.io.PhotoMetadata.fromJson(it).toJson()},
                 if(j.has("exportMillis"))j.getLong("exportMillis").takeIf{it>0}else null,
                 j.optString("metadataWarning").takeIf{it.isNotEmpty()}?.take(256),
-                border,crop,UiMessage.fromJson(j.optJSONObject("messageUi")),j.optString("outputName").takeIf{it.isNotEmpty()},originalUri=dev.filmroom.io.OriginalPhotoUri.sanitize(j.optString("originalUri").takeIf{it.isNotEmpty()}),liveEffect=liveEffect,livePublishedUris=j.optJSONArray("livePublishedUris")?.let{a->(0 until a.length()).map{a.getString(it)}} ?: emptyList(),livePublishedNames=j.optJSONArray("livePublishedNames")?.let{a->(0 until a.length()).map{a.getString(it)}} ?: emptyList())
+                border,crop,UiMessage.fromJson(j.optJSONObject("messageUi")),j.optString("outputName").takeIf{it.isNotEmpty()},originalUri=dev.filmroom.io.OriginalPhotoUri.sanitize(j.optString("originalUri").takeIf{it.isNotEmpty()}),liveEffect=liveEffect,livePublishedUris=j.optJSONArray("livePublishedUris")?.let{a->(0 until a.length()).map{a.getString(it)}} ?: emptyList(),livePublishedNames=j.optJSONArray("livePublishedNames")?.let{a->(0 until a.length()).map{a.getString(it)}} ?: emptyList(),
+                liveExportQuality=EffectExportQuality.valueOf(j.optString("liveExportQuality",EffectExportQuality.ORIGINAL.name)),
+                liveOutputSize=j.optJSONObject("liveOutputSize")?.let { EffectExportSize(it.getInt("width"), it.getInt("height")) })
         }
     }
 }

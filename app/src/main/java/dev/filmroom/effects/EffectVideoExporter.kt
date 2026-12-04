@@ -12,6 +12,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
+import dev.filmroom.livephoto.core.SdkLimits
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import kotlin.math.ceil
@@ -295,8 +296,21 @@ object EffectVideoExporter {
     }
 
     internal fun supportedInputSizes(requested: EffectExportSize, sizeLimit: Int, maxPixels: Long,
-                                    checkActive: () -> Unit): Sequence<EffectExportSize> {
+                                     checkActive: () -> Unit): Sequence<EffectExportSize> =
+        supportedInputSizes(requested, sizeLimit, maxPixels, surfaceEncoders(), checkActive)
+
+    internal fun exportOptions(kind: EffectKind, bounds: EffectExportBounds, live: Boolean,
+                               checkActive: () -> Unit): List<EffectExportOption> {
         val encoders = surfaceEncoders()
+        val edge = if (live) SdkLimits.MAX_JPEG_EDGE else Int.MAX_VALUE
+        val pixels = if (live) SdkLimits.MAX_JPEG_PIXELS else Long.MAX_VALUE
+        return EffectExportResolution.options({ bounds.requested(kind, it) }) { requested ->
+            supportedInputSizes(requested, edge, pixels, encoders, checkActive).firstOrNull()
+        }
+    }
+
+    private fun supportedInputSizes(requested: EffectExportSize, sizeLimit: Int, maxPixels: Long,
+                                    encoders: List<SurfaceEncoder>, checkActive: () -> Unit): Sequence<EffectExportSize> {
         val codecLimit = encoders.maxOfOrNull { encoder -> EffectExportResolution.codecLongEdge(requested,
             encoder.video.supportedWidths.upper, encoder.video.supportedHeights.upper) } ?: return emptySequence()
         return EffectExportResolution.inputCandidates(requested, minOf(sizeLimit, codecLimit), maxPixels).filter { size ->

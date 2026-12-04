@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="effect_export_live_title">Export Live Photo</string>
+    <string name="effect_export_video_title">Export video</string>
+    <string name="effect_export_size_estimating">Estimating export sizes…</string>
+    <string name="effect_export_size_estimated">Estimated export dimensions</string>
+    <string name="effect_export_size_unavailable">The size will be determined during export</string>
+    <string name="effect_export_size_maximum">Maximum size</string>
+    <string name="effect_export_size_large">High</string>
+    <string name="effect_export_size_standard">Standard</string>
+    <string name="effect_export_size_small">Small</string>
+    <string name="effect_export_size_option">%1$s · %2$d × %3$d</string>
+</resources>

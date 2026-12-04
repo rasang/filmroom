@@ -5,6 +5,7 @@ import android.net.Uri
 import dev.filmroom.effects.*
 import dev.filmroom.io.*
 import dev.filmroom.livephoto.ConversionResult
+import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import java.io.File
 import java.io.FileOutputStream
@@ -12,11 +13,24 @@ import java.io.FileOutputStream
 internal interface DirectLiveProcessing {
     suspend fun recover(context:Context)
     suspend fun saveClean(context:Context,dir:File,job:ExportJob,linear:File,onProgress:(Long,Long)->Unit)
-    suspend fun publish(context:Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<Uri>,List<String>)->Unit,onCommitted:(ConversionResult)->Unit)
+    suspend fun publish(context:Context,job:ExportJob,onProgress:(Float)->Unit,onPrepared:(List<Uri>,List<String>)->Unit,onCommitted:(ConversionResult,EffectExportSize)->Unit)
 }
 
 /** The clean render is durable before any gallery publication. Only the Live SDK publishes media. */
 internal object DirectLiveExport:DirectLiveProcessing {
+    suspend fun exportOptions(source: PhotoSource, parameters: EditorState, kind: EffectKind): List<EffectExportOption> {
+        val coroutine = currentCoroutineContext()
+        val width = source.originalWidth
+        val height = source.originalHeight
+        val geometry = ExportGeometry.freeze(parameters, width, height, width, height)
+        val result = EffectExportSize(geometry.outputWidth, geometry.outputHeight)
+        val original = if (kind == EffectKind.LIGHT_TABLE) null else
+            EffectExportSize(width, height).limitedTo(RawSourcePreviewStore.MAX_EDGE)
+        val composition = EffectSourceComposition.from(geometry.border, geometry.crop)
+        val bounds = EffectExportBounds(original, result, original?.let { composition?.size(it.width, it.height) ?: it })
+        return EffectVideoExporter.exportOptions(kind, bounds, live=true) { coroutine.ensureActive() }
+    }
+
     override suspend fun recover(context:Context) {
         val recovery=dev.filmroom.livephoto.NormalizedLivePhotoSdk(context).recover()
         check(recovery.failures.isEmpty()) { "Previous Live export cleanup is incomplete" }
@@ -42,7 +56,7 @@ internal object DirectLiveExport:DirectLiveProcessing {
         } finally { encoded.delete() }
     }
 
-    override suspend fun publish(context:Context, job:ExportJob, onProgress:(Float)->Unit, onPrepared:(List<Uri>,List<String>)->Unit, onCommitted:(ConversionResult)->Unit) {
+    override suspend fun publish(context:Context, job:ExportJob, onProgress:(Float)->Unit, onPrepared:(List<Uri>,List<String>)->Unit, onCommitted:(ConversionResult,EffectExportSize)->Unit) {
         val kind=EffectKind.valueOf(requireNotNull(job.liveEffect))
         val coroutine=currentCoroutineContext()
         val preflight=EffectLivePhotoExporter.preflight(context)
@@ -62,9 +76,9 @@ internal object DirectLiveExport:DirectLiveProcessing {
             }
             EffectLivePhotoExporter.export(context,kind,preflight,
                 loadImages={ limit ->
-                    load(context,kind,job.originalUri,Uri.fromFile(clean).toString(),EffectExportQuality.ORIGINAL,
+                    load(context,kind,job.originalUri,Uri.fromFile(clean).toString(),job.liveExportQuality,
                         live=true,composition=composition,sourceRecord=job,maxLongEdge=limit){!coroutine.isActive}
-                },cancelled={!coroutine.isActive},onProgress=onProgress,quality=EffectExportQuality.ORIGINAL,
+                },cancelled={!coroutine.isActive},onProgress=onProgress,quality=job.liveExportQuality,
                 readout=EffectCameraReadout.fromSnapshot(job.photoMetadata),
                 motionSource=motion,motionAudioFile=EffectOriginalAudioPreference.source(kind,EffectOriginalAudioPreference.read(context),motionFile),
                 photoMetadata=job.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable(),

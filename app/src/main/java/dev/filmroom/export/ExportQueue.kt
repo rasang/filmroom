@@ -7,6 +7,7 @@ import dev.filmroom.diagnostics.Outcome
 import dev.filmroom.i18n.UiMessage
 import dev.filmroom.R
 import dev.filmroom.crop.*
+import dev.filmroom.effects.EffectExportQuality
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -76,14 +77,15 @@ class ExportQueue internal constructor(private val context:Context,private val p
 
     private val captures=java.util.concurrent.ConcurrentHashMap<String,Deferred<ExportJob>>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
-    suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null):ExportJob=withContext(Dispatchers.IO) {
+    suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null,liveExportQuality:EffectExportQuality=EffectExportQuality.ORIGINAL):ExportJob=withContext(Dispatchers.IO) {
         require(quality in 1..100)
         require(format!=ExportFormat.ULTRA_HDR || liveEffect==null)
         require(source.rawProfileCorrections==null || source.rawProfileCorrections==parameters.profileCorrections)
         val size=if(maxEdge==null)PhotoLimits.Dimensions(source.originalWidth,source.originalHeight)else source.outputSize(maxEdge)
-        val border=if(parameters.filmBorder)borderProvider.snapshot(dev.filmroom.border.BorderCatalog.frameStock(parameters.filmStock,parameters.paperStock,parameters.outputRoute),size.width,size.height,source.originalWidth,source.originalHeight,parameters.composition,parameters.negativeWhiteHoles,parameters.outputRoute,parameters.effectiveMediumFormat,parameters.effectiveMediumPortrait)else null
+        val geometry=ExportGeometry.freeze(parameters,size.width,size.height,source.originalWidth,source.originalHeight,borderProvider)
+        val border=geometry.border
         border?.let{BorderExportPolicy.validate(it,format)}
-        val crop=if(border==null)CropSnapshot.create(size.width,size.height,source.originalWidth,source.originalHeight,parameters.crop)else null
+        val crop=geometry.crop
         val id=ExportJobStore.newId()
         val kind=if(source.linearFile!=null){if(maxEdge==null)"LINEAR"else "LINEAR_SOURCE"}else "ENCODED"
         val sourceFile=source.linearFile ?: source.localFile
@@ -100,7 +102,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             val dir=store.directory(id);check(dir.mkdirs())
             val snapshot=File(dir,when(kind){"LINEAR"->"input.rgb";"LINEAR_SOURCE"->"source.rgb";else->"source.image"})
             var durable=false;var accepted=false
-            val draft=ExportJob(id,maxOf(System.currentTimeMillis(),(jobs.value.maxOfOrNull{it.createdAt} ?: 0L)+1),parameters.copy(),size.width,size.height,format,quality,state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_544c342feaf0),messageUi=UiMessage.of(R.string.text_544c342feaf0),inputReady=false,inputKind=kind,sourceWidth=source.originalWidth,sourceHeight=source.originalHeight,maxEdge=maxEdge,requestGeneration=generation,photoMetadata=source.photoMetadata.toJson(),metadataWarning=source.photoMetadata.warning,border=border,crop=crop,originalUri=source.originalUri,liveEffect=liveEffect?.name)
+            val draft=ExportJob(id,maxOf(System.currentTimeMillis(),(jobs.value.maxOfOrNull{it.createdAt} ?: 0L)+1),parameters.copy(),size.width,size.height,format,quality,state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_544c342feaf0),messageUi=UiMessage.of(R.string.text_544c342feaf0),inputReady=false,inputKind=kind,sourceWidth=source.originalWidth,sourceHeight=source.originalHeight,maxEdge=maxEdge,requestGeneration=generation,photoMetadata=source.photoMetadata.toJson(),metadataWarning=source.photoMetadata.warning,border=border,crop=crop,originalUri=source.originalUri,liveEffect=liveEffect?.name,liveExportQuality=liveExportQuality)
             try {
                 store.update(draft);accepted=true;runCatching{onAccepted(draft)};beforeCapture(draft)
                 val bytes=opened.channel.size()
@@ -266,7 +268,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             }
             val existing=committedOutput(initial)
             if(existing==null) {
-                if(initial.liveEffect!=null)update{it.copy(mediaUri=null,livePublishedUris=emptyList(),livePublishedNames=emptyList())}
+                if(initial.liveEffect!=null)update{it.copy(mediaUri=null,livePublishedUris=emptyList(),livePublishedNames=emptyList(),liveOutputSize=null)}
                 val input=File(dir,"input.rgb")
                 var companionInput:File?=null
                 // No framed result is ever a resume checkpoint or a source for another border.
@@ -507,9 +509,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     tailWork?.finish("encode")
                     liveProcessing.publish(context,exportRecord,{p->tailWork?.report("publish",(p*1000).toLong(),1000)},onPrepared={uris,names->
                         update{it.copy(mediaUri=requireNotNull(uris.firstOrNull()).toString(),outputName=names.first(),livePublishedUris=uris.map{u->u.toString()},livePublishedNames=names)}
-                    }){saved->
+                    }){saved,actualSize->
                         val uri=requireNotNull(saved.publishedUris.firstOrNull())
-                        update{it.copy(mediaUri=uri.toString(),outputName=saved.asset.image.file.name,livePublishedUris=saved.publishedUris.map{u->u.toString()},livePublishedNames=saved.asset.parts.map{it.file.name})}
+                        update{it.copy(mediaUri=uri.toString(),outputName=saved.asset.image.file.name,livePublishedUris=saved.publishedUris.map{u->u.toString()},livePublishedNames=saved.asset.parts.map{it.file.name},liveOutputSize=actualSize)}
                     }
                 } else repository.exportLinear(encodingInput,initial.outputWidth,initial.outputHeight,initial.format,initial.quality,
                     onPrepared={result->update{it.copy(mediaUri=result.uri.toString(),outputName=result.displayName)}},
