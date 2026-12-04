@@ -76,7 +76,7 @@ object EffectLivePhotoExporter {
             val recovery = sdk.recover()
             log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.RECOVERY_COMPLETE, count=recovery.failures.size))
             check(recovery.failures.isEmpty()) { "上次 Live Photo 保存尚未清理完成，请稍后重试" }
-            var sizeLimit = EffectExportResolution.MAX_LONG_EDGE
+            var sizeLimit = SdkLimits.MAX_JPEG_EDGE
             var originalRequest: EffectExportSize? = null
             var retried = false
             while (true) {

@@ -2,16 +2,33 @@ package dev.filmroom.effects
 
 import dev.filmroom.diagnostics.EffectExportStep
 import dev.filmroom.livephoto.CoverDecodeException
+import dev.filmroom.livephoto.core.SdkLimits
 import org.junit.Assert.*
 import org.junit.Test
 
 class EffectExportImagesBudgetTest {
-    @Test fun largeTakeCanUseTheConfiguredCeiling() {
-        val requested = EffectExportSize(10712, 3754)
-        val candidates = EffectExportResolution.inputCandidates(requested).toList()
-        assertEquals(6144, candidates.first().longEdge)
+    @Test fun largeTakeStartsAtTheCodecLimitForItsAspect() {
+        val landscape = EffectExportSize(10202, 6914)
+        val portrait = EffectExportSize(6914, 10202)
+        val maxEdge = EffectExportResolution.codecLongEdge(landscape, 8192, 4320)
+        assertEquals(6374, maxEdge)
+        assertEquals(maxEdge, EffectExportResolution.codecLongEdge(portrait, 4320, 8192))
+        val candidates = EffectExportResolution.inputCandidates(landscape, maxEdge).toList()
+        assertEquals(maxEdge, candidates.first().longEdge)
         assertEquals(240, candidates.last().longEdge)
         assertTrue(candidates.zipWithNext().all { (a, b) -> a.longEdge > b.longEdge })
+    }
+
+    @Test fun liveCanvasUsesItsPixelBudgetForWideAndStandardPhotos() {
+        val wide = EffectExportSize(10712, 3754)
+        val regular = EffectExportSize(10202, 6914)
+        val wideCandidate = EffectExportResolution.inputCandidates(wide, maxPixels=SdkLimits.MAX_JPEG_PIXELS).first()
+        val regularCandidate = EffectExportResolution.inputCandidates(regular, maxPixels=SdkLimits.MAX_JPEG_PIXELS).first()
+        assertEquals(wide.longEdge, wideCandidate.longEdge)
+        assertTrue(regularCandidate.longEdge in 8193 until regular.longEdge)
+        assertTrue(regularCandidate.pixelCount <= SdkLimits.MAX_JPEG_PIXELS)
+        val fallback = requireNotNull(EffectExportResolution.nextSmallerSize(regularCandidate))
+        assertTrue(fallback.longEdge in 6145 until regularCandidate.longEdge)
     }
 
     @Test fun selectedQualityIsAnUpperBound() {

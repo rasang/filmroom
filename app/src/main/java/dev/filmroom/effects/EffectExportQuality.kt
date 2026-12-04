@@ -7,6 +7,7 @@ import kotlin.math.*
 enum class EffectExportQuality(val longEdge: Int) { ORIGINAL(0), P1920(1920), P1080(1080) }
 data class EffectExportSize(val width: Int, val height: Int) {
     val longEdge get() = max(width,height)
+    internal val pixelCount get() = width.toLong() * height
 
     internal fun limitedTo(edge: Int): EffectExportSize {
         if (longEdge <= edge) return this
@@ -19,7 +20,6 @@ data class EffectExportReport(val requested: EffectExportSize, val actual: Effec
     val reduced get() = inputLimited || fallback || actual.width < requested.width || actual.height < requested.height
 }
 object EffectExportResolution {
-    internal const val MAX_LONG_EDGE = 6144
     private const val MIN_FALLBACK_EDGE = 240
 
     fun desired(kind: EffectKind, sourceWidth: Int, sourceHeight: Int, resultWidth: Int, resultHeight: Int,
@@ -53,17 +53,29 @@ object EffectExportResolution {
         return if(aspect>=1)EffectExportSize(even(longEdge.toDouble()),even(longEdge/aspect))
                else EffectExportSize(even(longEdge*aspect),even(longEdge.toDouble()))
     }
-    /** Probe sizes close together before decoding. Encoder fallbacks after a real failure are coarser. */
-    internal fun inputCandidates(requested: EffectExportSize, sizeLimit: Int = MAX_LONG_EDGE): Sequence<EffectExportSize> {
+
+    internal fun codecLongEdge(requested: EffectExportSize, maxWidth: Int, maxHeight: Int): Int {
         val aspect = requested.width.toDouble() / requested.height
-        return generateSequence(minOf(requested.longEdge, sizeLimit, MAX_LONG_EDGE)) { edge ->
+        return if (aspect >= 1.0) minOf(maxWidth, (maxHeight * aspect).toInt())
+        else minOf(maxHeight, (maxWidth / aspect).toInt())
+    }
+    /** Probe sizes close together before decoding. Encoder fallbacks after a real failure are coarser. */
+    internal fun inputCandidates(requested: EffectExportSize, sizeLimit: Int = requested.longEdge,
+                                 maxPixels: Long = Long.MAX_VALUE): Sequence<EffectExportSize> {
+        val aspect = requested.width.toDouble() / requested.height
+        val pixelEdge = sqrt(maxPixels.toDouble() * maxOf(aspect, 1.0 / aspect)).toInt()
+        return generateSequence(minOf(requested.longEdge, sizeLimit, pixelEdge)) { edge ->
             if (edge > MIN_FALLBACK_EDGE) (edge - 64).coerceAtLeast(MIN_FALLBACK_EDGE) else null
-        }.map { fit(aspect, it) }.distinct()
+        }.map { fit(aspect, it) }.filter { it.pixelCount <= maxPixels }.distinct()
     }
 
     fun candidates(requested:EffectExportSize, available:EffectExportSize, sizeLimit:Int):List<EffectExportSize> {
-        val top=minOf(requested.longEdge,available.longEdge,sizeLimit)
-        return (listOf(top)+listOf(6144,5120,4096,3840,3200,2880,2560,1920,1280,1080,720,480,360,MIN_FALLBACK_EDGE).filter{it<top})
+        val top = minOf(requested.longEdge, available.longEdge, sizeLimit)
+        val largest = generateSequence(top) { edge ->
+            if (edge > 6144) (edge * 7L / 8L).toInt().coerceAtLeast(6144) else null
+        }.toList()
+        val lower = listOf(5120,4096,3840,3200,2880,2560,1920,1280,1080,720,480,360,MIN_FALLBACK_EDGE)
+        return (largest + lower.filter { it < largest.last() })
             .map{fit(requested.width.toDouble()/requested.height,it)}.distinct()
     }
 
@@ -75,7 +87,7 @@ object EffectExportResolution {
 internal object EffectExportMemory {
     fun peakBytes(canvas: EffectExportSize, result: EffectExportSize, source: EffectExportSize?,
                   composed: EffectExportSize?, live: Boolean): Long {
-        fun rgba(size: EffectExportSize?) = size?.let { it.width.toLong() * it.height * 4L } ?: 0L
+        fun rgba(size: EffectExportSize?) = size?.pixelCount?.times(4L) ?: 0L
         val resultBytes = rgba(result)
         val sourceBytes = rgba(source)
         val composedBytes = rgba(composed)

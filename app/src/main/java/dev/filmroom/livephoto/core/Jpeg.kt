@@ -29,7 +29,7 @@ internal object Jpeg {
             if (marker in 0xc0..0xcf && marker !in setOf(0xc4, 0xc8, 0xcc)) {
                 demand(n >= 8 && (b[p + 2].toInt() and 255) == 8, ErrorCode.UNSUPPORTED_INPUT, "Only 8-bit JPEG supported")
                 height = u16(b, p + 3); width = u16(b, p + 5)
-                demand(width.toLong() * height <= 64_000_000, ErrorCode.RESOURCE_LIMIT, "JPEG dimensions exceed limit")
+                demand(width.toLong() * height <= SdkLimits.MAX_JPEG_PIXELS, ErrorCode.RESOURCE_LIMIT, "JPEG dimensions exceed limit")
             }
             p = end
             if (marker == 0xda) {

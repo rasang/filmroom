@@ -59,7 +59,7 @@ internal class EffectImageDecoder(
 
     suspend fun read(uri: String, maxEdge: Int, allowRawFallback: Boolean = true,
                      report: (String) -> Unit = {}, onSize: (EffectExportSize) -> Unit = {}): Bitmap {
-        require(maxEdge in 1..6144)
+        require(maxEdge > 0)
         currentCoroutineContext().ensureActive()
         // A direct Live cover can contain a light-table scene. Never treat it as the
         // clean processed image for a different effect, even if the gallery URI decodes.

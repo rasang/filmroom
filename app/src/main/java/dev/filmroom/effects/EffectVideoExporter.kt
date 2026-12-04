@@ -33,7 +33,7 @@ object EffectVideoExporter {
         onResolution: (EffectExportReport) -> Unit = {},
         readout: EffectCameraReadout = EffectCameraReadout(),
         motionSource: EffectMotionSource? = null, motionAudioFile: java.io.File? = null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null,
-        sizeLimit: Int = EffectExportResolution.MAX_LONG_EDGE, retrySmaller: Boolean = true
+        sizeLimit: Int = Int.MAX_VALUE, retrySmaller: Boolean = true
     ): Uri = EffectExportLog.trace(EffectExportScope.VIDEO,correlationId,parentCorrelationId) { log ->
         val requested = requestedSize ?: EffectExportResolution.desired(kind,source.width,source.height,result.width,result.height,quality)
         val available = EffectExportResolution.desired(kind,source.width,source.height,result.width,result.height,quality)
@@ -294,9 +294,12 @@ object EffectVideoExporter {
                else even(1080.0 * aspect) to 1080
     }
 
-    internal fun supportedInputSizes(requested: EffectExportSize, sizeLimit: Int, checkActive: () -> Unit): Sequence<EffectExportSize> {
+    internal fun supportedInputSizes(requested: EffectExportSize, sizeLimit: Int, maxPixels: Long,
+                                    checkActive: () -> Unit): Sequence<EffectExportSize> {
         val encoders = surfaceEncoders()
-        return EffectExportResolution.inputCandidates(requested, sizeLimit).filter { size ->
+        val codecLimit = encoders.maxOfOrNull { encoder -> EffectExportResolution.codecLongEdge(requested,
+            encoder.video.supportedWidths.upper, encoder.video.supportedHeights.upper) } ?: return emptySequence()
+        return EffectExportResolution.inputCandidates(requested, minOf(sizeLimit, codecLimit), maxPixels).filter { size ->
             checkActive()
             encoders.any { it.choose(size) != null }
         }

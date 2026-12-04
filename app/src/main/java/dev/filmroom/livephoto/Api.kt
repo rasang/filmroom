@@ -30,7 +30,7 @@ data class VideoToLiveRequest(
         require(input.scheme == "content" || input.scheme == "file") { "Only local content:// and file:// sources are allowed" }
         require(startMs in 0..(Long.MAX_VALUE / 1000 - 60_000) && durationMs in 100..60_000)
         require(coverOffsetMs in 0 until durationMs)
-        require(maxLongEdge in 2..8192 && jpegQuality in 60..100)
+        require(maxLongEdge in 2..SdkLimits.MAX_JPEG_EDGE && jpegQuality in 60..100)
         require(exportTimeoutMs in 10_000..600_000)
         require(targetBrand == null || targetGalleryPackage == null) { "A remote target cannot use a local gallery" }
         require(targetGalleryPackage == null || targetGalleryPackage.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")))

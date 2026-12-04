@@ -1,7 +1,10 @@
 package dev.filmroom.effects
 
 import android.content.Context
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.livephoto.NormalizedEffectContract
+import dev.filmroom.livephoto.VideoToLiveRequest
 import dev.filmroom.livephoto.core.*
 import org.junit.Assert.*
 import org.junit.Before
@@ -15,6 +18,16 @@ import org.robolectric.annotation.Config
 class LivePhotoDirectExportTest {
     private val context get()=ApplicationProvider.getApplicationContext<Context>()
     @Before fun reset(){context.getSharedPreferences("live_photo_export_notice",Context.MODE_PRIVATE).edit().clear().commit()}
+    @Test fun normalizedLiveCanKeepANineThousandPixelWideFrame() {
+        val request = VideoToLiveRequest(Uri.parse("file:///effect-live-test.mp4"), maxLongEdge=9216)
+        NormalizedEffectContract.validate(3_000_000L, 9216, 4096, 0, true, request.maxLongEdge)
+    }
+
+    @Test fun normalizedLiveRejectsAFrameTooLargeForItsJpegCover() {
+        assertThrows(IllegalArgumentException::class.java) {
+            NormalizedEffectContract.validate(3_000_000L, 10202, 6914, 0, true, 10202)
+        }
+    }
     @Test fun unavailableLiveButtonIsDimmedButStillClickableAndCanRecover(){
         var clicks=0
         val button=EffectControls.button(context,"Live","live",true){clicks++}

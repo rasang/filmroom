@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.engine.NativeWorkUnavailable
+import dev.filmroom.livephoto.core.SdkLimits
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlin.math.ceil
@@ -20,7 +21,7 @@ internal class EffectExportImages : AutoCloseable {
 
     suspend fun load(context:Context, kind:EffectKind, sourceUri:String?, resultUri:String,
              quality:EffectExportQuality, live:Boolean=false, composition:EffectSourceComposition?=null, correlationId:Long=EffectCorrelation.next(), parentCorrelationId:Long?=null, sourceRecord:dev.filmroom.export.ExportJob?=null,
-             maxLongEdge: Int = EffectExportResolution.MAX_LONG_EDGE, cancelled:()->Boolean) = EffectExportLog.trace(EffectExportScope.INPUT_DECODE,correlationId,parentCorrelationId) { log ->
+             maxLongEdge: Int = Int.MAX_VALUE, cancelled:()->Boolean) = EffectExportLog.trace(EffectExportScope.INPUT_DECODE,correlationId,parentCorrelationId) { log ->
         fun checkCancel(){if(cancelled())throw CancellationException("Image decode cancelled")}
         checkCancel()
         log.record(EffectExportDiagnosticInfo(log.scope,EffectExportEvent.INPUT_FORMAT,parentCorrelationId=parentCorrelationId,inputFormat=dev.filmroom.io.formats.PhotoFormat.UNKNOWN))
@@ -55,7 +56,8 @@ internal class EffectExportImages : AutoCloseable {
             var hadCandidate = false
             var decodeFailure: Throwable? = null
             var retryLimit = maxLongEdge
-            for (canvas in EffectVideoExporter.supportedInputSizes(requested, maxLongEdge, ::checkCancel)) {
+            val maxPixels = if (live) SdkLimits.MAX_JPEG_PIXELS else Long.MAX_VALUE
+            for (canvas in EffectVideoExporter.supportedInputSizes(requested, maxLongEdge, maxPixels, ::checkCancel)) {
                 checkCancel()
                 if (canvas.longEdge > retryLimit) continue
                 hadCandidate = true
@@ -68,7 +70,9 @@ internal class EffectExportImages : AutoCloseable {
                 val composedSize = sourceSize?.let { composition?.size(it.width, it.height) }
                 val bytes = EffectExportMemory.peakBytes(canvas, output.limitedTo(resultEdge), sourceSize, composedSize, live)
                 val memory = NativeWorkReservations.snapshot(context)
-                reservation = try { NativeWorkReservations.retain(bytes, { memory }) }
+                reservation = try {
+                    if (bytes > NativeWorkReservations.MAX_ESTIMATE_BYTES) null else NativeWorkReservations.retain(bytes, { memory })
+                }
                 catch (_: NativeWorkUnavailable) { null }
                 log.record(EffectExportDiagnosticInfo(log.scope, EffectExportEvent.DECODE_BUDGET,
                     if (reservation == null) EffectExportReason.DECODE_MEMORY_BUDGET else EffectExportReason.NONE,
@@ -136,6 +140,6 @@ internal class EffectExportImages : AutoCloseable {
          * full-size result's scale; retain available detail within the same decode budget. */
         internal fun decodeEdge(availableEdge:Int, scale:Double, canvasEdge:Int, persistentPreview:Boolean):Int =
             (if (persistentPreview) minOf(availableEdge, canvasEdge) else ceil(availableEdge * scale).toInt())
-                .coerceIn(1, EffectExportResolution.MAX_LONG_EDGE)
+                .coerceIn(1, availableEdge)
     }
 }

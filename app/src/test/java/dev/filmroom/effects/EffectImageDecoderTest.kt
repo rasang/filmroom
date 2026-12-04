@@ -120,15 +120,15 @@ class EffectImageDecoderTest {
         }
         assertFalse(result.isRecycled);result.recycle()
     }
-    @Test fun systemKeeps6144BudgetButNativeUsesRepositoryLimit()=runBlocking {
+    @Test fun systemKeepsTheExportSizeButNativeUsesRepositoryLimit()=runBlocking {
         val systemBitmap=bitmap()
-        EffectImageDecoder(context,systemRead={_,edge,_,_->assertEquals(6144,edge);systemBitmap}).use {
-            it.read("jpeg",6144).recycle()
+        EffectImageDecoder(context,systemRead={_,edge,_,_->assertEquals(9000,edge);systemBitmap}).use {
+            it.read("jpeg",9000).recycle()
         }
         val value=loaded()
         EffectImageDecoder(context,systemRead={_,_,_,_->throw IOException()},containerCheck={true},
             importRaw={_,edge->assertEquals(4096,edge);value},discardRaw={}).use {
-            it.read("raw",6144).recycle()
+            it.read("raw",9000).recycle()
         }
     }
     @Test fun confirmedRawFailureUsesNativeOnceForBoundsAndPixelsAndCleansSource()=runBlocking {

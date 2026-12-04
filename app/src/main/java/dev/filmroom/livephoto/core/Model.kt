@@ -76,6 +76,8 @@ data class VerificationReport(
 )
 
 object SdkLimits {
+    const val MAX_JPEG_EDGE = 0xffff
+    const val MAX_JPEG_PIXELS = 64_000_000L
     const val MAX_JPEG_BYTES: Long = 24L * 1024 * 1024
     const val MAX_VIDEO_BYTES: Long = 256L * 1024 * 1024
     const val MAX_METADATA_BYTES: Int = 65533
