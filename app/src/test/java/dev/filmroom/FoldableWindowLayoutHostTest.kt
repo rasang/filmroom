@@ -47,7 +47,7 @@ class FoldableWindowLayoutHostTest {
             Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
                 val a=c.get();layout(a,w,h);assertEquals(w>=600,wide(a));assertFalse(EditorSystemBars.hidesStatusBar(a))
                 if(w>=600){
-                    val section=all(root(a)).single{it.tag=="parameter-section:filmBorder"}
+                    val section=all(root(a)).single{it.tag=="parameter-section:filmStock"}
                     val photo=MainActivity::class.java.getDeclaredField("photo").apply{isAccessible=true}.get(a) as View
                     val photoXY=IntArray(2);val sectionXY=IntArray(2);photo.getLocationInWindow(photoXY);section.getLocationInWindow(sectionXY)
                     assertTrue("Preview retains usable width",photo.width>=w/2)

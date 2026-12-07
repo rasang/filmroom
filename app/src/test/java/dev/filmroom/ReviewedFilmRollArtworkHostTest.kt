@@ -4,10 +4,12 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.Switch
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.MediumFormat
@@ -76,7 +78,7 @@ class ReviewedFilmRollArtworkHostTest {
                 var minX=240;var minY=240;var maxX=-1;var maxY=-1
                 for(y in 0 until 240)for(x in 0 until 240)if(bitmap.getPixel(x,y) ushr 24>0){minX=minOf(minX,x);minY=minOf(minY,y);maxX=maxOf(maxX,x);maxY=maxOf(maxY,y)}
                 assertEquals(listOf(47,39,197,208),listOf(minX,minY,maxX+1,maxY+1))
-                assertFalse(FilmStockArtwork.drawable(app,stock) is android.graphics.drawable.VectorDrawable)
+                assertTrue(FilmStockArtwork.drawable(app,stock) is BitmapDrawable)
             } finally {bitmap.recycle()}
             val row=rows.single{it.getString("profile_id")==stock}
             assertEquals(listOf("135","120"),(0 until row.getJSONArray("illustrated_formats").length()).map{row.getJSONArray("illustrated_formats").getString(it)})
@@ -115,14 +117,16 @@ class ReviewedFilmRollArtworkHostTest {
             (MainActivity::class.java.getDeclaredField("photo").apply{isAccessible=true}.get(a) as PhotoView).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,params,photo,_->stubPreviewWithBorder(source,params,photo)};vm.detailPreviewEdge={96}
+            vm.renderPreview={source,_,_,_->source.copy(Bitmap.Config.ARGB_8888,false)};vm.detailPreviewEdge={96}
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(400,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.EXACTLY));root.layout(0,0,400,800);shadowOf(Looper.getMainLooper()).idle()}
-            val picker=FilmPickerHost(a)
+            fun strip()=all(root).filterIsInstance<HorizontalScrollView>().single{it.tag=="strip:films"}
             fun selected(stock:String) {
-                assertEquals(stock,flow.value.parameters.filmStock)
-                val expected=dev.filmroom.ui.FilmCatalogFilter.label(dev.filmroom.ui.FilmCatalogFilter.brand(stock)!!,"en")
-                assertTrue(picker.entry.contentDescription.toString().contains(expected))
+                val card=all(strip()).filterIsInstance<Button>().single{it.isSelected}
+                assertEquals(stock,card.tag);assertEquals(stock,flow.value.parameters.filmStock)
+                val art=card.compoundDrawables.filterIsInstance<BitmapDrawable>().single()
+                val expected=app.assets.open(FilmStockArtwork.assetPath(stock)!!).use{BitmapFactory.decodeStream(it)}
+                try{assertTrue(stock,art.bitmap.sameAs(expected))}finally{expected.recycle()}
             }
             for(stock in reviewed.keys) {
                 val original=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
@@ -131,12 +135,12 @@ class ReviewedFilmRollArtworkHostTest {
                 EditorViewModel::class.java.getDeclaredField("history").apply{isAccessible=true}.set(vm,EditHistory(baseline))
                 flow.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"reviewed-$stock"),"fixture.jpg","image/jpeg",6000,4000,0),original=original,
                     rendered=original.copy(Bitmap.Config.ARGB_8888,false),parameters=baseline,renderedParameters=baseline)
-                await{picker.entry.isShown};layout()
-                picker.open()
-                val art=picker.card(stock).findViewWithTag<android.widget.ImageView>("film-picker-art:$stock")
-                assertNotNull(art.drawable)
-                picker.choose(stock)
-                await{flow.value.parameters.filmStock==stock && flow.value.canExport};layout();selected(stock)
+                await{all(root).any{it.tag==stock}};layout()
+                val card=all(strip()).filterIsInstance<Button>().single{it.tag==stock}
+                strip().isSmoothScrollingEnabled=false;strip().scrollTo(card.left,0);layout()
+                val x=strip().scrollX
+                card.performClick();await{flow.value.parameters.filmStock==stock && flow.value.canExport};layout();selected(stock)
+                assertEquals("Selection must not recenter",x,strip().scrollX)
                 val p=flow.value.parameters
                 assertEquals(.43f,p.brightness,0f);assertEquals(.4f,p.grain,0f);assertEquals(60f,p.filmFormatMm,0f);assertEquals("direct",p.outputRoute)
                 vm.undo();await{flow.value.parameters==baseline && flow.value.canExport};layout();selected(baseline.filmStock)
@@ -153,7 +157,7 @@ class ReviewedFilmRollArtworkHostTest {
                 } else {toggle.performClick();assertFalse(flow.value.parameters.filmBorder);assertNull(p.effectiveMediumFormat)}
                 assertFalse((all(root).single{it.tag=="negative-white-holes-switch"} as Switch).isEnabled)
                 val beforeRepeat=flow.value.parameters
-                picker.open();assertTrue(picker.card(stock).isSelected);picker.choose(stock);assertEquals(beforeRepeat,flow.value.parameters)
+                all(strip()).filterIsInstance<Button>().single{it.tag==stock}.performClick();layout();assertEquals(beforeRepeat,flow.value.parameters)
                 all(root).filterIsInstance<Button>().first{it.text.toString()=="调整"}.performClick();layout()
                 all(root).filterIsInstance<Button>().first{it.text.toString()=="胶片"}.performClick();layout();selected(stock)
                 val screenshot=Bitmap.createBitmap(root.width,root.height,Bitmap.Config.ARGB_8888)

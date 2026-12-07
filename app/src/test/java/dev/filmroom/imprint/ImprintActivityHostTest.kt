@@ -223,7 +223,7 @@ class ImprintActivityHostTest {
             val original=Bitmap.createBitmap(384,256,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val p=EditorState()
             flow.value=EditorUiState(photo=source,original=original,rendered=original.copy(Bitmap.Config.ARGB_8888,false),parameters=p,renderedParameters=p)
-            await("film tool binds"){all(field(a,"tools") as View).any{it.tag=="filmBorder" || it.tag=="parameter-section:filmBorder"}}
+            await("film tool binds"){all(field(a,"tools") as View).any{it.tag=="filmStock" || it.tag=="parameter-section:filmStock"}}
             layout()
             if(a.resources.configuration.fontScale>1.35f && a.resources.configuration.orientation!=android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
                 // Open the real accessibility expansion, never click a detached tool selector.
@@ -241,7 +241,7 @@ class ImprintActivityHostTest {
         }
         fun selectTool(id:String){all(controlsRoot).singleOrNull{it.tag==id}?.performClick();layout()}
         fun imprintTools(){filmTools()}
-        fun filmTools(){selectTool("filmBorder")}
+        fun filmTools(){selectTool("filmStock")}
         fun tagged(tag:String)=all(controlsRoot).single{it.tag==tag}
         fun open():AlertDialog {
             idleUi();filmTools();tagged("imprint-settings-button").performClick();idleUi()

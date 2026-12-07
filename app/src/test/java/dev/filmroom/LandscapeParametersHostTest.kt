@@ -43,7 +43,7 @@ class LandscapeParametersHostTest {
         val vm=vm(a);await{(EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}.get(vm) as? Job)?.isCompleted==true}
         vm.localDetailEnabled=false;vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
         dev.filmroom.border.BorderCatalog.initialize(a.assets){vm.borderMemorySnapshot()}
-        vm.renderPreview={source,params,photo,_->stubPreviewWithBorder(source,params,photo)};vm.detailPreviewEdge={96}
+        vm.renderPreview={source,_,_,_->source.copy(Bitmap.Config.ARGB_8888,false)};vm.detailPreviewEdge={96}
         val source=Bitmap.createBitmap(96,72,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
         (EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(vm) as MutableStateFlow<EditorUiState>).value=EditorUiState(photo=PhotoSource(File(a.cacheDir,"landscape-controls-fixture"),"fixture.jpg","image/jpeg",640,480,0),original=source,rendered=if(render)null else source,parameters=EditorState())
         if(render){vm.parameters(EditorState());await{vm.state.value.canExport}}
@@ -52,11 +52,11 @@ class LandscapeParametersHostTest {
     @Test(timeout=60000) fun compositionFormatOptionsFollowStockCapabilityAndOnlyEditInsideDraft(){
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();fixture(a,true);val model=vm(a)
-            all(section(a,"filmBorder")).single{it.tag=="film-border-switch"}.performClick()
+            all(section(a,"filmStock")).single{it.tag=="film-border-switch"}.performClick()
             await{model.state.value.canExport};layout(a)
             fun formats()=all(section(a,"composition")).filter{(it.tag as? String)?.startsWith("composition-format:")==true}
             assertEquals(6,formats().size);assertTrue(formats().all{!it.isEnabled})
-            assertFalse(all(section(a,"filmBorder")).any{(it.tag as? String)?.startsWith("composition-format:")==true})
+            assertFalse(all(section(a,"filmStock")).any{(it.tag as? String)?.startsWith("composition-format:")==true})
             val before=model.state.value.parameters
             formats().last().performClick();assertEquals(before,model.state.value.parameters)
             all(section(a,"composition")).single{it.tag=="crop-adjust"}.performClick()
@@ -68,7 +68,7 @@ class LandscapeParametersHostTest {
             all(section(a,"composition")).single{it.tag=="crop-cancel"}.performClick()
             await{model.state.value.canExport};assertEquals(before,model.state.value.parameters);layout(a)
             // Same 135 geometry, different capability: the composition section must rebuild.
-            FilmPickerHost(a).apply{open();choose("kodak_ultramax_400")}
+            all(section(a,"filmStock")).single{it.tag=="kodak_ultramax_400"}.performClick()
             try {await{model.state.value.canExport && model.state.value.parameters.filmStock=="kodak_ultramax_400"}}
             catch(e:AssertionError){throw AssertionError("Stock change failed: stock=${model.state.value.parameters.filmStock}, updating=${model.state.value.updating}, error=${model.state.value.message}, renderedStock=${model.state.value.renderedParameters?.filmStock}",e)}
             layout(a)
@@ -76,7 +76,7 @@ class LandscapeParametersHostTest {
             assertFalse(formats().single().isEnabled)
             assertEquals(1,all(section(a,"composition")).count{it.tag=="composition-orientation-toggle"})
             assertEquals(0,all(section(a,"composition")).count{(it.tag as? String)?.startsWith("crop-mode:")==true})
-            FilmPickerHost(a).apply{open();choose(before.filmStock)}
+            all(section(a,"filmStock")).single{it.tag==before.filmStock}.performClick()
             await{model.state.value.canExport && model.state.value.parameters.filmStock==before.filmStock};layout(a)
             assertEquals(6,formats().size)
             assertFalse(all(root(a)).any{(it.tag as? String)?.startsWith("medium-format-evidence")==true})
@@ -85,13 +85,13 @@ class LandscapeParametersHostTest {
     @Test(timeout=60000) fun sectionsReplaceOnlyLandscapeToolTabsAndKeepCategoryScrollAndStableViews(){
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();fixture(a)
-            assertNotNull(section(a,"filmBorder"));assertNotNull(section(a,"composition"));assertNotNull(section(a,"filmFormatMm"))
+            assertNotNull(section(a,"filmStock"));assertNotNull(section(a,"composition"));assertNotNull(section(a,"filmFormatMm"))
             assertFalse(all(root(a)).any{it.tag=="strip:tools:film"})
             val categoryView=field(a,"categoryBar") as View;val vertical=scroll(a)
             assertTrue((categoryView.parent as View).bottom<=vertical.top)
-            val stock=section(a,"filmBorder").getChildAt(1)
+            val stock=section(a,"filmStock").getChildAt(1)
             vm(a).parameters(vm(a).state.value.parameters.copy(brightness=.2f));layout(a)
-            assertSame("Unrelated values never rebuild the border options",stock,section(a,"filmBorder").getChildAt(1))
+            assertSame("Unrelated values never rebuild film cards",stock,section(a,"filmStock").getChildAt(1))
             vertical.scrollTo(0,83);val filmY=vertical.scrollY;assertTrue(filmY>0)
             category(a,"adjust");assertTrue(all(scroll(a)).filterIsInstance<SeekBar>().size>3)
             scroll(a).scrollTo(0,170);val adjustY=scroll(a).scrollY;assertTrue(adjustY>0)
@@ -139,7 +139,7 @@ class LandscapeParametersHostTest {
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();fixture(a,true);val model=vm(a);val before=model.state.value.parameters
             (field(a,"compositionButton") as Button).performClick();await{model.state.value.compositionEditing};layout(a)
-            assertNotNull(section(a,"filmBorder"));assertNotNull(section(a,"filmFormatMm"))
+            assertNotNull(section(a,"filmStock"));assertNotNull(section(a,"filmFormatMm"))
             all(section(a,"composition")).single{it.tag=="crop-mode:SQUARE"}.performClick();layout(a)
             category(a,"adjust");await{!model.state.value.compositionEditing && model.state.value.canExport}
             assertEquals(CropMode.SQUARE,model.state.value.parameters.crop.mode)
@@ -149,7 +149,7 @@ class LandscapeParametersHostTest {
             all(section(a,"composition")).single{it.tag=="crop-mode:RATIO_16_9"}.performClick();layout(a)
             a.onBackPressedDispatcher.onBackPressed();await{!model.state.value.compositionEditing};layout(a)
             assertEquals(before.crop,model.state.value.parameters.crop)
-            assertNotNull(section(a,"composition"));assertNotNull(section(a,"filmBorder"))
+            assertNotNull(section(a,"composition"));assertNotNull(section(a,"filmStock"))
         }
     }
     @Test(timeout=60000) fun compositionOffersDisabledModesThenExplicitAdjustCancelConfirmAndKeepsScroll(){
@@ -222,7 +222,7 @@ class LandscapeParametersHostTest {
                 val a=c.get();fixture(a,true);layout(a,w,h)
                 val viewport=scroll(a);assertTrue(viewport.height>0);assertTrue(viewport.getChildAt(0).height>viewport.height)
                 assertNull("No large-font modal replaces landscape sections",field(a,"expandedTools"))
-                for(id in listOf("filmBorder","composition","filmFormatMm"))assertTrue(section(a,id).width<=viewport.width)
+                for(id in listOf("filmStock","composition","filmFormatMm"))assertTrue(section(a,id).width<=viewport.width)
                 val out=File("build/landscape-parameter-renders").apply{mkdirs()}
                 fun capture(suffix:String){
                     val image=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);root(a).draw(Canvas(image));File(out,"$language-${w}x$h-font$font-$suffix.png").outputStream().use{image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()

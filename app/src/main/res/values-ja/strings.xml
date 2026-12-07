@@ -816,10 +816,4 @@
     <string name="tool_profile_corrections_help">埋め込みまたは一致するレンズプロファイルの歪曲・周辺減光・色収差補正を適用します</string>
     <string name="profile_corrections_on">有効</string>
     <string name="profile_corrections_raw_only">RAW / DNG 元画像にのみ適用されます。現在の写真にはレンズプロファイル補正は不要です。</string>
-    <string name="film_picker_title">フィルムを選択</string>
-    <string name="film_picker_back">編集に戻る</string>
-    <string name="film_picker_current">現在のフィルム：%1$s</string>
-    <string name="film_picker_negative">カラーネガ</string>
-    <string name="film_border_title">フィルム枠</string>
-    <string name="film_border_help">フィルム枠、白いパーフォレーション、日付の写し込みを設定します。</string>
 </resources>

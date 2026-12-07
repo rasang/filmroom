@@ -87,7 +87,7 @@ class NegativeWhiteHolesAvailabilityHostTest {
                 }
                 assertTrue((operation.get(vm) as? Job)?.isCompleted!=false);vm.localDetailEnabled=false
                 @Suppress("UNCHECKED_CAST") val flow=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(vm) as MutableStateFlow<EditorUiState>
-                for((field,value) in listOf("group" to "film","selected" to "filmBorder"))MainActivity::class.java.getDeclaredField(field).apply{isAccessible=true}.set(a,value)
+                for((field,value) in listOf("group" to "film","selected" to "filmStock"))MainActivity::class.java.getDeclaredField(field).apply{isAccessible=true}.set(a,value)
                 val tools=MainActivity::class.java.getDeclaredField("tools").apply{isAccessible=true}.get(a) as ViewGroup
                 val bitmap=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888)
                 val photo=PhotoSource(File(app.cacheDir,"holes-ui.png"),"fixture","image/png",96,64,1)

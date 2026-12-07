@@ -44,10 +44,10 @@ class PhotoPreviewClearanceHostTest {
                     layout(root,width,height)
                     val photo=field(activity,"photo") as PhotoView
                     val compare=field(activity,"compare") as Button
-                    val film=field(activity,"filmPickerButton") as View
+                    val info=field(activity,"infoButton") as Button
                     assertTrue(photo.height>0)
                     assertTrue(photo.bottom+4<=compare.top)
-                    assertTrue(photo.bottom+4<=(film.parent as View).top)
+                    assertTrue(photo.bottom+4<=info.top)
                     assertEquals(48,compare.width);assertEquals(48,compare.height)
                     val originalIcon=compare.compoundDrawables.filterNotNull().single()
                     val normalBounds=Rect(photo.left,photo.top,photo.right,photo.bottom)
@@ -69,7 +69,7 @@ class PhotoPreviewClearanceHostTest {
                     down.recycle();cancel.recycle();shadowOf(Looper.getMainLooper()).idle()
                     assertFalse(compare.isSelected)
                     // Loading visibility does not shrink the safety band or move the zoom anchor.
-                    compare.visibility=View.GONE;film.visibility=View.GONE;layout(root,width,height)
+                    compare.visibility=View.GONE;info.visibility=View.GONE;layout(root,width,height)
                     assertEquals(normalBounds,Rect(photo.left,photo.top,photo.right,photo.bottom))
                     assertArrayEquals(zoom,photo.transform(),.001f)
                 }

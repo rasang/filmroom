@@ -75,7 +75,7 @@ class LocaleLayoutHostTest {
                 @Suppress("UNCHECKED_CAST") val flow=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(model) as kotlinx.coroutines.flow.MutableStateFlow<EditorUiState>
                 flow.value=state
                 model.parameters(p);await{flow.value.canExport}
-                MainActivity::class.java.getDeclaredField("selected").apply{isAccessible=true}.set(a,"filmBorder")
+                MainActivity::class.java.getDeclaredField("selected").apply{isAccessible=true}.set(a,"filmStock")
                 MainActivity::class.java.getDeclaredMethod("bind",EditorUiState::class.java).apply{isAccessible=true}.invoke(a,flow.value)
                 MainActivity::class.java.getDeclaredMethod("buildTools").apply{isAccessible=true}.invoke(a)
                 capture(a,tag,"main",w,h)

@@ -46,6 +46,20 @@ class CompositionToolbarActivityHostTest {
     private fun idle()=shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10))
     private fun await(done:()->Boolean){repeat(1500){idle();if(done())return;Thread.sleep(5)};error("Toolbar Activity timeout")}
 
+    /** Identity scientific stub with the current pre-imaging delivery contract.
+     * Real snapshot/catalog/compositor remain active; no native film-colour claim. */
+    private suspend fun toolbarPreview(source:Bitmap,params:EditorState,photo:PhotoSource?):Bitmap {
+        if(!params.preImagingBorder)return source.copy(Bitmap.Config.ARGB_8888,false)
+        val original=checkNotNull(photo)
+        val presentation=checkNotNull(kotlinx.coroutines.currentCoroutineContext()[dev.filmroom.engine.PreviewPresentationContext])
+        return dev.filmroom.border.BorderPreview.owned {
+            val border=dev.filmroom.border.PreImagingInput.snapshot(params,source.width,source.height,
+                original.originalWidth,original.originalHeight)
+            val raster=BorderCatalog.resolve(border)
+            dev.filmroom.border.BorderPreview.compose(source,border,raster).also{presentation.border=border}
+        }
+    }
+
     @Test fun straightenWheelRotatesLiveResetsCancelsAndCommitsAsOneUndo(){
         val app=RuntimeEnvironment.getApplication();app.getSharedPreferences("local-session",0).edit().clear().commit()
         val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
@@ -115,7 +129,7 @@ class CompositionToolbarActivityHostTest {
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             root.measure(View.MeasureSpec.makeMeasureSpec(400,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.EXACTLY));root.layout(0,0,400,800)
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,params,photo,_->stubPreviewWithBorder(source,params,photo)};vm.detailPreviewEdge={96}
+            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
             val original=Bitmap.createBitmap(96,72,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val initial=original.copy(Bitmap.Config.ARGB_8888,false);val params=EditorState()
             state.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"toolbar-source"),"fixture.jpg","image/jpeg",640,480,0),original=original,rendered=initial,parameters=params,renderedParameters=params)
@@ -171,10 +185,9 @@ class CompositionToolbarActivityHostTest {
             assertEquals(previousPaper,state.value.parameters.paperStock)
             await{state.value.canExport}
             category("film")
-            val stock=listOf("kodak_portra_160","kodak_portra_400").first{it!=state.value.parameters.filmStock}
+            val stock=all(tools).filterIsInstance<Button>().first{it.tag is String && (it.tag as String).startsWith("kodak_") && it.tag!=state.value.parameters.filmStock}
             action.performClick();await{state.value.compositionEditing};vm.composition(third.copy(centerX=.52),true);idle();confirm();val fourth=state.value.parameters.composition
-            FilmPickerHost(a).apply{open();choose(stock)}
-            assertEquals(stock,state.value.parameters.filmStock);assertEquals(fourth,state.value.parameters.composition)
+            stock.performClick();await{state.value.parameters.filmStock==stock.tag};assertEquals(stock.tag,state.value.parameters.filmStock);assertEquals(fourth,state.value.parameters.composition)
             await{state.value.canExport}
             toggle().performClick();await{!state.value.parameters.filmBorder && !state.value.compositionEditing && action.visibility==View.VISIBLE}
             assertEquals(fourth,state.value.parameters.composition)
@@ -204,7 +217,7 @@ class CompositionToolbarActivityHostTest {
             await{(operation.get(vm) as? Job)?.isCompleted==true}
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             vm.localDetailEnabled=false;(field(a,"photo") as PhotoView).disableDetail()
-            vm.renderPreview={source,params,photo,_->stubPreviewWithBorder(source,params,photo)};vm.detailPreviewEdge={96}
+            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
             val source=Bitmap.createBitmap(96,72,Bitmap.Config.ARGB_8888).apply{
                 val canvas=Canvas(this);canvas.drawColor(Color.rgb(132,181,204))
                 val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{color=Color.rgb(242,202,115)};canvas.drawCircle(73f,16f,7f,paint)
@@ -368,7 +381,7 @@ class CompositionToolbarActivityHostTest {
                 all(field(a,"categoryBar") as View).single{it.tag=="film"}.performClick();idle()
                 val action=field(a,"compositionButton") as Button
                 assertTrue(action.isShown);action.performClick();await{state.value.compositionEditing}
-                assertTrue(all(field(a,"tools") as View).any{it.tag=="filmBorder"})
+                assertTrue(all(field(a,"tools") as View).any{it.tag=="filmStock"})
                 assertTrue(all(field(a,"categoryBar") as View).any{it.tag=="adjust"})
                 assertTrue(action.isSelected)
             }
@@ -387,7 +400,7 @@ class CompositionToolbarActivityHostTest {
             enter();vm.chooseCompositionMode(CropMode.FREE);idle()
             a.onBackPressedDispatcher.onBackPressed();await{!state.value.compositionEditing && state.value.canExport}
             assertEquals("Back discards instead of committing",baseline,state.value.parameters)
-            assertTrue(all(field(a,"tools") as View).any{it.tag=="filmBorder"})
+            assertTrue(all(field(a,"tools") as View).any{it.tag=="filmStock"})
         }finally{controller.pause().stop().destroy()}
     }
 
@@ -452,7 +465,7 @@ class CompositionToolbarActivityHostTest {
                 }
                 assertNotNull("Normal categories remain available",(field(a,"categoryBar") as View).let{(it.parent as View).background})
                 if(w>h){
-                    assertTrue(all(tools).any{it.tag=="parameter-section:filmBorder"})
+                    assertTrue(all(tools).any{it.tag=="parameter-section:filmStock"})
                     val cropSection=all(tools).single{it.tag=="parameter-section:composition"}
                     assertTrue("No secondary tab strip remains in landscape",all(tools).none{it.tag=="strip:tools:film"})
                     val vertical=tools.parent as android.widget.ScrollView
@@ -462,7 +475,7 @@ class CompositionToolbarActivityHostTest {
                     assertTrue("Crop confirm reachable by vertical scrolling",confirm.getGlobalVisibleRect(visible))
                     assertEquals("Crop confirm must not be vertically clipped",confirm.height,visible.height())
                 }else{
-                assertTrue(all(tools).any{it.tag=="filmBorder"});assertTrue(all(tools).any{it.tag=="composition"})
+                assertTrue(all(tools).any{it.tag=="filmStock"});assertTrue(all(tools).any{it.tag=="composition"})
                 val toolStrip=(field(a,"compositionButton") as Button).parent as ViewGroup
                 val selectedTools=(0 until toolStrip.childCount).map{toolStrip.getChildAt(it)}.filter{it.isSelected}
                 assertEquals("Exactly one active tool while composing",listOf("composition"),selectedTools.map{it.tag})
