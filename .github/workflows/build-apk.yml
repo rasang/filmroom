@@ -2,7 +2,7 @@ name: Build Filmroom APK
 
 on:
   push:
-    branches: [ "main", "dev", "feat/fotufilm-vulkan" ]
+    branches: [ "main", "dev" ]
     paths-ignore:
       - "docs/**"
       - "*.md"
@@ -12,7 +12,7 @@ on:
 jobs:
   build:
     name: Build ARM64 Signed APK
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -20,14 +20,6 @@ jobs:
 
       - name: Install CMake, Ninja and Cryptography
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build python3-cryptography
-
-      - name: Install LLVM 21 for Fotufilm
-        run: |
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/filmroom-llvm.asc
-          sudo install -m 644 /tmp/filmroom-llvm.asc /usr/share/keyrings/filmroom-llvm.asc
-          echo "deb [signed-by=/usr/share/keyrings/filmroom-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/filmroom-llvm.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y llvm-21-dev clang-21 libclang-21-dev lld-21 liblld-21-dev libvulkan-dev libffi-dev libedit-dev libxml2-dev libzstd-dev libz3-dev
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -77,15 +69,6 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.94.0"
         run: bash codecs/build-android.sh arm64-v8a
 
-      - name: Cache the patched Halide compiler
-        uses: actions/cache@v4
-        with:
-          path: build/fotufilm/halide-install
-          key: ${{ runner.os }}-24.04-fotufilm-halide-${{ hashFiles('native/fotufilm/build-android.sh', 'native/fotufilm/wgpu-codegen.patch') }}
-
-      - name: Build Fotufilm WGSL and stage matching calibrations
-        run: bash native/fotufilm/build-android.sh
-
       - name: Copy ARM64 JNI libraries into app/src/main/jniLibs
         run: |
           mkdir -p "app/src/main/jniLibs/arm64-v8a"
@@ -109,8 +92,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build ARM64 Release APK
-        env:
-          FILMROOM_MAVEN_CENTRAL_URL: https://maven-central.storage-download.googleapis.com/maven2
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease -PfilmroomAbi=arm64-v8a --no-daemon --max-workers=2
@@ -163,15 +144,6 @@ jobs:
 
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs filmroom-arm64-signed.apk | grep -qi "1cf7b23f5c954a781ef1260634fb8b4df3e84a59bae486dc5b357bd5fabaf37a"
           python3 tools/effect-audio/verify-package.py filmroom-arm64-signed.apk
-          python3 - << 'PYEOF'
-          import zipfile
-          with zipfile.ZipFile("filmroom-arm64-signed.apk") as apk:
-              names = set(apk.namelist())
-              assert "lib/arm64-v8a/libfilmroom_fotufilm.so" in names
-              assert "assets/fotufilm/catalog.json" in names
-              assert "assets/fotufilm/cfg/portra400/screen/config.f32" in names
-              assert not any(name.startswith("lib/") and "libswift" in name.lower() for name in names)
-          PYEOF
           ls -lh filmroom-arm64-signed.apk
 
       - name: Upload Signed ARM64 APK

@@ -80,7 +80,7 @@ class PreviewHistogramActivityHostTest {
                     val photoRect = bounds(photo, root)
                     assertEquals(100, histogram.width); assertEquals(44, histogram.height)
                     assertTrue(photoRect.contains(rect)); assertEquals(photoRect.left + 12, rect.left)
-                    for (name in listOf("detailLoading", "compare", "editorEngineButton", "recipeButton"))
+                    for (name in listOf("detailLoading", "compare", "infoButton", "recipeButton"))
                         assertFalse("Overlaps $name", Rect.intersects(rect, bounds(field(activity, name) as View, root)))
                     val touch = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 20f, 20f, 0)
                     assertFalse(histogram.dispatchTouchEvent(touch)); touch.recycle()

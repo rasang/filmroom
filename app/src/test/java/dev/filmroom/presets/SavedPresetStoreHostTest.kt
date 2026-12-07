@@ -3,8 +3,6 @@ package dev.filmroom.presets
 import android.app.Application
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.imprint.ImprintSettings
-import dev.filmroom.fotufilm.EditorEngine
-import dev.filmroom.fotufilm.FotuSettings
 import dev.filmroom.model.CompositionTransform
 import dev.filmroom.model.CropMode
 import dev.filmroom.model.CropSettings
@@ -168,13 +166,12 @@ class SavedPresetStoreHostTest {
     )
 
     @Test fun allNonDefaultFieldsAndNestedPresentationRoundTripExactly() {
-        val input = fullState().copy(editorEngine = EditorEngine.FOTUFILM,
-            fotufilm = FotuSettings.DEFAULT.selectMedium("vision-2383").setting(FotuSettings.sliderById.getValue("ev"),1f))
+        val input = fullState()
         val defaults = EditorState()
         val fields = EditorState::class.java.declaredFields.filter {
             !Modifier.isStatic(it.modifiers) && !it.isSynthetic
         }
-        assertEquals("Update this fixture when the editor parameters change", 93, fields.size)
+        assertEquals("Update this fixture when the editor parameters change", 91, fields.size)
         fields.forEach { field ->
             field.isAccessible = true
             assertNotEquals("Fixture must exercise ${field.name}", field.get(defaults), field.get(input))

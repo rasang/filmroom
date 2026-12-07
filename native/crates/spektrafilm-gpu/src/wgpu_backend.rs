@@ -334,9 +334,6 @@ pub struct WgpuBackend {
     execution: std::sync::Mutex<()>,
 }
 
-#[cfg(feature = "wgpu-backend")]
-pub mod fotufilm;
-
 /// A submitted command owns its uncertainty until all mappings complete.
 /// Unwinding after submit/map setup cannot silently authorize a CPU overlap.
 #[cfg(feature = "wgpu-backend")]

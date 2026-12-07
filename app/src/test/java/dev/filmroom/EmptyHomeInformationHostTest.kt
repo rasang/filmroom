@@ -1,5 +1,6 @@
 package dev.filmroom
 
+import android.app.AlertDialog
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Looper
@@ -17,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.*
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowAlertDialog
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -25,7 +27,7 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],qualifiers="w360dp-h780dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class EmptyHomeEngineToggleHostTest {
+class EmptyHomeInformationHostTest {
     @Before fun prepare(){
         resetAndroidViewModelFactoryForHostTest()
         val app=RuntimeEnvironment.getApplication()
@@ -33,27 +35,27 @@ class EmptyHomeEngineToggleHostTest {
         L10n.choose(app,"zh")
     }
     private fun views(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{views(v.getChildAt(it))}else emptyList())
-    private fun engineButton(a:MainActivity)=MainActivity::class.java.getDeclaredField("editorEngineButton").apply{isAccessible=true}.get(a) as Button
+    private fun info(a:MainActivity)=MainActivity::class.java.getDeclaredField("infoButton").apply{isAccessible=true}.get(a) as Button
     private fun await(condition:()->Boolean){
         val deadline=System.nanoTime()+10_000_000_000L
         do{Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16));if(condition())return;Thread.sleep(5)}while(System.nanoTime()<deadline)
         fail("Timed out waiting for editor state")
     }
     private fun operationDone(vm:EditorViewModel)= (EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}.get(vm) as? Job)?.isCompleted==true
-    @Test(timeout=30000) fun emptyHomeHasNoAccountFootnoteOrEngineToggleAcrossLanguages(){
+    @Test(timeout=30000) fun emptyHomeHasNoAccountFootnoteOrInactiveInformationAcrossLanguages(){
         try{for(tag in L10n.supported){
             L10n.choose(RuntimeEnvironment.getApplication(),tag)
             Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
                 val vm=ViewModelProvider(c.get())[EditorViewModel::class.java]
                 await{vm.state.value.startupReady && operationDone(vm)}
                 assertNull(vm.state.value.photo)
-                assertEquals(View.GONE,engineButton(c.get()).visibility)
+                assertEquals(View.GONE,info(c.get()).visibility)
                 assertEquals(View.GONE,(MainActivity::class.java.getDeclaredField("compare").apply{isAccessible=true}.get(c.get()) as View).visibility)
                 assertFalse(views(c.get().window.decorView).filterIsInstance<TextView>().any{it.text.toString()==L10n.text(R.string.text_ee2241639ab0)})
             }
         }}finally{L10n.choose(RuntimeEnvironment.getApplication(),"zh")}
     }
-    @Test(timeout=30000) fun rawAndHeicUseTheSameEngineEntry(){
+    @Test(timeout=30000) fun rawAndHeicCompatibilityNotesKeepTheirInformationEntry(){
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();val vm=ViewModelProvider(a)[EditorViewModel::class.java]
             await{vm.state.value.startupReady && operationDone(vm)}
@@ -63,15 +65,17 @@ class EmptyHomeEngineToggleHostTest {
                 val warning="Compatibility note fixture: $mime"
                 val source=dev.filmroom.io.PhotoSource(File(a.cacheDir,"information-note"),"fixture",mime,32,24,100,developmentWarning=warning)
                 state.value=EditorUiState(photo=source)
-                await{engineButton(a).visibility==View.VISIBLE}
-                assertEquals("editor-engine-toggle",engineButton(a).tag)
-                assertEquals(L10n.text(R.string.fotu_switch_to_fotufilm),engineButton(a).contentDescription)
+                await{info(a).visibility==View.VISIBLE}
+                info(a).performClick();val dialog=ShadowAlertDialog.getLatestAlertDialog()
+                assertTrue(dialog.isShowing)
+                assertTrue(views(dialog.window!!.decorView).filterIsInstance<TextView>().any{it.text.contains(warning)})
+                dialog.dismiss()
             }
             state.value=EditorUiState()
-            await{engineButton(a).visibility==View.GONE}
+            await{info(a).visibility==View.GONE}
         }
     }
-    @Test(timeout=30000) fun engineEntryRemainsAccessibleAfterCancelledReplacement(){
+    @Test(timeout=30000) fun importedPhotoInformationRemainsAccessibleAfterCancelledReplacement(){
         val app=RuntimeEnvironment.getApplication()
         org.robolectric.shadows.ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000)
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
@@ -86,8 +90,12 @@ class EmptyHomeEngineToggleHostTest {
             vm.importPhoto(uri);await{operationDone(vm) && vm.state.value.busy==null && !vm.state.value.updating}
             val source=checkNotNull(vm.state.value.photo){"Import failed: ${vm.state.value.message}"}
             assertArrayEquals(input.readBytes(),source.localFile.readBytes())
-            await{engineButton(a).visibility==View.VISIBLE}
-            assertEquals(L10n.text(R.string.fotu_switch_to_fotufilm),engineButton(a).contentDescription)
+            await{info(a).visibility==View.VISIBLE}
+            assertTrue(info(a).performClick())
+            var dialog=ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(dialog.isShowing)
+            assertTrue(views(dialog.window!!.decorView).filterIsInstance<TextView>().any{it.text.contains(source.name) && it.text.contains("32 × 24")})
+            dialog.dismiss()
             val entered=CountDownLatch(1);val release=CountDownLatch(1)
             val blocked=Uri.parse("content://home-info/cancel")
             Shadows.shadowOf(app.contentResolver).registerInputStream(blocked,object:java.io.InputStream(){
@@ -98,8 +106,8 @@ class EmptyHomeEngineToggleHostTest {
                 vm.importPhoto(blocked);await{entered.count==0L}
                 vm.cancel();release.countDown();await{operationDone(vm) && vm.state.value.busy==null}
                 assertSame(source,vm.state.value.photo)
-                await{engineButton(a).visibility==View.VISIBLE}
-                assertEquals("editor-engine-toggle",engineButton(a).tag)
+                await{info(a).visibility==View.VISIBLE};info(a).performClick()
+                dialog=ShadowAlertDialog.getLatestAlertDialog();assertTrue(dialog.isShowing);dialog.dismiss()
             }finally{release.countDown();vm.cancel()}
         }
         // Clear the persisted session, then create a fresh Activity/VM: no stale information action.
@@ -107,7 +115,7 @@ class EmptyHomeEngineToggleHostTest {
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val vm=ViewModelProvider(c.get())[EditorViewModel::class.java]
             await{vm.state.value.startupReady && operationDone(vm)}
-            assertNull(vm.state.value.photo);assertEquals(View.GONE,engineButton(c.get()).visibility)
+            assertNull(vm.state.value.photo);assertEquals(View.GONE,info(c.get()).visibility)
         }
     }
 }

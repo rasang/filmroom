@@ -17,10 +17,6 @@ internal class SavedPresetStore(private val file: File) {
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "saved-presets.json"))
 
     data class Preset(val id: String, val name: String, val createdAt: Long, val snapshot: String) {
-        val editorEngine:dev.filmroom.fotufilm.EditorEngine get() = runCatching {
-            dev.filmroom.fotufilm.EditorEngine.read(JSONObject(snapshot).optString("editorEngine","filmroom"))
-        }.getOrDefault(dev.filmroom.fotufilm.EditorEngine.FILMROOM)
-
         // A newer parameter schema is kept verbatim, but is never partially applied by an old app.
         fun parameters(): EditorState {
             val json = JSONObject(snapshot)

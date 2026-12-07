@@ -14,8 +14,6 @@ enum class NativeEngineStage(val id:String) {
     VALIDATE_REQUEST("validate_request"), ACQUIRE_HANDLE("acquire_handle"),
     VALIDATE_PATHS_AND_EXPORT("validate_paths_and_export"), VALIDATE_BUFFERS("validate_buffers"),
     RENDER_PIPELINE("render_pipeline"), SCIENTIFIC_PIPELINE("scientific_pipeline"), COMMIT_OUTPUT("commit_output"),
-    FOTUFILM_VULKAN("fotufilm_vulkan"),
-    FOTUFILM_WGPU("fotufilm_wgpu"),
     SETUP("setup"), AUTO_EXPOSURE("auto_exposure"), HIGHLIGHT_BOOST("highlight_boost"),
     CAMERA_BLUR("camera_blur"), SCAN_BLUR("scan_blur"), SCAN_GLARE("scan_glare"),
     GRAIN_MICROSTRUCTURE("grain_microstructure"), PRINT_DIFFUSION("print_diffusion"),
@@ -25,12 +23,4 @@ enum class NativeEngineStage(val id:String) {
     GRAIN_CLOUD("grain_cloud"), GRAIN_BLUR("grain_blur"), PRINTING_SCANNING("printing_scanning"),
     SCAN_SHARPEN("scan_sharpen"), COMPLETE("complete"), UNKNOWN("unknown");
     companion object { fun fromId(id:String)=entries.firstOrNull{it.id==id}?:UNKNOWN }
-}
-
-/** Mirrors VulkanOperation in filmroom_fotu.h. */
-enum class FotuVulkanOperation {
-    UNKNOWN, VALIDATE_FRAME, UPLOAD_TABLES, UPLOAD_SCENE, UPLOAD_CONFIGURATION,
-    UPLOAD_GRAIN, RUN_GRAPH, READBACK, CREATE_SHADER, CREATE_DESCRIPTORS,
-    CREATE_PIPELINE_LAYOUT, CREATE_COMPUTE_PIPELINE, MAP_MEMORY, BIND_MEMORY,
-    ALLOCATE_MEMORY, RECORD_COMMANDS, SUBMIT_COMMANDS, WAIT_FOR_QUEUE;
 }

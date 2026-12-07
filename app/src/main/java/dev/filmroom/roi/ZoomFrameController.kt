@@ -19,12 +19,9 @@ object ZoomFramePolicy {
     /** The engine returns a complete frame for pre-imaging, or a bare uncropped photo.
      * Post-imaging borders/crops/imprints are composed by the editor, not renderZoom;
      * they must keep their existing detail route until that composition is shared. */
-    fun supportsPresentation(parameters:EditorState):Boolean =
-        parameters.editorEngine==dev.filmroom.fotufilm.EditorEngine.FOTUFILM || parameters.preImagingBorder ||
+    fun supportsPresentation(parameters:EditorState):Boolean = parameters.preImagingBorder ||
         (!parameters.filmBorder && parameters.crop==dev.filmroom.model.CropSettings() && !parameters.imprint.enabled)
-    fun usesWholeFrame(parameters:EditorState):Boolean =
-        (parameters.useGpu || parameters.editorEngine==dev.filmroom.fotufilm.EditorEngine.FOTUFILM) &&
-            supportsPresentation(parameters)
+    fun usesWholeFrame(parameters:EditorState):Boolean = parameters.useGpu && supportsPresentation(parameters)
     const val FIRST_EDGE=2048
     const val MAX_EDGE=3072
     const val MIN_ZOOM=1.15

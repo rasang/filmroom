@@ -77,11 +77,6 @@ internal class PresetQrViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun home() { if (mutable.value.phase != "working") mutable.value = Screen() }
     private fun validateStocks(parameters: dev.filmroom.model.EditorState) {
-        if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
-            if (!dev.filmroom.fotufilm.FotuCatalog.supported(getApplication<Application>(),parameters.fotufilm))
-                throw PresetQrCodec.Failure(PresetQrCodec.Problem.INCOMPATIBLE)
-            return
-        }
         val rows = JSONObject(getApplication<Application>().assets.open("engine-data/profile_catalog.json").bufferedReader().use { it.readText() }).getJSONArray("profiles")
         if (!dev.filmroom.model.StockSelectionValidation.isSupported(parameters, rows))
             throw PresetQrCodec.Failure(PresetQrCodec.Problem.INCOMPATIBLE)

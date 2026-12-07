@@ -284,13 +284,6 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             updating=if(cancelledPresentationWork)false else s.updating)
 
     }
-    internal fun switchEditorEngine(engine: dev.filmroom.fotufilm.EditorEngine) {
-        val current = mutable.value
-        if (current.editable && !current.compositionEditing && current.parameters.editorEngine != engine) {
-            parameters(current.parameters.copy(editorEngine = engine))
-        }
-    }
-
     fun parameters(next: EditorState, commit: Boolean=true) {
         val inputStarted=android.os.SystemClock.elapsedRealtime()
         if(!mutable.value.editable) return
@@ -337,22 +330,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // parameters() can update undo history or persist the active session.
         if (!next.hasFilm && next.filmBorder)
             throw dev.filmroom.presets.SavedPresetStore.Failure(dev.filmroom.presets.SavedPresetStore.Problem.INCOMPATIBLE)
-        val edited = when (next.editorEngine) {
-            dev.filmroom.fotufilm.EditorEngine.FILMROOM ->
-                next.copy(fotufilm=current.parameters.fotufilm)
-            dev.filmroom.fotufilm.EditorEngine.FOTUFILM ->
-                current.parameters.copy(editorEngine=next.editorEngine,fotufilm=next.fotufilm,
-                    crop=next.crop,composition=next.composition,filmBorder=next.filmBorder,
-                    filmBorderStage=next.filmBorderStage,mediumFormat=next.mediumFormat,
-                    mediumPortrait=next.mediumPortrait,negativeWhiteHoles=next.negativeWhiteHoles,
-                    imprint=next.imprint,outputColorSpace=next.outputColorSpace)
-        }
-        parameters(edited,true)
+        parameters(next,true)
         return true
     }
     private fun processingPreset(parameters:EditorState):EditorState {
-        if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM)
-            return parameters.copy(fotufilm=parameters.fotufilm.reset())
         if(!parameters.hasFilm) return parameters.processingDefaults(parameters.paperStock,parameters.outputRoute)
         val profiles=org.json.JSONObject(getApplication<Application>().assets.open("engine-data/profile_catalog.json").bufferedReader().use{it.readText()}).getJSONArray("profiles")
         val profile=(0 until profiles.length()).map{profiles.getJSONObject(it)}.firstOrNull{it.getString("id")==parameters.filmStock}

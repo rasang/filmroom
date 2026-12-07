@@ -171,9 +171,11 @@ class LocalDetailActivityHostTest {
             assertEquals(android.view.View.INVISIBLE,spinner.visibility)
             assertEquals(1,org.robolectric.shadows.ShadowToast.shownToastCount())
             assertFalse(org.robolectric.shadows.ShadowToast.getTextOfLatestToast().contains("private-user"))
-            val engine=MainActivity::class.java.getDeclaredField("editorEngineButton").apply{isAccessible=true}.get(controller.get()) as android.widget.Button
-            assertEquals("editor-engine-toggle",engine.tag)
-            assertFalse(engine.contentDescription.toString().contains("private-photo"))
+            val info=MainActivity::class.java.getDeclaredField("infoButton").apply{isAccessible=true}.get(controller.get()) as android.widget.Button
+            info.performClick()
+            val dialog=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            val message=dialog.findViewById<android.widget.TextView>(android.R.id.message).text.toString()
+            assertTrue(message.contains("引擎不可用"));assertFalse(message.contains("private-photo"));dialog.dismiss()
             repeat(20){view.pan(1.0,0.0)};shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));assertEquals(1,attempted);assertEquals(1,org.robolectric.shadows.ShadowToast.shownToastCount())
             vm.compare();await{view.bitmap===original};vm.compare();await{view.bitmap===vm.state.value.rendered}
             assertEquals(768,view.bitmap!!.width);assertTrue(vm.state.value.canExport)

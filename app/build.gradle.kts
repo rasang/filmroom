@@ -28,7 +28,7 @@ android {
         // Android extracts JNI libraries on install; ELF remains 16 KiB aligned.
         dex.useLegacyPackaging = true
         jniLibs.useLegacyPackaging = true
-        jniLibs.keepDebugSymbols += setOf("**/libfilm_engine.so", "**/libfilm_codecs.so", "**/libfilmroom_fotufilm.so")
+        jniLibs.keepDebugSymbols += setOf("**/libfilm_engine.so", "**/libfilm_codecs.so")
     }
     testOptions { unitTests.isReturnDefaultValues = true; unitTests.isIncludeAndroidResources = true }
 }
@@ -51,8 +51,7 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     providers.gradleProperty("filmroomHighresFixtures").orNull?.let { systemProperty("filmroom.highres.fixtures", it) }
-    systemProperty("robolectric.dependency.repo.url",
-        providers.environmentVariable("FILMROOM_MAVEN_CENTRAL_URL").orElse("https://repo.maven.apache.org/maven2").get())
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
     listOf("http.proxyHost","http.proxyPort","https.proxyHost","https.proxyPort","http.nonProxyHosts").forEach { key -> System.getProperty(key)?.let { systemProperty(key,it) } }
     jvmArgs("--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED", "--add-opens=java.base/java.net=ALL-UNNAMED", "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED")
 }
@@ -86,7 +85,6 @@ val packedAssets = layout.buildDirectory.dir("generated/packedAssets")
 val preparePackedEngineAssets by tasks.registering(Sync::class) {
     dependsOn(verifyEffectAudioAssets)
     from("src/main/assets")
-    from(layout.buildDirectory.dir("generated/fotufilmAssets")) { exclude(".complete") }
     exclude("engine-data/luts/spectral_upsampling/irradiance_xy_tc.npy")
     into(packedAssets)
     inputs.file("src/main/assets/engine-data/luts/spectral_upsampling/irradiance_xy_tc.npy")

@@ -1,8 +1,6 @@
 package dev.filmroom.presets
 
 import dev.filmroom.model.EditorState
-import dev.filmroom.fotufilm.EditorEngine
-import dev.filmroom.fotufilm.FotuSettings
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -17,7 +15,6 @@ internal object PresetQrCodec {
     // V1 remains readable byte-for-byte. V2 changes transport compression, not parameter semantics.
     const val PREFIX = "FILMROOM:1:"
     const val COMPACT_PREFIX = "FILMROOM:2:"
-    private const val FOTUFILM_PREFIX = "FILMROOM:3:"
     const val MAX_TEXT = 2200 // Legacy input limit is unchanged.
     const val MAX_SHARE_TEXT = 1800 // Alphanumeric H fits a single QR (version 40 capacity: 1852).
     const val MAX_JSON_BYTES = 32 * 1024
@@ -28,23 +25,12 @@ internal object PresetQrCodec {
     fun encode(name: String, parameters: EditorState): String {
         val clean = SavedPresetStore.cleanName(name)
         require(Charsets.UTF_8.newEncoder().canEncode(clean))
-        val filmroom = parameters.copy(editorEngine = EditorEngine.FILMROOM, fotufilm = FotuSettings.DEFAULT)
-        val snapshot = JSONObject(SavedPresetStore.snapshot(filmroom))
+        val snapshot = JSONObject(SavedPresetStore.snapshot(parameters))
         val checked = PresetQrParameters.read(snapshot)
-        if (checked != filmroom) throw Failure(Problem.INCOMPATIBLE)
-        if (parameters.editorEngine == EditorEngine.FOTUFILM) {
-            val envelope = JSONObject().put("name", clean).put("presentation", snapshot)
-                .put("fotufilm", parameters.fotufilm.json())
-            return compact(FOTUFILM_PREFIX, envelope.toString().toByteArray(Charsets.UTF_8))
-        }
+        if (checked != parameters) throw Failure(Problem.INCOMPATIBLE)
         val bytes = PresetQrBinary.encode(clean, snapshot)
-        // Check the frozen Filmroom format remains a lossless round trip.
-        if (PresetQrParameters.read(PresetQrBinary.decode(bytes).second, frozenNulls = true) != filmroom)
-            throw Failure(Problem.INCOMPATIBLE)
-        return compact(COMPACT_PREFIX,bytes)
-    }
-
-    private fun compact(prefix:String,bytes:ByteArray):String {
+        // Verify the frozen schema cannot silently drop a field or round a parameter.
+        if (PresetQrParameters.read(PresetQrBinary.decode(bytes).second, frozenNulls = true) != parameters) throw Failure(Problem.INCOMPATIBLE)
         val compressor = Deflater(9, true)
         val compressed = ByteArrayOutputStream()
         try {
@@ -55,20 +41,19 @@ internal object PresetQrCodec {
         val packed = compressed.toByteArray()
         val data = MessageDigest.getInstance("SHA-256").digest(bytes) +
             if (packed.size < bytes.size) byteArrayOf(1) + packed else byteArrayOf(0) + bytes
-        val text = prefix + PresetBase45.encode(data)
+        val text = COMPACT_PREFIX + PresetBase45.encode(data)
         if (text.length > MAX_SHARE_TEXT) throw Failure(Problem.TOO_LARGE)
         return text
     }
 
     fun decode(text: String): Draft = guarded {
         if (text.length > MAX_TEXT) throw Failure(Problem.TOO_LARGE)
-        val fotufilm = text.startsWith(FOTUFILM_PREFIX)
         val compact = when {
-            fotufilm || text.startsWith(COMPACT_PREFIX) -> true
+            text.startsWith(COMPACT_PREFIX) -> true
             text.startsWith(PREFIX) -> false
             else -> throw Failure(if (text.startsWith("FILMROOM:")) Problem.INCOMPATIBLE else Problem.INVALID)
         }
-        val prefix = if (fotufilm) FOTUFILM_PREFIX else if (compact) COMPACT_PREFIX else PREFIX
+        val prefix = if (compact) COMPACT_PREFIX else PREFIX
         // Base45 includes spaces. Do not trim or normalize valid encoded data.
         val body = text.substring(prefix.length)
         val data = if (compact) PresetBase45.decode(body) else {
@@ -86,29 +71,19 @@ internal object PresetQrCodec {
                 else -> throw Failure(Problem.INCOMPATIBLE)
             }
             require(MessageDigest.isEqual(data.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(bytes)))
-            if (fotufilm) {
-                val root = StrictPresetJson(readUtf8(bytes)).read()
-                require(root.keys().asSequence().toSet() == setOf("name","presentation","fotufilm"))
-                val presentation = PresetQrParameters.read(root.getJSONObject("presentation"), frozenNulls = true)
-                val settings = FotuSettings.read(root.getJSONObject("fotufilm"))
-                return@guarded Draft(SavedPresetStore.cleanName(root.get("name") as String),
-                    presentation.copy(editorEngine = EditorEngine.FOTUFILM, fotufilm = settings))
-            }
             val (name, snapshot) = PresetQrBinary.decode(bytes)
             return@guarded Draft(SavedPresetStore.cleanName(name), PresetQrParameters.read(snapshot, frozenNulls = true))
         }
         val bytes = inflate(data, 32, raw = false)
         require(MessageDigest.isEqual(data.copyOfRange(0, 32), MessageDigest.getInstance("SHA-256").digest(bytes)))
-        val root = StrictPresetJson(readUtf8(bytes)).read()
+        val json = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
+        val root = StrictPresetJson(json).read()
         if (root.opt("version") != 1) throw Failure(Problem.INCOMPATIBLE)
         require(root.keys().asSequence().toSet() == setOf("version", "name", "parameters"))
         require(root.get("name") is String && root.get("parameters") is JSONObject)
         Draft(SavedPresetStore.cleanName(root.getString("name")), PresetQrParameters.read(root.getJSONObject("parameters")))
     }
-
-    private fun readUtf8(bytes:ByteArray):String =
-        Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
 
     private fun inflate(data: ByteArray, offset: Int, raw: Boolean): ByteArray {
         val inflater = Inflater(raw)

@@ -48,15 +48,7 @@ object NativeFilmBridge {
 }
 
 enum class EngineFailure { GPU_COMPLETION_UNCERTAIN, UNAVAILABLE, CANCELLED, IMAGE_SIZE, BUDGET, PROFILE, PARAMETERS, STORAGE, INCOMPLETE, PATH, INTERNAL }
-class EngineException(
-    val failure: EngineFailure,
-    val nativeEngineCode: NativeEngineCode? = null,
-    val nativeEngineStage: NativeEngineStage? = null,
-    val fotuVulkanError: Int? = null,
-    val fotuVulkanOperation: FotuVulkanOperation? = null,
-    val fotuVkResult: Int? = null,
-    val fotuVulkanKernelId: Int? = null,
-) : java.io.IOException(engineFailureMessage(failure).render()) {
+class EngineException(val failure:EngineFailure, val nativeEngineCode:NativeEngineCode?=null, val nativeEngineStage:NativeEngineStage?=null):java.io.IOException(engineFailureMessage(failure).render()) {
     val uiMessage get()=engineFailureMessage(failure)
 }
 private fun engineFailureMessage(failure:EngineFailure):dev.filmroom.i18n.UiMessage=when(failure){
@@ -76,12 +68,10 @@ private fun engineFailureMessage(failure:EngineFailure):dev.filmroom.i18n.UiMess
 internal data class EncodedReuseIdentity(val identity:String,val receipt:String)
 
 class FilmEngine(private val context: Context) {
-    private val fotufilm = dev.filmroom.fotufilm.FotuEngine(context)
     @Volatile private var completedEncodedReuse:EncodedReuseIdentity?=null
     internal fun completedEncodedReuseIdentity()=completedEncodedReuse
     /** Optional read-only probe. An old/fake ABI, unavailable memory or quarantined GPU is a miss. */
     internal suspend fun encodedReuseIdentity(width:Int,height:Int,parameters:EditorState):String? {
-        if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) return null
         // A warm export can bypass planExport/exportSpool, so its optional probe
         // must also preempt speculative front work before waiting for the handle.
         cancelPrewarm()
@@ -122,7 +112,7 @@ class FilmEngine(private val context: Context) {
         val token=prewarmGeneration.incrementAndGet()
         if(handle!=0L && prewarmOwner==handle)NativeFilmBridge.nativeInvalidatePrewarm(handle,token)
     } }
-    fun cancel() { fotufilm.cancel();cancelPrewarm();synchronized(handleLock) { if(handle != 0L) NativeFilmBridge.nativeCancel(handle) } }
+    fun cancel() { cancelPrewarm();synchronized(handleLock) { if(handle != 0L) NativeFilmBridge.nativeCancel(handle) } }
     internal fun trimExportReuse(reserveBytes:Long) { synchronized(handleLock) { if(handle!=0L)runCatching { NativeFilmBridge.nativeTrimExportReuse(handle,reserveBytes) } } }
     @Volatile private var closed=false
     private var preparedHandleDirectory:String?=null
@@ -146,7 +136,6 @@ class FilmEngine(private val context: Context) {
     }
     /** Retire only once the serialized native call has returned; never free a running engine. */
     fun close() {
-        fotufilm.cancel()
         cancelPrewarm()
         synchronized(handleLock){if(closed)return;closed=true;if(handle!=0L)NativeFilmBridge.nativeCancel(handle)}
         CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();preparedAssets.close();refinedSources.close() } }
@@ -155,7 +144,6 @@ class FilmEngine(private val context: Context) {
     /** Only verified local assets and source-independent front data. Holding
      * renderMutex pins this handle, while cancellation uses the separate token. */
     internal suspend fun prewarmFront(parameters:EditorState,allowed:()->Boolean):String {
-        if(parameters.editorEngine==dev.filmroom.fotufilm.EditorEngine.FOTUFILM)return "skipped"
         if(!allowed() || unavailable!=null || closed || !renderMutex.tryLock())return "busy"
         val token=prewarmGeneration.get()
         // A private, one-attempt executor avoids changing Default/IO pool thread
@@ -193,49 +181,10 @@ class FilmEngine(private val context: Context) {
     }
     internal fun previewEdge(settled:Boolean)=NativeMemoryPolicy.previewEdge(memoryBudgetMiB(),settled)
     /** Independent, explicit zoom tier; never falls back to a cosmetically enlarged preview. */
-    suspend fun renderZoom(source:Bitmap,photo:PhotoSource,parameters:EditorState,edge:Int):Bitmap = ownedBitmap { capture ->
+    suspend fun renderZoom(source:Bitmap,photo:PhotoSource,parameters:EditorState,edge:Int):Bitmap {
         require(edge==2048 || edge==3072)
         require(dev.filmroom.roi.ZoomFramePolicy.supportsPresentation(parameters))
-        val developed=renderInternal(source,parameters,"zoom-preview",photo,true,edge)
-        if(parameters.editorEngine!=dev.filmroom.fotufilm.EditorEngine.FOTUFILM || parameters.preImagingBorder ||
-            !parameters.filmBorder && parameters.crop==dev.filmroom.model.CropSettings() && !parameters.imprint.enabled) {
-            capture(developed)
-            return@ownedBitmap developed
-        }
-        try {
-            withContext(Dispatchers.Default) {
-                val job=currentCoroutineContext()
-                val composed=dev.filmroom.border.BorderPreview.owned {
-                    if(parameters.filmBorder){
-                        val border=dev.filmroom.border.BorderCatalog.snapshot(parameters.frameStock,developed.width,developed.height,
-                            photo.originalWidth,photo.originalHeight,parameters.composition,parameters.negativeWhiteHoles,
-                            parameters.outputRoute,parameters.effectiveMediumFormat,parameters.effectiveMediumPortrait)
-                        val raster=dev.filmroom.border.BorderCatalog.resolve(border){job.ensureActive()}
-                        val bytes=dev.filmroom.border.BorderCompositor.workingBytes(border,raster) +
-                            border.outputWidth.toLong()*border.outputHeight*4L +
-                            if(parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
-                        dev.filmroom.border.BorderMemoryAdmission.withBudget(bytes,{NativeWorkReservations.snapshot(context)}) {
-                            val imprint=dev.filmroom.imprint.ImprintPlan.create(parameters.imprint,photo.photoMetadata,
-                                border.outputWidth,border.outputHeight,border)
-                            dev.filmroom.border.BorderPreview.compose(developed,border,raster,imprint){job.ensureActive()}
-                        }
-                    }else{
-                        val crop=dev.filmroom.crop.CropSnapshot.create(developed.width,developed.height,photo.originalWidth,
-                            photo.originalHeight,parameters.crop)
-                        val bytes=dev.filmroom.crop.CropCompositor.workingBytes(crop) +
-                            crop.outputWidth.toLong()*crop.outputHeight*4L +
-                            if(parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
-                        dev.filmroom.border.BorderMemoryAdmission.withBudget(bytes,{NativeWorkReservations.snapshot(context)}) {
-                            val imprint=dev.filmroom.imprint.ImprintPlan.create(parameters.imprint,photo.photoMetadata,
-                                crop.outputWidth,crop.outputHeight)
-                            dev.filmroom.crop.CropPreview.compose(developed,crop,imprint){job.ensureActive()}
-                        }
-                    }
-                }
-                capture(composed)
-                composed
-            }
-        }finally{developed.recycle()}
+        return renderInternal(source,parameters,"zoom-preview",photo,true,edge)
     }
     suspend fun render(source:Bitmap,parameters:EditorState,mode:String,photo:PhotoSource?=null,settled:Boolean=false):Bitmap =
         renderInternal(source,parameters,mode,photo,settled,NativeMemoryPolicy.REFINED_PREVIEW_EDGE)
@@ -248,11 +197,7 @@ class FilmEngine(private val context: Context) {
         renderMutex.withLock { timing?.mark(PreviewTimingPoint.MUTEX_ACQUIRED);withContext(Dispatchers.Default) renderWork@{
         timing?.mark(PreviewTimingPoint.WORKER_STARTED)
         trace.previewStage(PreviewFailureStage.LOAD_ENGINE)
-        if (closed) throw EngineException(EngineFailure.UNAVAILABLE)
-        if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
-            return@renderWork renderFotuPreview(source, photo, parameters, settled, mode == "zoom-preview", refinementEdge, trace, capture)
-        }
-        if(unavailable!=null)throw EngineException(EngineFailure.UNAVAILABLE)
+        if(unavailable!=null || closed)throw EngineException(EngineFailure.UNAVAILABLE)
         val job=currentCoroutineContext()
         val preparationStart=System.nanoTime()
         trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
@@ -417,82 +362,6 @@ class FilmEngine(private val context: Context) {
         finally { if(!delivered && !rendered.isRecycled)rendered.recycle() }
         } finally {compositeLease?.close()}
     } } } }
-    private suspend fun renderFotuPreview(
-        source: Bitmap, photo: PhotoSource?, parameters: EditorState, settled: Boolean,
-        zoom: Boolean, refinementEdge: Int, trace: OperationTrace, capture: (Bitmap) -> Unit,
-    ): Bitmap {
-        trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
-        val budget = memoryBudgetMiB()
-        val revision = photo?.previewSourceRevision()
-        val refined = photo != null && settled &&
-            (zoom || maxOf(photo.originalWidth, photo.originalHeight) > NativeMemoryPolicy.DETAIL_PREVIEW_EDGE &&
-                budget >= NativeMemoryPolicy.REFINED_MIN_BUDGET_MIB)
-        val requestedEdge = if (refined) refinementEdge else NativeMemoryPolicy.previewEdge(budget, settled)
-        var edge=requestedEdge
-        if (parameters.filmBorder && photo != null) repeat(8) {
-            val size=dev.filmroom.io.PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
-            val border=if(parameters.preImagingBorder)
-                dev.filmroom.border.PreImagingInput.snapshot(parameters,size.width,size.height,photo.originalWidth,photo.originalHeight)
-            else dev.filmroom.border.BorderCatalog.snapshot(parameters.frameStock,size.width,size.height,photo.originalWidth,
-                photo.originalHeight,parameters.composition,parameters.negativeWhiteHoles,parameters.outputRoute,
-                parameters.effectiveMediumFormat,parameters.effectiveMediumPortrait)
-            val wholeEdge=maxOf(border.outputWidth,border.outputHeight)
-            if(wholeEdge>requestedEdge)edge=(edge.toLong()*requestedEdge/wholeEdge).toInt().coerceAtLeast(1)
-        }
-        val owner = if (refined) refinedSources.acquire(checkNotNull(photo), edge) else null
-        try {
-            val job = currentCoroutineContext()
-            val raw = owner?.input?.linear ?: if (owner == null) photo?.linearPreview(edge) else null
-            val bitmap = owner?.input?.bitmap ?: source
-            val dimensions = dev.filmroom.io.PhotoLimits.fit(bitmap.width, bitmap.height, edge)
-            val inputWidth = raw?.width ?: dimensions.width
-            val inputHeight = raw?.height ?: dimensions.height
-            val border = if (parameters.preImagingBorder) {
-                dev.filmroom.border.PreImagingInput.snapshot(parameters, inputWidth, inputHeight,
-                    photo?.originalWidth ?: source.width, photo?.originalHeight ?: source.height)
-            } else null
-            val width = border?.outputWidth ?: inputWidth
-            val height = border?.outputHeight ?: inputHeight
-            val bytes = dev.filmroom.fotufilm.FotuEngine.workingBytes(width,height)
-            trace.previewStage(PreviewFailureStage.RESERVATION)
-            if (bytes > budget.toLong()*NativeMemoryPolicy.MIB) throw EngineException(EngineFailure.BUDGET)
-            return withNativeReservation(bytes) {
-                val scaled = if (raw == null && (bitmap.width != inputWidth || bitmap.height != inputHeight))
-                    Bitmap.createScaledBitmap(bitmap, inputWidth, inputHeight, true) else null
-                var rendered: Bitmap? = null
-                var delivered = false
-                try {
-                    val raster = border?.let { dev.filmroom.border.BorderCatalog.resolve(it) { job.ensureActive() } }
-                    val composite = if (border != null) {
-                        val imprint = dev.filmroom.imprint.ImprintPlan.create(parameters.imprint,
-                            photo?.photoMetadata ?: dev.filmroom.io.PhotoMetadata.unavailable(), width, height, border)
-                        dev.filmroom.border.PreImagingInput.preview(
-                            if (raw == null) scaled ?: bitmap else null, raw, border, checkNotNull(raster), imprint,
-                        ) { job.ensureActive() }
-                    } else null
-                    val linear = composite ?: raw
-                    val result = fotufilm.bitmap(if (linear == null) scaled ?: bitmap else null,
-                        linear, parameters.fotufilm, width, height, trace)
-                    rendered = result
-                    trace.previewStage(PreviewFailureStage.SOURCE_VALIDATION)
-                    check(photo == null || photo.previewSourceRevision() == revision) { "Source changed during Fotufilm preview" }
-                    if (border != null) {
-                        dev.filmroom.border.PreImagingInput.restoreHoles(result,border,checkNotNull(raster)) { job.ensureActive() }
-                        job[PreviewPresentationContext]?.border = border
-                    }
-                    capture(result)
-                    delivered = true
-                    result
-                } finally {
-                    scaled?.recycle()
-                    if (!delivered) rendered?.recycle()
-                }
-            }
-        } finally {
-            owner?.close()
-        }
-    }
-
     /** Dedicated GPU-only refinement. Its bounded native planner includes source,
      * result and tile working memory inside the SAME budget used by ordinary work.
      * Failure is propagated to the existing refinement handler, which keeps512. */
@@ -602,12 +471,6 @@ class FilmEngine(private val context: Context) {
     suspend fun planExport(width:Int,height:Int,parameters:EditorState,preImaging:JSONObject?=null):NativeExportPlan = OperationTrace.run(Operation.EXPORT_PLAN,parameters.safeInfo(width,height)) { trace ->
         cancelPrewarm()
         renderMutex.withLock { withContext(Dispatchers.IO) {
-            if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
-                val plan = fotufilm.plan(width, height)
-                if (plan.workingBytes > memoryBudgetMiB().toLong()*NativeMemoryPolicy.MIB)
-                    throw EngineException(EngineFailure.BUDGET)
-                return@withContext plan
-            }
             if(unavailable!=null)throw EngineException(EngineFailure.UNAVAILABLE)
             val job=currentCoroutineContext();val budget=memoryBudgetMiB();val data=copyData();job.ensureActive()
             val created=ensureHandle(data)
@@ -704,14 +567,6 @@ class FilmEngine(private val context: Context) {
     }
     /** Consumes an export-only decoded bitmap; never pass the displayed preview. */
     suspend fun renderFile(source: Bitmap, parameters: EditorState, onProgress:((EngineProgress)->Unit)?=null): Bitmap = ownedBitmap { capture -> OperationTrace.run(Operation.EXPORT_RENDER,parameters.safeInfo(source.width,source.height)) { trace -> cancelPrewarm();renderMutex.withLock { withContext(Dispatchers.IO) {
-        if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
-            return@withContext try {
-                val bytes = fotufilm.plan(source.width,source.height).workingBytes
-                withExportReservation(bytes) {
-                    fotufilm.bitmap(source,null,parameters.fotufilm,source.width,source.height).also(capture)
-                }
-            } finally { source.recycle() }
-        }
         require(!parameters.preImagingBorder){"Pre-imaging exports require the owned composite and source metering contract"}
         requireBitmapOutputColor(parameters.outputColorSpace)
         check(unavailable==null) { unavailable!! }
@@ -779,18 +634,6 @@ class FilmEngine(private val context: Context) {
                 check(input.length()==count*12){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ed2785856a9e)}
                 val output=File(workspace?:context.cacheDir,"film-result-${java.util.UUID.randomUUID()}.rgb")
                 produced=output
-                if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
-                    val plan = fotufilm.plan(width,height)
-                    if (plan.workingBytes > memoryBudgetMiB().toLong()*NativeMemoryPolicy.MIB)
-                        throw EngineException(EngineFailure.BUDGET)
-                    requireExportSpace(plan, true)
-                    withExportReservation(plan.workingBytes) {
-                        fotufilm.spool(input,output,width,height,parameters.fotufilm,onProgress)
-                    }
-                    job.ensureActive()
-                    check(output.length() == count * 12)
-                    return@withContext output
-                }
                 val data=copyData();job.ensureActive();val budget=memoryBudgetMiB()
                 trace.mark(Stage.NATIVE_ENTER,SafeInfo(width=width,height=height,memoryBudgetMiB=budget))
                 val created=ensureHandle(data)
