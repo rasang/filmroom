@@ -43,6 +43,10 @@ internal object PresetQrPoster {
     }
     fun render(context:Context,qr:Bitmap,name:String,parameters:EditorState):Bitmap {
         val words=copy(L10n.language(context))
+        if(parameters.editorEngine==dev.filmroom.fotufilm.EditorEngine.FOTUFILM){
+            val (film,paper)=dev.filmroom.fotufilm.FotuCatalog.names(context,parameters.fotufilm)
+            return render(context,qr,name,film,paper,words)
+        }
         val catalog=JSONObject(context.assets.open("engine-data/profile_catalog.json").bufferedReader().use{it.readText()}).getJSONArray("profiles")
         fun stock(id:String,none:String):String {
             if(id=="none")return none

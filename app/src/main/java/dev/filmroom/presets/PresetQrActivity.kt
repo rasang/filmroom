@@ -150,7 +150,10 @@ class PresetQrActivity : ComponentActivity() {
         })
         details.visibility = if (value.draft != null) View.VISIBLE else View.GONE
         value.draft?.let { draft ->
-            details.text = text(R.string.preset_qr_details, draft.name, draft.parameters.filmStock, draft.parameters.paperStock)
+            val p=draft.parameters
+            val (film,paper)=if(p.editorEngine==dev.filmroom.fotufilm.EditorEngine.FOTUFILM)
+                dev.filmroom.fotufilm.FotuCatalog.names(this,p.fotufilm) else p.filmStock to p.paperStock
+            details.text = text(R.string.preset_qr_details, draft.name, film, paper)
             if (confirm && shownDraft !== draft) { name.setText(restoredName ?: model.nameDraft.ifEmpty { draft.name }); restoredName = null; shownDraft = draft }
         }
         if (shared) {

@@ -1,0 +1,1195 @@
+--- a/app/src/main/cpp/fotufilm/host.cpp
++++ b/app/src/main/cpp/fotufilm/host.cpp
+@@ -10,6 +10,7 @@
+ // byte: pass the dump's own blocks and the output must equal its output-*.f32.
+ 
+ #include "fotufilm_codecs.h"
++#include "filmroom_fotu.h"
+ #include "FotufilmConfigLayout.h"
+ #include "FotufilmHalide.h"
+ 
+@@ -53,7 +54,6 @@
+ /// Set by `fh_cancel` from the UI thread. The Halide tile call is one blocking C call and cannot
+ /// be interrupted, so the flag is read before and after: a cancelled render hands back an error
+ /// instead of writing the file the caller no longer wants.
+-std::atomic<bool> g_cancelled{false};
+ 
+ /**
+  * Runs `body(row)` for each of `rows`, on up to eight threads.
+@@ -1792,7 +1792,7 @@
+     return id;
+ }
+ 
+-static int run(int argc, char **argv) {
++static int run(int argc, char **argv, const filmroom::fotu::Frame &frame_io) {
+     bool medium_negative = false;   // `.negative`: a viewing mode, timed by nothing
+     bool medium_cineon = false;     // `.cineon-log`: code values, no sheet either
+     if (argc < 4) {
+@@ -1802,7 +1802,7 @@
+             argv[0]);
+         return 2;
+     }
+-    const std::string photo = argv[1], prefix = argv[2], out_path = argv[3];
++    const std::string prefix = argv[2];
+     if (fh_time_on()) {
+         using namespace std::chrono;
+         g_fh_t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+@@ -1870,7 +1870,7 @@
+         auto next = [&](const char *name) -> const char * {
+             if (i + 1 >= argc) {
+                 std::fprintf(stderr, "%s needs a value\n", name);
+-                std::exit(2);
++                throw std::invalid_argument("missing Fotufilm parameter value");
+             }
+             return argv[++i];
+         };
+@@ -1999,10 +1999,6 @@
+         else if (flag == "--rfn") g_rebate_fnum = std::atof(next("--rfn"));
+         else if (flag == "--rcar") g_rebate_carrier = next("--rcar");
+         else if (flag == "--rholes") g_rebate_holes = next("--rholes");
+-        else if (flag == "--pf") {
+-            g_pf_kind = next("--pf");
+-            if (print_frame::is_film_kind(print_frame::kind_from_id(g_pf_kind))) g_rebate = 1;
+-        }
+         else if (flag == "--pfgauge") g_pf_gauge = next("--pfgauge");
+         else if (flag == "--pfframes") g_pf_frames = std::atoi(next("--pfframes"));
+         else if (flag == "--pfcam") {
+@@ -2023,539 +2019,12 @@
+         else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); return 2; }
+     }
+ 
+-    // --- 1. decode through the engine's own codecs ---------------------------
+-    ffc_image image{};
+-    char error[512] = {};
+-    // A RAW is demosaiced no larger than the editor's working edge before it is reduced
+-    // further: PortableImageDecoder.workingLongEdge. And the reduction to that edge only
+-    // happens on the RAW entry point -- ffc_decode leaves the developed frame at its own
+-    // size -- so a host that calls the general one gets a different scene.
+-    constexpr uint32_t kRawWorkingLongEdge = 2560;
+-    ffc_raw_limits limits{};
+-    limits.max_file_bytes = 1ull << 30;
+-    limits.max_sensor_pixels = 300000000ull;
+-    limits.max_working_bytes = 8ull << 30;
+-    uint32_t source_width = 0, source_height = 0;
+-    // The editor works at 2560 because it renders interactively. A still that asks for the frame's
+-    // own size must not inherit that ceiling, or "original" comes out smaller than the 4096 tier.
+-    // Zero means "leave it at the sensor's size"; a larger tier raises the working edge to match.
+-    const uint32_t working_edge =
+-        max_edge > 0 ? std::max<uint32_t>(kRawWorkingLongEdge, uint32_t(max_edge)) : 0u;
+-    // **One decode per photograph.** See `SceneCache`: the shelf and the canvas
+-    // both re-render the same file many times, and the decode is two thirds of
+-    // a card's cost.
+-    const bool use_input = !input_prefix.empty();
+-    const long long scene_mtime = use_input ? 0 : file_mtime_seconds(photo);
+-    const std::string scene_key = use_input ? std::string()
+-        : photo + "|" + std::to_string(scene_mtime) + "|"
+-          + std::to_string(working_edge);
+-    // **A file the decoder reads whole is the same frame at every tier.** The
+-    // working edge only reaches `ffc_decode_raw`, which answers "unsupported" for a
+-    // JPEG and then decodes it at its stored size: the tier changed the cache key
+-    // and nothing else, so an export asked for the frame's own size (`max_edge`
+-    // zero, its own key) opened and decoded the file a second time -- 0.5 s on a
+-    // twelve-megapixel JPEG, measured. `edge_free` is written at decode time, so
+-    // only a frame whose pixels provably do not depend on the edge is reused.
+-    const bool scene_from_cache = !use_input && !scene_key.empty()
+-        && !g_scene.rgba.empty()
+-        && (g_scene.key == scene_key
+-            || (g_scene.edge_free && g_scene.path == photo && g_scene.mtime == scene_mtime));
+-    int32_t status = 0;
+-    bool used_thumbnail = false;
+-    std::vector<uint8_t> source_exif;
+-    float source_sensor_mm = 0.0f;
+-    if (!use_input && !scene_from_cache) {
+-        status = ffc_decode_raw(photo.c_str(), FFC_DECODE_SCENE, working_edge,
+-                                &limits, &image, &source_width, &source_height,
+-                                error, sizeof error);
+-        if (status == FFC_RAW_UNSUPPORTED) {
+-            // **A hundred megapixels does not have to be a hundred-megapixel float frame.**
+-            // Every render that fits the budget keeps the exact `ffc_decode` path, byte for
+-            // byte; only a file genuinely beyond it takes the reduced-scale decode.
+-            const uint64_t budget_px = scene_budget_pixels();
+-            uint32_t jw = 0, jh = 0;
+-            const bool is_jpeg = jpeg_dimensions(photo.c_str(), jw, jh);
+-            const double native_px = double(jw) * double(jh);
+-            // **One reason to decode small: memory.** The frame would not fit, so the file is
+-            // developed at a size the phone can hold and the rest is averaged away.
+-            //
+-            // It used to trigger on arithmetic too -- a file more than ten times the target was
+-            // decoded through the thumbnail route to save the develop time. That is an
+-            // approximation and it costs accuracy: 3072x4096 taken to 150x200 that way differs
+-            // from the engine's own scene planes by mean 0.0145 / max 0.37 in linear Rec.2020,
+-            // while decoding the file whole and reducing it by area is bit-identical (measured
+-            // on `tiny150b.jpg`, n = 0 of 30000 pixels). Previews are the path that matters, so
+-            // the shortcut is gone and only the memory case keeps it.
+-            const bool over_budget = native_px > double(budget_px);
+-            if (is_jpeg && over_budget
+-                    && thumbnail_scene(photo.c_str(), jw, jh, max_edge, budget_px, image)) {
+-                used_thumbnail = true;
+-                status = 0;
+-            } else {
+-                status = ffc_decode(photo.c_str(), FFC_DECODE_SCENE, 0, &image, error, sizeof error);
+-            }
+-        }
+-        if (status != 0) {
+-            std::printf("decode failed (%d): %s\n", status, error);
+-            return 1;
+-        }
+-        std::printf("decoded %ux%u  raw=%d  headroom=%g  capture-exif=%zu B\n",
+-                    image.width, image.height, image.is_raw, image.content_headroom,
+-                    size_t(image.capture.exif_length));
+-        // **The record an export carries.** `ffc_encode` writes this back, and the
+-        // engine's own host passes exactly this: the decoder's copy, with the
+-        // encoder stripping the orientation, the pixel size, the thumbnail and the
+-        // maker notes -- each of which would be a lie once the print is a
+-        // different size and already upright. GPS goes with it unless the caller
+-        // asks to keep it; `HostMetadataPolicy.default` is preserve-without-location.
+-        if (image.capture.exif && image.capture.exif_length > 0)
+-            source_exif.assign(image.capture.exif, image.capture.exif + image.capture.exif_length);
+-        source_sensor_mm = sensor_short_side_mm(image.capture);
+-    } else if (scene_from_cache) {
+-        source_exif = g_scene.exif;
+-        source_sensor_mm = g_scene.sensor_short_mm;
+-        image.width = g_scene.width;
+-        image.height = g_scene.height;
+-        image.is_raw = g_scene.is_raw;
+-        image.content_headroom = g_scene.headroom;
+-        std::printf("scene from the cache: %ux%u\n", image.width, image.height);
+-    }
+-    // **The byte table has to be the same function, not a close one.** Run this
+-    // with FH_LUT_CHECK=1 after touching `srgb_byte_fast`: it walks a four-million
+-    // step sweep of [0,1], every threshold's sixteen-neighbourhood and a million
+-    // random bit patterns, and compares each against the `pow` it replaces.
+-    if (std::getenv("FH_LUT_CHECK")) {
+-        const SrgbByteTable &t = srgb_byte_table();
+-        long long bad = 0, tried = 0;
+-        for (int i = 0; i <= 4000000; ++i) {
+-            const float v = float(i) / 4000000.0f;
+-            ++tried;
+-            if (srgb_byte_fast(t, v) != srgb_byte_slow(v)) ++bad;
+-        }
+-        for (int b = 1; b < 256; ++b) {
+-            for (int k = -8; k <= 8; ++k) {
+-                uint32_t bits;
+-                std::memcpy(&bits, &t.threshold[b], sizeof bits);
+-                bits = uint32_t(int64_t(bits) + k);
+-                if (bits > 0x3F800000u) continue;
+-                float v;
+-                std::memcpy(&v, &bits, sizeof v);
+-                ++tried;
+-                if (srgb_byte_fast(t, v) != srgb_byte_slow(v)) ++bad;
+-            }
+-        }
+-        uint32_t state = 12345u;
+-        for (int i = 0; i < 1000000; ++i) {
+-            state = state * 1664525u + 1013904223u;
+-            const uint32_t bits = state & 0x3F7FFFFFu;   // a float in [0, 1)
+-            float v;
+-            std::memcpy(&v, &bits, sizeof v);
+-            ++tried;
+-            if (srgb_byte_fast(t, v) != srgb_byte_slow(v)) ++bad;
+-        }
+-        float edge[5] = {0.0f, -0.0f, 1.0f, -1.0f, 0.0031308f};
+-        for (float v : edge) {
+-            ++tried;
+-            if (srgb_byte_fast(t, v) != srgb_byte_slow(v)) ++bad;
+-        }
+-        std::printf("srgb lut: %lld mismatches of %lld\n", bad, tried);
+-    }
+-    fh_mark("decode");
+-    // The camera's own spectral correction, where the engine applies it: as soon as the RAW is in
+-    // linear working space, before anything reads the scene.
+-    if (!camera_profile_dir.empty() && image.is_raw && !scene_from_cache) {
+-        static camera_profile::Store store;
+-        static bool loaded = false;
+-        if (!loaded) {
+-            loaded = store.load_all(camera_profile_dir + "/camera_profiles.bin",
+-                                    camera_profile_dir + "/camera_identities.txt");
+-            if (!loaded) std::printf("camera profiles: could not load from %s\n", camera_profile_dir.c_str());
+-        }
+-        if (loaded) {
+-            const camera_profile::Resolved resolved = camera_profile::resolve_correction(
+-                store, camera_profile_id, image.capture.make, image.capture.model,
+-                image.as_shot_kelvin > 0.0f, image.as_shot_kelvin);
+-            if (resolved) {
+-                camera_profile::apply(resolved.matrix, image.rgba,
+-                                      size_t(image.width) * size_t(image.height) * 4);
+-                std::printf("camera profile %s at %.0f K (max deviation %.4f)\n",
+-                            resolved.profile_id.c_str(), double(resolved.cct),
+-                            double(resolved.max_deviation));
+-            } else {
+-                std::printf("camera profile: none (%s %s at %.0f K)\n",
+-                            image.capture.make, image.capture.model, double(image.as_shot_kelvin));
+-            }
+-        }
+-    }
+-    // Keep the decoded scene for the next render of this file. The ceiling used to be eight
+-    // megapixels, which left every full-size phone JPEG out -- and once the preview path stopped
+-    // going through the reduced-scale decode (see above) that meant paying 0.8 s of decode for
+-    // every one of the forty-seven shelf cards. Sixteen megapixels holds a 12.6 MP JPEG (200 MB
+-    // of float RGBA) once, which is what the engine's own host keeps for the same file.
+-    if (!use_input && !scene_from_cache) {
+-        const size_t px = size_t(image.width) * size_t(image.height);
+-        if (px > 0 && px <= 16000000) {
+-            if (g_scene.key != scene_key) {
+-                // A different frame: its reductions are about pixels that no longer
+-                // exist. The decoded frame is simply overwritten below.
+-                g_scene.reduced.clear();
+-            }
+-            g_scene.key = scene_key;
+-            g_scene.path = photo;
+-            g_scene.mtime = scene_mtime;
+-            g_scene.edge_free = !image.is_raw && !used_thumbnail;
+-            g_scene.width = image.width;
+-            g_scene.height = image.height;
+-            g_scene.is_raw = image.is_raw;
+-            g_scene.headroom = image.content_headroom;
+-            g_scene.rgba.assign(image.rgba, image.rgba + px * 4);
+-            g_scene.exif = source_exif;
+-            g_scene.sensor_short_mm = source_sensor_mm;
+-        }
+-    }
+-    fh_mark("profile");
+-    const float *decoded = scene_from_cache ? g_scene.rgba.data() : image.rgba;
+-
+-    // The reductions, by size. Four entries cover every size the app renders
+-    // (420 drag, 900 settle, 2048 canvas, 320 card) and stay under 64 MB at a
+-    // 2240x2068 canvas.
+-    const auto take_reduced = [](uint32_t w, uint32_t h, std::vector<float> &out) -> bool {
+-        for (SceneCache::Reduced &entry : g_scene.reduced) {
+-            if (entry.width != w || entry.height != h || entry.rgba.empty()) continue;
+-            out = entry.rgba;
+-            entry.used = ++g_scene.reduced_clock;
+-            return true;
+-        }
+-        return false;
+-    };
+-    const auto save_reduced = [](uint32_t w, uint32_t h, const std::vector<float> &v) {
+-        // A cap, because this vector outlives the render: a caller that asked for a
+-        // size this chain never asks for would otherwise park hundreds of megabytes.
+-        if (v.empty() || v.size() * sizeof(float) > (96ull << 20)) return;
+-        for (SceneCache::Reduced &entry : g_scene.reduced) {
+-            if (entry.width == w && entry.height == h) {
+-                entry.rgba = v;
+-                entry.used = ++g_scene.reduced_clock;
+-                return;
+-            }
+-        }
+-        SceneCache::Reduced entry;
+-        entry.width = w;
+-        entry.height = h;
+-        entry.rgba = v;
+-        entry.used = ++g_scene.reduced_clock;
+-        g_scene.reduced.push_back(std::move(entry));
+-        constexpr std::size_t kKeep = 4;
+-        while (g_scene.reduced.size() > kKeep) {
+-            std::size_t oldest = 0;
+-            for (std::size_t i = 1; i < g_scene.reduced.size(); ++i)
+-                if (g_scene.reduced[i].used < g_scene.reduced[oldest].used) oldest = i;
+-            g_scene.reduced.erase(g_scene.reduced.begin() + std::ptrdiff_t(oldest));
+-        }
+-    };
+-
+-    // The scene at the size the render asks for, reduced exactly as the engine reduces it.
+-    int target_width = 0, target_height = 0;
+-    std::vector<float> source_rgba;
+-    if (g_geometry.active) {
+-        // **The frame's shape comes first, then the preview edge.** The engine
+-        // crops and turns at full resolution and reduces afterwards; doing both
+-        // in one pass here lands on the same picture for less memory.
+-        uint32_t frame_w = 0, frame_h = 0, crop_w = 0, crop_h = 0;
+-        geometry_frame_size(g_geometry, image.width, image.height, frame_w, frame_h,
+-                            crop_w, crop_h);
+-        double scale = 1.0;
+-        if (max_edge > 0) {
+-            const uint32_t longest = std::max(frame_w, frame_h);
+-            if (longest > uint32_t(max_edge)) scale = double(max_edge) / double(longest);
+-        }
+-        const uint32_t out_w = std::max(1u, uint32_t(std::lround(double(frame_w) * scale)));
+-        const uint32_t out_h = std::max(1u, uint32_t(std::lround(double(frame_h) * scale)));
+-        const uint32_t map_w = std::max(1u, uint32_t(std::lround(double(crop_w) * scale)));
+-        const uint32_t map_h = std::max(1u, uint32_t(std::lround(double(crop_h) * scale)));
+-        float c[8];
+-        geometry_consts(g_geometry, image.width, image.height, map_w, map_h, out_w, out_h, c);
+-        geometry_resample(decoded, image.width, image.height, out_w, out_h, c,
+-                          uint32_t(g_geometry.turns), uint32_t(g_geometry.flips), source_rgba);
+-        target_width = int(out_w);
+-        target_height = int(out_h);
+-        std::printf("geometry %.4f,%.4f %.4fx%.4f rot %.2f turns %d flips %d"
+-                    "  %ux%u -> %ux%u\n",
+-                    g_geometry.x, g_geometry.y, g_geometry.w, g_geometry.h, g_geometry.rotation,
+-                    g_geometry.turns, g_geometry.flips, image.width, image.height, out_w, out_h);
+-    } else {
+-    resampled_size(int(image.width), int(image.height), max_edge, target_width, target_height);
+-    // **A rebate is not free.** The canvas is the frame plus its margins, and
+-    // `max_edge` is the canvas's long edge -- so with the rebate on the picture
+-    // itself would be laid out smaller than asked. Worse, the engine drops the
+-    // edge print entirely on canvases under 900 px, which a 6x6 at a preview
+-    // edge falls under. So the budget is scaled by the ratio the layout will
+-    // add, computed once at this size (the ratio is scale-invariant).
+-    //
+-    // Only when a long edge was asked for. At `max_edge <= 0` the target *is*
+-    // the file's own size, which is the frame's: the canvas is then simply
+-    // larger than the photograph, as a strip is, and scaling this budget there
+-    // would resample the picture up by the rebate's share.
+-    // **The stock's own inscription, not the catalogue's name.** The edge print
+-    // is what the factory exposed on the rebate (`200 / FUJI / CA24`), not
+-    // "FUJIFILM C200"; docs/print-frame-model.md lists the verified ones. It has
+-    // to be resolved before the rebate's context is built, below.
+-    if (g_pf_etext && g_rebate_text.empty())
+-        g_rebate_text = print_frame::edge_print_for(stock_id, g_pf_gauge);
+-
+-    if (g_rebate && !pf_draws_film() && max_edge > 0 && target_width > 0 && target_height > 0) {
+-        rebate::Ctx probe;
+-        probe.stock = rebate_stock_name(stock_id);
+-        probe.os.active = true;
+-        probe.os.format = g_rebate_gate;
+-        probe.px_um = 1000.0 * rebate::gate_long_mm(probe) /
+-                      double(std::max(target_width, target_height));
+-        probe.frame_w_mm = float(double(target_width) * probe.px_um / 1000.0);
+-        probe.frame_h_mm = float(double(target_height) * probe.px_um / 1000.0);
+-        rebate::OverscanLayout probeL;
+-        std::string perr;
+-        if (rebate::layout(probe, uint32_t(target_width), uint32_t(target_height), probeL, perr)) {
+-            const double ratio = double(std::max(probeL.canvas_w, probeL.canvas_h)) /
+-                                 double(std::max(target_width, target_height));
+-            if (ratio > 1.001) {
+-                target_width = int(std::lround(target_width * ratio));
+-                target_height = int(std::lround(target_height * ratio));
+-                std::printf("rebate: the canvas takes %.3fx the frame; budgeting %dx%d\n",
+-                            ratio, target_width, target_height);
+-            }
+-        }
+-    }
+-    if (target_width != int(image.width) || target_height != int(image.height)) {
+-        // First render included: the frame is the same pixels whether or not it
+-        // came out of the decoder this time, and the second render of a size is
+-        // what a slider release is.
+-        if (!take_reduced(uint32_t(target_width), uint32_t(target_height), source_rgba)) {
+-            source_rgba.assign(decoded, decoded + size_t(image.width) * size_t(image.height) * 4);
+-            source_rgba = reduce_rgba(source_rgba, int(image.width), int(image.height),
+-                                      target_width, target_height);
+-            if (!use_input) save_reduced(uint32_t(target_width), uint32_t(target_height),
+-                                         source_rgba);
+-            std::printf("resampled %ux%u -> %dx%d\n", image.width, image.height,
+-                        target_width, target_height);
+-        }
+-    }
+-    }
+-
+-    fh_mark("resample");
+-    // --- the film outside the frame ------------------------------------------
+-    //
+-    // **The canvas is the frame from here on.** The first engine builds the
+-    // rebate on the exposure and lets the whole chemical chain run over it, so
+-    // the strip develops with the picture -- same grain, same MTF, same paper.
+-    // The same thing happens here: the composite hands back a plane that is the
+-    // frame plus its margins *in the same units as the frame's own pixels*, and
+-    // every stage after this one sees one bigger photograph.
+-    //
+-    // What that buys over a drawn border: the perforations are where the punch
+-    // left them (each hole its own microns off pitch and size), the frame's edge
+-    // is the gate's shadow rather than a cut, the fog and the leaks are exposure
+-    // that develops, and the date and the edge print develop as density.
+-    std::vector<float> rebate_canvas, rebate_P;
+-    // Two coverage planes and the imprint's own, for the print-domain pass: the
+-    // gate's (0 in the rebate), the film's (0 in a perforation) and where a mark
+-    // was drawn. 8 bits each, canvas-sized -- 2.4 MB at 940x869.
+-    std::vector<uint8_t> rebate_gate, rebate_film, rebate_ink;
+-    double rebate_short_scale = 1.0;
+-    // The gate's own size. The meter runs on *this*, not on the canvas: the
+-    // engine meters the frame before it lays it on film, and a rebate whose
+-    // clear margins were averaged into the exposure would print ~3 % dark.
+-    int rebate_frame_w = 0, rebate_frame_h = 0;
+-    if (g_rebate && !pf_draws_film() && target_width > 0 && target_height > 0) {
+-        if (!input_prefix.empty()) {
+-            std::printf("rebate: --input is the frame, not the canvas; refusing\n");
+-            return 2;
+-        }
+-        rebate::Ctx ctx;
+-        // The engine's edge print is keyed on the catalogue's own id
+-        // (`fujifilm_c200`), so a fotufilm id has to be folded back into one
+-        // that carries its maker: the DX code, the number style and the marker
+-        // glyphs all come from that lookup.
+-        ctx.stock = rebate_stock_name(stock_id);
+-        ctx.os.active = true;
+-        ctx.os.format = g_rebate_gate;
+-        ctx.os.fog = g_rebate_fog;
+-        ctx.os.leaks = g_rebate_leaks;
+-        ctx.os.edge_text = g_rebate_text;
+-        ctx.os.frame_number = g_rebate_num;
+-        ctx.os.camera_seed = g_rebate_cam;
+-        ctx.os.frame_seed = g_rebate_fr;
+-        ctx.di.active = !g_rebate_date.empty();
+-        ctx.di.text = g_rebate_date;
+-        ctx.di.placement = g_rebate_place;
+-        ctx.di.style = g_rebate_style;
+-        ctx.di.corner = g_rebate_corner;
+-        ctx.di.size = g_rebate_size;
+-        ctx.di.inset_x = g_rebate_inset_x;
+-        ctx.di.inset_y = g_rebate_inset_y;
+-        ctx.os.f_number = g_rebate_fnum;
+-        ctx.os.carrier = g_rebate_carrier;
+-        ctx.os.holes = g_rebate_holes;
+-        // The pitch comes from the gate's long edge against the frame's, exactly
+-        // as the engine's `set_source_shape` derives it.
+-        ctx.px_um = 1000.0 * rebate::gate_long_mm(ctx) /
+-                    double(std::max(target_width, target_height));
+-        ctx.frame_w_mm = float(double(target_width) * ctx.px_um / 1000.0);
+-        ctx.frame_h_mm = float(double(target_height) * ctx.px_um / 1000.0);
+-        rebate::OverscanLayout L;
+-        std::string err;
+-        if (!rebate::layout(ctx, uint32_t(target_width), uint32_t(target_height), L, err)) {
+-            std::printf("rebate: %s\n", err.c_str());
+-            return 2;
+-        }
+-        std::vector<float> P;
+-        rebate::params_block(ctx, L, P);
+-        // **The strip is a rasterisation, not a develop.** Everything below is a
+-        // pure function of the frame, the canvas size and this parameter block --
+-        // and a slider release changes none of the three. The key is those three,
+-        // hashed; the byte cap keeps a full-size export from parking 300 MB.
+-        uint64_t strip_key = 1469598103934665603ull;
+-        const auto mix_strip = [&strip_key](const void *bytes, std::size_t n) {
+-            const unsigned char *b = static_cast<const unsigned char *>(bytes);
+-            for (std::size_t i = 0; i < n; ++i) {
+-                strip_key = (strip_key ^ b[i]) * 1099511628211ull;
+-            }
+-        };
+-        mix_strip(&target_width, sizeof target_width);
+-        mix_strip(&target_height, sizeof target_height);
+-        mix_strip(scene_key.data(), scene_key.size());
+-        mix_strip(P.data(), P.size() * sizeof(float));
+-        // **Everything the imprint reads, not just the parameter block.** The edge
+-        // print and the date are drawn on the CPU from `ctx`, and a key that only
+-        // hashed `P` would keep a strip whose frame number had changed. The crop
+-        // and the turn are here for the same reason: they change the frame the
+-        // strip is built around without changing the picture's file.
+-        const auto mix_text = [&mix_strip](const std::string &text) {
+-            mix_strip(text.data(), text.size());
+-            const char nul = 0;
+-            mix_strip(&nul, 1);
+-        };
+-        mix_text(ctx.stock);
+-        mix_text(ctx.os.format);
+-        mix_text(ctx.os.edge_text);
+-        mix_text(ctx.os.carrier);
+-        mix_text(ctx.os.holes);
+-        mix_text(ctx.di.text);
+-        mix_text(ctx.di.placement);
+-        mix_text(ctx.di.style);
+-        mix_text(ctx.di.corner);
+-        const auto mix_num = [&mix_strip](double v) { mix_strip(&v, sizeof v); };
+-        mix_num(ctx.os.fog);
+-        mix_num(ctx.os.leaks);
+-        mix_num(ctx.os.f_number);
+-        mix_num(ctx.os.frame_number);
+-        mix_num(ctx.os.camera_seed);
+-        mix_num(ctx.os.frame_seed);
+-        mix_num(ctx.di.size);
+-        mix_num(ctx.di.inset_x);
+-        mix_num(ctx.di.inset_y);
+-        mix_num(ctx.px_um);
+-        mix_num(ctx.frame_w_mm);
+-        mix_num(ctx.frame_h_mm);
+-        mix_num(g_geometry.x);
+-        mix_num(g_geometry.y);
+-        mix_num(g_geometry.w);
+-        mix_num(g_geometry.h);
+-        mix_num(g_geometry.rotation);
+-        const int geo_bits = (g_geometry.active ? 1 : 0) | (g_geometry.turns << 1)
+-                           | (g_geometry.flips << 4);
+-        mix_strip(&geo_bits, sizeof geo_bits);
+-        const std::uint64_t strip_bytes =
+-            std::uint64_t(L.canvas_w) * std::uint64_t(L.canvas_h);
+-        // Twelve bytes of canvas and three of coverage a pixel: 96 MB is a
+-        // 2240x2068 strip, and nothing from a full-size export.
+-        const bool keep_strip = strip_bytes * 15ull <= (96ull << 20);
+-        int canvas_w = target_width, canvas_h = target_height;
+-        Strip *kept = keep_strip ? strip_find(strip_key) : nullptr;
+-        if (kept != nullptr) {
+-            canvas_w = kept->width;
+-            canvas_h = kept->height;
+-            rebate_canvas = kept->canvas;
+-            rebate_gate = kept->gate;
+-            rebate_film = kept->film;
+-            rebate_ink = kept->ink;
+-            std::printf("rebate: %s %dx%d -> canvas %dx%d  (kept)\n", L.format.c_str(),
+-                        target_width, target_height, canvas_w, canvas_h);
+-        } else {
+-            const float *scene_src = source_rgba.empty() ? decoded : source_rgba.data();
+-            rebate::Canvas canvas;
+-            if (!rebate::canvas_pass(P, scene_src, target_width, target_height, 4, canvas,
+-                                     &rebate_gate, &rebate_film)) {
+-                std::printf("rebate: the canvas refused to build\n");
+-                return 2;
+-            }
+-            fh_mark("rb-canvas");
+-            const std::vector<rebate::Mask> ms = rebate::masks(ctx, L, err);
+-            fh_mark("rb-masks");
+-            for (const rebate::Mask &m : ms) rebate::add_mask(m, canvas);
+-            // Where the edge print or the date was drawn, so the print-domain pass
+-            // leaves its ink alone.
+-            if (!ms.empty()) {
+-                rebate_ink.assign(size_t(canvas.w) * size_t(canvas.h), 0);
+-                for (const rebate::Mask &m : ms) {
+-                    for (int my = 0; my < m.h; ++my) {
+-                        const int y = m.y0 + my;
+-                        if (y < 0 || y >= canvas.h) continue;
+-                        for (int mx = 0; mx < m.w; ++mx) {
+-                            const int x = m.x0 + mx;
+-                            if (x < 0 || x >= canvas.w) continue;
+-                            if (m.cov[size_t(my) * size_t(m.w) + size_t(mx)] < 0.5f) continue;
+-                            rebate_ink[size_t(y) * size_t(canvas.w) + size_t(x)] = 255;
+-                        }
+-                    }
+-                }
+-            }
+-            fh_mark("rb-ink");
+-            std::printf("rebate: %s %dx%d -> canvas %dx%d  masks %zu  ops %u  text %u\n",
+-                        L.format.c_str(), target_width, target_height, canvas.w, canvas.h,
+-                        ms.size(), ctx.marks.ops, ctx.marks.text);
+-            // The engine keeps its print on canvases of 900 px and up; under that it
+-            // is a third of a pixel and it draws nothing. Say so -- an empty rebate
+-            // otherwise reads as a broken toggle.
+-            if (std::max(canvas.w, canvas.h) < 900 && ctx.marks.text > 0)
+-                std::printf("rebate: the print is skipped below 900 px (canvas %d); raise the "
+-                            "long edge\n", std::max(canvas.w, canvas.h));
+-            canvas_w = canvas.w;
+-            canvas_h = canvas.h;
+-            rebate_canvas.swap(canvas.rgb);
+-            if (keep_strip) {
+-                Strip entry;
+-                entry.key = strip_key;
+-                entry.width = canvas_w;
+-                entry.height = canvas_h;
+-                entry.canvas = rebate_canvas;
+-                entry.gate = rebate_gate;
+-                entry.film = rebate_film;
+-                entry.ink = rebate_ink;
+-                strip_keep(std::move(entry));
+-            }
+-        }
+-        if (const char *inkp = std::getenv("DUMP_INK")) {
+-            if (std::FILE *f = std::fopen(inkp, "wb")) {
+-                std::fprintf(f, "P5\n%d %d\n255\n", canvas_w, canvas_h);
+-                std::fwrite(rebate_ink.data(), 1, rebate_ink.size(), f);
+-                std::fclose(f);
+-                std::printf("wrote ink mask %s (%dx%d)\n", inkp, canvas_w, canvas_h);
+-            }
+-        }
+-        // The canvas is the same film at the same pitch: the gauge grows with it,
+-        // so the grain keeps its millimetres.
+-        rebate_frame_w = target_width;
+-        rebate_frame_h = target_height;
+-        const double was_short = double(std::min(target_width, target_height));
+-        rebate_P = P;
+-        target_width = canvas_w;
+-        target_height = canvas_h;
+-        rebate_short_scale = double(std::min(target_width, target_height)) / was_short;
+-    }
+-
+-    fh_mark("canvas");
+-    int32_t width = int32_t(target_width), height = int32_t(target_height);
+-    size_t frame = size_t(width) * size_t(height);
++    // Filmroom owns decoding, orientation and the presentation canvas. The
++    // scientific stages see the same prepared scene in the editor and queue.
++    const int width = frame_io.width, height = frame_io.height;
++    const size_t frame = size_t(width) * height;
++    if (frame_io.cancel.load()) return filmroom::fotu::cancelled;
++    fh_mark("scene");
+ 
+     // --- 2. the configuration, with the frame's own size ---------------------
+     std::vector<float> config = read_f32(prefix + "config.f32", FOTUFILM_FRAME_CONFIGURATION_COUNT);
+@@ -2609,46 +2078,7 @@
+         if (n == "adjacencyRadiusMM") frame_physics.adjacency_radius_mm *= v;
+         if (n == "enlargerBlurMM") frame_physics.enlarger_blur_mm *= v;
+     }
+-    // The photograph's own gauge; 135 when the file does not say. Every skeleton was baked on
+-    // 16 mm, which is the wrong piece of film for anything this app develops.
+-    float frame_short_side_mm = source_sensor_mm;
+-    if (!(frame_short_side_mm > 0.0f)) frame_short_side_mm = 24.0f;
+-    // **A photograph is developed as 135 film unless it came off something larger.**
+-    //
+-    // The gauge is the width of the piece of film the picture is developed on, and every
+-    // millimetre-sized structure -- the emulsion's diffusion, halation, the couplers, the grain's
+-    // clump size and its amplitude -- is multiplied by the pixels-per-millimetre it implies. Read
+-    // straight off a phone's EXIF, a 1/1.4" sensor measures 4.9 mm, so all of those radii come
+-    // out 24/4.9 = 4.9x too large: measured on one phone JPEG the 100 % Laplacian falls from
+-    // 10.39 to 2.36 and the grain, whose amplitude also rides px/mm, reads as noise. A capture
+-    // smaller than a 135 frame is a 135 frame as far as the print is concerned; only medium and
+-    // large format move the gauge. `FOTU_MM` still overrides this for probes.
+-    if (frame_short_side_mm < 24.0f) frame_short_side_mm = 24.0f;
+-    if (const char *mm = std::getenv("FOTU_MM")) frame_short_side_mm = float(std::atof(mm));
+-    // **The app's own gauge wins.** A phone sensor that reports 5 mm is not a
+-    // 5 mm frame, and the whole physical chain -- grain size, halation radius,
+-    // MTF -- is scaled from this one number, which is why a wrong one reads as
+-    // "mush". The user picks the format; this is where it lands.
+-    if (g_frame_mm > 0.0f) frame_short_side_mm = g_frame_mm;
+-    // With a rebate the frame the kernels see is the whole strip, so its short
+-    // side is the film's, not the gate's. Same pixels per millimetre either way.
+-    if (rebate_short_scale != 1.0) frame_short_side_mm *= float(rebate_short_scale);
+-    // **A crop does not coarsen the grain.** The engine records the *source's*
+-    // long edge and measures its millimetre figures against that, so the same
+-    // piece of film keeps the same grain whatever the user kept of it. Here the
+-    // gauge is what `resize_config` divides the frame's short side by, so the
+-    // frame's short side is the one the photograph would have had uncropped at
+-    // this output size -- and the cover zoom is not compensated either, for the
+-    // same reason: the engine does not compensate it.
+-    if (g_geometry.active && target_width > 0 && target_height > 0
+-        && image.width > 0 && image.height > 0) {
+-        const double long_out = double(std::max(target_width, target_height));
+-        const double short_uncropped = long_out
+-            * double(std::min(image.width, image.height))
+-            / double(std::max(image.width, image.height));
+-        if (short_uncropped > 1.0)
+-            frame_short_side_mm *= float(double(std::min(target_width, target_height)) / short_uncropped);
+-    }
++    const float frame_short_side_mm = g_frame_mm > 0.0f ? g_frame_mm : 24.0f;
+     // **Not only when the size changed.** A `--physmul` moves a millimetre, and the only thing
+     // that turns a millimetre into the pixel radius the kernel reads is this fold; skipping it at
+     // the baked size left the multiplier with nothing to act on. At the baked size the fold is
+@@ -2749,71 +2179,19 @@
+     }
+ 
+     fh_mark("config");
+-    // --- 3. scene planes, out of the associated RGBA the decoder hands over --
+-    if (!scene_path.empty()) {
+-        if (std::FILE *f = std::fopen(scene_path.c_str(), "wb")) {
+-            const float *src = source_rgba.empty() ? image.rgba : source_rgba.data();
+-            for (size_t i = 0; i < frame; ++i)
+-                std::fwrite(&src[i * 4], sizeof(float), 3, f);
+-            std::fclose(f);
+-            std::printf("wrote %s  %dx%d  scene\n", scene_path.c_str(), width, height);
+-        }
+-    }
+-    const float *scene = source_rgba.empty() ? decoded : source_rgba.data();
+-    // **Two scenes, on purpose.** `red/green/blue` is the photograph -- what the
+-    // meter reads and what the tone grid is solved on, exactly as before the
+-    // rebate existed. `canvas_*` is the same photograph on a strip of film,
+-    // which is what the kernels develop. With the rebate off the two are the
+-    // same vector and nothing about this duplicates work.
+-    const int meter_w = rebate_frame_w > 0 ? rebate_frame_w : width;
+-    const int meter_h = rebate_frame_h > 0 ? rebate_frame_h : height;
+-    const size_t meter_px = size_t(meter_w) * size_t(meter_h);
+-    std::vector<float> red(meter_px), green(meter_px), blue(meter_px);
+-    // Element-wise: 36 ms of strided reads on a 2240x2068 canvas, and the meter is
+-    // the only reader, so a row split changes nothing it can see.
+-    parallel_rows(meter_h, [&](int y) {
+-        const size_t row = size_t(y) * size_t(meter_w);
+-        const float *src = scene + row * 4;
+-        for (int x = 0; x < meter_w; ++x) {
+-            red[row + size_t(x)] = src[size_t(x) * 4 + 0];
+-            green[row + size_t(x)] = src[size_t(x) * 4 + 1];
+-            blue[row + size_t(x)] = src[size_t(x) * 4 + 2];
++    // The optical meter reads scene-linear RGB before any film or print stage.
++    const int meter_w = width, meter_h = height;
++    const size_t meter_px = frame;
++    std::vector<float> red(frame), green(frame), blue(frame);
++    parallel_rows(height, [&](int y) {
++        const size_t row = size_t(y) * width;
++        for (int x = 0; x < width; ++x) {
++            const size_t i = row + x;
++            red[i] = frame_io.scene[i * 4];
++            green[i] = frame_io.scene[i * 4 + 1];
++            blue[i] = frame_io.scene[i * 4 + 2];
+         }
+     });
+-    std::vector<float> canvas_r, canvas_g, canvas_b;
+-    if (!rebate_canvas.empty()) {
+-        if (rebate_canvas.size() != frame * 3) {
+-            std::printf("rebate: canvas is %zu floats, the frame needs %zu\n",
+-                        rebate_canvas.size(), frame * 3);
+-            return 2;
+-        }
+-        canvas_r.resize(frame);
+-        canvas_g.resize(frame);
+-        canvas_b.resize(frame);
+-        parallel_rows(height, [&](int y) {
+-            const size_t row = size_t(y) * size_t(width);
+-            const float *src = rebate_canvas.data() + row * 3;
+-            for (int x = 0; x < width; ++x) {
+-                canvas_r[row + size_t(x)] = src[size_t(x) * 3 + 0];
+-                canvas_g[row + size_t(x)] = src[size_t(x) * 3 + 1];
+-                canvas_b[row + size_t(x)] = src[size_t(x) * 3 + 2];
+-            }
+-        });
+-    }
+-    const float *dev_r = canvas_r.empty() ? red.data() : canvas_r.data();
+-    const float *dev_g = canvas_g.empty() ? green.data() : canvas_g.data();
+-    const float *dev_b = canvas_b.empty() ? blue.data() : canvas_b.data();
+-    if (!scene_from_cache) ffc_image_free(&image);
+-
+-    // The scene planes can also come straight from a dump, which is how a table change gets
+-    // measured without the decoder standing between the two runs.
+-    if (!input_prefix.empty()) {
+-        red = read_f32(input_prefix + "input-r.f32", frame);
+-        green = read_f32(input_prefix + "input-g.f32", frame);
+-        blue = read_f32(input_prefix + "input-b.f32", frame);
+-        if (red.empty() || green.empty() || blue.empty()) return 2;
+-        std::printf("scene planes from %s\n", input_prefix.c_str());
+-    }
+ 
+     fh_mark("planes");
+     // --- 4. the spectral tables ---------------------------------------------
+@@ -3605,273 +2983,14 @@
+         std::printf("tables -> %s{exposure,film,paper}.f32\n", dump_tables_prefix.c_str());
+     }
+ 
+-    if (g_cancelled.load()) return 3;
++    if (frame_io.cancel.load()) return filmroom::fotu::cancelled;
+     fh_mark("slots");
+-    std::vector<float> got_r(frame), got_g(frame), got_b(frame);
+-
+-    const int rc = fotufilm_halide_process_tile(
+-        dev_r, dev_g, dev_b,
+-        got_r.data(), got_g.data(), got_b.data(),
+-        width, height, width, height,
+-        0, 0, 0, 0, width, height,
+-        config.data(), exposure.data(), film.data(), paper.data(),
+-        kLutDimension, mask, seed);
+-    std::printf("process_tile -> %d  (mask 0x%x, seed %u)\n", rc, mask, seed);
+-    fh_mark("kernel");
+-    if (rc != 0) return 1;
+-    if (g_cancelled.load()) return 3;
+-
+-    // --- 6. what it says, against a bake dump's own output -------------------
+-    if (!compare_prefix.empty()) {
+-        std::vector<float> want_r = read_f32(compare_prefix + "output-r.f32", frame);
+-        std::vector<float> want_g = read_f32(compare_prefix + "output-g.f32", frame);
+-        std::vector<float> want_b = read_f32(compare_prefix + "output-b.f32", frame);
+-        if (want_r.empty() || want_g.empty() || want_b.empty()) return 2;
+-        const std::vector<float> *mine[3] = {&got_r, &got_g, &got_b};
+-        const std::vector<float> *theirs[3] = {&want_r, &want_g, &want_b};
+-        const char *names[3] = {"r", "g", "b"};
+-        int bad = 0;
+-        for (int c = 0; c < 3; ++c) {
+-            size_t different = 0;
+-            double worst = 0, sum = 0;
+-            for (size_t i = 0; i < frame; ++i) {
+-                const double d = std::fabs(double((*mine[c])[i]) - double((*theirs[c])[i]));
+-                if (d != 0) ++different;
+-                sum += d;
+-                if (d > worst) worst = d;
+-            }
+-            std::printf("%s: differing %zu/%zu  max %.9g  mean %.9g\n",
+-                        names[c], different, frame, worst, sum / double(frame));
+-            if (different != 0) ++bad;
+-        }
+-        std::printf(bad == 0 ? "IDENTICAL\n" : "DIFFERENT\n");
+-        if (bad != 0) return 1;
+-    }
+-
+-    // --- 7. the picture ------------------------------------------------------
+-    std::vector<float> interleaved(frame * 3);
+-    for (size_t i = 0; i < frame; ++i) {
+-        interleaved[i * 3 + 0] = got_r[i];
+-        interleaved[i * 3 + 1] = got_g[i];
+-        interleaved[i * 3 + 2] = got_b[i];
+-    }
+-    if (!display_path.empty()) {
+-        const std::vector<float> &p3 = interleaved;
+-        if (std::FILE *f = std::fopen(display_path.c_str(), "wb")) {
+-            std::fwrite(p3.data(), sizeof(float), p3.size(), f);
+-            std::fclose(f);
+-            std::printf("wrote %s  %dx%d  display-linear P3\n", display_path.c_str(), width, height);
+-        }
+-    }
+-    fh_mark("tones");
+-
+-    // The view layer runs on what a display would show, which is what the JNI
+-    // hands `apply_pixel`: encode, adjust, decode. Zero on every control is the
+-    // untouched develop, byte for byte.
+-    if (!g_view.neutral() && g_view.spatial) {
+-        // Sharpening and texture need whole rows; they are their own pass.
+-        spk_adjust::apply_float_spatial(interleaved.data(), uint32_t(width),
+-                                        uint32_t(height), g_view);
+-    } else if (!g_view.neutral()) {
+-        for (std::size_t i = 0; i < frame; ++i) {
+-            double c[3];
+-            for (int k = 0; k < 3; ++k) {
+-                const float v = interleaved[i * 3 + k];
+-                double e = v <= 0.0031308f ? double(v) * 12.92
+-                                           : 1.055 * std::pow(double(v), 1.0 / 2.4) - 0.055;
+-                c[k] = e < 0.0 ? 0.0 : (e > 1.0 ? 1.0 : e);
+-            }
+-            spk_adjust::apply_pixel(c, int(i % std::size_t(width)),
+-                                    int(i / std::size_t(width)),
+-                                    int(width), int(height), g_view);
+-            for (int k = 0; k < 3; ++k) {
+-                const double e = c[k] < 0.0 ? 0.0 : (c[k] > 1.0 ? 1.0 : c[k]);
+-                interleaved[i * 3 + k] = float(e <= 0.04045 ? e / 12.92
+-                                                            : std::pow((e + 0.055) / 1.055, 2.4));
+-            }
+-        }
+-    }
+-
+-    std::vector<uint8_t> rgb;
+-    display_p3(interleaved.data(), int(frame), rgb);
+-    fh_mark("display");
+-    // Where there is no film the print shows the scan's light: the perforations,
+-    // which this chain cannot see otherwise -- a hole and clear base both reach
+-    // the kernel as "no exposure" and both print the same grey.
+-    if (!rebate_P.empty())
+-        rebate::print_after(rebate_P, rgb.data(), width, height,
+-                            rebate_gate.empty() ? nullptr : rebate_gate.data(),
+-                            rebate_film.empty() ? nullptr : rebate_film.data(),
+-                            rebate_ink.empty() ? nullptr : rebate_ink.data());
+-
+-    // Film Border Positive is the same developed strip, scanned and inverted.
+-    // The rebate and its lettering already sit in the print domain here, so what
+-    // the inversion changes is the perforations: a hole is clear film, and a
+-    // clear hole scans white but prints black ("black perforations").
+-    if (g_pf_kind == "film-positive" && !rebate_film.empty()) {
+-        const size_t px = size_t(width) * size_t(height);
+-        for (size_t i = 0; i < px && i < rebate_film.size(); ++i) {
+-            if (rebate_film[i] != 0) continue;
+-            uint8_t *p = rgb.data() + i * 3;
+-            p[0] = uint8_t(p[0] < 24 ? p[0] : 24);
+-            p[1] = uint8_t(p[1] < 24 ? p[1] : 24);
+-            p[2] = uint8_t(p[2] < 24 ? p[2] : 24);
+-        }
+-    }
+-
+-    fh_mark("rebate-print");
+-    // The print frame: the picture is formed first, then placed on its material.
+-    // Film Border / Film Border Positive belong to the rebate above.
+-    if (!g_pf_kind.empty() && g_pf_kind != "none") {
+-        const print_frame::Kind pk = print_frame::kind_from_id(g_pf_kind);
+-        // A film border is drawn here when the gauge is one of print_frame's;
+-        // 135 and the 120 frames stay on the rebate above.
+-        const bool film_here = print_frame::is_film_kind(pk) && pf_draws_film();
+-        if (pk != print_frame::Kind::None && (!print_frame::is_film_kind(pk) || film_here)) {
+-            print_frame::Request pf;
+-            pf.kind = pk;
+-            pf.gauge = g_pf_gauge;
+-            pf.frames = g_pf_frames;
+-            pf.medium_format_back = g_pf_medium_back;
+-            pf.frame_no = g_rebate_num > 0 ? std::to_string(g_rebate_num) : std::string();
+-            pf.inscription = g_rebate_text;
+-            pf.stock = stock_id;
+-            pf.margin_mm = g_pf_margin;
+-            pf.framing_x = g_pf_fx;
+-            pf.framing_y = g_pf_fy;
+-            std::memcpy(pf.paper_rgb, g_pf_paper, sizeof pf.paper_rgb);
+-            std::memcpy(pf.film_rgb, g_pf_film, sizeof pf.film_rgb);
+-            std::memcpy(pf.film_light, g_pf_film_light, sizeof pf.film_light);
+-            std::memcpy(pf.film_ink, g_pf_film_ink, sizeof pf.film_ink);
+-            std::memcpy(pf.film_bar, g_pf_film_bar, sizeof pf.film_bar);
+-            std::memcpy(pf.paper_dense, g_pf_paper_dense, sizeof pf.paper_dense);
+-            pf.draws_bars = g_pf_bars_ok;
+-            pf.shows_print = g_pf_etext;
+-            if (pk == print_frame::Kind::FilmPositive) {
+-                // `Film Border Positive` is the strip scanned and inverted: a
+-                // dark rebate, light edge printing and black perforations. The
+-                // rebate is `invertedBaseRGB` (0.004 linear, official), and the
+-                // lettering and the code come up light on it.
+-                for (int k = 0; k < 3; ++k) {
+-                    pf.film_rgb[k] = 0.0517;    // sRGB of 0.004 linear
+-                    pf.film_light[k] = 0.0517;  // the strip's own fill
+-                    pf.film_ink[k] = 0.92;
+-                    pf.film_bar[k] = 0.92;
+-                }
+-            }
+-            print_frame::Layout pl;
+-            std::string pf_error;
+-            if (print_frame::layout(pf, int(width), int(height), pl, pf_error)) {
+-                std::vector<uint8_t> framed;
+-                print_frame::compose(pf, pl, rgb.data(), int(width), int(height), framed);
+-                rgb.swap(framed);
+-                std::printf("print-frame | %s  canvas %dx%d (%.1f x %.1f mm)  picture %dx%d at %d,%d  %.3f px/mm"
+-                            "  frames %d%s  gauge %s\n",
+-                            print_frame::kind_id(pk), pl.canvas_w, pl.canvas_h,
+-                            pl.sheet_w_mm, pl.sheet_h_mm, pl.photo_w, pl.photo_h,
+-                            pl.photo_x, pl.photo_y, pl.px_per_mm,
+-                            pl.frames, pl.exposes_edges ? " (edges open)" : "",
+-                            g_pf_gauge.c_str());
+-                width = uint32_t(pl.canvas_w);
+-                height = uint32_t(pl.canvas_h);
+-                frame = size_t(width) * size_t(height);
+-            } else {
+-                std::printf("print-frame | %s\n", pf_error.c_str());
+-                return 2;
+-            }
+-        }
+-    }
+-
+-    // The codecs library writes the P3 profile with the pixels, so a JPEG out of here carries the
+-    // same colour the PPM's numbers mean. Alpha is ignored by the encoder.
+-    const bool jpeg = out_path.size() > 4
+-        && (out_path.compare(out_path.size() - 4, 4, ".jpg") == 0
+-            || out_path.compare(out_path.size() - 5, 5, ".jpeg") == 0);
+-    if (jpeg) {
+-        if (!ffc_can_encode("image/jpeg")) {
+-            std::printf("this build cannot write JPEG\n");
+-            return 1;
+-        }
+-        std::vector<uint8_t> rgba(size_t(frame) * 4);
+-        for (size_t i = 0; i < frame; ++i) {
+-            rgba[i * 4 + 0] = rgb[i * 3 + 0];
+-            rgba[i * 4 + 1] = rgb[i * 3 + 1];
+-            rgba[i * 4 + 2] = rgb[i * 3 + 2];
+-            rgba[i * 4 + 3] = 255;
+-        }
+-        char error[512] = {0};
+-        // The metadata policy is the Mac app's default: the source's camera,
+-        // exposure and lens records travel with the print, its location does not.
+-        const int32_t status = ffc_encode(out_path.c_str(), "image/jpeg", rgba.data(), 8,
+-                                          uint32_t(width), uint32_t(height), quality,
+-                                          source_exif.empty() ? nullptr : source_exif.data(),
+-                                          source_exif.size(),
+-                                          0 /* keep_location */, error, sizeof error);
+-        if (status != 0) {
+-            std::printf("ffc_encode failed (%d): %s\n", status, error);
+-            return 1;
+-        }
+-        std::printf("wrote %s  %dx%d  q%.2f\n", out_path.c_str(), width, height, quality);
+-        fh_mark("encode");
+-        return 0;
+-    }
+-    // **The grading file.** Chosen by the caller's extension so the C entry point
+-    // keeps one signature: `.tif`/`.tiff` asks for linear 16-bit Display P3.
+-    const bool tiff = out_path.size() > 4
+-        && (out_path.compare(out_path.size() - 4, 4, ".tif") == 0
+-            || out_path.compare(out_path.size() - 5, 5, ".tiff") == 0);
+-    if (tiff) {
+-        std::string error;
+-        const std::string icc = resources_dir.empty() ? std::string()
+-                                                      : resources_dir + "/io/linear-P3.icc";
+-        if (!write_tiff16_linear(out_path, interleaved.data(), int(width), int(height), icc, error)) {
+-            std::printf("%s\n", error.c_str());
+-            return 1;
+-        }
+-        std::printf("wrote %s  %dx%d  16-bit linear Display P3%s\n", out_path.c_str(),
+-                    width, height, icc.empty() ? " (no ICC)" : "");
+-        return 0;
+-    }
+-    // **One extension, one encoder, and nothing else.**
+-    //
+-    // `.png` used to fall through to here and come out as a PPM with a .png
+-    // name -- silently, from a code path that looked like it had succeeded. The
+-    // app then could not decode its own intermediate, deleted it, and reported
+-    // a MediaStore failure that had nothing to do with MediaStore. A name this
+-    // build does not encode is now an error, so the caller reads what happened.
+-    const bool ppm = out_path.size() > 4
+-        && (out_path.compare(out_path.size() - 4, 4, ".ppm") == 0
+-            || out_path.compare(out_path.size() - 4, 4, ".pnm") == 0);
+-    if (!ppm) {
+-        std::printf("cannot write %s: this build encodes .jpg, .tif and .ppm only\n",
+-                    out_path.c_str());
+-        return 2;
+-    }
+-    if (!write_ppm(out_path, rgb, width, height)) {
+-        std::printf("cannot write %s\n", out_path.c_str());
+-        return 1;
+-    }
+-    std::printf("wrote %s  %dx%d\n", out_path.c_str(), width, height);
+-    return 0;
+-}
+-
+-// ---------------------------------------------------------------------------
+-// The one entry point a host needs. A phone has no argv, so this assembles one and calls the same
+-// path the CLI does; the picture, the tables and the slots are therefore identical by construction.
+-// ---------------------------------------------------------------------------
+-/// Raises the cancel flag. The UI calls this while a render is in flight; the render answers 3
+-/// and writes nothing.
+-/// The development conditions a stock lists, so the UI can offer only steps the pack carries.
+-extern "C" int fh_push_stops(const char *resources, const char *stock, float *out, int capacity) {
+-    if (!resources || !stock || !out || capacity <= 0) return 0;
+-    const std::vector<float> listed =
+-        film::push_stops(std::string(resources) + "/push.bin", stock);
+-    const int n = int(std::min<size_t>(listed.size(), size_t(capacity)));
+-    for (int i = 0; i < n; ++i) out[i] = listed[size_t(i)];
+-    return n;
+-}
+-
+-extern "C" void fh_cancel(void) { g_cancelled.store(true); }
++    // The meter's planes do not need to stay live during the Vulkan passes.
++    std::vector<float>().swap(red);
++    std::vector<float>().swap(green);
++    std::vector<float>().swap(blue);
++    return filmroom::fotu::develop(frame_io, config.data(), exposure, film, paper, mask, seed);
++}
+ 
+ /**
+  * Every option back to the engine's own default, before one call.
+@@ -3947,174 +3066,12 @@
+     g_pf_bars_ok = false;
+ }
+ 
+-extern "C" int fh_process(const char *resources, const char *config_prefix, const char *photo,
+-                          const char *out, const char *stock, const char *paper,
+-                          int max_edge, int screen_medium, float ev, float highlights,
+-                          float shadows, float saturation, float vibrance, float quality,
+-                          float warmth, float tint, float flare, float grade_lift, float grade_gain,
+-                          float expired_years, float bleach, const char *table_cache,
+-                          const char *meter_prefix, float push_stops, const char *slots) {
+-    bool medium_negative = false;    // `.negative`: no sheet, so no timing either
++int filmroom::fotu::render(const Frame &frame, const std::vector<std::string> &options) {
+     reset_options();
+-    g_cancelled.store(false);
+-    std::vector<std::string> args = {"fh", photo, config_prefix, out,
+-                                     "--max-edge", std::to_string(max_edge),
+-                                     "--self-tables", resources,
+-                                     "--stock", stock, "--paper", paper,
+-                                     "--quality", std::to_string(quality)};
+-    if (screen_medium) args.push_back("--screen");
+-    // The camera's spectral correction ships beside the skeletons; a package without it simply
+-    // decodes uncalibrated, which is what the engine does when no profile resolves.
+-    if (resources && *resources) {
+-        args.push_back("--camera-profile");
+-        args.push_back(resources);
+-    }
+-    if (push_stops != 0.0f) {
+-        args.push_back("--push");
+-        args.push_back(std::to_string(push_stops));
+-    }
+-    // Auto Levels: the stock's baseline reading sits beside its skeleton, so a frame the
+-    // package never saw is re-metered rather than printed on the reference scene's levels.
+-    // The configuration already carries the metered levels: it was dumped after Auto Levels ran
+-    // on it. Re-metering here would apply a second, differently-derived set, so `--meter` is only
+-    // passed when a caller explicitly asks for it (the probes do; the app does not).
+-    // **The skeleton's own meter, unless the caller names another.** Each per-medium skeleton
+-    // ships a `meter.bin` beside it -- the levels Auto Levels read on the scene the skeleton was
+-    // baked from. Skipping it leaves the metered slots at that scene's values and the picture
+-    // comes back 0.4 of a stop dark with the contrast flattened, which is what "our render and
+-    // the web demo are different pictures" was.
+-    // **Not implicitly.** The per-medium skeletons and the stock-level `meter.bin` were baked
+-    // from different photographs: re-metering against that baseline moves the mid-points and the
+-    // shadow lift by another scene's worth, and the print comes back a sixth of a stop dark on a
+-    // frame the skeleton never saw. The one slot that genuinely follows the frame is the film
+-    // boost, and `run()` re-derives that itself. Set `FH_METER=<dir>` to meter explicitly.
+-    if (const char *explicit_meter = std::getenv("FH_METER")) {
+-        if (*explicit_meter) { args.push_back("--meter"); args.push_back(explicit_meter); }
+-    }
+-    if (slots && *slots) {
+-        // "30=0.0136;453=0.2" -- one string keeps fh_process's signature stable as the panel grows.
+-        // A prefix changes the verb: "mul:30=1.6" multiplies, "add:454=0.3" offsets,
+-        // "physmul:halationSigmaMM_0=2" scales the metre-scale physics before it is folded.
+-        std::string text(slots);
+-        size_t at = 0;
+-        while (at <= text.size()) {
+-            const size_t end = text.find(';', at);
+-            const std::string one = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+-            if (!one.empty()) {
+-                if (one.rfind("grain:", 0) == 0) { args.push_back("--grain"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("hd:", 0) == 0) { args.push_back("--highlight-detail"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("pc:", 0) == 0) { args.push_back("--print-correction"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("hc:", 0) == 0) { args.push_back("--halation-colour"); args.push_back(one.substr(3)); }
+-                // The couplers, the fringe, the two output levels, the printer preflash.
+-                else if (one.rfind("crg:", 0) == 0) { args.push_back("--coupler-rg"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("cgb:", 0) == 0) { args.push_back("--coupler-gb"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("cr:", 0) == 0) { args.push_back("--coupler-reach"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("cs:", 0) == 0) { args.push_back("--coupler-self"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("frr:", 0) == 0) { args.push_back("--fringe-radius"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("fr:", 0) == 0) { args.push_back("--fringe"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("bp:", 0) == 0) { args.push_back("--black-point"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("wp:", 0) == 0) { args.push_back("--white-point"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("ppf:", 0) == 0) { args.push_back("--printer-preflash"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("sd:", 0) == 0) { args.push_back("--shadow-detail"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("grainsize:", 0) == 0) { args.push_back("--grain-size"); args.push_back(one.substr(10)); }
+-                else if (one.rfind("grainscale:", 0) == 0) { args.push_back("--grain-scale"); args.push_back(one.substr(11)); }
+-                else if (one.rfind("gm:", 0) == 0) { args.push_back("--mottle"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("gsc:", 0) == 0) { args.push_back("--grade-space"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("plt:", 0) == 0) { args.push_back("--print-light"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("dsr:", 0) == 0) { args.push_back("--digital-reference"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("enl:", 0) == 0) { args.push_back("--enlarger"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("lct:", 0) == 0) { args.push_back("--local-tone"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("prn:", 0) == 0) { args.push_back("--printer"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("prl:", 0) == 0) { args.push_back("--printer-lamp"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("prm:", 0) == 0) { args.push_back("--printer-magenta"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("pry:", 0) == 0) { args.push_back("--printer-yellow"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("pre:", 0) == 0) { args.push_back("--printer-exposure"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("prr:", 0) == 0) { args.push_back("--printer-red"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("prg:", 0) == 0) { args.push_back("--printer-green"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("prb:", 0) == 0) { args.push_back("--printer-blue"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("graincolour:", 0) == 0) { args.push_back("--grain-colour"); args.push_back(one.substr(12)); }
+-                else if (one.rfind("grainsoft:", 0) == 0) { args.push_back("--grain-softness"); args.push_back(one.substr(10)); }
+-                else if (one.rfind("grainlayers:", 0) == 0) { args.push_back("--grain-layers"); args.push_back(one.substr(12)); }
+-                else if (one.rfind("exif:", 0) == 0) { args.push_back("--exif"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("geo:", 0) == 0) { args.push_back("--geometry"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("view:", 0) == 0) { args.push_back("--view"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("mm:", 0) == 0) { args.push_back("--frame-mm"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("rebate:", 0) == 0) { args.push_back("--rebate"); args.push_back(one.substr(7)); }
+-                else if (one.rfind("rgate:", 0) == 0) { args.push_back("--rgate"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("rtext:", 0) == 0) { args.push_back("--rtext"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("rfog:", 0) == 0) { args.push_back("--rfog"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("rleaks:", 0) == 0) { args.push_back("--rleaks"); args.push_back(one.substr(7)); }
+-                else if (one.rfind("rnum:", 0) == 0) { args.push_back("--rnum"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("rcam:", 0) == 0) { args.push_back("--rcam"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("rfr:", 0) == 0) { args.push_back("--rfr"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("rdate:", 0) == 0) { args.push_back("--rdate"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("rplace:", 0) == 0) { args.push_back("--rplace"); args.push_back(one.substr(7)); }
+-                else if (one.rfind("rstyle:", 0) == 0) { args.push_back("--rstyle"); args.push_back(one.substr(7)); }
+-                else if (one.rfind("rcorner:", 0) == 0) { args.push_back("--rcorner"); args.push_back(one.substr(8)); }
+-                else if (one.rfind("rsize:", 0) == 0) { args.push_back("--rsize"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("rinsx:", 0) == 0) { args.push_back("--rinsx"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("rinsy:", 0) == 0) { args.push_back("--rinsy"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("rfn:", 0) == 0) { args.push_back("--rfn"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("rcar:", 0) == 0) { args.push_back("--rcar"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("rholes:", 0) == 0) { args.push_back("--rholes"); args.push_back(one.substr(7)); }
+-                else if (one.rfind("pf:", 0) == 0) { args.push_back("--pf"); args.push_back(one.substr(3)); }
+-                else if (one.rfind("pfg:", 0) == 0) { args.push_back("--pfgauge"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("pffr:", 0) == 0) { args.push_back("--pfframes"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("pfcam:", 0) == 0) { args.push_back("--pfcam"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("etext:", 0) == 0) { args.push_back("--etext"); args.push_back(one.substr(6)); }
+-                else if (one.rfind("pfm:", 0) == 0) { args.push_back("--pfmargin"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("pffx:", 0) == 0) { args.push_back("--pffx"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("pffy:", 0) == 0) { args.push_back("--pffy"); args.push_back(one.substr(5)); }
+-                else if (one.rfind("curves:", 0) == 0) { args.push_back("--curves"); args.push_back(one.substr(7)); }
+-                else if (one.rfind("mulrange:", 0) == 0) { args.push_back("--mulrange"); args.push_back(one.substr(9)); }
+-                else if (one.rfind("physmul:", 0) == 0) { args.push_back("--physmul"); args.push_back(one.substr(8)); }
+-                else if (one.rfind("mul:", 0) == 0) { args.push_back("--mul"); args.push_back(one.substr(4)); }
+-                else if (one.rfind("add:", 0) == 0) { args.push_back("--add"); args.push_back(one.substr(4)); }
+-                else { args.push_back("--slot"); args.push_back(one); }
+-            }
+-            if (end == std::string::npos) break;
+-            at = end + 1;
+-        }
+-    }
+-    if (expired_years > 0.0f) { args.push_back("--expired"); args.push_back(std::to_string(expired_years)); }
+-    if (bleach > 0.0f) { args.push_back("--bleach"); args.push_back(std::to_string(bleach)); }
+-    if (table_cache && *table_cache) {
+-        args.push_back("--table-cache");
+-        args.push_back(table_cache);
+-    }
+-    if (ev != 0.0f) { args.push_back("--ev"); args.push_back(std::to_string(ev)); }
+-    if (warmth != 0.0f) { args.push_back("--warmth"); args.push_back(std::to_string(warmth)); }
+-    if (tint != 0.0f) { args.push_back("--tint"); args.push_back(std::to_string(tint)); }
+-    if (flare != 0.0f) { args.push_back("--flare"); args.push_back(std::to_string(flare)); }
+-    if (grade_lift != 0.0f) { args.push_back("--grade-lift"); args.push_back(std::to_string(grade_lift)); }
+-    if (grade_gain != 0.0f) { args.push_back("--grade-gain"); args.push_back(std::to_string(grade_gain)); }
+-    if (highlights != 0.0f || shadows != 0.0f || saturation != 1.0f || vibrance != 0.0f) {
+-        args.push_back("--highlights"); args.push_back(std::to_string(highlights));
+-        args.push_back("--shadows"); args.push_back(std::to_string(shadows));
+-        args.push_back("--saturation"); args.push_back(std::to_string(saturation));
+-        args.push_back("--vibrance"); args.push_back(std::to_string(vibrance));
+-    }
++    std::vector<std::string> args = {"filmroom-fotu", "", options.at(0), ""};
++    args.insert(args.end(), options.begin() + 1, options.end());
+     std::vector<char *> argv;
+     argv.reserve(args.size());
+-    for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+-    // **A failed allocation must not take the app with it.** A 100 MP JPEG decodes to a
+-    // float RGBA frame (16 bytes a pixel); `std::vector` throws when that does not fit, and the
+-    // exception used to cross the C ABI boundary and abort the process -- mid-export, with no
+-    // message and nothing the Java side could catch. Report it as a code instead.
+-    try {
+-        return run(int(argv.size()), argv.data());
+-    } catch (const std::bad_alloc &) {
+-        std::fprintf(stderr, "[fh] out of memory\n");
+-        return 4;
+-    } catch (const std::exception &e) {
+-        std::fprintf(stderr, "[fh] threw: %s\n", e.what());
+-        return 5;
+-    } catch (...) {
+-        std::fprintf(stderr, "[fh] threw: unknown\n");
+-        return 5;
+-    }
+-}
+-
+-#ifndef FH_NO_MAIN
+-int main(int argc, char **argv) { return run(argc, argv); }
+-#endif
++    for (auto &arg : args) argv.push_back(arg.data());
++    return run(int(argv.size()), argv.data(), frame);
++}

@@ -1,6 +1,8 @@
 package dev.filmroom.model
 
 import org.json.JSONObject
+import dev.filmroom.fotufilm.EditorEngine
+import dev.filmroom.fotufilm.FotuSettings
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -96,6 +98,8 @@ data class EditorState(
     // null follows each film's default; explicit choice survives a forced reversal/direct route.
     val preferredOutputRoute: String? = null,
     val profileCorrections: Boolean = true,
+    val editorEngine: EditorEngine = EditorEngine.FILMROOM,
+    val fotufilm: FotuSettings = FotuSettings.DEFAULT,
 ) {
     init { require(filmBorderStage in 0..1) }
     val preImagingBorder get()=filmBorder && filmBorderStage==1
@@ -198,6 +202,9 @@ data class EditorState(
     }
     fun withPresentationTransform(value:CompositionTransform)=if(filmBorder)copy(composition=value) else copy(crop=crop.copy(transform=value))
     fun json(mode: String = "preview", includePresentation: Boolean = true) = JSONObject().apply {
+        if (editorEngine == EditorEngine.FOTUFILM) put("editorEngine", editorEngine.id)
+        if (editorEngine == EditorEngine.FOTUFILM || includePresentation && fotufilm != FotuSettings.DEFAULT)
+            put("fotufilm", fotufilm.json())
         if(includePresentation){
             put("imprint",imprint.json())
             put("filmBorder",filmBorder);put("filmBorderStage",filmBorderStage)
@@ -292,6 +299,8 @@ data class EditorState(
                     else->null
                 }
             EditorState(
+                editorEngine=EditorEngine.read(j.optString("editorEngine", EditorEngine.FILMROOM.id)),
+                fotufilm=j.optJSONObject("fotufilm")?.let(FotuSettings::read) ?: FotuSettings.DEFAULT,
                 filmDevelopmentTime=j.optDouble("filmDevelopmentTime",0.0).toFloat(),paperDevelopmentTime=j.optDouble("paperDevelopmentTime",0.0).toFloat(),
                 imprint=j.optJSONObject("imprint")?.let{dev.filmroom.imprint.ImprintSettings.fromJson(it)} ?: dev.filmroom.imprint.ImprintSettings(),
                 filmBorder=j.optBoolean("filmBorder",false),

@@ -3,6 +3,9 @@ package dev.filmroom.presets
 import android.app.Application
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.imprint.ImprintSettings
+import dev.filmroom.fotufilm.EditorEngine
+import dev.filmroom.fotufilm.FotuSettings
+import dev.filmroom.fotufilm.FotuStock
 import dev.filmroom.model.CompositionTransform
 import dev.filmroom.model.CropMode
 import dev.filmroom.model.CropSettings
@@ -120,6 +123,14 @@ class SavedPresetCoverageHostTest {
         probe("negativeWhiteHoles") { it.copy(negativeWhiteHoles = false) },
         probe("preferredOutputRoute") { it.copy(preferredOutputRoute = "direct") },
         probe("profileCorrections") { it.copy(profileCorrections = false) },
+        probe("editorEngine") { it.copy(editorEngine=EditorEngine.FOTUFILM) },
+        probe("fotufilm.stock") { it.copy(fotufilm=it.fotufilm.selectStock(
+            FotuStock("gold200","Gold 200","Kodak",false,false,setOf("screen"),listOf(0f)))) },
+        probe("fotufilm.medium") { it.copy(fotufilm=it.fotufilm.selectMedium("vision-2383")) },
+        probe("fotufilm.push") { it.copy(fotufilm=it.fotufilm.selectPush(1f)) },
+        probe("fotufilm.values") { it.copy(fotufilm=it.fotufilm.setting(FotuSettings.sliderById.getValue("ev"),1f)) },
+        probe("fotufilm.selections") { it.copy(fotufilm=it.fotufilm.choosing(
+            FotuSettings.choices.first { choice->choice.id=="grain-model" },"film")) },
         probe("imprint.dateStyle") { it.copy(imprint = it.imprint.copy(dateStyle = "canon_luna")) },
         probe("imprint.corner") { it.copy(imprint = it.imprint.copy(corner = "top_left")) },
         probe("imprint.size") { it.copy(imprint = it.imprint.copy(size = 1.4)) },
@@ -144,9 +155,9 @@ class SavedPresetCoverageHostTest {
     // This is a fixed schema marker, not a user control. New exclusions require an explicit reason.
     private val fixedMetadata = mapOf<String, Any>("imprint.layoutVersion" to 1)
     private val fieldAliases = mapOf("brightness" to "brightnessEv", "filmExposure" to "filmExposureEv",
-        "grain" to "grainAmount", "halation" to "halationAmount")
+        "grain" to "grainAmount", "halation" to "halationAmount", "fotufilm.selections" to "fotufilm.choices")
     private val nestedTypes = setOf(EditorState::class.java, ImprintSettings::class.java,
-        CompositionTransform::class.java, CropSettings::class.java)
+        CompositionTransform::class.java, CropSettings::class.java, FotuSettings::class.java)
 
     private fun leaves(value: Any, prefix: String = ""): Map<String, Any?> = buildMap {
         value.javaClass.declaredFields.filter { !Modifier.isStatic(it.modifiers) && !it.isSynthetic }.forEach { field ->
@@ -158,6 +169,7 @@ class SavedPresetCoverageHostTest {
                     assertNotNull("Add an explicit fixture for nullable nested state $path", child)
                     putAll(leaves(child!!, path))
                 }
+                prefix=="fotufilm" && Map::class.java.isAssignableFrom(field.type) -> put(path,child)
                 field.type.isPrimitive || field.type == String::class.java || field.type.isEnum ||
                     Number::class.java.isAssignableFrom(field.type) -> put(path, child)
                 else -> fail("Unknown state type at $path: ${field.type.name}; recurse into it explicitly")

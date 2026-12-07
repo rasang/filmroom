@@ -277,7 +277,7 @@ class SavedPresetsUiHostTest {
                 val activity=host.get();setup(activity,EditorState())
                 val root=activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
                 root.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));root.layout(0,0,width,height)
-                val compare=button(activity,"compare");val recipe=button(activity,"recipeButton");val info=button(activity,"infoButton");val photo=field(activity,"photo") as View
+                val compare=button(activity,"compare");val recipe=button(activity,"recipeButton");val info=button(activity,"editorEngineButton");val photo=field(activity,"photo") as View
                 assertTrue(recipe.left>=info.right);assertTrue(recipe.right<compare.left)
                 assertEquals(1,all(root).count{it.tag=="saved-recipes"})
                 assertFalse(all(root).any{it.tag in listOf("load-saved-preset","save-saved-preset")})

@@ -28,7 +28,7 @@ android {
         // Android extracts JNI libraries on install; ELF remains 16 KiB aligned.
         dex.useLegacyPackaging = true
         jniLibs.useLegacyPackaging = true
-        jniLibs.keepDebugSymbols += setOf("**/libfilm_engine.so", "**/libfilm_codecs.so")
+        jniLibs.keepDebugSymbols += setOf("**/libfilm_engine.so", "**/libfilm_codecs.so", "**/libfilmroom_fotufilm.so")
     }
     testOptions { unitTests.isReturnDefaultValues = true; unitTests.isIncludeAndroidResources = true }
 }
@@ -85,6 +85,7 @@ val packedAssets = layout.buildDirectory.dir("generated/packedAssets")
 val preparePackedEngineAssets by tasks.registering(Sync::class) {
     dependsOn(verifyEffectAudioAssets)
     from("src/main/assets")
+    from(layout.buildDirectory.dir("generated/fotufilmAssets")) { exclude(".complete") }
     exclude("engine-data/luts/spectral_upsampling/irradiance_xy_tc.npy")
     into(packedAssets)
     inputs.file("src/main/assets/engine-data/luts/spectral_upsampling/irradiance_xy_tc.npy")

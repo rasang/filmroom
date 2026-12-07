@@ -246,7 +246,7 @@ internal class SavedPresetDialogs(
                 try {
                     val loaded = withContext(Dispatchers.IO) { measured("store read and names") {
                         val presets = store.list()
-                        presets to presets.map { it.name }
+                        presets to presets.map { if(it.editorEngine==dev.filmroom.fotufilm.EditorEngine.FOTUFILM) it.name+" · Fotufilm" else it.name }
                     } }
                     if (!active(target)) return@launch
                     measured("list bind") {
@@ -346,6 +346,11 @@ internal class SavedPresetDialogs(
 
     private fun unchanged() = state().let { it.editable && !it.compositionEditing && it.photo?.cacheKey == source && it.parameters == baseline }
     private fun validateStocks(parameters: EditorState) {
+        if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
+            if (!dev.filmroom.fotufilm.FotuCatalog.supported(activity,parameters.fotufilm))
+                throw SavedPresetStore.Failure(SavedPresetStore.Problem.INCOMPATIBLE)
+            return
+        }
         val rows = org.json.JSONObject(activity.assets.open("engine-data/profile_catalog.json").bufferedReader().use { it.readText() }).getJSONArray("profiles")
         if (!dev.filmroom.model.StockSelectionValidation.isSupported(parameters, rows))
             throw SavedPresetStore.Failure(SavedPresetStore.Problem.INCOMPATIBLE)

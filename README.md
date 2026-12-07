@@ -183,6 +183,8 @@ This product includes DNG technology under license by Adobe.（本产品包含�
 
 Filmroom 的胶片与相纸引擎基于 Andrea Volpato 的 [spektrafilm](https://github.com/andreavolpato/spektrafilm) 及 [spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs) 的 Rust 移植工作。
 
+Fotufilm 使用 MUAStudio Inc. 的 Fotufilm v1.16 Vulkan 内核及对应胶卷档案。参数准备移植自 [SpektraLab-Android](https://github.com/SAINTTaiYi/SpektraLab-Android/tree/b17e73b4f1189ab2163e56414e5f6090236bfd7d)，Filmroom 提供原图输入、编辑器和导出。构建输入与许可见 [Fotufilm 构建说明](native/fotufilm/README.md)。
+
 程序代码遵循 [GPL-3.0](LICENSE)；相关胶片档案与 LUT 数据遵循 **CC BY-SA 4.0**，见[上游许可与数据声明](app/src/main/assets/licenses/SPEKTRAFILM_LICENSE.txt)。其他组件保留各自的[许可和声明](app/src/main/assets/licenses)，恢复预设图标来自 [Material Symbols](third-party/material-symbols-reset-settings/NOTICE.txt)。
 
 胶卷选择插画为项目原创素材，边框包含参考重绘与模型化表现，并非原始胶片扫描；[素材说明](docs/FILM_STOCK_ARTWORK.md)保留来源与限制。Kodak、Fujifilm 及胶片名称归各权利人所有，仅用于识别配置，不表示合作或背书。
