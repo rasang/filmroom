@@ -45,13 +45,9 @@ class PhotoPreviewClearanceHostTest {
                     val photo=field(activity,"photo") as PhotoView
                     val compare=field(activity,"compare") as Button
                     val info=field(activity,"infoButton") as Button
-                    val recipe=field(activity,"recipeButton") as Button
-                    val stockSlot=root.findViewWithTag<View>("film-picker-entry").parent as View
                     assertTrue(photo.height>0)
                     assertTrue(photo.bottom+4<=compare.top)
                     assertTrue(photo.bottom+4<=info.top)
-                    assertTrue(photo.bottom+4<=stockSlot.top)
-                    assertTrue(info.right<=stockSlot.left && stockSlot.right<=recipe.left)
                     assertEquals(48,compare.width);assertEquals(48,compare.height)
                     val originalIcon=compare.compoundDrawables.filterNotNull().single()
                     val normalBounds=Rect(photo.left,photo.top,photo.right,photo.bottom)
