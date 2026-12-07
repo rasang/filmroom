@@ -8,7 +8,12 @@ and owns the linear sRGB export spool. See [NOTICE.txt](NOTICE.txt) for the
 source revisions and licenses.
 
 Build on an x86-64 Linux host with Android NDK r27c, CMake 3.28 or newer, Ninja,
-LLVM/Clang/LLD 21 and their development packages.
+SPIRV-Cross, LLVM/Clang/LLD 21 and their development packages.
+
+Curve lookup tables are prepared on the host with the same Halide expressions
+used by the render graph. The frame stages run on Vulkan. If the driver rejects
+a compute pipeline, the runtime can retry that stage using an equivalent shader
+compiled by the NDK GLSL compiler.
 
 ```sh
 export ANDROID_NDK_HOME=/path/to/android/ndk/27.2.12479018
@@ -20,7 +25,7 @@ The build writes the library under `app/src/main/jniLibs/arm64-v8a` and the asse
 under `app/build/generated/fotufilmAssets`. The build script verifies all source
 and calibration archives against pinned SHA-256 checksums. `LLVM_ROOT` can point
 to another installation of LLVM 21. `HALIDE_ROOT` can point to an installed copy
-of the pinned Halide compiler with the Fotufilm Vulkan patches applied.
+of the pinned Halide compiler with the Fotufilm and Filmroom Vulkan patches applied.
 
 On an authorized ARM64 Android device, import a photo and tap the engine button
 to the left of recipes. Change exposure, switch back and forth, then export.

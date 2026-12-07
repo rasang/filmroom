@@ -29,3 +29,18 @@
          // Keep the boundary guards in the kernel. Splitting this dynamic geometry into
          // edge/interior loops costs seconds per JIT variant without improving Metal throughput.
          if (gpu_device_api() == DeviceAPI::Metal) function.never_partition_all();
+--- a/Sources/FotufilmHalide/Stages/Curves.h
++++ b/Sources/FotufilmHalide/Stages/Curves.h
+@@ -105,0 +106,3 @@
++// Schedule curve-table preparation on the host for Vulkan. The frame samples
++// the same 2,048-point curves on the device.
++
+@@ -121 +124 @@
+-    if (gpu != Halide::DeviceAPI::None) {
++    if (gpu != Halide::DeviceAPI::None && gpu != Halide::DeviceAPI::Vulkan) {
+@@ -145 +148 @@
+-    if (gpu != Halide::DeviceAPI::None) {
++    if (gpu != Halide::DeviceAPI::None && gpu != Halide::DeviceAPI::Vulkan) {
+@@ -205 +208 @@
+-    if (gpu != Halide::DeviceAPI::None) {
++    if (gpu != Halide::DeviceAPI::None && gpu != Halide::DeviceAPI::Vulkan) {

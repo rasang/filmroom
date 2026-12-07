@@ -90,8 +90,15 @@ patch --batch --no-backup-if-mismatch "$vulkan_src" < "$native/vulkan-host.patch
 c++ -std=c++17 -O2 -I"$halide_inc" -I"$src/include" "$vulkan_tree/tools/generate_halide_ios.cpp" \
     -L"$halide_lib" -Wl,-rpath,"$halide_lib" -lHalide -lpthread -o "$aot/generate"
 # Variant indices are pinned to the upstream generator above.
-printf '%s\n' 14 15 | xargs -P 2 -I{} "$aot/generate" "$aot" --android-vulkan \
-    --prefix=fotufilm_aot_vulkan_ --variant={}
+shader_dumps=$(mktemp -d "$aot/spirv.XXXXXX")
+trap 'rm -rf -- "$shader_dumps"' EXIT
+(
+    cd "$shader_dumps"
+    printf '%s\n' 14 15 | xargs -P 2 -I{} env HL_SPIRV_DUMP_FILE="variant-{}.spv" \
+        "$aot/generate" "$aot" --android-vulkan --prefix=fotufilm_aot_vulkan_ --variant={}
+)
+python3 "$native/compile-vulkan-shaders.py" "$shader_dumps" "$aot/compatible-shaders.cpp" \
+    "$ndk/shader-tools/linux-x86_64"
 "$aot/generate" "$aot" --android-vulkan --prefix=fotufilm_aot_ --extras
 for name in color_float monochrome_float; do
     test -s "$aot/fotufilm_aot_vulkan_$name.a"
@@ -104,7 +111,7 @@ mkdir -p "$out"
     -DFOTUFILM_HALIDE_ANDROID_AOT=1 -include "$native/variants.h" \
     -I"$native" -I"$src" -I"$src/include" -I"$halide_inc" -I"$aot" \
     -I"$fotu/Sources/CFotufilmCodecs/include" \
-    "$native/render.cpp" "$native/jni.cpp" "$vulkan_src" \
+    "$native/render.cpp" "$native/jni.cpp" "$vulkan_src" "$aot/compatible-shaders.cpp" \
     "$work/port/app/src/main/cpp/fotufilm/host.cpp" \
     "$aot"/fotufilm_aot_*.a \
     -shared -static-libstdc++ -Wl,-z,defs,-z,max-page-size=16384,--gc-sections \
