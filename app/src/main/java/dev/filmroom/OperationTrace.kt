@@ -51,6 +51,7 @@ class OperationTrace private constructor(val id:OperationId) {
             fotuVulkanError = (t as? EngineException)?.fotuVulkanError,
             fotuVulkanOperation = (t as? EngineException)?.fotuVulkanOperation,
             fotuVkResult = (t as? EngineException)?.fotuVkResult,
+            fotuVulkanKernelId = (t as? EngineException)?.fotuVulkanKernelId,
             codecCode = (t as? PhotoException)?.codecCode,
             codecStage = (t as? PhotoException)?.codecStage,
             rawTechnical = (t as? PhotoException)?.rawTechnical,

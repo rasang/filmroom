@@ -34,6 +34,7 @@ constexpr float kP3ToSrgb[9] = {
 thread_local VulkanOperation vulkan_operation = VulkanOperation::unknown;
 thread_local VulkanOperation failed_operation = VulkanOperation::unknown;
 thread_local int vk_result = 0;
+thread_local uint32_t kernel_id = 0;
 
 void transform(const float *in, float *out, const float *matrix) {
     for (int c = 0; c < 3; ++c) {
@@ -85,6 +86,7 @@ void enter_vulkan_operation(VulkanOperation operation) {
     vulkan_operation = operation;
     failed_operation = VulkanOperation::unknown;
     vk_result = 0;
+    kernel_id = 0;
 }
 
 void record_vulkan_error(const char *message) {
@@ -126,6 +128,17 @@ void record_vulkan_error(const char *message) {
                 break;
             }
         }
+        if (failed_operation == VulkanOperation::create_compute_pipeline) {
+            constexpr char marker[] = " kernel=";
+            if (const char *name = std::strstr(message, marker)) {
+                // Hash the generated entry point for the five-minute diagnostic.
+                uint32_t hash = 2166136261u;
+                for (const char *c = name + sizeof(marker) - 1; *c && *c != '\n'; ++c) {
+                    hash = (hash ^ uint8_t(*c)) * 16777619u;
+                }
+                kernel_id = std::max(1u, hash & 0xffffffu);
+            }
+        }
         break;
     }
 }
@@ -133,7 +146,8 @@ void record_vulkan_error(const char *message) {
 uint64_t vulkan_failure_detail() {
     const auto operation = failed_operation == VulkanOperation::unknown
         ? vulkan_operation : failed_operation;
-    return (uint64_t(operation) << 32) | uint32_t(vk_result);
+    // High 24 bits: shader id, next 8 bits: operation, low 32 bits: VkResult.
+    return (uint64_t(kernel_id) << 40) | (uint64_t(operation) << 32) | uint32_t(vk_result);
 }
 
 void to_scene(const float *rgb, float *rgba) {

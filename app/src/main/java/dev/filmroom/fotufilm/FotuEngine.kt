@@ -165,7 +165,7 @@ internal class FotuEngine(private val context: Context) {
             // HalideRuntime.h: out_of_memory and device_malloc_failed.
             val memory = status == -11 || status == -16
             val detail = NativeFotu.nativeVulkanDetail(handle)
-            val operation = FotuVulkanOperation.entries.getOrNull((detail ushr 32).toInt())
+            val operation = FotuVulkanOperation.entries.getOrNull((detail ushr 32).toInt() and 0xff)
             throw EngineException(
                 if (memory) EngineFailure.BUDGET else EngineFailure.INTERNAL,
                 if (memory) NativeEngineCode.MEMORY_BUDGET_TOO_SMALL else NativeEngineCode.GPU_EXECUTION_FAILED,
@@ -173,6 +173,7 @@ internal class FotuEngine(private val context: Context) {
                 fotuVulkanError = status,
                 fotuVulkanOperation = operation,
                 fotuVkResult = detail.toInt().takeIf { it in -13..-1 },
+                fotuVulkanKernelId = (detail ushr 40).toInt().takeIf { it != 0 },
             )
         }
         if (status == 8) throw EngineException(

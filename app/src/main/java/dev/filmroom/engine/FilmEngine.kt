@@ -55,6 +55,7 @@ class EngineException(
     val fotuVulkanError: Int? = null,
     val fotuVulkanOperation: FotuVulkanOperation? = null,
     val fotuVkResult: Int? = null,
+    val fotuVulkanKernelId: Int? = null,
 ) : java.io.IOException(engineFailureMessage(failure).render()) {
     val uiMessage get()=engineFailureMessage(failure)
 }

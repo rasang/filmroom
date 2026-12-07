@@ -24,14 +24,17 @@ class FotuIntegrationHostTest {
             fotuVulkanError = -1,
             fotuVulkanOperation = FotuVulkanOperation.CREATE_COMPUTE_PIPELINE,
             fotuVkResult = -13,
+            fotuVulkanKernelId = 0x125ab4,
         )
         assertEquals(info, SafeInfo.parse(info.fields()))
         val filtered = SafeInfo.parse(mapOf(
             "fotuVulkanOperation" to "arbitrary driver message",
             "fotuVkResult" to "12345",
+            "fotuVulkanKernelId" to "16777216",
         ))
         assertNull(filtered.fotuVulkanOperation)
         assertNull(filtered.fotuVkResult)
+        assertNull(filtered.fotuVulkanKernelId)
     }
 
     @Test fun legacyRecipeStaysFilmroomAndFotuDraftSurvivesSwitching() {

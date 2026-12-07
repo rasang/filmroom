@@ -1,0 +1,31 @@
+--- a/Sources/FotufilmHalide/Schedule/Gpu.h
++++ b/Sources/FotufilmHalide/Schedule/Gpu.h
+@@ -204,13 +204,21 @@
+         Var thread_x = gpu_device_api() == DeviceAPI::WebGPU || gpu_device_api() == DeviceAPI::Metal
+             ? thread_var(function) : Var();
+         if (windowed_) window_stores_.push_back(function);
+-        function.compute_root()
+-            .bound(channel, 0, channels)
+-            .reorder(channel, x, y)
+-            .unroll(channel)
+-            .gpu_tile(x, y, block_x, block_y, thread_x, thread_y,
+-                      gpu_tile_x(), gpu_tile_y(),
+-                      Halide::TailStrategy::GuardWithIf, gpu_device_api());
++        function.compute_root().bound(channel, 0, channels);
++        if (gpu_device_api() == DeviceAPI::Vulkan && channels > 1) {
++            // Keep one copy of the expression in each shader. The Z grid evaluates
++            // independent channels without triplicating arithmetic or live registers.
++            Var block_channel, thread_channel;
++            function.reorder(x, y, channel)
++                .gpu_tile(x, y, channel, block_x, block_y, block_channel,
++                          thread_x, thread_y, thread_channel, gpu_tile_x(), gpu_tile_y(), 1,
++                          Halide::TailStrategy::GuardWithIf, gpu_device_api());
++        } else {
++            function.reorder(channel, x, y)
++                .unroll(channel)
++                .gpu_tile(x, y, block_x, block_y, thread_x, thread_y, gpu_tile_x(), gpu_tile_y(),
++                          Halide::TailStrategy::GuardWithIf, gpu_device_api());
++        }
+         // Keep the boundary guards in the kernel. Splitting this dynamic geometry into
+         // edge/interior loops costs seconds per JIT variant without improving Metal throughput.
+         if (gpu_device_api() == DeviceAPI::Metal) function.never_partition_all();

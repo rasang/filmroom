@@ -78,11 +78,16 @@ aot="$work/aot"
 mkdir -p "$aot"
 halide_inc="$HALIDE_ROOT/include"
 halide_lib="$HALIDE_ROOT/lib"
-src="$fotu/Sources/FotufilmHalide"
+vulkan_tree="$work/vulkan-source"
+src="$vulkan_tree/Sources/FotufilmHalide"
+mkdir -p "$src" "$vulkan_tree/tools"
+cp -a "$fotu/Sources/FotufilmHalide/." "$src/"
+cp "$fotu/tools/generate_halide_ios.cpp" "$vulkan_tree/tools/"
+patch --batch --forward --no-backup-if-mismatch -d "$vulkan_tree" -p1 < "$native/vulkan-schedule.patch"
 vulkan_src="$work/FotufilmHalideVulkan.cpp"
 cp "$src/FotufilmHalideLinux.cpp" "$vulkan_src"
 patch --batch --no-backup-if-mismatch "$vulkan_src" < "$native/vulkan-host.patch"
-c++ -std=c++17 -O2 -I"$halide_inc" -I"$src/include" "$fotu/tools/generate_halide_ios.cpp" \
+c++ -std=c++17 -O2 -I"$halide_inc" -I"$src/include" "$vulkan_tree/tools/generate_halide_ios.cpp" \
     -L"$halide_lib" -Wl,-rpath,"$halide_lib" -lHalide -lpthread -o "$aot/generate"
 # Variant indices are pinned to the upstream generator above.
 printf '%s\n' 14 15 | xargs -P 2 -I{} "$aot/generate" "$aot" --android-vulkan \

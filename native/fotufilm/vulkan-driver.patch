@@ -31,3 +31,7 @@
 +        compute_pipeline_info.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
 +        result = vkCreateComputePipelines(allocator->current_device(), VK_NULL_HANDLE, 1, &compute_pipeline_info, allocator->callbacks(), compute_pipeline);
 +    }
+@@ -931 +937,2 @@
+-        error(user_context) << "Vulkan: Failed to create compute pipeline! vkCreateComputePipelines returned " << vk_get_error_name(result) << "\n";
++        error(user_context) << "Vulkan: Failed to create compute pipeline! vkCreateComputePipelines returned "
++                            << vk_get_error_name(result) << " kernel=" << pipeline_name << "\n";
