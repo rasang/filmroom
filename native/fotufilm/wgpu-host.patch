@@ -1,0 +1,300 @@
+--- a/FotufilmHalideLinux.cpp
++++ b/FotufilmHalideLinux.cpp
+@@ -1,9 +1 @@
+-// The Linux desktop's ahead-of-time kernels (tools/generate-halide-aot-linux.sh): the desktop
+-// graph compiled twice, for CUDA and for Vulkan, behind the CUDA entry points the JIT build offers.
+-// The device is chosen once, when the app first asks: CUDA where an NVIDIA driver answers, Vulkan
+-// on any other GPU (a discrete one first), a software Vulkan device when there is no GPU, and
+-// none otherwise.
+-// FOTUFILM_GPU_DEVICE=cuda, vulkan or cpu chooses instead.
+-//
+-// Android builds the same shim with FOTUFILM_HALIDE_ANDROID_AOT (tools/build-android-engine.sh):
+-// the Vulkan set alone (tools/generate-halide-aot-android.sh), with no CUDA to try first.
++// The Filmroom Android AOT host runs the frame graph on the resident wgpu device.
+@@ -35 +27 @@
+-#include <HalideRuntimeVulkan.h>
++#include <HalideRuntimeWebGPU.h>
+@@ -37,0 +30 @@
++#include "filmroom_fotu.h"
+@@ -41,0 +35,3 @@
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
+@@ -59 +55 @@
+-    extern "C" int fotufilm_aot_vulkan_##variant_name(FOTUFILM_AOT_FRAME_SIGNATURE);
++    extern "C" int fotufilm_aot_wgpu_##variant_name(FOTUFILM_AOT_FRAME_SIGNATURE);
+@@ -62 +58 @@
+-    extern "C" int fotufilm_aot_vulkan_##variant_name(FOTUFILM_AOT_FRAME_SIGNATURE);
++    extern "C" int fotufilm_aot_wgpu_##variant_name(FOTUFILM_AOT_FRAME_SIGNATURE);
+@@ -67,2 +63 @@
+-// Halide's Vulkan runtime defines this, as its CUDA one does; only the CUDA header declares it.
+-extern "C" int halide_vulkan_release_unused_device_allocations(void *user_context);
++extern "C" bool filmroom_fotu_gpu_available();
+@@ -74,4 +69,4 @@
+-/// The Vulkan graph reads its tables padded to this many entries (kLutVulkanPaddedCount).
+-constexpr int kLutVulkanPaddedCount = 147456;
+-
+-enum Device : int32_t { kNone = 0, kCuda = 1, kVulkan = 2 };
++/// The spectral cubes are padded to the storage extent used by the frame graph.
++constexpr int kLutWgpuPaddedCount = 147456;
++
++enum Device : int32_t { kNone = 0, kCuda = 1, kWgpu = 2 };
+@@ -87 +82 @@
+-const AotVariant kVulkanVariants[] = {
++const AotVariant kWgpuVariants[] = {
+@@ -89 +84 @@
+-    {(variant_mask), fotufilm_aot_vulkan_##variant_name, #variant_name},
++    {(variant_mask), fotufilm_aot_wgpu_##variant_name, #variant_name},
+@@ -94,2 +89 @@
+-// Kernels report a failure and return its code; Halide's default handler would abort the app
+-// before the engine could fall back to the CPU.
++// Pass Halide errors back to the editor.
+@@ -98 +92,6 @@
+-        std::fprintf(stderr, "Fotufilm Halide Linux runtime error: %s\n", message);
++        filmroom::fotu::record_gpu_error(message);
++#ifdef __ANDROID__
++        __android_log_print(ANDROID_LOG_ERROR, "FilmroomFotufilm", "%s", message);
++#else
++        std::fprintf(stderr, "Fotufilm Halide runtime error: %s\n", message);
++#endif
+@@ -105 +104 @@
+-    return device == kCuda ? halide_cuda_device_interface() : halide_vulkan_device_interface();
++    return device == kCuda ? halide_cuda_device_interface() : halide_webgpu_device_interface();
+@@ -108,72 +107,5 @@
+-    return halide_vulkan_device_interface();
+-#endif
+-}
+-
+-/// Whether the device takes a buffer: its driver loads, a device answers, and memory moves.
+-bool answers(Device device) {
+-    Buffer<float> probe(16);
+-    probe.fill(0.0f);
+-    probe.set_host_dirty();
+-    if (probe.copy_to_device(interface_for(device)) != 0) return false;
+-    probe.device_free();
+-    return true;
+-}
+-
+-/// Which kind of Vulkan device to develop on, for Halide's runtime (HL_VK_DEVICE_TYPE): a discrete
+-/// GPU over an integrated one, as a laptop with both wants, and a software device (Mesa's
+-/// lavapipe) only when there is no GPU at all. Halide alone takes the first GPU it enumerates and
+-/// never a software one. Read through the loader directly, with only the fields it needs.
+-const char *preferred_vulkan_device_type() {
+-#if defined(FOTUFILM_HALIDE_ANDROID_AOT)
+-    // A phone has the one GPU.
+-    return nullptr;
+-#endif
+-    void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+-    if (!loader) return nullptr;
+-    struct ApplicationInfo {
+-        int32_t type; const void *next; const char *name; uint32_t version;
+-        const char *engine; uint32_t engine_version; uint32_t api;
+-    };
+-    struct InstanceInfo {
+-        int32_t type; const void *next; uint32_t flags; const ApplicationInfo *application;
+-        uint32_t layers; const char *const *layer_names; uint32_t extensions;
+-        const char *const *extension_names;
+-    };
+-    using Create = int32_t (*)(const InstanceInfo *, const void *, void **);
+-    using Enumerate = int32_t (*)(void *, uint32_t *, void **);
+-    using Properties = void (*)(void *, void *);
+-    using Destroy = void (*)(void *, const void *);
+-    auto create = reinterpret_cast<Create>(dlsym(loader, "vkCreateInstance"));
+-    auto enumerate = reinterpret_cast<Enumerate>(dlsym(loader, "vkEnumeratePhysicalDevices"));
+-    auto properties = reinterpret_cast<Properties>(dlsym(loader, "vkGetPhysicalDeviceProperties"));
+-    auto destroy = reinterpret_cast<Destroy>(dlsym(loader, "vkDestroyInstance"));
+-    const char *type = nullptr;
+-    void *instance = nullptr;
+-    const ApplicationInfo application{0, nullptr, "Fotufilm", 1, "Fotufilm", 1, (1u << 22) | (2u << 12)};
+-    const InstanceInfo info{1, nullptr, 0, &application, 0, nullptr, 0, nullptr};
+-    if (create && enumerate && properties && destroy && create(&info, nullptr, &instance) == 0) {
+-        void *devices[16];
+-        uint32_t count = 16;
+-        if (enumerate(instance, &count, devices) >= 0) {
+-            bool discrete = false, integrated = false, software = false;
+-            for (uint32_t index = 0; index < count; ++index) {
+-                // VkPhysicalDeviceProperties: four uint32_t, then deviceType.
+-                alignas(8) unsigned char device[4096];
+-                properties(devices[index], device);
+-                int32_t kind;
+-                std::memcpy(&kind, device + 16, sizeof(kind));
+-                discrete |= kind == 2;
+-                integrated |= kind == 1;
+-                software |= kind == 4;
+-            }
+-            type = discrete ? "discrete-gpu" : integrated ? "integrated-gpu" : software ? "cpu" : nullptr;
+-        }
+-        destroy(instance, nullptr);
+-    }
+-    dlclose(loader);
+-    return type;
+-}
+-
+-void release_device();
+-
+-Device pick_device() {
++    return halide_webgpu_device_interface();
++#endif
++}
++
++Device chosen_device() {
+@@ -181,25 +113 @@
+-    const char *setting = std::getenv("FOTUFILM_GPU_DEVICE");
+-    const std::string wanted = setting ? setting : "";
+-    if (wanted == "cpu") return kNone;
+-#if FOTUFILM_HALIDE_HAS_CUDA
+-    if (wanted == "cuda") return answers(kCuda) ? kCuda : kNone;
+-    if (wanted != "vulkan" && answers(kCuda)) return kCuda;
+-#endif
+-    if (!std::getenv("HL_VK_DEVICE_TYPE"))
+-        if (const char *type = preferred_vulkan_device_type())
+-            setenv("HL_VK_DEVICE_TYPE", type, 0);
+-    return answers(kVulkan) ? kVulkan : kNone;
+-}
+-
+-Device chosen_device() {
+-    static const Device device = [] {
+-        const Device picked = pick_device();
+-        // Halide's runtime releases its Vulkan device from a library destructor, after the
+-        // driver may have finalised (NVIDIA's crashes there); exit handlers run before that.
+-        if (picked == kVulkan) std::atexit(release_device);
+-        // A frame's intermediates keep their device memory for the next frame of the same size,
+-        // rather than allocate and free it (a synchronising free on CUDA) every frame.
+-        if (picked != kNone) halide_reuse_device_allocations(nullptr, true);
+-        return picked;
+-    }();
+-    return device;
++    return filmroom_fotu_gpu_available() ? kWgpu : kNone;
+@@ -211 +119 @@
+-    Buffer<float> exposure, film, paper;
++    Buffer<float> exposure;
+@@ -213,4 +121 @@
+-    Buffer<float> configuration{FOTUFILM_FRAME_CONFIGURATION_COUNT};
+-    /// Set at exit once the device is released: a develop still running (the engine's warm-up)
+-    /// stops rather than use it.
+-    bool released = false;
++    Buffer<float> configuration{FOTUFILM_FRAME_CONFIGURATION_COUNT + 2 * kLutWgpuPaddedCount};
+@@ -220,2 +125 @@
+-        if (released || dimension != kLutDimension || !exposure_values || !film_values
+-            || !paper_values)
++        if (dimension != kLutDimension || !exposure_values || !film_values || !paper_values) {
+@@ -222,0 +127 @@
++        }
+@@ -224,12 +129,11 @@
+-        const int bound = device == kVulkan ? kLutVulkanPaddedCount : kLutValueCount;
+-        const halide_device_interface_t *interface = interface_for(device);
+-        int error = 0;
+-        for (auto [buffer, values] : {std::pair{&exposure, exposure_values},
+-                                      std::pair{&film, film_values},
+-                                      std::pair{&paper, paper_values}}) {
+-            *buffer = Buffer<float>(bound);
+-            std::memcpy(buffer->data(), values, kLutValueCount * sizeof(float));
+-            std::fill(buffer->data() + kLutValueCount, buffer->data() + bound, 0.0f);
+-            buffer->set_host_dirty();
+-            if (!error) error = buffer->copy_to_device(interface);
+-        }
++        exposure = Buffer<float>(kLutWgpuPaddedCount);
++        const auto fill_cube = [](float *out, const float *values) {
++            std::copy_n(values, kLutValueCount, out);
++            std::fill(out + kLutValueCount, out + kLutWgpuPaddedCount, 0.0f);
++        };
++        fill_cube(exposure.data(), exposure_values);
++        fill_cube(configuration.data() + FOTUFILM_FRAME_CONFIGURATION_COUNT, film_values);
++        fill_cube(configuration.data() + FOTUFILM_FRAME_CONFIGURATION_COUNT + kLutWgpuPaddedCount,
++                  paper_values);
++        exposure.set_host_dirty();
++        const int error = exposure.copy_to_device(interface_for(device));
+@@ -240 +143,0 @@
+-    /// Frees the device copies; the next ensure uploads the tables again.
+@@ -242,2 +145,2 @@
+-        for (Buffer<float> *buffer : {&exposure, &film, &paper, &configuration})
+-            buffer->device_free();
++        exposure.device_free();
++        configuration.device_free();
+@@ -268,11 +170,0 @@
+-void release_device() {
+-    {
+-        State &cache = state();
+-        std::lock_guard<std::mutex> lock(cache.mutex);
+-        cache.device_free();
+-        cache.released = true;
+-    }
+-    film_tile_store().device_free();
+-    halide_device_release(nullptr, interface_for(chosen_device()));
+-}
+-
+@@ -281 +172,0 @@
+-    if ((feature_mask & FOTUFILM_FRAME_FLARE_MEASURE) != 0) return true;
+@@ -318 +209 @@
+-        : fotufilm::aot::select_variant(kVulkanVariants, std::size(kVulkanVariants), feature_mask);
++        : fotufilm::aot::select_variant(kWgpuVariants, std::size(kWgpuVariants), feature_mask);
+@@ -325,0 +217,3 @@
++        using filmroom::fotu::GpuOperation;
++        using filmroom::fotu::enter_gpu_operation;
++        enter_gpu_operation(GpuOperation::upload_tables);
+@@ -332,0 +227 @@
++        enter_gpu_operation(GpuOperation::upload_grain);
+@@ -338,0 +234,23 @@
++        const auto invoke = [&](halide_buffer_t *source) {
++            return pipeline(FOTUFILM_AOT_FRAME_ARGUMENTS(source, cache.configuration.raw_buffer(),
++                            cache.exposure.raw_buffer(), width, height, frame, seed, origin_x,
++                            origin_y, feature_mask, configuration, film_tiles.raw_buffer(),
++                            film_on ? 1 : 0), out.raw_buffer());
++        };
++        // Query the input rows needed by this output strip, including the blur halo.
++        // Keep each Buffer's original coordinates so grain and edges match a whole frame.
++        if (window.rows < height) {
++            halide_dimension_t shape[3] = {};
++            halide_buffer_t bounds = {};
++            bounds.type = in.raw_buffer()->type;
++            bounds.dimensions = 3;
++            bounds.dim = shape;
++            error = invoke(&bounds);
++            if (error) return error;
++            const int begin = shape[1].min;
++            const int rows = shape[1].extent;
++            if (begin < 0 || rows < 1 || int64_t(begin) + rows > height) {
++                return halide_error_code_access_out_of_bounds;
++            }
++            in.crop(1, begin, rows);
++        }
+@@ -340,10 +258,16 @@
+-        auto *cfg = cache.configuration.raw_buffer();
+-        auto *exposure = cache.exposure.raw_buffer();
+-        auto *film = cache.film.raw_buffer();
+-        auto *paper = cache.paper.raw_buffer();
+-        error = pipeline(FOTUFILM_AOT_FRAME_ARGUMENTS(in.raw_buffer(), cfg, exposure, film, paper,
+-                                                      width, height, frame, seed, origin_x,
+-                                                      origin_y, feature_mask, configuration,
+-                                                      film_tiles.raw_buffer(), film_on ? 1 : 0),
+-                         out.raw_buffer());
+-        if (!error) error = out.copy_to_host();
++        // Upload each source region before the AOT graph binds it.
++        if (device == kWgpu) {
++            const auto *interface = interface_for(device);
++            enter_gpu_operation(GpuOperation::upload_scene);
++            if ((error = in.copy_to_device(interface)) != 0) return error;
++            enter_gpu_operation(GpuOperation::upload_configuration);
++            if ((error = cache.configuration.copy_to_device(interface)) != 0) return error;
++            enter_gpu_operation(GpuOperation::upload_grain);
++            if ((error = film_tiles.copy_to_device(interface)) != 0) return error;
++        }
++        enter_gpu_operation(GpuOperation::run_graph);
++        error = invoke(in.raw_buffer());
++        if (!error) {
++            enter_gpu_operation(GpuOperation::readback);
++            error = out.copy_to_host();
++        }
+@@ -355,5 +279 @@
+-        // Vulkan's allocator keeps blocks for every frame size it has seen, and the long-lived
+-        // tables and tiles pin blocks among them, so a large frame (an export beside the editor)
+-        // can find no room: free every device copy and try the frame once more. Each device
+-        // releases its own: the generic call also opens a Vulkan instance on a CUDA run, which
+-        // NVIDIA's driver crashes tearing down at exit.
++        // Retry after releasing the cached tables and film tiles.
+@@ -362,5 +281,0 @@
+-#if FOTUFILM_HALIDE_HAS_CUDA
+-        if (device == kCuda) halide_cuda_release_unused_device_allocations(nullptr);
+-        else
+-#endif
+-        halide_vulkan_release_unused_device_allocations(nullptr);

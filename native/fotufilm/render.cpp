@@ -5,11 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <mutex>
-
-extern "C" int halide_vulkan_release_unused_device_allocations(void *);
 
 namespace filmroom::fotu {
 namespace {
@@ -31,9 +27,8 @@ constexpr float kP3ToSrgb[9] = {
     -0.019637555f, -0.078636046f, 1.09827360f,
 };
 
-thread_local VulkanOperation vulkan_operation = VulkanOperation::unknown;
-thread_local VulkanOperation failed_operation = VulkanOperation::unknown;
-thread_local int vk_result = 0;
+thread_local GpuOperation gpu_operation = GpuOperation::unknown;
+thread_local GpuOperation failed_operation = GpuOperation::unknown;
 thread_local uint32_t kernel_id = 0;
 
 void transform(const float *in, float *out, const float *matrix) {
@@ -42,17 +37,6 @@ void transform(const float *in, float *out, const float *matrix) {
         out[c] = row[0] * in[0] + row[1] * in[1] + row[2] * in[2];
     }
 }
-
-class TrimVulkanWorkspace {
-public:
-    explicit TrimVulkanWorkspace(size_t pixels) : large_(pixels > 2097152) {}
-    ~TrimVulkanWorkspace() {
-        if (large_) halide_vulkan_release_unused_device_allocations(nullptr);
-    }
-
-private:
-    bool large_;
-};
 
 uint64_t spectral_identity(const std::vector<float> &exposure, const std::vector<float> &film,
                            const std::vector<float> &paper) {
@@ -71,7 +55,6 @@ bool retry_with_smaller_band(int status) {
     switch (status) {
         case halide_error_code_device_malloc_failed:
         case halide_error_code_out_of_memory:
-        case halide_error_code_device_run_failed:
         case halide_error_code_copy_to_host_failed:
         case halide_error_code_device_buffer_copy_failed:
             return true;
@@ -82,72 +65,36 @@ bool retry_with_smaller_band(int status) {
 
 } // namespace
 
-void enter_vulkan_operation(VulkanOperation operation) {
-    vulkan_operation = operation;
-    failed_operation = VulkanOperation::unknown;
-    vk_result = 0;
+void enter_gpu_operation(GpuOperation operation) {
+    gpu_operation = operation;
+    failed_operation = GpuOperation::unknown;
     kernel_id = 0;
 }
 
-void record_vulkan_error(const char *message) {
-    // Keep the first specific failure. The runtime also reports outer failures as it unwinds.
-    constexpr struct {
-        const char *text;
-        VulkanOperation operation;
-    } operations[] = {
-        {"vkCreateShaderModule", VulkanOperation::create_shader},
-        {"vkCreateDescriptorSetLayout", VulkanOperation::create_descriptors},
-        {"vkAllocateDescriptorSets", VulkanOperation::create_descriptors},
-        {"vkCreateDescriptorPool", VulkanOperation::create_descriptors},
-        {"vkCreatePipelineLayout", VulkanOperation::create_pipeline_layout},
-        {"vkCreateComputePipelines", VulkanOperation::create_compute_pipeline},
-        {"vkMapMemory", VulkanOperation::map_memory},
-        {"vkBindBufferMemory", VulkanOperation::bind_memory},
-        {"Allocation failed for block", VulkanOperation::allocate_memory},
-        {"vkBeginCommandBuffer", VulkanOperation::record_commands},
-        {"vkEndCommandBuffer", VulkanOperation::record_commands},
-        {"vkQueueSubmit", VulkanOperation::submit_commands},
-        {"vkQueueWaitIdle", VulkanOperation::wait_for_queue},
-    };
-    if (failed_operation != VulkanOperation::unknown) return;
-    for (const auto &entry : operations) {
-        if (!std::strstr(message, entry.text)) continue;
-        failed_operation = entry.operation;
-        // These are standard VkResult names. No driver text enters the shared report.
-        constexpr const char *errors[] = {
-            "VK_ERROR_OUT_OF_HOST_MEMORY", "VK_ERROR_OUT_OF_DEVICE_MEMORY",
-            "VK_ERROR_INITIALIZATION_FAILED", "VK_ERROR_DEVICE_LOST",
-            "VK_ERROR_MEMORY_MAP_FAILED", "VK_ERROR_LAYER_NOT_PRESENT",
-            "VK_ERROR_EXTENSION_NOT_PRESENT", "VK_ERROR_FEATURE_NOT_PRESENT",
-            "VK_ERROR_INCOMPATIBLE_DRIVER", "VK_ERROR_TOO_MANY_OBJECTS",
-            "VK_ERROR_FORMAT_NOT_SUPPORTED", "VK_ERROR_FRAGMENTED_POOL", "VK_ERROR_UNKNOWN",
-        };
-        for (int i = 0; i < int(sizeof(errors) / sizeof(*errors)); ++i) {
-            if (std::strstr(message, errors[i])) {
-                vk_result = -1 - i;
-                break;
-            }
+void record_gpu_error(const char *message) {
+    if (failed_operation != GpuOperation::unknown) return;
+    if (std::strstr(message, "Fotufilm wgpu create pipeline")) {
+        failed_operation = GpuOperation::create_compute_pipeline;
+    } else if (std::strstr(message, "Fotufilm wgpu dispatch")) {
+        failed_operation = GpuOperation::submit_commands;
+    } else {
+        return;
+    }
+    constexpr char marker[] = " kernel=";
+    if (const char *name = std::strstr(message, marker)) {
+        uint32_t hash = 2166136261u;
+        for (const char *c = name + sizeof(marker) - 1; *c && *c != '\n'; ++c) {
+            hash = (hash ^ uint8_t(*c)) * 16777619u;
         }
-        if (failed_operation == VulkanOperation::create_compute_pipeline) {
-            constexpr char marker[] = " kernel=";
-            if (const char *name = std::strstr(message, marker)) {
-                // Hash the generated entry point for the five-minute diagnostic.
-                uint32_t hash = 2166136261u;
-                for (const char *c = name + sizeof(marker) - 1; *c && *c != '\n'; ++c) {
-                    hash = (hash ^ uint8_t(*c)) * 16777619u;
-                }
-                kernel_id = std::max(1u, hash & 0xffffffu);
-            }
-        }
-        break;
+        kernel_id = std::max(1u, hash & 0xffffffu);
     }
 }
 
-uint64_t vulkan_failure_detail() {
-    const auto operation = failed_operation == VulkanOperation::unknown
-        ? vulkan_operation : failed_operation;
-    // High 24 bits: shader id, next 8 bits: operation, low 32 bits: VkResult.
-    return (uint64_t(kernel_id) << 40) | (uint64_t(operation) << 32) | uint32_t(vk_result);
+uint64_t gpu_failure_detail() {
+    const auto operation = failed_operation == GpuOperation::unknown
+        ? gpu_operation : failed_operation;
+    // Preserve the diagnostic layout. wgpu does not expose VkResult values.
+    return (uint64_t(kernel_id) << 40) | (uint64_t(operation) << 32);
 }
 
 void to_scene(const float *rgb, float *rgba) {
@@ -155,27 +102,22 @@ void to_scene(const float *rgb, float *rgba) {
     rgba[3] = 1.0f;
 }
 
-int vulkan_backend() {
-    static std::once_flag configure;
-    std::call_once(configure, [] { setenv("HL_VK_ALLOC_CONFIG", "0:1:0:0:256", 0); });
+int gpu_backend() {
     return fotufilm_halide_gpu_device();
 }
 
 int develop(const Frame &frame, const float *config, const std::vector<float> &exposure,
             const std::vector<float> &film, const std::vector<float> &paper,
             int mask, uint32_t seed) {
-    enter_vulkan_operation(VulkanOperation::validate_frame);
-    if (vulkan_backend() != 2) return unavailable;
+    enter_gpu_operation(GpuOperation::validate_frame);
+    if (gpu_backend() != 2) return unavailable;
     constexpr int lut_dimension = 33;
     constexpr size_t lut_count = size_t(lut_dimension) * lut_dimension * lut_dimension * 4;
     if (exposure.size() != lut_count || film.size() != lut_count || paper.size() != lut_count) {
         return invalid;
     }
-    // Keep the calibration buffers and compiled shaders. Full-size exports
-    // must not hold their discarded intermediate buffers over the next job.
-    TrimVulkanWorkspace workspace(size_t(frame.width) * frame.height);
     const auto cache_id = spectral_identity(exposure, film, paper);
-    // Restrict the delivered region. The upstream Vulkan graph infers its
+    // Restrict the delivered region. The frame graph infers its
     // halo from the original input and keeps global pixel coordinates for grain.
     int max_rows = std::min(frame.height, std::max(1, 2097152 / frame.width));
     std::vector<float> band(size_t(frame.width) * max_rows * 4);
@@ -190,7 +132,6 @@ int develop(const Frame &frame, const float *config, const std::vector<float> &e
         if (status != 0) {
             if (rows > min_retry_rows && retry_with_smaller_band(status)) {
                 max_rows = std::max(min_retry_rows, rows / 2);
-                halide_vulkan_release_unused_device_allocations(nullptr);
                 continue;
             }
             return status;

@@ -40,7 +40,7 @@ internal object NativeFotu {
     external fun nativeDestroy(work: Long)
     external fun nativeCancel(work: Long)
     external fun nativeRows(work: Long): Int
-    external fun nativeVulkanDetail(work: Long): Long
+    external fun nativeGpuDetail(work: Long): Long
     external fun nativeBitmap(
         work: Long, bitmap: Bitmap?, linear: ByteBuffer?, output: Bitmap, width: Int, height: Int,
         strength: Float, options: Array<String>,
@@ -164,20 +164,19 @@ internal class FotuEngine(private val context: Context) {
         if (status < 0) {
             // HalideRuntime.h: out_of_memory and device_malloc_failed.
             val memory = status == -11 || status == -16
-            val detail = NativeFotu.nativeVulkanDetail(handle)
+            val detail = NativeFotu.nativeGpuDetail(handle)
             val operation = FotuVulkanOperation.entries.getOrNull((detail ushr 32).toInt() and 0xff)
             throw EngineException(
                 if (memory) EngineFailure.BUDGET else EngineFailure.INTERNAL,
                 if (memory) NativeEngineCode.MEMORY_BUDGET_TOO_SMALL else NativeEngineCode.GPU_EXECUTION_FAILED,
-                NativeEngineStage.FOTUFILM_VULKAN,
+                NativeEngineStage.FOTUFILM_WGPU,
                 fotuVulkanError = status,
                 fotuVulkanOperation = operation,
-                fotuVkResult = detail.toInt().takeIf { it in -13..-1 },
                 fotuVulkanKernelId = (detail ushr 40).toInt().takeIf { it != 0 },
             )
         }
         if (status == 8) throw EngineException(
-            EngineFailure.INTERNAL, NativeEngineCode.NONFINITE_OUTPUT, NativeEngineStage.FOTUFILM_VULKAN,
+            EngineFailure.INTERNAL, NativeEngineCode.NONFINITE_OUTPUT, NativeEngineStage.FOTUFILM_WGPU,
         )
         throw EngineException(when (status) {
             2 -> EngineFailure.PARAMETERS
@@ -190,7 +189,7 @@ internal class FotuEngine(private val context: Context) {
     }
 
     companion object {
-        // The upstream parameter preparation and Vulkan runtime share process-wide caches.
+        // The upstream parameter preparation and GPU renderer share process-wide caches.
         private val serial = Mutex()
         private val ids = AtomicLong()
         private fun backendAvailable() = NativeFotu.loaded && NativeFotu.nativeBackend() == 2

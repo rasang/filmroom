@@ -23,7 +23,7 @@ using namespace filmroom::fotu;
 struct Work {
     std::atomic<bool> cancel{false};
     std::atomic<int> rows{0};
-    uint64_t vulkan_detail = 0;
+    uint64_t gpu_detail = 0;
 };
 
 std::mutex render_lock;
@@ -155,7 +155,7 @@ Work &request(jlong handle) { return *reinterpret_cast<Work *>(handle); }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_filmroom_fotufilm_NativeFotu_nativeBackend(JNIEnv *, jobject) {
-    return guarded([] { return vulkan_backend(); });
+    return guarded([] { return gpu_backend(); });
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -179,8 +179,8 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeRows(JNIEnv *, jobject, jlong work) 
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_dev_filmroom_fotufilm_NativeFotu_nativeVulkanDetail(JNIEnv *, jobject, jlong work) {
-    return static_cast<jlong>(request(work).vulkan_detail);
+Java_dev_filmroom_fotufilm_NativeFotu_nativeGpuDetail(JNIEnv *, jobject, jlong work) {
+    return static_cast<jlong>(request(work).gpu_detail);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -222,7 +222,7 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeBitmap(
         if (work.cancel.load()) return cancelled;
         const int status = render({scene.data(), output.data(), width, height, work.cancel, work.rows, strength}, options);
         if (status != ok) {
-            if (status < 0) work.vulkan_detail = vulkan_failure_detail();
+            if (status < 0) work.gpu_detail = gpu_failure_detail();
             return status;
         }
         BitmapPixels result(env, destination, width, height);
@@ -235,7 +235,7 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeBitmap(
                 row[x * 4 + 3] = 255;
             }
         }
-        __android_log_print(ANDROID_LOG_INFO, "FilmroomFotufilm", "Vulkan preview %dx%d", width, height);
+        __android_log_print(ANDROID_LOG_INFO, "FilmroomFotufilm", "wgpu preview %dx%d", width, height);
         return ok;
     });
 }
@@ -258,11 +258,11 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeSpool(
         const MappedRgb output(read_string(env, output_path), pixels * 12, true);
         const int status = render({scene.data(), output.data(), width, height, work.cancel, work.rows, strength}, options);
         if (status != ok) {
-            if (status < 0) work.vulkan_detail = vulkan_failure_detail();
+            if (status < 0) work.gpu_detail = gpu_failure_detail();
             return status;
         }
         if (!output.flush()) return storage;
-        __android_log_print(ANDROID_LOG_INFO, "FilmroomFotufilm", "Vulkan export %dx%d", width, height);
+        __android_log_print(ANDROID_LOG_INFO, "FilmroomFotufilm", "wgpu export %dx%d", width, height);
         return ok;
     });
 }

@@ -15,11 +15,11 @@ int main(int argc, char **argv) {
     const int width = argc == 4 ? std::atoi(argv[2]) : 257;
     const int height = argc == 4 ? std::atoi(argv[3]) : 193;
     if (width <= 1 || height <= 1) return 2;
-    if (vulkan_backend() != 2) {
-        std::fprintf(stderr, "Fotufilm Vulkan unavailable\n");
+    if (gpu_backend() != 2) {
+        std::fprintf(stderr, "Fotufilm GPU unavailable\n");
         return 1;
     }
-    std::printf("backend=Vulkan %dx%d\n", width, height);
+    std::printf("backend=wgpu %dx%d\n", width, height);
     std::fflush(stdout);
     const size_t pixels = size_t(width) * height;
     std::vector<float> scene(pixels * 4), baseline(pixels * 3), changed(pixels * 3);

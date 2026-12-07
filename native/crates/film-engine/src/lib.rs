@@ -5,6 +5,8 @@ pub const RUST_REFERENCE: &str = "9dd59b0380194b93686aaa230a8bb9680aa270a4";
 pub mod mobile;
 mod preview_stage_cache;
 mod jni_bridge;
+#[cfg(feature = "adreno-gpu")]
+mod fotufilm_wgpu;
 #[cfg(feature="resource-audit")]
 mod resource_probe;
 

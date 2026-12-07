@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the always-Vulkan Fotufilm backend and its matching calibration assets.
+# Build the Fotufilm WGSL kernels, Android host and matching calibration assets.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -46,62 +46,50 @@ mkdir -p "$work/port"
 tar -xzf "$work/port.tar.gz" --strip-components=1 -C "$work/port"
 patch --batch --forward -d "$work/port" -p1 < "$native/host.patch"
 
+halide="$work/halide-wgpu-$halide_ref"
+if [[ ! -f "$halide/.unpacked" ]]; then
+    download "https://codeload.github.com/halide/Halide/tar.gz/$halide_ref" \
+        d3e1c6de2ebc5b46322f07d30d41db910a31bddc0e0b5a5015f457bd7795f907 "$work/halide.tar.gz"
+    unpack "$work/halide.tar.gz" "$halide"
+fi
 if [[ -z "${HALIDE_ROOT:-}" ]]; then
     llvm=${LLVM_ROOT:-/usr/lib/llvm-21}
     HALIDE_ROOT="$work/halide-install"
-    if [[ ! -f "$HALIDE_ROOT/lib/libHalide.so" ]]; then
-        download "https://codeload.github.com/halide/Halide/tar.gz/$halide_ref" \
-            d3e1c6de2ebc5b46322f07d30d41db910a31bddc0e0b5a5015f457bd7795f907 "$work/halide.tar.gz"
-        halide="$work/halide-$halide_ref"
-        unpack "$work/halide.tar.gz" "$halide"
-        if [[ ! -f "$halide/.vulkan-patches" ]]; then
-            for patch_name in halide-vulkan-strict-float halide-vulkan-bool-uniforms halide-vulkan-allocation-padding halide-vulkan-readback-staging; do
-                patch --batch --forward -d "$halide" -p1 < "$fotu/tools/$patch_name.patch"
-            done
-            touch "$halide/.vulkan-patches"
+    if [[ ! -f "$HALIDE_ROOT/.filmroom-wgpu" ]]; then
+        if [[ ! -f "$halide/.filmroom-wgpu" ]]; then
+            patch --batch --forward -d "$halide" -p1 < "$fotu/tools/halide-webgpu-pow-zero.patch"
+            patch --batch --forward -d "$halide" -p1 < "$native/wgpu-codegen.patch"
+            touch "$halide/.filmroom-wgpu"
         fi
-        if [[ ! -f "$halide/.filmroom-vulkan-driver" ]]; then
-            patch --batch --forward -d "$halide" -p1 < "$native/vulkan-driver.patch"
-            touch "$halide/.filmroom-vulkan-driver"
-        fi
-        cmake -G Ninja -S "$halide" -B "$work/halide-build" \
+        cmake -G Ninja -S "$halide" -B "$work/halide-wgpu-build" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DHalide_LLVM_ROOT="$llvm" \
             -DHalide_LLVM_SHARED_LIBS=ON -DHalide_WASM_BACKEND=OFF \
             -DWITH_TESTS=OFF -DWITH_TUTORIALS=OFF -DWITH_DOCS=OFF -DWITH_UTILS=OFF \
             -DWITH_AUTOSCHEDULERS=OFF -DWITH_PYTHON_BINDINGS=OFF -DWITH_SERIALIZATION=OFF
-        cmake --build "$work/halide-build" --parallel "$jobs"
-        cmake --install "$work/halide-build" --prefix "$HALIDE_ROOT"
+        cmake --build "$work/halide-wgpu-build" --parallel "$jobs"
+        cmake --install "$work/halide-wgpu-build" --prefix "$HALIDE_ROOT"
+        touch "$HALIDE_ROOT/.filmroom-wgpu"
     fi
 fi
 
-aot="$work/aot"
-mkdir -p "$aot"
+aot="$work/aot-wgpu"
 halide_inc="$HALIDE_ROOT/include"
 halide_lib="$HALIDE_ROOT/lib"
-vulkan_tree="$work/vulkan-source"
-src="$vulkan_tree/Sources/FotufilmHalide"
-mkdir -p "$src" "$vulkan_tree/tools"
+wgpu_tree="$work/wgpu-source"
+src="$wgpu_tree/Sources/FotufilmHalide"
+mkdir -p "$src" "$wgpu_tree/tools" "$aot"
 cp -a "$fotu/Sources/FotufilmHalide/." "$src/"
-cp "$fotu/tools/generate_halide_ios.cpp" "$vulkan_tree/tools/"
-patch --batch --forward --no-backup-if-mismatch -d "$vulkan_tree" -p1 < "$native/vulkan-schedule.patch"
-vulkan_src="$work/FotufilmHalideVulkan.cpp"
-cp "$src/FotufilmHalideLinux.cpp" "$vulkan_src"
-patch --batch --no-backup-if-mismatch "$vulkan_src" < "$native/vulkan-host.patch"
-c++ -std=c++17 -O2 -I"$halide_inc" -I"$src/include" "$vulkan_tree/tools/generate_halide_ios.cpp" \
+cp "$fotu/tools/generate_halide_ios.cpp" "$wgpu_tree/tools/"
+patch --batch --forward --no-backup-if-mismatch -d "$wgpu_tree" -p1 < "$native/wgpu-frame.patch"
+patch --batch --forward --no-backup-if-mismatch -d "$src" -p1 < "$native/wgpu-host.patch"
+c++ -std=c++17 -O2 -I"$halide_inc" -I"$src/include" "$wgpu_tree/tools/generate_halide_ios.cpp" \
     -L"$halide_lib" -Wl,-rpath,"$halide_lib" -lHalide -lpthread -o "$aot/generate"
-# Variant indices are pinned to the upstream generator above.
-shader_dumps=$(mktemp -d "$aot/spirv.XXXXXX")
-trap 'rm -rf -- "$shader_dumps"' EXIT
-(
-    cd "$shader_dumps"
-    printf '%s\n' 14 15 | xargs -P 2 -I{} env HL_SPIRV_DUMP_FILE="variant-{}.spv" \
-        "$aot/generate" "$aot" --android-vulkan --prefix=fotufilm_aot_vulkan_ --variant={}
-)
-python3 "$native/compile-vulkan-shaders.py" "$shader_dumps" "$aot/compatible-shaders.cpp" \
-    "$ndk/shader-tools/linux-x86_64"
-"$aot/generate" "$aot" --android-vulkan --prefix=fotufilm_aot_ --extras
+# The upstream generator's color and monochrome float variant indices.
+printf '%s\n' 14 15 | xargs -P 2 -I{} \
+    "$aot/generate" "$aot" --android-wgpu --prefix=fotufilm_aot_wgpu_ --variant={}
+"$aot/generate" "$aot" --android-wgpu --prefix=fotufilm_aot_ --extras
 for name in color_float monochrome_float; do
-    test -s "$aot/fotufilm_aot_vulkan_$name.a"
+    test -s "$aot/fotufilm_aot_wgpu_$name.a"
 done
 
 out="$repo/app/src/main/jniLibs/arm64-v8a"
@@ -110,11 +98,12 @@ mkdir -p "$out"
     -std=c++17 -O2 -ffp-contract=off -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections \
     -DFOTUFILM_HALIDE_ANDROID_AOT=1 -include "$native/variants.h" \
     -I"$native" -I"$src" -I"$src/include" -I"$halide_inc" -I"$aot" \
-    -I"$fotu/Sources/CFotufilmCodecs/include" \
-    "$native/render.cpp" "$native/jni.cpp" "$vulkan_src" "$aot/compatible-shaders.cpp" \
+    -I"$fotu/Sources/CFotufilmCodecs/include" -I"$halide/src/runtime" \
+    "$native/render.cpp" "$native/jni.cpp" "$src/FotufilmHalideLinux.cpp" "$native/wgpu-runtime.cpp" \
     "$work/port/app/src/main/cpp/fotufilm/host.cpp" \
     "$aot"/fotufilm_aot_*.a \
     -shared -static-libstdc++ -Wl,-z,defs,-z,max-page-size=16384,--gc-sections \
+    -L"$repo/native/artifacts/jniLibs/arm64-v8a" -lfilm_engine \
     -l:libjnigraphics.so -llog -ldl -lm -o "$out/libfilmroom_fotufilm.so"
 "$ndk_tools/llvm-strip" --strip-debug "$out/libfilmroom_fotufilm.so"
 if "$ndk_tools/llvm-readelf" -d "$out/libfilmroom_fotufilm.so" | grep -qiE 'swift|Foundation'; then

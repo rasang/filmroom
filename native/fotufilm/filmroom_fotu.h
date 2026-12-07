@@ -20,16 +20,16 @@ enum Status {
 };
 
 // Keep these values aligned with FotuVulkanOperation in EngineFailureInfo.kt.
-enum class VulkanOperation : uint32_t {
+enum class GpuOperation : uint32_t {
     unknown, validate_frame, upload_tables, upload_scene, upload_configuration,
     upload_grain, run_graph, readback, create_shader, create_descriptors,
     create_pipeline_layout, create_compute_pipeline, map_memory, bind_memory,
     allocate_memory, record_commands, submit_commands, wait_for_queue,
 };
 
-void enter_vulkan_operation(VulkanOperation operation);
-void record_vulkan_error(const char *message);
-uint64_t vulkan_failure_detail();
+void enter_gpu_operation(GpuOperation operation);
+void record_gpu_error(const char *message);
+uint64_t gpu_failure_detail();
 
 struct Frame {
     const float *scene; // interleaved linear Rec.2020 RGBA
@@ -42,7 +42,7 @@ struct Frame {
 };
 
 void to_scene(const float *rgb, float *rgba);
-int vulkan_backend();
+int gpu_backend();
 int develop(const Frame &frame, const float *config, const std::vector<float> &exposure,
             const std::vector<float> &film, const std::vector<float> &paper,
             int mask, uint32_t seed);

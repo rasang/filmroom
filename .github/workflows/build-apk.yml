@@ -18,8 +18,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CMake, Ninja, SPIRV-Cross and Cryptography
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build spirv-cross python3-cryptography
+      - name: Install CMake, Ninja and Cryptography
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build python3-cryptography
 
       - name: Install LLVM 21 for Fotufilm
         run: |
@@ -81,9 +81,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/fotufilm/halide-install
-          key: ${{ runner.os }}-24.04-fotufilm-halide-${{ hashFiles('native/fotufilm/build-android.sh', 'native/fotufilm/vulkan-driver.patch') }}
+          key: ${{ runner.os }}-24.04-fotufilm-halide-${{ hashFiles('native/fotufilm/build-android.sh', 'native/fotufilm/wgpu-codegen.patch') }}
 
-      - name: Build Fotufilm Vulkan and stage matching calibrations
+      - name: Build Fotufilm WGSL and stage matching calibrations
         run: bash native/fotufilm/build-android.sh
 
       - name: Copy ARM64 JNI libraries into app/src/main/jniLibs
