@@ -109,6 +109,8 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build ARM64 Release APK
+        env:
+          FILMROOM_MAVEN_CENTRAL_URL: https://maven-central.storage-download.googleapis.com/maven2
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease -PfilmroomAbi=arm64-v8a --no-daemon --max-workers=2

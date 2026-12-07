@@ -51,7 +51,8 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     providers.gradleProperty("filmroomHighresFixtures").orNull?.let { systemProperty("filmroom.highres.fixtures", it) }
-    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    systemProperty("robolectric.dependency.repo.url",
+        providers.environmentVariable("FILMROOM_MAVEN_CENTRAL_URL").orElse("https://repo.maven.apache.org/maven2").get())
     listOf("http.proxyHost","http.proxyPort","https.proxyHost","https.proxyPort","http.nonProxyHosts").forEach { key -> System.getProperty(key)?.let { systemProperty(key,it) } }
     jvmArgs("--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED", "--add-opens=java.base/java.net=ALL-UNNAMED", "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED")
 }
