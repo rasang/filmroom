@@ -81,7 +81,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/fotufilm/halide-install
-          key: ${{ runner.os }}-24.04-fotufilm-halide-${{ hashFiles('native/fotufilm/build-android.sh') }}
+          key: ${{ runner.os }}-24.04-fotufilm-halide-${{ hashFiles('native/fotufilm/build-android.sh', 'native/fotufilm/vulkan-driver.patch') }}
 
       - name: Build Fotufilm Vulkan and stage matching calibrations
         run: bash native/fotufilm/build-android.sh

@@ -1,5 +1,7 @@
 package dev.filmroom
 
+import dev.filmroom.diagnostics.FotuVulkanOperation
+import dev.filmroom.diagnostics.SafeInfo
 import dev.filmroom.fotufilm.EditorEngine
 import dev.filmroom.fotufilm.FotuCatalog
 import dev.filmroom.fotufilm.FotuSettings
@@ -17,6 +19,21 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29])
 class FotuIntegrationHostTest {
+    @Test fun vulkanFailureDetailsRoundTripWithoutDriverText() {
+        val info = SafeInfo(
+            fotuVulkanError = -1,
+            fotuVulkanOperation = FotuVulkanOperation.CREATE_COMPUTE_PIPELINE,
+            fotuVkResult = -13,
+        )
+        assertEquals(info, SafeInfo.parse(info.fields()))
+        val filtered = SafeInfo.parse(mapOf(
+            "fotuVulkanOperation" to "arbitrary driver message",
+            "fotuVkResult" to "12345",
+        ))
+        assertNull(filtered.fotuVulkanOperation)
+        assertNull(filtered.fotuVkResult)
+    }
+
     @Test fun legacyRecipeStaysFilmroomAndFotuDraftSurvivesSwitching() {
         val original = EditorState(filmExposure = -0.75f)
         val legacy = EditorState.fromJson(original.json())

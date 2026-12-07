@@ -216,6 +216,8 @@ data class SafeInfo(
     val nativeEngineCode: NativeEngineCode? = null,
     val nativeEngineStage: NativeEngineStage? = null,
     val fotuVulkanError: Int? = null,
+    val fotuVulkanOperation: FotuVulkanOperation? = null,
+    val fotuVkResult: Int? = null,
     val codecCode: CodecErrorCode? = null,
     val codecStage: CodecStage? = null,
     val rawTechnical: RawTechnicalInfo? = null,
@@ -455,6 +457,8 @@ data class SafeInfo(
         nativeEngineCode?.let { put("nativeEngineCode", it.name) }
         nativeEngineStage?.let { put("nativeEngineStage", it.id) }
         integer("fotuVulkanError", fotuVulkanError?.toLong(), -1, -255)
+        fotuVulkanOperation?.let { put("fotuVulkanOperation", it.name) }
+        integer("fotuVkResult", fotuVkResult?.toLong(), -1, -13)
         codecCode?.let { put("codecCode", it.name) }
         codecStage?.let { put("codecStage", it.id) }
         rawTechnical?.let { putAll(it.fields()) }
@@ -471,6 +475,8 @@ data class SafeInfo(
             nativeEngineCode = fields["nativeEngineCode"]?.let(NativeEngineCode::fromId),
             nativeEngineStage = fields["nativeEngineStage"]?.let(NativeEngineStage::fromId),
             fotuVulkanError = fields["fotuVulkanError"]?.toIntOrNull()?.takeIf { it in -255..-1 },
+            fotuVulkanOperation = FotuVulkanOperation.entries.firstOrNull { it.name == fields["fotuVulkanOperation"] },
+            fotuVkResult = fields["fotuVkResult"]?.toIntOrNull()?.takeIf { it in -13..-1 },
             codecCode = fields["codecCode"]?.let(CodecErrorCode::fromId),
             codecStage = fields["codecStage"]?.let(CodecStage::fromId),
             rawTechnical = RawTechnicalInfo.fromFields(fields),

@@ -25,3 +25,11 @@ enum class NativeEngineStage(val id:String) {
     SCAN_SHARPEN("scan_sharpen"), COMPLETE("complete"), UNKNOWN("unknown");
     companion object { fun fromId(id:String)=entries.firstOrNull{it.id==id}?:UNKNOWN }
 }
+
+/** Mirrors VulkanOperation in filmroom_fotu.h. */
+enum class FotuVulkanOperation {
+    UNKNOWN, VALIDATE_FRAME, UPLOAD_TABLES, UPLOAD_SCENE, UPLOAD_CONFIGURATION,
+    UPLOAD_GRAIN, RUN_GRAPH, READBACK, CREATE_SHADER, CREATE_DESCRIPTORS,
+    CREATE_PIPELINE_LAYOUT, CREATE_COMPUTE_PIPELINE, MAP_MEMORY, BIND_MEMORY,
+    ALLOCATE_MEMORY, RECORD_COMMANDS, SUBMIT_COMMANDS, WAIT_FOR_QUEUE;
+}

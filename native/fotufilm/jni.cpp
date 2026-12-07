@@ -23,6 +23,7 @@ using namespace filmroom::fotu;
 struct Work {
     std::atomic<bool> cancel{false};
     std::atomic<int> rows{0};
+    uint64_t vulkan_detail = 0;
 };
 
 std::mutex render_lock;
@@ -177,6 +178,11 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeRows(JNIEnv *, jobject, jlong work) 
     return request(work).rows.load();
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_filmroom_fotufilm_NativeFotu_nativeVulkanDetail(JNIEnv *, jobject, jlong work) {
+    return static_cast<jlong>(request(work).vulkan_detail);
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_filmroom_fotufilm_NativeFotu_nativeBitmap(
     JNIEnv *env, jobject, jlong handle, jobject bitmap, jobject linear, jobject destination,
@@ -215,7 +221,10 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeBitmap(
         std::lock_guard<std::mutex> lock(render_lock);
         if (work.cancel.load()) return cancelled;
         const int status = render({scene.data(), output.data(), width, height, work.cancel, work.rows, strength}, options);
-        if (status != ok) return status;
+        if (status != ok) {
+            if (status < 0) work.vulkan_detail = vulkan_failure_detail();
+            return status;
+        }
         BitmapPixels result(env, destination, width, height);
         for (int y = 0; y < height; ++y) {
             if (work.cancel.load()) return cancelled;
@@ -248,7 +257,10 @@ Java_dev_filmroom_fotufilm_NativeFotu_nativeSpool(
         if (work.cancel.load()) return cancelled;
         const MappedRgb output(read_string(env, output_path), pixels * 12, true);
         const int status = render({scene.data(), output.data(), width, height, work.cancel, work.rows, strength}, options);
-        if (status != ok) return status;
+        if (status != ok) {
+            if (status < 0) work.vulkan_detail = vulkan_failure_detail();
+            return status;
+        }
         if (!output.flush()) return storage;
         __android_log_print(ANDROID_LOG_INFO, "FilmroomFotufilm", "Vulkan export %dx%d", width, height);
         return ok;

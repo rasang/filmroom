@@ -53,6 +53,8 @@ class EngineException(
     val nativeEngineCode: NativeEngineCode? = null,
     val nativeEngineStage: NativeEngineStage? = null,
     val fotuVulkanError: Int? = null,
+    val fotuVulkanOperation: FotuVulkanOperation? = null,
+    val fotuVkResult: Int? = null,
 ) : java.io.IOException(engineFailureMessage(failure).render()) {
     val uiMessage get()=engineFailureMessage(failure)
 }

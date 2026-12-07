@@ -3,6 +3,7 @@ package dev.filmroom.fotufilm
 import android.content.Context
 import android.graphics.Bitmap
 import dev.filmroom.OperationTrace
+import dev.filmroom.diagnostics.FotuVulkanOperation
 import dev.filmroom.diagnostics.NativeEngineCode
 import dev.filmroom.diagnostics.NativeEngineStage
 import dev.filmroom.diagnostics.NativePhase
@@ -39,6 +40,7 @@ internal object NativeFotu {
     external fun nativeDestroy(work: Long)
     external fun nativeCancel(work: Long)
     external fun nativeRows(work: Long): Int
+    external fun nativeVulkanDetail(work: Long): Long
     external fun nativeBitmap(
         work: Long, bitmap: Bitmap?, linear: ByteBuffer?, output: Bitmap, width: Int, height: Int,
         strength: Float, options: Array<String>,
@@ -145,7 +147,7 @@ internal class FotuEngine(private val context: Context) {
                 val status = run(handle, args)
                 currentCoroutineContext().ensureActive()
                 trace?.previewStage(PreviewFailureStage.NATIVE_RESULT)
-                checkStatus(status)
+                checkStatus(handle, status)
                 progress?.invoke(EngineProgress(id, 1, NativePhase.GPU_BANDED_CHAIN, height.toLong(), height.toLong()))
             } finally {
                 synchronized(handleLock) {
@@ -157,16 +159,20 @@ internal class FotuEngine(private val context: Context) {
         }
     }
 
-    private fun checkStatus(status: Int) {
+    private fun checkStatus(handle: Long, status: Int) {
         if (status == 0) return
         if (status < 0) {
             // HalideRuntime.h: out_of_memory and device_malloc_failed.
             val memory = status == -11 || status == -16
+            val detail = NativeFotu.nativeVulkanDetail(handle)
+            val operation = FotuVulkanOperation.entries.getOrNull((detail ushr 32).toInt())
             throw EngineException(
                 if (memory) EngineFailure.BUDGET else EngineFailure.INTERNAL,
                 if (memory) NativeEngineCode.MEMORY_BUDGET_TOO_SMALL else NativeEngineCode.GPU_EXECUTION_FAILED,
                 NativeEngineStage.FOTUFILM_VULKAN,
-                status,
+                fotuVulkanError = status,
+                fotuVulkanOperation = operation,
+                fotuVkResult = detail.toInt().takeIf { it in -13..-1 },
             )
         }
         if (status == 8) throw EngineException(

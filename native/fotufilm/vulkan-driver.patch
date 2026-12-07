@@ -1,0 +1,33 @@
+--- a/src/runtime/vulkan_internal.h
++++ b/src/runtime/vulkan_internal.h
+@@ -282,0 +283,2 @@
++    case VK_ERROR_UNKNOWN:
++        return "VK_ERROR_UNKNOWN";
+--- a/src/runtime/vulkan_memory.h
++++ b/src/runtime/vulkan_memory.h
+@@ -645,0 +646,8 @@
++    VkMemoryRequirements memory_requirements = {};
++    const uint32_t usage_flags = instance->select_memory_usage(user_context, block->properties);
++    const int requirements_error = instance->lookup_requirements(
++        user_context, block->size, usage_flags, &memory_requirements);
++    if (requirements_error != halide_error_code_success) {
++        return requirements_error;
++    }
++
+@@ -662 +670,2 @@
+-        if (!instance->is_preferred_memory_type_for_flags(user_context, &memory_properties, type_index, preferred_flags, required_flags)) {
++        if ((memory_requirements.memoryTypeBits & (uint32_t(1) << type_index)) == 0 ||
++            !instance->is_preferred_memory_type_for_flags(user_context, &memory_properties, type_index, preferred_flags, required_flags)) {
+@@ -701 +710,2 @@
+-            if (!instance->is_valid_memory_type_for_flags(user_context, &memory_properties, type_index, required_flags)) {
++            if ((memory_requirements.memoryTypeBits & (uint32_t(1) << type_index)) == 0 ||
++                !instance->is_valid_memory_type_for_flags(user_context, &memory_properties, type_index, required_flags)) {
+--- a/src/runtime/vulkan_resources.h
++++ b/src/runtime/vulkan_resources.h
+@@ -929,0 +930,6 @@
++    if (result == VK_ERROR_UNKNOWN || result == VK_ERROR_INITIALIZATION_FAILED) {
++        // Some mobile drivers reject the optimized form of an otherwise valid shader.
++        // Compile the same shader without pipeline optimizations before failing the frame.
++        compute_pipeline_info.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
++        result = vkCreateComputePipelines(allocator->current_device(), VK_NULL_HANDLE, 1, &compute_pipeline_info, allocator->callbacks(), compute_pipeline);
++    }

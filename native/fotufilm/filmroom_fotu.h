@@ -19,6 +19,18 @@ enum Status {
     nonfinite_output = 8,
 };
 
+// Keep these values aligned with FotuVulkanOperation in EngineFailureInfo.kt.
+enum class VulkanOperation : uint32_t {
+    unknown, validate_frame, upload_tables, upload_scene, upload_configuration,
+    upload_grain, run_graph, readback, create_shader, create_descriptors,
+    create_pipeline_layout, create_compute_pipeline, map_memory, bind_memory,
+    allocate_memory, record_commands, submit_commands, wait_for_queue,
+};
+
+void enter_vulkan_operation(VulkanOperation operation);
+void record_vulkan_error(const char *message);
+uint64_t vulkan_failure_detail();
+
 struct Frame {
     const float *scene; // interleaved linear Rec.2020 RGBA
     float *result;     // interleaved linear sRGB

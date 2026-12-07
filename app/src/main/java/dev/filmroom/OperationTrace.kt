@@ -49,6 +49,8 @@ class OperationTrace private constructor(val id:OperationId) {
             nativeEngineCode = (t as? EngineException)?.nativeEngineCode,
             nativeEngineStage = (t as? EngineException)?.nativeEngineStage,
             fotuVulkanError = (t as? EngineException)?.fotuVulkanError,
+            fotuVulkanOperation = (t as? EngineException)?.fotuVulkanOperation,
+            fotuVkResult = (t as? EngineException)?.fotuVkResult,
             codecCode = (t as? PhotoException)?.codecCode,
             codecStage = (t as? PhotoException)?.codecStage,
             rawTechnical = (t as? PhotoException)?.rawTechnical,

@@ -60,6 +60,10 @@ if [[ -z "${HALIDE_ROOT:-}" ]]; then
             done
             touch "$halide/.vulkan-patches"
         fi
+        if [[ ! -f "$halide/.filmroom-vulkan-driver" ]]; then
+            patch --batch --forward -d "$halide" -p1 < "$native/vulkan-driver.patch"
+            touch "$halide/.filmroom-vulkan-driver"
+        fi
         cmake -G Ninja -S "$halide" -B "$work/halide-build" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DHalide_LLVM_ROOT="$llvm" \
             -DHalide_LLVM_SHARED_LIBS=ON -DHalide_WASM_BACKEND=OFF \

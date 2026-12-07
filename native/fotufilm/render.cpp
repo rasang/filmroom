@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 extern "C" int halide_vulkan_release_unused_device_allocations(void *);
@@ -29,6 +30,10 @@ constexpr float kP3ToSrgb[9] = {
     -0.042056955f,  1.04205695f,  0.0f,
     -0.019637555f, -0.078636046f, 1.09827360f,
 };
+
+thread_local VulkanOperation vulkan_operation = VulkanOperation::unknown;
+thread_local VulkanOperation failed_operation = VulkanOperation::unknown;
+thread_local int vk_result = 0;
 
 void transform(const float *in, float *out, const float *matrix) {
     for (int c = 0; c < 3; ++c) {
@@ -76,6 +81,61 @@ bool retry_with_smaller_band(int status) {
 
 } // namespace
 
+void enter_vulkan_operation(VulkanOperation operation) {
+    vulkan_operation = operation;
+    failed_operation = VulkanOperation::unknown;
+    vk_result = 0;
+}
+
+void record_vulkan_error(const char *message) {
+    // Keep the first specific failure. The runtime also reports outer failures as it unwinds.
+    constexpr struct {
+        const char *text;
+        VulkanOperation operation;
+    } operations[] = {
+        {"vkCreateShaderModule", VulkanOperation::create_shader},
+        {"vkCreateDescriptorSetLayout", VulkanOperation::create_descriptors},
+        {"vkAllocateDescriptorSets", VulkanOperation::create_descriptors},
+        {"vkCreateDescriptorPool", VulkanOperation::create_descriptors},
+        {"vkCreatePipelineLayout", VulkanOperation::create_pipeline_layout},
+        {"vkCreateComputePipelines", VulkanOperation::create_compute_pipeline},
+        {"vkMapMemory", VulkanOperation::map_memory},
+        {"vkBindBufferMemory", VulkanOperation::bind_memory},
+        {"Allocation failed for block", VulkanOperation::allocate_memory},
+        {"vkBeginCommandBuffer", VulkanOperation::record_commands},
+        {"vkEndCommandBuffer", VulkanOperation::record_commands},
+        {"vkQueueSubmit", VulkanOperation::submit_commands},
+        {"vkQueueWaitIdle", VulkanOperation::wait_for_queue},
+    };
+    if (failed_operation != VulkanOperation::unknown) return;
+    for (const auto &entry : operations) {
+        if (!std::strstr(message, entry.text)) continue;
+        failed_operation = entry.operation;
+        // These are standard VkResult names. No driver text enters the shared report.
+        constexpr const char *errors[] = {
+            "VK_ERROR_OUT_OF_HOST_MEMORY", "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            "VK_ERROR_INITIALIZATION_FAILED", "VK_ERROR_DEVICE_LOST",
+            "VK_ERROR_MEMORY_MAP_FAILED", "VK_ERROR_LAYER_NOT_PRESENT",
+            "VK_ERROR_EXTENSION_NOT_PRESENT", "VK_ERROR_FEATURE_NOT_PRESENT",
+            "VK_ERROR_INCOMPATIBLE_DRIVER", "VK_ERROR_TOO_MANY_OBJECTS",
+            "VK_ERROR_FORMAT_NOT_SUPPORTED", "VK_ERROR_FRAGMENTED_POOL", "VK_ERROR_UNKNOWN",
+        };
+        for (int i = 0; i < int(sizeof(errors) / sizeof(*errors)); ++i) {
+            if (std::strstr(message, errors[i])) {
+                vk_result = -1 - i;
+                break;
+            }
+        }
+        break;
+    }
+}
+
+uint64_t vulkan_failure_detail() {
+    const auto operation = failed_operation == VulkanOperation::unknown
+        ? vulkan_operation : failed_operation;
+    return (uint64_t(operation) << 32) | uint32_t(vk_result);
+}
+
 void to_scene(const float *rgb, float *rgba) {
     transform(rgb, rgba, kSrgbToRec2020);
     rgba[3] = 1.0f;
@@ -90,6 +150,7 @@ int vulkan_backend() {
 int develop(const Frame &frame, const float *config, const std::vector<float> &exposure,
             const std::vector<float> &film, const std::vector<float> &paper,
             int mask, uint32_t seed) {
+    enter_vulkan_operation(VulkanOperation::validate_frame);
     if (vulkan_backend() != 2) return unavailable;
     constexpr int lut_dimension = 33;
     constexpr size_t lut_count = size_t(lut_dimension) * lut_dimension * lut_dimension * 4;
