@@ -816,4 +816,10 @@
     <string name="tool_profile_corrections_help">내장 또는 일치하는 렌즈 프로파일의 왜곡, 비네팅 및 색수차 보정을 적용합니다</string>
     <string name="profile_corrections_on">사용</string>
     <string name="profile_corrections_raw_only">RAW / DNG 원본에만 적용됩니다. 현재 사진에는 렌즈 프로파일 보정이 필요하지 않습니다.</string>
+    <string name="film_picker_title">필름 선택</string>
+    <string name="film_picker_back">편집으로 돌아가기</string>
+    <string name="film_picker_current">현재 필름: %1$s</string>
+    <string name="film_picker_negative">컬러 네거티브</string>
+    <string name="film_border_title">필름 테두리</string>
+    <string name="film_border_help">필름 테두리, 흰색 퍼포레이션 및 날짜 각인을 설정합니다.</string>
 </resources>

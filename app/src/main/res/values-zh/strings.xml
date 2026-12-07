@@ -816,4 +816,10 @@
     <string name="tool_profile_corrections_help">应用内嵌或匹配镜头配置文件的畸变、暗角与色差校正</string>
     <string name="profile_corrections_on">启用</string>
     <string name="profile_corrections_raw_only">仅对 RAW / DNG 原片生效；当前照片无需镜头配置文件校正。</string>
+    <string name="film_picker_title">选择胶卷</string>
+    <string name="film_picker_back">返回编辑</string>
+    <string name="film_picker_current">当前胶卷：%1$s</string>
+    <string name="film_picker_negative">彩色负片</string>
+    <string name="film_border_title">边框</string>
+    <string name="film_border_help">设置边框水印、负片白孔和日期参数。</string>
 </resources>

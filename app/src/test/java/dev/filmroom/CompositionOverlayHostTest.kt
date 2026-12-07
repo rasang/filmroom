@@ -32,13 +32,13 @@ class CompositionOverlayHostTest {
                 if(w>h){
                     assertEquals("parameter-section:composition",strip.tag)
                     val sections=strip.parent as ViewGroup;val index=sections.indexOfChild(strip)
-                    assertEquals("parameter-section:filmStock",sections.getChildAt(index-1).tag)
+                    assertEquals("parameter-section:filmBorder",sections.getChildAt(index-1).tag)
                     assertEquals("parameter-section:filmFormatMm",sections.getChildAt(index+1).tag)
                     assertNull(root.findViewWithTag<View>("parameter-section:imprint"))
                     assertTrue(sections.parent is android.widget.ScrollView)
                 }else{
                     val index=strip.indexOfChild(edit)
-                    assertEquals("filmStock",strip.getChildAt(index-1).tag)
+                    assertEquals("filmBorder",strip.getChildAt(index-1).tag)
                     assertEquals("filmFormatMm",strip.getChildAt(index+1).tag)
                     assertNull(root.findViewWithTag<View>("imprint"))
                 }
