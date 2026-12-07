@@ -48,7 +48,12 @@ object NativeFilmBridge {
 }
 
 enum class EngineFailure { GPU_COMPLETION_UNCERTAIN, UNAVAILABLE, CANCELLED, IMAGE_SIZE, BUDGET, PROFILE, PARAMETERS, STORAGE, INCOMPLETE, PATH, INTERNAL }
-class EngineException(val failure:EngineFailure, val nativeEngineCode:NativeEngineCode?=null, val nativeEngineStage:NativeEngineStage?=null):java.io.IOException(engineFailureMessage(failure).render()) {
+class EngineException(
+    val failure: EngineFailure,
+    val nativeEngineCode: NativeEngineCode? = null,
+    val nativeEngineStage: NativeEngineStage? = null,
+    val fotuVulkanError: Int? = null,
+) : java.io.IOException(engineFailureMessage(failure).render()) {
     val uiMessage get()=engineFailureMessage(failure)
 }
 private fun engineFailureMessage(failure:EngineFailure):dev.filmroom.i18n.UiMessage=when(failure){
@@ -242,7 +247,7 @@ class FilmEngine(private val context: Context) {
         trace.previewStage(PreviewFailureStage.LOAD_ENGINE)
         if (closed) throw EngineException(EngineFailure.UNAVAILABLE)
         if (parameters.editorEngine == dev.filmroom.fotufilm.EditorEngine.FOTUFILM) {
-            return@renderWork renderFotuPreview(source, photo, parameters, settled, mode == "zoom-preview", refinementEdge, capture)
+            return@renderWork renderFotuPreview(source, photo, parameters, settled, mode == "zoom-preview", refinementEdge, trace, capture)
         }
         if(unavailable!=null)throw EngineException(EngineFailure.UNAVAILABLE)
         val job=currentCoroutineContext()
@@ -411,8 +416,9 @@ class FilmEngine(private val context: Context) {
     } } } }
     private suspend fun renderFotuPreview(
         source: Bitmap, photo: PhotoSource?, parameters: EditorState, settled: Boolean,
-        zoom: Boolean, refinementEdge: Int, capture: (Bitmap) -> Unit,
+        zoom: Boolean, refinementEdge: Int, trace: OperationTrace, capture: (Bitmap) -> Unit,
     ): Bitmap {
+        trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
         val budget = memoryBudgetMiB()
         val revision = photo?.previewSourceRevision()
         val refined = photo != null && settled &&
@@ -445,6 +451,7 @@ class FilmEngine(private val context: Context) {
             val width = border?.outputWidth ?: inputWidth
             val height = border?.outputHeight ?: inputHeight
             val bytes = dev.filmroom.fotufilm.FotuEngine.workingBytes(width,height)
+            trace.previewStage(PreviewFailureStage.RESERVATION)
             if (bytes > budget.toLong()*NativeMemoryPolicy.MIB) throw EngineException(EngineFailure.BUDGET)
             return withNativeReservation(bytes) {
                 val scaled = if (raw == null && (bitmap.width != inputWidth || bitmap.height != inputHeight))
@@ -462,8 +469,9 @@ class FilmEngine(private val context: Context) {
                     } else null
                     val linear = composite ?: raw
                     val result = fotufilm.bitmap(if (linear == null) scaled ?: bitmap else null,
-                        linear, parameters.fotufilm, width, height)
+                        linear, parameters.fotufilm, width, height, trace)
                     rendered = result
+                    trace.previewStage(PreviewFailureStage.SOURCE_VALIDATION)
                     check(photo == null || photo.previewSourceRevision() == revision) { "Source changed during Fotufilm preview" }
                     if (border != null) {
                         dev.filmroom.border.PreImagingInput.restoreHoles(result,border,checkNotNull(raster)) { job.ensureActive() }

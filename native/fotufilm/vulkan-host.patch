@@ -1,0 +1,21 @@
+--- a/FotufilmHalideLinux.cpp
++++ b/FotufilmHalideLinux.cpp
+@@ -41,0 +42,3 @@
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
+@@ -97,0 +101,3 @@
++#ifdef __ANDROID__
++        __android_log_print(ANDROID_LOG_ERROR, "FilmroomFotufilm", "%s", message);
++#else
+@@ -98,0 +105 @@
++#endif
+@@ -339,0 +347,8 @@
++        // The Vulkan AOT graph does not infer the host upload for every input.
++        // Bind uploaded data before dispatch, as the upstream Android GPU shim does.
++        if (device == kVulkan) {
++            const auto *interface = interface_for(device);
++            if ((error = in.copy_to_device(interface)) != 0) return error;
++            if ((error = cache.configuration.copy_to_device(interface)) != 0) return error;
++            if ((error = film_tiles.copy_to_device(interface)) != 0) return error;
++        }

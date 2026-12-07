@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
@@ -62,6 +61,19 @@ uint64_t spectral_identity(const std::vector<float> &exposure, const std::vector
     return hash;
 }
 
+bool retry_with_smaller_band(int status) {
+    switch (status) {
+        case halide_error_code_device_malloc_failed:
+        case halide_error_code_out_of_memory:
+        case halide_error_code_device_run_failed:
+        case halide_error_code_copy_to_host_failed:
+        case halide_error_code_device_buffer_copy_failed:
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 void to_scene(const float *rgb, float *rgba) {
@@ -90,9 +102,10 @@ int develop(const Frame &frame, const float *config, const std::vector<float> &e
     const auto cache_id = spectral_identity(exposure, film, paper);
     // Restrict the delivered region. The upstream Vulkan graph infers its
     // halo from the original input and keeps global pixel coordinates for grain.
-    const int max_rows = std::min(frame.height, std::max(1, 2097152 / frame.width));
+    int max_rows = std::min(frame.height, std::max(1, 2097152 / frame.width));
     std::vector<float> band(size_t(frame.width) * max_rows * 4);
-    for (int y = 0; y < frame.height; y += max_rows) {
+    constexpr int min_retry_rows = 64;
+    for (int y = 0; y < frame.height;) {
         if (frame.cancel.load()) return cancelled;
         const int rows = std::min(max_rows, frame.height - y);
         const int status = fotufilm_halide_cuda_process_linear_float_tile(
@@ -100,15 +113,22 @@ int develop(const Frame &frame, const float *config, const std::vector<float> &e
             0, frame.width, y, rows, 0, 0, config, exposure.data(), film.data(), paper.data(),
             lut_dimension, cache_id, mask, seed);
         if (status != 0) {
-            std::fprintf(stderr, "Filmroom Fotufilm Vulkan render failed (%d)\n", status);
-            return status == halide_error_code_device_malloc_failed || status == halide_error_code_out_of_memory
-                ? memory : failed;
+            if (rows > min_retry_rows && retry_with_smaller_band(status)) {
+                max_rows = std::max(min_retry_rows, rows / 2);
+                halide_vulkan_release_unused_device_allocations(nullptr);
+                continue;
+            }
+            return status;
         }
         if (frame.cancel.load()) return cancelled;
         auto *target = frame.result + size_t(y) * frame.width * 3;
         for (size_t i = 0; i < size_t(rows) * frame.width; ++i) {
             auto *pixel = target + i * 3;
-            transform(band.data() + i * 4, pixel, kP3ToSrgb);
+            const float *developed = band.data() + i * 4;
+            // Match the Fotufilm host's linear Display P3 output before converting gamut.
+            const float p3[] = {std::max(developed[0], 0.0f), std::max(developed[1], 0.0f),
+                                std::max(developed[2], 0.0f)};
+            transform(p3, pixel, kP3ToSrgb);
             if (frame.strength < 1.0f) {
                 float source[3];
                 transform(frame.scene + (size_t(y) * frame.width + i) * 4, source, kRec2020ToSrgb);
@@ -117,10 +137,11 @@ int develop(const Frame &frame, const float *config, const std::vector<float> &e
                 }
             }
             for (int channel = 0; channel < 3; ++channel) {
-                if (!std::isfinite(pixel[channel])) return failed;
+                if (!std::isfinite(pixel[channel])) return nonfinite_output;
             }
         }
-        frame.rows.store(y + rows);
+        y += rows;
+        frame.rows.store(y);
     }
     return ok;
 }

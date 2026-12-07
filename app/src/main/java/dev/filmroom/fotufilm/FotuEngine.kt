@@ -2,7 +2,11 @@ package dev.filmroom.fotufilm
 
 import android.content.Context
 import android.graphics.Bitmap
+import dev.filmroom.OperationTrace
+import dev.filmroom.diagnostics.NativeEngineCode
+import dev.filmroom.diagnostics.NativeEngineStage
 import dev.filmroom.diagnostics.NativePhase
+import dev.filmroom.diagnostics.PreviewFailureStage
 import dev.filmroom.engine.EngineException
 import dev.filmroom.engine.EngineFailure
 import dev.filmroom.engine.EngineProgress
@@ -64,13 +68,15 @@ internal class FotuEngine(private val context: Context) {
 
     suspend fun bitmap(
         source: Bitmap?, linear: LinearPreview?, settings: FotuSettings, width: Int, height: Int,
+        trace: OperationTrace? = null,
     ): Bitmap = withContext(Dispatchers.IO) {
         check((source == null) != (linear == null))
+        trace?.previewStage(PreviewFailureStage.BITMAP_ALLOCATION)
         val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         var delivered = false
         val rgba = source?.takeUnless { it.config == Bitmap.Config.ARGB_8888 }?.copy(Bitmap.Config.ARGB_8888, false)
         try {
-            work(settings, height) { handle, args ->
+            work(settings, height, trace = trace) { handle, args ->
                 NativeFotu.nativeBitmap(handle, rgba ?: source, linear?.buffer(), output,
                     width, height, settings.value("strength"), args)
             }
@@ -94,10 +100,13 @@ internal class FotuEngine(private val context: Context) {
 
     private suspend fun work(
         settings: FotuSettings, height: Int, progress: ((EngineProgress) -> Unit)? = null,
+        trace: OperationTrace? = null,
         run: (Long, Array<String>) -> Int,
     ) = withContext(Dispatchers.IO) {
         serial.withLock {
+            trace?.previewStage(PreviewFailureStage.LOAD_ENGINE)
             if (!backendAvailable()) throw EngineException(EngineFailure.UNAVAILABLE)
+            trace?.previewStage(PreviewFailureStage.ASSET_PREPARATION)
             val args = try {
                 FotuCatalog.arguments(context, FotuAssets.prepare(context), settings)
             } catch (_: IllegalArgumentException) {
@@ -106,6 +115,7 @@ internal class FotuEngine(private val context: Context) {
                 throw EngineException(EngineFailure.STORAGE)
             }
             currentCoroutineContext().ensureActive()
+            trace?.previewStage(PreviewFailureStage.CREATE_HANDLE)
             val handle = NativeFotu.nativeCreate()
             if (handle == 0L) throw EngineException(EngineFailure.BUDGET)
             synchronized(handleLock) { activeHandle = handle }
@@ -131,8 +141,10 @@ internal class FotuEngine(private val context: Context) {
                 }
             }
             try {
+                trace?.previewStage(PreviewFailureStage.NATIVE_RENDER)
                 val status = run(handle, args)
                 currentCoroutineContext().ensureActive()
+                trace?.previewStage(PreviewFailureStage.NATIVE_RESULT)
                 checkStatus(status)
                 progress?.invoke(EngineProgress(id, 1, NativePhase.GPU_BANDED_CHAIN, height.toLong(), height.toLong()))
             } finally {
@@ -147,6 +159,19 @@ internal class FotuEngine(private val context: Context) {
 
     private fun checkStatus(status: Int) {
         if (status == 0) return
+        if (status < 0) {
+            // HalideRuntime.h: out_of_memory and device_malloc_failed.
+            val memory = status == -11 || status == -16
+            throw EngineException(
+                if (memory) EngineFailure.BUDGET else EngineFailure.INTERNAL,
+                if (memory) NativeEngineCode.MEMORY_BUDGET_TOO_SMALL else NativeEngineCode.GPU_EXECUTION_FAILED,
+                NativeEngineStage.FOTUFILM_VULKAN,
+                status,
+            )
+        }
+        if (status == 8) throw EngineException(
+            EngineFailure.INTERNAL, NativeEngineCode.NONFINITE_OUTPUT, NativeEngineStage.FOTUFILM_VULKAN,
+        )
         throw EngineException(when (status) {
             2 -> EngineFailure.PARAMETERS
             3 -> EngineFailure.CANCELLED

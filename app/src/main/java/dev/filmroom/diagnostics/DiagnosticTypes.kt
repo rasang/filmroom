@@ -215,6 +215,7 @@ data class SafeInfo(
     val nativePass: Long? = null,
     val nativeEngineCode: NativeEngineCode? = null,
     val nativeEngineStage: NativeEngineStage? = null,
+    val fotuVulkanError: Int? = null,
     val codecCode: CodecErrorCode? = null,
     val codecStage: CodecStage? = null,
     val rawTechnical: RawTechnicalInfo? = null,
@@ -453,6 +454,7 @@ data class SafeInfo(
         integer("nativePass", nativePass, 1_000_000, 1)
         nativeEngineCode?.let { put("nativeEngineCode", it.name) }
         nativeEngineStage?.let { put("nativeEngineStage", it.id) }
+        integer("fotuVulkanError", fotuVulkanError?.toLong(), -1, -255)
         codecCode?.let { put("codecCode", it.name) }
         codecStage?.let { put("codecStage", it.id) }
         rawTechnical?.let { putAll(it.fields()) }
@@ -468,6 +470,7 @@ data class SafeInfo(
         fun parse(fields: Map<String, String>): SafeInfo = SafeInfo(
             nativeEngineCode = fields["nativeEngineCode"]?.let(NativeEngineCode::fromId),
             nativeEngineStage = fields["nativeEngineStage"]?.let(NativeEngineStage::fromId),
+            fotuVulkanError = fields["fotuVulkanError"]?.toIntOrNull()?.takeIf { it in -255..-1 },
             codecCode = fields["codecCode"]?.let(CodecErrorCode::fromId),
             codecStage = fields["codecStage"]?.let(CodecStage::fromId),
             rawTechnical = RawTechnicalInfo.fromFields(fields),

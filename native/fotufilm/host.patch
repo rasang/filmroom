@@ -731,7 +731,29 @@
  
      fh_mark("planes");
      // --- 4. the spectral tables ---------------------------------------------
-@@ -3605,273 +2983,14 @@
+@@ -3180,8 +2558,8 @@
+     if (stock_loaded && !meter_explicit && screen_medium && !medium_negative) {
+         const float balance[3] = {wb[0], wb[1], wb[2]};
+         tone::Measurement meter;
+-        meter.init(meter_w, meter_h, balance, 1.0f, true);
+-        meter.global_read = (g_local_tone == 0);
++        // ToneBaseMeasurement reads the scene after the edit's exposure.
++        meter.init(meter_w, meter_h, balance, std::exp2(ev), true);
+         meter.add(red.data(), green.data(), blue.data(), meter_w, meter_h, true);
+         std::vector<float> stops = meter.region_stops();
+         tone::SceneStops scene{0.0f, 0.0f, 0.0f};
+@@ -3194,6 +2572,10 @@
+             if (metered.valid) {
+                 config[size_t(453)] = -std::min(metered.highlight_hold, 1.0f);
+                 config[size_t(454)] = std::min(metered.shadow_lift, 1.0f);
++                if (config[FOTUFILM_CONFIG_TONE_GRID_WIDTH] == 1.0f
++                    && config[FOTUFILM_CONFIG_TONE_GRID_HEIGHT] == 1.0f) {
++                    config[FOTUFILM_CONFIG_TONE_GRID_B] = -metered.tone_key;
++                }
+             }
+             const float white = tone::retime_highlight(scene, ev);
+             if (tone::keys_tone(stock)) {
+@@ -3605,274 +2987,15 @@
          std::printf("tables -> %s{exposure,film,paper}.f32\n", dump_tables_prefix.c_str());
      }
  
@@ -1000,19 +1022,19 @@
 -    const int n = int(std::min<size_t>(listed.size(), size_t(capacity)));
 -    for (int i = 0; i < n; ++i) out[i] = listed[size_t(i)];
 -    return n;
--}
--
--extern "C" void fh_cancel(void) { g_cancelled.store(true); }
 +    // The meter's planes do not need to stay live during the Vulkan passes.
 +    std::vector<float>().swap(red);
 +    std::vector<float>().swap(green);
 +    std::vector<float>().swap(blue);
 +    return filmroom::fotu::develop(frame_io, config.data(), exposure, film, paper, mask, seed);
-+}
+ }
  
+-extern "C" void fh_cancel(void) { g_cancelled.store(true); }
+-
  /**
   * Every option back to the engine's own default, before one call.
-@@ -3947,174 +3066,12 @@
+  *
+@@ -3947,174 +3070,12 @@
      g_pf_bars_ok = false;
  }
  
@@ -1185,11 +1207,22 @@
 -        std::fprintf(stderr, "[fh] threw: unknown\n");
 -        return 5;
 -    }
--}
++    for (auto &arg : args) argv.push_back(arg.data());
++    return run(int(argv.size()), argv.data(), frame);
+ }
 -
 -#ifndef FH_NO_MAIN
 -int main(int argc, char **argv) { return run(argc, argv); }
 -#endif
-+    for (auto &arg : args) argv.push_back(arg.data());
-+    return run(int(argv.size()), argv.data(), frame);
-+}
+--- a/app/src/main/cpp/fotufilm/tone.hpp
++++ b/app/src/main/cpp/fotufilm/tone.hpp
+@@ -158,7 +158,8 @@
+     /// `ToneBaseMeasurement.percentile`. `scene_stops` only ever answers p50/p99.5/p0.5,
+     /// and using its p50 as the *lower quartile* silently drops every cell below the
+     /// frame's median out of the colour read: 0.037 of blue mid-point on one dark frame.
+-    static float percentile(std::vector<float> &values, float q) {
++    // Keep the luminance cells aligned with their channel sums in channel_medians.
++    static float percentile(std::vector<float> values, float q) {
+         if (values.empty()) return 0.0f;
+         std::sort(values.begin(), values.end());
+         const float position = q * float(values.size() - 1);

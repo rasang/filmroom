@@ -75,6 +75,9 @@ mkdir -p "$aot"
 halide_inc="$HALIDE_ROOT/include"
 halide_lib="$HALIDE_ROOT/lib"
 src="$fotu/Sources/FotufilmHalide"
+vulkan_src="$work/FotufilmHalideVulkan.cpp"
+cp "$src/FotufilmHalideLinux.cpp" "$vulkan_src"
+patch --batch --no-backup-if-mismatch "$vulkan_src" < "$native/vulkan-host.patch"
 c++ -std=c++17 -O2 -I"$halide_inc" -I"$src/include" "$fotu/tools/generate_halide_ios.cpp" \
     -L"$halide_lib" -Wl,-rpath,"$halide_lib" -lHalide -lpthread -o "$aot/generate"
 # Variant indices are pinned to the upstream generator above.
@@ -92,7 +95,7 @@ mkdir -p "$out"
     -DFOTUFILM_HALIDE_ANDROID_AOT=1 -include "$native/variants.h" \
     -I"$native" -I"$src" -I"$src/include" -I"$halide_inc" -I"$aot" \
     -I"$fotu/Sources/CFotufilmCodecs/include" \
-    "$native/render.cpp" "$native/jni.cpp" "$src/FotufilmHalideLinux.cpp" \
+    "$native/render.cpp" "$native/jni.cpp" "$vulkan_src" \
     "$work/port/app/src/main/cpp/fotufilm/host.cpp" \
     "$aot"/fotufilm_aot_*.a \
     -shared -static-libstdc++ -Wl,-z,defs,-z,max-page-size=16384,--gc-sections \

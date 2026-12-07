@@ -48,6 +48,7 @@ class OperationTrace private constructor(val id:OperationId) {
             previewCleanupExceptionType = previewStage?.let { t.suppressed.firstOrNull()?.let(PreviewFailure::type) },
             nativeEngineCode = (t as? EngineException)?.nativeEngineCode,
             nativeEngineStage = (t as? EngineException)?.nativeEngineStage,
+            fotuVulkanError = (t as? EngineException)?.fotuVulkanError,
             codecCode = (t as? PhotoException)?.codecCode,
             codecStage = (t as? PhotoException)?.codecStage,
             rawTechnical = (t as? PhotoException)?.rawTechnical,

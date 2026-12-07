@@ -16,6 +16,7 @@ enum Status {
     failed = 5,
     unavailable = 6,
     storage = 7,
+    nonfinite_output = 8,
 };
 
 struct Frame {
