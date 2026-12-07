@@ -36,6 +36,9 @@ import dev.filmroom.model.CropSettings
 import dev.filmroom.ui.Haptic
 import dev.filmroom.ui.HapticDetents
 import dev.filmroom.ui.HapticRadioButton
+import dev.filmroom.ui.FilmPickerStock
+import dev.filmroom.ui.FilmRollPicker
+import dev.filmroom.ui.FilmStockChip
 import dev.filmroom.ui.haptic
 import dev.filmroom.ui.showReadable
 import dev.filmroom.ui.ProcessingVisualStage
@@ -120,6 +123,8 @@ class MainActivity:ComponentActivity() {
     private data class PausedMotionViewport(val photoKey:String, val kind:EffectKind, val viewport:dev.filmroom.effects.HomeMotionViewport.State)
     private var pausedMotionViewport:PausedMotionViewport?=null
     private lateinit var recipeButton:Button
+    private lateinit var filmStockChip: FilmStockChip
+    private var filmRollPicker: FilmRollPicker? = null
     private var languageDialog:AlertDialog?=null
     private lateinit var resetPresetButton:Button
     private lateinit var queueEntry:ExportQueueEntry
@@ -131,6 +136,7 @@ class MainActivity:ComponentActivity() {
         (0 until rows.length()).map{index->rows.getJSONObject(index).let{Stock(it.getString("id"),it.getString("name"),it.getString("defaultPaper"),it.getString("kind"),it.getString("defaultRoute"))}}
     }
     private val films get()=listOf(Stock("none",getString(R.string.film_none),"none","none","print"))+catalog.filter{it.kind=="negative"||it.kind=="reversal"}
+    private val filmPickerStocks by lazy { films.map { FilmPickerStock(it.id, it.name, it.kind) } }
     private val papers get()=catalog.filter{it.kind=="paper"||it.kind=="cine_print"}.map{it.id to it.name}
     private var filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.Category.ALL
     private var filmFilterBrand:String?=null
@@ -207,6 +213,7 @@ class MainActivity:ComponentActivity() {
             if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate()
         }
         onBackPressedDispatcher.addCallback(this,object:OnBackPressedCallback(true){override fun handleOnBackPressed(){
+            filmRollPicker?.let { it.dismiss(); return }
             if(!model.state.value.startupReady){isEnabled=false;onBackPressedDispatcher.onBackPressed();return}
             if(model.state.value.compositionEditing){photo.discardCompositionGesture();model.cancelComposition();return}
             if(model.state.value.busy!=null) AlertDialog.Builder(this@MainActivity).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_dde174726d3f)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_aa7d5766b326)).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7084fcb218d)){_,_->model.cancel()}.setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b),null).showReadable()
@@ -232,7 +239,7 @@ class MainActivity:ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)}
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
     override fun onPause(){if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
-    override fun onDestroy(){stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
+    override fun onDestroy(){filmRollPicker?.dispose();stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
     override fun onStop(){
         if(::photo.isInitialized)photo.setForeground(false)
         if(::histogram.isInitialized)histogram.setForeground(false)
@@ -443,6 +450,18 @@ class MainActivity:ComponentActivity() {
         }.apply{tag="composition";contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08)}
         infoButton=iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c3154414c11),R.drawable.ic_info){settleHomeMotion();photoInfo()}
         frame.addView(infoButton,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.START).apply{leftMargin=dp(12);bottomMargin=dp(8)})
+        filmStockChip = FilmStockChip(this).apply {
+            visibility = View.GONE
+            setOnClickListener { openFilmRollPicker() }
+        }
+        val filmStockSlot = FrameLayout(this).apply {
+            addView(filmStockChip, FrameLayout.LayoutParams(-2, dp(44), Gravity.START or Gravity.CENTER_VERTICAL))
+        }
+        frame.addView(filmStockSlot, FrameLayout.LayoutParams(-1, dp(48), Gravity.BOTTOM).apply {
+            marginStart = dp(60)
+            marginEnd = dp(176)
+            bottomMargin = dp(8)
+        })
         frame.avoidControls(photo,infoButton,recipeButton,homeMotionButton,compare)
         val toolColumn=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(surface);setPadding(dp(12),dp(8),dp(12),dp(8))}
         body.addView(toolColumn,if(wideLayout)LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.45f).roundToInt().coerceAtLeast(240)),-1)else LinearLayout.LayoutParams(-1,-2))
@@ -781,6 +800,10 @@ class MainActivity:ComponentActivity() {
         loading.visibility=if(!s.exporting&&(s.busy!=null||s.updating))View.VISIBLE else View.GONE;loadingText.text=s.busyDisplay ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c3c12cabaae9)
         compare.visibility=if(s.photo==null || loading.visibility==View.VISIBLE)View.GONE else View.VISIBLE
         infoButton.visibility=if(s.photo!=null)compare.visibility else View.GONE
+        filmStockChip.visibility = compare.visibility
+        enabled(filmStockChip, s.editable && !s.compositionEditing)
+        if (filmStockChip.stockId != s.parameters.filmStock)
+            filmPickerStocks.firstOrNull { it.id == s.parameters.filmStock }?.let(filmStockChip::bind)
         recipeButton.visibility=compare.visibility
         homeMotionButton.visibility=compare.visibility;enabled(homeMotionButton,HomeMotionSnapshot.ready(s))
         enabled(compositionButton,s.editable && s.rendered!=null && presentationReady && !s.compare)
@@ -1360,6 +1383,58 @@ class MainActivity:ComponentActivity() {
         })
         view.requestLayout()
     }
+    private fun openFilmRollPicker() {
+        val state = model.state.value
+        if (filmRollPicker != null || !state.editable || state.compositionEditing) return
+        val host = findViewById<FrameLayout>(android.R.id.content)
+        filmStockChip.haptic()
+        settleHomeMotion()
+        photo.finishCompositionGesture()
+        val previousImportance = root.importantForAccessibility
+        val previousFocusability = root.descendantFocusability
+        val hadFocus = filmStockChip.hasFocus()
+        val picker = FilmRollPicker(this, filmPickerStocks, state.parameters.filmStock, filmStockChip,
+            onPick = { id, source ->
+                val stock = films.firstOrNull { it.id == id }
+                val accepted = stock != null && selectFilmStock(stock, source)
+                if (accepted) filmPickerStocks.firstOrNull { it.id == id }?.let(filmStockChip::bind)
+                accepted
+            },
+            onClose = {
+                filmRollPicker = null
+                root.importantForAccessibility = previousImportance
+                root.descendantFocusability = previousFocusability
+                if (hadFocus) filmStockChip.requestFocus()
+            },
+        )
+        filmRollPicker = picker
+        root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        root.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        picker.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, root.paddingBottom)
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(picker) { view, insets ->
+            val bars = dev.filmroom.ui.EditorSystemBars
+            val safe = bars.safeInsets(insets, bars.hidesStatusBar(this))
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        host.addView(picker, FrameLayout.LayoutParams(-1, -1))
+        androidx.core.view.ViewCompat.requestApplyInsets(picker)
+        picker.requestFocus()
+    }
+
+    private fun selectFilmStock(film: Stock, source: View): Boolean {
+        finishCompositionForParameterEdit()
+        val state = model.state.value
+        if (!state.editable) return false
+        val current = state.parameters
+        if (current.filmStock != film.id) {
+            source.haptic()
+            val previous = films.firstOrNull { it.id == current.filmStock }
+            model.parameters(current.selectFilm(film.id, film.paper, film.route, previous?.paper))
+        }
+        return true
+    }
+
     private fun stockChoices(p:EditorState,s:EditorUiState,target:LinearLayout=tools){
             // Keep the existing tool tabs intact; only compact the stock cards to make room for filters.
             val selector=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="film-selector"}
@@ -1425,13 +1500,7 @@ class MainActivity:ComponentActivity() {
                 for(film in films){
                     val chosen=p.filmStock==film.id
                     val stock=button(dev.filmroom.ui.FilmStockArtwork.cardLabel(film.id,film.name)){
-                        finishCompositionForParameterEdit()
-                        val current=model.state.value.parameters
-                        if(model.state.value.editable && current.filmStock!=film.id){
-                            haptic()
-                            val old=films.firstOrNull{it.id==current.filmStock}
-                            model.parameters(current.selectFilm(film.id,film.paper,film.route,old?.paper))
-                        }
+                        selectFilmStock(film, this)
                     }.apply{
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL

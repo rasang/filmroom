@@ -810,6 +810,10 @@
     <string name="print_medium_bw_help" formatted="false">所选印相材料是黑白材料，彩色胶片印到它上也会变为黑白。</string>
     <string name="preview_histogram_description">亮度直方图，当前照片预览</string>
     <string name="film_none">无</string>
+    <string name="film_picker_title">选择胶卷</string>
+    <string name="film_picker_back">返回编辑页</string>
+    <string name="film_picker_negative">彩色负片</string>
+    <string name="film_picker_current">选择胶卷，当前为 %1$s</string>
     <string name="photo_location_import_help">保留拍摄位置请优先从“文件”选择原图，并允许读取照片中的位置信息（不是手机当前定位）。拒绝后仍可编辑；相册选择器或分享副本可能移除位置，授权也无法恢复已移除的信息。</string>
     <string name="raw_codec_resource_limit">照片超出解码器的文件或元数据处理上限，不代表文件损坏。</string>
     <string name="tool_profile_corrections">配置文件校正</string>

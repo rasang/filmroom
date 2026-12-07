@@ -119,6 +119,24 @@ class FilmFilterActivityHostTest {
     assertEquals(p.brightness,flow.value.parameters.brightness)
     val saved=Bundle();host.saveInstanceState(saved)
     assertNull(saved.getString("filmFilterBrand"));assertEquals("BW",saved.getString("filmFilterCategory"))
+    if (lang == "zh") {
+     val screen = a.findViewById<ViewGroup>(android.R.id.content)
+     val chip = tagged("film-picker-entry")
+     chip.performClick()
+     val picker = screen.findViewWithTag<View>("film-roll-picker")
+     assertNotNull(picker)
+     repeat(3) {
+      screen.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+       View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+      screen.layout(0, 0, 360, 800)
+     }
+     screen.viewTreeObserver.dispatchOnPreDraw()
+     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+     picker.findViewWithTag<View>("film-picker-stock:kodak_gold_200").performClick()
+     await { flow.value.parameters.filmStock == "kodak_gold_200" && picker.parent == null }
+     assertEquals(p.brightness, flow.value.parameters.brightness)
+     assertTrue(chip.contentDescription.toString().contains("Gold 200"))
+    }
     vm.cancel()
    }
   }} finally {L10n.choose(app,"zh")}

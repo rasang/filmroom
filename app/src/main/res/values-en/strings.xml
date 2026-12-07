@@ -810,6 +810,10 @@
     <string name="print_medium_bw_help" formatted="false">The selected print medium is black and white. Color film also produces a black-and-white print on it.</string>
     <string name="preview_histogram_description">Brightness histogram of the current photo preview</string>
     <string name="film_none">None</string>
+    <string name="film_picker_title">Choose film</string>
+    <string name="film_picker_back">Back to editor</string>
+    <string name="film_picker_negative">Color negative</string>
+    <string name="film_picker_current">Choose film, currently %1$s</string>
     <string name="photo_location_import_help">To retain capture location, prefer the original via Files and allow access to location embedded in photos (not your current location). Editing still works if denied. A picker or shared copy may remove location; permission cannot restore removed metadata.</string>
     <string name="raw_codec_resource_limit">Photo exceeds the decoder’s file or metadata limits. It is not necessarily damaged.</string>
     <string name="tool_profile_corrections">Profile corrections</string>
