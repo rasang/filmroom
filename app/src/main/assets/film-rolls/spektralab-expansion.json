@@ -1,5 +1,5 @@
 {
-  "form": "Seven independently reconstructed 135 roll models; no 120 support is granted by a thumbnail.",
+  "form": "Nine independently reconstructed 135 roll models; no 120 support is granted by a thumbnail.",
   "methods": "Same 135 cartridge geometry and camera/lighting from approved Filmroom scene; labels independently typeset from referenced physical cartridge photos. Original FUJICHROME RVP only, later RVP50 excluded. No retail photograph pixels.",
   "legacyPhysicalAliases": {
     "kodak_ektachrome_e100_2": "kodak_ektachrome_100",
@@ -145,6 +145,46 @@
       "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
       "model": "fujifilm_superia_200.blend",
       "model_sha256": "ae949bb44b93535d642cc10c50cc4f1e04afdf0982e565590f571ee9a21a15bb"
+    },
+    {
+      "profile_id": "kodak_ektachrome_e100g",
+      "physical_stock_id": "kodak_ektachrome_e100g",
+      "path": "kodak_ektachrome_e100g.webp",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "sha256": "b33bd891d7ac8c816416b14fa4e612a145f781d0ba9dbd1a20d935f1bc813758",
+      "bytes": 11520,
+      "source_url": "https://www.not-quite-north.co.uk/film",
+      "format_reference_url": "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=91",
+      "model": "kodak_ektachrome_e100g.blend",
+      "model_sha256": "0df62ab5093404a6909d6e67b3b22b2529cfadd88259e358ef480c6ae0cf0028",
+      "era": "Historical physical 135 cartridge edition; the exact lot date is not asserted.",
+      "canvas_note": "Previous Filmroom 135 scene, camera and lighting. Same thumbnail alpha bounds as approved source."
+    },
+    {
+      "profile_id": "kodak_ektachrome_e100vs",
+      "physical_stock_id": "kodak_ektachrome_e100vs",
+      "path": "kodak_ektachrome_e100vs.webp",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "sha256": "8541f34df222a4616df94b8c9ad08bc90172ed1ca0faf47f7fc7188e729a2014",
+      "bytes": 11656,
+      "source_url": "https://photoandculture-tokyo.com/contents.php?i=2783",
+      "format_reference_url": "https://125px.com/docs/unsorted/kodak/e163.pdf#page=1",
+      "model": "kodak_ektachrome_e100vs.blend",
+      "model_sha256": "0589ced727f3de010b223216085393e66d6336f01431e6e388be135c79a123c6",
+      "era": "Historical physical 135 cartridge edition; the exact lot date is not asserted.",
+      "canvas_note": "Previous Filmroom 135 scene, camera and lighting. Same thumbnail alpha bounds as approved source."
     }
   ]
 }

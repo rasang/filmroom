@@ -48,6 +48,8 @@ object FilmStockArtwork {
         "ilford_delta_400" to "ilford_delta_400",
         "kodak_portra_160nc" to "kodak_portra_160nc",
         "fujifilm_superia_200" to "fujifilm_superia_200",
+        "kodak_ektachrome_e100g" to "kodak_ektachrome_e100g",
+        "kodak_ektachrome_e100vs" to "kodak_ektachrome_e100vs",
         "kodak_ektachrome_e100_2" to "kodak_ektachrome_100",
         "kodak_double_x_5222" to "kodak_doublex",
     )

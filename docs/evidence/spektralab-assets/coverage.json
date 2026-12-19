@@ -248,13 +248,13 @@
   {
     "id": "kodak_ektachrome_e100vs",
     "name": "Kodak Ektachrome E100VS",
-    "roll": "not_verified",
+    "roll": "asset:kodak_ektachrome_e100vs",
     "edge_135": "not_verified"
   },
   {
     "id": "kodak_ektachrome_e100g",
     "name": "Kodak Ektachrome E100G",
-    "roll": "not_verified",
+    "roll": "asset:kodak_ektachrome_e100g",
     "edge_135": "not_verified"
   },
   {

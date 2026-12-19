@@ -3,11 +3,11 @@
 The [96-profile ledger](evidence/spektralab-assets/coverage.json) tracks roll art and 135 rebate
 work independently. A film's data can render even when corresponding artwork is unverified.
 
-- **Seven new 135 models:** Kodak Pro Image 100 and Portra 160NC; Fujicolor Superia 200 and
-  first-generation Fujichrome Velvia RVP; Ilford FP4 Plus, Delta 100 and Delta 400. Reused the
+- **Nine new 135 models:** Kodak Pro Image 100 and Portra 160NC; Fujicolor Superia 200 and
+  first-generation Fujichrome Velvia RVP; Ilford FP4 Plus, Delta 100 and Delta 400; Kodak Ektachrome E100G and E100VS. Reused the
   scene's actual geometry, camera and light arrangement, then compared with the shipped single
   C200 illustration at the same thumbnail scale. These are real 3D scene renders, not flat
-  retailer photos. The 135 format is an illustration, not an automatic edge entitlement.
+  retailer photos. The 135 format is an illustration, not an automatic edge entitlement. E100G and E100VS have distinct historical cartridge labels rather than the modern E100 logo. Their borders remain unavailable.
 - **Four newly authored 135 rebates:** FP4 Plus, Superia 200, initial RVP and Kodak VISION 500T 5279 KU. Ship both print and
   modeled direct display for the negatives; the reversal ships its positive direct display.
   Aperture, alpha and physical 4.75 mm pitch are verified. The designation and layout are

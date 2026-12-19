@@ -29,11 +29,12 @@ class SpektraLabExpansionArtHostTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private fun sha(data:ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).joinToString(""){"%02x".format(it)}
 
-    @Test fun sevenActualRenderedModelsAndTwoPhysicalAliasesDoNotGrantEachOthersFrames() {
+    @Test fun reviewedModelsAndPhysicalAliasesDoNotGrantEachOthersFrames() {
         val manifest=JSONObject(app.assets.open("film-rolls/spektralab-expansion.json").reader().use{it.readText()})
         val rows=manifest.getJSONArray("assets")
         val ids=setOf("kodak_pro_image_100","ilford_delta_100","ilford_fp4_plus_125","fujifilm_velvia_50",
-            "fujifilm_superia_200","kodak_portra_160nc","ilford_delta_400")
+            "fujifilm_superia_200","kodak_portra_160nc","ilford_delta_400",
+            "kodak_ektachrome_e100g","kodak_ektachrome_e100vs")
         assertEquals(ids,(0 until rows.length()).map{rows.getJSONObject(it).getString("profile_id")}.toSet())
         for(i in 0 until rows.length()) {
             val item=rows.getJSONObject(i)
@@ -55,6 +56,8 @@ class SpektraLabExpansionArtHostTest {
         assertEquals(FilmStockArtwork.assetPath("kodak_doublex"),FilmStockArtwork.assetPath("kodak_double_x_5222"))
         assertFalse(BorderCatalog.available("kodak_pro_image_100"))
         assertFalse(BorderCatalog.available("ilford_delta_100"))
+        assertFalse(BorderCatalog.available("kodak_ektachrome_e100g"))
+        assertFalse(BorderCatalog.available("kodak_ektachrome_e100vs"))
         assertNotNull(FilmStockArtwork.assetPath("fujifilm_superia_200"))
         assertNull(FilmStockArtwork.assetPath("fujifilm_pro_160s"))
     }

@@ -1,0 +1,54 @@
+{
+  "baseline": "22c5c6d30b637a0b12956070235cd1781ccd1785",
+  "sceneOrigin": "Filmroom prior wave kodak_portra_160nc.blend, unchanged mesh/lighting, original new packed PNG label art",
+  "sourceBlendSHA256": "7b7584b4428273f4d5501cb6c795a6e009a088429afa9511da5073b648b7913a",
+  "referencePolicy": "Public physical examples used to redraw label geometry and hierarchy. No reference photo pixels included; no date/lot marking claimed; no processed film edge image included.",
+  "models": [
+    {
+      "assetId": "kodak_ektachrome_e100g",
+      "illustration": "135 DX 36-exposure cartridge, model only",
+      "sources": [
+        "https://www.not-quite-north.co.uk/film",
+        "https://i.ebayimg.com/images/g/wBsAAeSwkf1pmxtV/s-l1200.webp",
+        "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=91"
+      ],
+      "observations": "Three physical DX 135-36 cartridges show blue face, white E100 G, wide gold side and black caps. The gold and blue colour separation is an illustration, not a measured colour.",
+      "referenceOnlySHA256": "066c30b536c74de7a32899cc1fa11ca02a5c481098c5d130f0c648437ec18ea8",
+      "editableBlendSHA256": "0df62ab5093404a6909d6e67b3b22b2529cfadd88259e358ef480c6ae0cf0028",
+      "webpSHA256": "b33bd891d7ac8c816416b14fa4e612a145f781d0ba9dbd1a20d935f1bc813758",
+      "webpSize": [
+        240,
+        240
+      ],
+      "alphaBounds": [
+        87,
+        94,
+        193,
+        209
+      ]
+    },
+    {
+      "assetId": "kodak_ektachrome_e100vs",
+      "illustration": "135 DX 36-exposure cartridge, model only",
+      "sources": [
+        "https://photoandculture-tokyo.com/contents.php?i=2783",
+        "https://photoandculture-tokyo.com/dat/contents/2783/9164fd3ae2d6e01.jpg",
+        "https://125px.com/docs/unsorted/kodak/e163.pdf#page=1"
+      ],
+      "observations": "Author photograph shows an own blue canister, white E100 VS and EKTACHROME labels, and matching Kodak boxes. Red VS badge seen on carton is not placed on the cartridge.",
+      "referenceOnlySHA256": "1ea627383587d4f3b71ac83f41dd7adbff4e8b18c3b9cdd1beca6787a9448fd8",
+      "editableBlendSHA256": "0589ced727f3de010b223216085393e66d6336f01431e6e388be135c79a123c6",
+      "webpSHA256": "8541f34df222a4616df94b8c9ad08bc90172ed1ca0faf47f7fc7188e729a2014",
+      "webpSize": [
+        240,
+        240
+      ],
+      "alphaBounds": [
+        87,
+        94,
+        193,
+        209
+      ]
+    }
+  ]
+}
