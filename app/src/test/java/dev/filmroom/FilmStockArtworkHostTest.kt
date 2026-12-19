@@ -78,7 +78,7 @@ class FilmStockArtworkHostTest {
         assertEquals(27,illustrated.size);assertEquals(illustrated,FilmStockArtwork.physicalStockByProfile.keys)
         assertEquals(96,imported.size)
         val fallback=FilmStockArtwork.drawable(context,"unknown_stock").javaClass
-        for(id in imported){
+        for(id in imported-FilmStockArtwork.expansionPhysicalStockByProfile.keys){
             assertNull(id,FilmStockArtwork.assetPath(id))
             assertEquals(id,fallback,FilmStockArtwork.drawable(context,id).javaClass)
         }

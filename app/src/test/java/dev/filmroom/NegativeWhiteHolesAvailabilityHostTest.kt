@@ -31,7 +31,7 @@ import org.robolectric.annotation.GraphicsMode
 class NegativeWhiteHolesAvailabilityHostTest {
     private fun all(v:View):List<View> = listOf(v)+if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList()
     @Test fun capabilityMatchesActualRendererMatteSelectionForEveryProfileAndRoute() {
-        val supported135=FrameProfileCatalog.kinds.filterKeys{BorderCatalog.available(it,null)}
+        val supported135=FrameProfileCatalog.kinds.filterKeys{it !in FrameProfileCatalog.importedFilms && BorderCatalog.available(it,null)}
         assertEquals(27,supported135.size)
         assertEquals(CandidateBorderDefinitions.profiles.keys+setOf("kodak_doublex","kodak_trix")+Reviewed135Definitions.stocks,supported135.keys)
         assertEquals(FrameProfileCatalog.kinds.keys-FrameProfileCatalog.importedFilms,supported135.keys)

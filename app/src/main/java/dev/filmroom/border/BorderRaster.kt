@@ -70,7 +70,7 @@ object BorderCatalog:BorderProvider {
         source=Source(assets,memory)
     }
     private val registry by lazy {
-        LazyBorderRegistry(CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+DirectBorderDefinitions.definitions+BwBorderDefinitions.definitions+BwBorderDefinitions.legacyDefinitions+Reviewed135Definitions.definitions,CandidateBorderDefinitions.profiles+BwBorderDefinitions.profiles+Reviewed135Definitions.profiles){definition,checkActive->
+        LazyBorderRegistry(CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+DirectBorderDefinitions.definitions+BwBorderDefinitions.definitions+BwBorderDefinitions.legacyDefinitions+Reviewed135Definitions.definitions+SpektraLab135Definitions.definitions,CandidateBorderDefinitions.profiles+BwBorderDefinitions.profiles+Reviewed135Definitions.profiles+SpektraLab135Definitions.profiles){definition,checkActive->
             check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper()){"Border atlas decoding must run off Main"}
             val input=checkNotNull(source){"Border asset source not initialized"}
             BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,input.memory){
@@ -81,7 +81,7 @@ object BorderCatalog:BorderProvider {
     }
     /** New editor/export captures always show the capture film. Print media affect science only. */
     @Suppress("UNUSED_PARAMETER")
-    fun frameStock(film:String,paper:String,route:String)=film
+    fun frameStock(film:String,paper:String,route:String)=SpektraLab135Definitions.physicalStock(film)
     /** Strict compatibility for already-frozen Beta2/3 2302 print-medium frames only.
      * This is not a selection path for new work; old immutable queues must not be reinterpreted. */
     internal fun isFrozen2302Frame(snapshot:BorderSnapshot,film:String,paper:String,route:String)=
@@ -103,13 +103,17 @@ object BorderCatalog:BorderProvider {
     }
     override fun snapshot(stock:String,width:Int,height:Int,canonicalWidth:Int,canonicalHeight:Int,composition:dev.filmroom.model.CompositionTransform,negativeWhiteHoles:Boolean):BorderSnapshot {
         enabled()
+        if(stock in SpektraLab135Definitions.stocks) {
+            val route=if(FrameProfileCatalog.kind(stock)==FrameAppearanceContext.FilmKind.REVERSAL)"direct" else "print"
+            return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,negativeWhiteHoles,route)
+        }
         val spec=if(stock in Reviewed135Definitions.stocks)Reviewed135Definitions.selected(stock,FrameAppearanceContext.forProfile(stock,"print",negativeWhiteHoles)).spec else if(BwFrameGeometry.forStock(stock)!=null)BwBorderDefinitions.selected(stock,FrameAppearanceContext.forProfile(stock,if(stock=="kodak_trix")"direct" else "print",negativeWhiteHoles)).spec else CandidateBorderDefinitions.selectedDefinition(stock,negativeWhiteHoles).spec
         return BorderSnapshot.authored(stock,spec.version,width,height,canonicalWidth,canonicalHeight,composition,spec.featherTotalAt3072).also{registry.verifySnapshot(it)}
     }
     override fun snapshot(stock:String,width:Int,height:Int,canonicalWidth:Int,canonicalHeight:Int,composition:dev.filmroom.model.CompositionTransform,negativeWhiteHoles:Boolean,outputRoute:String):BorderSnapshot {
         enabled()
         val context=FrameAppearanceContext.forProfile(stock,outputRoute,negativeWhiteHoles)
-        val definition=if(stock in Reviewed135Definitions.stocks)Reviewed135Definitions.selected(stock,context) else if(BwFrameGeometry.forStock(stock)!=null)BwBorderDefinitions.selected(stock,context) else if(context.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)DirectBorderDefinitions.selectedDefinition(stock,context)
+        val definition=if(stock in SpektraLab135Definitions.stocks)SpektraLab135Definitions.selected(stock,context) else if(stock in Reviewed135Definitions.stocks)Reviewed135Definitions.selected(stock,context) else if(BwFrameGeometry.forStock(stock)!=null)BwBorderDefinitions.selected(stock,context) else if(context.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)DirectBorderDefinitions.selectedDefinition(stock,context)
             else CandidateBorderDefinitions.selectedDefinition(stock,negativeWhiteHoles)
         val spec=definition.spec
         return BorderSnapshot.authored(stock,spec.version,width,height,canonicalWidth,canonicalHeight,composition,spec.featherTotalAt3072)

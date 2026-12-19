@@ -275,8 +275,18 @@ impl MobileParams {
         for x in &mut p.film_render.grain.uniformity{*x*=self.grain_uniformity;}
 
         for (v,scale) in p.film_render.grain.agx_particle_scale.iter_mut().zip([self.grain_red_scale,self.grain_green_scale,self.grain_blue_scale]){*v*=scale;}
-        p.film_render.grain.active=self.grain_amount>0.;
-        p.film_render.grain.amount=self.grain_amount;
+        let mut grain_amount=self.grain_amount;
+        if let Some(response)=crate::profile_catalog::imported_grain_response(&self.film_stock) {
+            // Modelled stock granularity is a multiplier on the user's retained
+            // mix amount, not particle size or a rewritten preset parameter.
+            grain_amount=(grain_amount*response).clamp(0.,2.);
+            if crate::profile_catalog::is_monochrome(&self.film_stock) {
+                p.film_render.grain.sublayers_active=false;
+                p.film_render.grain.n_sub_layers=1;
+            }
+        }
+        p.film_render.grain.active=grain_amount>0.;
+        p.film_render.grain.amount=grain_amount;
         p.film_render.grain.seed=self.seed as u64;
         p.film_render.grain.agx_particle_area_um2*=self.grain_size*self.grain_size;
         p.film_render.halation.active=self.halation_amount>0.||self.scatter_amount>0.;
@@ -1326,6 +1336,37 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         let out=downsample_linearize_rgba8(&src,sw,sh,sw*4,dw,dh);
         let expect={let v=128.0f64/255.0;(if v<=0.04045 {v/12.92} else {((v+0.055)/1.055f64).powf(2.4)}) as f32};
         for (i,&v) in out.iter().enumerate() {assert!((v-expect).abs()<1e-6,"sample {i}: {v} != {expect}");}
+    }
+    #[test] fn imported_grain_uses_pinned_response_and_single_layer_silver_only() {
+        let mut p=MobileParams::default();
+        p.grain_sublayers=true;
+        p.grain_layers=4;
+        for (film, slider, amount, layered, layers) in [
+            ("fujifilm_superia_100",1.,0.32,true,4),
+            ("fujifilm_superia_100",0.,0.,true,4),
+            ("kodak_vision2_500t",1.6,2.,true,4),
+            ("ilford_delta_100",1.,0.64,false,1),
+            ("kodak_tmax_p3200",2.,2.,false,1),
+            ("kodak_portra_400",0.5,0.5,true,4),
+            ("kodak_tri_x_400",0.5,0.5,true,4),
+            ("cinestill_800t",0.5,0.5,true,4),
+        ] {
+            p.film_stock=film.into();
+            p.grain_amount=slider;
+            let q=p.runtime().film_render.grain;
+            assert_eq!(q.amount,amount,"{film}");
+            assert_eq!(q.active,amount>0.,"{film}");
+            assert_eq!(q.sublayers_active,layered,"{film}");
+            assert_eq!(q.n_sub_layers,layers,"{film}");
+            assert_eq!(p.grain_amount,slider,"{film}");
+            assert!(p.grain_sublayers);
+            assert_eq!(p.grain_layers,4);
+        }
+        p.film_stock="ilford_delta_100".into();
+        p.grain_sublayers=false;
+        let q=p.runtime().film_render.grain;
+        assert!(!q.sublayers_active);
+        assert_eq!(q.n_sub_layers,1);
     }
     #[test] fn rejects_invalid_parameters() {for j in [r#"{"unknown":1}"#,r#"{"filmStock":"../../secret"}"#,r#"{"grainAmount":-1}"#,r#"{"schemaVersion":2}"#,r#"{"contrast":2}"#] {assert!(MobileParams::parse(j).is_err(),"{j}");}}
     #[test]

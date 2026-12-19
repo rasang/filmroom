@@ -1,5 +1,6 @@
 //! Explicit stock catalog. No arbitrary filesystem profile IDs are accepted.
 use serde::Deserialize;
+use std::{collections::HashMap, sync::OnceLock};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stock {
@@ -8,6 +9,10 @@ pub struct Stock {
     pub kind: String,
     pub default_paper: String,
     pub default_route: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub grain_response: Option<f64>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +24,23 @@ pub const CATALOG_JSON: &str = include_str!("../../../data/profile_catalog.json"
 pub fn catalog() -> Catalog {
     serde_json::from_str(CATALOG_JSON).expect("compile-time catalog is valid")
 }
+/// Product defaults for the pinned 96-stock import. Older profiles keep their
+/// exact mobile rendering, even where SpektraLab also has a stock factor.
+pub(crate) fn imported_grain_response(id: &str) -> Option<f64> {
+    static RESPONSES: OnceLock<HashMap<String, f64>> = OnceLock::new();
+    RESPONSES.get_or_init(|| {
+        catalog().profiles.into_iter().filter_map(|stock| {
+            if stock.source.as_deref() != Some("spektralab-2.5") {
+                return None;
+            }
+            let factor = stock.grain_response
+                .filter(|value| value.is_finite() && *value > 0. && *value <= 2.)
+                .expect("pinned SpektraLab stock has a valid grain response");
+            Some((stock.id, factor))
+        }).collect()
+    }).get(id).copied()
+}
+
 pub const FILMS: &[&str] = &[
     "kodak_tri_x_400",
     "kodak_tmax_100",
@@ -247,6 +269,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn grain_response_is_an_exact_import_only_catalog_field() {
+        let rows = catalog().profiles;
+        assert_eq!(rows.iter().filter(|s| imported_grain_response(&s.id).is_some()).count(), 96);
+        for stock in rows {
+            let expected = if stock.source.as_deref() == Some("spektralab-2.5") {
+                Some(stock.grain_response.unwrap())
+            } else {
+                assert_eq!(stock.grain_response, None, "{}", stock.id);
+                None
+            };
+            assert_eq!(imported_grain_response(&stock.id), expected, "{}", stock.id);
+        }
+        for (id, factor) in [("fujifilm_superia_100", 0.32),
+            ("ilford_delta_100", 0.64), ("kodak_tmax_p3200", 1.89), ("kodak_vision2_500t", 2.0)] {
+            assert_eq!(imported_grain_response(id), Some(factor));
+        }
+        for id in ["kodak_portra_400", "kodak_tri_x_400", "cinestill_800t", "none", "unknown"] {
+            assert_eq!(imported_grain_response(id), None);
+        }
+    }
+
     #[test]
     fn route_rejects_unbundled_and_positive_print() {
         assert!(!valid_route("../arbitrary", "kodak_portra_endura", "print"));

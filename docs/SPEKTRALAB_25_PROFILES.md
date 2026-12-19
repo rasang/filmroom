@@ -24,3 +24,20 @@ Re-run `python3 tools/generate-frame-profile-catalog.py` after changing the mirr
 neutral database. Validate Android selection, recipes, and asset fallback with
 `SpektraLabCatalogExpansionHostTest`, and preview/export routes with
 `cargo test --release -p film-engine --features precision-f64 --test profile_routes` from `native/`.
+
+## Stock grain response
+
+For only these 96 product catalog rows, Filmroom uses SpektraLab's pinned
+`StockCatalog.json` grain response: the editor's retained grain amount is
+multiplied by the row's `grainResponse` and clamped to 0–2 at runtime. The
+14 imported monochrome rows use one grain layer; changing away from them
+restores the current preset's stored layer controls. Original stock defaults
+and the upstream emulsion data files remain unchanged. This aligns grain
+controls, not random realizations, renderer implementations or output colors.
+
+The runtime values feed both preview and full export. Export checkpoints
+already hash the mirrored catalog and serialize the effective runtime grain
+configuration; an old checkpoint on the previous data must restart rather
+than reuse earlier pixels. The APK install manifest also covers the catalog,
+and the encoded-payload cache is process-local. No preset/wire version or
+film-log algorithm marker needs to change.

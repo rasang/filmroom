@@ -1,0 +1,866 @@
+[
+  {
+    "stock": "kodak_portra_160nc",
+    "class": "color-negative",
+    "mean": 2.395,
+    "p50": 1.7,
+    "p95": 6.319,
+    "max": 6.619,
+    "mean_abs_srgb8": 3.725
+  },
+  {
+    "stock": "kodak_portra_160vc",
+    "class": "color-negative",
+    "mean": 2.437,
+    "p50": 1.689,
+    "p95": 6.412,
+    "max": 6.711,
+    "mean_abs_srgb8": 3.942
+  },
+  {
+    "stock": "kodak_portra_400nc",
+    "class": "color-negative",
+    "mean": 2.319,
+    "p50": 1.619,
+    "p95": 6.241,
+    "max": 6.684,
+    "mean_abs_srgb8": 3.606
+  },
+  {
+    "stock": "kodak_portra_400vc",
+    "class": "color-negative",
+    "mean": 2.301,
+    "p50": 1.351,
+    "p95": 6.353,
+    "max": 6.739,
+    "mean_abs_srgb8": 3.677
+  },
+  {
+    "stock": "kodak_ultra_color_100uc",
+    "class": "color-negative",
+    "mean": 2.228,
+    "p50": 1.987,
+    "p95": 5.304,
+    "max": 6.053,
+    "mean_abs_srgb8": 3.272
+  },
+  {
+    "stock": "kodak_ultra_color_400uc",
+    "class": "color-negative",
+    "mean": 2.264,
+    "p50": 1.279,
+    "p95": 6.317,
+    "max": 6.375,
+    "mean_abs_srgb8": 3.748
+  },
+  {
+    "stock": "kodak_ektapress_pj100",
+    "class": "color-negative",
+    "mean": 2.037,
+    "p50": 0.935,
+    "p95": 5.264,
+    "max": 5.369,
+    "mean_abs_srgb8": 3.102
+  },
+  {
+    "stock": "kodak_ektapress_pj800",
+    "class": "color-negative",
+    "mean": 2.294,
+    "p50": 0.696,
+    "p95": 6.539,
+    "max": 6.678,
+    "mean_abs_srgb8": 3.718
+  },
+  {
+    "stock": "kodak_pro_100",
+    "class": "color-negative",
+    "mean": 1.884,
+    "p50": 0.318,
+    "p95": 5.892,
+    "max": 6.256,
+    "mean_abs_srgb8": 2.977
+  },
+  {
+    "stock": "kodak_pro_400mc",
+    "class": "color-negative",
+    "mean": 2.027,
+    "p50": 0.692,
+    "p95": 5.739,
+    "max": 5.853,
+    "mean_abs_srgb8": 2.951
+  },
+  {
+    "stock": "kodak_supra_200",
+    "class": "color-negative",
+    "mean": 2.339,
+    "p50": 1.5,
+    "p95": 6.104,
+    "max": 6.394,
+    "mean_abs_srgb8": 3.703
+  },
+  {
+    "stock": "kodak_supra_400",
+    "class": "color-negative",
+    "mean": 2.329,
+    "p50": 1.49,
+    "p95": 6.474,
+    "max": 6.628,
+    "mean_abs_srgb8": 3.784
+  },
+  {
+    "stock": "kodak_royal_supra_200",
+    "class": "color-negative",
+    "mean": 2.339,
+    "p50": 1.5,
+    "p95": 6.104,
+    "max": 6.394,
+    "mean_abs_srgb8": 3.703
+  },
+  {
+    "stock": "kodak_royal_supra_400",
+    "class": "color-negative",
+    "mean": 2.442,
+    "p50": 1.746,
+    "p95": 6.386,
+    "max": 6.76,
+    "mean_abs_srgb8": 3.86
+  },
+  {
+    "stock": "kodak_royal_gold_100",
+    "class": "color-negative",
+    "mean": 1.982,
+    "p50": 0.832,
+    "p95": 5.131,
+    "max": 5.315,
+    "mean_abs_srgb8": 3.26
+  },
+  {
+    "stock": "kodak_royal_gold_200",
+    "class": "color-negative",
+    "mean": 2.171,
+    "p50": 0.862,
+    "p95": 6.244,
+    "max": 6.543,
+    "mean_abs_srgb8": 3.31
+  },
+  {
+    "stock": "kodak_royal_gold_400",
+    "class": "color-negative",
+    "mean": 2.27,
+    "p50": 0.669,
+    "p95": 6.31,
+    "max": 6.33,
+    "mean_abs_srgb8": 3.651
+  },
+  {
+    "stock": "kodak_portra_100t",
+    "class": "color-negative",
+    "mean": 2.42,
+    "p50": 1.973,
+    "p95": 6.495,
+    "max": 7.786,
+    "mean_abs_srgb8": 3.86
+  },
+  {
+    "stock": "kodak_profoto_100",
+    "class": "color-negative",
+    "mean": 2.277,
+    "p50": 2.137,
+    "p95": 5.118,
+    "max": 5.297,
+    "mean_abs_srgb8": 3.619
+  },
+  {
+    "stock": "kodak_vericolor_iii",
+    "class": "color-negative",
+    "mean": 1.544,
+    "p50": 0.091,
+    "p95": 4.181,
+    "max": 4.215,
+    "mean_abs_srgb8": 2.279
+  },
+  {
+    "stock": "kodak_high_definition_200",
+    "class": "color-negative",
+    "mean": 2.339,
+    "p50": 1.5,
+    "p95": 6.104,
+    "max": 6.394,
+    "mean_abs_srgb8": 3.703
+  },
+  {
+    "stock": "kodak_high_definition_400",
+    "class": "color-negative",
+    "mean": 2.476,
+    "p50": 1.624,
+    "p95": 6.641,
+    "max": 7.245,
+    "mean_abs_srgb8": 3.974
+  },
+  {
+    "stock": "kodak_pro_image_100",
+    "class": "color-negative",
+    "mean": 2.267,
+    "p50": 2.106,
+    "p95": 5.108,
+    "max": 5.278,
+    "mean_abs_srgb8": 3.603
+  },
+  {
+    "stock": "fujifilm_pro_160s",
+    "class": "color-negative",
+    "mean": 1.803,
+    "p50": 0.806,
+    "p95": 5.55,
+    "max": 5.874,
+    "mean_abs_srgb8": 2.515
+  },
+  {
+    "stock": "fujifilm_pro_160c",
+    "class": "color-negative",
+    "mean": 1.805,
+    "p50": 0.579,
+    "p95": 5.664,
+    "max": 6.117,
+    "mean_abs_srgb8": 2.552
+  },
+  {
+    "stock": "fujifilm_npl_160",
+    "class": "color-negative",
+    "mean": 2.077,
+    "p50": 1.366,
+    "p95": 5.395,
+    "max": 5.421,
+    "mean_abs_srgb8": 3.251
+  },
+  {
+    "stock": "fujifilm_pro_800z",
+    "class": "color-negative",
+    "mean": 2.446,
+    "p50": 1.971,
+    "p95": 6.866,
+    "max": 7.874,
+    "mean_abs_srgb8": 3.392
+  },
+  {
+    "stock": "fujifilm_superia_reala",
+    "class": "color-negative",
+    "mean": 2.386,
+    "p50": 1.435,
+    "p95": 6.661,
+    "max": 7.953,
+    "mean_abs_srgb8": 3.25
+  },
+  {
+    "stock": "fujifilm_superia_100",
+    "class": "color-negative",
+    "mean": 2.041,
+    "p50": 0.933,
+    "p95": 5.993,
+    "max": 6.71,
+    "mean_abs_srgb8": 3.021
+  },
+  {
+    "stock": "fujifilm_superia_200",
+    "class": "color-negative",
+    "mean": 2.499,
+    "p50": 1.825,
+    "p95": 6.27,
+    "max": 6.584,
+    "mean_abs_srgb8": 4.138
+  },
+  {
+    "stock": "fujifilm_true_definition_400",
+    "class": "color-negative",
+    "mean": 1.207,
+    "p50": 0.422,
+    "p95": 3.908,
+    "max": 4.845,
+    "mean_abs_srgb8": 1.377
+  },
+  {
+    "stock": "fujifilm_superia_xtra_800",
+    "class": "color-negative",
+    "mean": 3.136,
+    "p50": 2.821,
+    "p95": 6.955,
+    "max": 6.981,
+    "mean_abs_srgb8": 4.964
+  },
+  {
+    "stock": "fujifilm_superia_1600",
+    "class": "color-negative",
+    "mean": 2.26,
+    "p50": 1.513,
+    "p95": 5.335,
+    "max": 5.659,
+    "mean_abs_srgb8": 3.685
+  },
+  {
+    "stock": "fujifilm_nexia_a200",
+    "class": "color-negative",
+    "mean": 3.208,
+    "p50": 2.468,
+    "p95": 8.962,
+    "max": 10.133,
+    "mean_abs_srgb8": 4.715
+  },
+  {
+    "stock": "fujifilm_nexia_400",
+    "class": "color-negative",
+    "mean": 3.042,
+    "p50": 2.357,
+    "p95": 7.51,
+    "max": 7.978,
+    "mean_abs_srgb8": 4.419
+  },
+  {
+    "stock": "fujifilm_nexia_800",
+    "class": "color-negative",
+    "mean": 2.82,
+    "p50": 2.169,
+    "p95": 6.587,
+    "max": 7.003,
+    "mean_abs_srgb8": 4.781
+  },
+  {
+    "stock": "fujifilm_200",
+    "class": "color-negative",
+    "mean": 3.355,
+    "p50": 3.197,
+    "p95": 7.581,
+    "max": 8.348,
+    "mean_abs_srgb8": 4.774
+  },
+  {
+    "stock": "fujifilm_400",
+    "class": "color-negative",
+    "mean": 3.8,
+    "p50": 3.543,
+    "p95": 8.142,
+    "max": 8.401,
+    "mean_abs_srgb8": 5.639
+  },
+  {
+    "stock": "kodak_ektachrome_64",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_64t",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.005,
+    "max": 0.006,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_100_plus",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_e100vs",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_e100g",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_e200",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.005,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_160t",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_320t",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_400x",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_p1600",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.006,
+    "max": 0.008,
+    "mean_abs_srgb8": 0.003
+  },
+  {
+    "stock": "kodak_elite_chrome_extra_color_100",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_elite_chrome_200",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.005,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_elite_chrome_400",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_kodachrome_25",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.006,
+    "max": 0.006,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_kodachrome_200",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_e100_2",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_ektachrome_100d_7294",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_velvia_50",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_velvia_100f",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.003
+  },
+  {
+    "stock": "fujifilm_astia_100f",
+    "class": "slide",
+    "mean": 0.003,
+    "p50": 0.002,
+    "p95": 0.006,
+    "max": 0.007,
+    "mean_abs_srgb8": 0.003
+  },
+  {
+    "stock": "fujifilm_provia_400f",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_64t_type_ii",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_sensia_100",
+    "class": "slide",
+    "mean": 0.001,
+    "p50": 0.001,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_sensia_200",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.005,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_sensia_400",
+    "class": "slide",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_vision2_50d",
+    "class": "color-negative",
+    "mean": 1.912,
+    "p50": 0.787,
+    "p95": 5.345,
+    "max": 5.81,
+    "mean_abs_srgb8": 2.286
+  },
+  {
+    "stock": "kodak_vision2_100t",
+    "class": "color-negative",
+    "mean": 2.128,
+    "p50": 1.005,
+    "p95": 5.208,
+    "max": 5.226,
+    "mean_abs_srgb8": 3.471
+  },
+  {
+    "stock": "kodak_vision2_200t",
+    "class": "color-negative",
+    "mean": 2.072,
+    "p50": 1.224,
+    "p95": 4.949,
+    "max": 4.957,
+    "mean_abs_srgb8": 3.303
+  },
+  {
+    "stock": "kodak_vision2_250d",
+    "class": "color-negative",
+    "mean": 2.467,
+    "p50": 1.071,
+    "p95": 6.669,
+    "max": 7.144,
+    "mean_abs_srgb8": 3.624
+  },
+  {
+    "stock": "kodak_vision2_500t",
+    "class": "color-negative",
+    "mean": 3.065,
+    "p50": 2.219,
+    "p95": 7.692,
+    "max": 8.217,
+    "mean_abs_srgb8": 4.448
+  },
+  {
+    "stock": "kodak_vision2_expression_500t",
+    "class": "color-negative",
+    "mean": 1.473,
+    "p50": 0.678,
+    "p95": 4.052,
+    "max": 4.335,
+    "mean_abs_srgb8": 2.091
+  },
+  {
+    "stock": "kodak_vision_200t",
+    "class": "color-negative",
+    "mean": 2.118,
+    "p50": 1.906,
+    "p95": 4.52,
+    "max": 4.627,
+    "mean_abs_srgb8": 3.237
+  },
+  {
+    "stock": "kodak_vision_250d",
+    "class": "color-negative",
+    "mean": 2.322,
+    "p50": 0.962,
+    "p95": 6.351,
+    "max": 7.039,
+    "mean_abs_srgb8": 3.489
+  },
+  {
+    "stock": "kodak_vision_320t",
+    "class": "color-negative",
+    "mean": 1.455,
+    "p50": 1.154,
+    "p95": 3.432,
+    "max": 3.739,
+    "mean_abs_srgb8": 1.871
+  },
+  {
+    "stock": "kodak_vision_500t",
+    "class": "color-negative",
+    "mean": 1.697,
+    "p50": 1.06,
+    "p95": 3.92,
+    "max": 3.946,
+    "mean_abs_srgb8": 2.39
+  },
+  {
+    "stock": "kodak_vision_500t_5263",
+    "class": "color-negative",
+    "mean": 1.066,
+    "p50": 0.217,
+    "p95": 3.21,
+    "max": 3.643,
+    "mean_abs_srgb8": 1.364
+  },
+  {
+    "stock": "kodak_vision_800t",
+    "class": "color-negative",
+    "mean": 1.84,
+    "p50": 1.477,
+    "p95": 4.199,
+    "max": 4.268,
+    "mean_abs_srgb8": 2.778
+  },
+  {
+    "stock": "fujifilm_eterna_250",
+    "class": "color-negative",
+    "mean": 2.189,
+    "p50": 1.716,
+    "p95": 5.516,
+    "max": 5.867,
+    "mean_abs_srgb8": 3.449
+  },
+  {
+    "stock": "fujifilm_eterna_250d",
+    "class": "color-negative",
+    "mean": 2.66,
+    "p50": 1.075,
+    "p95": 7.268,
+    "max": 7.753,
+    "mean_abs_srgb8": 3.973
+  },
+  {
+    "stock": "fujifilm_f_64d",
+    "class": "color-negative",
+    "mean": 3.115,
+    "p50": 3.228,
+    "p95": 7.404,
+    "max": 7.631,
+    "mean_abs_srgb8": 4.775
+  },
+  {
+    "stock": "fujifilm_reala_500d",
+    "class": "color-negative",
+    "mean": 2.22,
+    "p50": 0.422,
+    "p95": 6.136,
+    "max": 6.143,
+    "mean_abs_srgb8": 3.152
+  },
+  {
+    "stock": "fujifilm_eterna_vivid_160",
+    "class": "color-negative",
+    "mean": 1.522,
+    "p50": 1.317,
+    "p95": 3.731,
+    "max": 4.04,
+    "mean_abs_srgb8": 2.182
+  },
+  {
+    "stock": "fujifilm_eterna_400",
+    "class": "color-negative",
+    "mean": 1.683,
+    "p50": 1.098,
+    "p95": 4.36,
+    "max": 4.657,
+    "mean_abs_srgb8": 2.392
+  },
+  {
+    "stock": "fujifilm_eterna_500",
+    "class": "color-negative",
+    "mean": 2.03,
+    "p50": 1.894,
+    "p95": 4.446,
+    "max": 4.668,
+    "mean_abs_srgb8": 2.982
+  },
+  {
+    "stock": "ilford_pan_f_plus_50",
+    "class": "BW",
+    "mean": 0.001,
+    "p50": 0.001,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_fp4_plus_125",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.003,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_delta_100",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.003,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_delta_400",
+    "class": "BW",
+    "mean": 0.003,
+    "p50": 0.003,
+    "p95": 0.005,
+    "max": 0.005,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_delta_3200",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_sfx_200",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_xp2_super_400",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.005,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "ilford_ortho_plus_80",
+    "class": "BW",
+    "mean": 0.003,
+    "p50": 0.003,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_tmax_400",
+    "class": "BW",
+    "mean": 0.003,
+    "p50": 0.003,
+    "p95": 0.005,
+    "max": 0.005,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_tmax_p3200",
+    "class": "BW",
+    "mean": 0.003,
+    "p50": 0.003,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_plus_x_125",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.001,
+    "p95": 0.003,
+    "max": 0.003,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "kodak_double_x_5222",
+    "class": "BW",
+    "mean": 0.003,
+    "p50": 0.003,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_neopan_400",
+    "class": "BW",
+    "mean": 0.003,
+    "p50": 0.003,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  },
+  {
+    "stock": "fujifilm_neopan_1600",
+    "class": "BW",
+    "mean": 0.002,
+    "p50": 0.002,
+    "p95": 0.004,
+    "max": 0.004,
+    "mean_abs_srgb8": 0.002
+  }
+]

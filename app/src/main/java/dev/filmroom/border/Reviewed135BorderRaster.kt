@@ -23,7 +23,7 @@ internal class Reviewed135BorderRaster(
     override val endRatio=1.0/24.0
     init {
         require(width==1520 && height==1400)
-        require(Reviewed135Definitions.matches(stock,version))
+        require(matchesReviewed135Raster(stock,version))
         require(data.size.toLong()==width.toLong()*height && residentBytes<=BorderCompositor.MAX_ATLAS_BYTES)
         require(holeMatteSrgb in 0..0xffffff)
     }

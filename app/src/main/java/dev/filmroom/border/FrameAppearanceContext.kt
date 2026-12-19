@@ -34,7 +34,7 @@ data class FrameAppearanceContext(
  * guards every profile. No stock-name guessing, asset I/O, or atlas decode on Main. */
 internal object FrameProfileCatalog {
     // BEGIN GENERATED CATALOG
-    const val catalogSha256="bb6f39490a76325616833b33a1b19227145c5eca68ab86ba72a9c5ae60434ae4"
+    const val catalogSha256="7ee5b561c6ec26ed9a75cc7d9d51e7874c7ccf323c60f14a25af4e5282ecebd1"
     val kinds:Map<String,FrameAppearanceContext.FilmKind> = mapOf(
         "fujifilm_c200" to FrameAppearanceContext.FilmKind.NEGATIVE,
         "fujifilm_pro_400h" to FrameAppearanceContext.FilmKind.NEGATIVE,

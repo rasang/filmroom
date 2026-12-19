@@ -30,7 +30,7 @@ class PrintMediumFrameOwnershipHostTest {
     private fun snapshot(p:EditorState,w:Int=180,h:Int=120)=BorderCatalog.snapshot(p.frameStock,w,h,w,h,p.composition,p.negativeWhiteHoles,p.outputRoute)
     @Test fun everyCaptureFilmKeepsItsFrameAndCompositionWhenPaperChangesTo2302() {
         BorderCatalog.initialize(app.assets)
-        val supported135=FrameProfileCatalog.kinds.filterKeys{BorderCatalog.available(it,null)}
+        val supported135=FrameProfileCatalog.kinds.filterKeys{it !in FrameProfileCatalog.importedFilms && BorderCatalog.available(it,null)}
         assertEquals(27,supported135.size)
         assertEquals(CandidateBorderDefinitions.profiles.keys+setOf("kodak_doublex","kodak_trix")+Reviewed135Definitions.stocks,supported135.keys)
         assertEquals(FrameProfileCatalog.kinds.keys-FrameProfileCatalog.importedFilms,supported135.keys)

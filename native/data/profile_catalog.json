@@ -268,7 +268,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.79
     },
     {
       "id": "kodak_portra_160vc",
@@ -278,7 +279,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.69
     },
     {
       "id": "kodak_portra_400nc",
@@ -288,7 +290,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.94
     },
     {
       "id": "kodak_portra_400vc",
@@ -298,7 +301,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.81
     },
     {
       "id": "kodak_ultra_color_100uc",
@@ -308,7 +312,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.75
     },
     {
       "id": "kodak_ultra_color_400uc",
@@ -318,7 +323,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.16
     },
     {
       "id": "kodak_ektapress_pj100",
@@ -328,7 +334,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.83
     },
     {
       "id": "kodak_ektapress_pj800",
@@ -338,7 +345,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.98
     },
     {
       "id": "kodak_pro_100",
@@ -348,7 +356,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.72
     },
     {
       "id": "kodak_pro_400mc",
@@ -358,7 +367,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.2
     },
     {
       "id": "kodak_supra_200",
@@ -368,7 +378,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.86
     },
     {
       "id": "kodak_supra_400",
@@ -378,7 +389,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.07
     },
     {
       "id": "kodak_royal_supra_200",
@@ -388,7 +400,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.86
     },
     {
       "id": "kodak_royal_supra_400",
@@ -398,7 +411,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.2
     },
     {
       "id": "kodak_royal_gold_100",
@@ -408,7 +422,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.88
     },
     {
       "id": "kodak_royal_gold_200",
@@ -418,7 +433,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.97
     },
     {
       "id": "kodak_royal_gold_400",
@@ -428,7 +444,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.92
     },
     {
       "id": "kodak_portra_100t",
@@ -438,7 +455,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.73
     },
     {
       "id": "kodak_profoto_100",
@@ -448,7 +466,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.79
     },
     {
       "id": "kodak_vericolor_iii",
@@ -458,7 +477,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.53
     },
     {
       "id": "kodak_high_definition_200",
@@ -468,7 +488,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.86
     },
     {
       "id": "kodak_high_definition_400",
@@ -478,7 +499,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.19
     },
     {
       "id": "kodak_pro_image_100",
@@ -488,7 +510,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.79
     },
     {
       "id": "fujifilm_pro_160s",
@@ -498,7 +521,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.11
     },
     {
       "id": "fujifilm_pro_160c",
@@ -508,7 +532,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.98
     },
     {
       "id": "fujifilm_npl_160",
@@ -518,7 +543,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.86
     },
     {
       "id": "fujifilm_pro_800z",
@@ -528,7 +554,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.96
     },
     {
       "id": "fujifilm_superia_reala",
@@ -538,7 +565,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.47
     },
     {
       "id": "fujifilm_superia_100",
@@ -548,7 +576,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.32
     },
     {
       "id": "fujifilm_superia_200",
@@ -558,7 +587,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.55
     },
     {
       "id": "fujifilm_true_definition_400",
@@ -568,7 +598,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.9
     },
     {
       "id": "fujifilm_superia_xtra_800",
@@ -578,7 +609,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.93
     },
     {
       "id": "fujifilm_superia_1600",
@@ -588,7 +620,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.21
     },
     {
       "id": "fujifilm_nexia_a200",
@@ -598,7 +631,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.83
     },
     {
       "id": "fujifilm_nexia_400",
@@ -608,7 +642,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.87
     },
     {
       "id": "fujifilm_nexia_800",
@@ -618,7 +653,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.18
     },
     {
       "id": "fujifilm_200",
@@ -628,7 +664,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.04
     },
     {
       "id": "fujifilm_400",
@@ -638,7 +675,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.02
     },
     {
       "id": "kodak_ektachrome_64",
@@ -648,7 +686,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.18
     },
     {
       "id": "kodak_ektachrome_64t",
@@ -658,7 +697,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.14
     },
     {
       "id": "kodak_ektachrome_100_plus",
@@ -668,7 +708,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.31
     },
     {
       "id": "kodak_ektachrome_e100vs",
@@ -678,7 +719,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.8
     },
     {
       "id": "kodak_ektachrome_e100g",
@@ -688,7 +730,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.8
     },
     {
       "id": "kodak_ektachrome_e200",
@@ -698,7 +741,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.18
     },
     {
       "id": "kodak_ektachrome_160t",
@@ -708,7 +752,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.24
     },
     {
       "id": "kodak_ektachrome_320t",
@@ -718,7 +763,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.57
     },
     {
       "id": "kodak_ektachrome_400x",
@@ -728,7 +774,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.98
     },
     {
       "id": "kodak_ektachrome_p1600",
@@ -738,7 +785,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 2.0
     },
     {
       "id": "kodak_elite_chrome_extra_color_100",
@@ -748,7 +796,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.8
     },
     {
       "id": "kodak_elite_chrome_200",
@@ -758,7 +807,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.18
     },
     {
       "id": "kodak_elite_chrome_400",
@@ -768,7 +818,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.95
     },
     {
       "id": "kodak_kodachrome_25",
@@ -778,7 +829,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.61
     },
     {
       "id": "kodak_kodachrome_200",
@@ -788,7 +840,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.92
     },
     {
       "id": "kodak_ektachrome_e100_2",
@@ -798,7 +851,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.8
     },
     {
       "id": "kodak_ektachrome_100d_7294",
@@ -808,7 +862,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.13
     },
     {
       "id": "fujifilm_velvia_50",
@@ -818,7 +873,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.92
     },
     {
       "id": "fujifilm_velvia_100f",
@@ -828,7 +884,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.79
     },
     {
       "id": "fujifilm_astia_100f",
@@ -838,7 +895,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.56
     },
     {
       "id": "fujifilm_provia_400f",
@@ -848,7 +906,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.47
     },
     {
       "id": "fujifilm_64t_type_ii",
@@ -858,7 +917,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.78
     },
     {
       "id": "fujifilm_sensia_100",
@@ -868,7 +928,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.68
     },
     {
       "id": "fujifilm_sensia_200",
@@ -878,7 +939,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.3
     },
     {
       "id": "fujifilm_sensia_400",
@@ -888,7 +950,8 @@
       "defaultRoute": "direct",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.05
     },
     {
       "id": "kodak_vision2_50d",
@@ -898,7 +961,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.09
     },
     {
       "id": "kodak_vision2_100t",
@@ -908,7 +972,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 0.91
     },
     {
       "id": "kodak_vision2_200t",
@@ -918,7 +983,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.05
     },
     {
       "id": "kodak_vision2_250d",
@@ -928,7 +994,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.15
     },
     {
       "id": "kodak_vision2_500t",
@@ -938,7 +1005,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 2.0
     },
     {
       "id": "kodak_vision2_expression_500t",
@@ -948,7 +1016,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.57
     },
     {
       "id": "kodak_vision_200t",
@@ -958,7 +1027,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.07
     },
     {
       "id": "kodak_vision_250d",
@@ -968,7 +1038,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.0
     },
     {
       "id": "kodak_vision_320t",
@@ -978,7 +1049,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 0.84
     },
     {
       "id": "kodak_vision_500t",
@@ -988,7 +1060,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 0.99
     },
     {
       "id": "kodak_vision_500t_5263",
@@ -998,7 +1071,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.24
     },
     {
       "id": "kodak_vision_800t",
@@ -1008,7 +1082,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 0.93
     },
     {
       "id": "fujifilm_eterna_250",
@@ -1018,7 +1093,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.34
     },
     {
       "id": "fujifilm_eterna_250d",
@@ -1028,7 +1104,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.15
     },
     {
       "id": "fujifilm_f_64d",
@@ -1038,7 +1115,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 0.79
     },
     {
       "id": "fujifilm_reala_500d",
@@ -1048,7 +1126,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.65
     },
     {
       "id": "fujifilm_eterna_vivid_160",
@@ -1058,7 +1137,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.02
     },
     {
       "id": "fujifilm_eterna_400",
@@ -1068,7 +1148,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 0.97
     },
     {
       "id": "fujifilm_eterna_500",
@@ -1078,7 +1159,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": false,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.2
     },
     {
       "id": "ilford_pan_f_plus_50",
@@ -1088,7 +1170,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.58
     },
     {
       "id": "ilford_fp4_plus_125",
@@ -1098,7 +1181,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.41
     },
     {
       "id": "ilford_delta_100",
@@ -1108,7 +1192,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.64
     },
     {
       "id": "ilford_delta_400",
@@ -1118,7 +1203,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.24
     },
     {
       "id": "ilford_delta_3200",
@@ -1128,7 +1214,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 2.0
     },
     {
       "id": "ilford_sfx_200",
@@ -1138,7 +1225,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.31
     },
     {
       "id": "ilford_xp2_super_400",
@@ -1148,7 +1236,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.63
     },
     {
       "id": "ilford_ortho_plus_80",
@@ -1158,7 +1247,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.71
     },
     {
       "id": "kodak_tmax_400",
@@ -1168,7 +1258,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.93
     },
     {
       "id": "kodak_tmax_p3200",
@@ -1178,7 +1269,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.89
     },
     {
       "id": "kodak_plus_x_125",
@@ -1188,7 +1280,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 0.98
     },
     {
       "id": "kodak_double_x_5222",
@@ -1198,7 +1291,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": true
+      "motion": true,
+      "grainResponse": 1.3
     },
     {
       "id": "fujifilm_neopan_400",
@@ -1208,7 +1302,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 1.91
     },
     {
       "id": "fujifilm_neopan_1600",
@@ -1218,7 +1313,8 @@
       "defaultRoute": "print",
       "source": "spektralab-2.5",
       "monochrome": true,
-      "motion": false
+      "motion": false,
+      "grainResponse": 2.0
     }
   ]
 }

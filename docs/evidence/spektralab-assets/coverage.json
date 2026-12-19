@@ -1,0 +1,578 @@
+[
+  {
+    "id": "kodak_portra_160nc",
+    "name": "Kodak Portra 160NC",
+    "roll": "asset:kodak_portra_160nc",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_portra_160vc",
+    "name": "Kodak Portra 160VC",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_portra_400nc",
+    "name": "Kodak Portra 400NC",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_portra_400vc",
+    "name": "Kodak Portra 400VC",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ultra_color_100uc",
+    "name": "Kodak Ultra Color 100UC",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ultra_color_400uc",
+    "name": "Kodak Ultra Color 400UC",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektapress_pj100",
+    "name": "Kodak Ektapress PJ100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektapress_pj800",
+    "name": "Kodak Ektapress PJ800",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_pro_100",
+    "name": "Kodak Pro 100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_pro_400mc",
+    "name": "Kodak Pro 400 MC",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_supra_200",
+    "name": "Kodak Supra 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_supra_400",
+    "name": "Kodak Supra 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_royal_supra_200",
+    "name": "Kodak Royal Supra 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_royal_supra_400",
+    "name": "Kodak Royal Supra 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_royal_gold_100",
+    "name": "Kodak Royal Gold 100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_royal_gold_200",
+    "name": "Kodak Royal Gold 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_royal_gold_400",
+    "name": "Kodak Royal Gold 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_portra_100t",
+    "name": "Kodak Portra 100T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_profoto_100",
+    "name": "Kodak Profoto 100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vericolor_iii",
+    "name": "Kodak Vericolor III",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_high_definition_200",
+    "name": "Kodak High Definition 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_high_definition_400",
+    "name": "Kodak High Definition 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_pro_image_100",
+    "name": "Kodak Pro Image 100",
+    "roll": "asset:kodak_pro_image_100",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_pro_160s",
+    "name": "Fujifilm Pro 160S",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_pro_160c",
+    "name": "Fujifilm Pro 160C",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_npl_160",
+    "name": "Fujifilm NPL 160",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_pro_800z",
+    "name": "Fujifilm Pro 800Z",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_superia_reala",
+    "name": "Fujifilm Superia Reala",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_superia_100",
+    "name": "Fujifilm Superia 100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_superia_200",
+    "name": "Fujifilm Superia 200",
+    "roll": "asset:fujifilm_superia_200",
+    "edge_135": "atlas:fujifilm_superia_200"
+  },
+  {
+    "id": "fujifilm_true_definition_400",
+    "name": "Fujifilm True Definition 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_superia_xtra_800",
+    "name": "Fujifilm Superia X-TRA 800",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_superia_1600",
+    "name": "Fujifilm Superia 1600",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_nexia_a200",
+    "name": "Fujifilm Nexia A200",
+    "roll": "not_verified",
+    "edge_135": "non_135"
+  },
+  {
+    "id": "fujifilm_nexia_400",
+    "name": "Fujifilm Nexia 400",
+    "roll": "not_verified",
+    "edge_135": "non_135"
+  },
+  {
+    "id": "fujifilm_nexia_800",
+    "name": "Fujifilm Nexia 800",
+    "roll": "not_verified",
+    "edge_135": "non_135"
+  },
+  {
+    "id": "fujifilm_200",
+    "name": "Fujifilm 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_400",
+    "name": "Fujifilm 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_64",
+    "name": "Kodak Ektachrome 64",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_64t",
+    "name": "Kodak Ektachrome 64T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_100_plus",
+    "name": "Kodak Ektachrome 100 Plus",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_e100vs",
+    "name": "Kodak Ektachrome E100VS",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_e100g",
+    "name": "Kodak Ektachrome E100G",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_e200",
+    "name": "Kodak Ektachrome E200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_160t",
+    "name": "Kodak Ektachrome 160T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_320t",
+    "name": "Kodak Ektachrome 320T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_400x",
+    "name": "Kodak Ektachrome 400X",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_p1600",
+    "name": "Kodak Ektachrome P1600",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_elite_chrome_extra_color_100",
+    "name": "Kodak Elite Chrome Extra Color 100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_elite_chrome_200",
+    "name": "Kodak Elite Chrome 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_elite_chrome_400",
+    "name": "Kodak Elite Chrome 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_kodachrome_25",
+    "name": "Kodak Kodachrome 25",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_kodachrome_200",
+    "name": "Kodak Kodachrome 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_ektachrome_e100_2",
+    "name": "Kodak Ektachrome 100 #2",
+    "roll": "alias:kodak_ektachrome_100",
+    "edge_135": "alias:kodak_ektachrome_100"
+  },
+  {
+    "id": "kodak_ektachrome_100d_7294",
+    "name": "Kodak Ektachrome 100D 7294",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_velvia_50",
+    "name": "Fujifilm Velvia 50",
+    "roll": "asset:fujifilm_velvia_original_rvp",
+    "edge_135": "atlas:fujifilm_velvia_50"
+  },
+  {
+    "id": "fujifilm_velvia_100f",
+    "name": "Fujifilm Velvia 100F",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_astia_100f",
+    "name": "Fujifilm Astia 100F",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_provia_400f",
+    "name": "Fujifilm Provia 400F",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_64t_type_ii",
+    "name": "Fujifilm 64T Type II",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_sensia_100",
+    "name": "Fujifilm Sensia 100",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_sensia_200",
+    "name": "Fujifilm Sensia 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_sensia_400",
+    "name": "Fujifilm Sensia 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision2_50d",
+    "name": "Kodak Vision2 50D",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision2_100t",
+    "name": "Kodak Vision2 100T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision2_200t",
+    "name": "Kodak Vision2 200T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision2_250d",
+    "name": "Kodak Vision2 250D",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision2_500t",
+    "name": "Kodak Vision2 500T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision2_expression_500t",
+    "name": "Kodak Vision2 Expression 500T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision_200t",
+    "name": "Kodak Vision 200T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision_250d",
+    "name": "Kodak Vision 250D",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision_320t",
+    "name": "Kodak Vision 320T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision_500t",
+    "name": "Kodak Vision 500T",
+    "roll": "not_verified",
+    "edge_135": "atlas:kodak_vision_500t"
+  },
+  {
+    "id": "kodak_vision_500t_5263",
+    "name": "Kodak Vision 500T (5263)",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_vision_800t",
+    "name": "Kodak Vision 800T",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_eterna_250",
+    "name": "Fujifilm Eterna 250",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_eterna_250d",
+    "name": "Fujifilm Eterna 250D",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_f_64d",
+    "name": "Fujifilm F-64D",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_reala_500d",
+    "name": "Fujifilm Reala 500D",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_eterna_vivid_160",
+    "name": "Fujifilm Eterna Vivid 160",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_eterna_400",
+    "name": "Fujifilm Eterna 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_eterna_500",
+    "name": "Fujifilm Eterna 500",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_pan_f_plus_50",
+    "name": "Ilford Pan F Plus 50",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_fp4_plus_125",
+    "name": "Ilford FP4 Plus 125",
+    "roll": "asset:ilford_fp4_plus_125",
+    "edge_135": "atlas:ilford_fp4_plus_125"
+  },
+  {
+    "id": "ilford_delta_100",
+    "name": "Ilford Delta 100",
+    "roll": "asset:ilford_delta_100",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_delta_400",
+    "name": "Ilford Delta 400",
+    "roll": "asset:ilford_delta_400",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_delta_3200",
+    "name": "Ilford Delta 3200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_sfx_200",
+    "name": "Ilford SFX 200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_xp2_super_400",
+    "name": "Ilford XP2 Super 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "ilford_ortho_plus_80",
+    "name": "Ilford Ortho Plus 80",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_tmax_400",
+    "name": "Kodak T-Max 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_tmax_p3200",
+    "name": "Kodak T-Max P3200",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_plus_x_125",
+    "name": "Kodak Plus-X 125",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "kodak_double_x_5222",
+    "name": "Kodak Double-X 5222 · D-96",
+    "roll": "alias:kodak_doublex",
+    "edge_135": "alias:kodak_doublex"
+  },
+  {
+    "id": "fujifilm_neopan_400",
+    "name": "Fujifilm Neopan 400",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  },
+  {
+    "id": "fujifilm_neopan_1600",
+    "name": "Fujifilm Neopan 1600",
+    "roll": "not_verified",
+    "edge_135": "not_verified"
+  }
+]

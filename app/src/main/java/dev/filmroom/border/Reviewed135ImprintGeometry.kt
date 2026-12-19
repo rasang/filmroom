@@ -20,5 +20,7 @@ internal object Reviewed135ImprintGeometry {
         "cinestill_800t" to Layout(19.0375),
     )
     fun layout(snapshot:BorderSnapshot):Layout? =
-        if(snapshot.geometryVersion in 2..3 && Reviewed135Definitions.matches(snapshot.stock,snapshot.assetVersion))layouts[snapshot.stock] else null
+        if(snapshot.geometryVersion !in 2..3) null
+        else if(Reviewed135Definitions.matches(snapshot.stock,snapshot.assetVersion)) layouts[snapshot.stock]
+        else SpektraLab135Definitions.gap(snapshot.stock,snapshot.assetVersion)?.let(::Layout)
 }

@@ -1094,7 +1094,7 @@
     },
     {
       "path": "profile_catalog.json",
-      "sha256": "bb6f39490a76325616833b33a1b19227145c5eca68ab86ba72a9c5ae60434ae4",
+      "sha256": "7ee5b561c6ec26ed9a75cc7d9d51e7874c7ccf323c60f14a25af4e5282ecebd1",
       "matchesPinnedPython": false,
       "modification": "Append SpektraLab product stocks and calibrated filter packs; preserve historical entries.",
       "spektralabExpansionRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2"

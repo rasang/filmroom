@@ -49,3 +49,11 @@ the shared model's simplification. The inspected CineStill 120 face shows a red
 CineStill seal; no unobserved 800T lettering is added to that face. Product-page
 references in the manifest document appearance only and grant no right to
 redistribute the original photographs.
+
+## SpektraLab expansion: original 135 scene renders
+
+`spektralab-expansion.json` records seven new 135 illustrations, with visible physical packaging
+references, exact bytes and the editable Blender source's hash. These are original simplified
+renderings using Filmroom's approved 135 cartridge geometry, camera and lighting; no reference
+photographs are bundled. The older RVP cassette is mapped to the older Velvia profile, not the
+later RVP50 packaging. The two separately identified model variants use existing physical art.

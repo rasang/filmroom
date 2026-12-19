@@ -1,0 +1,256 @@
+{
+  "methods": "Reference-informed independent display reconstructions; no reference photographs, measured emulsion colors, or machine-readable codes. 135 only.",
+  "physicalAliases": {
+    "kodak_ektachrome_e100_2": "kodak_ektachrome_100",
+    "kodak_double_x_5222": "kodak_doublex"
+  },
+  "assets": [
+    {
+      "stock": "ilford_fp4_plus_125",
+      "path": "fixed135/ilford_fp4_plus_125-reviewed-A-v1.webp",
+      "sha256": "9462a3acb67ded20d51f05da1eff9898c3ba6fe7e3b519b5274e77acd1b5d740",
+      "bytes": 18714,
+      "direct": false,
+      "gapMm": 19.1875,
+      "versions": [
+        "spektra135-v1-ilford_fp4_plus_125-positive-black-9462a3acb67d",
+        "spektra135-v1-ilford_fp4_plus_125-positive-white-9462a3acb67d"
+      ]
+    },
+    {
+      "stock": "ilford_fp4_plus_125",
+      "path": "fixed135/ilford_fp4_plus_125-reviewed-direct-model-v1.webp",
+      "sha256": "b6979158174c0fcef5a31cbf1b1768f989fb860c6dafc21664e095e9181c52ca",
+      "bytes": 13084,
+      "direct": true,
+      "gapMm": 19.1875,
+      "versions": [
+        "spektra135-v1-ilford_fp4_plus_125-direct-black-b6979158174c",
+        "spektra135-v1-ilford_fp4_plus_125-direct-white-b6979158174c"
+      ]
+    },
+    {
+      "stock": "fujifilm_superia_200",
+      "path": "fixed135/fujifilm_superia_200-reviewed-A-v1.webp",
+      "sha256": "163a3fded93dbe9197aeac6d31ffc0d0dd76b1d84ad8dead3a110e9508202837",
+      "bytes": 20754,
+      "direct": false,
+      "gapMm": 18.9375,
+      "versions": [
+        "spektra135-v1-fujifilm_superia_200-positive-black-163a3fded93d",
+        "spektra135-v1-fujifilm_superia_200-positive-white-163a3fded93d"
+      ]
+    },
+    {
+      "stock": "fujifilm_superia_200",
+      "path": "fixed135/fujifilm_superia_200-reviewed-direct-model-v1.webp",
+      "sha256": "d22426aa5dba65304944296493794987fa3a8ea93d394762288bda1bf181eefb",
+      "bytes": 11604,
+      "direct": true,
+      "gapMm": 18.9375,
+      "versions": [
+        "spektra135-v1-fujifilm_superia_200-direct-black-d22426aa5dba",
+        "spektra135-v1-fujifilm_superia_200-direct-white-d22426aa5dba"
+      ]
+    },
+    {
+      "stock": "fujifilm_velvia_50",
+      "path": "fixed135/fujifilm_velvia_50-original-rvp-v1.webp",
+      "sha256": "1dd12dee0ecfafaed44ac73a7b462338b5e00491e5eaf2a7e1ed76fcd0bd167b",
+      "bytes": 198744,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-fujifilm_velvia_50-positive-white-1dd12dee0ecf"
+      ]
+    },
+    {
+      "stock": "kodak_vision_500t",
+      "path": "fixed135/kodak_vision_500t-manufacturing-print.webp",
+      "sha256": "2ad56ce6ef693f0e7b777dd4b769afb5896ac255129a7da4f0f2cf7392fc6b00",
+      "bytes": 198594,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_vision_500t-positive-black-2ad56ce6ef69",
+        "spektra135-v1-kodak_vision_500t-positive-white-2ad56ce6ef69"
+      ]
+    },
+    {
+      "stock": "kodak_vision_500t",
+      "path": "fixed135/kodak_vision_500t-manufacturing-direct.webp",
+      "sha256": "93a41ed72058dc5d9e2e2755f6e6e861d8689237e8393dd547afd5dd7d8d43fe",
+      "bytes": 203910,
+      "direct": true,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_vision_500t-direct-black-93a41ed72058",
+        "spektra135-v1-kodak_vision_500t-direct-white-93a41ed72058"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "source": "independent 5/5A geometry from public museum specimen; no photograph pixels; approximate positive palette and D65 display-only transmission bounds",
+      "sourceObserved": "upper ILFORD FP4 PLUS / 2658-12; lower 5 / arrow / 5A / barcode from museum sample",
+      "rights": "museum photo reference only; do not distribute reference images",
+      "holePitchPx": 190,
+      "topGapCenterPx": 767.5,
+      "topGapCenterMm": 19.1875,
+      "pin": {
+        "app/src/main/assets/engine-data/profiles/ilford_fp4_plus_125.json": "0dd40396da69169129afddd9f4f3b5245a269fedb6dfbf133aa6db6bb3c60913",
+        "native/crates/spektrafilm-math/src/spectral.rs": "a8830937158f4197884b8692a558cd67182d50dc8674f387cdb3165f389a9fee",
+        "native/crates/spektrafilm-math/src/colorspace.rs": "fc447408ec0926653c61ac572f846f3eb762c1818fd3ecc30ffc53892fc03e97",
+        "tools/reviewed135/build/stage_direct.py": "94cddbaad7c2baf3511a28a3afea7c1dd4f8bcd545944dff98d12f8bf541f663"
+      },
+      "model": {
+        "model": "D65 / minimum-normalized profile base / channelwise Dmax contrast bound",
+        "inherited_data_chain": [],
+        "base_endpoint": {
+          "normalized_density": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "linear_srgb": [
+            0.8054724230514083,
+            0.8056556744227825,
+            0.8054036898258964
+          ],
+          "srgb8": [
+            232,
+            232,
+            232
+          ],
+          "display_clipped_channels": []
+        },
+        "marking_bound_endpoint": {
+          "normalized_density": [
+            1.796009196385224,
+            1.796009196385224,
+            1.796009196385224
+          ],
+          "linear_srgb": [
+            0.012883725989489123,
+            0.012886657139443378,
+            0.012882626584942769
+          ],
+          "srgb8": [
+            30,
+            30,
+            30
+          ],
+          "display_clipped_channels": []
+        },
+        "scientific_inputs": [
+          "app/src/main/assets/engine-data/profiles/ilford_fp4_plus_125.json",
+          "native/crates/spektrafilm-math/src/spectral.rs",
+          "native/crates/spektrafilm-math/src/colorspace.rs"
+        ],
+        "retains_A_microtexture": false,
+        "calibrated_film_measurement": false
+      }
+    },
+    {
+      "stock": "fujifilm_superia_200",
+      "source": "c’t Digital Photography 22 (2016), p132, JPEG PDF object 1847, centered frame 17 (processed original, vertical flip for readable orientation)",
+      "physical_fields": [
+        "S-200",
+        "CA-6",
+        "17",
+        "magenta continuous",
+        "green interrupted",
+        "lower barcode"
+      ],
+      "rgb_model_palettes": {
+        "base": [
+          199,
+          132,
+          109
+        ],
+        "ink_bound": [
+          15,
+          2,
+          1
+        ],
+        "magenta": [
+          127,
+          0,
+          115
+        ],
+        "green": [
+          83,
+          134,
+          0
+        ]
+      },
+      "approximation": [
+        "Magazine image was independently re-drawn, geometry structurally matched. Source photo pixels not shipped.",
+        "No lab optical density curve for film-edge ink. Color samples are visual and the direct material uses model endpoint bounds.",
+        "Original specimen’s white top notches are omitted. Frozen border uses cropped adjacent label remnants, serial and gate phase, and decorative barcode only. Full-roll factory print cycle not inferred."
+      ],
+      "scientific_pins": {
+        "app/src/main/assets/engine-data/profiles/fujifilm_superia_200.json": "de369ba235d89983ed2b79baf7fd80ac4dfce9f140bbbef9790dc73e1eb8fc59",
+        "native/crates/spektrafilm-math/src/spectral.rs": "a8830937158f4197884b8692a558cd67182d50dc8674f387cdb3165f389a9fee",
+        "native/crates/spektrafilm-math/src/colorspace.rs": "fc447408ec0926653c61ac572f846f3eb762c1818fd3ecc30ffc53892fc03e97",
+        "tools/reviewed135/build/stage_direct.py": "94cddbaad7c2baf3511a28a3afea7c1dd4f8bcd545944dff98d12f8bf541f663"
+      },
+      "holePitchPx": 190,
+      "topGapCenterPx": 757.5,
+      "topGapCenterMm": 18.9375,
+      "dx_status": "shape only, not claimed readable"
+    },
+    {
+      "target": "fujifilm_velvia_50",
+      "edge_designation": "FUJI RVP",
+      "legacy_geometry_donor": "fujifilm_velvia_100.webp",
+      "asset_sha256": "1dd12dee0ecfafaed44ac73a7b462338b5e00491e5eaf2a7e1ed76fcd0bd167b",
+      "byte_size": 198744,
+      "dimensions": [
+        1520,
+        1400
+      ],
+      "aperture": [
+        40,
+        220,
+        1480,
+        1180
+      ],
+      "rendering": "positive-slide",
+      "changed_rgba_pixels": 60070,
+      "observed_photograph": "https://www.35mmc.com/20/01/2022/a-year-in-slide-film-part-2-developing-by-holly-gilman/",
+      "manufacturer_layout": "https://asset.fujifilm.com/www/us/files/2020-03/64873257f4644939d7bd75d95600a561/AF3-960E.pdf#page=4",
+      "limitation": "Legible FUJI RVP (not later RVP50) from original slide; rail geometry and frame cadence use original Fuji drawing, not a density measurement."
+    },
+    {
+      "stock": "kodak_vision_500t",
+      "code": "5279 / KU, original VISION 500T",
+      "reference": "https://commons.wikimedia.org/wiki/File:Keykode-edgecode.jpg",
+      "second_reference": "https://www.kodak.com/content/products-brochures/Film/post-production-35mm-keycode-diagram.pdf",
+      "scope": "1997 Jay Holben manufacturing segment only, 135 still-frame crop, no machine barcode or invented upper legend. Other photographed sections are not joined.",
+      "matte": {
+        "shape": "BH long-axis across film",
+        "holes_per_rail": 8,
+        "pitch_px": 190,
+        "render_pitch_mm": 4.75,
+        "stock_nominal_short_pitch_mm": 4.74,
+        "center_source_x": [
+          95.0,
+          285.0,
+          475.0,
+          665.0,
+          855.0,
+          1045.0,
+          1235.0,
+          1425.0
+        ],
+        "center_source_y": [
+          137,
+          1263
+        ]
+      },
+      "direct": "Existing D65 5279 profile base and marking-density endpoints; display approximation only.",
+      "color": "Print rendition independently drawn. Original photograph pixels are not reused."
+    }
+  ]
+}

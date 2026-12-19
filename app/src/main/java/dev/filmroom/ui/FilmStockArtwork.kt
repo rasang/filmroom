@@ -39,9 +39,21 @@ object FilmStockArtwork {
         "ilford_hp5_plus_400" to "ilford_hp5_plus_400",
         "cinestill_800t" to "cinestill_800t",
     )
+    /** Independently reviewed 135 models, plus confirmed alternate profiles of existing stocks. */
+    internal val expansionPhysicalStockByProfile: Map<String, String> = mapOf(
+        "kodak_pro_image_100" to "kodak_pro_image_100",
+        "ilford_delta_100" to "ilford_delta_100",
+        "fujifilm_velvia_50" to "fujifilm_velvia_original_rvp",
+        "ilford_fp4_plus_125" to "ilford_fp4_plus_125",
+        "ilford_delta_400" to "ilford_delta_400",
+        "kodak_portra_160nc" to "kodak_portra_160nc",
+        "fujifilm_superia_200" to "fujifilm_superia_200",
+        "kodak_ektachrome_e100_2" to "kodak_ektachrome_100",
+        "kodak_double_x_5222" to "kodak_doublex",
+    )
     private data class Artwork(val bitmap: Bitmap, val visible: Rect)
     private val bitmaps = mutableMapOf<String, Artwork>()
-    fun assetPath(profileId: String): String? = physicalStockByProfile[profileId]?.let { "film-rolls/$it.webp" }
+    fun assetPath(profileId: String): String? = (expansionPhysicalStockByProfile[profileId] ?: physicalStockByProfile[profileId])?.let { "film-rolls/$it.webp" }
 
     fun drawable(context: Context, profileId: String): Drawable {
         if (profileId == "none") return NoFilmArtwork()

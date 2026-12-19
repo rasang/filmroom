@@ -51,7 +51,7 @@ class ImprintGeometryHostTest {
         }
     }
     @Test fun all135CatalogStocksBothOrientationsAllStylesAndPlacementsAreBounded() {
-        val cameraStocks=FrameProfileCatalog.kinds.keys.filter{BorderCatalog.available(it,null)}.toSet()
+        val cameraStocks=FrameProfileCatalog.kinds.keys.filter{it !in FrameProfileCatalog.importedFilms && BorderCatalog.available(it,null)}.toSet()
         assertEquals(27,cameraStocks.size)
         assertEquals(CandidateBorderDefinitions.profiles.keys+setOf("kodak_doublex","kodak_trix")+Reviewed135Definitions.stocks,cameraStocks)
         assertEquals(dev.filmroom.model.FilmProfileCapabilities.importedFilms,FrameProfileCatalog.kinds.keys-cameraStocks)

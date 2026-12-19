@@ -1,0 +1,12 @@
+Vulkan: llvmpipe (LLVM 19.1.7, 256 bits)
+synthetic.fixture: 70001, bypass 10001, upstream max f32 relative 2.26326e-05, >2e-5 channels 1
+band_double_gate.fixture: 2048, bypass 1472, upstream max f32 relative 3.27694e-06, >2e-5 channels 0
+zero_exposure.fixture: 128, bypass 128, upstream max f32 relative 0, >2e-5 channels 0
+portra400nc.fixture: 10001, bypass 6735, upstream max f32 relative 2.65592e-06, >2e-5 channels 0
+eterna250d.fixture: 10001, bypass 7823, upstream max f32 relative 1.80353e-06, >2e-5 channels 0
+synthetic.fixture: 70001 cases, 10001 copies, max C++ 8.5012e-15, max Vulkan 2.2633e-5, >2e-5 channels 1
+band_double_gate.fixture: 2048 cases, 1472 copies, max C++ 7.9936e-15, max Vulkan 3.2769e-6, >2e-5 channels 0
+zero_exposure.fixture: 128 cases, 128 copies, max C++ 0.0000e0, max Vulkan 0.0000e0, >2e-5 channels 0
+portra400nc.fixture: 10001 cases, 6735 copies, max C++ 1.7764e-15, max Vulkan 2.6559e-6, >2e-5 channels 0
+eterna250d.fixture: 10001 cases, 7823 copies, max C++ 2.5535e-15, max Vulkan 1.8035e-6, >2e-5 channels 0
+Verified 92179 source-independent pixels.

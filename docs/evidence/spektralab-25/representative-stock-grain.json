@@ -1,0 +1,292 @@
+[
+  {
+    "name": "color-chart-quiet",
+    "stock": "kodak_portra_400nc",
+    "filmroom_to_lab": {
+      "mean": 2.367,
+      "p50": 1.621,
+      "p95": 6.863,
+      "max": 7.514,
+      "mean_abs_srgb8": 3.181
+    },
+    "lab_hue_effect": {
+      "mean": 2.366,
+      "p50": 1.622,
+      "p95": 6.862,
+      "max": 7.513,
+      "mean_abs_srgb8": 3.18
+    },
+    "filmroom_to_lab_no_hue": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.003,
+      "max": 0.005,
+      "mean_abs_srgb8": 0.002
+    }
+  },
+  {
+    "name": "color-chart-default",
+    "stock": "kodak_portra_400nc",
+    "filmroom_to_lab": {
+      "mean": 3.513,
+      "p50": 3.805,
+      "p95": 7.227,
+      "max": 11.498,
+      "mean_abs_srgb8": 5.906
+    }
+  },
+  {
+    "name": "color-photo-default",
+    "stock": "kodak_portra_400nc",
+    "filmroom_to_lab": {
+      "mean": 2.169,
+      "p50": 1.102,
+      "p95": 7.092,
+      "max": 26.503,
+      "mean_abs_srgb8": 3.422
+    }
+  },
+  {
+    "name": "cine-chart-quiet",
+    "stock": "fujifilm_eterna_250d",
+    "filmroom_to_lab": {
+      "mean": 2.381,
+      "p50": 1.428,
+      "p95": 6.93,
+      "max": 7.883,
+      "mean_abs_srgb8": 3.218
+    },
+    "lab_hue_effect": {
+      "mean": 2.381,
+      "p50": 1.429,
+      "p95": 6.928,
+      "max": 7.881,
+      "mean_abs_srgb8": 3.218
+    },
+    "filmroom_to_lab_no_hue": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.004,
+      "max": 0.004,
+      "mean_abs_srgb8": 0.002
+    }
+  },
+  {
+    "name": "cine-chart-default",
+    "stock": "fujifilm_eterna_250d",
+    "filmroom_to_lab": {
+      "mean": 3.104,
+      "p50": 2.62,
+      "p95": 7.914,
+      "max": 10.761,
+      "mean_abs_srgb8": 5.14
+    }
+  },
+  {
+    "name": "cine-photo-default",
+    "stock": "fujifilm_eterna_250d",
+    "filmroom_to_lab": {
+      "mean": 2.56,
+      "p50": 1.424,
+      "p95": 8.658,
+      "max": 24.378,
+      "mean_abs_srgb8": 4.084
+    }
+  },
+  {
+    "name": "slide-chart-quiet",
+    "stock": "fujifilm_velvia_50",
+    "filmroom_to_lab": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.004,
+      "max": 0.006,
+      "mean_abs_srgb8": 0.002
+    }
+  },
+  {
+    "name": "slide-chart-default",
+    "stock": "fujifilm_velvia_50",
+    "filmroom_to_lab": {
+      "mean": 0.02,
+      "p50": 0.018,
+      "p95": 0.048,
+      "max": 0.049,
+      "mean_abs_srgb8": 0.026
+    }
+  },
+  {
+    "name": "slide-photo-default",
+    "stock": "fujifilm_velvia_50",
+    "filmroom_to_lab": {
+      "mean": 0.937,
+      "p50": 0.518,
+      "p95": 3.424,
+      "max": 21.754,
+      "mean_abs_srgb8": 1.953
+    }
+  },
+  {
+    "name": "bw-chart-quiet",
+    "stock": "ilford_delta_100",
+    "filmroom_to_lab": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.004,
+      "max": 0.004,
+      "mean_abs_srgb8": 0.002
+    }
+  },
+  {
+    "name": "bw-chart-default",
+    "stock": "ilford_delta_100",
+    "filmroom_to_lab": {
+      "mean": 0.282,
+      "p50": 0.122,
+      "p95": 1.755,
+      "max": 2.244,
+      "mean_abs_srgb8": 0.984
+    }
+  },
+  {
+    "name": "bw-photo-default",
+    "stock": "ilford_delta_100",
+    "filmroom_to_lab": {
+      "mean": 1.132,
+      "p50": 0.307,
+      "p95": 4.559,
+      "max": 28.621,
+      "mean_abs_srgb8": 3.824
+    }
+  },
+  {
+    "name": "base-chart-quiet",
+    "stock": "kodak_portra_400",
+    "filmroom_to_lab": {
+      "mean": 2.933,
+      "p50": 2.16,
+      "p95": 6.209,
+      "max": 6.86,
+      "mean_abs_srgb8": 3.914
+    }
+  },
+  {
+    "name": "base-chart-default",
+    "stock": "kodak_portra_400",
+    "filmroom_to_lab": {
+      "mean": 3.762,
+      "p50": 2.895,
+      "p95": 10.757,
+      "max": 11.167,
+      "mean_abs_srgb8": 6.892
+    }
+  },
+  {
+    "name": "alias-chart-quiet",
+    "stock": "kodak_royal_supra_200",
+    "filmroom_to_lab": {
+      "mean": 2.522,
+      "p50": 1.48,
+      "p95": 6.567,
+      "max": 8.417,
+      "mean_abs_srgb8": 3.405
+    },
+    "lab_hue_effect": {
+      "mean": 2.521,
+      "p50": 1.481,
+      "p95": 6.565,
+      "max": 8.414,
+      "mean_abs_srgb8": 3.404
+    },
+    "filmroom_to_lab_no_hue": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.003,
+      "max": 0.005,
+      "mean_abs_srgb8": 0.003
+    }
+  },
+  {
+    "name": "alias-chart-default",
+    "stock": "kodak_royal_supra_200",
+    "filmroom_to_lab": {
+      "mean": 3.744,
+      "p50": 4.254,
+      "p95": 7.197,
+      "max": 11.792,
+      "mean_abs_srgb8": 6.292
+    }
+  },
+  {
+    "name": "lowgrain-chart-quiet",
+    "stock": "fujifilm_superia_100",
+    "filmroom_to_lab": {
+      "mean": 2.339,
+      "p50": 1.609,
+      "p95": 6.114,
+      "max": 8.026,
+      "mean_abs_srgb8": 3.551
+    },
+    "lab_hue_effect": {
+      "mean": 2.338,
+      "p50": 1.611,
+      "p95": 6.112,
+      "max": 8.024,
+      "mean_abs_srgb8": 3.55
+    },
+    "filmroom_to_lab_no_hue": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.005,
+      "max": 0.005,
+      "mean_abs_srgb8": 0.003
+    }
+  },
+  {
+    "name": "lowgrain-chart-default",
+    "stock": "fujifilm_superia_100",
+    "filmroom_to_lab": {
+      "mean": 3.157,
+      "p50": 3.074,
+      "p95": 8.306,
+      "max": 9.28,
+      "mean_abs_srgb8": 5.754
+    }
+  },
+  {
+    "name": "cine2-chart-quiet",
+    "stock": "kodak_vision2_500t",
+    "filmroom_to_lab": {
+      "mean": 3.384,
+      "p50": 2.826,
+      "p95": 8.93,
+      "max": 11.321,
+      "mean_abs_srgb8": 4.485
+    },
+    "lab_hue_effect": {
+      "mean": 3.384,
+      "p50": 2.829,
+      "p95": 8.929,
+      "max": 11.32,
+      "mean_abs_srgb8": 4.484
+    },
+    "filmroom_to_lab_no_hue": {
+      "mean": 0.002,
+      "p50": 0.002,
+      "p95": 0.005,
+      "max": 0.006,
+      "mean_abs_srgb8": 0.002
+    }
+  },
+  {
+    "name": "cine2-chart-default",
+    "stock": "kodak_vision2_500t",
+    "filmroom_to_lab": {
+      "mean": 4.697,
+      "p50": 3.697,
+      "p95": 13.8,
+      "max": 14.922,
+      "mean_abs_srgb8": 7.442
+    }
+  }
+]

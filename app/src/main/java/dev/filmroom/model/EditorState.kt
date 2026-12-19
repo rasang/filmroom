@@ -121,6 +121,10 @@ data class EditorState(
     val effectiveMediumPortrait get()=effectiveMediumFormat!=null && mediumPortrait
     val negativeWhiteHolesSupported get()=frameFormats.has135 && effectiveMediumFormat==null && (outputRoute=="print" || outputRoute=="direct") && dev.filmroom.border.FrameProfileCatalog.kinds[frameStock]==dev.filmroom.border.FrameAppearanceContext.FilmKind.NEGATIVE
     fun controlSupported(id:String):Boolean {
+        // Stored controls remain intact for switching back to a legacy or colour
+        // film; these settings do not affect an imported single-layer BW stock.
+        if(filmStock in dev.filmroom.border.FrameProfileCatalog.importedMonochromeFilms &&
+            id in setOf("grainSublayers","grainLayers","grainDyeCloud","grainClumpSizeUm","grainClumpStrengthNm"))return false
         if(!hasFilm || !hasPaper) {
             if(id in setOf("outputRoute","scanWhiteCorrection","scanBlackCorrection","scanWhiteLevel","scanBlackLevel")) return false
         }
@@ -155,9 +159,10 @@ data class EditorState(
         // Legacy negative/direct states can only have arisen from a manual route choice.
         val preference=preferredOutputRoute ?: if(dev.filmroom.border.FrameProfileCatalog.kinds[filmStock]==dev.filmroom.border.FrameAppearanceContext.FilmKind.NEGATIVE && outputRoute=="direct")"direct" else null
         val reversal=dev.filmroom.border.FrameProfileCatalog.kinds[id]==dev.filmroom.border.FrameAppearanceContext.FilmKind.REVERSAL
-        val selectedMedium=mediumFormat?.takeIf{dev.filmroom.border.MediumFormatStocks.available(id)}
+        val physicalFrame=dev.filmroom.border.BorderCatalog.frameStock(id,paperStock,defaultRoute)
+        val selectedMedium=mediumFormat?.takeIf{dev.filmroom.border.MediumFormatStocks.available(physicalFrame)}
         val selected=copy(filmStock=id,mediumFormat=selectedMedium,
-            mediumPortrait=mediumPortrait && dev.filmroom.border.MediumFormatStocks.available(id),filmFormatMm=if(filmFormatMm==(if(filmStock=="kodak_trix")8f else 35f)) {if(id=="kodak_trix")8f else 35f}else filmFormatMm,paperStock=if(id!="none" && paperStock!="none" && paperStock==previousDefaultPaper)defaultPaper else paperStock,
+            mediumPortrait=mediumPortrait && dev.filmroom.border.MediumFormatStocks.available(physicalFrame),filmFormatMm=if(filmFormatMm==(if(filmStock=="kodak_trix")8f else 35f)) {if(id=="kodak_trix")8f else 35f}else filmFormatMm,paperStock=if(id!="none" && paperStock!="none" && paperStock==previousDefaultPaper)defaultPaper else paperStock,
             outputRoute=if(reversal)"direct" else preference ?: defaultRoute,preferredOutputRoute=preference)
         return if(filmBorder)selected.selectFilmBorder(true)else selected
     }

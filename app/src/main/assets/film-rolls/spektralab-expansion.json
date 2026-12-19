@@ -1,0 +1,150 @@
+{
+  "form": "Seven independently reconstructed 135 roll models; no 120 support is granted by a thumbnail.",
+  "methods": "Same 135 cartridge geometry and camera/lighting from approved Filmroom scene; labels independently typeset from referenced physical cartridge photos. Original FUJICHROME RVP only, later RVP50 excluded. No retail photograph pixels.",
+  "legacyPhysicalAliases": {
+    "kodak_ektachrome_e100_2": "kodak_ektachrome_100",
+    "kodak_double_x_5222": "kodak_doublex"
+  },
+  "assets": [
+    {
+      "profile_id": "kodak_pro_image_100",
+      "physical_stock_id": "kodak_pro_image_100",
+      "path": "kodak_pro_image_100.webp",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "sha256": "6c2c83d96b82269547d291992b57be133283f5897af013017263287cb19c7248",
+      "bytes": 12878,
+      "source_url": "https://eltilichecr.com/cdn/shop/files/Copia_de_Pro_Image.png?v=1753532088&width=1346",
+      "format_reference_url": "https://kodakprofessional.com/sites/default/files/files/resources/Kodak%20Catalogue%20-%20Final%20-%20High%20Res%20%28Print%29.pdf#page=2",
+      "model": "kodak_pro_image_100.blend",
+      "model_sha256": "9a3851910af956217313591983b5ba40a54f415f972e13c93aa05bf5d8989829",
+      "era": "Observed marketed 135 carton/cassette edition; exact lot date not asserted.",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved."
+    },
+    {
+      "profile_id": "ilford_delta_100",
+      "physical_stock_id": "ilford_delta_100",
+      "path": "ilford_delta_100.webp",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "sha256": "c38ffe2bc2efc30600833cb9792f36424c4c4503ad20f9f1ecd88e37e97a4962",
+      "bytes": 12938,
+      "source_url": "https://www.fotoimpex.com/shop/images/products/main/Delta_100.jpg",
+      "format_reference_url": "https://www.ilfordphoto.com/amfile/file/download/file/3/product/681/",
+      "model": "ilford_delta_100.blend",
+      "model_sha256": "a92217f833727c29d4d8e287e21a81b94404799c9b3fb35c5d02284fc9d82178",
+      "era": "Observed marketed 135 carton/cassette edition; exact lot date not asserted.",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved."
+    },
+    {
+      "profile_id": "fujifilm_velvia_50",
+      "physical_stock_id": "fujifilm_velvia_original_rvp",
+      "path": "fujifilm_velvia_original_rvp.webp",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "sha256": "b2ad39eff15022bdb3acc0928b8cab913b20c186113debd4e365209856ab10bb",
+      "bytes": 13556,
+      "source_url": "https://i.etsystatic.com/58599768/r/il/46a3d8/7383203746/il_1080xN.7383203746_j9gy.jpg",
+      "format_reference_url": "https://doczz.net/doc/4156872/fuji-professional-dataguide",
+      "era": "Original RVP, pre-2006 generation; photograph directly shows RVP 135 and RVP-36; original-era box date not shown. Later RVP50 artwork is retained as reference only.",
+      "model": "fujifilm_velvia_original_rvp.blend",
+      "model_sha256": "e65b5c984486b55dc56864b7da87b9dacbef544e5d5dcd1b15f2657544bdc545",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved."
+    },
+    {
+      "profile_id": "ilford_fp4_plus_125",
+      "physical_stock_id": "ilford_fp4_plus_125",
+      "path": "ilford_fp4_plus_125.webp",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "sha256": "2708c8e580078a3975447046ee29cc14ef7bafae91607174be94b8863113433d",
+      "bytes": 12726,
+      "source_url": "https://www.fotoimpex.de/shop/images/products/main/Ilford_FP4_Kleinbildfilm.jpg",
+      "format_reference_url": "https://www.ilfordphoto.com/amfile/file/download/file/1919/product/690/product_datasheet_fp4plus.pdf#page=1",
+      "era": "Current 135 / 36 EXP blue-and-white label edition, not a factory-era match to a dated emulsion lot.",
+      "model": "ilford_fp4_plus_125.blend",
+      "model_sha256": "5604d1c83db990bdd257782007fbb823b0580e5ddd6a2a3e574d496ac25a0cff",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved."
+    },
+    {
+      "profile_id": "ilford_delta_400",
+      "physical_stock_id": "ilford_delta_400",
+      "path": "ilford_delta_400.webp",
+      "source_url": "https://www.fotoimpex.de/shop/images/products/main/Delta_400.jpg",
+      "format_reference_url": "https://www.ilfordphoto.com/delta-400-professional-35mm",
+      "era": "Verified green-striped Ilford Delta 400 135-36 retail cassette; exact manufacturing lot unknown.",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "bytes": 13094,
+      "sha256": "68495573853b0ae94d0d9316011c45f7c490795ea037893442c8943cacc80e3e",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
+      "model": "ilford_delta_400.blend",
+      "model_sha256": "8333f0a216ddf3cd6506b38fc1b4b277b32fa7942cef4dd8acd6c29bd096d6ea"
+    },
+    {
+      "profile_id": "kodak_portra_160nc",
+      "physical_stock_id": "kodak_portra_160nc",
+      "path": "kodak_portra_160nc.webp",
+      "source_url": "https://www.viejitavintage.com/cdn/shop/products/DSC06417_1024x1024.jpg?v=1656874173",
+      "format_reference_url": "https://www.manualslib.com/manual/634670/Kodak-Professional-Portra-160nc.html",
+      "era": "Observed actual yellow-and-violet discontinued 160 NC 135 cassette; Kodak E-190 and 135-36 confirm format. Exact cartridge manufacture year/lot and emulsion revision not established.",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "bytes": 12068,
+      "sha256": "7aa453b60a77251a4334de920c2ca300d1ae6690094dd1296f71484bc097c9e1",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
+      "model": "kodak_portra_160nc.blend",
+      "model_sha256": "7b7584b4428273f4d5501cb6c795a6e009a088429afa9511da5073b648b7913a"
+    },
+    {
+      "profile_id": "fujifilm_superia_200",
+      "physical_stock_id": "fujifilm_superia_200",
+      "path": "fujifilm_superia_200.webp",
+      "source_url": "https://static4.fotoskoda.cz/data/cache/thumb_500-500-12-0/products/9033/1538896848/fujifilm_superia_200_36.jpg?s=8a7458d787c35dc99d29153ea6ba4d45",
+      "format_reference_url": "https://www.fujifilm.com.hk/products/consumer_film/pdf/superia_200_datasheet.pdf",
+      "era": "Photograph clearly shows actual Fujicolor SUPERIA 200 cassette labeled 36 and CA135, with period-styled SUPERIA carton. This validates historical Superia CA-family packaging, not the exact CA-6 emulsion lot underlying the edge reference. Not C200, X-TRA, or modern Fujifilm 200.",
+      "form": "135",
+      "alpha_bbox": [
+        87,
+        94,
+        193,
+        209
+      ],
+      "bytes": 12512,
+      "sha256": "a4b3126b5c5dfa0da4ca20d0da249fad1950945443ed55aa7afff8f378db3d2f",
+      "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
+      "model": "fujifilm_superia_200.blend",
+      "model_sha256": "ae949bb44b93535d642cc10c50cc4f1e04afdf0982e565590f571ee9a21a15bb"
+    }
+  ]
+}
