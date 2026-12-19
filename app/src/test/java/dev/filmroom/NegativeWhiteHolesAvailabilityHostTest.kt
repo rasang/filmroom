@@ -34,7 +34,7 @@ class NegativeWhiteHolesAvailabilityHostTest {
         val supported135=FrameProfileCatalog.kinds.filterKeys{BorderCatalog.available(it,null)}
         assertEquals(27,supported135.size)
         assertEquals(CandidateBorderDefinitions.profiles.keys+setOf("kodak_doublex","kodak_trix")+Reviewed135Definitions.stocks,supported135.keys)
-        assertEquals(FrameProfileCatalog.kinds.keys,supported135.keys)
+        assertEquals(FrameProfileCatalog.kinds.keys-FrameProfileCatalog.importedFilms,supported135.keys)
         for((stock,kind) in supported135) {
             for(route in if(kind==FrameAppearanceContext.FilmKind.REVERSAL)listOf("direct")else listOf("print","direct")) {
                 for(paper in listOf(EditorState().paperStock,"kodak_2302")) {
@@ -74,7 +74,7 @@ class NegativeWhiteHolesAvailabilityHostTest {
     }
     @Test fun bothLayoutsImmediatelyGrayEveryReversalAndRestoreNegativeChoice() {
         val app=RuntimeEnvironment.getApplication();L10n.choose(app,"zh")
-        val stocks=FrameProfileCatalog.kinds.filterValues{it==FrameAppearanceContext.FilmKind.REVERSAL}.keys+"kodak_portra_400"
+        val stocks=FrameProfileCatalog.kinds.filterValues{it==FrameAppearanceContext.FilmKind.REVERSAL}.keys-FrameProfileCatalog.importedFilms+"kodak_portra_400"
         try { for((w,h) in listOf(400 to 800,740 to 360)) {
             RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-${if(w>h)"land" else "port"}-mdpi")
             resetAndroidViewModelFactoryForHostTest();app.getSharedPreferences("local-session",0).edit().clear().commit()

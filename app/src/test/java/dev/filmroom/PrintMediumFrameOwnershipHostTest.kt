@@ -33,7 +33,7 @@ class PrintMediumFrameOwnershipHostTest {
         val supported135=FrameProfileCatalog.kinds.filterKeys{BorderCatalog.available(it,null)}
         assertEquals(27,supported135.size)
         assertEquals(CandidateBorderDefinitions.profiles.keys+setOf("kodak_doublex","kodak_trix")+Reviewed135Definitions.stocks,supported135.keys)
-        assertEquals(FrameProfileCatalog.kinds.keys,supported135.keys)
+        assertEquals(FrameProfileCatalog.kinds.keys-FrameProfileCatalog.importedFilms,supported135.keys)
         for((stock,kind) in supported135)for(portrait in listOf(false,true)) {
             val routes=if(kind==FrameAppearanceContext.FilmKind.REVERSAL)listOf("direct")else listOf("print","direct")
             for(route in routes)for(white in listOf(false,true)) {
@@ -73,6 +73,7 @@ class PrintMediumFrameOwnershipHostTest {
                 val oldJob=jobs[jobs.size-2]
                 assertTrue(runCatching{oldJob.copy(parameters=p.copy(paperStock="kodak_portra_endura"))}.isFailure)
                 assertTrue(runCatching{oldJob.copy(parameters=p.copy(outputRoute="direct"))}.isFailure)
+                assertTrue(runCatching{oldJob.copy(parameters=p.copy(filmStock="kodak_pro_image_100"))}.isFailure)
                 assertTrue(runCatching{oldJob.copy(border=old.copy(assetVersion="unknown-2302"))}.isFailure)
                 assertTrue(runCatching{oldJob.copy(border=old.copy(appearance=null))}.isFailure)
                 assertTrue(runCatching{oldJob.copy(parameters=p.copy(filmBorder=false))}.isFailure)

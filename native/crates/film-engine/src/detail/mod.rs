@@ -1447,7 +1447,7 @@ mod tests {
             drop(ctx);
         }
         assert_eq!(rendered + unsupported, crate::profile_catalog::FILMS.len());
-        assert_eq!((rendered, unsupported), (17, 5));
+        assert_eq!((rendered, unsupported), (93, 30));
         assert_eq!(fs::read(path).unwrap(), original);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();

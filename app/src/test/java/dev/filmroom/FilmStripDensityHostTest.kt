@@ -99,7 +99,7 @@ class FilmStripDensityHostTest {
                 strip().isSmoothScrollingEnabled=false
                 strip().scrollTo(strip().getChildAt(0).width,0)
                 val cards=strip().getChildAt(0) as ViewGroup
-                assertEquals(27,cards.childCount)
+                assertEquals(124,cards.childCount)
                 val last=cards.getChildAt(cards.childCount-1) as Button
                 val x=strip().scrollX;val initialWidth=strip().width;val initialContent=cards.width;assertTrue(x>0);last.performClick();shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(400));layout(content,content.width,content.height)
                 // Expanded dialog can relayout its scroll gutters after text reflow. Normal

@@ -54,7 +54,7 @@ class ImprintGeometryHostTest {
         val cameraStocks=FrameProfileCatalog.kinds.keys.filter{BorderCatalog.available(it,null)}.toSet()
         assertEquals(27,cameraStocks.size)
         assertEquals(CandidateBorderDefinitions.profiles.keys+setOf("kodak_doublex","kodak_trix")+Reviewed135Definitions.stocks,cameraStocks)
-        assertEquals(emptySet<String>(),FrameProfileCatalog.kinds.keys-cameraStocks)
+        assertEquals(dev.filmroom.model.FilmProfileCapabilities.importedFilms,FrameProfileCatalog.kinds.keys-cameraStocks)
         var supported=0
         // The legacy 2302 print frame remains covered separately from camera profiles.
         for(stock in cameraStocks + "kodak_2302") {

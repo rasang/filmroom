@@ -85,7 +85,8 @@ object BorderCatalog:BorderProvider {
     /** Strict compatibility for already-frozen Beta2/3 2302 print-medium frames only.
      * This is not a selection path for new work; old immutable queues must not be reinterpreted. */
     internal fun isFrozen2302Frame(snapshot:BorderSnapshot,film:String,paper:String,route:String)=
-        route=="print" && paper=="kodak_2302" && FrameProfileCatalog.kinds[film]==FrameAppearanceContext.FilmKind.NEGATIVE &&
+        route=="print" && paper=="kodak_2302" && film !in FrameProfileCatalog.importedFilms &&
+            FrameProfileCatalog.kinds[film]==FrameAppearanceContext.FilmKind.NEGATIVE &&
             snapshot.stock=="kodak_2302" && snapshot.geometryVersion==4 &&
             snapshot.assetVersion=="bw-v4-print_2302-white-d84db54b27" &&
             snapshot.appearance?.filmKind==FrameAppearanceContext.FilmKind.PRINT && snapshot.appearance?.outputRoute=="print"

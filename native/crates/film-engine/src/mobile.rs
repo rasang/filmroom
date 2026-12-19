@@ -288,12 +288,12 @@ impl MobileParams {
         p.print_render.development_time=if self.paper_development_time>0. {Some(self.paper_development_time)}else{None};
         // Added upstream BW pair entries exist for TH-KG3 only. Preserve manual
         // preferences for other illuminants; never invent a calibration.
-        if (matches!(self.film_stock.as_str(),"kodak_doublex"|"kodak_trix"|"kodak_tri_x_400"|"kodak_tmax_100"|"fujifilm_neopan_acros_100_ii"|"ilford_hp5_plus_400") || matches!(self.paper_stock.as_str(),"kodak_2302"|"ilford_multigrade_iv_rc")) && self.print_illuminant!="TH-KG3" {
+        if (crate::profile_catalog::is_monochrome(&self.film_stock) || matches!(self.paper_stock.as_str(),"kodak_2302"|"ilford_multigrade_iv_rc")) && self.print_illuminant!="TH-KG3" {
             p.settings.neutral_print_filters_from_database=false;
         }
         // BW is a single silver-density channel, not three independently coloured layers.
         // Preserve saved colour controls but do not reinterpret them as silver controls.
-        if matches!(self.film_stock.as_str(),"kodak_doublex"|"kodak_trix"|"kodak_tri_x_400"|"kodak_tmax_100"|"fujifilm_neopan_acros_100_ii"|"ilford_hp5_plus_400") {
+        if crate::profile_catalog::is_monochrome(&self.film_stock) {
             p.film_render.dir_couplers.amount=self.dir_amount;
             p.film_render.grain.agx_particle_scale=RuntimeParams::default().film_render.grain.agx_particle_scale;
         }

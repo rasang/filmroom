@@ -1,10 +1,10 @@
 package dev.filmroom.ui
 
+import dev.filmroom.model.FilmProfileCapabilities
+
 /** Browsing state only: filtering must never mutate the editor's chosen stock. Categories overlap. */
 object FilmCatalogFilter {
     enum class Category { ALL, COLOR, BW, REVERSAL, MOVIE }
-    private val monochrome = setOf("kodak_doublex", "kodak_trix", "fujifilm_neopan_acros_100_ii", "ilford_hp5_plus_400", "kodak_tmax_100", "kodak_tri_x_400")
-    private val motion = setOf("kodak_doublex", "kodak_trix", "kodak_verita_200d", "kodak_vision3_50d", "kodak_vision3_200t", "kodak_vision3_250d", "kodak_vision3_500t", "cinestill_800t")
     val brands = listOf("kodak", "fujifilm", "ilford", "cinestill")
     fun brand(id: String): String? = brands.firstOrNull { id.startsWith(it + "_") }
     fun matches(id: String, kind: String, category: Category, brand: String?): Boolean {
@@ -13,10 +13,10 @@ object FilmCatalogFilter {
         if (brand != null && brand(id) != brand) return false
         return when (category) {
             Category.ALL -> true
-            Category.COLOR -> id !in monochrome
-            Category.BW -> id in monochrome
+            Category.COLOR -> id !in FilmProfileCapabilities.monochromeFilms
+            Category.BW -> id in FilmProfileCapabilities.monochromeFilms
             Category.REVERSAL -> kind == "reversal"
-            Category.MOVIE -> id in motion
+            Category.MOVIE -> id in FilmProfileCapabilities.movieFilms
         }
     }
     fun restoreCategory(value: String?) = Category.values().firstOrNull { it.name == value } ?: Category.ALL

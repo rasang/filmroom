@@ -103,7 +103,7 @@ data class EditorState(
     val hasPaper get()=paperStock!="none"
     val isMonochromeFilm get()=filmStock in FilmProfileCapabilities.monochromeFilms
     val isMonochromePrint get()=paperStock in FilmProfileCapabilities.monochromePrints
-    val neutralDatabaseSupported get()=hasFilm && hasPaper && ((!isMonochromeFilm && !isMonochromePrint) || BwNeutralFilterEntries.contains(filmStock,paperStock,printIlluminant))
+    val neutralDatabaseSupported get()=hasFilm && hasPaper && ((filmStock !in FilmProfileCapabilities.importedFilms && !isMonochromeFilm && !isMonochromePrint) || BwNeutralFilterEntries.contains(filmStock,paperStock,printIlluminant))
     val effectiveNeutralFiltersFromDatabase get()=neutralFiltersFromDatabase && neutralDatabaseSupported
     val frameStock get()=dev.filmroom.border.BorderCatalog.frameStock(filmStock,paperStock,outputRoute)
     internal val frameFormats get()=FrameFormatCapabilities(

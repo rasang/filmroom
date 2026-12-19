@@ -83,10 +83,11 @@
     },
     {
       "path": "filters/neutral_print_filters.json",
-      "sha256": "9846e3d02601ce03ddaa633cf90c4eb742dee446b8579bec7083a10bc9bc2a62",
+      "sha256": "03279e98a0631e001525f56017d3e06df023093e1c671a04f7e8a772503a3d5b",
       "matchesPinnedPython": false,
       "upstreamBwAdditions": "andreavolpato/spektrafilm@6cd00c8d4f30b5b550f50f4bbd3753c9f2a48507; existing 160 entries unchanged",
-      "modification": "Append SpektraLab product stocks and calibrated filter packs; preserve historical entries."
+      "modification": "Append SpektraLab product stocks and calibrated filter packs; preserve historical entries.",
+      "spektralabExpansionRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2"
     },
     {
       "path": "icc/README.md",
@@ -1093,9 +1094,10 @@
     },
     {
       "path": "profile_catalog.json",
-      "sha256": "2d4fd8b480639691162e88ba4a809357521ac1ebbc7289d6082947c19f5ea53d",
+      "sha256": "bb6f39490a76325616833b33a1b19227145c5eca68ab86ba72a9c5ae60434ae4",
       "matchesPinnedPython": false,
-      "modification": "Append SpektraLab product stocks and calibrated filter packs; preserve historical entries."
+      "modification": "Append SpektraLab product stocks and calibrated filter packs; preserve historical entries.",
+      "spektralabExpansionRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2"
     },
     {
       "path": "profiles/cinestill_800t.json",
@@ -1150,8 +1152,873 @@
       "sourceRevision": "02d82b56cf65f0f8e802a708612edc4e9a4790af",
       "sourcePath": "engine/resources_product/profiles/kodak_tri_x_400.json",
       "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_portra_160nc.json",
+      "sha256": "c25c279aecdc2e3938ed4301970f8389d9d53c0ace55566048a4f172657ff9a9",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_portra_160nc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_portra_160vc.json",
+      "sha256": "e6d616cad089fbc9e4de39f1bb23ae41ab2b0afb204432e6ce29a1910e2a98c6",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_portra_160vc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_portra_400nc.json",
+      "sha256": "0f8d647dd088255beda6ab152bd1bdfa9368acbedbe085ab0c998ee571421aa8",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_portra_400nc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_portra_400vc.json",
+      "sha256": "c3db2535ff773ce9efa3f64230059e262d040f4a6852804fe7f315d4b668c5d8",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_portra_400vc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ultra_color_100uc.json",
+      "sha256": "ff4135a981be59fe80f87374addd03d75f94d1d08dbef0022ed8d1d47e886e4e",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ultra_color_100uc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ultra_color_400uc.json",
+      "sha256": "345a395b3dccd80ae95b1f0aeed71469ed3d0f6069fe072d558efa01dc75faee",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ultra_color_400uc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektapress_pj100.json",
+      "sha256": "a5e76a6f6bb8065838d98038c476d780c69397c10b2e5935933f2a4fbf45a430",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektapress_pj100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektapress_pj800.json",
+      "sha256": "0df9909b46d3c5654a0a4277bcfabebcb4c427eca63876676407fcd38b1c355c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektapress_pj800.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_pro_100.json",
+      "sha256": "a9b0b982a89d93b3121e867c775e8cbff1e8fc4524131d927f5a50b91ba844ad",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_pro_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_pro_400mc.json",
+      "sha256": "a29c31cd4e7c8d3e35e1189601e36f7ff4307a0effd24ca5aff08bc013ae30f6",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_pro_400mc.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_supra_200.json",
+      "sha256": "3a9ead58c195f15ea465cdacbb68e5236a0f14e95ebc45468300d74327744a7c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_supra_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_supra_400.json",
+      "sha256": "d65fb36c822f4138ce8ee5ccbe621aaa7e8fbfcb9df4f2eaadd27ed0961c1ed9",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_supra_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_royal_supra_200.json",
+      "sha256": "b6a4429d1543be6ee9f334cf23525d252184c189cdf0d0f634c0f9b44910e346",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_royal_supra_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_royal_supra_400.json",
+      "sha256": "7a9d06162091b7d0b16194e766c2810e819b001f2df011e9f0013ed83602d325",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_royal_supra_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_royal_gold_100.json",
+      "sha256": "6e6701ca8dce1f5e85f90583f0c923c7c55d724dfaf02fa2ac4fbac255b86300",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_royal_gold_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_royal_gold_200.json",
+      "sha256": "7e90c1d4e8a38e136ab60735d3d61c94c3cd591fdf665984ce56cbabdc0a8d59",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_royal_gold_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_royal_gold_400.json",
+      "sha256": "44425eb986cab2b0488a9ec22a8ce52ec9569d475fa1be0c6fcb8890ba84117c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_royal_gold_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_portra_100t.json",
+      "sha256": "683ea3180c76889c503452fca300686f47f7586816938e4311a75794cac5c87d",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_portra_100t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_profoto_100.json",
+      "sha256": "ef06e11a9d7a8ba1749d40305798a37cfde317f7d8371a072067675f01d7bdba",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_profoto_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vericolor_iii.json",
+      "sha256": "4286c7887f2406d5cb8cc1c9064cc6d0474ea6ceb62ed373744cbe7374b3b5ce",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vericolor_iii.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_high_definition_200.json",
+      "sha256": "640a7ecb07278ec8ce923f1d3dacdb07986251455f95134f5959d3486e00e4af",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_high_definition_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_high_definition_400.json",
+      "sha256": "e73acc5b78fe12a1a602fcbb508e3be5975fcf8579879e7e1d54f6a654880c4e",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_high_definition_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_pro_image_100.json",
+      "sha256": "49014a7c79195369cfc3552a4d96daf9f43a6f953fdae19344089f05ee45f66c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_pro_image_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_pro_160s.json",
+      "sha256": "55d8a41bac5f9393f23738fddaad30bc91826538e1d2b66fed1c19e4a81ae771",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_pro_160s.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_pro_160c.json",
+      "sha256": "f15892ef991ae7e5e1981757f0b89ac31b71ee5f03da440a33a41e76ffb0aefa",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_pro_160c.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_npl_160.json",
+      "sha256": "7ef243d7e0d6e4f9096bc6003efb9676f9c7fd7da009f100c40fe0f8351c05c9",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_npl_160.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_pro_800z.json",
+      "sha256": "2a56c8bbc266f92b3586e32170bb33fbd9ccbbeb43ff12bce2603082582e89fd",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_pro_800z.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_superia_reala.json",
+      "sha256": "b60f79f0bced8131376dc734153a47ff236b1be457200713426e2bc8a1714511",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_superia_reala.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_superia_100.json",
+      "sha256": "73216a143cbb93e32d828d60cf433256e25a1a91935261d5420d038b4107eb05",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_superia_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_superia_200.json",
+      "sha256": "de369ba235d89983ed2b79baf7fd80ac4dfce9f140bbbef9790dc73e1eb8fc59",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_superia_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_true_definition_400.json",
+      "sha256": "34d14d4b4968a913f93ff736a103b595367a3a4db58edc8f3b3103865d99e3c0",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_true_definition_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_superia_xtra_800.json",
+      "sha256": "704715c3e3e0ea757fae7614dd48fca3c2d0918d37ae89f5ac77867a1db93bbb",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_superia_xtra_800.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_superia_1600.json",
+      "sha256": "3044f9fe93c52877f37212f05fc7297b84b61f82d867e0804bb4322183e258e9",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_superia_1600.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_nexia_a200.json",
+      "sha256": "4c9893c9974c4cc4e84de8648452384ad33a0a3bafe72c3a0fe885e5de248907",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_nexia_a200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_nexia_400.json",
+      "sha256": "270e93c4054edff617203d67db2758b7c9aeeba3cc90b38d1d4ce6e1a1e83bab",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_nexia_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_nexia_800.json",
+      "sha256": "3e4f990dd572b81704a5405fcbe5d8c2cdec2876b0f0b58391e0528cb4a546a1",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_nexia_800.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_200.json",
+      "sha256": "cf682a6dbb4915d19b8ff9e689be301c2e4017eb8ab7b3bbf7f542d1e1616e47",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_400.json",
+      "sha256": "c82a397cb4f1b806d129c850887f4d448c24f524f4e3ff8625f9a2d9bc1a9b6a",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_64.json",
+      "sha256": "4420ab4294969ac6010b66214562231e212b2ea00946a4173f2538bb9e7e6e6c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_64.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_64t.json",
+      "sha256": "df15a47cb8ef5d54d467a1dcec84d61df9ca5647261185c93e31e22ad8477668",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_64t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_100_plus.json",
+      "sha256": "a8b1cab7788cef5701b1e038d1a70cabd2497d5d4e9b5fe3a76de28083b87167",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_100_plus.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_e100vs.json",
+      "sha256": "f25288c5cf01cac547f959fa46143377b4b0c1f45efdea292fa31816ebfd6a62",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_e100vs.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_e100g.json",
+      "sha256": "a31bde687d2c4fa5d72b9ca12b1b096a22d91084aefb01ec2d62bc765a7418cf",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_e100g.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_e200.json",
+      "sha256": "4405ff0bb0710eadb2b2ea44199f9192122636d71dd10e9b12ae05c6c809578c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_e200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_160t.json",
+      "sha256": "61d83a6c1aba441e519bdbc48b3a6ec89c91a4d6741f8e70581c8b5c07efdc6f",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_160t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_320t.json",
+      "sha256": "6756c13447dad1778cc4b7d61b5237d12250c1c7c7844077250cb3ef185079d0",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_320t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_400x.json",
+      "sha256": "2c6f9c2cde61ca75f37f52c34b4ae49e103f56056442cb72789bfa202c676489",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_400x.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_p1600.json",
+      "sha256": "d5ca6291959b418cf059b4e4dddfce901bf1627a859ce69d6d0773e5eec0f103",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_p1600.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_elite_chrome_extra_color_100.json",
+      "sha256": "8e1ed02c7e33a8c5fe6441114e1465189ad4757bc1a8af5228f9508231fd186a",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_elite_chrome_extra_color_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_elite_chrome_200.json",
+      "sha256": "4d1bd75e5f99b0644cfc59f529d5c01d2a377065c905a9632840eaec131a6a17",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_elite_chrome_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_elite_chrome_400.json",
+      "sha256": "a32d0fa71c3618def9320f76d917640c8b745cc0ef8391a49b087ad98e929e7e",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_elite_chrome_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_kodachrome_25.json",
+      "sha256": "219989fc1e580d28dbabf4811a3ac6c3e399067ee1f9a27258354dfb613454cf",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_kodachrome_25.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_kodachrome_200.json",
+      "sha256": "a431638b794b745be1d6e66763a7acbb5a37272f033785c8a5bde1ed2b375b38",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_kodachrome_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_e100_2.json",
+      "sha256": "44650399565caec915c056c4eaa954aee2b12641c1e0ae03ec150cbca13f01d8",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_e100_2.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_ektachrome_100d_7294.json",
+      "sha256": "f7546bf356781512a6223adc4a58108accfcbf9fa4ea9fb53b6458bb3beb6e24",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_ektachrome_100d_7294.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_velvia_50.json",
+      "sha256": "65cb73c72915978f35c751cfcb06c1e8f1a2485b42dfa06c13e5cdc0b039b8df",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_velvia_50.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_velvia_100f.json",
+      "sha256": "5408774ae9c4e781298c5475c95a4da11a13d7a1948aea98c33af74ae93319b2",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_velvia_100f.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_astia_100f.json",
+      "sha256": "f8b08e601ebcd0ca4fd999b8e883f93cab18d32aa1bf467c10bbbeb0b4aea6e0",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_astia_100f.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_provia_400f.json",
+      "sha256": "d8f0af1896b823e143c23364c61a527751c83332fb22730a960d56be62aa0a63",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_provia_400f.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_64t_type_ii.json",
+      "sha256": "f9fa0e7dd7fe6ab7c1500ddf83acff995dc76b7d3caaee509e4f55ab1aa76a76",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_64t_type_ii.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_sensia_100.json",
+      "sha256": "52811db779b88882eeb70919fd7dfb8bd1c77609cac1e452fd4b723c3c3301a0",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_sensia_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_sensia_200.json",
+      "sha256": "48da8216684db1f2d3d381252196591dd2ffa03d95a3849a5d87696601bb1f0f",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_sensia_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_sensia_400.json",
+      "sha256": "7ade0fb306143278e8b7e86070af59fa3a6688eeb1c9f4ae58175abc3f95c975",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_sensia_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision2_50d.json",
+      "sha256": "df04ff8add13acd9ea704177247bc0bb5deff697d87aace749e1eab5aab22695",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision2_50d.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision2_100t.json",
+      "sha256": "b593f53658cadf0279f3398452cae9caab70850e286bc5efb8f3f35365122d0f",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision2_100t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision2_200t.json",
+      "sha256": "39dc0ea2209e725e67a23138cb82127cd2f9f013a3b551200d682cd8e467c539",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision2_200t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision2_250d.json",
+      "sha256": "13ec41f9fa0dd79838d615e0580331239b82cdc1af43dfb85fa70f35fac8e13c",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision2_250d.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision2_500t.json",
+      "sha256": "0124fba6693c3cca160c113f9d12400ef63055c920f52e760245e561a4273e12",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision2_500t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision2_expression_500t.json",
+      "sha256": "0710fa9afc74d7758913b3f4c280f254bd559d7859ea26769281d626890d5d8a",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision2_expression_500t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision_200t.json",
+      "sha256": "59d7594196e869badc01778c67056ce632c0a9156a473ff6ddd4b18ee6d5b1b4",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision_200t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision_250d.json",
+      "sha256": "ef7866e97a1707a6030db46fee8d7a17f86122888d64b748d1b02d91999120fa",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision_250d.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision_320t.json",
+      "sha256": "ec2c4de3f05285644cab21e276999a576620451805804ee6cd677b1c635665c1",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision_320t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision_500t.json",
+      "sha256": "babe9533b796fc25604a5f85b4f724abf5daf264ca58f3c18e8ead52367c4415",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision_500t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision_500t_5263.json",
+      "sha256": "ece2557f791db0f1df14e9ad4cc3de7d0af508b49306a3da7ffbde3fdbff2e6b",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision_500t_5263.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_vision_800t.json",
+      "sha256": "becf910dac0731b5fc3c17b912d2f23b8ee1d9b5fb16366174ab7726fa249536",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_vision_800t.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_eterna_250.json",
+      "sha256": "6c3cbbe596aef98c0e74627bff9cc214599f68cb14cd85d731db9caee3e261b2",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_eterna_250.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_eterna_250d.json",
+      "sha256": "9ed5f9f0018fab726019a1049a91ca1a2b08860668783b72415887b538bf2178",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_eterna_250d.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_f_64d.json",
+      "sha256": "649a2fdfee02d324aeff560e7f9789403ac8f8f1324aa2a2a0bacbdbbc355da2",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_f_64d.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_reala_500d.json",
+      "sha256": "69db6a0ebc151ac69430dc1db0a69c7148b55857da783d8f6444fba132a286ef",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_reala_500d.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_eterna_vivid_160.json",
+      "sha256": "944dff965c6691d9f8a43b58a91d82aef1df0fa985d5084046345a2caf5f0d93",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_eterna_vivid_160.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_eterna_400.json",
+      "sha256": "645c6663860da0ccfadad603eabb92248e6cabed97cf05e80cbb412597a9e08a",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_eterna_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_eterna_500.json",
+      "sha256": "15a58ea216cdbcac4be120bead0e03883b5f505cef8278e48e7376cc60127ac3",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_eterna_500.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_pan_f_plus_50.json",
+      "sha256": "a72be8a9485dd967430cec59185cabf57f912cc93a245294a18631bf656d216a",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_pan_f_plus_50.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_fp4_plus_125.json",
+      "sha256": "0dd40396da69169129afddd9f4f3b5245a269fedb6dfbf133aa6db6bb3c60913",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_fp4_plus_125.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_delta_100.json",
+      "sha256": "cec94bb9b6d8adbe5206dab88d4139541d8f05007a333f06bd55ab0fe762508a",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_delta_100.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_delta_400.json",
+      "sha256": "4028586e239dc1b6cd19d2106e3cd72d553ddfed210d732c2bdd99a4a19e9478",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_delta_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_delta_3200.json",
+      "sha256": "2727956df9e58fee9ae38a8f3a264412350bd7f03cceeb14959f7dced5c3f0b9",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_delta_3200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_sfx_200.json",
+      "sha256": "c77947656b0ff3973040a6a101ce05b90ddd223acd38e14e06aa3a1de69997b4",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_sfx_200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_xp2_super_400.json",
+      "sha256": "3b8f251eca036627a2467dc6387a6a13a25cd498ddc1cab9ecad81607e6c6ee0",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_xp2_super_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/ilford_ortho_plus_80.json",
+      "sha256": "f3d528817ec319aef72f6fb6be02a37d22ebb8c50becc5e329d6fcc5e75f9961",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/ilford_ortho_plus_80.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_tmax_400.json",
+      "sha256": "fa79db62c3e9f4ecc3c32a8aa0f47aceafb61da6d5758230aa1f9004a81a2f8b",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_tmax_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_tmax_p3200.json",
+      "sha256": "d8f24487d3e4952d009f3cb02d1e8093cd0ad10d27dba307ee5781407ae2e1cc",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_tmax_p3200.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_plus_x_125.json",
+      "sha256": "a17733ce1df189086c904831b8f78f461ad928edcda70cd9d46bf78fba825982",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_plus_x_125.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/kodak_double_x_5222.json",
+      "sha256": "c7a0cb9e9cf0f9f6574bb83a0b46c11a7cde01344fa3471f485235580b876b7f",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/kodak_double_x_5222.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_neopan_400.json",
+      "sha256": "d189d83cbb9e71fdaac9d78c1da47d9528c789a08478371d4298538486296423",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_neopan_400.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
+    },
+    {
+      "path": "profiles/fujifilm_neopan_1600.json",
+      "sha256": "b6ad026988c64ecec5a5b495060feb9013385aac5c27fd03630b1d17711d19e8",
+      "sourceRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2",
+      "sourcePath": "engine/resources_product/profiles/fujifilm_neopan_1600.json",
+      "source": "https://github.com/JamesQiu2005/SpektraLab",
+      "matchesPinnedPython": false,
+      "matchesPinnedSpektraLab": true
     }
   ],
   "modifiedBundledFiles": [],
-  "spektralabRevision": "02d82b56cf65f0f8e802a708612edc4e9a4790af"
+  "spektralabRevision": "02d82b56cf65f0f8e802a708612edc4e9a4790af",
+  "spektralabExpansionRevision": "8c8a8802ad4a09e55e679a3f1262ceec449f8ba2"
 }

@@ -1,0 +1,12 @@
+SpektraLab 2.5 catalog expansion, pinned source:
+https://github.com/JamesQiu2005/SpektraLab/tree/8c8a8802ad4a09e55e679a3f1262ceec449f8ba2
+SpektraLab by Hanze Qiu and contributors; original spektrafilm by Andrea Volpato.
+Refer to the pinned repository's license/NOTICE.md, license/LICENSE and
+license/SPEKTRAFILM_LICENSE.txt for its GPL-3.0-or-later and CC BY-SA 4.0 terms.
+Manufacturer data-sheet sources and modeling assumptions are preserved in
+the adjacent original profile notice and each profile's own metadata.
+All 96 imported product profiles retain their exact source bytes. Filmroom
+adapts catalog entries and merges only new film IDs' filter calibrations.
+See Filmroom's GPL-3.0 and spektrafilm license copies shipped alongside this notice.
+No SpektraLab engine, artwork or branding was imported. Filmroom uses its
+own renderer; identical output to SpektraLab is not implied.

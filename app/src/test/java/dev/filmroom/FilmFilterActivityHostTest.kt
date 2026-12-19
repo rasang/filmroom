@@ -85,7 +85,7 @@ class FilmFilterActivityHostTest {
      assertEquals(p,flow.value.parameters)
      val row=(selector.getChildAt(1) as HorizontalScrollView).getChildAt(0) as ViewGroup
      for(i in 0 until row.childCount) {val id=row.getChildAt(i).tag as? String ?: continue
-      if(key=="BW")assertTrue(id in setOf("kodak_doublex","kodak_trix","kodak_tri_x_400","kodak_tmax_100","ilford_hp5_plus_400","fujifilm_neopan_acros_100_ii"))
+      if(key=="BW")assertTrue(id in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms)
      }
     }
     tagged("film-filter:ALL").performClick()
@@ -106,16 +106,21 @@ class FilmFilterActivityHostTest {
     assertStable("fuji")
     assertEquals(p,flow.value.parameters)
     assertTrue((tagged("film-filter:brand") as Button).text.contains(F.label("fujifilm",lang)))
-    tagged("film-filter:MOVIE").performClick();assertStable("empty")
+    tagged("film-filter:MOVIE").performClick();assertStable("fuji_movies")
+    assertNotNull(tagged("fujifilm_eterna_250d"))
+    tagged("film-filter:brand").performClick()
+    ShadowPopupMenu.getLatestPopupMenu().menu.performIdentifierAction(3,0) // Ilford has no movie stock.
+    assertStable("empty")
     assertTrue(all(selector).filterIsInstance<android.widget.TextView>().any{it.text.toString()==F.label("empty",lang)})
     tagged("film-filter:ALL").performClick();layout()
     assertTrue((tagged("kodak_portra_400") as Button).isSelected)
     val output=System.getProperty("filmroom.filterReviewDir")
     if(output!=null){File(output).mkdirs();val bmp=Bitmap.createBitmap(root.width,root.height,Bitmap.Config.ARGB_8888);root.draw(Canvas(bmp));File(output,"filter-$lang.png").outputStream().use{bmp.compress(Bitmap.CompressFormat.PNG,100,it)};bmp.recycle()}
     tagged("film-filter:BW").performClick()
-    tagged("ilford_hp5_plus_400").performClick()
-    await{flow.value.parameters.filmStock=="ilford_hp5_plus_400" && flow.value.canExport && all(root).filterIsInstance<Button>().any{it.tag=="ilford_hp5_plus_400" && it.isSelected}}
-    assertTrue((tagged("ilford_hp5_plus_400") as Button).isSelected)
+    tagged("ilford_delta_100").performClick()
+    await{flow.value.parameters.filmStock=="ilford_delta_100" && flow.value.canExport && all(root).filterIsInstance<Button>().any{it.tag=="ilford_delta_100" && it.isSelected}}
+    assertTrue((tagged("ilford_delta_100") as Button).isSelected)
+    assertEquals("ilford_multigrade_iv_rc",flow.value.parameters.paperStock)
     assertEquals(p.brightness,flow.value.parameters.brightness)
     val saved=Bundle();host.saveInstanceState(saved)
     assertNull(saved.getString("filmFilterBrand"));assertEquals("BW",saved.getString("filmFilterCategory"))

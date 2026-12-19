@@ -2,7 +2,6 @@ package dev.filmroom
 
 import android.graphics.Bitmap
 import dev.filmroom.border.*
-import dev.filmroom.diagnostics.FilmProfile
 import dev.filmroom.io.*
 import dev.filmroom.ui.FilmStockArtwork
 import org.json.JSONObject
@@ -53,8 +52,8 @@ class Complete18BorderCorpusHostTest {
                 }
             }
             assertEquals(18,physical.size);assertEquals(20,profiles.size)
-            assertEquals(FilmProfile.entries.map{it.id}.toSet()-setOf("kodak_doublex","kodak_trix"),profiles.keys)
-            assertEquals(FilmStockArtwork.physicalStockByProfile.filterKeys{it !in setOf("kodak_doublex","kodak_trix","kodak_2302")},profiles)
+            assertEquals(CandidateBorderDefinitions.profiles.keys,profiles.keys)
+            assertEquals(FilmStockArtwork.physicalStockByProfile.filterKeys{it in CandidateBorderDefinitions.profiles},profiles)
             val aliases=manifest.getJSONObject("profile_aliases")
             assertEquals("kodak_portra_800",aliases.getString("kodak_portra_800_push1"));assertEquals("kodak_portra_800",aliases.getString("kodak_portra_800_push2"))
             assertFalse(dev.filmroom.model.EditorState().filmBorder) // User-facing default stays OFF even in authorized candidate registry.

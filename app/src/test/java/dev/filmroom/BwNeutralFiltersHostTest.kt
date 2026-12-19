@@ -20,16 +20,17 @@ class BwNeutralFiltersHostTest {
         val rows=(0 until catalog.length()).map{catalog.getJSONObject(it)}
         val films=rows.filter{it.getString("kind") in listOf("negative","reversal")}.map{it.getString("id")}
         val papers=rows.filter{it.getString("kind") in listOf("paper","cine_print")}.map{it.getString("id")}
-        assertEquals(27,films.size);assertEquals(10,papers.size)
+        assertEquals(123,films.size);assertEquals(10,papers.size)
+        val imported=dev.filmroom.model.FilmProfileCapabilities.importedFilms
         var added=0
-        for(film in films)for(paper in papers)for(light in listOf("TH-KG3","D65","D55","A")){
+        for(film in films)for(paper in papers)for(light in listOf("TH-KG3","D65","D55","D50")){
             val state=EditorState(filmStock=film,paperStock=paper,printIlluminant=light)
-            if(state.isMonochromeFilm || state.isMonochromePrint){
+            if(state.isMonochromeFilm || state.isMonochromePrint || film in imported){
                 val present=db.optJSONObject(paper)?.optJSONObject(light)?.has(film)==true
                 assertEquals("$film/$paper/$light",present,BwNeutralFilterEntries.contains(film,paper,light))
                 assertEquals(present,state.neutralDatabaseSupported)
                 assertEquals(present,state.effectiveNeutralFiltersFromDatabase)
-                if(present)added++
+                if(present && film !in imported)added++
             }
         }
         assertEquals(43,added)

@@ -1,5 +1,5 @@
 //! Catalog, reversal/direct route, output-space and global glare regression.
-use film_engine::{profile_catalog, streamed};
+use film_engine::{mobile, profile_catalog, streamed};
 use spektrafilm_core::{params::RuntimeParams, pipeline::Pipeline, profile::load_profile_by_name};
 use spektrafilm_gpu::cpu_backend::CpuBackend;
 use spektrafilm_math::{image::ImageBuf, precision::from_f64};
@@ -96,10 +96,14 @@ fn compare(film: &str, paper: &str, p: RuntimeParams, w: u32, h: u32, tolerance:
         .collect();
     let mut max = 0.0f64;
     for (&a, &b) in actual.iter().zip(&expected.data) {
-        assert!(a.is_finite() && b.is_finite());
+        assert!(a.is_finite() && b.is_finite(), "{film}/{paper} non-finite output");
         max = max.max((a as f64 - b as f32 as f64).abs());
     }
     assert_eq!(actual.len(), x.len());
+    let (lo, hi) = actual.chunks_exact(3)
+        .map(|rgb| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+    assert!(hi - lo > 0.01, "{film}/{paper} flat output: {lo}..{hi}");
     assert!(!scratch.exists());
     assert!(max <= tolerance, "{film}/{paper} max abs {max}");
 }
@@ -114,6 +118,35 @@ fn all_shooting_profiles_match_whole_route() {
         p.io.scan_film = s.default_route == "direct";
         compare(&s.id, &s.default_paper, p, w, h, 1e-6);
     }
+}
+#[test]
+fn default_mobile_preview_accepts_every_shooting_profile() {
+    let (w, h) = (24, 18);
+    let input = source(w, h);
+    let handle = mobile::create(data().to_str().unwrap()).unwrap();
+    let engine = mobile::get(handle).unwrap();
+    for s in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&s.id.as_str()) {
+            continue;
+        }
+        let request = serde_json::json!({
+            "filmStock": s.id,
+            "paperStock": s.default_paper,
+            "outputRoute": s.default_route,
+            "useGpu": false
+        });
+        let params = mobile::MobileParams::parse(&request.to_string())
+            .unwrap_or_else(|e| panic!("{} invalid: {e:?}", s.id));
+        let rendered = mobile::render(&engine, 0, &input, w, h, &params)
+            .unwrap_or_else(|e| panic!("{} failed: {e:?}", s.id));
+        assert_eq!(rendered.pixels.len(), input.len(), "{}", s.id);
+        assert!(rendered.pixels.iter().all(|x| x.is_finite()), "{}", s.id);
+        let (lo, hi) = rendered.pixels.chunks_exact(3)
+            .map(|rgb| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+        assert!(hi - lo > 0.01, "{} flat preview: {lo}..{hi}", s.id);
+    }
+    mobile::destroy(handle);
 }
 #[test]
 fn all_print_profiles_match_whole() {

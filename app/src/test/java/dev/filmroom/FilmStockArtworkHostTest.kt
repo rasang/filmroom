@@ -73,12 +73,20 @@ class FilmStockArtworkHostTest {
         val context=RuntimeEnvironment.getApplication()
         val profiles=JSONObject(context.assets.open("engine-data/profile_catalog.json").bufferedReader().use{it.readText()}).getJSONArray("profiles")
         val ids=(0 until profiles.length()).map{profiles.getJSONObject(it)}.filter{it.getString("kind") in listOf("negative","reversal")}.map{it.getString("id")}.toSet()
-        assertEquals(27,ids.size);assertEquals(ids,FilmStockArtwork.physicalStockByProfile.keys)
+        val imported=dev.filmroom.model.FilmProfileCapabilities.importedFilms
+        val illustrated=ids-imported
+        assertEquals(27,illustrated.size);assertEquals(illustrated,FilmStockArtwork.physicalStockByProfile.keys)
+        assertEquals(96,imported.size)
+        val fallback=FilmStockArtwork.drawable(context,"unknown_stock").javaClass
+        for(id in imported){
+            assertNull(id,FilmStockArtwork.assetPath(id))
+            assertEquals(id,fallback,FilmStockArtwork.drawable(context,id).javaClass)
+        }
         assertEquals(25,FilmStockArtwork.physicalStockByProfile.values.toSet().size)
-        for(id in ids){
+        for(id in illustrated){
             val bitmap=context.assets.open(FilmStockArtwork.assetPath(id)!!).use{BitmapFactory.decodeStream(it)}
             assertNotNull(id,bitmap);assertEquals(240,bitmap.width);assertEquals(240,bitmap.height);assertTrue(bitmap.hasAlpha())
-            assertTrue(id,FilmStockArtwork.drawable(context,id) is BitmapDrawable)
+            assertNotEquals(id,fallback,FilmStockArtwork.drawable(context,id).javaClass)
         }
         assertEquals(FilmStockArtwork.assetPath("kodak_portra_800"),FilmStockArtwork.assetPath("kodak_portra_800_push1"))
         assertEquals(FilmStockArtwork.assetPath("kodak_portra_800"),FilmStockArtwork.assetPath("kodak_portra_800_push2"))
@@ -119,7 +127,7 @@ class FilmStockArtworkHostTest {
                 strip().isSmoothScrollingEnabled=false
                 strip().scrollTo(strip().getChildAt(0).width,0)
                 val cards=strip().getChildAt(0) as ViewGroup
-                assertEquals(28,cards.childCount)
+                assertEquals(124,cards.childCount)
                 val last=cards.getChildAt(cards.childCount-1) as Button
                 val x=strip().scrollX;val initialWidth=strip().width;val initialContent=cards.width;assertTrue(x>0);last.performClick();shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(400));layout(content,content.width,content.height)
                 // Expanded dialog can relayout its scroll gutters after text reflow. Normal
