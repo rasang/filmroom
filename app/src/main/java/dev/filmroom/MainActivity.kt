@@ -135,6 +135,9 @@ class MainActivity:ComponentActivity() {
     private var filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.Category.ALL
     private var filmFilterBrand:String?=null
     private var filmFilterScrollX=0
+    private lateinit var editorHost:FrameLayout
+    private var filmPicker:dev.filmroom.ui.FilmPickerOverlay?=null
+    private var restoringFilmPicker=false
     private var group="film";private var selected="brightness";private var dragging=false
     private val landscapeEditor get()=dev.filmroom.ui.EditorLayoutPolicy.usesTwoPanes(resources.configuration.screenWidthDp,resources.configuration.screenHeightDp,isInMultiWindowMode)
     private var renderedTwoPane=false
@@ -190,6 +193,7 @@ class MainActivity:ComponentActivity() {
         filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.restoreCategory(savedInstanceState?.getString("filmFilterCategory"))
         filmFilterBrand=dev.filmroom.ui.FilmCatalogFilter.restoreBrand(savedInstanceState?.getString("filmFilterBrand"))
         filmFilterScrollX=savedInstanceState?.getInt("filmFilterScrollX") ?: 0
+        restoringFilmPicker=savedInstanceState?.getBoolean("filmPickerOpen") ?: false
         pendingSavedPreset=savedInstanceState?.getBundle("savedPresetDialog")
         pendingImprintDraft=savedInstanceState?.getBundle("imprintDraft");pendingImprintSource=savedInstanceState?.getString("imprintSource")
         restoredViewer=savedInstanceState?.getFloatArray("viewerNormalized");restoredZoom=savedInstanceState?.getFloatArray("zoom");restoredSource=savedInstanceState?.getString("zoomSource")
@@ -208,6 +212,7 @@ class MainActivity:ComponentActivity() {
         }
         onBackPressedDispatcher.addCallback(this,object:OnBackPressedCallback(true){override fun handleOnBackPressed(){
             if(!model.state.value.startupReady){isEnabled=false;onBackPressedDispatcher.onBackPressed();return}
+            filmPicker?.let{it.dismiss();return}
             if(model.state.value.compositionEditing){photo.discardCompositionGesture();model.cancelComposition();return}
             if(model.state.value.busy!=null) AlertDialog.Builder(this@MainActivity).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_dde174726d3f)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_aa7d5766b326)).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7084fcb218d)){_,_->model.cancel()}.setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b),null).showReadable()
             else { isEnabled=false;onBackPressedDispatcher.onBackPressed() }
@@ -232,7 +237,7 @@ class MainActivity:ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)}
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
     override fun onPause(){if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
-    override fun onDestroy(){stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
+    override fun onDestroy(){val picker=filmPicker;filmPicker=null;picker?.dismiss(false);stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
     override fun onStop(){
         if(::photo.isInitialized)photo.setForeground(false)
         if(::histogram.isInitialized)histogram.setForeground(false)
@@ -252,6 +257,7 @@ class MainActivity:ComponentActivity() {
         savePausedMotionViewport(outState)
         outState.putString("homeMotionKind",homeMotionKind?.name);outState.putString("homeMotionAutoSource",homeMotionAutoSource)
         outState.putString("filmFilterCategory",filmFilterCategory.name);outState.putString("filmFilterBrand",filmFilterBrand);outState.putInt("filmFilterScrollX",filmFilterScrollX)
+        outState.putBoolean("filmPickerOpen",filmPicker?.isExpanded==true || restoringFilmPicker)
         (savedPresetDialogs.capture() ?: pendingSavedPreset)?.let{outState.putBundle("savedPresetDialog",it)}
         imprintDialog?.takeIf{it.isShowing}?.let{outState.putBundle("imprintDraft",dev.filmroom.imprint.ImprintDialog.capture(it));outState.putString("imprintSource",imprintDialogSource)}
         exportBackgroundGuidance.save(outState)
@@ -287,7 +293,8 @@ class MainActivity:ComponentActivity() {
     private fun buildScreen(){
         root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(FilmroomPalette.background)}
         dev.filmroom.ui.EditorSystemBars.attach(this,root)
-        setContentView(root)
+        editorHost=FrameLayout(this).apply{addView(root,FrameLayout.LayoutParams(-1,-1))}
+        setContentView(editorHost)
         // Keep seven semantic touch targets; use compact visual glyphs and spend spare
         // space at group boundaries, rather than squeezing seven painted tiles together.
         fun toolbarGlyph(view:Button,label:String,icon:Int) {
@@ -712,6 +719,12 @@ class MainActivity:ComponentActivity() {
         }
     }
     private fun bind(s:EditorUiState){
+        if(s.compositionEditing || s.exporting || s.photo==null)filmPicker?.dismiss(false)
+        else filmPicker?.sync()
+        if(restoringFilmPicker && s.editable && !s.compositionEditing && !s.exporting){
+            restoringFilmPicker=false
+            editorHost.post{openFilmPicker(null)}
+        }
         if(homeMotionInputKey!=s.photo?.cacheKey){homeMotionInputOwner?.close();homeMotionInputOwner=null;homeMotionInputKey=null}
         if(homeMotion!=null && (homeMotionPhotoKey!=s.photo?.cacheKey || s.compositionEditing || s.exporting))stopHomeMotion()
         // Compare brings the original in front of the retained Live stage. Never destroy/rebuild
@@ -1360,63 +1373,139 @@ class MainActivity:ComponentActivity() {
         })
         view.requestLayout()
     }
+    private fun filteredFilms()=films.filter{
+        dev.filmroom.ui.FilmCatalogFilter.matches(it.id,it.kind,filmFilterCategory,filmFilterBrand)
+    }
+
+    private fun filmFilterStrip(changed:()->Unit):HorizontalScrollView {
+        val language=dev.filmroom.i18n.L10n.language(this)
+        fun label(key:String)=dev.filmroom.ui.FilmCatalogFilter.label(key,language)
+        val restoreTagsX=filmFilterScrollX
+        val tags=row()
+        val tagScroll=HorizontalScrollView(this).apply{
+            tag="film-filter-scroll";isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false
+            addView(tags)
+            setOnScrollChangeListener{_,x,_,_,_->filmFilterScrollX=x}
+            post{scrollTo(restoreTagsX,0)}
+        }
+        fun addTag(key:String,title:String,chosen:Boolean,action:Button.()->Unit):Button {
+            val chip=button(title,action=action).apply{
+                tag="film-filter:$key";isSelected=chosen;textSize=12f
+                minHeight=dp(40);minimumHeight=dp(40);setPadding(dp(12),0,dp(12),0)
+                maxLines=1;setTextColor(if(chosen)FilmroomPalette.onAccent else ink)
+                background=shape(if(chosen)accent else raised)
+            }
+            tags.addView(chip,LinearLayout.LayoutParams(-2,dp(40)).apply{marginEnd=dp(6)})
+            return chip
+        }
+        val categories=dev.filmroom.ui.FilmCatalogFilter.Category.values()
+        for(category in categories.filter{it!=dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE}) {
+            addTag(category.name,label(category.name),filmFilterCategory==category && (category!=dev.filmroom.ui.FilmCatalogFilter.Category.ALL || filmFilterBrand==null)){
+                if(!isSelected)haptic()
+                filmFilterCategory=category
+                if(category==dev.filmroom.ui.FilmCatalogFilter.Category.ALL)filmFilterBrand=null
+                changed()
+            }
+        }
+        lateinit var brandButton:Button
+        brandButton=addTag("brand",label(filmFilterBrand ?: "brand")+" ▾",filmFilterBrand!=null){
+            haptic()
+            android.widget.PopupMenu(this@MainActivity,brandButton).apply{
+                val available=dev.filmroom.ui.FilmCatalogFilter.brands.filter{brand->films.any{dev.filmroom.ui.FilmCatalogFilter.brand(it.id)==brand}}
+                menu.add(0,0,0,label("allBrands")).apply{isCheckable=true;isChecked=filmFilterBrand==null}
+                available.forEachIndexed{index,brand->menu.add(0,index+1,index+1,label(brand)).apply{isCheckable=true;isChecked=filmFilterBrand==brand}}
+                menu.setGroupCheckable(0,true,true)
+                setOnMenuItemClickListener{item->
+                    val brand=available.getOrNull(item.itemId-1)
+                    if(brand!=filmFilterBrand)brandButton.haptic()
+                    filmFilterBrand=brand;changed();true
+                }
+                show()
+            }
+        }
+        addTag("MOVIE",label("MOVIE"),filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE){
+            if(!isSelected)haptic()
+            filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE;changed()
+        }
+        return tagScroll
+    }
+
+    private fun selectFilmStock(film:Stock,source:View?=null){
+        if(!model.state.value.editable)return
+        finishCompositionForParameterEdit()
+        val current=model.state.value.parameters
+        if(current.filmStock==film.id)return
+        source?.haptic()
+        val old=films.firstOrNull{it.id==current.filmStock}
+        model.parameters(current.selectFilm(film.id,film.paper,film.route,old?.paper))
+    }
+
+    private fun canOpenFilmPicker()=::editorHost.isInitialized && model.state.value.editable &&
+        !model.state.value.compositionEditing && !model.state.value.exporting
+
+    private fun filmPickerOrigin(anchor:View?):Float {
+        if(anchor==null || !anchor.isAttachedToWindow)return editorHost.height*.68f
+        val loc=IntArray(2);val hostLoc=IntArray(2)
+        anchor.getLocationInWindow(loc);editorHost.getLocationInWindow(hostLoc)
+        return (loc[1]-hostLoc[1]).toFloat().coerceIn(0f,editorHost.height.toFloat())
+    }
+
+    private fun buildFilmPicker():dev.filmroom.ui.FilmPickerOverlay? {
+        if(!canOpenFilmPicker())return null
+        filmPicker?.let{return it}
+        homeMotion?.showCover()
+        lateinit var picker:dev.filmroom.ui.FilmPickerOverlay
+        picker=dev.filmroom.ui.FilmPickerOverlay(this,root,
+            choices={filteredFilms().map{dev.filmroom.ui.FilmPickerChoice(it.id,it.name)}},
+            current={model.state.value.parameters.filmStock},
+            editable={model.state.value.editable},
+            filterBar={changed->filmFilterStrip(changed)},
+            choose={id->films.firstOrNull{it.id==id}?.let{selectFilmStock(it)}},
+            dismissed={
+                if(filmPicker===picker){
+                    filmPicker=null
+                    if(!isDestroyed && !isFinishing){
+                        buildTools()
+                        root.findViewWithTag<View>("film-stock-expand")?.let{
+                            if(!it.isInTouchMode)it.requestFocus()
+                            it.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+                        }
+                    }
+                }
+            }
+        )
+        filmPicker=picker
+        editorHost.addView(picker,FrameLayout.LayoutParams(-1,-1))
+        return picker
+    }
+
+    private fun openFilmPicker(anchor:View?){buildFilmPicker()?.expand(filmPickerOrigin(anchor))}
+
     private fun stockChoices(p:EditorState,s:EditorUiState,target:LinearLayout=tools){
             // Keep the existing tool tabs intact; only compact the stock cards to make room for filters.
-            val selector=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="film-selector"}
+            val selector=dev.filmroom.ui.FilmPickerDragLayout(this).apply{
+                orientation=LinearLayout.VERTICAL;tag="film-selector"
+                allowed={canOpenFilmPicker()}
+                progress={distance->buildFilmPicker()?.preview(filmPickerOrigin(this),distance)}
+                finish={open->if(open)openFilmPicker(this) else filmPicker?.dismiss()}
+            }
             target.addView(selector,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
             fun drawSelector(){
                 forgetSectionStrips(selector);selector.removeAllViews()
-                val language=dev.filmroom.i18n.L10n.language(this)
-                fun label(key:String)=dev.filmroom.ui.FilmCatalogFilter.label(key,language)
-                val restoreTagsX=filmFilterScrollX
-                val tags=row()
-                val tagScroll=HorizontalScrollView(this).apply{
-                    tag="film-filter-scroll";isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false
-                    addView(tags)
-                    setOnScrollChangeListener{_,x,_,_,_->filmFilterScrollX=x}
-                    post{scrollTo(restoreTagsX,0)}
-                }
-                fun addTag(key:String,title:String,chosen:Boolean,action:Button.()->Unit):Button {
-                    val chip=button(title,action=action).apply{
-                        tag="film-filter:$key";isSelected=chosen;textSize=12f
-                        minHeight=dp(40);minimumHeight=dp(40);setPadding(dp(12),0,dp(12),0)
-                        maxLines=1;setTextColor(if(chosen)FilmroomPalette.onAccent else ink)
-                        background=shape(if(chosen)accent else raised)
-                    }
-                    tags.addView(chip,LinearLayout.LayoutParams(-2,dp(40)).apply{marginEnd=dp(6)})
-                    return chip
-                }
-                val categories=dev.filmroom.ui.FilmCatalogFilter.Category.values()
-                for(category in categories.filter{it!=dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE}) {
-                    addTag(category.name,label(category.name),filmFilterCategory==category && (category!=dev.filmroom.ui.FilmCatalogFilter.Category.ALL || filmFilterBrand==null)){
-                        if(!isSelected)haptic()
-                        filmFilterCategory=category
-                        if(category==dev.filmroom.ui.FilmCatalogFilter.Category.ALL)filmFilterBrand=null
-                        drawSelector()
-                    }
-                }
-                lateinit var brandButton:Button
-                brandButton=addTag("brand",label(filmFilterBrand ?: "brand")+" ▾",filmFilterBrand!=null){
-                    haptic()
-                    android.widget.PopupMenu(this@MainActivity,brandButton).apply{
-                        val available=dev.filmroom.ui.FilmCatalogFilter.brands.filter{brand->films.any{dev.filmroom.ui.FilmCatalogFilter.brand(it.id)==brand}}
-                        menu.add(0,0,0,label("allBrands")).apply{isCheckable=true;isChecked=filmFilterBrand==null}
-                        available.forEachIndexed{index,brand->menu.add(0,index+1,index+1,label(brand)).apply{isCheckable=true;isChecked=filmFilterBrand==brand}}
-                        menu.setGroupCheckable(0,true,true)
-                        setOnMenuItemClickListener{item->
-                            val brand=available.getOrNull(item.itemId-1)
-                            if(brand!=filmFilterBrand)brandButton.haptic()
-                            filmFilterBrand=brand;drawSelector();true
-                        }
-                        show()
-                    }
-                }
-                addTag("MOVIE",label("MOVIE"),filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE){
-                    if(!isSelected)haptic()
-                    filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE;drawSelector()
-                }
-                selector.addView(tagScroll,LinearLayout.LayoutParams(-1,dp(44)))
-                val shown=films.filter{dev.filmroom.ui.FilmCatalogFilter.matches(it.id,it.kind,filmFilterCategory,filmFilterBrand)}
+                val filterRow=row()
+                filterRow.addView(filmFilterStrip{drawSelector()},LinearLayout.LayoutParams(0,dp(48),1f))
+                filterRow.addView(ImageButton(this).apply{
+                    tag="film-stock-expand"
+                    contentDescription=getString(R.string.film_picker_expand)
+                    setImageResource(R.drawable.ic_film_picker_expand)
+                    imageTintList=ColorStateList.valueOf(ink)
+                    background=shape(raised);scaleType=ImageView.ScaleType.CENTER
+                    setOnClickListener{if(canOpenFilmPicker()){haptic();openFilmPicker(selector)}}
+                    isEnabled=s.editable
+                },LinearLayout.LayoutParams(dp(48),dp(48)).apply{marginStart=dp(3)})
+                selector.addView(filterRow,LinearLayout.LayoutParams(-1,dp(48)))
+                fun label(key:String)=dev.filmroom.ui.FilmCatalogFilter.label(key,dev.filmroom.i18n.L10n.language(this))
+                val shown=filteredFilms()
                 val cardWidth=dp(112)
                 val labelLines=films.maxOf { dev.filmroom.ui.FilmStockArtwork.cardLabel(it.id,it.name).lines().size }
                 val carousel=dev.filmroom.ui.FilmStockScrollView(this,cardWidth,56).apply{isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false}
@@ -1425,13 +1514,7 @@ class MainActivity:ComponentActivity() {
                 for(film in films){
                     val chosen=p.filmStock==film.id
                     val stock=button(dev.filmroom.ui.FilmStockArtwork.cardLabel(film.id,film.name)){
-                        finishCompositionForParameterEdit()
-                        val current=model.state.value.parameters
-                        if(model.state.value.editable && current.filmStock!=film.id){
-                            haptic()
-                            val old=films.firstOrNull{it.id==current.filmStock}
-                            model.parameters(current.selectFilm(film.id,film.paper,film.route,old?.paper))
-                        }
+                        selectFilmStock(film,this)
                     }.apply{
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL

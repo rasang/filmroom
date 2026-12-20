@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_picker_title">Film stocks</string>
+    <string name="film_picker_count">%1$d stocks</string>
+    <string name="film_picker_expand">Expand film stocks</string>
+    <string name="film_picker_close">Collapse film stocks</string>
+    <string name="film_picker_top">Back to top</string>
+    <string name="film_picker_pull_hint">Pull down at the top to collapse</string>
+    <string name="film_picker_release_to_close">Release to collapse</string>
+</resources>

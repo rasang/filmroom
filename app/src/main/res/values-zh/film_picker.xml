@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_picker_title">胶卷</string>
+    <string name="film_picker_count">%1$d 款</string>
+    <string name="film_picker_expand">展开胶卷</string>
+    <string name="film_picker_close">收起胶卷</string>
+    <string name="film_picker_top">回顶部</string>
+    <string name="film_picker_pull_hint">在顶部继续下滑收起</string>
+    <string name="film_picker_release_to_close">松开收起</string>
+</resources>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_picker_title">フィルム</string>
+    <string name="film_picker_count">%1$d 種類</string>
+    <string name="film_picker_expand">フィルムを展開</string>
+    <string name="film_picker_close">フィルムを閉じる</string>
+    <string name="film_picker_top">先頭に戻る</string>
+    <string name="film_picker_pull_hint">先頭でさらに下に引くと閉じます</string>
+    <string name="film_picker_release_to_close">離すと閉じます</string>
+</resources>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_picker_title">필름</string>
+    <string name="film_picker_count">%1$d종</string>
+    <string name="film_picker_expand">필름 펼치기</string>
+    <string name="film_picker_close">필름 접기</string>
+    <string name="film_picker_top">맨 위로</string>
+    <string name="film_picker_pull_hint">맨 위에서 아래로 더 당기면 접힙니다</string>
+    <string name="film_picker_release_to_close">놓으면 접힙니다</string>
+</resources>
