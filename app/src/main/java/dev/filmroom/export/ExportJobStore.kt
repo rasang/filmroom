@@ -77,6 +77,13 @@ data class ExportJob(
         require(livePublishedNames.isEmpty() || livePublishedNames.size == livePublishedUris.size)
         require(livePublishedNames.all { it.isNotBlank() && it.length <= 255 && !it.contains('/') && !it.contains('\\') })
         require(!parameters.imprint.enabled || border!=null || crop!=null){"Imprint requires frozen output geometry"}
+        val independent=parameters.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template
+        if(independent!=null){
+            require(crop==null)
+            require(border==BorderSnapshot.independent(independent,width,height,sourceWidth,sourceHeight,
+                parameters.crop.transform)) { "Queued independent border differs from frozen parameters" }
+        } else {
+        require(border?.independentSelection==null)
         val frozen2302=border?.let{dev.filmroom.border.BorderCatalog.isFrozen2302Frame(it,parameters.filmStock,parameters.paperStock,parameters.outputRoute)}==true
         require(crop==null || (border==null && !parameters.filmBorder && crop.sourceWidth==width && crop.sourceHeight==height &&
             crop.canonicalWidth==sourceWidth && crop.canonicalHeight==sourceHeight && crop.settings==parameters.crop)) { dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_101df955ba5b) }
@@ -90,6 +97,7 @@ data class ExportJob(
             require(it==dev.filmroom.border.FrameAppearanceContext.forProfile(border.stock,parameters.outputRoute,parameters.negativeWhiteHoles)) { "Queued frame appearance differs from frozen parameters" }
         }
         require(!parameters.filmBorder || border!=null) { dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_02d5c30befc6) }
+        }
     }
     val canRetry get()=!archivedHistory && inputReady && failure!=ExportJobFailure.RECOVERY_INVALID
     val terminal get()=state in setOf(ExportJobState.COMPLETED,ExportJobState.CANCELLED)
@@ -288,8 +296,8 @@ class ExportJobStore(val root:File) {
             put("liveEffect",j.liveEffect);if(j.livePublishedUris.isNotEmpty())put("livePublishedUris",org.json.JSONArray(j.livePublishedUris));if(j.livePublishedNames.isNotEmpty())put("livePublishedNames",org.json.JSONArray(j.livePublishedNames))
             if (j.liveExportQuality != EffectExportQuality.ORIGINAL) put("liveExportQuality", j.liveExportQuality.name)
             j.liveOutputSize?.let { put("liveOutputSize", JSONObject().put("width", it.width).put("height", it.height)) }
-            val geometrySchema=if(j.parameters.imprint.enabled)7 else if(j.border?.geometryVersion==5)6 else if(j.border?.appearance!=null)5 else if(j.crop!=null || j.border?.geometryVersion==3)4 else when(j.border?.geometryVersion){null->1;1->2;else->3}
-            put("completionViewed",j.completionViewed);put("version",if(j.liveEffect!=null)8 else geometrySchema);if(j.liveEffect!=null)put("geometrySchema",geometrySchema);put("id",j.id);put("createdAt",j.createdAt);put("parameters",j.parameters.json("export"));put("width",j.width);put("height",j.height)
+            val geometrySchema=if(j.border?.independentSelection!=null)9 else if(j.parameters.imprint.enabled)7 else if(j.border?.geometryVersion==5)6 else if(j.border?.appearance!=null)5 else if(j.crop!=null || j.border?.geometryVersion==3)4 else when(j.border?.geometryVersion){null->1;1->2;else->3}
+            put("completionViewed",j.completionViewed);put("version",if(j.liveEffect!=null && geometrySchema!=9)8 else geometrySchema);if(j.liveEffect!=null && geometrySchema!=9)put("geometrySchema",geometrySchema);put("id",j.id);put("createdAt",j.createdAt);put("parameters",j.parameters.json("export"));put("width",j.width);put("height",j.height)
             put("format",j.format.name);put("quality",j.quality);put("state",j.state.name);put("stage",j.progress.stage);put("done",j.progress.done);put("total",j.progress.total);put("measuredProgress",j.progress.measured);put("gpuProgress",j.progress.gpu?.toJson());put("visualProgress",j.progress.visual?.let{JSONObject().put("stage",it.stage).put("percent",it.percent)})
             put("mediaUri",j.mediaUri);put("message",j.message);put("messageUi",j.messageUi?.toJson());put("inputReady",j.inputReady);put("inputKind",j.inputKind);put("sourceWidth",j.sourceWidth);put("sourceHeight",j.sourceHeight);put("maxEdge",j.maxEdge);put("requestGeneration",j.requestGeneration);put("failure",j.failure.name)
         }.toString()
@@ -301,18 +309,21 @@ class ExportJobStore(val root:File) {
         }
         private fun decode(text:String)=JSONObject(text).let { j ->
             val storedVersion=j.getInt("version")
-            require(storedVersion in 1..8)
+            require(storedVersion in 1..9)
             val version=if(storedVersion==8)j.getInt("geometrySchema")else storedVersion
-            require(version in 1..7)
+            require(version in 1..7 || version==9 && storedVersion==9)
             val liveEffect=j.optString("liveEffect").takeIf{it.isNotEmpty()}
-            require((storedVersion==8)==(liveEffect!=null))
+            if(storedVersion!=9)require((storedVersion==8)==(liveEffect!=null))
             // A legacy app must reject framed jobs rather than silently export without their border.
             val border=j.optString("border").takeIf{it.isNotEmpty()}?.let(BorderSnapshot::fromJson)
             val crop=j.optString("crop").takeIf{it.isNotEmpty()}?.let(CropSnapshot::fromJson)
             require(version>=5 || border?.appearance==null)
             val parameters=EditorState.fromJson(j.getString("parameters"))
-            require((version==7)==parameters.imprint.enabled){"Imprint queue version mismatch"}
-            if(version==7){
+            if(version!=9)require((version==7)==parameters.imprint.enabled){"Imprint queue version mismatch"}
+            require((version==9)==(border?.independentSelection!=null))
+            if(version==9){
+                require(border?.geometryVersion==6 && crop==null && !j.has("geometrySchema"))
+            }else if(version==7){
                 require((border!=null) xor (crop!=null))
             }else if(version==6){
                 require(border?.appearance!=null && border.geometryVersion==5 && border.mediumFormat!=null && crop==null)

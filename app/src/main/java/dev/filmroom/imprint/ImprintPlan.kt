@@ -29,7 +29,29 @@ class ImprintPlan private constructor(
         private const val CAPTURE_DATA_GLOW=1.0
         fun exposureSupported(border:BorderSnapshot?)=border!=null &&
             (border.geometryVersion in 2..3 || (border.geometryVersion==4 && border.stock=="kodak_doublex") ||
-             (border.geometryVersion==5 && MediumImprintMarks.layout(border)!=null))
+             (border.geometryVersion==5 && MediumImprintMarks.layout(border)!=null) ||
+             (border.independentSelection?.let{!it.style.isMedium || it.mediumFormat==MediumFormat.MF67}==true))
+        private fun independentLowerRail(s:BorderSnapshot):MediumImprintMarks.Layout? {
+            val x=s.independentSelection ?: return null
+            if(x.mediumFormat!=MediumFormat.MF67)return null
+            // Use a measured blank interval in each actual reviewed crop. No relocation
+            // of factory marks on the independent artwork, including custom mark bounds.
+            val (l,r)=when(x.style){
+                IndependentBorderTemplate.SPLIT_MARKS_120->41.2 to 72.0
+                IndependentBorderTemplate.SINGLE_RAIL_120->3.0 to 73.0
+                IndependentBorderTemplate.DOUBLE_RAIL_120->30.6 to 60.1
+                IndependentBorderTemplate.REVERSE_PLATE_120->38.6 to 73.0
+                else->return null
+            }
+            return MediumImprintMarks.Layout(s.assetVersion,76.0,0,720,10,l,r,emptyList(),true)
+        }
+        private fun independent135Gap(s: BorderSnapshot?):Double? = when(s?.independentSelection?.style){
+            IndependentBorderTemplate.COLOR_LINES_135->757/40.0
+            IndependentBorderTemplate.SIMPLE_135->745/40.0
+            IndependentBorderTemplate.BARCODE_135,IndependentBorderTemplate.SOLID_SQUARES_135,
+            IndependentBorderTemplate.OUTLINE_ARROW_135,IndependentBorderTemplate.REVERSE_PLATE_135->19.0
+            else->null
+        }
         private fun advance(text:String,style:String)=text.sumOf{ImprintGlyphs.glyph(it,style).advance}
         private fun dimensions(text:String,style:String,h:Double):Pair<Int,Int> {
             val p=ceil(h*.25+2).toInt()
@@ -52,15 +74,18 @@ class ImprintPlan private constructor(
             if(!settings.enabled)return ImprintPlan(width,height,emptyList())
             val content=ImprintContent.from(metadata,settings);val stamps=mutableListOf<Stamp>();var omitted=0
             val tone=if(border?.appearance?.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)ImprintTone.DARK
-                else if(border?.stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms || border?.stock=="kodak_2302")ImprintTone.MONOCHROME else ImprintTone.WARM
-            val medium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
+                else if(border?.stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms || border?.stock=="kodak_2302" || border?.independentSelection?.style==IndependentBorderTemplate.SIMPLE_135)ImprintTone.MONOCHROME else ImprintTone.WARM
+            val legacyMedium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
+            val medium=legacyMedium ?: border?.let{independentLowerRail(it)}
+            val frame120=border?.mediumLayout
+            val templateGap=independent135Gap(border)
             val reviewed135=border?.let{Reviewed135ImprintGeometry.layout(it)}
             val bw=border?.takeIf{it.geometryVersion==4}?.layout
             val unit=if(bw!=null)40.0 else 1.0
             val ppm=border?.pixelsPerMm ?: 1.0
             val rotated=border?.mediumLayout?.rotated ?: (border?.portrait ?: false)
-            val nativeWidth=when {medium!=null->medium.widthMm;bw!=null->bw.width;border!=null->38.0;else->width.toDouble()}
-            val nativeHeight=when {border?.geometryVersion==5->61.0;bw!=null->bw.height;border!=null->35.0;else->height.toDouble()}
+            val nativeWidth=when {medium!=null->medium.widthMm;frame120!=null->frame120.format.longitudinalMm+6.0;bw!=null->bw.width;border!=null->38.0;else->width.toDouble()}
+            val nativeHeight=when {frame120!=null->61.0;bw!=null->bw.height;border!=null->35.0;else->height.toDouble()}
             fun add(r:ImprintRaster,bodyX:Double,bodyY:Double,reviewedGapCenter:Double?=null):Boolean {
                 val left=(bodyX*ppm-r.coreLeft).roundToInt();val top=(bodyY*ppm-r.coreTop).roundToInt()
                 val stamp=if(rotated){val rr=r.rotatedClockwise();Stamp(rr,((border?.frameOriginX ?: 0.0)+nativeHeight*ppm-top-r.height).roundToInt(),((border?.frameOriginY ?: 0.0)+left).roundToInt())}
@@ -78,19 +103,19 @@ class ImprintPlan private constructor(
                 stamps+=aligned;return true
             }
             if(settings.datePlacement=="photo" || medium==null)content.date?.let { text ->
-                val ax=when {border?.geometryVersion==5->3.0;bw!=null->bw.left;border!=null->1.0;else->0.0}
-                val ay=when {border?.geometryVersion==5->2.5;bw!=null->bw.top;border!=null->5.5;else->0.0}
-                val aw=when {border?.geometryVersion==5->border.mediumFormat!!.longitudinalMm;bw!=null->bw.apertureWidth;border!=null->36.0;else->width.toDouble()}
-                val ah=when {border?.geometryVersion==5->56.0;bw!=null->bw.apertureHeight;border!=null->24.0;else->height.toDouble()}
+                val ax=when {frame120!=null->3.0;bw!=null->bw.left;border!=null->1.0;else->0.0}
+                val ay=when {frame120!=null->2.5;bw!=null->bw.top;border!=null->5.5;else->0.0}
+                val aw=when {frame120!=null->frame120.format.longitudinalMm;bw!=null->bw.apertureWidth;border!=null->36.0;else->width.toDouble()}
+                val ah=when {frame120!=null->56.0;bw!=null->bw.apertureHeight;border!=null->24.0;else->height.toDouble()}
                 val mx=if(border!=null)1.4*unit else min(aw,ah)*.045
                 val my=if(border!=null)1.25*unit else min(aw,ah)*.045
-                val desired=(if(border!=null)(if(border.geometryVersion==5).98 else .96)*unit*ppm else min(aw,ah)*.026)*settings.size
+                val desired=(if(border!=null)(if(frame120!=null).98 else .96)*unit*ppm else min(aw,ah)*.026)*settings.size
                 val r=fit(text,settings.effectiveDateStyle,desired,(aw-2*mx)*ppm,(ah-2*my)*ppm,settings.glow,tone,MAX_WORKING_BYTES-stamps.sumOf{it.raster.residentBytes},rotated)
                 if(r!=null){
                     // Newly reviewed layouts keep the whole padded mask on the photo,
                     // including the minimum pixel glow padding at small preview sizes.
                     // Existing reviewed layouts retain their exact placement arithmetic.
-                    val guardPhotoPadding=medium?.protectPhotoDate==true
+                    val guardPhotoPadding=medium?.protectPhotoDate==true || border?.independentSelection!=null
                     val leftMargin=if(guardPhotoPadding)max(mx,(r.coreLeft+1)/ppm)else mx
                     val rightMargin=if(guardPhotoPadding)max(mx,(r.width-r.coreLeft-r.coreWidth+1)/ppm)else mx
                     val topMargin=if(guardPhotoPadding)max(my,(r.coreTop+1)/ppm)else my
@@ -101,10 +126,10 @@ class ImprintPlan private constructor(
                 }else omitted++
             }
             val fields=if(settings.exposure && exposureSupported(border))content.fields else emptyList()
-            if(border!=null && border.geometryVersion!=5){
+            if(border!=null && frame120==null){
                 // Fit the whole set at one height. Per-field shrinking made ISO/aperture
                 // much smaller than the shutter and exposure compensation.
-                var h=(.60*unit*ppm).coerceIn(1.0,512.0)
+                var h=((if(border.independentSelection?.style==IndependentBorderTemplate.COLOR_LINES_135).44 else .60)*unit*ppm).coerceIn(1.0,512.0)
                 var commonHeight:Double?=null
                 repeat(64) {
                     if(commonHeight==null && fields.isNotEmpty()) {
@@ -122,12 +147,12 @@ class ImprintPlan private constructor(
                     // gap empty rather than moving lettering onto a perforation.
                     val half=fields.size/2
                     val offset=if(fields.size%2==1) index-half else if(index<half) index-half else index-half+1
-                    val center=((reviewed135?.centralGapMm ?: 19.0)+offset*(reviewed135?.pitchMm ?: 4.75))*unit
+                    val center=((templateGap ?: reviewed135?.centralGapMm ?: 19.0)+offset*(reviewed135?.pitchMm ?: 4.75))*unit
                     val r=ImprintRaster.create(field.text,"pentax_mzs",fh,CAPTURE_DATA_GLOW,tone)
-                    val base=if(border.stock in setOf("fujifilm_c200","fujifilm_xtra_400","fujifilm_pro_400h"))30.48 else 31.28
+                    val base=if(border.independentSelection?.style==IndependentBorderTemplate.COLOR_LINES_135)30.4 else if(border.stock in setOf("fujifilm_c200","fujifilm_xtra_400","fujifilm_pro_400h"))30.48 else 31.28
                     val x=center-r.coreWidth/ppm/2
                     val y=nativeHeight-base*unit-r.coreHeight/ppm
-                    if(!add(r,x,y,if(reviewed135!=null)center else null))omitted++
+                    if(!add(r,x,y,if(reviewed135!=null || templateGap!=null)center else null))omitted++
                 }
             }else if(medium!=null){
                 data class Piece(val text:String,val style:String,val date:Boolean=false)
@@ -155,7 +180,7 @@ class ImprintPlan private constructor(
                     val fh=fittedHeight
                     if(fh==null)omitted+=pieces.size else {
                         val total=pieces.sumOf{ceil(advance(it.text,it.style)*fh)}+gaps.sum()*ppm
-                        var x=(nativeWidth-total/ppm)/2
+                        var x=if(legacyMedium!=null)(nativeWidth-total/ppm)/2 else (medium.clearStartMm+medium.clearEndMm-total/ppm)/2
                         pieces.forEachIndexed { i,piece ->
                             // Create one raster at a time, so rotation cannot retain a second full set.
                             val r=ImprintRaster.create(piece.text,piece.style,fh,if(piece.date)settings.glow else CAPTURE_DATA_GLOW,tone)
@@ -166,7 +191,7 @@ class ImprintPlan private constructor(
                     }
                 }
             }
-            return ImprintPlan(width,height,stamps,medium!=null,omitted)
+            return ImprintPlan(width,height,stamps,legacyMedium!=null,omitted)
         }
     }
 }

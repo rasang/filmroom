@@ -17,34 +17,42 @@ data class BorderSnapshot(
     val mediumFormat:MediumFormat?=null,
     val mediumPortrait:Boolean=false,
     val stripCenterMm:Double?=null,
+    val independentSelection: IndependentBorderSelection.Template? = null,
 ) {
-    internal val mediumLayout=mediumFormat?.geometry(mediumPortrait)
+    internal val independentLayout = independentSelection?.let { IndependentBorderLayout.freeze(it, sourceWidth, sourceHeight) }
+    internal val mediumLayout=independentSelection?.let{it.mediumFormat?.geometry(it.portrait)} ?: mediumFormat?.geometry(mediumPortrait)
     internal val layout get()=if(geometryVersion==4)BwFrameGeometry.forFrozenAsset(stock,assetVersion) else null
-    val portrait get()=if(geometryVersion==5)mediumPortrait else if(geometryVersion==1)photoHeight>photoWidth else if(geometryVersion>=3)composition.targetAspect!!<1.0 else canonicalHeight>canonicalWidth
+    val portrait get()=if(independentSelection!=null)independentSelection.portrait else if(geometryVersion==5)mediumPortrait else if(geometryVersion==1)photoHeight>photoWidth else if(geometryVersion>=3)composition.targetAspect!!<1.0 else canonicalHeight>canonicalWidth
     /** Legacy integer margins; new rendering/UI uses apertureLeft/apertureTop instead. */
-    val left get()=if(geometryVersion==5)(mediumLayout!!.left*pixelsPerMm).roundToInt() else if(portrait)rail else end
-    val top get()=if(geometryVersion==5)(mediumLayout!!.top*pixelsPerMm).roundToInt() else if(portrait)end else rail
-    val pixelsPerMm get()=mediumLayout?.let{photoWidth/it.apertureWidth} ?: layout?.let{photoWidth/(if(portrait)it.apertureHeight else it.apertureWidth)} ?: (minOf(photoWidth,photoHeight)/24.0)
+    val left get()=if(independentLayout!=null)independentLayout.aperture.left else if(geometryVersion==5)(mediumLayout!!.left*pixelsPerMm).roundToInt() else if(portrait)rail else end
+    val top get()=if(independentLayout!=null)independentLayout.aperture.top else if(geometryVersion==5)(mediumLayout!!.top*pixelsPerMm).roundToInt() else if(portrait)end else rail
+    val pixelsPerMm get()=independentLayout?.pixelsPerMm ?: mediumLayout?.let{photoWidth/it.apertureWidth} ?: layout?.let{photoWidth/(if(portrait)it.apertureHeight else it.apertureWidth)} ?: (minOf(photoWidth,photoHeight)/24.0)
     val frameWidthMm get()=mediumLayout?.width ?: layout?.let{if(portrait)it.height else it.width} ?: (if(portrait)35.0 else 38.0)
     val frameHeightMm get()=mediumLayout?.height ?: layout?.let{if(portrait)it.width else it.height} ?: (if(portrait)38.0 else 35.0)
-    val outputWidth get()=if(geometryVersion==1)photoWidth+2*left else ceil(frameWidthMm*pixelsPerMm).toInt()
-    val outputHeight get()=if(geometryVersion==1)photoHeight+2*top else ceil(frameHeightMm*pixelsPerMm).toInt()
-    val frameOriginX get()=if(geometryVersion==1)0.0 else (outputWidth-frameWidthMm*pixelsPerMm)/2
-    val frameOriginY get()=if(geometryVersion==1)0.0 else (outputHeight-frameHeightMm*pixelsPerMm)/2
-    val apertureLeft get()=if(geometryVersion==1)left.toDouble() else frameOriginX+(mediumLayout?.left ?: layout?.let{if(portrait)it.height-it.bottom else it.left} ?: (if(portrait)5.5 else 1.0))*pixelsPerMm
-    val apertureTop get()=if(geometryVersion==1)top.toDouble() else frameOriginY+(mediumLayout?.top ?: layout?.let{if(portrait)it.left else it.top} ?: (if(portrait)1.0 else 5.5))*pixelsPerMm
+    val outputWidth get()=if(independentLayout!=null)independentLayout.outputWidth else if(geometryVersion==1)photoWidth+2*left else ceil(frameWidthMm*pixelsPerMm).toInt()
+    val outputHeight get()=if(independentLayout!=null)independentLayout.outputHeight else if(geometryVersion==1)photoHeight+2*top else ceil(frameHeightMm*pixelsPerMm).toInt()
+    val frameOriginX get()=independentLayout?.frameOriginX ?: if(geometryVersion==1)0.0 else (outputWidth-frameWidthMm*pixelsPerMm)/2
+    val frameOriginY get()=independentLayout?.frameOriginY ?: if(geometryVersion==1)0.0 else (outputHeight-frameHeightMm*pixelsPerMm)/2
+    val apertureLeft get()=if(independentLayout!=null)independentLayout.aperture.left.toDouble() else if(geometryVersion==1)left.toDouble() else frameOriginX+(mediumLayout?.left ?: layout?.let{if(portrait)it.height-it.bottom else it.left} ?: (if(portrait)5.5 else 1.0))*pixelsPerMm
+    val apertureTop get()=if(independentLayout!=null)independentLayout.aperture.top.toDouble() else if(geometryVersion==1)top.toDouble() else frameOriginY+(mediumLayout?.top ?: layout?.let{if(portrait)it.left else it.top} ?: (if(portrait)1.0 else 5.5))*pixelsPerMm
     val sourceRect get()=if(geometryVersion==1)CompositionTransform.Rect(0.0,0.0,1.0,1.0) else composition.rect(canonicalWidth,canonicalHeight)
     val outputBytes get()=outputWidth.toLong()*outputHeight*12L
     val featherRadius get()=minOf(photoWidth,photoHeight)*(featherTotalAt3072/2.0/3072.0)
     init {
         require(stock.matches(Regex("[a-z0-9_]{1,80}")) && assetVersion.matches(Regex("[a-zA-Z0-9_.-]{1,96}")))
-        appearance?.let { require(geometryVersion>=2);require(it.filmKind==FrameProfileCatalog.kind(stock)) }
-        require(geometryVersion in 1..5)
+        appearance?.let { require(geometryVersion in 2..5);require(it.filmKind==FrameProfileCatalog.kind(stock)) }
+        require(geometryVersion in 1..6)
+        require((geometryVersion==6)==(independentSelection!=null))
+        independentSelection?.let {
+            val bounds=checkNotNull(independentLayout).aperture
+            require(stock==INDEPENDENT_STOCK && assetVersion==independentAssetVersion(it) && appearance==null)
+            require(photoWidth==bounds.width && photoHeight==bounds.height && rail==1 && end==1 && featherTotalAt3072==0.0)
+        }
         require((geometryVersion==5)==(mediumFormat!=null))
         require(if(geometryVersion==5) stripCenterMm!=null && stripCenterMm.isFinite() && stripCenterMm in 87.0..733.0 else stripCenterMm==null && !mediumPortrait)
         if(geometryVersion==5)require(MediumFormatStocks.available(stock))
         require(geometryVersion!=4 || layout!=null){"Unknown authored frame geometry"}
-        require(if(geometryVersion==5)composition.targetAspect==mediumLayout!!.aspect else if(geometryVersion==4)composition.targetAspect==layout!!.aspect || composition.targetAspect==1/layout!!.aspect else if(geometryVersion==3)composition.targetAspect==1.5 || composition.targetAspect==2.0/3.0 else composition.targetAspect==null)
+        require(if(geometryVersion==5)composition.targetAspect==mediumLayout!!.aspect else if(geometryVersion==4)composition.targetAspect==layout!!.aspect || composition.targetAspect==1/layout!!.aspect else if(geometryVersion==3)composition.targetAspect==1.5 || composition.targetAspect==2.0/3.0 else if(geometryVersion==6)composition.targetAspect==independentAspect(checkNotNull(independentSelection)) else composition.targetAspect==null)
         require(featherTotalAt3072.isFinite() && featherTotalAt3072 in 0.0..16.0)
         require(photoWidth in 1..30000 && photoHeight in 1..30000)
         require(sourceWidth in 1..30000 && sourceHeight in 1..30000 && sourceWidth.toLong()*sourceHeight<=150_000_000L)
@@ -64,9 +72,10 @@ data class BorderSnapshot(
     fun json()=JSONObject().apply{
         put("stock",stock);put("assetVersion",assetVersion);put("geometryVersion",geometryVersion)
         appearance?.let { put("appearance",it.json()) }
+        independentSelection?.let { put("independentBorder",it.json()) }
         put("photoWidth",photoWidth);put("photoHeight",photoHeight);put("rail",rail);put("end",end)
         if(geometryVersion==5){put("mediumFormat",mediumFormat!!.name);put("mediumPortrait",mediumPortrait);put("stripCenterMm",stripCenterMm)}
-        put("frame",if(geometryVersion==5)"synthetic-120-reference-v1" else if(geometryVersion==4)"reviewed-reference" else "25/25A");put("featherTotalAt3072",featherTotalAt3072)
+        put("frame",if(geometryVersion==5)"synthetic-120-reference-v1" else if(geometryVersion==4)"reviewed-reference" else if(geometryVersion==6)"independent-artwork-v1" else "25/25A");put("featherTotalAt3072",featherTotalAt3072)
         if(geometryVersion>=2){
             put("sourceWidth",sourceWidth);put("sourceHeight",sourceHeight);put("canonicalWidth",canonicalWidth);put("canonicalHeight",canonicalHeight)
             if(composition.straightenDegrees!=0.0)put("straightenDegrees",composition.straightenDegrees)
@@ -76,7 +85,7 @@ data class BorderSnapshot(
     }.toString()
     companion object {
         fun fromJson(text:String):BorderSnapshot=JSONObject(text).let{j->
-            require(j.getString("frame")==if(j.getInt("geometryVersion")==5)"synthetic-120-reference-v1" else if(j.getInt("geometryVersion")==4)"reviewed-reference" else "25/25A")
+            require(j.getString("frame")==if(j.getInt("geometryVersion")==5)"synthetic-120-reference-v1" else if(j.getInt("geometryVersion")==4)"reviewed-reference" else if(j.getInt("geometryVersion")==6)"independent-artwork-v1" else "25/25A")
             val version=j.getInt("geometryVersion");require(version>=2 || !j.has("straightenDegrees"));require(version==5 || (!j.has("mediumFormat") && !j.has("mediumPortrait") && !j.has("stripCenterMm")));require(version>=3 || !j.has("targetAspect"));val pw=j.getInt("photoWidth");val ph=j.getInt("photoHeight")
             BorderSnapshot(j.getString("stock"),j.getString("assetVersion"),version,pw,ph,j.getInt("rail"),j.getInt("end"),j.getDouble("featherTotalAt3072"),
                 if(version>=2)j.getInt("sourceWidth")else pw,if(version>=2)j.getInt("sourceHeight")else ph,
@@ -85,8 +94,25 @@ data class BorderSnapshot(
                 if(j.has("appearance"))FrameAppearanceContext.fromJson(j.getJSONObject("appearance"))else null,
                 if(version==5)MediumFormat.valueOf(j.getString("mediumFormat"))else null,
                 if(version==5)j.getBoolean("mediumPortrait")else false,
-                if(version==5)j.getDouble("stripCenterMm")else null)
+                if(version==5)j.getDouble("stripCenterMm")else null,
+                if(j.has("independentBorder"))IndependentBorderSelection.fromJson(j.getJSONObject("independentBorder")) as? IndependentBorderSelection.Template ?: error("Expected frozen independent template") else null)
         }
+        internal const val INDEPENDENT_STOCK = "independent_border"
+        internal fun independentAssetVersion(s: IndependentBorderSelection.Template) =
+            "independent-v${s.artworkVersion}-${s.style.assetKey}"
+
+        internal fun independentAspect(s: IndependentBorderSelection.Template): Double =
+            s.mediumFormat?.geometry(s.portrait)?.aspect ?: if(s.portrait) 2.0/3.0 else 1.5
+
+        internal fun independent(s: IndependentBorderSelection.Template, sourceWidth:Int, sourceHeight:Int,
+            canonicalWidth:Int, canonicalHeight:Int, composition:CompositionTransform): BorderSnapshot {
+            val layout=IndependentBorderLayout.freeze(s,sourceWidth,sourceHeight)
+            val c=composition.copy(targetAspect=independentAspect(s)).clamped(canonicalWidth,canonicalHeight)
+            return BorderSnapshot(INDEPENDENT_STOCK,independentAssetVersion(s),6,
+                layout.aperture.width,layout.aperture.height,1,1,0.0,sourceWidth,sourceHeight,
+                canonicalWidth,canonicalHeight,c,independentSelection=s)
+        }
+
         fun medium120(stock:String,version:String,sourceWidth:Int,sourceHeight:Int,canonicalWidth:Int=sourceWidth,canonicalHeight:Int=sourceHeight,composition:CompositionTransform=CompositionTransform(),mediumFormat:MediumFormat,mediumPortrait:Boolean=false,stripCenterMm:Double=410.0,featherTotalAt3072:Double=4.0):BorderSnapshot {
             val g=mediumFormat.geometry(mediumPortrait)
             val c=composition.copy(targetAspect=g.aspect).clamped(canonicalWidth,canonicalHeight)

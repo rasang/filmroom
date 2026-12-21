@@ -1,0 +1,25 @@
+<resources>
+    <string name="independent_border_title">片边模板</string>
+    <string name="independent_border_off">不加片边</string>
+    <string name="independent_border_edit">编辑片边</string>
+    <string name="independent_border_format">画幅</string>
+    <string name="independent_border_model">胶卷印字（留空恢复默认）</string>
+    <string name="independent_border_short">短标（留空恢复默认）</string>
+    <string name="independent_border_number">帧号（留空恢复默认）</string>
+    <string name="independent_border_hide_model">隐藏胶卷印字</string>
+    <string name="independent_border_portrait">竖向片边</string>
+    <string name="independent_border_white_holes">白色齿孔</string>
+    <string name="independent_border_number_invalid">请输入 1 到 99。</string>
+    <string name="independent_border_mark_invalid">请使用字母、数字或常用英文标点。</string>
+    <string name="independent_border_crop_edit_limit">目前只验证了 6×7 画幅的自定义印字。</string>
+    <string name="independent_style_barcode">条码边</string>
+    <string name="independent_style_color_lines">彩线边</string>
+    <string name="independent_style_squares">方块字标</string>
+    <string name="independent_style_simple">简印边</string>
+    <string name="independent_style_outline">空心箭头</string>
+    <string name="independent_style_plate">反白铭牌</string>
+    <string name="independent_style_split">型号与帧号分边</string>
+    <string name="independent_style_single">单边印字</string>
+    <string name="independent_style_double">双边字标</string>
+    <string name="independent_border_legacy">旧版专属片边</string>
+</resources>

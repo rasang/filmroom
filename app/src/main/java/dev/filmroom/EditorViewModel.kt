@@ -209,8 +209,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(s.renderedParameters?.filmBorder!=s.parameters.filmBorder ||
             s.renderedParameters?.filmBorderStage!=s.parameters.filmBorderStage ||
             s.renderedParameters?.effectiveMediumFormat!=s.parameters.effectiveMediumFormat ||
-            s.renderedParameters?.effectiveMediumPortrait!=s.parameters.effectiveMediumPortrait)return
-        if(if(s.parameters.filmBorder)s.presentation==null else s.cropPresentation==null)return
+            s.renderedParameters?.effectiveMediumPortrait!=s.parameters.effectiveMediumPortrait ||
+            s.renderedParameters?.independentBorder!=s.parameters.independentBorder)return
+        if(if(s.parameters.filmBorder || s.parameters.activeIndependentBorder!=null)s.presentation==null else s.cropPresentation==null)return
         compositionBaseline=s.parameters
         mutable.value=s.copy(compositionEditing=true,compare=false)
     }
@@ -550,6 +551,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         val photo=checkNotNull(activePhoto)
                         val preImaging=params.filmBorder && params.filmBorderStage==1
                         val border=if(preImaging)checkNotNull(if(existing!=null)processedBorder else presentationContext.border){"Missing pre-imaging presentation metadata"}
+                        else if(params.independentBorder is dev.filmroom.border.IndependentBorderSelection.Template)
+                            dev.filmroom.border.BorderSnapshot.independent(params.independentBorder as dev.filmroom.border.IndependentBorderSelection.Template,
+                                filmResult.width,filmResult.height,photo.originalWidth,photo.originalHeight,params.crop.transform)
+                            .also{borderProvider.verifySnapshot(it)}
                         else if(params.filmBorder)borderProvider.snapshot(dev.filmroom.border.BorderCatalog.frameStock(params.filmStock,params.paperStock,params.outputRoute),filmResult.width,filmResult.height,
                             photo.originalWidth,photo.originalHeight,params.composition,params.negativeWhiteHoles,params.outputRoute,params.effectiveMediumFormat,params.effectiveMediumPortrait) else null
                         if(preImaging)check(filmResult.width==border!!.outputWidth && filmResult.height==border.outputHeight){"Invalid pre-imaging frame dimensions"}

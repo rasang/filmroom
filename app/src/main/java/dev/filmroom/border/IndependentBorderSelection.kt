@@ -1,0 +1,113 @@
+package dev.filmroom.border
+
+import org.json.JSONObject
+
+/**
+ * The artwork is display-referred and independent of the film and paper profiles.
+ * Absence of this setting in a persisted recipe is not [Off]; it means legacy behavior.
+ */
+sealed class IndependentBorderSelection {
+    data object Off : IndependentBorderSelection()
+
+    data class Template(
+        val style: IndependentBorderTemplate,
+        val frame: Int? = null,
+        val modelMark: String? = null,
+        val shortMark: String? = null,
+        val portrait: Boolean = false,
+        val whiteHoles: Boolean = false,
+        val artworkVersion: Int = 1,
+        val mediumFormat: MediumFormat? = if (style.isMedium) MediumFormat.MF67 else null,
+    ) : IndependentBorderSelection() {
+        init {
+            require(frame == null || frame in 1..99)
+            require(modelMark == null || modelMark.length <= 32 && modelMark.all { it in ' '..'~' || it == 'Ⅲ' })
+            require(shortMark == null || shortMark.length <= 12 && shortMark.all { it in ' '..'~' || it == 'Ⅲ' })
+            require(artworkVersion == 1)
+            require(style.isMedium == (mediumFormat != null))
+            require(!style.isMedium || !whiteHoles) // 120 has no perforations
+            require(style.hasShortMark || shortMark == null)
+        }
+
+        // Slot v1 has only one edited 120 window. Do not fake slot coverage for other crops.
+        val hasEditedSlots get() = !style.isMedium || mediumFormat == MediumFormat.MF67
+    }
+
+    fun json(): JSONObject = JSONObject().apply {
+        put("schema", 1)
+        when (val s = this@IndependentBorderSelection) {
+            Off -> put("mode", "off")
+            is Template -> {
+                put("mode", "template")
+                put("style", s.style.wireId)
+                put("artworkVersion", s.artworkVersion)
+                s.frame?.let { put("frame", it) }
+                s.modelMark?.let { put("modelMark", it) }
+                s.shortMark?.let { put("shortMark", it) }
+                put("portrait", s.portrait)
+                put("whiteHoles", s.whiteHoles)
+                s.mediumFormat?.let { put("mediumFormat", it.name) }
+            }
+        }
+    }
+
+    companion object {
+        fun fromJson(json: JSONObject): IndependentBorderSelection {
+            require(json.get("schema") == 1 || json.get("schema") == 1L)
+            return when (json.getString("mode")) {
+                "off" -> { require(json.keys().asSequence().toSet()==setOf("schema","mode")); Off }
+                "template" -> {
+                    require(json.keys().asSequence().all{it in setOf("schema","mode","style","artworkVersion","frame",
+                        "modelMark","shortMark","portrait","whiteHoles","mediumFormat")})
+                    for(k in listOf("style","modelMark","shortMark","mediumFormat"))if(json.has(k))require(json.get(k) is String)
+                    for(k in listOf("portrait","whiteHoles"))if(json.has(k))require(json.get(k) is Boolean)
+                    val style = IndependentBorderTemplate.parse(json.getString("style"))
+                    val rev = integer(json, "artworkVersion", 1..1) ?: error("Missing artworkVersion")
+                    val format = if (json.has("mediumFormat")) MediumFormat.valueOf(json.getString("mediumFormat")) else null
+                    Template(
+                        style = style,
+                        artworkVersion = rev,
+                        frame = integer(json, "frame", 1..99),
+                        modelMark = if (json.has("modelMark")) json.getString("modelMark") else null,
+                        shortMark = if (json.has("shortMark")) json.getString("shortMark") else null,
+                        portrait = if (json.has("portrait")) json.getBoolean("portrait") else false,
+                        whiteHoles = if (json.has("whiteHoles")) json.getBoolean("whiteHoles") else false,
+                        mediumFormat = format,
+                    )
+                }
+                else -> error("Unknown independent border selection mode")
+            }
+        }
+
+        private fun integer(json: JSONObject, key: String, range: IntRange): Int? =
+            if (!json.has(key)) null else json.get(key).let {
+                require(it is Int || it is Long) { "$key must be an integer" }
+                val n = (it as Number).toLong()
+                require(n >= range.first && n <= range.last) { "$key out of range" }
+                n.toInt()
+            }
+    }
+}
+
+enum class IndependentBorderTemplate(
+    val wireId: String,
+    val assetKey: String,
+    val isMedium: Boolean = false,
+    val hasShortMark: Boolean = false,
+) {
+    BARCODE_135("135.barcode", "01-bar"),
+    COLOR_LINES_135("135.color-lines", "02-line"),
+    SOLID_SQUARES_135("135.solid-squares", "03-square"),
+    SIMPLE_135("135.simple", "04-plain"),
+    OUTLINE_ARROW_135("135.outline-arrow", "05-arrow"),
+    REVERSE_PLATE_135("135.reverse-plate", "06-plate"),
+    SPLIT_MARKS_120("120.split-marks", "07-split", isMedium = true),
+    SINGLE_RAIL_120("120.single-rail", "08-one", isMedium = true),
+    DOUBLE_RAIL_120("120.double-rail", "09-both", isMedium = true, hasShortMark = true),
+    REVERSE_PLATE_120("120.reverse-plate", "10-mplate", isMedium = true, hasShortMark = true);
+
+    companion object {
+        fun parse(wireId: String): IndependentBorderTemplate = entries.firstOrNull { it.wireId == wireId }
+            ?: error("Unknown independent border template: $wireId")
+    }
+}

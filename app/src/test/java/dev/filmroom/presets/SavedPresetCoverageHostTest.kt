@@ -32,6 +32,7 @@ class SavedPresetCoverageHostTest {
     // Do not generate this list from JSON keys: that would repeat a serialization omission.
     // Each constructor/copy call validates its nested value before it reaches the serializer.
     private val probes = listOf(
+        probe("independentBorder") { it.selectIndependentBorder(dev.filmroom.border.IndependentBorderSelection.Off) },
         probe("filmStock") { it.copy(filmStock = "kodak_gold_200") },
         probe("paperStock") { it.copy(paperStock = "kodak_2393") },
         probe("brightness") { it.copy(brightness = .75f) },
@@ -154,6 +155,7 @@ class SavedPresetCoverageHostTest {
             val path = if (prefix.isEmpty()) field.name else "$prefix.${field.name}"
             val child = field.get(value)
             when {
+                field.type == dev.filmroom.border.IndependentBorderSelection::class.java -> put(path, child)
                 field.type in nestedTypes -> {
                     assertNotNull("Add an explicit fixture for nullable nested state $path", child)
                     putAll(leaves(child!!, path))
@@ -220,9 +222,9 @@ class SavedPresetCoverageHostTest {
     }
 
     @Test fun allLeavesTogetherAndLatentPresentationChoicesSurvive() {
-        val all = probes.fold(EditorState()) { state, probe -> probe.change(state) }
+        val all = probes.filterNot{it.path=="independentBorder"}.fold(EditorState()) { state, probe -> probe.change(state) }
         val file = File(temporary.newFolder(), "saved-presets.json")
-        for (input in listOf(all, all.copy(filmBorder = false, mediumFormat = null,
+        for (input in listOf(all, all.selectIndependentBorder(dev.filmroom.border.IndependentBorderSelection.Off), all.copy(filmBorder = false, mediumFormat = null,
             imprint = all.imprint.copy(dateEnabled = false, exposure = false)))) {
             val saved = SavedPresetStore(file).save("Combined ${SavedPresetStore(file).list().size}", input)
             assertEquals(input, SavedPresetStore(file).list().first { it.id == saved.id }.parameters())

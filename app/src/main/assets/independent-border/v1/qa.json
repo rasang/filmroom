@@ -1,0 +1,82 @@
+[
+  {
+    "asset": "01-bar",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": 17
+  },
+  {
+    "asset": "02-line",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": 17
+  },
+  {
+    "asset": "03-square",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": 17
+  },
+  {
+    "asset": "04-plain",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": 17
+  },
+  {
+    "asset": "05-arrow",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": 17
+  },
+  {
+    "asset": "06-plate",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": 17
+  },
+  {
+    "asset": "07-split",
+    "slotCount": 2,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": null
+  },
+  {
+    "asset": "08-one",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": null
+  },
+  {
+    "asset": "09-both",
+    "slotCount": 6,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": null
+  },
+  {
+    "asset": "10-mplate",
+    "slotCount": 4,
+    "alpha": "exact",
+    "outsideDecisionRegion": "exact",
+    "defaultRecomposition": "pixel-exact",
+    "largeTransparentAreas": null
+  }
+]

@@ -141,6 +141,12 @@ internal object PresetQrParameters {
                 require(value is String && value in setOf("reference", "optimized", "fast"))
                 continue
             }
+            if(path=="parameters" && key=="independentBorder"){
+                require(value is JSONObject)
+                val typed=dev.filmroom.border.IndependentBorderSelection.fromJson(value)
+                result.put(key,typed.json())
+                continue
+            }
             val special = when {
                 path == "parameters" && key == "preferredOutputRoute" -> "nullableString"
                 path == "parameters.imprint" && key == "manualDateTime" -> "nullableString"

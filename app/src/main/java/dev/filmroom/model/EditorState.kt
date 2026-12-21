@@ -1,6 +1,7 @@
 package dev.filmroom.model
 
 import org.json.JSONObject
+import dev.filmroom.border.IndependentBorderSelection
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -96,8 +97,15 @@ data class EditorState(
     // null follows each film's default; explicit choice survives a forced reversal/direct route.
     val preferredOutputRoute: String? = null,
     val profileCorrections: Boolean = true,
+    val independentBorder: IndependentBorderSelection? = null, // absent means legacy; do not alter queued recipes
 ) {
-    init { require(filmBorderStage in 0..1) }
+    init {
+        require(filmBorderStage in 0..1)
+        require(independentBorder == null || !filmBorder) // cannot run the optical-border pipeline too
+    }
+
+    fun selectIndependentBorder(selection: IndependentBorderSelection): EditorState =
+        copy(independentBorder = selection, filmBorder = false)
     val preImagingBorder get()=filmBorder && filmBorderStage==1
     val hasFilm get()=filmStock!="none"
     val hasPaper get()=paperStock!="none"
@@ -110,6 +118,8 @@ data class EditorState(
         dev.filmroom.border.BorderCatalog.availableForRoute(frameStock,outputRoute),
         dev.filmroom.border.BorderCatalog.availableMediumForRoute(frameStock,outputRoute))
     fun selectFilmBorder(enabled:Boolean):EditorState {
+        if(independentBorder!=null && !enabled)return selectIndependentBorder(IndependentBorderSelection.Off)
+        if(independentBorder!=null && enabled)return this // explicit choice, not an implicit stock-based reset
         if(!enabled)return copy(filmBorder=false)
         val formats=frameFormats
         if(!formats.available)return copy(filmBorder=false)
@@ -164,10 +174,10 @@ data class EditorState(
         // Legacy negative/direct states can only have arisen from a manual route choice.
         val preference=preferredOutputRoute ?: if(dev.filmroom.border.FrameProfileCatalog.kinds[filmStock]==dev.filmroom.border.FrameAppearanceContext.FilmKind.NEGATIVE && outputRoute=="direct")"direct" else null
         val reversal=dev.filmroom.border.FrameProfileCatalog.kinds[id]==dev.filmroom.border.FrameAppearanceContext.FilmKind.REVERSAL
-        val physicalFrame=dev.filmroom.border.BorderCatalog.frameStock(id,paperStock,defaultRoute)
-        val selectedMedium=mediumFormat?.takeIf{dev.filmroom.border.MediumFormatStocks.available(physicalFrame)}
-        val selected=copy(filmStock=id,mediumFormat=selectedMedium,
-            mediumPortrait=mediumPortrait && dev.filmroom.border.MediumFormatStocks.available(physicalFrame),filmFormatMm=if(filmFormatMm==(if(filmStock=="kodak_trix")8f else 35f)) {if(id=="kodak_trix")8f else 35f}else filmFormatMm,paperStock=if(id!="none" && paperStock!="none" && paperStock==previousDefaultPaper)defaultPaper else paperStock,
+        val legacyMediumAvailable = independentBorder != null ||
+            dev.filmroom.border.MediumFormatStocks.available(dev.filmroom.border.BorderCatalog.frameStock(id,paperStock,defaultRoute))
+        val selected=copy(filmStock=id,mediumFormat=mediumFormat?.takeIf{legacyMediumAvailable},
+            mediumPortrait=mediumPortrait && legacyMediumAvailable,filmFormatMm=if(filmFormatMm==(if(filmStock=="kodak_trix")8f else 35f)) {if(id=="kodak_trix")8f else 35f}else filmFormatMm,paperStock=if(id!="none" && paperStock!="none" && paperStock==previousDefaultPaper)defaultPaper else paperStock,
             outputRoute=if(reversal)"direct" else preference ?: defaultRoute,preferredOutputRoute=preference)
         return if(filmBorder)selected.selectFilmBorder(true)else selected
     }
@@ -175,7 +185,7 @@ data class EditorState(
     fun processingDefaults(defaultPaper:String,defaultRoute:String)=EditorState(
         filmStock=filmStock,paperStock=defaultPaper,outputRoute=defaultRoute,filmFormatMm=if(filmStock=="kodak_trix")8f else 35f,
         imprint=imprint,filmBorder=filmBorder,filmBorderStage=filmBorderStage,mediumFormat=mediumFormat,mediumPortrait=mediumPortrait,negativeWhiteHoles=negativeWhiteHoles,composition=composition,crop=crop,
-        useGpu=useGpu,outputColorSpace=outputColorSpace,outputGamut=outputGamut,
+        useGpu=useGpu,outputColorSpace=outputColorSpace,outputGamut=outputGamut,independentBorder=independentBorder,
     ).withoutUnsupportedActiveFrame()
     /** Only the active editor session is upgraded. Saved recipes and frozen queues use fromJson unchanged. */
     fun forLiveSessionRestore():EditorState = when {
@@ -192,7 +202,13 @@ data class EditorState(
         return copy(mediumFormat=format,mediumPortrait=format!=null && portrait,
             composition=composition.copy(targetAspect=dev.filmroom.border.BorderCatalog.frameAspect(frameStock,portrait,format)))
     }
-    fun presentationTransform(w:Int,h:Int):CompositionTransform = presentationTransformForFrame(w,h,frameStock)
+    val activeIndependentBorder get()=independentBorder as? IndependentBorderSelection.Template
+    fun presentationTransform(w:Int,h:Int):CompositionTransform {
+        val independent=activeIndependentBorder
+        return if(independent!=null)crop.transform
+            .copy(targetAspect=dev.filmroom.border.BorderSnapshot.independentAspect(independent)).clamped(w,h)
+        else presentationTransformForFrame(w,h,frameStock)
+    }
     /** Frozen legacy queue validation may use its explicit historical frame, never current selection. */
     internal fun presentationTransformForFrame(w:Int,h:Int,frameStock:String):CompositionTransform {
         if(!filmBorder)return crop.effectiveTransform(w,h)
@@ -211,6 +227,7 @@ data class EditorState(
         if(includePresentation){
             put("imprint",imprint.json())
             put("filmBorder",filmBorder);put("filmBorderStage",filmBorderStage)
+            independentBorder?.let { put("independentBorder", it.json()) }
             mediumFormat?.let{put("mediumFormat",it.name);put("mediumPortrait",mediumPortrait)}
             put("negativeWhiteHoles",negativeWhiteHoles)
             put("composition",composition.json())
@@ -305,6 +322,7 @@ data class EditorState(
                 filmDevelopmentTime=j.optDouble("filmDevelopmentTime",0.0).toFloat(),paperDevelopmentTime=j.optDouble("paperDevelopmentTime",0.0).toFloat(),
                 imprint=j.optJSONObject("imprint")?.let{dev.filmroom.imprint.ImprintSettings.fromJson(it)} ?: dev.filmroom.imprint.ImprintSettings(),
                 filmBorder=j.optBoolean("filmBorder",false),
+                independentBorder=if(j.has("independentBorder")) IndependentBorderSelection.fromJson(j.getJSONObject("independentBorder")) else null,
                 filmBorderStage=if(!j.has("filmBorderStage"))0 else j.get("filmBorderStage").let{value->
                     require(value is Int || value is Long){"filmBorderStage must be an integer"}
                     val stage=(value as Number).toLong();require(stage in 0..1);stage.toInt()

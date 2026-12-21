@@ -1,0 +1,1960 @@
+{
+  "version": "1.0-review-locked",
+  "scope": "Android candidate v1 assets only; artworkVersion 1 is preview assembly 6x7 for 120 edited slots. Existing legacy asset registries are not modified.",
+  "templates": [
+    {
+      "key": "01-bar",
+      "format": 135,
+      "template": "条码边",
+      "sourceStockForReferenceOnly": "Portra 400",
+      "sourcePath": "fixed135/kodak_portra_400.webp",
+      "sourceSha256": "9be6e195f89027ab3ebe9547ebe89c28c088de2c518bb3b2d58b544c5d3d557f",
+      "assetSize": [
+        1520,
+        1400
+      ],
+      "cropFromSource": null,
+      "demoCropFormat": "135",
+      "defaultAsset": "01-bar-default.png",
+      "cleanAsset": "01-bar-base.png",
+      "look": "保留现有深底、琥珀字",
+      "evidence": "片边排布有实片参考；使用原有正像展示配色。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            382,
+            5,
+            1151,
+            69
+          ],
+          "editBounds": [
+            382,
+            5,
+            1151,
+            69
+          ],
+          "originalInkBounds": [
+            389,
+            10,
+            1145,
+            69
+          ],
+          "inkSrgb8bit": [
+            213,
+            165,
+            103
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansCondensed-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Condensed Bold",
+            "axes": null,
+            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 20126,
+          "defaultInkLayer": "01-bar-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            15,
+            2,
+            147,
+            69
+          ],
+          "editBounds": [
+            15,
+            2,
+            147,
+            69
+          ],
+          "originalInkBounds": [
+            23,
+            8,
+            137,
+            65
+          ],
+          "inkSrgb8bit": [
+            214,
+            168,
+            106
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/archivo/Archivo%5Bwdth,wght%5D.ttf",
+            "family": "Archivo",
+            "face": "600 宽版 125",
+            "axes": [
+              600,
+              125
+            ],
+            "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght",
+              "wdth"
+            ]
+          },
+          "removedPixels": 3761,
+          "defaultInkLayer": "01-bar-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            40,
+            1324,
+            180,
+            1390
+          ],
+          "editBounds": [
+            40,
+            1324,
+            180,
+            1390
+          ],
+          "originalInkBounds": [
+            53,
+            1328,
+            168,
+            1384
+          ],
+          "inkSrgb8bit": [
+            213,
+            167,
+            103
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/archivo/Archivo%5Bwdth,wght%5D.ttf",
+            "family": "Archivo",
+            "face": "600 宽版 125",
+            "axes": [
+              600,
+              125
+            ],
+            "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght",
+              "wdth"
+            ]
+          },
+          "removedPixels": 3377,
+          "defaultInkLayer": "01-bar-ink-03.png"
+        },
+        {
+          "role": "a",
+          "sourceBounds": [
+            823,
+            1321,
+            948,
+            1365
+          ],
+          "editBounds": [
+            823,
+            1321,
+            948,
+            1365
+          ],
+          "originalInkBounds": [
+            828,
+            1327,
+            940,
+            1360
+          ],
+          "inkSrgb8bit": [
+            214,
+            166,
+            104
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/archivo/Archivo%5Bwdth,wght%5D.ttf",
+            "family": "Archivo",
+            "face": "600 宽版 125",
+            "axes": [
+              600,
+              125
+            ],
+            "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght",
+              "wdth"
+            ]
+          },
+          "removedPixels": 1768,
+          "defaultInkLayer": "01-bar-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_only",
+        "exif": "top_between_actual_sprocket_holes",
+        "topGapCentersPixels": [
+          190,
+          380,
+          570,
+          760,
+          950,
+          1140,
+          1330
+        ]
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true
+    },
+    {
+      "key": "02-line",
+      "format": 135,
+      "template": "彩线边",
+      "sourceStockForReferenceOnly": "Superia 200",
+      "sourcePath": "fixed135/fujifilm_superia_200-reviewed-A-v1.webp",
+      "sourceSha256": "163a3fded93dbe9197aeac6d31ffc0d0dd76b1d84ad8dead3a110e9508202837",
+      "assetSize": [
+        1520,
+        1400
+      ],
+      "cropFromSource": null,
+      "demoCropFormat": "135",
+      "defaultAsset": "02-line-default.png",
+      "cleanAsset": "02-line-base.png",
+      "look": "修复绿线中段断口，保留齿孔",
+      "evidence": "仅把绿线贯通为独立模板选项；齿孔仍打断线条。不把这个选择说成实片原样。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            1053,
+            15,
+            1249,
+            76
+          ],
+          "editBounds": [
+            1053,
+            15,
+            1249,
+            76
+          ],
+          "originalInkBounds": [
+            1066,
+            20,
+            1238,
+            75
+          ],
+          "inkSrgb8bit": [
+            198,
+            171,
+            143
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/rajdhani/Rajdhani-SemiBold.ttf",
+            "family": "Rajdhani",
+            "face": "SemiBold",
+            "axes": null,
+            "sha256": "94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 3943,
+          "defaultInkLayer": "02-line-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            1471,
+            12,
+            1520,
+            79
+          ],
+          "editBounds": [
+            1447,
+            12,
+            1520,
+            79
+          ],
+          "originalInkBounds": [
+            1480,
+            21,
+            1520,
+            75
+          ],
+          "inkSrgb8bit": [
+            198,
+            171,
+            143
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/oxanium/Oxanium%5Bwght%5D.ttf",
+            "family": "Oxanium",
+            "face": "500",
+            "axes": [
+              500
+            ],
+            "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght"
+            ]
+          },
+          "removedPixels": 756,
+          "defaultInkLayer": "02-line-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            714,
+            1316,
+            829,
+            1398
+          ],
+          "editBounds": [
+            714,
+            1316,
+            829,
+            1398
+          ],
+          "originalInkBounds": [
+            724,
+            1322,
+            813,
+            1385
+          ],
+          "inkSrgb8bit": [
+            198,
+            171,
+            143
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/oxanium/Oxanium%5Bwght%5D.ttf",
+            "family": "Oxanium",
+            "face": "500",
+            "axes": [
+              500
+            ],
+            "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght"
+            ]
+          },
+          "removedPixels": 1647,
+          "defaultInkLayer": "02-line-ink-03.png"
+        },
+        {
+          "role": "a",
+          "sourceBounds": [
+            0,
+            1316,
+            99,
+            1395
+          ],
+          "editBounds": [
+            0,
+            1316,
+            99,
+            1395
+          ],
+          "originalInkBounds": [
+            4,
+            1322,
+            93,
+            1385
+          ],
+          "inkSrgb8bit": [
+            198,
+            171,
+            143
+          ],
+          "rail": 1,
+          "frameNumberOffset": -1,
+          "font": {
+            "path": "fonts/oxanium/Oxanium%5Bwght%5D.ttf",
+            "family": "Oxanium",
+            "face": "500",
+            "axes": [
+              500
+            ],
+            "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght"
+            ]
+          },
+          "removedPixels": 2496,
+          "defaultInkLayer": "02-line-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_only",
+        "exif": "top_between_actual_sprocket_holes",
+        "topGapCentersPixels": [
+          187,
+          377,
+          567,
+          757,
+          947,
+          1137,
+          1327
+        ]
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true
+    },
+    {
+      "key": "03-square",
+      "format": 135,
+      "template": "方块字标",
+      "sourceStockForReferenceOnly": "Portra 160NC",
+      "sourcePath": "fixed135/kodak_portra_160nc-earlier-positive-v1.webp",
+      "sourceSha256": "94643b90d9d70ebfd3c7943c6e6cd18a9d8a47cbcb79ae45ccdf8b9721f9183a",
+      "assetSize": [
+        1520,
+        1400
+      ],
+      "cropFromSource": null,
+      "demoCropFormat": "135",
+      "defaultAsset": "03-square-default.png",
+      "cleanAsset": "03-square-base.png",
+      "look": "已选 A 石墨黑，蜜金印字保持",
+      "evidence": "独立模板展示配色，不宣称原厂校色。实片仅支持方块与印字排布。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            874,
+            5,
+            1328,
+            59
+          ],
+          "editBounds": [
+            874,
+            5,
+            1328,
+            59
+          ],
+          "originalInkBounds": [
+            886,
+            13,
+            1324,
+            48
+          ],
+          "inkSrgb8bit": [
+            195,
+            146,
+            93
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/montserrat/Montserrat_700Bold.ttf",
+            "family": "Montserrat",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "7fa93d7daa5c2f881a6727229c211782de6b76008fbd6346b3d7664e8fc83f43",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 8456,
+          "defaultInkLayer": "03-square-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            390,
+            2,
+            467,
+            51
+          ],
+          "editBounds": [
+            390,
+            2,
+            467,
+            51
+          ],
+          "originalInkBounds": [
+            403,
+            11,
+            456,
+            43
+          ],
+          "inkSrgb8bit": [
+            195,
+            146,
+            93
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansCondensed-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Condensed Bold",
+            "axes": null,
+            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 991,
+          "defaultInkLayer": "03-square-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            367,
+            1349,
+            449,
+            1400
+          ],
+          "editBounds": [
+            367,
+            1349,
+            449,
+            1400
+          ],
+          "originalInkBounds": [
+            381,
+            1362,
+            437,
+            1395
+          ],
+          "inkSrgb8bit": [
+            195,
+            146,
+            93
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansCondensed-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Condensed Bold",
+            "axes": null,
+            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 1108,
+          "defaultInkLayer": "03-square-ink-03.png"
+        },
+        {
+          "role": "a",
+          "sourceBounds": [
+            1162,
+            1349,
+            1242,
+            1385
+          ],
+          "editBounds": [
+            1162,
+            1349,
+            1242,
+            1385
+          ],
+          "originalInkBounds": [
+            1172,
+            1357,
+            1237,
+            1380
+          ],
+          "inkSrgb8bit": [
+            195,
+            146,
+            93
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansCondensed-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Condensed Bold",
+            "axes": null,
+            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 869,
+          "defaultInkLayer": "03-square-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_only",
+        "exif": "top_between_actual_sprocket_holes",
+        "topGapCentersPixels": [
+          190,
+          380,
+          570,
+          760,
+          950,
+          1140,
+          1330
+        ]
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true,
+      "assetsSha256": {
+        "defaultAsset": "ef6a69dda9e6ddf00dbe005f977e6c293641f6194b3fdd69f5af9ad4070923c3",
+        "cleanAsset": "6930b70db5bfb0e8ff3fe9f1f2da3500959d6e3cfefc72c57e439eff502ebf92"
+      }
+    },
+    {
+      "key": "04-plain",
+      "format": 135,
+      "template": "简印边",
+      "sourceStockForReferenceOnly": "Tri-X 400",
+      "sourcePath": "fixed135/kodak_tri_x_400-reviewed-A-v1.webp",
+      "sourceSha256": "5f60b2909c48706fb8ec5a05aee25bb865c1180ca0684eb8a46204f33bf036df",
+      "assetSize": [
+        1520,
+        1400
+      ],
+      "cropFromSource": null,
+      "demoCropFormat": "135",
+      "defaultAsset": "04-plain-default.png",
+      "cleanAsset": "04-plain-base.png",
+      "look": "保留炭黑与中性灰印字",
+      "evidence": "黑白模板保留非彩色配色，不额外做暖色调。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            428,
+            5,
+            968,
+            79
+          ],
+          "editBounds": [
+            428,
+            5,
+            968,
+            79
+          ],
+          "originalInkBounds": [
+            438,
+            11,
+            959,
+            71
+          ],
+          "inkSrgb8bit": [
+            125,
+            125,
+            125
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/roboto/Roboto_700Bold.ttf",
+            "family": "Roboto",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "4aaf8c5b661a386998c2e70cf2b87e2440f5404e0b8fd81164f0413fb3435ec6",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 15495,
+          "defaultInkLayer": "04-plain-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            76,
+            5,
+            178,
+            69
+          ],
+          "editBounds": [
+            76,
+            5,
+            178,
+            69
+          ],
+          "originalInkBounds": [
+            85,
+            16,
+            170,
+            58
+          ],
+          "inkSrgb8bit": [
+            125,
+            125,
+            125
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSans-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "a4c5bc453ca281d90ea079e596da7ae0dfeb5777497c29ec254e76d97ff6f890",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 1883,
+          "defaultInkLayer": "04-plain-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            45,
+            1324,
+            178,
+            1390
+          ],
+          "editBounds": [
+            45,
+            1324,
+            178,
+            1390
+          ],
+          "originalInkBounds": [
+            58,
+            1325,
+            163,
+            1380
+          ],
+          "inkSrgb8bit": [
+            126,
+            126,
+            126
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSans-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "a4c5bc453ca281d90ea079e596da7ae0dfeb5777497c29ec254e76d97ff6f890",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 2991,
+          "defaultInkLayer": "04-plain-ink-03.png"
+        },
+        {
+          "role": "a",
+          "sourceBounds": [
+            785,
+            1324,
+            910,
+            1365
+          ],
+          "editBounds": [
+            785,
+            1324,
+            910,
+            1365
+          ],
+          "originalInkBounds": [
+            796,
+            1325,
+            904,
+            1358
+          ],
+          "inkSrgb8bit": [
+            125,
+            125,
+            125
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSans-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "a4c5bc453ca281d90ea079e596da7ae0dfeb5777497c29ec254e76d97ff6f890",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 1880,
+          "defaultInkLayer": "04-plain-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_only",
+        "exif": "top_between_actual_sprocket_holes",
+        "topGapCentersPixels": [
+          175,
+          365,
+          555,
+          745,
+          935,
+          1125,
+          1315
+        ]
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true
+    },
+    {
+      "key": "05-arrow",
+      "format": 135,
+      "template": "空心箭头",
+      "sourceStockForReferenceOnly": "Provia 100F",
+      "sourcePath": "fixed135/fujifilm_provia_100f-font-v11.webp",
+      "sourceSha256": "61731d1cbe48516835118c4b263c4bc591ea353a9b912b395b32ac5a746a8582",
+      "assetSize": [
+        1520,
+        1400
+      ],
+      "cropFromSource": null,
+      "demoCropFormat": "135",
+      "defaultAsset": "05-arrow-default.png",
+      "cleanAsset": "05-arrow-base.png",
+      "look": "保留黑底暖橙印字",
+      "evidence": "保留箭头、36 和原来的文字轮廓。保留既有展示色，非校准。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            526,
+            22,
+            918,
+            74
+          ],
+          "editBounds": [
+            526,
+            22,
+            918,
+            74
+          ],
+          "originalInkBounds": [
+            535,
+            27,
+            910,
+            67
+          ],
+          "inkSrgb8bit": [
+            242,
+            178,
+            104
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/orbitron/Orbitron%5Bwght%5D.ttf",
+            "family": "Orbitron",
+            "face": "700",
+            "axes": [
+              700
+            ],
+            "sha256": "f42db2dd16e642258e35782916eceb1dcdbea06fb958d77ad71dc5963587e8fd",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wght"
+            ]
+          },
+          "removedPixels": 5830,
+          "defaultInkLayer": "05-arrow-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            1395,
+            22,
+            1490,
+            74
+          ],
+          "editBounds": [
+            1395,
+            22,
+            1490,
+            74
+          ],
+          "originalInkBounds": [
+            1400,
+            29,
+            1481,
+            68
+          ],
+          "inkSrgb8bit": [
+            241,
+            178,
+            104
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/daysone/DaysOne-Regular.ttf",
+            "family": "Days One",
+            "face": "Regular",
+            "axes": null,
+            "sha256": "7b5a0e6d88696e43e95f6320613908e53d36ad854b4a18e4a1b8d1c19fdbf1fe",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 1671,
+          "defaultInkLayer": "05-arrow-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            511,
+            1324,
+            588,
+            1370
+          ],
+          "editBounds": [
+            511,
+            1324,
+            588,
+            1370
+          ],
+          "originalInkBounds": [
+            518,
+            1329,
+            578,
+            1363
+          ],
+          "inkSrgb8bit": [
+            244,
+            180,
+            105
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/daysone/DaysOne-Regular.ttf",
+            "family": "Days One",
+            "face": "Regular",
+            "axes": null,
+            "sha256": "7b5a0e6d88696e43e95f6320613908e53d36ad854b4a18e4a1b8d1c19fdbf1fe",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 1093,
+          "defaultInkLayer": "05-arrow-ink-03.png"
+        },
+        {
+          "role": "a",
+          "sourceBounds": [
+            879,
+            1324,
+            1016,
+            1370
+          ],
+          "editBounds": [
+            879,
+            1324,
+            1016,
+            1370
+          ],
+          "originalInkBounds": [
+            886,
+            1329,
+            1011,
+            1368
+          ],
+          "inkSrgb8bit": [
+            244,
+            179,
+            106
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/daysone/DaysOne-Regular.ttf",
+            "family": "Days One",
+            "face": "Regular",
+            "axes": null,
+            "sha256": "7b5a0e6d88696e43e95f6320613908e53d36ad854b4a18e4a1b8d1c19fdbf1fe",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 2345,
+          "defaultInkLayer": "05-arrow-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_only",
+        "exif": "top_between_actual_sprocket_holes",
+        "topGapCentersPixels": [
+          190,
+          380,
+          570,
+          760,
+          950,
+          1140,
+          1330
+        ]
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true
+    },
+    {
+      "key": "06-plate",
+      "format": 135,
+      "template": "反白铭牌",
+      "sourceStockForReferenceOnly": "Kodachrome 200",
+      "sourcePath": "fixed135/kodak_kodachrome_200-kodak135-print-v1.webp",
+      "sourceSha256": "1e3de94db985d7a6c35315c062c2056cb117580ab1c82329527670a9ca17182d",
+      "assetSize": [
+        1520,
+        1400
+      ],
+      "cropFromSource": null,
+      "demoCropFormat": "135",
+      "defaultAsset": "06-plate-default.png",
+      "cleanAsset": "06-plate-base.png",
+      "look": "独立的暖白底牌，黑字",
+      "evidence": "保留淡暖白底牌；换字时只压铭牌字高，保留孔、箭头与帧号比例。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            760,
+            11,
+            1484,
+            40
+          ],
+          "editBounds": [
+            760,
+            11,
+            1484,
+            40
+          ],
+          "originalInkBounds": [
+            769,
+            13,
+            1477,
+            38
+          ],
+          "inkSrgb8bit": [
+            14,
+            13,
+            12
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/Liberation Sans/LiberationSans-Bold.ttf",
+            "family": "Liberation Sans",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "1b5f2da6f4cadce4c05b9ecebe3a6fcd374eb95ae443605e799f4c3287978939",
+            "sameWidthVerticalScaleApprox": 0.38
+          },
+          "removedPixels": 8314,
+          "defaultInkLayer": "06-plate-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            450,
+            2,
+            487,
+            43
+          ],
+          "editBounds": [
+            450,
+            2,
+            487,
+            43
+          ],
+          "originalInkBounds": [
+            457,
+            9,
+            480,
+            30
+          ],
+          "inkSrgb8bit": [
+            220,
+            213,
+            200
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/tektur/Tektur%5Bwdth,wght%5D.ttf",
+            "family": "Tektur",
+            "face": "700",
+            "axes": [
+              100,
+              700
+            ],
+            "sha256": "a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wdth",
+              "wght"
+            ]
+          },
+          "removedPixels": 343,
+          "defaultInkLayer": "06-plate-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            445,
+            1357,
+            487,
+            1398
+          ],
+          "editBounds": [
+            445,
+            1357,
+            487,
+            1398
+          ],
+          "originalInkBounds": [
+            455,
+            1369,
+            480,
+            1391
+          ],
+          "inkSrgb8bit": [
+            219,
+            212,
+            200
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/tektur/Tektur%5Bwdth,wght%5D.ttf",
+            "family": "Tektur",
+            "face": "700",
+            "axes": [
+              100,
+              700
+            ],
+            "sha256": "a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wdth",
+              "wght"
+            ]
+          },
+          "removedPixels": 382,
+          "defaultInkLayer": "06-plate-ink-03.png"
+        },
+        {
+          "role": "a",
+          "sourceBounds": [
+            1289,
+            1357,
+            1353,
+            1398
+          ],
+          "editBounds": [
+            1289,
+            1357,
+            1353,
+            1398
+          ],
+          "originalInkBounds": [
+            1295,
+            1371,
+            1345,
+            1388
+          ],
+          "inkSrgb8bit": [
+            218,
+            211,
+            199
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/tektur/Tektur%5Bwdth,wght%5D.ttf",
+            "family": "Tektur",
+            "face": "700",
+            "axes": [
+              100,
+              700
+            ],
+            "sha256": "a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933",
+            "sameWidthVerticalScaleApprox": 1.0,
+            "axisTags": [
+              "wdth",
+              "wght"
+            ]
+          },
+          "removedPixels": 493,
+          "defaultInkLayer": "06-plate-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_only",
+        "exif": "top_between_actual_sprocket_holes",
+        "topGapCentersPixels": [
+          190,
+          380,
+          570,
+          760,
+          950,
+          1140,
+          1330
+        ]
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true
+    },
+    {
+      "key": "07-split",
+      "format": 120,
+      "template": "型号与帧号分边",
+      "sourceStockForReferenceOnly": "Portra 400",
+      "sourcePath": "medium120/v6/portra400-rails.png",
+      "sourceSha256": "3c329d78f008485437704285ae4441d974b82addc4787cb406c5178578883fd5",
+      "assetSize": [
+        720,
+        50
+      ],
+      "cropFromSource": [
+        3740,
+        0,
+        4460,
+        50
+      ],
+      "demoCropFormat": "6x7",
+      "defaultAsset": "07-split-default.png",
+      "cleanAsset": "07-split-base.png",
+      "look": "保留深底与暖桃铜字",
+      "evidence": "上侧保留原有编码；牌名与下侧帧号独立。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            225,
+            2,
+            418,
+            22
+          ],
+          "editBounds": [
+            225,
+            2,
+            418,
+            22
+          ],
+          "originalInkBounds": [
+            231,
+            7,
+            414,
+            19
+          ],
+          "inkSrgb8bit": [
+            223,
+            158,
+            118
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansCondensed-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Condensed Bold",
+            "axes": null,
+            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 1156,
+          "defaultInkLayer": "07-split-ink-01.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            94,
+            27,
+            114,
+            47
+          ],
+          "editBounds": [
+            94,
+            27,
+            128,
+            47
+          ],
+          "originalInkBounds": [
+            97,
+            30,
+            108,
+            46
+          ],
+          "inkSrgb8bit": [
+            220,
+            157,
+            117
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/roboto/Roboto_700Bold.ttf",
+            "family": "Roboto",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "4aaf8c5b661a386998c2e70cf2b87e2440f5404e0b8fd81164f0413fb3435ec6",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 129,
+          "defaultInkLayer": "07-split-ink-02.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_default; optionally lower_rail",
+        "exif": "lower_rail_in_native_safe_window",
+        "safeWindowMm_6x7": [
+          21.533333,
+          54.466667
+        ],
+        "note": "No native export is included; camera/date not baked into the asset."
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true,
+      "continuousAsset": "07-split-continuous.png"
+    },
+    {
+      "key": "08-one",
+      "format": 120,
+      "template": "单边印字",
+      "sourceStockForReferenceOnly": "Pro 400H",
+      "sourcePath": "medium120/v2/pro400h-rails.png",
+      "sourceSha256": "2d036c5cba8cc72bb0388f681c4b831077e07d1118ae86bafe4334b274520f56",
+      "assetSize": [
+        720,
+        50
+      ],
+      "cropFromSource": [
+        3740,
+        0,
+        4460,
+        50
+      ],
+      "demoCropFormat": "6x7",
+      "defaultAsset": "08-one-default.png",
+      "cleanAsset": "08-one-base.png",
+      "look": "保留单边琥珀印字",
+      "evidence": "底边保留原素材的空白。无额外纹理、描边或印字。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            130,
+            3,
+            209,
+            20
+          ],
+          "editBounds": [
+            130,
+            3,
+            209,
+            20
+          ],
+          "originalInkBounds": [
+            134,
+            6,
+            205,
+            18
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 581,
+          "defaultInkLayer": "08-one-ink-01.png"
+        },
+        {
+          "role": "model",
+          "sourceBounds": [
+            538,
+            3,
+            617,
+            20
+          ],
+          "editBounds": [
+            538,
+            3,
+            617,
+            20
+          ],
+          "originalInkBounds": [
+            542,
+            6,
+            613,
+            18
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 581,
+          "defaultInkLayer": "08-one-ink-02.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            79,
+            2,
+            104,
+            22
+          ],
+          "editBounds": [
+            79,
+            2,
+            104,
+            22
+          ],
+          "originalInkBounds": [
+            83,
+            6,
+            102,
+            18
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 142,
+          "defaultInkLayer": "08-one-ink-03.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            488,
+            2,
+            513,
+            22
+          ],
+          "editBounds": [
+            488,
+            2,
+            513,
+            22
+          ],
+          "originalInkBounds": [
+            491,
+            6,
+            510,
+            18
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 0,
+          "frameNumberOffset": 1,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 112,
+          "defaultInkLayer": "08-one-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_default; optionally lower_rail",
+        "exif": "lower_rail_in_native_safe_window",
+        "safeWindowMm_6x7": [
+          3,
+          73
+        ],
+        "note": "No native export is included; camera/date not baked into the asset."
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true,
+      "continuousAsset": "08-one-continuous.png"
+    },
+    {
+      "key": "09-both",
+      "format": 120,
+      "template": "双边都有字标",
+      "sourceStockForReferenceOnly": "Provia 100F",
+      "sourcePath": "medium120/v2/provia100f-rails.png",
+      "sourceSha256": "a897d5f2ea7723d1237319d4bc2df62276c02ffd893766d8693f3ad275d37e91",
+      "assetSize": [
+        720,
+        50
+      ],
+      "cropFromSource": [
+        3740,
+        0,
+        4460,
+        50
+      ],
+      "demoCropFormat": "6x7",
+      "defaultAsset": "09-both-default.png",
+      "cleanAsset": "09-both-base.png",
+      "look": "保留双边琥珀印字",
+      "evidence": "上下原本同色，凭布局区分，不刻意调成两种颜色。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            159,
+            2,
+            291,
+            22
+          ],
+          "editBounds": [
+            159,
+            2,
+            291,
+            22
+          ],
+          "originalInkBounds": [
+            164,
+            6,
+            285,
+            18
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 720,
+          "defaultInkLayer": "09-both-ink-01.png"
+        },
+        {
+          "role": "model",
+          "sourceBounds": [
+            577,
+            2,
+            710,
+            22
+          ],
+          "editBounds": [
+            577,
+            2,
+            710,
+            22
+          ],
+          "originalInkBounds": [
+            581,
+            6,
+            702,
+            18
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 720,
+          "defaultInkLayer": "09-both-ink-02.png"
+        },
+        {
+          "role": "short",
+          "sourceBounds": [
+            159,
+            27,
+            230,
+            47
+          ],
+          "editBounds": [
+            159,
+            27,
+            230,
+            47
+          ],
+          "originalInkBounds": [
+            164,
+            31,
+            223,
+            43
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 435,
+          "defaultInkLayer": "09-both-ink-03.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            253,
+            28,
+            280,
+            47
+          ],
+          "editBounds": [
+            253,
+            28,
+            280,
+            47
+          ],
+          "originalInkBounds": [
+            256,
+            31,
+            275,
+            43
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 142,
+          "defaultInkLayer": "09-both-ink-04.png"
+        },
+        {
+          "role": "short",
+          "sourceBounds": [
+            578,
+            27,
+            648,
+            47
+          ],
+          "editBounds": [
+            578,
+            27,
+            648,
+            47
+          ],
+          "originalInkBounds": [
+            581,
+            31,
+            648,
+            43
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 441,
+          "defaultInkLayer": "09-both-ink-05.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            669,
+            28,
+            700,
+            47
+          ],
+          "editBounds": [
+            669,
+            28,
+            700,
+            47
+          ],
+          "originalInkBounds": [
+            673,
+            31,
+            692,
+            43
+          ],
+          "inkSrgb8bit": [
+            218,
+            145,
+            53
+          ],
+          "rail": 1,
+          "frameNumberOffset": 1,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansMono-Bold.ttf",
+            "family": "DejaVu Sans Mono",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 112,
+          "defaultInkLayer": "09-both-ink-06.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_default; optionally lower_rail",
+        "exif": "lower_rail_in_native_safe_window",
+        "safeWindowMm_6x7": [
+          24.8,
+          51.2
+        ],
+        "note": "No native export is included; camera/date not baked into the asset."
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true,
+      "continuousAsset": "09-both-continuous.png"
+    },
+    {
+      "key": "10-mplate",
+      "format": 120,
+      "template": "反白铭牌",
+      "sourceStockForReferenceOnly": "Kodachrome 64",
+      "sourcePath": "medium120/v10/kodachrome64-rails.png",
+      "sourceSha256": "42ed192f4558ad7880b98cef6051858d8efb31e5374fd5ff19839704677e4902",
+      "assetSize": [
+        720,
+        50
+      ],
+      "cropFromSource": [
+        3829,
+        0,
+        4549,
+        50
+      ],
+      "demoCropFormat": "6x7",
+      "defaultAsset": "10-mplate-default.png",
+      "cleanAsset": "10-mplate-base.png",
+      "look": "淡暖白底牌，米白短码",
+      "evidence": "只去原参考里的绿偏；片边位置参考原素材，暖白为显示选色。",
+      "slots": [
+        {
+          "role": "model",
+          "sourceBounds": [
+            33,
+            5,
+            142,
+            17
+          ],
+          "editBounds": [
+            33,
+            5,
+            142,
+            17
+          ],
+          "originalInkBounds": [
+            36,
+            5,
+            140,
+            17
+          ],
+          "inkSrgb8bit": [
+            6,
+            6,
+            6
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/lato/Lato_700Bold.ttf",
+            "family": "Lato",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "d7f0b7f2570f2f28b504da1181b4d71b1420b10be2c4fd690927f1c8ee3b19c3",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 648,
+          "defaultInkLayer": "10-mplate-ink-01.png"
+        },
+        {
+          "role": "model",
+          "sourceBounds": [
+            550,
+            5,
+            656,
+            17
+          ],
+          "editBounds": [
+            550,
+            5,
+            656,
+            17
+          ],
+          "originalInkBounds": [
+            552,
+            5,
+            656,
+            17
+          ],
+          "inkSrgb8bit": [
+            6,
+            6,
+            6
+          ],
+          "rail": 0,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/lato/Lato_700Bold.ttf",
+            "family": "Lato",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "d7f0b7f2570f2f28b504da1181b4d71b1420b10be2c4fd690927f1c8ee3b19c3",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 638,
+          "defaultInkLayer": "10-mplate-ink-02.png"
+        },
+        {
+          "role": "short",
+          "sourceBounds": [
+            249,
+            30,
+            298,
+            48
+          ],
+          "editBounds": [
+            249,
+            30,
+            298,
+            48
+          ],
+          "originalInkBounds": [
+            254,
+            33,
+            296,
+            48
+          ],
+          "inkSrgb8bit": [
+            209,
+            202,
+            167
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/lato/Lato_700Bold.ttf",
+            "family": "Lato",
+            "face": "Bold",
+            "axes": null,
+            "sha256": "d7f0b7f2570f2f28b504da1181b4d71b1420b10be2c4fd690927f1c8ee3b19c3",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 426,
+          "defaultInkLayer": "10-mplate-ink-03.png"
+        },
+        {
+          "role": "n",
+          "sourceBounds": [
+            326,
+            29,
+            345,
+            48
+          ],
+          "editBounds": [
+            326,
+            29,
+            356,
+            48
+          ],
+          "originalInkBounds": [
+            328,
+            33,
+            341,
+            48
+          ],
+          "inkSrgb8bit": [
+            208,
+            201,
+            166
+          ],
+          "rail": 1,
+          "frameNumberOffset": 0,
+          "font": {
+            "path": "fonts/dejavusans/DejaVuSansCondensed-Bold.ttf",
+            "family": "DejaVu Sans",
+            "face": "Condensed Bold",
+            "axes": null,
+            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sameWidthVerticalScaleApprox": 1.0
+          },
+          "removedPixels": 134,
+          "defaultInkLayer": "10-mplate-ink-04.png"
+        }
+      ],
+      "imprint": {
+        "date": "inside_image_default; optionally lower_rail",
+        "exif": "lower_rail_in_native_safe_window",
+        "safeWindowMm_6x7": [
+          9.6,
+          48.6
+        ],
+        "note": "No native export is included; camera/date not baked into the asset."
+      },
+      "exactAlphaMatch": true,
+      "outsideSlotsPreservedAfterGrade": true,
+      "defaultRecomposesPixelExactly": true,
+      "continuousAsset": "10-mplate-continuous.png"
+    }
+  ]
+}

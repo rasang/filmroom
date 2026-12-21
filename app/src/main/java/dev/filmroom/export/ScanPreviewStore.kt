@@ -67,6 +67,8 @@ internal object ScanPreviewStore {
                     catch(t:Throwable){mutable.recycle();throw t}
                 }
                 val snapshot=(if(frozen.geometryVersion==1)BorderSnapshot.create(frozen.stock,frozen.assetVersion,original.width,original.height,raster.railRatio,raster.endRatio,frozen.featherTotalAt3072)
+                    else if(frozen.independentSelection!=null)BorderSnapshot.independent(frozen.independentSelection,
+                        original.width,original.height,frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition)
                     else if(frozen.geometryVersion==5)BorderSnapshot.medium120(frozen.stock,frozen.assetVersion,original.width,original.height,
                         frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition,checkNotNull(frozen.mediumFormat),frozen.mediumPortrait,
                         checkNotNull(frozen.stripCenterMm),frozen.featherTotalAt3072)

@@ -67,6 +67,7 @@ object BorderCatalog:BorderProvider {
     @Volatile private var source:Source?=null
     /** Installs only a trusted stream source; no decode, hashing or disk I/O on Main. */
     fun initialize(assets:android.content.res.AssetManager,memory:()->dev.filmroom.engine.NativeMemorySnapshot={dev.filmroom.engine.NativeWorkReservations.unavailableMemory}){
+        if(source?.assets!==assets)IndependentBorderArtwork.clearCache()
         source=Source(assets,memory)
     }
     private val registry by lazy {
@@ -103,7 +104,11 @@ object BorderCatalog:BorderProvider {
         BwFrameGeometry.forStock(stock) != null || Cinema35Definitions.currentGeometry(stock) != null ||
             Cinema8Definitions.currentGeometry(stock) != null
     fun clearCache(){registry.clearCache();MediumStripProvider.clearCache()}
-    override fun verifySnapshot(snapshot:BorderSnapshot){enabled();if(snapshot.geometryVersion==5)MediumStripProvider.verify(snapshot)else registry.verifySnapshot(snapshot)}
+    override fun verifySnapshot(snapshot:BorderSnapshot){enabled();when(snapshot.geometryVersion){
+        6->IndependentBorderArtwork.verify(snapshot)
+        5->MediumStripProvider.verify(snapshot)
+        else->registry.verifySnapshot(snapshot)
+    }}
     private fun enabled(){if(!PROTOTYPE_ENABLED)throw PhotoException(PhotoException.Reason.UNSUPPORTED,dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1384551c8e44))}
     override fun snapshot(stock:String,width:Int,height:Int):BorderSnapshot {
         return snapshot(stock,width,height,width,height,dev.filmroom.model.CompositionTransform())
@@ -154,6 +159,15 @@ object BorderCatalog:BorderProvider {
     override fun resolve(snapshot:BorderSnapshot)=resolve(snapshot,{})
     override fun resolve(snapshot:BorderSnapshot,checkActive:()->Unit):BorderRaster {
         enabled()
+        if(snapshot.geometryVersion==6){
+            registry.clearCache();MediumStripProvider.clearCache()
+            val input=checkNotNull(source){"Border asset source not initialized"}
+            check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())
+            return BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,input.memory){
+                IndependentBorderArtwork.load(snapshot,input.assets,checkActive)
+            }
+        }
+        IndependentBorderArtwork.clearCache()
         if(snapshot.geometryVersion==5){
             registry.clearCache() // Drop the other format cache; already-borrowed rasters remain immutable.
             val input=checkNotNull(source){"Border asset source not initialized"}
