@@ -197,11 +197,24 @@ class FilmPickerOverlayHostTest {
         f.settle()
         assertSame(f.strip,picked.parent)
         assertEquals(destination,f.carousel.scrollX)
-        assertTrue(picked.left>=f.carousel.scrollX)
-        assertTrue(picked.right<=f.carousel.scrollX+f.carousel.width)
+        assertEquals(f.carousel.width/2f,(picked.left+picked.right)/2f-f.carousel.scrollX,1f)
         assertEquals(130,f.filters.scrollX)
         f.settle()
         assertEquals(destination,f.carousel.scrollX)
+    }
+
+    @Test fun pickingTheOnlyFilteredRollCentersItWithoutClipping(){
+        val f=Fixture(shared=true)
+        f.attach();f.picker.expand();f.settle()
+        f.rows=f.rows.takeLast(1)
+        f.picker.refreshChoices();f.layout()
+        val id=f.rows.single().id
+        val picked=f.cards.getValue(id)
+        f.picker.pick(id,picked)
+        f.settle()
+        assertEquals(id,f.chosen)
+        assertEquals(1,f.strip.childCount)
+        assertEquals(f.carousel.width/2f,(picked.left+picked.right)/2f-f.carousel.scrollX,1f)
     }
 
     @Test fun filteringReusesTheSameRowAndCardsAndDoesNotApplyStock(){

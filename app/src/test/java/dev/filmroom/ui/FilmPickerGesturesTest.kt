@@ -44,13 +44,20 @@ class FilmPickerGesturesTest {
         assertEquals(0f,g.expandedDistance(51f,60f,true),.1f)
         assertFalse(g.dismiss())
     }
-    @Test fun selectionScrollMovesOnlyFarEnoughToRevealThePickedCard() {
-        fun x(scroll:Int,left:Int,right:Int)=FilmPickerMotion.compactSelectionScroll(scroll,360,1620,left,right)
-        assertEquals(250,x(250,280,388))
-        assertEquals(612,x(0,864,972))
-        assertEquals(216,x(270,216,324))
-        assertEquals(1260,x(0,1512,1620))
-        assertEquals(0,FilmPickerMotion.compactSelectionScroll(400,360,216,108,216))
+    @Test fun selectionScrollCentersMiddleAndBoundaryCards() {
+        val v=360
+        val width=108
+        val pad=FilmPickerMotion.compactCenterInset(v,width)
+        val pitch=144
+        assertEquals(126,pad)
+        val content=pad*2+3*pitch
+        assertEquals(0,FilmPickerMotion.compactSelectionScroll(v,content,pad,width))
+        assertEquals(pitch,FilmPickerMotion.compactSelectionScroll(v,content,pad+pitch,width))
+        assertEquals(2*pitch,FilmPickerMotion.compactSelectionScroll(v,content,pad+2*pitch,width))
+        assertEquals(0,FilmPickerMotion.compactSelectionScroll(v,2*pad+width,pad,width))
+        val oddPad=FilmPickerMotion.compactCenterInset(360,107)
+        assertEquals(127,oddPad)
+        assertTrue(kotlin.math.abs(oddPad+107/2f-180f)<=.5f)
     }
 
     @Test fun progressAndBlurStartAtZeroFollowTheFingerAndWeakenTowardTheTop() {

@@ -1,5 +1,7 @@
 package dev.filmroom.ui
 
+import kotlin.math.roundToInt
+
 internal object FilmPickerMotion {
     fun dragProgress(distance: Float, travel: Float): Float =
         (distance / travel.coerceAtLeast(1f)).coerceIn(0f, 1f)
@@ -7,17 +9,12 @@ internal object FilmPickerMotion {
     fun lerp(from: Float, to: Float, progress: Float): Float =
         from + (to - from) * progress
 
-    /** Keep the previous offset unless the newly picked card would be clipped. */
-    fun compactSelectionScroll(scroll: Int, viewport: Int, content: Int, left: Int, right: Int): Int {
-        val maxScroll=(content-viewport).coerceAtLeast(0)
-        val x=scroll.coerceIn(0,maxScroll)
-        if(viewport<=0)return x
-        return when {
-            left<x -> left
-            right>x+viewport -> if(right-left>viewport)left else right-viewport
-            else -> x
-        }.coerceIn(0,maxScroll)
-    }
+    /** Symmetric room to center even the first, last, or only stock. */
+    fun compactCenterInset(viewport: Int, cardWidth: Int): Int =
+        ((viewport-cardWidth).coerceAtLeast(0)+1)/2
+
+    fun compactSelectionScroll(viewport: Int, content: Int, left: Int, cardWidth: Int): Int =
+        (left+(cardWidth-viewport)/2f).roundToInt().coerceIn(0,(content-viewport).coerceAtLeast(0))
 
     // Gradient samples used by both Android shaders; coordinates end at the exposed sheet edge.
     val blurStops = floatArrayOf(0f,.18f,.42f,.70f,1f)

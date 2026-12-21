@@ -140,6 +140,7 @@ internal class FilmPickerOverlay(
     private var sharedCardWidth=0
     private var sharedCardHeight=0
     private var compactSlotPitch=0f
+    private var compactContentWidth=0
     private var choicesNow=emptyList<FilmPickerChoice>()
     private var filterScroll=0
     private var filmScroll=0
@@ -228,7 +229,8 @@ internal class FilmPickerOverlay(
             originalColors[id]=c.textColors
             originalSelected[id]=c.isSelected
         }
-        val w=compact.strip.width.coerceAtLeast(compact.carousel.width)
+        compactContentWidth=compact.strip.width
+        val w=(compactContentWidth-compact.strip.paddingLeft-compact.strip.paddingRight).coerceAtLeast(1)
         val h=compact.carousel.height.coerceAtLeast(dp(96))
         compact.strip.removeAllViews()
         compact.strip.addView(stripStub,LinearLayout.LayoutParams(w,h))
@@ -309,9 +311,9 @@ internal class FilmPickerOverlay(
         val localStart=compactLocalLeft(i)
         val width=compactCardWidth()
         val viewport=compact.carousel.width-compact.carousel.paddingLeft-compact.carousel.paddingRight
-        val contentWidth=if(!filterChanged)stripStub.layoutParams.width else
+        val contentWidth=if(!filterChanged)compactContentWidth else
             compact.strip.paddingLeft+compact.strip.paddingRight+compactSlotLeft(choicesNow.size)
-        pickedCompactScroll=FilmPickerMotion.compactSelectionScroll(filmScroll,viewport,contentWidth,localStart,localStart+width)
+        pickedCompactScroll=FilmPickerMotion.compactSelectionScroll(viewport,contentWidth,localStart,width)
         if(current()!=id){source.haptic();selectionChanged=true;choose(id)}
         sync();dismiss()
     }
@@ -375,7 +377,7 @@ internal class FilmPickerOverlay(
         // A new category starts the original horizontal strip at its first card.
         val w=sharedCardWidth.takeIf{it>0}?.toFloat() ?: ((startDeck.width()-dp(8))/2.5f).coerceAtLeast(1f)
         val step=compactSlotPitch.takeIf{it>0f} ?: w+dp(4)
-        val x=startDeck.left+(i*step).roundToInt()
+        val x=startDeck.left+compact.carousel.paddingLeft+compact.strip.paddingLeft+(i*step).roundToInt()
         if(x>=startDeck.right)return null
         return RectF(x,startDeck.top,x+w,startDeck.top+cardHeight())
     }
