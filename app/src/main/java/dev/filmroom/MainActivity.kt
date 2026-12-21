@@ -137,6 +137,7 @@ class MainActivity:ComponentActivity() {
     private var filmFilterScrollX=0
     private lateinit var editorHost:FrameLayout
     private var filmPicker:dev.filmroom.ui.FilmPickerOverlay?=null
+    private var filmPickerReturnScroll:Int?=null
     private var restoringFilmPicker=false
     private var group="film";private var selected="brightness";private var dragging=false
     private val landscapeEditor get()=dev.filmroom.ui.EditorLayoutPolicy.usesTwoPanes(resources.configuration.screenWidthDp,resources.configuration.screenHeightDp,isInMultiWindowMode)
@@ -1348,7 +1349,7 @@ class MainActivity:ComponentActivity() {
         val anchor=(0 until binding.row.childCount).map{binding.row.getChildAt(it)}.firstOrNull{it.right>x}
         stripPositions[binding.key]=StripPosition(x,binding.view.width,anchor?.tag as? String,x-(anchor?.left ?: 0),binding.selection)
     }
-    private fun retainStrip(view:HorizontalScrollView,items:LinearLayout,key:String,selectedId:String){
+    private fun retainStrip(view:HorizontalScrollView,items:LinearLayout,key:String,selectedId:String,returnScroll:Int?=null){
         val saved=stripPositions[key]
         // During asynchronous session recovery the default stock is not the restored choice yet.
         val selection=if(key=="films"&&model.state.value.photo==null)saved?.selection ?: selectedId else selectedId
@@ -1361,9 +1362,9 @@ class MainActivity:ComponentActivity() {
                 if(binding.ready||view.width<=0)return
                 view.removeOnLayoutChangeListener(this)
                 val children=(0 until items.childCount).map{items.getChildAt(it)}
-                var x=if(saved==null)0 else if(saved.width==view.width)saved.x else
+                var x=returnScroll ?: if(saved==null)0 else if(saved.width==view.width)saved.x else
                     children.firstOrNull{it.tag==saved.anchor}?.let{it.left+saved.offset} ?: saved.x
-                if(saved==null||saved.width!=view.width||saved.selection!=selection){
+                if(returnScroll==null&&(saved==null||saved.width!=view.width||saved.selection!=selection)){
                     children.firstOrNull{it.tag==selection}?.let{chosen->
                         if(chosen.left<x)x=chosen.left
                         else if(chosen.right>x+view.width)x=chosen.right-view.width
@@ -1475,7 +1476,11 @@ class MainActivity:ComponentActivity() {
                 if(filmPicker===picker){
                     filmPicker=null
                     if(!isDestroyed && !isFinishing){
-                        if(picker.needsToolsRefresh || builtParameters!=model.state.value.parameters)buildTools()
+                        if(picker.needsToolsRefresh || builtParameters!=model.state.value.parameters){
+                            // The rebuilt controls must use the closing animation's destination on their first layout.
+                            filmPickerReturnScroll=picker.pickedCompactScroll
+                            try{buildTools()}finally{filmPickerReturnScroll=null}
+                        }
                         root.findViewWithTag<View>("film-stock-expand")?.let{
                             if(!it.isInTouchMode)it.requestFocus()
                             it.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
@@ -1555,7 +1560,7 @@ class MainActivity:ComponentActivity() {
                 carousel.heightReferenceCards=referenceCards.values.toList()
                 val empty=TextView(this).apply{tag="film-filter-empty";text=label("empty");setTextColor(ink);textSize=13f;gravity=Gravity.CENTER;setPadding(dp(12),dp(24),dp(12),dp(24))}
                 if(shown.isEmpty())cards.addView(empty)
-                retainStrip(carousel,cards,if(filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.ALL && filmFilterBrand==null)"films" else "films:${filmFilterCategory.name}:${filmFilterBrand ?: "all"}",p.filmStock)
+                retainStrip(carousel,cards,if(filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.ALL && filmFilterBrand==null)"films" else "films:${filmFilterCategory.name}:${filmFilterBrand ?: "all"}",p.filmStock,filmPickerReturnScroll)
                 selector.addView(carousel,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)})
                 selector.compactSource=dev.filmroom.ui.FilmPickerCompactSource(selector,filterRow,filter,toggle,carousel,cards,referenceCards,empty)
             }

@@ -44,6 +44,15 @@ class FilmPickerGesturesTest {
         assertEquals(0f,g.expandedDistance(51f,60f,true),.1f)
         assertFalse(g.dismiss())
     }
+    @Test fun selectionScrollMovesOnlyFarEnoughToRevealThePickedCard() {
+        fun x(scroll:Int,left:Int,right:Int)=FilmPickerMotion.compactSelectionScroll(scroll,360,1620,left,right)
+        assertEquals(250,x(250,280,388))
+        assertEquals(612,x(0,864,972))
+        assertEquals(216,x(270,216,324))
+        assertEquals(1260,x(0,1512,1620))
+        assertEquals(0,FilmPickerMotion.compactSelectionScroll(400,360,216,108,216))
+    }
+
     @Test fun progressAndBlurStartAtZeroFollowTheFingerAndWeakenTowardTheTop() {
         val points=(0..5).map{FilmPickerMotion.dragProgress(it*40f,200f)}
         assertEquals(listOf(0f,.2f,.4f,.6f,.8f,1f),points)

@@ -7,6 +7,18 @@ internal object FilmPickerMotion {
     fun lerp(from: Float, to: Float, progress: Float): Float =
         from + (to - from) * progress
 
+    /** Keep the previous offset unless the newly picked card would be clipped. */
+    fun compactSelectionScroll(scroll: Int, viewport: Int, content: Int, left: Int, right: Int): Int {
+        val maxScroll=(content-viewport).coerceAtLeast(0)
+        val x=scroll.coerceIn(0,maxScroll)
+        if(viewport<=0)return x
+        return when {
+            left<x -> left
+            right>x+viewport -> if(right-left>viewport)left else right-viewport
+            else -> x
+        }.coerceIn(0,maxScroll)
+    }
+
     // Gradient samples used by both Android shaders; coordinates end at the exposed sheet edge.
     val blurStops = floatArrayOf(0f,.18f,.42f,.70f,1f)
     private val mediumAlpha = intArrayOf(0,16,88,176,255)

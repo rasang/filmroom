@@ -22,6 +22,21 @@ class FilmStockScrollView @JvmOverloads constructor(context:Context,private val 
     internal var pickerSlotPitch=0f
         private set
 
+    private var pickerRestoreX:Int?=null
+
+    internal fun restoreAfterPicker(x:Int){
+        pickerRestoreX=x
+        requestLayout()
+    }
+
+    override fun onLayout(changed:Boolean,left:Int,top:Int,right:Int,bottom:Int){
+        super.onLayout(changed,left,top,right,bottom)
+        pickerRestoreX?.let{x->
+            pickerRestoreX=null
+            scrollTo(x,0)
+        }
+    }
+
     override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
         val strip=getChildAt(0) as? ViewGroup
         if(strip?.childCount==1&&strip.getChildAt(0).tag=="film-picker-placeholder"){

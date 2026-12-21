@@ -144,6 +144,8 @@ internal class FilmPickerOverlay(
     private var filterScroll=0
     private var filmScroll=0
     private var selectedId=""
+    internal var pickedCompactScroll:Int?=null
+        private set
     private var fraction=0f
     internal val expansionProgress get()=fraction
     private var animator:ValueAnimator?=null
@@ -208,6 +210,12 @@ internal class FilmPickerOverlay(
             sharedCardWidth=it.pickerCardWidth
             sharedCardHeight=it.pickerCardHeight
             compactSlotPitch=it.pickerSlotPitch
+        }
+        if(compactSlotPitch<=0f){
+            val first=compact.strip.getChildAt(0)
+            val second=compact.strip.getChildAt(1)
+            compactSlotPitch=if(first!=null&&second!=null)(second.left-first.left).toFloat()
+                else first?.width?.toFloat() ?: 0f
         }
         originalCards=(0 until compact.strip.childCount).map{compact.strip.getChildAt(it)}
         filterScroll=compact.filters.scrollX;filmScroll=compact.carousel.scrollX
@@ -294,7 +302,16 @@ internal class FilmPickerOverlay(
     }
 
     fun pick(id:String,source:View){
-        if(!isExpanded||fraction<.97f||!editable()||choicesNow.none{it.id==id})return
+        if(!isExpanded||fraction<1f||!editable())return
+        val i=choicesNow.indexOfFirst{it.id==id}
+        if(i<0)return
+        // The same card lands at its final horizontal offset; do not reveal the old strip first.
+        val localStart=compactLocalLeft(i)
+        val width=compactCardWidth()
+        val viewport=compact.carousel.width-compact.carousel.paddingLeft-compact.carousel.paddingRight
+        val contentWidth=if(!filterChanged)stripStub.layoutParams.width else
+            compact.strip.paddingLeft+compact.strip.paddingRight+compactSlotLeft(choicesNow.size)
+        pickedCompactScroll=FilmPickerMotion.compactSelectionScroll(filmScroll,viewport,contentWidth,localStart,localStart+width)
         if(current()!=id){source.haptic();selectionChanged=true;choose(id)}
         sync();dismiss()
     }
@@ -335,7 +352,23 @@ internal class FilmPickerOverlay(
         updatePlacement()
     }
 
+    private fun compactCardWidth()=sharedCardWidth.takeIf{it>0} ?: start.values.firstOrNull()?.width()?.roundToInt()
+        ?: cardWidth()
+    private fun compactSlotLeft(i:Int)=(i*(compactSlotPitch.takeIf{it>0f} ?: (compactCardWidth()+dp(4)).toFloat())).roundToInt()
+    private fun compactLocalLeft(i:Int):Int{
+        if(!filterChanged){
+            start[choicesNow[i].id]?.let{return (it.left-startDeck.left).roundToInt()+filmScroll-compact.carousel.paddingLeft}
+        }
+        return compact.strip.paddingLeft+compactSlotLeft(i)
+    }
+
     private fun startFor(id:String,i:Int):RectF?{
+        pickedCompactScroll?.let{scroll->
+            val x=startDeck.left+compact.carousel.paddingLeft+compactLocalLeft(i)-scroll
+            val right=x+compactCardWidth()
+            if(x>=startDeck.right||right<=startDeck.left)return null
+            return RectF(x,startDeck.top,right,startDeck.top+cardHeight())
+        }
         val original=start[id]
         if(original!=null)return original.takeIf{it.right>startDeck.left&&it.left<startDeck.right}
         if(!filterChanged)return null
@@ -487,7 +520,9 @@ internal class FilmPickerOverlay(
                 (v.parent as? ViewGroup)?.removeView(v)
                 compact.strip.addView(v,params)
             }
-            compact.carousel.scrollTo(if(filterChanged)0 else filmScroll,0)
+            val x=pickedCompactScroll ?: if(filterChanged)0 else filmScroll
+            compact.carousel.scrollTo(x,0)
+            (compact.carousel as? FilmStockScrollView)?.restoreAfterPicker(x)
             editor.importantForAccessibility=priorAccessibility
         }
         (parent as? ViewGroup)?.removeView(this);dismissed()

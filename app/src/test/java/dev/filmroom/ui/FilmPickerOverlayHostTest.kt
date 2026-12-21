@@ -183,6 +183,27 @@ class FilmPickerOverlayHostTest {
         assertEquals(1,f.host.childCount)
     }
 
+    @Test fun pickedCardReturnsDirectlyToTheCompactStripAfterExpandedScroll(){
+        val f=Fixture(shared=true)
+        f.filters.scrollTo(130,0)
+        f.attach();f.picker.expand();f.settle()
+        val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        grid.scrollTo(0,360)
+        val picked=f.cards.getValue("sample_15")
+        f.picker.pick("sample_15",picked)
+        assertEquals("sample_15",f.chosen)
+        val destination=checkNotNull(f.picker.pickedCompactScroll)
+        assertTrue(destination>0)
+        f.settle()
+        assertSame(f.strip,picked.parent)
+        assertEquals(destination,f.carousel.scrollX)
+        assertTrue(picked.left>=f.carousel.scrollX)
+        assertTrue(picked.right<=f.carousel.scrollX+f.carousel.width)
+        assertEquals(130,f.filters.scrollX)
+        f.settle()
+        assertEquals(destination,f.carousel.scrollX)
+    }
+
     @Test fun filteringReusesTheSameRowAndCardsAndDoesNotApplyStock(){
         val f=Fixture()
         f.filters.scrollTo(138,0)
