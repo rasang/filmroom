@@ -57,8 +57,11 @@ class FilmFilterActivityHostTest {
     layout()
     assertTrue(all(root).any{it.tag=="filmStock"})
     val selector=tagged("film-selector") as ViewGroup
-    assertEquals("film-filter-scroll",selector.getChildAt(0).tag)
-    assertTrue(selector.getChildAt(0) is HorizontalScrollView)
+    val filters=selector.getChildAt(0) as ViewGroup
+    assertSame(tagged("film-filter-scroll"),filters.getChildAt(0))
+    assertTrue(filters.getChildAt(0) is HorizontalScrollView)
+    assertSame(tagged("film-stock-expand"),filters.getChildAt(1))
+    assertTrue(filters.getChildAt(1).width >= 48*a.resources.displayMetrics.density)
     val expectedHeight=selector.height
     val expectedStripHeight=selector.getChildAt(1).height
     assertEquals(8,(selector.layoutParams as android.widget.LinearLayout.LayoutParams).topMargin)

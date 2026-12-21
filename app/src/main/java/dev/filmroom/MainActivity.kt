@@ -160,8 +160,7 @@ class MainActivity:ComponentActivity() {
     private val independentBorderPanel by lazy {
         dev.filmroom.ui.IndependentBorderPanel(this,{model.state.value},{next,commit,keepInput->
             if(model.state.value.editable){
-                if(!keepInput){
-                    if(next!=model.state.value.parameters)photo.haptic()
+                if(!keepInput || model.state.value.compositionEditing){
                     finishCompositionForParameterEdit()
                     photo.finishCompositionGesture()
                 }
@@ -171,6 +170,10 @@ class MainActivity:ComponentActivity() {
         },{
             landscapeSections["independentBorder"]?.key=emptyList()
             buildTools()
+        }, preview = { settings ->
+            imprintDialogSource = model.state.value.photo?.cacheKey
+            imprintDraftPreview = settings
+            bindImprintPreview(model.state.value)
         })
     }
     private var expandedTools:AlertDialog?=null
@@ -185,7 +188,9 @@ class MainActivity:ComponentActivity() {
     private var compositionReturnTool:String?=null;private var compositionReturnGroup:String?=null
     private var straightenDial:dev.filmroom.ui.StraightenDialView?=null
     private var straightenReset:Button?=null
-    private var builtCompositionEditing=false;private var builtCompositionAspect:Double?=null;private var boundCompositionEditing:Boolean?=null;private var boundCompare:Boolean?=null;private var builtParameters:EditorState?=null;private var builtRawSource:Boolean?=null;private var shownSource:String?=null;private var lastBitmap:android.graphics.Bitmap?=null
+    private var builtCompositionEditing=false;private var builtCompositionAspect:Double?=null;private var boundCompositionEditing:Boolean?=null;private var boundCompare:Boolean?=null;private var builtParameters:EditorState?=null;private var builtRawSource:Boolean?=null;private var lastBitmap:android.graphics.Bitmap?=null
+    private var shownPhoto: dev.filmroom.io.PhotoSource? = null
+    private val shownSource get() = shownPhoto?.cacheKey
     private val recipeImport: dev.filmroom.presets.RecipeImportDialog by lazy { dev.filmroom.presets.RecipeImportDialog(this,{it.showReadable()},{savedPresetDialogs.open()}) }
     private val recipeScanner: androidx.activity.result.ActivityResultLauncher<Intent> =registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->recipeImport.accept(result.resultCode,result.data)}
     private val picker=registerForActivityResult(object:ActivityResultContracts.PickVisualMedia(){
@@ -212,6 +217,7 @@ class MainActivity:ComponentActivity() {
         filmFilterScrollX=savedInstanceState?.getInt("filmFilterScrollX") ?: 0
         restoringFilmPicker=savedInstanceState?.getBoolean("filmPickerOpen") ?: false
         pendingSavedPreset=savedInstanceState?.getBundle("savedPresetDialog")
+        savedInstanceState?.let(independentBorderPanel::restore)
         pendingImprintDraft=savedInstanceState?.getBundle("imprintDraft");pendingImprintSource=savedInstanceState?.getString("imprintSource")
         restoredViewer=savedInstanceState?.getFloatArray("viewerNormalized");restoredZoom=savedInstanceState?.getFloatArray("zoom");restoredSource=savedInstanceState?.getString("zoomSource")
         lastToastAttempt=savedInstanceState?.getLong("lastToastAttempt") ?: 0
@@ -276,6 +282,7 @@ class MainActivity:ComponentActivity() {
         outState.putString("filmFilterCategory",filmFilterCategory.name);outState.putString("filmFilterBrand",filmFilterBrand);outState.putInt("filmFilterScrollX",filmFilterScrollX)
         outState.putBoolean("filmPickerOpen",filmPicker?.isExpanded==true || restoringFilmPicker)
         (savedPresetDialogs.capture() ?: pendingSavedPreset)?.let{outState.putBundle("savedPresetDialog",it)}
+        independentBorderPanel.save(tools, outState)
         imprintDialog?.takeIf{it.isShowing}?.let{outState.putBundle("imprintDraft",dev.filmroom.imprint.ImprintDialog.capture(it));outState.putString("imprintSource",imprintDialogSource)}
         exportBackgroundGuidance.save(outState)
         languageDialog?.takeIf{it.isShowing}?.let { outState.putInt("languageDraft",it.listView.checkedItemPosition) }
@@ -469,11 +476,24 @@ class MainActivity:ComponentActivity() {
         infoButton=iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c3154414c11),R.drawable.ic_info){settleHomeMotion();photoInfo()}
         frame.addView(infoButton,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.START).apply{leftMargin=dp(12);bottomMargin=dp(8)})
         frame.avoidControls(photo,infoButton,recipeButton,homeMotionButton,compare)
-        val toolColumn=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(surface);setPadding(dp(12),dp(8),dp(12),dp(8))}
+        val toolColumn=object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                if (wideLayout || selected != "independentBorder" || MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.AT_MOST) {
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                    return
+                }
+                // The body already excludes system bars and IME. Keep space for
+                // the photo plus its controls, and at least a field, error and tabs below.
+                val available = MeasureSpec.getSize(heightMeasureSpec)
+                val preview = minOf(available * 38 / 100, (available - dp(176)).coerceAtLeast(0))
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available - preview, MeasureSpec.AT_MOST))
+            }
+        }.apply { orientation=LinearLayout.VERTICAL;setBackgroundColor(surface);setPadding(dp(12),dp(8),dp(12),dp(8)) }
         body.addView(toolColumn,if(wideLayout)LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.45f).roundToInt().coerceAtLeast(240)),-1)else LinearLayout.LayoutParams(-1,-2))
-        // The current tool is measured at its natural height: never a vertically scrolling slot.
+        // Measure the category strip at its natural height. Only the weighted editor
+        // above it can shrink in the second pass, including after an inline error appears.
         toolHost=FrameLayout(this)
-        if(!wideLayout)toolColumn.addView(toolHost,LinearLayout.LayoutParams(-1,-2))
+        if(!wideLayout)toolColumn.addView(toolHost,LinearLayout.LayoutParams(-1,-2,1f))
         tools=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(0,0,0,dp(8))}
         val categories=HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false;background=shape(raised);isFillViewport=true}
         categoryBar=row().apply{setPadding(dp(4),dp(4),dp(4),dp(4))};categories.addView(categoryBar)
@@ -760,8 +780,14 @@ class MainActivity:ComponentActivity() {
         if(s.exporting)window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val hasPhoto=s.photo!=null
         val sourceChanged=hasPhoto && shownSource!=s.photo?.cacheKey
-        if(sourceChanged && shownSource!=null){imprintDialog?.dismiss();imprintDialog=null}
-        shownSource=s.photo?.cacheKey
+        // A redeveloped RAW may retain its file key. Rebind photo-owned listeners
+        // to the new source object without resetting zoom for the same file.
+        val photoChanged = shownPhoto !== s.photo
+        if (photoChanged) {
+            imprintDraftPreview = null
+            if (shownPhoto != null) { imprintDialog?.dismiss(); imprintDialog = null }
+        }
+        shownPhoto = s.photo
         welcomeScroll.visibility=if(hasPhoto)View.GONE else View.VISIBLE
         // The readout and original hint share one passive column, clear of the detail spinner.
         val showSourceBadge=hasPhoto && (s.compare || s.rendered==null)
@@ -795,7 +821,7 @@ class MainActivity:ComponentActivity() {
             s.compositionEditing && presentationReady && !s.compare){transform,commit->model.composition(transform,commit)}
         pendingImprintDraft?.takeIf{s.editable}?.let{draft->
             pendingImprintDraft=null
-            if(pendingImprintSource==s.photo?.cacheKey)showImprintDialog(draft)
+            if(pendingImprintSource==s.photo?.cacheKey)restoreLegacyImprintDialog(draft)
             pendingImprintSource=null
         }
         bindImprintPreview(s)
@@ -831,7 +857,7 @@ class MainActivity:ComponentActivity() {
         // Keep existing listeners/views during a gesture; every mutation reads current parameters.
         val rawSource=s.photo?.isRawSource==true
         val toolValues=builtParameters?.let{it.copy(composition=s.parameters.composition,crop=it.crop.copy(transform=s.parameters.crop.transform))}
-        if(!dragging && filmPicker==null && (sourceChanged || toolValues!=s.parameters || builtCompositionEditing!=s.compositionEditing ||
+        if(!dragging && filmPicker==null && (photoChanged || toolValues!=s.parameters || builtCompositionEditing!=s.compositionEditing ||
             (s.compositionEditing && builtCompositionAspect!=s.parameters.composition.targetAspect) || tools.tag!=s.editable || builtRawSource!=rawSource)){buildTools()}
         val straighten=if(s.parameters.filmBorder)s.parameters.composition.straightenDegrees else s.parameters.crop.transform.straightenDegrees
         straightenDial?.angle=straighten
@@ -1112,7 +1138,7 @@ class MainActivity:ComponentActivity() {
         val controls=controls()+extraControls()
         for(control in controls){
             val id=control.id
-            val value=when(id){"independentBorder"->listOf(p.independentBorder,p.imprint);"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
+            val value=when(id){"independentBorder"->listOf(p.independentBorder,p.imprint,s.photo,p.filmBorder,p.effectiveMediumFormat);"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
             val key=listOf(value,p.filmStock,p.paperStock,p.outputRoute,s.editable,control.active(p),if(group=="print")p.outputRoute else null,
                 if(id=="outputRoute" || id=="scanWhiteCorrection" || id=="scanBlackCorrection")listOf(p.isReversalFilm,p.preferredOutputRoute,p.scannerCorrectionSupported,p.scanWhiteCorrection,p.scanBlackCorrection)else null,
                 if(id=="profileCorrections")(s.photo?.isRawSource==true)else null)
@@ -1130,7 +1156,7 @@ class MainActivity:ComponentActivity() {
                 section.key=key
             }
             if(id=="independentBorder"){
-                val cropKey=listOf(s.compositionEditing,s.editable,p.frameStock,p.filmBorder,p.crop.mode,p.composition.targetAspect,p.effectiveMediumFormat,p.effectiveMediumPortrait)
+                val cropKey=listOf(s.compositionEditing,s.editable,p.frameStock,p.filmBorder,p.activeIndependentBorder?.style,p.crop.mode,p.composition.targetAspect,p.effectiveMediumFormat,p.effectiveMediumPortrait)
                 val crop=landscapeSections.getOrPut("composition"){
                     ParameterSection(LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="parameter-section:composition";setPadding(0,dp(8),0,dp(12))},emptyList()).also{tools.addView(it.view,LinearLayout.LayoutParams(-1,-2))}
                 }
@@ -1368,7 +1394,12 @@ class MainActivity:ComponentActivity() {
                     setOnDismissListener{scroll.removeView(tools);expandedTools=null;mountTools()};showReadable()
                 }
             },FrameLayout.LayoutParams(-1,-2))
-        }else toolHost.addView(tools,FrameLayout.LayoutParams(-1,-2))
+        } else if (selected == "independentBorder") {
+            toolHost.addView(ScrollView(this).apply {
+                tag = "border-tools-scroll"
+                addView(tools, FrameLayout.LayoutParams(-1, -2))
+            }, FrameLayout.LayoutParams(-1, -2))
+        } else toolHost.addView(tools,FrameLayout.LayoutParams(-1,-2))
     }
     private fun rememberStrip(binding:StripBinding){
         if(!binding.ready||binding.view.width<=0)return
@@ -1592,15 +1623,6 @@ class MainActivity:ComponentActivity() {
                 selector.compactSource=dev.filmroom.ui.FilmPickerCompactSource(selector,filterRow,filter,toggle,carousel,cards,referenceCards,empty)
             }
             drawSelector()
-            val infoRow=row()
-            val infoScroll=HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false;tag="border-options-scroll";addView(infoRow)}
-            // Retain the general photo-imprint launcher beside the film description.
-            infoRow.addView(button(dev.filmroom.imprint.ImprintText.SETTINGS.text(this),R.drawable.ic_time_date_settings){if(model.state.value.editable)haptic();showImprintDialog()}.apply{
-                tag="imprint-settings-button";background=shape(Color.TRANSPARENT)
-                maxLines=1;setHorizontallyScrolling(false);minimumHeight=dp(48)
-                enabled(this,s.editable)
-            },LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(8)})
-            target.addView(infoScroll,LinearLayout.LayoutParams(-1,-2))
     }
     private fun paperChoices(p:EditorState,s:EditorUiState,target:LinearLayout){
         val textPaint=android.text.TextPaint().apply{textSize=12f*resources.displayMetrics.scaledDensity}
@@ -1665,7 +1687,7 @@ class MainActivity:ComponentActivity() {
     private var imprintDialogSource:String?=null
     private var pendingImprintDraft:Bundle?=null
     private var pendingImprintSource:String?=null
-    private fun showImprintDialog(draft:Bundle?=null){
+    private fun restoreLegacyImprintDialog(draft:Bundle){
         if(imprintDialog?.isShowing==true)return
         val current=model.state.value;val source=current.photo ?: return
         if(!current.editable)return

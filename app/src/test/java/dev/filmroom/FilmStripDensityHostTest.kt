@@ -1,5 +1,7 @@
 package dev.filmroom
 
+import kotlin.math.roundToInt
+
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
@@ -90,7 +92,13 @@ class FilmStripDensityHostTest {
                 if(scale==1f){
                     assertEquals("No hidden leading gutter",0,first.left)
                     assertTrue("Two complete cards",second.right<=viewport)
-                    assertEquals("Exactly half third card at actual pane width",third.width/2f,(viewport-third.left).toFloat(),1f)
+                    // The compact and expanded cards now share the three-column
+                    // artwork box. The strip keeps its 2.5-slot pitch using trailing space.
+                    val gap=(4*density).roundToInt()
+                    val inner=(viewport-(24*density).roundToInt()-2*(7*density).roundToInt())/3
+                    assertEquals("Same card width as the grid",inner,third.width)
+                    assertEquals("Exactly half the third slot", (viewport-2*gap)/5f, (viewport-third.left).toFloat(),1f)
+                    assertTrue("Third card peeks into view",third.left < viewport && third.right > viewport)
                     assertTrue(kotlin.math.abs(first.width-second.width)<=1);assertTrue(kotlin.math.abs(first.width-third.width)<=1)
                 }
                 // Keep a real host-rendered 135-cartridge view as well as cinema stocks,
@@ -118,7 +126,8 @@ class FilmStripDensityHostTest {
                     assertNull(button.ellipsize)
                     assertTrue("Each card fits its viewport",button.width<=strip().width)
                     val textWidth=button.width-button.compoundPaddingLeft-button.compoundPaddingRight
-                    for(line in 0 until button.layout.lineCount)assertTrue("Whole label fits without clipping ${button.text}",button.layout.getLineWidth(line)<=textWidth+1)
+                    // getLineMax excludes the break space after the last visible glyph.
+                    for(line in 0 until button.layout.lineCount)assertTrue("Whole label fits without clipping ${button.text}",button.layout.getLineMax(line)<=textWidth+1)
                     for(line in 0 until button.layout.lineCount)assertEquals(0,button.layout.getEllipsisCount(line))
                 }
                 saveScreenshot(content, File(target, "${case.id}-last-stock.png"))

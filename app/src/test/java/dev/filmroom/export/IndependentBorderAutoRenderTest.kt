@@ -12,6 +12,8 @@ import dev.filmroom.model.EditorState
 import org.junit.Assert.*
 import org.junit.Test
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk=[29], application=android.app.Application::class)
 class IndependentBorderAutoRenderTest {
     private val square = IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135)
     private fun selected(stock: String, frame: IndependentBorderSelection.Template = square) =

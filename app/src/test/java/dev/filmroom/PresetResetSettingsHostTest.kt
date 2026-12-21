@@ -10,6 +10,8 @@ import android.view.ViewGroup
 import android.widget.*
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.io.PhotoSource
+import dev.filmroom.border.IndependentBorderSelection
+import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.model.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -97,7 +99,7 @@ class PresetResetSettingsHostTest {
             val(vm,flow)=setup(a,p)
             val appChoices=EditorPreferences(a);appChoices.resetOnImport=true;appChoices.restoreLastPhoto=false
             RawBatchPreferences(a).mode=RawBatchMode.LARGE
-            val reset=button(a,"恢复预设");assertTrue(reset.isEnabled)
+            val reset=button(a,a.getString(R.string.text_ae384296a4ac));assertTrue(reset.isEnabled)
             reset.performClick();shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));val first=ShadowAlertDialog.getLatestAlertDialog();assertTrue(first.isShowing)
             reset.performClick();assertSame(first,ShadowAlertDialog.getLatestAlertDialog())
             assertEquals(p,flow.value.parameters);first.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));assertEquals(p,flow.value.parameters)
@@ -116,10 +118,10 @@ class PresetResetSettingsHostTest {
         RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();val p=EditorState(brightness=2f);val(vm,flow)=setup(a,p);val key=flow.value.photo!!.cacheKey
-            button(a,"恢复预设").performClick();val dialog=ShadowAlertDialog.getLatestAlertDialog()
+            button(a,a.getString(R.string.text_ae384296a4ac)).performClick();val dialog=ShadowAlertDialog.getLatestAlertDialog()
             flow.value=flow.value.copy(parameters=p.copy(brightness=3f));dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));assertEquals(3f,flow.value.parameters.brightness)
             assertFalse(vm.restorePreset("not-$key",flow.value.parameters))
-            flow.value=flow.value.copy(compositionEditing=true);shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));assertFalse(button(a,"恢复预设").isEnabled)
+            flow.value=flow.value.copy(compositionEditing=true);shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));assertFalse(button(a,a.getString(R.string.text_ae384296a4ac)).isEnabled)
             assertFalse(vm.restorePreset(key,flow.value.parameters));assertEquals(3f,flow.value.parameters.brightness)
         }
     }
@@ -225,7 +227,9 @@ class PresetResetSettingsHostTest {
         try{for((reset,whiteHoles) in listOf(false to false,true to false,false to true,true to true))for(stock in listOf("kodak_gold_200","kodak_ektachrome_100")){
             prefs.resetOnImport=reset
             Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
-                val a=c.get();val p=EditorState(filmStock=stock,outputRoute=if(stock=="kodak_ektachrome_100")"direct" else "print",brightness=2f,grain=.2f,filmBorder=true,negativeWhiteHoles=whiteHoles,composition=CompositionTransform(.4,.6,1.7),crop=CropSettings(CropMode.SQUARE))
+                val a=c.get()
+                val frame = IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135, frame=19, whiteHoles=whiteHoles)
+                val p=EditorState(filmStock=stock,outputRoute=if(stock=="kodak_ektachrome_100")"direct" else "print",brightness=2f,grain=.2f,independentBorder=frame,negativeWhiteHoles=whiteHoles,composition=CompositionTransform(.4,.6,1.7),crop=CropSettings(CropMode.SQUARE))
                 val(vm,flow)=setup(a,p);val original=flow.value.photo
                 val oldHistory=EditHistory().apply{update(p)}
                 EditorViewModel::class.java.getDeclaredField("history").apply{isAccessible=true}.set(vm,oldHistory)
@@ -251,7 +255,9 @@ class PresetResetSettingsHostTest {
                 assertEquals(if(reset)0f else 2f,flow.value.parameters.brightness)
                 assertEquals(if(reset)1f else .2f,flow.value.parameters.grain)
                 assertEquals(CropSettings(),flow.value.parameters.crop);assertEquals(CompositionTransform(),flow.value.parameters.composition)
-                assertEquals("Only successful reset-ON import disables the border",!reset,flow.value.parameters.filmBorder)
+                assertFalse(flow.value.parameters.filmBorder)
+                assertEquals("Only successful reset-ON import disables the border",
+                    if (reset) IndependentBorderSelection.Off else frame, flow.value.parameters.independentBorder)
                 assertEquals("White-hole preference is independent of border enablement",whiteHoles,flow.value.parameters.negativeWhiteHoles)
                 assertEquals("Import retains film-specific white-hole capability",stock=="kodak_gold_200",flow.value.parameters.negativeWhiteHolesSupported)
                 assertEquals("Old photo edit/history must not be mutated",p,oldHistory.current)
@@ -315,8 +321,8 @@ class PresetResetSettingsHostTest {
         try{for((w,h)in listOf(320 to 640,360 to 780,740 to 320))for(font in listOf(1f,2f)){
             RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-mdpi");RuntimeEnvironment.setFontScale(font)
             Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
-                val a=c.get();layout(root(a),w,h);assertFalse(button(a,"恢复预设").isEnabled)
-                val toolbar=button(a,"恢复预设").parent as ViewGroup
+                val a=c.get();layout(root(a),w,h);assertFalse(button(a,a.getString(R.string.text_ae384296a4ac)).isEnabled)
+                val toolbar=button(a,a.getString(R.string.text_ae384296a4ac)).parent as ViewGroup
                 assertEquals(7,all(toolbar).filterIsInstance<Button>().size)
                 val image=Bitmap.createBitmap(w,toolbar.height,Bitmap.Config.ARGB_8888);toolbar.draw(Canvas(image));File(out,"toolbar-${w}-font$font.png").outputStream().use{image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()
             }

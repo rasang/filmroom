@@ -1,6 +1,7 @@
 package dev.filmroom
 
 import dev.filmroom.ui.haptic
+import dev.filmroom.ui.filmroomSwitch
 
 import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.HistoryText
@@ -96,10 +97,8 @@ class SettingsActivity : ComponentActivity() {
                 addView(label(description,13f,muted).apply{setPadding(0,0,dp(12),0);setLineSpacing(dp(3).toFloat(),1f);tag="settings-preference-description"})
             }
             row.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
-            val toggle=Switch(this).apply{contentDescription=title;isChecked=checked;minimumHeight=dp(48);minimumWidth=dp(48);showText=false;tag="settings-preference-switch"
-                thumbTintList=ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(accent,muted))
-                trackTintList=ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(Color.rgb(104,76,46),FilmroomPalette.track))
-                setOnCheckedChangeListener{button,value->button.haptic();onChange(value)}
+            val toggle = filmroomSwitch(title, checked, onChange = onChange).apply {
+                tag = "settings-preference-switch"
             }
             labels.setOnClickListener{toggle.toggle()};row.addView(toggle,LinearLayout.LayoutParams(-2,dp(48)))
             photoSection.addView(row)

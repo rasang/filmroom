@@ -43,7 +43,7 @@ class LandscapeParametersHostTest {
         val vm=vm(a);await{(EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}.get(vm) as? Job)?.isCompleted==true}
         vm.localDetailEnabled=false;vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
         dev.filmroom.border.BorderCatalog.initialize(a.assets){vm.borderMemorySnapshot()}
-        vm.renderPreview={source,_,_,_->source.copy(Bitmap.Config.ARGB_8888,false)};vm.detailPreviewEdge={96}
+        vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
         val source=Bitmap.createBitmap(96,72,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
         (EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(vm) as MutableStateFlow<EditorUiState>).value=EditorUiState(photo=PhotoSource(File(a.cacheDir,"landscape-controls-fixture"),"fixture.jpg","image/jpeg",640,480,0),original=source,rendered=if(render)null else source,parameters=EditorState())
         if(render){vm.parameters(EditorState());await{vm.state.value.canExport}}
@@ -172,7 +172,7 @@ class LandscapeParametersHostTest {
             val priorAdjust=adjustShadow.lastHapticFeedbackPerformed()
             val priorForward=forwardedShadow.lastHapticFeedbackPerformed()
             adjust.performClick()
-            assertEquals(Haptic.CLICK.constant,Shadows.shadowOf(root(a)).lastHapticFeedbackPerformed())
+            assertEquals(Haptic.CLICK.constant,Shadows.shadowOf(field(a,"root") as View).lastHapticFeedbackPerformed())
             assertEquals(priorAdjust,adjustShadow.lastHapticFeedbackPerformed())
             assertEquals(priorForward,forwardedShadow.lastHapticFeedbackPerformed())
             await{model.state.value.compositionEditing};layout(a)

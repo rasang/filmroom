@@ -4,7 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -77,7 +77,7 @@ class ReviewedFilmRollArtworkHostTest {
                 var minX=240;var minY=240;var maxX=-1;var maxY=-1
                 for(y in 0 until 240)for(x in 0 until 240)if(bitmap.getPixel(x,y) ushr 24>0){minX=minOf(minX,x);minY=minOf(minY,y);maxX=maxOf(maxX,x);maxY=maxOf(maxY,y)}
                 assertEquals(listOf(47,39,197,208),listOf(minX,minY,maxX+1,maxY+1))
-                assertTrue(FilmStockArtwork.drawable(app,stock) is BitmapDrawable)
+                assertFilmArtwork(app,stock,FilmStockArtwork.drawable(app,stock))
             } finally {bitmap.recycle()}
             val row=rows.single{it.getString("profile_id")==stock}
             assertEquals(listOf("135","120"),(0 until row.getJSONArray("illustrated_formats").length()).map{row.getJSONArray("illustrated_formats").getString(it)})
@@ -116,16 +116,14 @@ class ReviewedFilmRollArtworkHostTest {
             (MainActivity::class.java.getDeclaredField("photo").apply{isAccessible=true}.get(a) as PhotoView).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,_,_,_->source.copy(Bitmap.Config.ARGB_8888,false)};vm.detailPreviewEdge={96}
+            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(400,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.EXACTLY));root.layout(0,0,400,800);shadowOf(Looper.getMainLooper()).idle()}
             fun strip()=all(root).filterIsInstance<HorizontalScrollView>().single{it.tag=="strip:films"}
             fun selected(stock:String) {
                 val card=all(strip()).filterIsInstance<Button>().single{it.isSelected}
                 assertEquals(stock,card.tag);assertEquals(stock,flow.value.parameters.filmStock)
-                val art=card.compoundDrawables.filterIsInstance<BitmapDrawable>().single()
-                val expected=app.assets.open(FilmStockArtwork.assetPath(stock)!!).use{BitmapFactory.decodeStream(it)}
-                try{assertTrue(stock,art.bitmap.sameAs(expected))}finally{expected.recycle()}
+                assertFilmArtwork(app,stock,card.compoundDrawables[1])
             }
             for(stock in reviewed.keys) {
                 val original=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
@@ -165,5 +163,29 @@ class ReviewedFilmRollArtworkHostTest {
                 println("REVIEWED ROLL UI PASS stock=$stock distinctArtwork=true has135=true has120=${stock in reviewed120}")
             }
         }} finally {app.getSharedPreferences("local-session",0).edit().clear().commit()}
+    }
+}
+
+/** Compare the packaged asset to what the centered card really draws, including its transparent margins. */
+internal fun assertFilmArtwork(app: Application, stock: String, art: Drawable) {
+    val bitmap=app.assets.open(FilmStockArtwork.assetPath(stock)!!).use{BitmapFactory.decodeStream(it)}
+    val result=Bitmap.createBitmap(240,240,Bitmap.Config.ARGB_8888)
+    val expected=Bitmap.createBitmap(240,240,Bitmap.Config.ARGB_8888)
+    val original=art.copyBounds()
+    try {
+        val ink=android.graphics.Rect()
+        for (y in 0 until bitmap.height) for (x in 0 until bitmap.width)
+            if (bitmap.getPixel(x,y) ushr 24 > 8) ink.union(x,y,x+1,y+1)
+        assertFalse(stock,ink.isEmpty)
+        val scale=180f/maxOf(ink.width(),ink.height())
+        val dx=ink.width()*scale/2; val dy=ink.height()*scale/2
+        Canvas(expected).drawBitmap(bitmap,ink,android.graphics.RectF(120-dx,120-dy,120+dx,120+dy),
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG))
+        art.setBounds(0,0,240,240)
+        art.draw(Canvas(result))
+        assertTrue(stock,result.sameAs(expected))
+    } finally {
+        art.bounds=original
+        result.recycle();expected.recycle();bitmap.recycle()
     }
 }

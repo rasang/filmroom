@@ -48,7 +48,7 @@ class Reviewed135ActivityHostTest {
             (MainActivity::class.java.getDeclaredField("photo").apply{isAccessible=true}.get(a) as PhotoView).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,_,_,_->source.copy(Bitmap.Config.ARGB_8888,false)}
+            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)}
             vm.detailPreviewEdge={96}
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             fun layout(){root.measure(View.MeasureSpec.makeMeasureSpec(400,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.EXACTLY));root.layout(0,0,400,800)}

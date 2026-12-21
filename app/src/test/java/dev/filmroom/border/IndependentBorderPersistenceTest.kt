@@ -7,6 +7,8 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk=[29], application=android.app.Application::class)
 class IndependentBorderPersistenceTest {
     @Test fun frozenSnapshotAndSmallerThumbnailKeepSelectionAfterEditorSwitch() {
         val start=IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135,frame=27,modelMark="TEST 200")

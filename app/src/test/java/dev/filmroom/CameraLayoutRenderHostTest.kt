@@ -201,8 +201,10 @@ class CameraLayoutRenderHostTest {
             for(index in 0 until sections.childCount){
                 val section=sections.getChildAt(index)
                 vertical.scrollTo(0,section.top);layout(root,740,320)
-                val slider=all(section).filterIsInstance<android.widget.SeekBar>().single()
-                val rect=android.graphics.Rect();assertTrue(slider.getGlobalVisibleRect(rect));assertEquals(slider.height,rect.height());assertTrue(slider.height>=48)
+                val control=if (section.tag=="parameter-section:profileCorrections")
+                    all(section).filterIsInstance<dev.filmroom.ui.SettledChoiceSelector>().single()
+                else all(section).filterIsInstance<android.widget.SeekBar>().single()
+                val rect=android.graphics.Rect();assertTrue(control.getGlobalVisibleRect(rect));assertEquals(control.height,rect.height());assertTrue(control.height>=48)
             }
             val output=Bitmap.createBitmap(root.width,root.height,Bitmap.Config.ARGB_8888);root.draw(Canvas(output))
             File("build/ui-host-renders/740x320-font2-expanded-adjust.png").outputStream().use{output.compress(Bitmap.CompressFormat.PNG,100,it)};output.recycle()

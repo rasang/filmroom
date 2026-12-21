@@ -218,7 +218,7 @@ class ImprintActivityHostTest {
             vm.localDetailEnabled=false;photo(a).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(RuntimeEnvironment.getApplication().assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={input,_,_,_->input.copy(Bitmap.Config.ARGB_8888,false)}
+            vm.renderPreview={input,params,photo,_->dev.filmroom.toolbarPreview(input,params,photo)}
             vm.detailPreviewEdge={384}
             val original=Bitmap.createBitmap(384,256,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val p=EditorState()
@@ -240,16 +240,27 @@ class ImprintActivityHostTest {
             }
         }
         fun selectTool(id:String){all(controlsRoot).singleOrNull{it.tag==id}?.performClick();layout()}
-        fun imprintTools(){filmTools()}
+        fun imprintTools(){
+            selectTool("independentBorder")
+            idleUi()
+            tagged("border-inline-tool:DATE").performClick()
+            idleUi()
+            layout()
+        }
         fun filmTools(){selectTool("filmStock")}
-        fun toggleArchivedBorder(){
+        fun toggleArchivedBorder(stage:Int = 1){
             val p=flow.value.parameters
-            vm.parameters(p.selectFilmBorder(!p.filmBorder))
+            vm.parameters(p.selectFilmBorder(!p.filmBorder).copy(filmBorderStage=stage))
             settle()
         }
         fun tagged(tag:String)=all(controlsRoot).single{it.tag==tag}
-        fun open():AlertDialog {
-            idleUi();filmTools();tagged("imprint-settings-button").performClick();idleUi()
+        // This compatibility path is only reachable with pre-migration saved state.
+        // Preserve the original dialog lifecycle coverage independently of the visible editor.
+        fun restoreLegacyDraft():AlertDialog {
+            idleUi()
+            MainActivity::class.java.getDeclaredMethod("restoreLegacyImprintDialog", android.os.Bundle::class.java)
+                .apply { isAccessible = true }.invoke(a, android.os.Bundle())
+            idleUi()
             val dialog=field(a,"imprintDialog") as AlertDialog
             assertTrue(dialog.isShowing);return dialog
         }
@@ -263,9 +274,11 @@ class ImprintActivityHostTest {
             "canExport=${s.canExport} editable=${s.editable} busy=${s.busy} updating=${s.updating} refining=${s.previewRefining} sameParameters=${s.renderedParameters==s.parameters} samePlan=${boundPlan(photo(a))===s.imprintPlan} plan=${s.imprintPlan} bound=${boundPlan(photo(a))} message=${s.message} engine=${s.engineUnavailable} compare=${s.compare} border=${s.parameters.filmBorder} exposure=${s.parameters.imprint.exposure}"
         }){flow.value.canExport && flow.value.renderedParameters==flow.value.parameters && boundPlan(photo(a))===flow.value.imprintPlan}
         fun applyDate() {
-            val dialog=open()
-            dialog.window!!.decorView.findViewWithTag<Switch>("imprint-date-switch").isChecked=true
-            apply(dialog,flow.value.parameters.imprint.copy(dateStyle="contax_t2",dateEnabled=true))
+            imprintTools()
+            val expected=flow.value.parameters.imprint.copy(dateStyle="contax_t2",dateEnabled=true)
+            (tagged("imprint-date-switch") as Switch).isChecked=true
+            settle()
+            assertEquals(expected,flow.value.parameters.imprint)
             assertFalse(checkNotNull(flow.value.imprintPlan).isEmpty)
         }
         override fun close() {
@@ -298,10 +311,8 @@ class ImprintActivityHostTest {
         assertNull(root.findViewWithTag<View>("imprint-time-value"))
         assertNotNull(root.findViewWithTag<TextView>("imprint-date-error"))
     }
-    private fun assertSelectorGap(f:Fixture) {
-        val settings=f.tagged("imprint-settings-button")
-        assertEquals("border-options-scroll",((settings.parent as View).parent as View).tag)
-        assertTrue(settings.height>=48)
+    private fun assertNoOldEntry(f:Fixture) {
+        assertTrue(all(f.controlsRoot).none { it.tag=="imprint-settings-button" || it.tag=="border-options-scroll" })
         assertTrue(all(f.controlsRoot).none { it.tag=="imprint" || it.tag=="parameter-section:imprint" })
     }
     private fun captureDialog(name:String,dialog:AlertDialog,width:Int,height:Int) {
@@ -313,7 +324,7 @@ class ImprintActivityHostTest {
     @Test fun nativePickerPendingSelectionsSurviveRotationAcrossPresentationModes() {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
             for(kind in listOf("date")) {
-                val parent=f.open()
+                val parent=f.restoreLegacyDraft()
                 val initial=openDatePicker(parent)
                 initial.updateDate(2000,1,29)
                 for(landscape in listOf(true,false)) {
@@ -344,7 +355,7 @@ class ImprintActivityHostTest {
     @Test fun actualActivityNativePickersCancelBackRecreationAndManualApplyArePerPhoto() {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
             f.applyDate();val applied=f.flow.value.parameters.imprint
-            val cancelled=f.open();assertPickerControls(cancelled)
+            val cancelled=f.restoreLegacyDraft();assertPickerControls(cancelled)
             assertEquals("2025-04-28 12:34:56",draftDateTime(cancelled))
             captureDialog("portrait-date-style-dialog",cancelled,400,760)
             val datePicker=openDatePicker(cancelled)
@@ -353,10 +364,10 @@ class ImprintActivityHostTest {
             assertEquals("2000-01-02 12:34:56",draftDateTime(cancelled));chooseStyle(cancelled,1)
             click(cancelled,AlertDialog.BUTTON_NEGATIVE)
             assertEquals(applied,f.flow.value.parameters.imprint)
-            val back=f.open()
+            val back=f.restoreLegacyDraft()
             assertEquals("2025-04-28 12:34:56",draftDateTime(back))
             chooseStyle(back,2);back.onBackPressed();idleUi();assertFalse(back.isShowing);assertEquals(applied,f.flow.value.parameters.imprint)
-            val pending=f.open();chooseStyle(pending,3);chooseDate(pending,2000,1,2)
+            val pending=f.restoreLegacyDraft();chooseStyle(pending,3);chooseDate(pending,2000,1,2)
             val pendingDate=openDatePicker(pending);pendingDate.updateDate(2000,0,3)
             assertEquals("2000-01-02 12:34:56",draftDateTime(pending))
             assertEquals("date",ImprintDialog.capture(pending).getString("imprint-picker"))
@@ -383,7 +394,7 @@ class ImprintActivityHostTest {
             assertEquals(applied.copy(dateStyle="canon_luna",manualDateTime="2000-01-03 12:34:56"),f.flow.value.parameters.imprint)
             assertEquals(f.frozen,f.source.photoMetadata.toJson())
             assertEquals("00年1月3日",ImprintContent.from(f.source.photoMetadata,f.flow.value.parameters.imprint).date)
-            val reopened=f.open();assertEquals("2000-01-03 12:34:56",draftDateTime(reopened))
+            val reopened=f.restoreLegacyDraft();assertEquals("2000-01-03 12:34:56",draftDateTime(reopened))
             reopened.window!!.decorView.findViewWithTag<View>("imprint-restore-capture").performClick()
             assertEquals("2025-04-28 12:34:56",draftDateTime(reopened))
             f.apply(reopened,f.flow.value.parameters.imprint.copy(manualDateTime=null))
@@ -391,7 +402,7 @@ class ImprintActivityHostTest {
             assertFalse("Restoring the source date does not enable a border",f.flow.value.parameters.filmBorder)
             assertEquals("Restoring the source date preserves the edge-data preference",
                 applied.exposure,f.flow.value.parameters.imprint.exposure)
-            val unavailable=f.open()
+            val unavailable=f.restoreLegacyDraft()
             val edge=unavailable.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
             assertFalse(edge.isEnabled);assertEquals(applied.exposure,edge.isChecked);assertEquals(.38f,edge.alpha,0f)
             click(unavailable,AlertDialog.BUTTON_NEGATIVE)
@@ -405,7 +416,7 @@ class ImprintActivityHostTest {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
             f.applyDate()
             f.vm.parameters(f.flow.value.parameters.let{it.copy(filmBorder=true,imprint=it.imprint.copy(exposure=true))});f.settle()
-            val d=f.open();chooseStyle(d,3);chooseDate(d,2000,1,2)
+            val d=f.restoreLegacyDraft();chooseStyle(d,3);chooseDate(d,2000,1,2)
             val pendingChild=openDatePicker(d);pendingChild.updateDate(2012,1,29)
             val replacement=source("imprint-replacement.jpg","1999:12:31 23:59:59")
             val before=f.flow.value.parameters
@@ -414,7 +425,7 @@ class ImprintActivityHostTest {
             // A retained old Apply listener must also reject the new source.
             click(d,AlertDialog.BUTTON_POSITIVE)
             assertSame(replacement,f.flow.value.photo);assertEquals(before,f.flow.value.parameters)
-            val latest=f.open();assertEquals("1999-12-31 23:59:59",draftDateTime(latest))
+            val latest=f.restoreLegacyDraft();assertEquals("1999-12-31 23:59:59",draftDateTime(latest))
             chooseStyle(latest,0);chooseDate(latest,2001,2,3)
             f.apply(latest,f.flow.value.parameters.imprint.copy(dateStyle="contax_t2",manualDateTime="2001-02-03 23:59:59"))
             assertEquals("2001-02-03 23:59:59",f.flow.value.parameters.imprint.manualDateTime)
@@ -426,7 +437,7 @@ class ImprintActivityHostTest {
             assertNull(f.flow.value.busy);assertSame(replacement,f.flow.value.photo)
             assertEquals("A failed import cannot clear the current photo override",beforeFailedImport,f.flow.value.parameters)
             assertEquals("2001-02-03 23:59:59",f.flow.value.parameters.imprint.manualDateTime)
-            val stale=f.open();chooseDate(stale,2010,11,12)
+            val stale=f.restoreLegacyDraft();chooseDate(stale,2010,11,12)
             val staleChild=openDatePicker(stale);staleChild.updateDate(2010,10,13)
             val incoming=File(RuntimeEnvironment.getApplication().cacheDir,"imprint-real-import.png")
             val bitmap=Bitmap.createBitmap(384,256,Bitmap.Config.ARGB_8888)
@@ -469,12 +480,12 @@ class ImprintActivityHostTest {
             assertNull(ImprintContent.displayDateTime(f.flow.value.photo!!.photoMetadata,f.flow.value.parameters.imprint))
         }
     }
-    @Test fun settingsEntryAndIndependentSwitchesWorkInPortraitAndLandscape() {
+    @Test fun restoredLegacyDraftAndIndependentSwitchesWorkInPortraitAndLandscape() {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
-            f.filmTools();f.layout();assertSelectorGap(f)
+            f.filmTools();f.layout();assertNoOldEntry(f)
             assertTrue(all(f.controlsRoot).filterIsInstance<Button>().none { it.text==f.a.getString(dev.filmroom.R.string.text_61ea0b0d9ed0) })
             val initial=f.flow.value.parameters.imprint
-            val off=f.open();val offRoot=off.window!!.decorView
+            val off=f.restoreLegacyDraft();val offRoot=off.window!!.decorView
             assertFalse(offRoot.findViewWithTag<Switch>("imprint-date-switch").isChecked)
             assertFalse(offRoot.findViewWithTag<Switch>("imprint-exposure-switch").isChecked)
             assertEquals(View.GONE,offRoot.findViewWithTag<View>("imprint-date-settings").visibility)
@@ -483,7 +494,7 @@ class ImprintActivityHostTest {
             assertEquals(initial,f.flow.value.parameters.imprint)
             click(off,AlertDialog.BUTTON_NEGATIVE)
             f.toggleArchivedBorder()
-            val dialog=f.open();val root=dialog.window!!.decorView
+            val dialog=f.restoreLegacyDraft();val root=dialog.window!!.decorView
             val exposure=root.findViewWithTag<Switch>("imprint-exposure-switch")
             val date=root.findViewWithTag<Switch>("imprint-date-switch")
             assertSame(exposure.parent,date.parent)
@@ -495,14 +506,14 @@ class ImprintActivityHostTest {
             assertEquals(View.VISIBLE,root.findViewWithTag<View>("imprint-date-settings").visibility)
             assertEquals(initial,f.flow.value.parameters.imprint)
             f.apply(dialog,initial.copy(dateStyle="contax_t2",dateEnabled=true,exposure=true))
-            val disable=f.open();disable.window!!.decorView.findViewWithTag<Switch>("imprint-date-switch").performClick()
+            val disable=f.restoreLegacyDraft();disable.window!!.decorView.findViewWithTag<Switch>("imprint-date-switch").performClick()
             f.apply(disable,f.flow.value.parameters.imprint.copy(dateEnabled=false))
             val before=f.flow.value.parameters.imprint
             RuntimeEnvironment.setQualifiers("w800dp-h400dp-land-mdpi");f.controller.recreate();f.layout()
-            await("landscape film settings binds"){all(f.root).any{it.tag=="imprint-settings-button"}}
-            f.layout();assertSelectorGap(f)
+            await("landscape film settings binds"){all(f.root).any{it.tag=="border-inline-tool:DATE"}}
+            f.layout();assertNoOldEntry(f)
             assertEquals(before,f.flow.value.parameters.imprint)
-            val landscape=f.open();val landscapeRoot=landscape.window!!.decorView
+            val landscape=f.restoreLegacyDraft();val landscapeRoot=landscape.window!!.decorView
             assertTrue(landscapeRoot.findViewWithTag<Switch>("imprint-exposure-switch").isChecked)
             assertFalse(landscapeRoot.findViewWithTag<Switch>("imprint-date-switch").isChecked)
             val picker=openDatePicker(landscape)
@@ -519,7 +530,7 @@ class ImprintActivityHostTest {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
             val saved=ImprintSettings("canon_luna","top_left",1.31,.29,true,dateEnabled=true,manualDateTime="2001-02-03 04:05:06")
             f.vm.parameters(f.flow.value.parameters.copy(filmBorder=true,imprint=saved));f.settle()
-            val dialog=f.open()
+            val dialog=f.restoreLegacyDraft()
             dialog.window!!.decorView.findViewWithTag<Switch>("imprint-date-switch").performClick()
             dialog.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch").performClick();idleUi()
             assertTrue(checkNotNull(boundPlan(photo(f.a))).isEmpty)
@@ -540,25 +551,25 @@ class ImprintActivityHostTest {
     }
     @Test fun exposureIsDisabledWithoutBorderAndRestoresSelectionAfterRepeatedToggles() {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
-            val blocked=f.open();val disabled=blocked.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
+            val blocked=f.restoreLegacyDraft();val disabled=blocked.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
             assertFalse(disabled.isEnabled);assertEquals(.38f,disabled.alpha,0f)
             assertFalse(disabled.createAccessibilityNodeInfo().isEnabled)
             disabled.isChecked=true;idleUi();assertFalse(disabled.isChecked)
             f.apply(blocked,f.flow.value.parameters.imprint)
             f.toggleArchivedBorder()
-            val active=f.open();val enabled=active.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
+            val active=f.restoreLegacyDraft();val enabled=active.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
             assertTrue(enabled.isEnabled);enabled.performClick()
             f.apply(active,f.flow.value.parameters.imprint.copy(exposure=true))
             val saved=f.flow.value.parameters.imprint
             repeat(2) {
                 f.toggleArchivedBorder()
-                val hidden=f.open();val off=hidden.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
+                val hidden=f.restoreLegacyDraft();val off=hidden.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
                 assertFalse(off.isEnabled);assertTrue(off.isChecked)
                 assertEquals(saved,f.flow.value.parameters.imprint)
                 assertTrue(checkNotNull(boundPlan(photo(f.a))).isEmpty)
                 click(hidden,AlertDialog.BUTTON_NEGATIVE)
                 f.toggleArchivedBorder()
-                val available=f.open();val on=available.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
+                val available=f.restoreLegacyDraft();val on=available.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
                 assertTrue(on.isEnabled);assertTrue(on.isChecked)
                 assertFalse(checkNotNull(boundPlan(photo(f.a))).isEmpty)
                 click(available,AlertDialog.BUTTON_NEGATIVE)
@@ -569,8 +580,8 @@ class ImprintActivityHostTest {
     @Test fun narrowLargeFontSettingsAndSwitchesStayAccessibleWithoutOverlap() {
         RuntimeEnvironment.setQualifiers("w320dp-h800dp-port-mdpi");RuntimeEnvironment.setFontScale(1.5f)
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
-            f.filmTools();f.layout();assertSelectorGap(f)
-            val dialog=f.open();val root=dialog.window!!.decorView
+            f.filmTools();f.layout();assertNoOldEntry(f)
+            val dialog=f.restoreLegacyDraft();val root=dialog.window!!.decorView
             val date=root.findViewWithTag<Switch>("imprint-date-switch")
             date.performClick();idleUi()
             captureDialog("narrow-large-font-date-style-dialog",dialog,320,760)
@@ -587,9 +598,9 @@ class ImprintActivityHostTest {
     @Test fun chineseDateControlsUseNativePickersWithoutTypedEntry() {
         dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
-            f.imprintTools();f.layout();assertSelectorGap(f)
+            f.imprintTools();f.layout();assertNoOldEntry(f)
             capture("chinese-portrait-date-data-panel",f.root)
-            val dialog=f.open();assertPickerControls(dialog)
+            val dialog=f.restoreLegacyDraft();assertPickerControls(dialog)
             val root=dialog.window!!.decorView
             assertNull(root.findViewWithTag<View>("imprint-time-note"))
             captureDialog("chinese-portrait-date-style-dialog",dialog,400,760)
@@ -618,7 +629,9 @@ class ImprintActivityHostTest {
             assertEquals(CropMode.FREE,f.flow.value.parameters.crop.mode)
             f.tagged("crop-confirm").performClick();f.settle()
             assertEquals(settings,f.flow.value.parameters.imprint);assertNotNull(f.flow.value.cropPresentation)
-            f.toggleArchivedBorder()
+            // Only a post-composed frame owns an overlay plan. The stage-1 fixture
+            // bakes the imprint into its pixels before the scientific pass.
+            f.toggleArchivedBorder(stage=0)
             assertTrue(f.flow.value.parameters.filmBorder);assertNotNull(f.flow.value.presentation)
             assertEquals(settings,f.flow.value.parameters.imprint);assertFalse(checkNotNull(f.flow.value.imprintPlan).isEmpty)
             f.tagged("composition").performClick();await("frame editor opens"){f.flow.value.compositionEditing};f.layout()
@@ -643,6 +656,270 @@ class ImprintActivityHostTest {
             val plan=checkNotNull(f.flow.value.imprintPlan);assertFalse(plan.isEmpty)
             assertEquals(f.flow.value.rendered!!.width,plan.width);assertEquals(f.flow.value.rendered!!.height,plan.height)
             assertEquals(f.frozen,f.source.photoMetadata.toJson());assertSame(f.source,f.flow.value.photo)
+        }
+    }
+    private fun assertExportMatchesPreview(state: EditorUiState) {
+        val preview = checkNotNull(state.imprintPlan)
+        val source = checkNotNull(state.photo)
+        val original = checkNotNull(state.original)
+        val frozen = dev.filmroom.export.ExportGeometry.freeze(state.parameters,
+            original.width, original.height, source.originalWidth, source.originalHeight)
+        val exported = ImprintPlan.create(state.parameters.imprint, source.photoMetadata,
+            frozen.outputWidth, frozen.outputHeight, frozen.border)
+        assertEquals(preview.width, exported.width)
+        assertEquals(preview.height, exported.height)
+        assertEquals(preview.omittedFieldCount, exported.omittedFieldCount)
+        assertEquals(preview.stamps.size, exported.stamps.size)
+        for ((a, b) in preview.stamps.zip(exported.stamps)) {
+            assertEquals(listOf(a.left,a.top,a.right,a.bottom),listOf(b.left,b.top,b.right,b.bottom))
+            val live = IntArray(a.raster.width)
+            val output = IntArray(b.raster.width)
+            repeat(a.raster.height) { y ->
+                a.raster.writeArgbRow(y,live)
+                b.raster.writeArgbRow(y,output)
+                assertArrayEquals(live,output)
+            }
+        }
+    }
+
+    @Test fun inlineDateEditsArePerPhotoWithRealGlyphsPickerUndoAndNoBorder() {
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.filmTools()
+            assertNoOldEntry(f)
+            capture("inline-stock-no-date-row", f.root)
+            f.applyDate()
+            f.layout()
+            assertNull(field(f.a, "imprintDialog"))
+            val form = f.tagged("imprint-form")
+            assertTrue(all(form).none { it is EditText })
+            val group = f.tagged("imprint-style") as RadioGroup
+            assertEquals(4, group.childCount)
+            capture("inline-style-first", f.root)
+            ImprintSettings.DATE_STYLES.drop(1).forEachIndexed { i, style ->
+                val radio = group.getChildAt(i) as android.widget.RadioButton
+                val sample = radio.compoundDrawables[3] as android.graphics.drawable.BitmapDrawable
+                assertTrue(sample.bitmap.width > 40 && sample.bitmap.height > 10)
+                radio.performClick()
+                assertEquals(style, f.flow.value.parameters.imprint.effectiveDateStyle)
+            }
+            f.layout()
+            val strip = f.tagged("imprint-style-strip") as android.widget.HorizontalScrollView
+            assertTrue(group.getChildAt(3).right <= strip.scrollX + strip.width)
+            val date = f.tagged("imprint-date-value") as Button
+            assertTrue(date.text.contains("2025-04-28"))
+            assertFalse((f.tagged("imprint-exposure-switch") as Switch).isEnabled)
+            assertEquals(View.GONE, f.tagged("imprint-placement").visibility)
+            val before = f.flow.value.parameters
+            fun picker(): DatePickerDialog {
+                date.performClick()
+                idleUi()
+                return ShadowAlertDialog.getLatestAlertDialog() as DatePickerDialog
+            }
+            val cancelled = picker()
+            capture("inline-calendar", checkNotNull(cancelled.window).decorView, 384, 760)
+            cancelled.updateDate(2000, 1, 29)
+            click(cancelled, AlertDialog.BUTTON_NEGATIVE)
+            assertEquals(before, f.flow.value.parameters)
+            val selected = picker()
+            selected.updateDate(2000, 1, 29)
+            click(selected, AlertDialog.BUTTON_POSITIVE)
+            f.settle()
+            assertEquals("2000-02-29 12:34:56", f.flow.value.parameters.imprint.manualDateTime)
+            assertTrue(date.text.contains("2000-02-29"))
+            assertTrue(group.getChildAt(3).contentDescription.contains("00年2月29日"))
+            (f.tagged("imprint-corner") as android.widget.Spinner).setSelection(3)
+            f.layout()
+            idleUi()
+            (f.tagged("imprint-size") as android.widget.SeekBar).progress=70
+            (f.tagged("imprint-glow") as android.widget.SeekBar).progress=34
+            f.settle()
+            val live=f.flow.value
+            assertFalse(live.parameters.filmBorder)
+            assertNull(live.parameters.activeIndependentBorder)
+            assertEquals("top_left",live.parameters.imprint.corner)
+            assertEquals(1.3,live.parameters.imprint.size,1e-8)
+            assertEquals(.34,live.parameters.imprint.glow,1e-8)
+            assertExportMatchesPreview(live)
+            assertEquals(1,live.imprintPlan!!.stamps.size)
+            assertTrue(live.imprintPlan.stamps.single().let{ it.left < 30 && it.top < 30 })
+            assertEquals(f.frozen, f.source.photoMetadata.toJson())
+            f.layout()
+            capture("inline-date-no-border", f.root)
+            reveal(f.tagged("imprint-glow"))
+            capture("inline-date-adjustments", f.root)
+            f.tagged("imprint-restore-capture").performClick()
+            f.settle()
+            assertTrue(date.text.contains("2025-04-28"))
+            assertNull(f.flow.value.parameters.imprint.manualDateTime)
+            f.vm.undo()
+            f.settle()
+            assertEquals(live.parameters, f.flow.value.parameters)
+            f.vm.redo()
+            f.settle()
+            assertNull(f.flow.value.parameters.imprint.manualDateTime)
+        }
+    }
+
+    @Test fun inlineNativeCalendarSurvivesRotationAndRejectsAChangedPhoto() {
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.applyDate()
+            f.tagged("imprint-date-value").performClick()
+            idleUi()
+            val first=ShadowAlertDialog.getLatestAlertDialog() as DatePickerDialog
+            first.updateDate(2024, 1, 29)
+            RuntimeEnvironment.setQualifiers("w800dp-h400dp-land-mdpi")
+            f.controller.recreate()
+            idleUi()
+            await("inline calendar restored for the same photo"){
+                val picker = ShadowAlertDialog.getLatestAlertDialog()
+                picker is DatePickerDialog && picker !== first && picker.isShowing
+            }
+            val restored=ShadowAlertDialog.getLatestAlertDialog() as DatePickerDialog
+            assertFalse(first.isShowing)
+            assertEquals(29,restored.datePicker.dayOfMonth)
+            assertNull(f.flow.value.parameters.imprint.manualDateTime)
+            click(restored, AlertDialog.BUTTON_POSITIVE)
+            f.settle()
+            assertEquals("2024-02-29 12:34:56",f.flow.value.parameters.imprint.manualDateTime)
+            f.tagged("imprint-date-value").performClick()
+            idleUi()
+            val stale=ShadowAlertDialog.getLatestAlertDialog() as DatePickerDialog
+            stale.updateDate(2011,9,3)
+            val staleRestore=f.tagged("imprint-restore-capture")
+            // A RAW redevelopment can keep the same key while changing the source object.
+            val next=source(f.source.cacheKey,"2003:12:31 23:59:59")
+            val before=f.flow.value.parameters
+            f.flow.value=f.flow.value.copy(photo=next)
+            await("changing photos dismisses the inline calendar"){!stale.isShowing}
+            staleRestore.performClick()
+            assertEquals(before,f.flow.value.parameters)
+            f.tagged("imprint-restore-capture").performClick()
+            assertNull(f.flow.value.parameters.imprint.manualDateTime)
+            assertTrue((f.tagged("imprint-date-value") as Button).text.contains("2003-12-31"))
+        }
+    }
+
+    @Test fun independentFormatsRespectEdgeSupportAndCarryDateAndExposurePreferences() {
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.selectTool("independentBorder")
+            fun tap(tag:String) {
+                val view=f.tagged(tag)
+                assertTrue(tag,view.isEnabled)
+                view.performClick()
+                idleUi()
+                f.layout()
+            }
+            tap("border-master-switch")
+            f.settle()
+            capture("inline-template-135",f.root)
+            tap("border-format:120")
+            tap("border-size:MF66")
+            f.settle()
+            capture("inline-template-120",f.root)
+            tap("border-inline-tool:DATE")
+            tap("imprint-exposure-switch")
+            tap("imprint-date-switch")
+            tap("imprint-placement:edge")
+            f.settle()
+            val edge=f.flow.value
+            assertTrue(edge.parameters.imprint.exposure)
+            assertEquals("edge",edge.parameters.imprint.datePlacement)
+            assertTrue(ImprintPlan.edgeDateSupported(edge.presentation))
+            assertFalse(f.tagged("imprint-corner").isEnabled)
+            assertFalse(f.tagged("imprint-size").isEnabled)
+            assertTrue(f.tagged("imprint-glow").isEnabled)
+            assertExportMatchesPreview(edge)
+            assertTrue(edge.imprintPlan!!.stamps.size > 1)
+            val border = checkNotNull(edge.presentation)
+            assertTrue(edge.imprintPlan.stamps.all { (it.top+it.bottom)/2 >= border.top + border.photoHeight })
+            assertTrue((f.tagged("imprint-exposure-preview") as TextView).text.contains("ISO400"))
+            reveal(f.tagged("imprint-size"))
+            capture("inline-date-120-edge",f.root)
+            tap("border-inline-tool:TEMPLATES")
+            tap("border-format:135")
+            f.settle()
+            tap("border-inline-tool:DATE")
+            assertEquals(View.GONE, f.tagged("imprint-placement").visibility)
+            assertTrue(f.tagged("imprint-corner").isEnabled)
+            assertTrue(f.tagged("imprint-size").isEnabled)
+            assertExportMatchesPreview(f.flow.value)
+            val framed = checkNotNull(f.flow.value.presentation)
+            val stamps = checkNotNull(f.flow.value.imprintPlan).stamps
+            assertTrue(stamps.size > 1)
+            assertEquals(1, stamps.count { it.top >= framed.top && it.bottom <= framed.top+framed.photoHeight })
+            tap("border-inline-tool:TEMPLATES")
+            tap("border-master-switch")
+            f.settle()
+            capture("inline-template-off",f.root)
+            tap("border-inline-tool:DATE")
+            assertFalse(f.tagged("imprint-exposure-switch").isEnabled)
+            assertEquals(1,f.flow.value.imprintPlan!!.stamps.size)
+            tap("border-inline-tool:TEMPLATES")
+            tap("border-master-switch")
+            tap("border-format:120")
+            f.settle()
+            assertEquals(edge.parameters,f.flow.value.parameters)
+        }
+    }
+
+    @Test fun narrowPortraitImeAndInlineErrorKeepTabsAtFullHeightAndClickable() {
+        RuntimeEnvironment.setQualifiers("w320dp-h720dp-port-mdpi")
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.selectTool("independentBorder")
+            f.tagged("border-master-switch").performClick()
+            f.settle()
+            f.tagged("border-inline-tool:MARK").performClick()
+            idleUi()
+            f.layout()
+            val tabs = field(f.a, "categoryBar") as LinearLayout
+            val fullHeight=tabs.height
+            val input=f.tagged("border-mark-input") as EditText
+            input.requestFocus()
+            fun ime(bottom:Int) {
+                val insets=androidx.core.view.WindowInsetsCompat.Builder()
+                    .setInsets(androidx.core.view.WindowInsetsCompat.Type.ime(),androidx.core.graphics.Insets.of(0,0,0,bottom))
+                    .build()
+                val editor=field(f.a,"root") as View
+                androidx.core.view.ViewCompat.dispatchApplyWindowInsets(editor,insets)
+                f.layout()
+                assertEquals(bottom, editor.paddingBottom)
+            }
+            ime(338)
+            input.setText("不支持")
+            input.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE)
+            f.layout()
+            idleUi()
+            f.layout()
+            val error=f.tagged("border-inline-error")
+            assertEquals(View.VISIBLE,error.visibility)
+            assertEquals(fullHeight,tabs.height)
+            assertTrue(tabs.height>=48)
+            assertTrue("Keep a usable photograph above its controls",photo(f.a).height>=48)
+            val scroll=f.tagged("border-tools-scroll") as ScrollView
+            assertTrue(scroll.getChildAt(0).height > scroll.height)
+            val adjust=f.tagged("adjust") as Button
+            val area=android.graphics.Rect()
+            assertTrue(error.getGlobalVisibleRect(area))
+            assertEquals("Validation message must be fully readable",error.height,area.height())
+            assertTrue(input.getGlobalVisibleRect(area))
+            assertEquals("Invalid input must stay visible",input.height,area.height())
+            assertTrue(input.hasFocus())
+            assertTrue(adjust.getGlobalVisibleRect(area))
+            assertTrue(area.height()>=adjust.lineHeight)
+            assertTrue(adjust.text.isNotBlank())
+            assertTrue(area.bottom<=720-338)
+            capture("inline-mark-ime-error",f.root)
+            ime(0)
+            assertEquals(fullHeight,tabs.height)
+            assertTrue(scroll.getChildAt(0).height<=scroll.height)
+            ime(338)
+            assertTrue(adjust.performClick())
+            f.layout()
+            assertTrue(f.tagged("adjust").isSelected)
+            assertTrue(all(f.root).none { it.tag=="border-tools-scroll" })
         }
     }
 }

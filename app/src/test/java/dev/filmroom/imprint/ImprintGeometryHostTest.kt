@@ -71,8 +71,9 @@ class ImprintGeometryHostTest {
         assertEquals(26,supported)
         assertFalse(ImprintPlan.exposureSupported(BorderSnapshot.authored("kodak_2302","test",1280,960)))
     }
-    @Test fun ten120StocksFiveFormatsTwoOrientationsFourStylesAndBothDatePlacementsClearAllMarks() {
-        val stocks=MediumFormatStocks.profiles.values.toSet().filter{MediumImprintMarks.layout(medium(it,MediumFormat.MF66,false))!=null};assertEquals(12,stocks.size)
+    @Test fun supported120StocksFiveFormatsTwoOrientationsFourStylesAndBothDatePlacementsClearAllMarks() {
+        val stocks=MediumFormatStocks.profiles.values.toSet().filter{MediumImprintMarks.layout(medium(it,MediumFormat.MF66,false))!=null}
+        assertEquals(15,stocks.size)
         for(stock in stocks)for(format in MediumFormat.entries)for(portrait in listOf(false,true))
             for(style in styles)for(placement in ImprintSettings.PLACEMENTS) {
                 val b=medium(stock,format,portrait)

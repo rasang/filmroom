@@ -73,11 +73,12 @@ class SpektraLabProfilesHostTest {
         assertEquals(previous,returned)
         for(id in listOf("halationBounces","halationDecay"))assertTrue(id,returned.controlSupported(id))
     }
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test fun reviewedSelectorArtworkNeverBorrowsAnotherStockOrEnablesAnUnreviewedFrame() {
         val app=RuntimeEnvironment.getApplication()
         for(id in FilmProfileCapabilities.spektraLabFilms) {
             assertEquals("film-rolls/$id.webp",FilmStockArtwork.assetPath(id))
-            assertTrue(FilmStockArtwork.drawable(app,id) is android.graphics.drawable.BitmapDrawable)
+            assertFilmArtwork(app,id,FilmStockArtwork.drawable(app,id))
             assertTrue(BorderCatalog.available(id))
             val p=EditorState(filmBorder=true).selectFilm(id,if(id in bw)paper else "kodak_2383","print","kodak_portra_endura")
             val has120=dev.filmroom.border.MediumFormatStocks.available(id)

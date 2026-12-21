@@ -46,20 +46,6 @@ class CompositionToolbarActivityHostTest {
     private fun idle()=shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10))
     private fun await(done:()->Boolean){repeat(1500){idle();if(done())return;Thread.sleep(5)};error("Toolbar Activity timeout")}
 
-    /** Identity scientific stub with the current pre-imaging delivery contract.
-     * Real snapshot/catalog/compositor remain active; no native film-colour claim. */
-    private suspend fun toolbarPreview(source:Bitmap,params:EditorState,photo:PhotoSource?):Bitmap {
-        if(!params.preImagingBorder)return source.copy(Bitmap.Config.ARGB_8888,false)
-        val original=checkNotNull(photo)
-        val presentation=checkNotNull(kotlinx.coroutines.currentCoroutineContext()[dev.filmroom.engine.PreviewPresentationContext])
-        return dev.filmroom.border.BorderPreview.owned {
-            val border=dev.filmroom.border.PreImagingInput.snapshot(params,source.width,source.height,
-                original.originalWidth,original.originalHeight)
-            val raster=BorderCatalog.resolve(border)
-            dev.filmroom.border.BorderPreview.compose(source,border,raster).also{presentation.border=border}
-        }
-    }
-
     @Test fun straightenWheelRotatesLiveResetsCancelsAndCommitsAsOneUndo(){
         val app=RuntimeEnvironment.getApplication();app.getSharedPreferences("local-session",0).edit().clear().commit()
         val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
@@ -134,10 +120,11 @@ class CompositionToolbarActivityHostTest {
             val initial=original.copy(Bitmap.Config.ARGB_8888,false);val params=EditorState()
             state.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"toolbar-source"),"fixture.jpg","image/jpeg",640,480,0),original=original,rendered=initial,parameters=params,renderedParameters=params)
             await{photo.bitmap===initial}
-            fun toggle()=all(root).filterIsInstance<Switch>().single{it.text.toString()=="边框水印"}
+            // The historical pre-imaging path is only reachable through archived parameters.
+            fun toggleArchivedBorder()=vm.parameters(state.value.parameters.let{it.selectFilmBorder(!it.filmBorder)})
             fun category(id:String){all(field(a,"categoryBar") as View).single{it.tag==id}.performClick();idle()}
             val action=field(a,"compositionButton") as Button
-            toggle().performClick();await{state.value.presentation!=null && state.value.canExport}
+            toggleArchivedBorder();await{state.value.presentation!=null && state.value.canExport}
             assertTrue(state.value.parameters.preImagingBorder)
             assertTrue(photo.preImagingCompositionPreview)
             assertNull(state.value.interactiveBorder)
@@ -189,7 +176,7 @@ class CompositionToolbarActivityHostTest {
             action.performClick();await{state.value.compositionEditing};vm.composition(third.copy(centerX=.52),true);idle();confirm();val fourth=state.value.parameters.composition
             stock.performClick();await{state.value.parameters.filmStock==stock.tag};assertEquals(stock.tag,state.value.parameters.filmStock);assertEquals(fourth,state.value.parameters.composition)
             await{state.value.canExport}
-            toggle().performClick();await{!state.value.parameters.filmBorder && !state.value.compositionEditing && action.visibility==View.VISIBLE}
+            toggleArchivedBorder();await{!state.value.parameters.filmBorder && !state.value.compositionEditing && action.visibility==View.VISIBLE}
             assertEquals(fourth,state.value.parameters.composition)
             (field(a,"undo") as Button).performClick();await{state.value.parameters.filmBorder && state.value.canExport}
             assertEquals(fourth,state.value.parameters.composition)
@@ -262,7 +249,9 @@ class CompositionToolbarActivityHostTest {
             tagged("crop-mode:SQUARE").performClick();assertEquals(CropMode.SQUARE,state.value.parameters.crop.mode)
             assertFalse("Draft must not be exportable",state.value.canExport)
             tagged("crop-cancel").performClick();await{!state.value.compositionEditing && state.value.canExport}
-            assertEquals(before,state.value.parameters);assertTrue(all(tools).any{it is Switch})
+            assertEquals(before,state.value.parameters)
+            assertTrue(all(tools).any{it.tag=="film-selector"})
+            assertFalse(all(tools).any{it.tag=="imprint-settings-button"})
             action.performClick();await{state.value.compositionEditing};tagged("crop-mode:FREE").performClick()
             a.onBackPressedDispatcher.onBackPressed();await{!state.value.compositionEditing && state.value.canExport}
             assertFalse(a.isFinishing);assertEquals(before,state.value.parameters)
@@ -357,7 +346,7 @@ class CompositionToolbarActivityHostTest {
             val tools=field(after,"tools") as ViewGroup
             assertEquals(9,all(tools).count{(it.tag as? String)?.startsWith("crop-mode:")==true})
             all(tools).single{it.tag=="crop-cancel"}.performClick();await{!state.value.compositionEditing && state.value.canExport}
-            assertEquals(committed,state.value.parameters);assertTrue(all(tools).any{it is Switch})
+            assertEquals(committed,state.value.parameters);assertTrue(all(tools).any{it.tag=="border-master-switch" && it is Switch})
         }finally{controller.pause().stop().destroy();RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")}
     }
 

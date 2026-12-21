@@ -171,8 +171,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val previousParameters=mutable.value.parameters
         // A fresh photo with reset enabled also starts without a border. Toolbar preset restore
         // intentionally keeps its existing presentation policy; do not change processingPreset.
-        val importParameters=(if(EditorPreferences(getApplication()).resetOnImport)processingPreset(previousParameters).copy(filmBorder=false) else previousParameters).forLiveSessionRestore().let{it.copy(imprint=it.imprint.forNewPhoto())}
-            .copy(composition=CompositionTransform(),crop=CropSettings())
+        val startingParameters = if (EditorPreferences(getApplication()).resetOnImport)
+            processingPreset(previousParameters).selectFilmBorder(false)
+        else previousParameters
+        val importParameters = startingParameters.forLiveSessionRestore().copy(
+            imprint = startingParameters.imprint.forNewPhoto(), composition = CompositionTransform(), crop = CropSettings()
+        )
         operationJob=viewModelScope.launch {
             mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
             var loaded: LoadedPhoto?=null

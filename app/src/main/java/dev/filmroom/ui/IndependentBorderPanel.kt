@@ -9,7 +9,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.graphics.drawable.StateListDrawable
+import android.os.Bundle
 import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
@@ -24,8 +24,10 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.Switch
+import android.widget.RadioGroup
 import android.widget.TextView
+import android.widget.ScrollView
+import androidx.core.view.doOnLayout
 import dev.filmroom.EditorUiState
 import dev.filmroom.R
 import dev.filmroom.border.IndependentBorderSelection
@@ -34,6 +36,7 @@ import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.border.IndependentCompact135
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.imprint.ImprintSettings
+import dev.filmroom.imprint.ImprintDialog
 import dev.filmroom.model.EditorState
 import org.json.JSONObject
 
@@ -43,6 +46,7 @@ internal class IndependentBorderPanel(
     private val state: ()->EditorUiState,
     private val update: (EditorState, Boolean, Boolean)->Unit,
     private val redraw: ()->Unit,
+    private val preview: (ImprintSettings?) -> Unit = {},
 ) {
     private enum class Section(val text: Int,val icon: Int) {
         TEMPLATES(R.string.border_panel_templates,R.drawable.ic_border),
@@ -52,6 +56,40 @@ internal class IndependentBorderPanel(
     }
     private val prefs=activity.getSharedPreferences("independent-border-editor-ui",Context.MODE_PRIVATE)
     private var section=Section.TEMPLATES
+    private var pendingPicker: Bundle? = null
+    private var pickerSource: String? = null
+    private var formGeneration = 0L
+
+    fun save(root: View, out: Bundle) {
+        out.putString("border-section", section.name)
+        ImprintDialog.pickerState(root)?.let {
+            out.putBundle("border-date-picker", it)
+            out.putString("border-date-source", state().photo?.cacheKey)
+        }
+    }
+
+    fun restore(saved: Bundle) {
+        section = Section.entries.firstOrNull { it.name == saved.getString("border-section") } ?: Section.TEMPLATES
+        pendingPicker = saved.getBundle("border-date-picker")
+        pickerSource = saved.getString("border-date-source")
+    }
+
+    private fun dateControls(s: EditorUiState): View {
+        val source = checkNotNull(s.photo)
+        val generation = formGeneration
+        val picker = pendingPicker?.takeIf { pickerSource == source.cacheKey }
+        pendingPicker = null
+        fun current() = state().takeIf {
+            generation == formGeneration && it.editable && it.photo === source && section == Section.DATE
+        }
+        return ImprintDialog.inline(activity, s.parameters, source.photoMetadata, picker, onPreview = {
+            if (current() != null) preview(it)
+        }) { imprint ->
+            val latest = current()?.parameters ?: return@inline
+            if (imprint != latest.imprint) update(latest.copy(imprint = imprint), true, true)
+        }
+    }
+
     private var draft135=saved("135")
     private var draft120=saved("120")
     private var lastMedium=prefs.getBoolean("last_medium",false)
@@ -98,12 +136,17 @@ internal class IndependentBorderPanel(
         val d=active ?: preferred(lastMedium)
         val on=active!=null
         val enabled=s.editable && on
-        if(!on && section!=Section.TEMPLATES){section=Section.TEMPLATES}
+        formGeneration++
+        if (!on && section != Section.DATE && s.editable) section = Section.TEMPLATES
         return column().apply {
             tag="independent-border-panel";setPadding(dp(12),dp(6),dp(12),dp(8))
             addView(strip("border-inline-tools",row().apply{
                 for(tool in Section.entries) {
-                    val item=chip(string(tool.text),tool==section,enabled){section=tool;redraw()}
+                    // Date on the photo is independent of both the border and its master switch.
+                    val available = s.editable && (on || tool == Section.TEMPLATES || tool == Section.DATE)
+                    val item=chip(string(tool.text),tool==section,available){
+                        if (section != tool) { section=tool; redraw() }
+                    }
                     item.tag="border-inline-tool:${tool.name}"
                     val icon=activity.getDrawable(tool.icon)?.mutate()
                     icon?.setBounds(0,0,dp(17),dp(17));icon?.setTint(if(tool==section)FilmroomPalette.accent else FilmroomPalette.ink)
@@ -121,8 +164,7 @@ internal class IndependentBorderPanel(
                             if (!isOn && current!=null) {remember(current);update(now.parameters.selectIndependentBorder(IndependentBorderSelection.Off),true,false)}
                         }
                     })
-                    element(this,chip("135",!d.style.isMedium,enabled){mutate{preferred(false)}}.apply{tag="border-format:135"})
-                    element(this,chip("120",d.style.isMedium,enabled){mutate{preferred(true)}}.apply{tag="border-format:120"})
+                    element(this,formatSwitch(d.style.isMedium, enabled))
                     val portrait=d.portrait
                     val direction=string(if(portrait)R.string.border_panel_portrait else R.string.border_panel_landscape)
                     val nextDirection=string(if(portrait)R.string.border_panel_landscape else R.string.border_panel_portrait)
@@ -152,12 +194,13 @@ internal class IndependentBorderPanel(
                         updateImprint{i,_->i.copy(exposure=checked)}
                     })
                 }))
-            }else{
+            } else if (section == Section.DATE) {
+                if (s.editable) addView(dateControls(s), lp())
+            } else {
                 addView(fields(s.parameters,d,enabled),lp().apply{topMargin=dp(6)})
             }
         }
     }
-    private fun imprintDate(i:ImprintSettings)=i.manualDateTime?.substringBefore(' ')
     private fun modelLabel(p:EditorState,d:Template)=d.modelMark ?: p.resolvedIndependentBorder?.modelMark?.takeIf { it.isNotEmpty() }
     private fun fields(p:EditorState,t:Template,enabled:Boolean)=column().apply{
         setPadding(dp(4),dp(5),dp(4),dp(8))
@@ -221,36 +264,6 @@ internal class IndependentBorderPanel(
                     if(n==null && raw.isNotEmpty())null else now.selectIndependentBorder(s.copy(frame=n))
                 }
             }
-            Section.DATE->{
-                val i=p.imprint
-                val input=entry(imprintDate(i).orEmpty(),"YYYY-MM-DD",10,InputType.TYPE_CLASS_DATETIME,"border-date-input",enabled)
-                addView(toggle(string(R.string.border_panel_date),i.dateEnabled,enabled,"border-date-switch"){visible->
-                    updateImprint{old,b->old.copy(dateEnabled=visible,datePlacement=if(b.style.isMedium)old.datePlacement else "photo")}
-                },lp())
-                val restore=chip(string(R.string.border_panel_restore_capture_date),false,enabled){
-                    updateImprint{old,_->old.copy(manualDateTime=null)}
-                }.apply{
-                    tag="border-restore-capture-date"
-                    visibility=if(i.manualDateTime==null) View.GONE else View.VISIBLE
-                }
-                entryRow(this,input,restore)
-                val error=addInlineError(this,R.string.border_panel_invalid_date)
-                if(t.style.isMedium)addView(row().apply{
-                    element(this,chip(string(R.string.border_panel_date_photo),i.datePlacement=="photo",enabled){
-                        updateImprint{old,_->old.copy(dateEnabled=true,datePlacement="photo")}
-                    }.apply{tag="border-date-placement:photo"})
-                    element(this,chip(string(R.string.border_panel_date_edge),i.datePlacement=="edge",enabled){
-                        updateImprint{old,_->old.copy(dateEnabled=true,datePlacement="edge")}
-                    }.apply{tag="border-date-placement:edge"})
-                },lp().apply{topMargin=dp(4)})
-                bindEntry(input,error,{updated->restore.visibility=if(updated.imprint.manualDateTime==null) View.GONE else View.VISIBLE}){now,b,raw->
-                    if(raw.isNotEmpty()&&ImprintSettings.parseDate(raw)==null) null else {
-                        val time=now.imprint.manualDateTime?.substringAfter(' ') ?: "00:00:00"
-                        now.copy(imprint=now.imprint.copy(manualDateTime=raw.ifEmpty{null}?.let{"$it $time"},
-                            dateEnabled=true,datePlacement=if(b.style.isMedium)now.imprint.datePlacement else "photo"))
-                    }
-                }
-            }
             else->Unit
         }
     }
@@ -280,7 +293,24 @@ internal class IndependentBorderPanel(
                 return false
             }
             val next=parse(current.parameters,old,raw) ?:run{
-                if(commit)error.visibility=View.VISIBLE
+                if (commit) {
+                    error.visibility = View.VISIBLE
+                    // Wait for the new line to have bounds. A post alone may run
+                    // before layout, and intermediate rows do not scroll themselves.
+                    error.doOnLayout {
+                        val scroll = generateSequence(error.parent) { it.parent }
+                            .filterIsInstance<ScrollView>().firstOrNull() ?: return@doOnLayout
+                        scroll.post {
+                            if (error.isShown && input.hasFocus()) {
+                                val bounds = Rect()
+                                error.getDrawingRect(bounds)
+                                scroll.offsetDescendantRectToMyCoords(error, bounds)
+                                val target = bounds.bottom + scroll.paddingBottom + dp(4) - scroll.height
+                                if (target > scroll.scrollY) scroll.scrollTo(0, target)
+                            }
+                        }
+                    }
+                }
                 return false
             }
             error.visibility=View.GONE
@@ -316,7 +346,7 @@ internal class IndependentBorderPanel(
         isClickable=true;isFocusable=true;this.isEnabled=enabled;this.isSelected=isSelected;alpha=if(enabled)1f else .38f
         background=choiceBackground(isSelected)
         setPadding(dp(6),dp(5),dp(6),dp(4))
-        setOnClickListener{if(enabled)onTap()}
+        setOnClickListener{if(enabled && !isSelected){haptic();onTap()}}
         val bmp=thumbCache.get(style) ?: loadDetail(style)?.also { thumbCache.put(style,it) }
         addView(ImageView(activity).apply{
             tag="border-template-detail:${style.assetKey}"
@@ -393,52 +423,65 @@ internal class IndependentBorderPanel(
         backgroundTintList=null
         background=choiceBackground(selected)
         isSelected=selected;isEnabled=enabled;alpha=if(enabled)1f else .38f
-        setOnClickListener{if(isEnabled)action()}
+        setOnClickListener{if(isEnabled){haptic();action()}}
     }
-    private fun toggle(text:String,checked:Boolean,enabled:Boolean,id:String,action:(Boolean)->Unit)=Switch(activity).apply {
-        tag=id;this.text=text;maxLines=1;this.isChecked=checked;this.isEnabled=enabled
-        minimumHeight=dp(44);setPadding(dp(2),0,dp(5),0);switchPadding=dp(8);textSize=12f
-        setTextColor(FilmroomPalette.ink);alpha=if(enabled)1f else .38f
-        showText=false;splitTrack=false;switchMinWidth=dp(38)
-        // Give the track an actual fill and outline instead of tinting the system's
-        // translucent track with the same surface color as the panel.
-        trackTintList=null;thumbTintList=null
-        trackDrawable=switchStates(
-            switchShape(38,22,0xFF725236.toInt(),0xFFB17F4B.toInt(),3),
-            switchShape(38,22,0xFF3B3B3B.toInt(),0xFF686868.toInt(),3),
-        )
-        thumbDrawable=switchStates(
-            switchShape(16,16,FilmroomPalette.accent),
-            switchShape(16,16,FilmroomPalette.ink),
-        )
-        setOnCheckedChangeListener{_,on->if(isEnabled)action(on)}
-    }
-    private fun switchStates(checked:GradientDrawable,off:GradientDrawable)=StateListDrawable().apply{
-        addState(intArrayOf(android.R.attr.state_checked),checked)
-        addState(intArrayOf(),off)
-    }
-    private fun switchShape(width:Int,height:Int,color:Int,stroke:Int?=null,inset:Int=0)=
-        object:GradientDrawable(){
-            override fun getPadding(padding:Rect):Boolean {
-                padding.set(dp(inset),0,dp(inset),0)
-                return inset>0
-            }
-        }.apply{
-            setSize(dp(width),dp(height));cornerRadius=dp(height/2).toFloat();setColor(color)
-            if(stroke!=null)setStroke(dp(1),stroke)
+    private fun toggle(text:String,checked:Boolean,enabled:Boolean,id:String,action:(Boolean)->Unit) =
+        activity.filmroomSwitch(text, checked, enabled, action).apply {
+            tag = id
+            this.text = text
+            maxLines = 1
+            setPadding(dp(2), 0, dp(5), 0)
+            switchPadding = dp(8)
+            textSize = 12f
+            setTextColor(FilmroomPalette.ink)
         }
+
+    // Two mutually exclusive choices share a single track. The separate master is a binary Switch.
+    private fun formatSwitch(medium: Boolean, enabled: Boolean) = RadioGroup(activity).apply {
+        tag = "border-format-switch"
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        isEnabled = enabled
+        alpha = if (enabled) 1f else .38f
+        fun capsule(color: Int) = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(color)
+        }
+        background = android.graphics.drawable.InsetDrawable(capsule(FilmroomPalette.inset), 0, dp(6), 0, dp(6))
+        setPadding(dp(3), 0, dp(3), 0)
+        for (is120 in listOf(false, true)) {
+            val active = is120 == medium
+            val option = HapticRadioButton(activity).apply {
+                id = View.generateViewId()
+                text = if (is120) "120" else "135"
+                tag = "border-format:$text"
+                buttonDrawable = null
+                gravity = Gravity.CENTER
+                setPadding(dp(5), 0, dp(5), 0)
+                textSize = 13f
+                isSingleLine = true
+                isSelected = active
+                isEnabled = enabled
+                setTextColor(if (active) FilmroomPalette.onAccent else FilmroomPalette.ink)
+                val fill = if (active) FilmroomPalette.accent else Color.TRANSPARENT
+                background = android.graphics.drawable.InsetDrawable(
+                    RippleDrawable(ColorStateList.valueOf(0x22FFFFFF), capsule(fill), capsule(Color.WHITE)),
+                    0, dp(9), 0, dp(9)
+                )
+                minimumWidth = dp(48)
+                minimumHeight = dp(48)
+                setOnClickListener { if (enabled && !active) mutate { preferred(is120) } }
+            }
+            addView(option, RadioGroup.LayoutParams(-2, -2))
+            if (active) check(option.id)
+        }
+    }
     private fun entry(value:String,hint:String,max:Int,type:Int,id:String,enabled:Boolean)=EditText(activity).apply{
         tag=id;inputType=type;isSingleLine=true;imeOptions=EditorInfo.IME_ACTION_DONE
         filters=arrayOf(InputFilter.LengthFilter(max));setText(value);this.hint=hint;contentDescription=hint
         setPadding(dp(10),0,dp(8),0);minHeight=dp(44);textSize=13f
         setTextColor(FilmroomPalette.ink);setHintTextColor(FilmroomPalette.muted);background=background(FilmroomPalette.inset,FilmroomPalette.divider)
         isEnabled=enabled
-    }
-    private fun entryRow(parent:LinearLayout,input:EditText,action:Button){
-        parent.addView(row().apply{
-            addView(input,LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)})
-            element(this,action)
-        },lp())
     }
     private fun label(name:Int)=TextView(activity).apply {
         text=string(name);textSize=11f;setTextColor(FilmroomPalette.muted);setPadding(dp(2),dp(3),dp(2),dp(3))

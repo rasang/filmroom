@@ -57,7 +57,10 @@ class FilmStockScrollView @JvmOverloads constructor(context:Context,private val 
             val scale=resources.configuration.fontScale
             // Large accessibility text may show fewer items rather than clipped or tiny labels.
             val readable=if(scale>1.35f)(112*density*scale).roundToInt() else (48*density).roundToInt()
-            val ideal=((viewport-2*gap)/2.5f).coerceAtLeast(readable.toFloat()).coerceAtMost(viewport.toFloat())
+            // Include the trailing gap in the maximum pitch. Otherwise the final
+            // card can be clipped on the left at maximum scroll with large text.
+            val maxSlot = if (sharePickerCardSize) (viewport-gap).coerceAtLeast(1) else viewport
+            val ideal=((viewport-2*gap)/2.5f).coerceAtLeast(readable.toFloat()).coerceAtMost(maxSlot.toFloat())
             // Preserve the horizontal strip's familiar pitch, but give the actual card the
             // same bounds it will occupy in the three-column picker. Use the spare width
             // as margin, not as a wider text layout or a wider selected background.

@@ -82,7 +82,7 @@ class MediumFormatActivityHostTest {
             }
             await{all(root).any{it.tag=="independentBorder"}};layout();noMisplacedControls()
             assertFalse(all(root).any{(it.tag as? String)?.startsWith("composition-format:")==true})
-            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)})
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder).copy(filmBorderStage=0)})
             await{flow.value.canExport && flow.value.presentation!=null}
             assertFalse("Film cards must not contain frame controls",all(root).any{(it.tag as? String)?.startsWith("composition-format:")==true})
             val baseline=flow.value.parameters;val initialCalls=scienceCalls
@@ -133,7 +133,7 @@ class MediumFormatActivityHostTest {
             assertTrue(flow.value.parameters.negativeWhiteHolesSupported)
             assertEquals(initialCalls,scienceCalls);assertEquals(35f,flow.value.parameters.filmFormatMm,0f)
             // Border OFF keeps all existing plain crop modes and never shows 120 choices.
-            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)});await{flow.value.canExport}
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder).copy(filmBorderStage=0)});await{flow.value.canExport}
             tagged("composition").performClick();await{flow.value.compositionEditing};idle()
             assertEquals(9,all(root).count{(it.tag as? String)?.startsWith("crop-mode:")==true})
             assertFalse(all(root).any{(it.tag as? String)?.startsWith("composition-format:")==true})
@@ -141,7 +141,7 @@ class MediumFormatActivityHostTest {
             vm.chooseCompositionFormat(MediumFormat.MF617);assertEquals(unframed,flow.value.parameters)
             a.onBackPressedDispatcher.onBackPressed();await{flow.value.canExport};assertEquals(unframed,flow.value.parameters)
             noMisplacedControls()
-            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)});await{flow.value.canExport}
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder).copy(filmBorderStage=0)});await{flow.value.canExport}
             val rapidBaseline=flow.value.parameters
             enter()
             // Do not wait for rendering between rapid taps and Back: stale drafts must not publish later.
@@ -172,7 +172,7 @@ class MediumFormatActivityHostTest {
             vm.localDetailEnabled=false;(field("photo") as PhotoView).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,_,_,_->source.copy(Bitmap.Config.ARGB_8888,false)};vm.detailPreviewEdge={96}
+            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
             val original=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val p=EditorState()
             flow.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"orientation-ui-source"),"fixture.jpg","image/jpeg",6000,4000,0),original=original,
@@ -181,7 +181,7 @@ class MediumFormatActivityHostTest {
             fun layout(){repeat(2){root.measure(View.MeasureSpec.makeMeasureSpec(1080,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(2400,View.MeasureSpec.EXACTLY));root.layout(0,0,1080,2400)}}
             fun tagged(tag:String)=all(root).single{it.tag==tag}
             await{all(root).any{it.tag=="independentBorder"}};layout()
-            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)});await{flow.value.canExport}
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder).copy(filmBorderStage=0)});await{flow.value.canExport}
             tagged("composition").performClick();await{flow.value.compositionEditing};layout()
             val toggle=tagged("composition-orientation-toggle") as android.widget.Button
             val strip=tagged("strip:composition-formats") as android.widget.HorizontalScrollView

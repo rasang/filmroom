@@ -60,7 +60,7 @@ class PreImagingEditorHostTest {
     }
     @Suppress("UNCHECKED_CAST")
     @Config(shadows=[RestoreFileSourceImageDecoderShadow::class])
-    @Test fun restoresLegacyEnabledSessionIntoPreImagingWithoutRewritingSavedState()=runTest {
+    @Test fun restoresRetiredLinkedBorderAsUnframedWithoutRewritingArchives()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val app=RuntimeEnvironment.getApplication()
         org.robolectric.Shadows.shadowOf(app.getSystemService(android.app.ActivityManager::class.java))
@@ -109,19 +109,17 @@ class PreImagingEditorHostTest {
             state.value=state.value.copy(engineUnavailable=null)
             var calls=0
             restored.renderPreview={bitmap,params,photo,settled->
-                calls++;assertTrue(params.preImagingBorder);assertFalse(settled)
+                calls++;assertFalse(params.preImagingBorder);assertFalse(params.filmBorder);assertFalse(settled)
                 assertEquals(sourceFile.name,photo!!.cacheKey)
-                val border=BorderSnapshot.fixed135(params.frameStock,"fixture",bitmap.width,bitmap.height,
-                    photo.originalWidth,photo.originalHeight,params.composition)
-                currentCoroutineContext()[PreviewPresentationContext]!!.border=border
-                Bitmap.createBitmap(border.outputWidth,border.outputHeight,Bitmap.Config.ARGB_8888)
+                assertEquals(legacy.copy(filmBorder=false),params)
+                bitmap.copy(Bitmap.Config.ARGB_8888,false)
             }
             await(diagnostics={
                 val ui=state.value
                 "photo=${ui.photo?.cacheKey}; parameters=${ui.parameters}; startup=${ui.startupReady}; busy=${ui.busy}; message=${ui.message}; calls=$calls; engine=${ui.engineUnavailable}; updating=${ui.updating}; refining=${ui.previewRefining}; sourceBytes=${sourceFile.length()}; memory=${dev.filmroom.engine.NativeWorkReservations.snapshot(app)}"
             }){state.value.canExport && !state.value.previewRefining}
             assertEquals(1,calls)
-            assertEquals(legacy.copy(filmBorderStage=1),state.value.parameters)
+            assertEquals(legacy.copy(filmBorder=false),state.value.parameters)
             assertEquals(state.value.parameters,state.value.renderedParameters)
             assertEquals(sourceFile.name,state.value.photo!!.cacheKey)
             // Only the session that was reopened is migrated, so the notice won't repeat on next launch.
@@ -298,8 +296,10 @@ class PreImagingEditorHostTest {
             assertEquals(legacy.copy(filmBorder=false),state.value.parameters)
             assertEquals(state.value.parameters,state.value.renderedParameters)
             assertEquals(sourceFile.name,state.value.photo!!.cacheKey)
-            // Restore/render alone does not call saveSession; later user edits may save live1.
-            assertEquals(persisted,session.getString("parameters",null))
+            // Only the active session is migrated. A saved recipe or frozen job keeps its original geometry.
+            assertEquals(state.value.parameters,EditorState.fromJson(session.getString("parameters",null)!!))
+            assertTrue(restored.consumeLegacyBorderRetiredNotice())
+            assertFalse(restored.consumeLegacyBorderRetiredNotice())
             assertArrayEquals(presetBytes,presetFile.readBytes())
             assertEquals(legacy,presetStore.list().single{it.id==preset.id}.parameters())
             assertArrayEquals(queueBytes,manifest.readBytes())

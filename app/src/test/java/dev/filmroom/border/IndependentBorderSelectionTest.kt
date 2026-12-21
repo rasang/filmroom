@@ -5,6 +5,8 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk=[29], application=android.app.Application::class)
 class IndependentBorderSelectionTest {
     @Test fun noStockDependencyAndMarksSurviveChangingFilm() {
         val s = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,

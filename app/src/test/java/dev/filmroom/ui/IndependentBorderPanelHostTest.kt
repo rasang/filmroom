@@ -43,8 +43,18 @@ class IndependentBorderPanelHostTest {
             }
             val master=find("border-master-switch") as Switch
             assertFalse(master.isChecked)
-            assertTrue(master.trackDrawable.intrinsicWidth>master.thumbDrawable.intrinsicWidth)
-            assertTrue(master.trackDrawable.intrinsicHeight>master.thumbDrawable.intrinsicHeight)
+            val native = Switch(activity)
+            assertEquals(native.trackDrawable.javaClass, master.trackDrawable.javaClass)
+            assertEquals(native.thumbDrawable.javaClass, master.thumbDrawable.javaClass)
+            assertEquals(FilmroomPalette.track, master.trackTintList!!.defaultColor)
+            assertEquals(FilmroomPalette.muted, master.thumbTintList!!.defaultColor)
+            val checked = intArrayOf(android.R.attr.state_checked)
+            assertEquals(FilmroomPalette.accent, master.thumbTintList!!.getColorForState(checked, 0))
+            val track = find("border-format-switch") as android.widget.RadioGroup
+            assertEquals(2, track.childCount)
+            assertEquals(listOf("135", "120"), (0..1).map { (track.getChildAt(it) as android.widget.RadioButton).text.toString() })
+            assertTrue(track.getChildAt(0).isSelected)
+            assertFalse(track.getChildAt(1).isSelected)
             assertFalse(find("border-format:120").isEnabled)
             val first=root().all().filter { it.tag in setOf("border-master-switch","border-format:135","border-format:120") }.map{it.tag}.toList()
             assertEquals(listOf("border-master-switch","border-format:135","border-format:120"),first)
@@ -107,6 +117,7 @@ class IndependentBorderPanelHostTest {
     }
 
     @Test fun customMarkNumberAndDateStayInInlinePanel() {
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
         Robolectric.buildActivity(Activity::class.java).setup().use { host->
             val activity=host.get()
             activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
@@ -147,15 +158,30 @@ class IndependentBorderPanelHostTest {
             click("border-inline-tool:DATE")
             assertFalse(panel.create().all().any { it.tag=="border-inline-value" })
             val datePanel=panel.create()
-            val restore=datePanel.all().first { it.tag=="border-restore-capture-date" }
-            assertEquals(View.GONE,restore.visibility)
-            (datePanel.all().first { it.tag=="border-date-input" } as EditText).setText("2026-12-21")
-            assertEquals("2026-12-21 00:00:00",now.parameters.imprint.manualDateTime)
-            assertEquals("photo",now.parameters.imprint.datePlacement)
-            assertEquals(View.VISIBLE,restore.visibility)
-            assertTrue(restore.performClick())
+            activity.setContentView(datePanel)
+            assertFalse(datePanel.all().any { it is EditText })
+            val dateSwitch = datePanel.findViewWithTag<Switch>("imprint-date-switch")
+            dateSwitch.performClick()
+            assertTrue(now.parameters.imprint.dateEnabled)
+            val styles = datePanel.findViewWithTag<android.widget.RadioGroup>("imprint-style")
+            assertEquals(4, styles.childCount)
+            repeat(4) {
+                val radio = styles.getChildAt(it) as android.widget.RadioButton
+                assertNotNull(radio.compoundDrawables[3])
+                radio.performClick()
+                assertEquals(dev.filmroom.imprint.ImprintSettings.DATE_STYLES[it + 1], now.parameters.imprint.dateStyle)
+            }
+            assertEquals(View.GONE, datePanel.findViewWithTag<View>("imprint-placement").visibility)
+            assertTrue(datePanel.findViewWithTag<Switch>("imprint-exposure-switch").isEnabled)
+            datePanel.findViewWithTag<android.widget.Button>("imprint-date-value").performClick()
+            val picker = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog() as android.app.DatePickerDialog
+            picker.updateDate(2026, 11, 21)
+            picker.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertEquals("2026-12-21 00:00:00", now.parameters.imprint.manualDateTime)
+            assertEquals("photo", now.parameters.imprint.datePlacement)
+            assertTrue(datePanel.findViewWithTag<View>("imprint-restore-capture").performClick())
             assertNull(now.parameters.imprint.manualDateTime)
-            assertEquals(View.GONE,find("border-restore-capture-date").visibility)
         }
     }
 }
