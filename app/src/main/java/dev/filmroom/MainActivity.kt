@@ -1525,7 +1525,7 @@ class MainActivity:ComponentActivity() {
                 val shown=filteredFilms()
                 val cardWidth=dp(112)
                 val labelLines=films.maxOf { dev.filmroom.ui.FilmStockArtwork.cardLabel(it.id,it.name).lines().size }
-                val carousel=dev.filmroom.ui.FilmStockScrollView(this,cardWidth,56).apply{tag="film-picker-compact-cards";isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false}
+                val carousel=dev.filmroom.ui.FilmStockScrollView(this,cardWidth,56).apply{tag="film-picker-compact-cards";sharePickerCardSize=true;isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false}
                 val cards=row().apply{gravity=Gravity.TOP;isBaselineAligned=false};carousel.addView(cards)
                 val referenceCards=LinkedHashMap<String,TextView>()
                 for(film in films){
@@ -1542,7 +1542,7 @@ class MainActivity:ComponentActivity() {
                         setCompoundDrawables(null,art,null,null);compoundDrawablePadding=dp(2)
                         setTextColor(if(chosen)accent else ink)
                         maxLines=Int.MAX_VALUE;setHorizontallyScrolling(false)
-                        background=shape(if(chosen)raised else Color.TRANSPARENT,if(chosen)accent else null)
+                        background=dev.filmroom.ui.filmPickerCardBackground(this@MainActivity)
                     }
                     stock.contentDescription="${film.name}，${if(film.kind=="none")"" else if(film.kind=="reversal")dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ed42cfc64f18)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d60c820b2be8)}"+if(chosen)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_657a8c2de63c)else ""
                     enabled(stock,s.editable)

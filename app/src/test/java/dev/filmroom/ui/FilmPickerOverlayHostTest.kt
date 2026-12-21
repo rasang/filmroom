@@ -25,7 +25,7 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[30])
 class FilmPickerOverlayHostTest {
-    private class Fixture {
+    private class Fixture(shared:Boolean=false,carouselWidth:Int=360) {
         val a=Robolectric.buildActivity(Activity::class.java).setup().get()
         val editor=FrameLayout(a)
         val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
@@ -35,10 +35,17 @@ class FilmPickerOverlayHostTest {
         val filters=HorizontalScrollView(a).apply{tag="film-filter-scroll";addView(track)}
         val toggle=ImageButton(a)
         val strip=LinearLayout(a)
-        val carousel=HorizontalScrollView(a).apply{addView(strip)}
+        val carousel=if(shared)FilmStockScrollView(a,112,56).apply{sharePickerCardSize=true;addView(strip)}
+            else HorizontalScrollView(a).apply{addView(strip)}
         val cards=(0..20).associate{
             val k="sample_$it";k to TextView(a).apply{
                 tag=k;text=k;layoutParams=LinearLayout.LayoutParams(108,100)
+                if(shared){
+                    text=when(it){0->"Kodak\nHigh Definition 400";1->"Kodak\nPro Image 100";else->k}
+                    gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    setPadding(8,4,8,4)
+                    background=filmPickerCardBackground(a)
+                }
             }
         }
         var rows=cards.keys.map{FilmPickerChoice(it,it)}
@@ -53,8 +60,10 @@ class FilmPickerOverlayHostTest {
             filterRow.addView(filters,LinearLayout.LayoutParams(300,48))
             filterRow.addView(toggle,LinearLayout.LayoutParams(48,48))
             for(i in 0..9)track.addView(TextView(a).apply{text="Chip $i"},LinearLayout.LayoutParams(58,42))
-            compact.addView(carousel,LinearLayout.LayoutParams(360,100))
+            compact.addView(carousel,LinearLayout.LayoutParams(carouselWidth,100))
             cards.values.forEach{strip.addView(it)}
+            if(carousel is FilmStockScrollView)carousel.heightReferenceCards=cards.values.toList()
+            cards.getValue(chosen).isSelected=true
             layout()
         }
         val picker=FilmPickerOverlay(a,editor,source,{rows},{chosen},{true},
@@ -282,5 +291,57 @@ class FilmPickerOverlayHostTest {
         assertTrue(grid.scrollY>0)
         assertEquals(android.graphics.Rect(0,0,grid.width,grid.height),grid.clipBounds)
         assertEquals(grid.top,header.bottom)
+    }
+
+    @Test fun longLabelsAndSelectedRingUseExactlyTheSameBoxDuringAReversedGesture(){
+        val f=Fixture(shared=true,carouselWidth=334)
+        val initial=f.cards.getValue("sample_0")
+        val initialBackground=initial.background
+        val cardBox=initial.width to initial.height
+        val lines=(0 until initial.lineCount).map{initial.layout.getLineEnd(it)}
+        fun same(){
+            assertEquals(cardBox,initial.width to initial.height)
+            assertEquals(lines,(0 until initial.lineCount).map{initial.layout.getLineEnd(it)})
+            assertSame(initialBackground,initial.background)
+            assertTrue(initial.isSelected)
+        }
+        f.attach()
+        f.picker.preview(25f);f.layout();same()
+        f.picker.preview(160f);f.layout();same()
+        f.picker.preview(25f);f.layout();same()
+        f.picker.completeDrag(false);f.settle();same()
+        assertSame(f.strip,initial.parent)
+    }
+
+    @Test fun pickingAnotherStockMovesTheSelectedStateWithoutRestoringTheOldRing(){
+        val f=Fixture(shared=true)
+        val old=f.cards.getValue("sample_0")
+        val next=f.cards.getValue("sample_1")
+        val oldSelected=old.background.current
+        val nextUnselected=next.background.current
+        f.attach();f.picker.expand();f.settle()
+        f.picker.pick("sample_1",next);f.settle()
+        assertFalse(old.isSelected)
+        assertTrue(next.isSelected)
+        assertSame(f.strip,next.parent)
+        assertNotSame(oldSelected,old.background.current)
+        assertNotSame(nextUnselected,next.background.current)
+    }
+
+    @Test fun backToTopIsAnAccessibleIconThatOnlyShowsAfterScrolling(){
+        val f=Fixture(shared=true)
+        f.attach();f.picker.expand();f.settle()
+        val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        val top=f.picker.findViewWithTag<ImageButton>("film-stock-top")
+        assertEquals(View.GONE,top.visibility)
+        assertNotNull(top.drawable)
+        assertTrue(top.contentDescription.isNotBlank())
+        grid.scrollTo(0,390)
+        f.layout()
+        assertTrue("scroll=${grid.scrollY} viewport=${grid.height}",grid.scrollY>0)
+        assertEquals("scroll=${grid.scrollY} viewport=${grid.height}",View.VISIBLE,top.visibility)
+        assertTrue(top.performClick())
+        assertTrue(f.picker.isExpanded)
+        assertEquals(0,f.applies)
     }
 }
