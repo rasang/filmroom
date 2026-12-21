@@ -1,0 +1,32 @@
+{
+  "registered": true,
+  "stock": "kodak_ektachrome_100d_7294",
+  "asset": "kodak_ektachrome_100d_7294-max8-positive-v1.webp",
+  "sha256": "30a5b83340ba2cf4b91ac4c3a10e3cc16ab0e5672d14d329ab78d36b818e29f7",
+  "encoded_bytes": 38204,
+  "allowed_routes": [
+    "direct"
+  ],
+  "width_px": 1536,
+  "height_px": 920,
+  "aperture_px": [
+    281,
+    58,
+    1451,
+    866
+  ],
+  "pitch_px": 850,
+  "single_perforation_px": [
+    92,
+    341,
+    269,
+    567
+  ],
+  "reference_sha256": "0efde283ac7955ac70a8ad092b1497232f3be4d4a8ea36efb3c0e0e6007429a5",
+  "references": [
+    "https://vimeo.com/295298303",
+    "https://www.pro8mm.com/blogs/blog/working-with-the-new-ektachrome-100d-7294",
+    "https://www.kodak.com/content/products-brochures/Film/Super-8-EKTACHROME-100D-Color-Reversal-Film-Technical-data.pdf"
+  ],
+  "evidence": "Pro8mm directly identifies its new Kodak 7294 test, shot in Max8 and scanned full format. The original published scan frame shows both exterior rails, a left 1R rounded square perforation, dark right rail and adjacent gate slivers. No factory ink is visible in this specific frame; no lettering is invented. One original drawn display guide uses approximately observed relative positions, not an ISO aperture certificate or calibrated rail color. White aperture matte follows Filmroom positive conventions rather than copying the slightly cyan scan background. This is native Super 8 Max8, not 16 mm or 35 mm, no source pixels."
+}

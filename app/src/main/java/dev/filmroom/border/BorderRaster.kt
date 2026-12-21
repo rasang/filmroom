@@ -70,7 +70,7 @@ object BorderCatalog:BorderProvider {
         source=Source(assets,memory)
     }
     private val registry by lazy {
-        LazyBorderRegistry(CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+DirectBorderDefinitions.definitions+BwBorderDefinitions.definitions+BwBorderDefinitions.legacyDefinitions+Reviewed135Definitions.definitions+SpektraLab135Definitions.definitions,CandidateBorderDefinitions.profiles+BwBorderDefinitions.profiles+Reviewed135Definitions.profiles+SpektraLab135Definitions.profiles){definition,checkActive->
+        LazyBorderRegistry(CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+DirectBorderDefinitions.definitions+BwBorderDefinitions.definitions+BwBorderDefinitions.legacyDefinitions+Reviewed135Definitions.definitions+SpektraLab135Definitions.definitions+Cinema35Definitions.definitions+Cinema8Definitions.definitions,CandidateBorderDefinitions.profiles+BwBorderDefinitions.profiles+Reviewed135Definitions.profiles+SpektraLab135Definitions.profiles+Cinema35Definitions.profiles+Cinema8Definitions.profiles){definition,checkActive->
             check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper()){"Border atlas decoding must run off Main"}
             val input=checkNotNull(source){"Border asset source not initialized"}
             BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,input.memory){
@@ -90,21 +90,47 @@ object BorderCatalog:BorderProvider {
             snapshot.stock=="kodak_2302" && snapshot.geometryVersion==4 &&
             snapshot.assetVersion=="bw-v4-print_2302-white-d84db54b27" &&
             snapshot.appearance?.filmKind==FrameAppearanceContext.FilmKind.PRINT && snapshot.appearance?.outputRoute=="print"
-    fun frameAspect(stock:String,portrait:Boolean,mediumFormat:MediumFormat?=null):Double {val a=mediumFormat?.landscapeAspect ?: BwFrameGeometry.forStock(stock)?.aspect ?: 1.5;return if(portrait)1/a else a}
+    fun frameAspect(stock:String,portrait:Boolean,mediumFormat:MediumFormat?=null):Double {val a=mediumFormat?.landscapeAspect ?: Cinema8Definitions.currentGeometry(stock)?.aspect ?: Cinema35Definitions.currentGeometry(stock)?.aspect ?: BwFrameGeometry.forStock(stock)?.aspect ?: 1.5;return if(portrait)1/a else a}
     fun available(stock:String,mediumFormat:MediumFormat?=null)=PROTOTYPE_ENABLED && if(mediumFormat==null)registry.available(stock)else MediumFormatStocks.available(stock)
+    internal fun availableMediumForRoute(stock: String, route: String) =
+        PROTOTYPE_ENABLED && MediumFormatStocks.available(stock) &&
+            route in MediumStripDefinitions.registry.latest(MediumFormatStocks.physicalStock(stock)).allowedOutputRoutes
+    internal fun availableForRoute(stock: String, route: String): Boolean =
+        available(stock) && (stock !in SpektraLab135Definitions.stocks || SpektraLab135Definitions.supports(stock, route)) &&
+            (Cinema35Definitions.currentGeometry(stock) == null || Cinema35Definitions.supports(stock, route)) &&
+            (Cinema8Definitions.currentGeometry(stock) == null || Cinema8Definitions.supports(stock, route))
+    internal fun requiresExplicitFrameAspect(stock: String) =
+        BwFrameGeometry.forStock(stock) != null || Cinema35Definitions.currentGeometry(stock) != null ||
+            Cinema8Definitions.currentGeometry(stock) != null
     fun clearCache(){registry.clearCache();MediumStripProvider.clearCache()}
     override fun verifySnapshot(snapshot:BorderSnapshot){enabled();if(snapshot.geometryVersion==5)MediumStripProvider.verify(snapshot)else registry.verifySnapshot(snapshot)}
     private fun enabled(){if(!PROTOTYPE_ENABLED)throw PhotoException(PhotoException.Reason.UNSUPPORTED,dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1384551c8e44))}
     override fun snapshot(stock:String,width:Int,height:Int):BorderSnapshot {
-        enabled();return registry.snapshot(stock,width,height)
+        return snapshot(stock,width,height,width,height,dev.filmroom.model.CompositionTransform())
     }
     override fun snapshot(stock:String,width:Int,height:Int,canonicalWidth:Int,canonicalHeight:Int,composition:dev.filmroom.model.CompositionTransform):BorderSnapshot {
-        enabled();return registry.snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition)
+        enabled()
+        if (Cinema8Definitions.currentGeometry(stock) != null) {
+            return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,true,"direct")
+        }
+        if (Cinema35Definitions.currentGeometry(stock) != null) {
+            return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,true,Cinema35Definitions.defaultRoute(stock))
+        }
+        if (stock in SpektraLab135Definitions.stocks) {
+            return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,true,SpektraLab135Definitions.defaultRoute(stock))
+        }
+        return registry.snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition)
     }
     override fun snapshot(stock:String,width:Int,height:Int,canonicalWidth:Int,canonicalHeight:Int,composition:dev.filmroom.model.CompositionTransform,negativeWhiteHoles:Boolean):BorderSnapshot {
         enabled()
+        if (Cinema8Definitions.currentGeometry(stock) != null) {
+            return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,negativeWhiteHoles,"direct")
+        }
+        if(Cinema35Definitions.currentGeometry(stock) != null) {
+            return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,negativeWhiteHoles,Cinema35Definitions.defaultRoute(stock))
+        }
         if(stock in SpektraLab135Definitions.stocks) {
-            val route=if(FrameProfileCatalog.kind(stock)==FrameAppearanceContext.FilmKind.REVERSAL)"direct" else "print"
+            val route=SpektraLab135Definitions.defaultRoute(stock)
             return snapshot(stock,width,height,canonicalWidth,canonicalHeight,composition,negativeWhiteHoles,route)
         }
         val spec=if(stock in Reviewed135Definitions.stocks)Reviewed135Definitions.selected(stock,FrameAppearanceContext.forProfile(stock,"print",negativeWhiteHoles)).spec else if(BwFrameGeometry.forStock(stock)!=null)BwBorderDefinitions.selected(stock,FrameAppearanceContext.forProfile(stock,if(stock=="kodak_trix")"direct" else "print",negativeWhiteHoles)).spec else CandidateBorderDefinitions.selectedDefinition(stock,negativeWhiteHoles).spec
@@ -113,7 +139,8 @@ object BorderCatalog:BorderProvider {
     override fun snapshot(stock:String,width:Int,height:Int,canonicalWidth:Int,canonicalHeight:Int,composition:dev.filmroom.model.CompositionTransform,negativeWhiteHoles:Boolean,outputRoute:String):BorderSnapshot {
         enabled()
         val context=FrameAppearanceContext.forProfile(stock,outputRoute,negativeWhiteHoles)
-        val definition=if(stock in SpektraLab135Definitions.stocks)SpektraLab135Definitions.selected(stock,context) else if(stock in Reviewed135Definitions.stocks)Reviewed135Definitions.selected(stock,context) else if(BwFrameGeometry.forStock(stock)!=null)BwBorderDefinitions.selected(stock,context) else if(context.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)DirectBorderDefinitions.selectedDefinition(stock,context)
+        val definition=if(Cinema8Definitions.currentGeometry(stock)!=null)Cinema8Definitions.selected(stock,context)
+            else if(Cinema35Definitions.currentGeometry(stock)!=null)Cinema35Definitions.selected(stock,context) else if(stock in SpektraLab135Definitions.stocks)SpektraLab135Definitions.selected(stock,context) else if(stock in Reviewed135Definitions.stocks)Reviewed135Definitions.selected(stock,context) else if(BwFrameGeometry.forStock(stock)!=null)BwBorderDefinitions.selected(stock,context) else if(context.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)DirectBorderDefinitions.selectedDefinition(stock,context)
             else CandidateBorderDefinitions.selectedDefinition(stock,negativeWhiteHoles)
         val spec=definition.spec
         return BorderSnapshot.authored(stock,spec.version,width,height,canonicalWidth,canonicalHeight,composition,spec.featherTotalAt3072)

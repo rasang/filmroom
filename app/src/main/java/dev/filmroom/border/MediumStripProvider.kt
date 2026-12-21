@@ -26,6 +26,7 @@ internal object MediumStripProvider {
         val definition=definition(snapshot)
         definition.verifyCoverage(snapshot)
         val appearance=requireNotNull(snapshot.appearance){"120 appearance must be frozen"}
+        require(appearance.outputRoute in definition.allowedOutputRoutes){"120 strip has no verified artwork for this presentation route"}
         require(appearance==FrameAppearanceContext.forProfile(snapshot.stock,appearance.outputRoute,appearance.negativeWhiteHoles))
         val expected=BorderSnapshot.medium120(snapshot.stock,definition.version,snapshot.sourceWidth,snapshot.sourceHeight,snapshot.canonicalWidth,snapshot.canonicalHeight,snapshot.composition,
             requireNotNull(snapshot.mediumFormat),snapshot.mediumPortrait,requireNotNull(snapshot.stripCenterMm))

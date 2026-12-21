@@ -45,5 +45,5 @@ for row in borders['assets']:
         assert np.array_equal(alphas[row['stock']],a),row['stock']
     alphas[row['stock']]=a
 
-print(f"Verified {len(rolls['assets'])} 135 roll renders, {len(alphas)} physical 135 borders "
+print(f"Verified {len(rolls['assets'])} roll and cinema can renders, {len(alphas)} physical 135 borders "
       f"({len(borders['assets'])} route assets), and {len(borders['physicalAliases'])} explicit physical aliases")

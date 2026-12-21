@@ -87,6 +87,780 @@
         "spektra135-v1-kodak_vision_500t-direct-black-93a41ed72058",
         "spektra135-v1-kodak_vision_500t-direct-white-93a41ed72058"
       ]
+    },
+    {
+      "stock": "ilford_delta_100",
+      "path": "fixed135/ilford_delta_100-reference-A-v1.webp",
+      "sha256": "2d314b8479b960a915334202490bb102a8d58e0997c2061225f2502ea8af1610",
+      "bytes": 22066,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_delta_100-positive-black-2d314b8479b9",
+        "spektra135-v1-ilford_delta_100-positive-white-2d314b8479b9"
+      ],
+      "references": [
+        "https://emulsive.org/featured/using-a-contact-sheet-to-actively-curate-an-image-by-simon-king"
+      ],
+      "evidence": "firsthand contact print"
+    },
+    {
+      "stock": "ilford_delta_400",
+      "path": "fixed135/ilford_delta_400-reference-A-v1.webp",
+      "sha256": "b4800f7b51134b5bc2832efc7c5588df343d774f19c70c1ab195a035bee8a104",
+      "bytes": 24766,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_delta_400-positive-black-b4800f7b5113",
+        "spektra135-v1-ilford_delta_400-positive-white-b4800f7b5113"
+      ],
+      "references": [
+        "https://mycameracabinet.wordpress.com/2018/09/19/ilford-delta-400/"
+      ],
+      "evidence": "firsthand contact print"
+    },
+    {
+      "stock": "ilford_delta_3200",
+      "path": "fixed135/ilford_delta_3200-reference-direct-v1.webp",
+      "sha256": "2a98e2d41cf1b737fb535ceecbec8c1a62546809b516686b83dbc05d82d22e18",
+      "bytes": 16636,
+      "direct": true,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_delta_3200-direct-black-2a98e2d41cf1",
+        "spektra135-v1-ilford_delta_3200-direct-white-2a98e2d41cf1"
+      ],
+      "references": [
+        "https://www.analog.cafe/r/ilford-delta-3200-review-f9oq"
+      ],
+      "evidence": "firsthand backlit negative; secondary earlier print stage confirms legend"
+    },
+    {
+      "stock": "ilford_pan_f_plus_50",
+      "path": "fixed135/ilford_pan_f_plus_50-reference-A-v1.webp",
+      "sha256": "bfba40167a6da90f0b05477137d9f0601fad3b95df16ba805b6f05366992d790",
+      "bytes": 15390,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_pan_f_plus_50-positive-black-bfba40167a6d",
+        "spektra135-v1-ilford_pan_f_plus_50-positive-white-bfba40167a6d"
+      ],
+      "references": [
+        "https://sickboat.com/collections/mixed-media-assets/products/photo-film-frames-png-vol2"
+      ],
+      "evidence": "creator scan preview; upper and full/A lower printing visually corroborated"
+    },
+    {
+      "stock": "ilford_sfx_200",
+      "path": "fixed135/ilford_sfx_200-reference-A-v1.webp",
+      "sha256": "a0997fb56dc40bf42877522ab3b596be509f3cc32532041b19c05c260c92bbe5",
+      "bytes": 16432,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_sfx_200-positive-black-a0997fb56dc4",
+        "spektra135-v1-ilford_sfx_200-positive-white-a0997fb56dc4"
+      ],
+      "references": [
+        "https://sickboat.com/collections/mixed-media-assets/products/photo-film-frames-png-vol2"
+      ],
+      "evidence": "creator scan preview; upper and full/A lower printing visually corroborated"
+    },
+    {
+      "stock": "ilford_xp2_super_400",
+      "path": "fixed135/ilford_xp2_super_400-reference-A-v1.webp",
+      "sha256": "d9e8ebc37db5ebb7e978290174c3ca4a203c2fdd15749b5116ab40cbe0f90c7f",
+      "bytes": 17892,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_xp2_super_400-positive-black-d9e8ebc37db5",
+        "spektra135-v1-ilford_xp2_super_400-positive-white-d9e8ebc37db5"
+      ],
+      "references": [
+        "https://sickboat.com/collections/mixed-media-assets/products/photo-film-frames-png-vol2"
+      ],
+      "evidence": "creator scan derivative; print layout only"
+    },
+    {
+      "stock": "ilford_xp2_super_400",
+      "path": "fixed135/ilford_xp2_super_400-reference-direct-v1.webp",
+      "sha256": "56e83a921b7764bbffa25b40d652f00faba03513dcd8acb3de386e75d2e3798c",
+      "bytes": 17014,
+      "direct": true,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_xp2_super_400-direct-black-56e83a921b77",
+        "spektra135-v1-ilford_xp2_super_400-direct-white-56e83a921b77"
+      ],
+      "references": [
+        "https://www.analog.cafe/r/ilford-xp2-super-400-film-review-lx36"
+      ],
+      "evidence": "firsthand backlit negative; phone/illumination not color-managed"
+    },
+    {
+      "stock": "ilford_ortho_plus_80",
+      "path": "fixed135/ilford_ortho_plus_80-reference-A-v1.webp",
+      "sha256": "8a8aa97949fe5396a1f620c4f4bdb4b36038a9a2847bb6d6e22974666b0a18b5",
+      "bytes": 16414,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-ilford_ortho_plus_80-positive-black-8a8aa97949fe",
+        "spektra135-v1-ilford_ortho_plus_80-positive-white-8a8aa97949fe"
+      ],
+      "references": [
+        "https://analoguewonderland.co.uk/products/ilford-ortho-80-35mm-film"
+      ],
+      "evidence": "firsthand customer photo of apparent contact/positive layout"
+    },
+    {
+      "stock": "kodak_tmax_p3200",
+      "path": "fixed135/kodak_tmax_p3200-kodak135-direct-v1.webp",
+      "sha256": "bc692176df26872adeb33bc0a2296357b493c229fde682417a12f2089d358e35",
+      "bytes": 98848,
+      "direct": true,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_tmax_p3200-direct-black-bc692176df26",
+        "spektra135-v1-kodak_tmax_p3200-direct-white-bc692176df26"
+      ],
+      "references": [
+        "https://richardphotolab.com/blogs/post/all-about-kodaks-t-max-p3200-film",
+        "https://www.notes.nicefilmclub.com/posts/the-contact-sheet-moment"
+      ],
+      "evidence": "same-stock developed strip + independent photographer's full contact work"
+    },
+    {
+      "stock": "kodak_tmax_p3200",
+      "path": "fixed135/kodak_tmax_p3200-kodak135-print-v1.webp",
+      "sha256": "95ed44e24ceb6a8caa9a3f6e57aa8148e4bb1ce0bd72be27f327b3fad6159752",
+      "bytes": 98292,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_tmax_p3200-positive-black-95ed44e24ceb",
+        "spektra135-v1-kodak_tmax_p3200-positive-white-95ed44e24ceb"
+      ],
+      "references": [
+        "https://www.notes.nicefilmclub.com/posts/the-contact-sheet-moment",
+        "https://richardphotolab.com/blogs/post/all-about-kodaks-t-max-p3200-film"
+      ],
+      "evidence": "same-stock photographer's complete contact sheet cross-checked against developed lab film"
+    },
+    {
+      "stock": "kodak_tmax_400",
+      "path": "fixed135/kodak_tmax_400-kodak135-direct-v1.webp",
+      "sha256": "bcc1e4b85864fc723004119fb3269c29d4e2f75ac1303c1e90534f043109d370",
+      "bytes": 99068,
+      "direct": true,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_tmax_400-direct-black-bcc1e4b85864",
+        "spektra135-v1-kodak_tmax_400-direct-white-bcc1e4b85864"
+      ],
+      "references": [
+        "https://districtdarkroom.com.au/blog/film-is-magic-",
+        "https://casualphotophile.com/2019/10/28/zone-system-film-test-speed-calibration/zone-system-part-2-2-2-1-of-1/"
+      ],
+      "evidence": "same-stock 400-2TMY developed strip photographed by District Darkroom"
+    },
+    {
+      "stock": "kodak_plus_x_125",
+      "path": "fixed135/kodak_plus_x_125-kodak135-print-v1.webp",
+      "sha256": "e63b6df78c6cc67f721dadde15b60957a5d1ecde2fcbd53067a8ae38fd4464c0",
+      "bytes": 96466,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_plus_x_125-positive-black-e63b6df78c6c",
+        "spektra135-v1-kodak_plus_x_125-positive-white-e63b6df78c6c"
+      ],
+      "references": [
+        "https://www.paperartscollective.com/p/the-art-of-the-contact-sheet"
+      ],
+      "evidence": "same-stock 5062 PX 135 contact print; identification and ink polarity observed"
+    },
+    {
+      "stock": "kodak_ektachrome_e100vs",
+      "path": "fixed135/kodak_ektachrome_e100vs-reference-v1.webp",
+      "sha256": "41e349da42d797f904184ca0f337b31e555133f2fd33c0385aa3c2b90a0ee0bf",
+      "bytes": 218814,
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_e100vs-positive-white-41e349da42d7"
+      ],
+      "references": [
+        "https://presstheshutter.tistory.com/12"
+      ],
+      "evidence": "developed E-6 positive reference; approximate display tone"
+    },
+    {
+      "stock": "fujifilm_astia_100f",
+      "path": "fixed135/fujifilm_astia_100f-rap-f-reference-v1.webp",
+      "sha256": "c91747a1ea1d3e6e99f93ffacd9694d686265d5ac4f451bacfece26b7ca1855c",
+      "bytes": 389748,
+      "direct": false,
+      "gapMm": 19.525,
+      "versions": [
+        "spektra135-v1-fujifilm_astia_100f-positive-white-c91747a1ea1d"
+      ],
+      "references": [
+        "https://www.reddit.com/r/AnalogCommunity/comments/1lso818/my_own_results_from_saving_expired_slide_film/",
+        "https://www.fujifilm.com.hk/products/professional_films/pdf/astia_100f_datasheet.pdf#page=6"
+      ],
+      "evidence": "Middle strip, frame immediately before upper/lower 2. Both rails, FUJI RAP F legend, outlined arrow / 1A and duplicated 2, dark positive base and warm markings. Source is expired and pull-processed, not calibrated. 135 atlas standard aperture; phase established against the scan. No physical pixels bundled. No factory QA serial added.",
+      "corroborating_references": [
+        {
+          "reference_page": "https://www.flickr.com/photos/mjoensson/49212036376/",
+          "artwork_image": "https://live.staticflickr.com/65535/49212036376_7e5eecb5fe_b.jpg",
+          "stock_confirmation": "https://www.flickr.com/photos/mjoensson/50011320803",
+          "scope": "First-person backlit 135 positives, read directly: RAP100F, FUJI RAP100F, RAP100F-609, 17–19, half-frame right outline pennants and small 36. Independently corroborates the existing stock; no 120 claim, no asset version change, no film pixels included."
+        }
+      ]
+    },
+    {
+      "stock": "kodak_kodachrome_200",
+      "path": "fixed135/kodak_kodachrome_200-kodak135-print-v1.webp",
+      "bytes": 104862,
+      "sha256": "1e3de94db985d7a6c35315c062c2056cb117580ab1c82329527670a9ca17182d",
+      "direct": false,
+      "gapMm": 19.0,
+      "versions": [
+        "spektra135-v1-kodak_kodachrome_200-positive-white-1e3de94db985"
+      ],
+      "evidence": "same-stock K-14 positive KODAK 5002 PKL, photographer's full-color 2010 strip proof",
+      "references": [
+        "https://www.stlpr.org/show/st-louis-on-the-air/2025-05-12/robert-cohen-retires-st-louis-post-dispatch-photojournalism-legacy",
+        "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=92"
+      ],
+      "limitations": "Robert Cohen's actual Missouri State Fair full-sprocket proof establishes the inverse stock label box, #8 on both rails and outline caret with 8A. Geometry standardized and phase offset about one perforation for readable stock text. Display colors approximate, not physical density measurements. This is professional 5002 PKL, not consumer 5001 KL.",
+      "layout_only": false
+    },
+    {
+      "stock": "fujifilm_400",
+      "path": "fixed135/fujifilm_400-emulsive-direct-v1.webp",
+      "sha256": "45d86964d72ef70d9a590ec27448d1d4e3090a0ddfcc4b81e61d5a78f3bb625c",
+      "bytes": 474506,
+      "direct": true,
+      "gapMm": 19.425,
+      "references": [
+        "https://emulsive.org/reviews/film-reviews/fuji-film-reviews/film-stock-review-three-rolls-with-made-in-usa-fujifilm-400"
+      ],
+      "evidence": "Firsthand C-41 transmitted 135 negative by EMULSIVE author. In same photo modern Fuji is the top strip, not the bottom Superia. Both rails of frame 4 readable. RGB not calibrated, original redraw without copied pixels. No claim scanner-readable DX.",
+      "versions": [
+        "spektra135-v1-fujifilm_400-direct-black-45d86964d72e",
+        "spektra135-v1-fujifilm_400-direct-white-45d86964d72e"
+      ]
+    },
+    {
+      "stock": "fujifilm_neopan_1600",
+      "path": "fixed135/fujifilm_neopan_1600-sprocket-reference-v1.webp",
+      "bytes": 441836,
+      "sha256": "2c97a1e08a8d4b37bfcbc4a99eb2b0a8e56872304cc16c9f0282796a63e17ce4",
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://www.k2-photography.dk/sprocket-rocket-toy-camera/",
+        "https://asset.fujifilm.com/www/ca/files/2020-03/3ab271f46f8d71c7e4c91bcedb7de050/ProfessionalFilmDataGuide.pdf#page=39"
+      ],
+      "evidence": "The photographer identifies the developed panoramic strip as Neopan 1600. Reconstruct visible upper/lower 3 and lower outline arrow and 3A from one part. The picture runs into the perforations in original panoramic frame; adapted to the 135 36×24 editor aperture. No stock text was claimed visible in this selected interval. Display tone approximate; no photo pixels copied.",
+      "versions": [
+        "spektra135-v1-fujifilm_neopan_1600-positive-black-2c97a1e08a8d",
+        "spektra135-v1-fujifilm_neopan_1600-positive-white-2c97a1e08a8d"
+      ]
+    },
+    {
+      "stock": "fujifilm_sensia_100",
+      "path": "fixed135/fujifilm_sensia_100-ra-reference-v1.webp",
+      "bytes": 104926,
+      "sha256": "f6c5e962091546b9a78bd55f4d2e177bd09ebf5b85a712588491e90c445d1f41",
+      "gapMm": 19.675,
+      "direct": false,
+      "references": [
+        "https://shootitwithfilm.com/how-to-shoot-35mm-panoramic-images-with-the-pentax-67/"
+      ],
+      "reference_sha256": "86b8ae85c3fe418f0c95982366940505eef518b0adb1bfb847ad2b07187b8ad3",
+      "evidence": "David Rose's own developed Sensia 100 full-width 135 panoramic sample. FUJI RA, double integer 24, small 36 plus outline arrow 24A verified. Using existing app 36×24 gate rather than imitating his exact panorama. Dark clean reversal substrate represents a neutral frame outside the panorama; original full-width exposure draws scene underneath print, so no calibrated base or amber reading claim. No copied pixels.",
+      "versions": [
+        "spektra135-v1-fujifilm_sensia_100-positive-white-f6c5e9620915"
+      ]
+    },
+    {
+      "stock": "kodak_pro_image_100",
+      "path": "fixed135/kodak_pro_image_100-verified96-15-print-v1.webp",
+      "bytes": 90386,
+      "sha256": "a5a14c836898b1ef2c7d75aa1d3c7250acab151f8ab37d69391d6401a506267d",
+      "gapMm": 19.0,
+      "direct": false,
+      "references": [
+        "https://filmspeedlab.com/",
+        "https://techandmusic.nl/assets/text/I3A_DX_Codes.pdf#page=17"
+      ],
+      "reference_sha256": "1965ebbcfa1fef71bc8d559a2ee4263dcd9e657bad8b4729272a976908134f89",
+      "evidence": "Public actual full rail photo frame 8/8A. Product optical film identity 96-15, not historical PRN 83-8. KODAK PRO 100 alone does not distinguish them. Palette is uncalibrated; no reference photo pixels, no scanner-readable number.",
+      "versions": [
+        "spektra135-v1-kodak_pro_image_100-positive-black-a5a14c836898",
+        "spektra135-v1-kodak_pro_image_100-positive-white-a5a14c836898"
+      ]
+    },
+    {
+      "stock": "kodak_pro_image_100",
+      "path": "fixed135/kodak_pro_image_100-verified96-15-direct-v1.webp",
+      "bytes": 92018,
+      "sha256": "2f42867062fdd9cc135b570d691b8bcf029900808a45da96cd5e165f630f723c",
+      "gapMm": 19.0,
+      "direct": true,
+      "references": [
+        "https://www.digitalcameraworld.com/news/just-what-on-earth-are-those-funny-little-square-things-on-35mm-film",
+        "https://techandmusic.nl/assets/text/I3A_DX_Codes.pdf#page=17"
+      ],
+      "reference_sha256": "f65d534c439e8556bb254b1cad8050626e564cab43594543a3044fd3456554d3",
+      "evidence": "Public actual full rail photo frame 16/16A. Product optical film identity 96-15, not historical PRN 83-8. KODAK PRO 100 alone does not distinguish them. Palette is uncalibrated; no reference photo pixels, no scanner-readable number.",
+      "versions": [
+        "spektra135-v1-kodak_pro_image_100-direct-black-2f42867062fd",
+        "spektra135-v1-kodak_pro_image_100-direct-white-2f42867062fd"
+      ]
+    },
+    {
+      "stock": "fujifilm_200",
+      "path": "fixed135/fujifilm_200-ishootfilm-positive-v1.webp",
+      "sha256": "ff5f8fced2406eaa6c43519614bfbe9d837499bfad7ccdcc13eb21ddeb521e22",
+      "bytes": 476058,
+      "direct": false,
+      "gapMm": 19.225,
+      "references": [
+        "https://ishootfilmmagazine.com/new-fuji-200-vs-kodak-gold-200/",
+        "https://ishootfilmmagazine.com/wp-content/uploads/2023/04/newFuji200-1024x1024.jpg"
+      ],
+      "evidence": "Photographer-authored modern Fujifilm 200 C-41 inverted 135 frame 25: FUJI 200, upper/lower 25 and lower 25A/arrow. Visual recreation from actual negative scan, uncalibrated grade. Barcode-like blocks are display only. Raw orange transmission route not verified.",
+      "versions": [
+        "spektra135-v1-fujifilm_200-positive-black-ff5f8fced240",
+        "spektra135-v1-fujifilm_200-positive-white-ff5f8fced240"
+      ]
+    },
+    {
+      "stock": "fujifilm_provia_400f",
+      "path": "fixed135/fujifilm_provia_400f-rhpiii-reversal-v1.webp",
+      "bytes": 105478,
+      "sha256": "968ec897eff7a915441bf2da6230ff73c02a3b03df7a1a3f984ef8b757de0fc7",
+      "gapMm": 18.7,
+      "direct": false,
+      "references": [
+        "https://sunnysixteen.net/tag/scanning-2/",
+        "https://sunnysixteen.net/blog/wp-content/uploads/2011/09/SprocketExplore.jpg",
+        "https://sunnysixteen.net/sprocket-love/?amp"
+      ],
+      "reference_sha256": "c334777b8df8f4bf289a83e00604dda74f6bd4721726b945405b85569e0c3faf",
+      "evidence": "Jamie Zucek’s own physically positive Provia 400F frame, with exact FUJI RHPⅢ, frame 19 and lower outline arrow/19A. Used the stock’s witnessed marking placement in app 36×24 gate, not the Sprocket Rocket panorama. Gold reversal print, representative dark base, no color calibration or chemistry brand assumption. Separate from Hiron cross-processed reference; no source pixels.",
+      "versions": [
+        "spektra135-v1-fujifilm_provia_400f-positive-white-968ec897eff7"
+      ]
+    },
+    {
+      "stock": "kodak_elite_chrome_200",
+      "path": "fixed135/kodak_elite_chrome_200-ed200-physical-v1.webp",
+      "bytes": 105586,
+      "sha256": "4c3e6aa725b30df8e5002a4dd01cf467e2b2a3f595686cf341eff171686e6e78",
+      "gapMm": 18.9,
+      "direct": false,
+      "references": [
+        "https://www.musikfabrik.eu/wp-content/uploads/2022/02/MUFA21707-Saisonbroschuere-01-22-220203_FINAL.pdf#page=23"
+      ],
+      "reference_sha256": "3ced93093ccc600d38824725a063d1b2f595d89317e016b17b901fa5f39d6ea3",
+      "evidence": "Original sprocketed transparency reproduction with unambiguous Kodak ED 200 5076, bottom 4 and outlined arrow 4A from musician brochure p23. Direct positive appearance with nearly black neutral border and burnt orange glyphs; processing bath not published and reproduction not color calibrated. The separately known ED-3 cross process is not used as color evidence. No original photo pixels used.",
+      "versions": [
+        "spektra135-v1-kodak_elite_chrome_200-positive-white-4c3e6aa725b3"
+      ]
+    },
+    {
+      "stock": "fujifilm_sensia_400",
+      "path": "fixed135/fujifilm_sensia_400-rh-reversal-v1.webp",
+      "bytes": 105424,
+      "sha256": "9aee4d76b377725ea02e7b0be7146503c04bd0f4b773983690ed297385c4fa30",
+      "gapMm": 18.95,
+      "direct": false,
+      "references": [
+        "https://www.lomography.com/homes/kleeblatt/photos/18343392",
+        "https://125px.com/docs/film/fuji/sensia_400_datasheet.pdf#page=4"
+      ],
+      "reference_sha256": "0a55ae2c27ab7c62319716521161cf6da1a71ab1260c64a84553a16ea1ffc593",
+      "evidence": "Firsthand E-6 Sensia 400 panorama with frame 34 on both rails, a lower outline arrow and 34A, and the manufacturer-matching RH legend on the upper rail. Unit and emulsion placement derive from the physical panorama plus factory drawing (some tall glyph tops cropped). Neutral dark surround and gold color are estimates: actual photo scene exposes the rail. Remapped to Filmroom's standard one-frame 36×24 display; no source pixels.",
+      "versions": [
+        "spektra135-v1-fujifilm_sensia_400-positive-white-9aee4d76b377"
+      ]
+    },
+    {
+      "stock": "kodak_ektachrome_64",
+      "path": "fixed135/kodak_ektachrome_64-epr5017-reference-v1.webp",
+      "bytes": 105008,
+      "sha256": "09231feb2d86bc556f4f61beac6badea21f0f0162a2b7ef27c8a3bf3a2f4a909",
+      "gapMm": 19.1,
+      "direct": false,
+      "references": [
+        "https://www.psvmasters.nl/ZwemHistorie/NK/1987-06-27%2B07-05%20-%20Speedojaargangsfinales%20-%20Amersfoort%20-%20Uitslagen.pdf#page=2"
+      ],
+      "reference_sha256": "369cccff665022f8e2cdcb88286919fff16af42329f17fe2f596f7b6690ae448",
+      "evidence": "Direct visual use of photographed 135 contact-style sequence KODAK EPR 5017 at frame 4, repeated reels verified in printed archive. Deep green-black appearance and amber print replicated approximately after viewing archive halftone; processing bath unlisted and original pixels not bundled.",
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_64-positive-white-09231feb2d86"
+      ]
+    },
+    {
+      "stock": "kodak_ektachrome_64t",
+      "path": "fixed135/kodak_ektachrome_64t-epy5018-reference-v1.webp",
+      "bytes": 105582,
+      "sha256": "d9ba8e536325cd4877f98ad385f9fb2614b0d24cf1a24beb1df4a3fbd0489e77",
+      "gapMm": 19.65,
+      "direct": false,
+      "references": [
+        "https://static1.squarespace.com/static/5fdcc4a8b0167a597844eec7/t/5fe1dee951c0c95815933ef1/1608638199077/SMBHmag9.pdf#page=13"
+      ],
+      "reference_sha256": "942c6573cafbcecd4ef067c2882edaa682504c721e92bfc2b3c64ce0c1f3d6ae",
+      "evidence": "Olivia Bowman authored full-rail 135 triply/multiply exposed work. Both KODAK EPY and KODAK 5018 EPY visible, construction follows example with low half-frame arrow; underlying image exposes the rails. Appearance is an illustrative neutral surround inspired by this display, not a measured or plain unexposed EPY base and no bath assumed. No source pixels.",
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_64t-positive-white-d9ba8e536325"
+      ]
+    },
+    {
+      "stock": "fujifilm_superia_100",
+      "path": "fixed135/fujifilm_superia_100-cn14-reference-v1.webp",
+      "sha256": "8489ad5bd1bf5b62e516657bce21dd6ebbfaabe8d7e7adf0a2e86c361e55bb00",
+      "bytes": 472802,
+      "direct": true,
+      "gapMm": 19.425,
+      "references": [
+        "https://medium.com/full-frame/converting-negatives-to-positive-photographs-easy-medium-and-hard-techniques-7de5d7020659",
+        "https://125px.com/docs/film/fuji/ProfessionalFilmDataGuide.pdf#page=6"
+      ],
+      "reference_sha256": "25afbba5e00eefb8c5dfdc3485aa638a71d26385f009cc2f55fc94d7695d6126",
+      "evidence": "Marjan Krebelj’s physically digitized Superia 100 S-100/CN14 135 C-41 negative: same upper/lower 28, half-frame and plum symbols; genuine paired pink/green color stripes, representative transmitted palette. Actual frame/rail phase corrected for photograph skew. Printed DX visual rhythm only, not a scanner-readable ID. No copied source pixels.",
+      "versions": [
+        "spektra135-v1-fujifilm_superia_100-direct-black-8489ad5bd1bf",
+        "spektra135-v1-fujifilm_superia_100-direct-white-8489ad5bd1bf"
+      ]
+    },
+    {
+      "stock": "fujifilm_superia_reala",
+      "path": "fixed135/fujifilm_superia_reala-cs7-reference-v1.webp",
+      "sha256": "04df0b0a4278ebca84add57b4a707dc11f20ab5e5ef3194eb8d2664c8621c929",
+      "bytes": 466938,
+      "direct": false,
+      "gapMm": 19.125,
+      "references": [
+        "https://www.lomography.com/films/871935828-fuji-reala-100-expired/photos/14776672",
+        "https://asset.fujifilm.com/www/us/files/2020-04/9cdee030ab7fc76bbcfddbcd38650038/ProfessionalFilmDataGuide.pdf#page=6"
+      ],
+      "reference_sha256": "43fa4f11d4e27f1d2b439d90d4c14dbb5ef51a3e0337d33b1bfe920f637ab81f",
+      "evidence": "Author’s physically captured and inverted Reala 100 image. Visible FUJI / REALA / CS-7 identifies the version corroborated by Fuji professional data (SUPERIA REALA/CS), not legacy ACE. Frame 17 repeats on each rail, 17A and beam-colored stripes, restrained neutral scene-independent dark base by design. No transmitted original color claim or scanner-readable ID.",
+      "versions": [
+        "spektra135-v1-fujifilm_superia_reala-positive-black-04df0b0a4278",
+        "spektra135-v1-fujifilm_superia_reala-positive-white-04df0b0a4278"
+      ]
+    },
+    {
+      "stock": "fujifilm_neopan_400",
+      "path": "fixed135/fujifilm_neopan_400-400pr-positive-v1.webp",
+      "bytes": 104332,
+      "sha256": "f33813ebb472345b6726e790f5fe5a978a629dea9bb241c4370493b85d14b1b6",
+      "gapMm": 19.1,
+      "direct": false,
+      "references": [
+        "https://www.lomography.com/cities/65161-orsara-di-puglia/photos/16394929?order=popular",
+        "https://125px.com/docs/film/fuji/ProfessionalFilmDataGuide.pdf#page=39"
+      ],
+      "reference_sha256": "17e7035c4beeda1ec31da5294bd5b2443efcd495e64fc220692826732c325dc0",
+      "evidence": "Exact first-hand developed expired Neopan 400 Professional 135 sprocket scan, 400-PR upper, 21 upper/lower and lower 21A with solid narrow arrow. Original digitally converted black-and-white positive; aperture is scene-exposed panoramic, design uses neutral near-black outside the single 36x24 aperture. No raw negative or scanner calibration asserted.",
+      "versions": [
+        "spektra135-v1-fujifilm_neopan_400-positive-black-f33813ebb472",
+        "spektra135-v1-fujifilm_neopan_400-positive-white-f33813ebb472"
+      ]
+    },
+    {
+      "stock": "kodak_ektachrome_160t",
+      "path": "fixed135/kodak_ektachrome_160t-ept5037-reference-v1.webp",
+      "bytes": 105750,
+      "sha256": "1a763c53c7e898188cb2dda1940a3d3da332f40aa4cbdbe973eb6d78d32d9d92",
+      "gapMm": 19.25,
+      "direct": false,
+      "references": [
+        "https://www.tapisrouge.com.br/wp-content/uploads/2018/02/Revista-Tapis-Rouge-010-2018.pdf#page=113",
+        "https://125px.com/docs/unsorted/kodak/ppi929.pdf#page=1",
+        "https://www.parliament.qld.gov.au/Work-of-the-Assembly/Tabled-Papers/docs/4691t1159/4691t1159.pdf#page=37",
+        "https://www.worldradiohistory.com/Archive-All-Music/Gavin-Report/90/90/Gavin-1990-09-21.pdf#page=9"
+      ],
+      "reference_sha256": "34758885c8d40a3984072a6727247a377ba9649b66f0d6b91922a453da2a8a05",
+      "evidence": "Cláudia Rebouças photographed fashion portfolio shows double-rail 35mm KODAK EPT 5037 and 28A following an outlined wedge, visibly white holes on black cell and pale neutral printed lettering. Render is a representative positive presentation inspired by this print, not calibrated normal E-6 chemistry. The printed sample trims a portion of the photographed frame, so the independently drawn atlas uses the existing 135 KS-period gate without inferring a new nominal film format. No source pixels. The alternate identifier ordering KODAK 5037 EPT was independently corroborated in 1990 printed reproductions, without inferring it is the same frame. This publisher reproduction does not authenticate a specific bath or rule out use of a scan-derived reproduction of the border in the layout.",
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_160t-positive-white-1a763c53c7e8"
+      ]
+    },
+    {
+      "stock": "kodak_ultra_color_400uc",
+      "path": "fixed135/kodak_ultra_color_400uc-portra-era-positive-v1.webp",
+      "bytes": 139146,
+      "sha256": "0134ea4ccfa6f5e89d32809a1c8ecb563606066b56534b7939ddb6a7c70b09e1",
+      "gapMm": 19.0,
+      "direct": false,
+      "references": [
+        "https://www.flickr.com/photos/192470050@N04/51032911921/",
+        "https://www.photrio.com/forum/threads/scanner-for-contact-sheets-120-and-35mm.191985/",
+        "https://live.staticflickr.com/65535/51032911921_0aaa9a14e3_b.jpg",
+        "https://125px.com/docs/unsorted/kodak/e190-1.pdf#page=13",
+        "https://filmcolors.org/wp-content/uploads/2025/12/KODAK-Professional-Ultra-Color-Films-100-UC-and-400-UC_E-4035.pdf#page=7",
+        "https://www.shutterbug.com/content/kodaks-100-and-400-ultra-color-professional-filmsbrpro-films-intense-color-saturation"
+      ],
+      "reference_sha256": "5ce32c3a163d377c8bd8481089d18e1b55e3e582641627ae9c19bac1b96f85e4",
+      "evidence": "Documented pre-2004 Portra-named edgeprint of same Kodak 400UC stock subsequently rebranded as Ultra Color; matched Kodak E-190 2003 / E-4035 2007 native EI400 RGB and spectral traces plus contemporary explicit launch account. Les Sarile original Epson V700 digitization has KODAK PORTRA 400UC upper rail, aligned whole numbers on both rails and A numbers/interleaved bar patterns on lower. Black holes and charcoal violet with warm light printing are an observed positive rendering, not the orange untreated base or a calibration. Changed single-frame upper print phase for a legible label. Bars are a visual reconstruction, not machine-readable. Published later-branded rebate and 120 are not represented; no source pixels.",
+      "versions": [
+        "spektra135-v1-kodak_ultra_color_400uc-positive-black-0134ea4ccfa6",
+        "spektra135-v1-kodak_ultra_color_400uc-positive-white-0134ea4ccfa6"
+      ]
+    },
+    {
+      "stock": "kodak_portra_160vc",
+      "path": "fixed135/kodak_portra_160vc-earlier-positive-v1.webp",
+      "bytes": 144514,
+      "sha256": "48ac847d5c832c489ee83e7ee3a2406d59d96ad910407b22f56c22706fc36d4e",
+      "gapMm": 19.0,
+      "direct": false,
+      "references": [
+        "https://store.magnumphotos.com/products/contact-sheet-print-satellites-altai-territory-russia-2000",
+        "https://store.magnumphotos.com/cdn/shop/files/CONT-PRINT-BEJ-LON133985.jpg?v=1740159657&width=2161",
+        "https://125px.com/docs/unsorted/kodak/e190.pdf#page=9",
+        "https://125px.com/docs/film/kodak/e190-Portra-2006.pdf#page=9",
+        "https://125px.com/docs/film/kodak/PORTRA_Film_Q%26A.pdf#page=2"
+      ],
+      "reference_sha256": "b23c2d125469b02ebf9177e9cb5dcbc55543a6b1c3688e18432930d7bb0fe79d",
+      "evidence": "Jonas Bendiksen, contact print Satellites, Altai Territory, Russia, 2000, reproduced by Magnum. 135 dual rails confirmed by whole leader 00; circular enlargement prints paired squares bracketing KODAK 160VC, full number both rails, lower small A with right arrow, and two comb bars. Source is positive paper appearance with dark brown base and warm orange markings. Counts as this physical print-display route only, not direct transmission, not later -2 or 120. No source photograph pixels copied: only scalar colors and redrawn positions/glyphs.",
+      "versions": [
+        "spektra135-v1-kodak_portra_160vc-positive-black-48ac847d5c83",
+        "spektra135-v1-kodak_portra_160vc-positive-white-48ac847d5c83"
+      ]
+    },
+    {
+      "stock": "kodak_portra_400nc",
+      "path": "fixed135/kodak_portra_400nc-earlier-positive-v1.webp",
+      "bytes": 107888,
+      "sha256": "28a49a098c0d6b3d215be2e38eba16c475b5fe19c368947dc137644730cf211e",
+      "gapMm": 19.0,
+      "direct": false,
+      "references": [
+        "https://www.moviebits.co.uk/epages/100143281.sf/en_GB/?ObjectPath=/Shops/100143281/Products/1195",
+        "https://www.moviebits.co.uk/WebRoot/epagesUK/Shops/100143281/56A0/09C4/6CD7/01B0/ABB3/0A0C/05BD/FD5C/Lara_Croft_Tomb_Raider_-_Production_Used_Contact_Sheet_Motorcycle_Hydraulic_Rig_BHY3.jpg",
+        "https://www.moviebits.co.uk/WebRoot/epagesUK/Shops/100143281/56A0/09C4/6CD7/01B0/ABB3/0A0C/05BD/FD5C/Lara_Croft_Tomb_Raider_-_Production_Used_Contact_Sheet_Motorcycle_Hydraulic_Rig_BHY2.jpg"
+      ],
+      "reference_sha256": "7c7b43a58656b79dab17d0cfad2e6be74cff934c5ed8e9b1f73019e2330f5e6e",
+      "evidence": "Original 2000 Simon Smith-Hutchon production contact sheet, Kodak Professional paper. Whole strip with corners and both 135 rails, confirmed by second image. Paired hollow square brand stamps; alternating full and A numbers, right arrows and combs. E-190 original generation, positive print-display only, no calibrated negative transmission or 120. Only independently redrawn shapes and sampled scalar palette used.",
+      "versions": [
+        "spektra135-v1-kodak_portra_400nc-positive-black-28a49a098c0d",
+        "spektra135-v1-kodak_portra_400nc-positive-white-28a49a098c0d"
+      ]
+    },
+    {
+      "stock": "kodak_portra_400vc",
+      "path": "fixed135/kodak_portra_400vc-earlier-positive-v1.webp",
+      "bytes": 111406,
+      "sha256": "6d26010b2563e3410a26923de9fa827e712baadd5a173f2f2ac76c985384ac74",
+      "gapMm": 19.0,
+      "direct": false,
+      "references": [
+        "https://www.artasiapacific.com/shows/wei-leng-tay-s-abridge/",
+        "https://archive.artasiapacific.com/rails/active_storage/blobs/proxy/eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaHBBdkcwIiwiZXhwIjpudWxsLCJwdXIiOiJibG9iX2lkIn19--7b7c4d1fabf6688149af5accf655b1781f2d903c/0_weilengtay_verge_maurer_abridge_article23ii.jpg",
+        "https://images.squarespace-cdn.com/content/v1/5cf93d1f90f20000014c858b/1594224390792-IL4OEWQXPGISTVL5YD0U/image-asset.jpeg"
+      ],
+      "reference_sha256": "ba09d80fc874dfe576274848c4f4bca65360d0826f85fc0b42b48d6b548d8879",
+      "evidence": "Wei Leng Tay, Article 23 protest II, 1 July 2003, digital C-print on Fujicolor Crystal Archive. Paired hollow square brand stamps, both dark perforation rows, and alternating numbered barcodes and right arrows. Separate strips shown; not a cross-rail phase measurement. E-190 original generation, positive print-display only, no calibrated negative transmission or 120. Only independently redrawn shapes and sampled scalar palette used.",
+      "versions": [
+        "spektra135-v1-kodak_portra_400vc-positive-black-6d26010b2563",
+        "spektra135-v1-kodak_portra_400vc-positive-white-6d26010b2563"
+      ]
+    },
+    {
+      "stock": "kodak_portra_160nc",
+      "path": "fixed135/kodak_portra_160nc-earlier-positive-v1.webp",
+      "bytes": 272620,
+      "sha256": "94643b90d9d70ebfd3c7943c6e6cd18a9d8a47cbcb79ae45ccdf8b9721f9183a",
+      "gapMm": 19.0,
+      "direct": false,
+      "references": [
+        "https://www.abroad-o.com/film.html",
+        "https://www.abroad-o.com/image/nega.jpg",
+        "https://www.abroad-o.com/image/2color_nega1.jpg",
+        "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=90"
+      ],
+      "reference_sha256": "345925c0d34f71364c68b429837801660dac4cf8020c86092de96200cf6b3bc1",
+      "evidence": "The Japanese scan laboratory illustrates grain-bearing original Portra 160NC with unsuffixed KODAK 160NC and filled square pairs. Source orange-negative frame 27 shows both physical rails. Different foreground positive frames 29–31 show matching typography, dark navy and pale yellow-green in a color-biased public composite; supports source-specific positive display, not RA-4 contact-print color, transmissive palette, or 120. No reference pixels copied; decorative bars are not scanner-readable.",
+      "versions": [
+        "spektra135-v1-kodak_portra_160nc-positive-black-94643b90d9d7",
+        "spektra135-v1-kodak_portra_160nc-positive-white-94643b90d9d7"
+      ]
+    },
+    {
+      "stock": "kodak_ektapress_pj800",
+      "path": "fixed135/kodak_ektapress_pj800-generation2-positive-v1.webp",
+      "direct": false,
+      "gapMm": 19.0,
+      "sha256": "ccb81071ca22463e9c56d03ea505ec1fb911fa994d70714dd7252b29f23179a4",
+      "bytes": 160274,
+      "references": [
+        "https://tpsconsortiumcreatedmaterials.org/wp-content/uploads/2022/11/VHS-Learning.pdf",
+        "https://www.loc.gov/item/2019643893/",
+        "https://125px.com/docs/film/kodak/e116-Ektapress.pdf#page=1",
+        "https://125px.com/docs/film/kodak/e116-Ektapress.pdf#page=4",
+        "https://125px.com/docs/film/kodak/e116-Ektapress.pdf#page=7"
+      ],
+      "reference_sha256": "ed53c26baf9c52c64a95bb6be71db6f9beddabc97fe25f3567e97d0c22962592",
+      "evidence": "Real Kodak PJ800-2 two-rail 135 strip across frames 17–20 published as a digital positive in VHS Learning teaching PDF, referencing the 1999 photo record. Original redrawing adopts frame 18; deep near-black slightly warm rails and pale warm-pink markings approximate this positive rendering and are not calibrated. Kodak E-116 describes improved PJ800 (p1) and generation 2 (p4); the imported profile cites the same document’s p7 curves. This evidence does not establish an earlier PJ800 layout, transmitted C-41 orange-mask color, RA-4 paper color, 120, or machine-readable bar data.",
+      "versions": [
+        "spektra135-v1-kodak_ektapress_pj800-positive-black-ccb81071ca22",
+        "spektra135-v1-kodak_ektapress_pj800-positive-white-ccb81071ca22"
+      ]
+    },
+    {
+      "stock": "kodak_ektachrome_100_plus",
+      "path": "fixed135/kodak_ektachrome_100_plus-epp5005-positive-v1.webp",
+      "sha256": "dd56b575229c7cd10220c61a2aaa601efaac6b538327fa6e2652a6f09b5627c5",
+      "bytes": 141146,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://50mmf2.com/writings/first-time-developing-slide-film-without-e-6-chemicals",
+        "https://www.pacificrimcamera.com/rl/02613/02613.pdf#page=9",
+        "https://125px.com/docs/unsorted/kodak/ppi929.pdf#page=1"
+      ],
+      "evidence": "Physical 135 upper rail identifies KODAK 5005 EPP; the lower rail provides the frame numbers and wedge. Geometry follows the alternative-process positive of frame 17, not its colors. Mamiya 645 PRO TL brochure reproduces two distinct positive 135 EPP samples, including 35/35A and 5/5A, with dark near-black film and warm ivory print, used for an approximate display palette; photograph is not an original calibrated E-6 scan. Kodak PPI-929 verifies 5005 135 versus 6005 120/220. No source pixels used. Asset limited to 135 reversal positive display.",
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_100_plus-positive-white-dd56b575229c"
+      ]
+    },
+    {
+      "stock": "kodak_elite_chrome_extra_color_100",
+      "path": "fixed135/kodak_elite_chrome_extra_color_100-ebx-reversal-v1.webp",
+      "sha256": "eec437ed04df5177f8e9c86af3ac62db31dbf9c87895e397d66c1447e1f9cdb7",
+      "bytes": 78562,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://note.com/wakari_lumix/n/n5a28fa609946",
+        "https://125px.com/docs/film/kodak/e126e-Elitechrome_100ec.pdf#page=1"
+      ],
+      "evidence": "Actual full-width LumiXel 135 color reversal physical strip, upper KODAK EBX and frame numbers, lower 18 plus right-arrow 18A. The source lightbox has a blue cast, approximate neutral ivory ink and low-saturation near-black interpreted relative to clear holes. Reversal/direct output only, not calibrated E-6 color, no source pixels.",
+      "versions": [
+        "spektra135-v1-kodak_elite_chrome_extra_color_100-positive-white-eec437ed04df"
+      ]
+    },
+    {
+      "stock": "kodak_ektachrome_p1600",
+      "path": "fixed135/kodak_ektachrome_p1600-eph5040-reversal-v1.webp",
+      "sha256": "7cacf9976f937d7c1860c0078827438bc8eae6ffe06d8fbac3d4833870ff27a2",
+      "bytes": 150620,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://www.flickr.com/photos/thart2009/52743913576/",
+        "https://www.flickr.com/photos/thart2009/52720024557/",
+        "https://americanrecorder.org/docs/AmerRec_1998Jan.pdf#page=1",
+        "https://125px.com/docs/unsorted/kodak/ppi929.pdf#page=1",
+        "https://125px.com/docs/film/kodak/e147-Ektachrome_P1600_EPH.pdf#page=1"
+      ],
+      "evidence": "Kodak P1600 Professional 135 generation 5040 EPH. Tom Hart physical image of 13/13A determines rails and wedge, not palette (cross-processed). Credited Susie Cushner 1998 cover reproduces visible 5040 EPH positive-film rails and supports approximate warm black and pale warm imprint; photographic printed reproduction only, not a calibration or verification of E-6P chemistry. No sourced pixels in WebP; reversal positive display, white matte.",
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_p1600-positive-white-7cacf9976f93"
+      ]
+    },
+    {
+      "stock": "kodak_elite_chrome_400",
+      "path": "fixed135/kodak_elite_chrome_400-el2-reversal-v1.webp",
+      "sha256": "2f7c43f5946cfff88deb00ecdef5c955e3ddeb7ff74930c96d4ccf3f96ce4081",
+      "bytes": 221702,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://fabiolaubani.com/wp-content/uploads/2026/03/TESIS-4.pdf#page=194",
+        "https://www.lomography.com/homes/yohane/albums/2210351-kodak-dia-film-el-2/23712668",
+        "https://125px.com/docs/film/kodak/e149-Elite_chrome_400.pdf",
+        "https://groups.google.com/g/bit.listserv.railroad/c/7xBw7dn2f-0"
+      ],
+      "evidence": "135 physical EL-2; frame 29 geometry from Ubani original color transparency, independent Yohane positive color reference. Solid right arrow under 29A, no code 5074/different EL generation used. Warm pale gold display approximation between the two; not calibrated and individually undeclared chemistry. No source pixels.",
+      "versions": [
+        "spektra135-v1-kodak_elite_chrome_400-positive-white-2f7c43f5946c"
+      ]
+    },
+    {
+      "stock": "fujifilm_sensia_200",
+      "path": "fixed135/fujifilm_sensia_200-rm962-reversal-v1.webp",
+      "sha256": "3ff72a385f2210cff0209cbfb8396b2a1464f9ea7c08e4894591857da891cf83",
+      "bytes": 214160,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://timdobbsphoto.com/2020/06/02/shooting-my-fuji-gw690iii-with-wide-format-35mm-film-like-an-xpan/",
+        "https://timdobbsphoto.com/wp-content/uploads/2020/06/ilford-fuji-sensia-200-35mm-fuji-gw690iii-001.jpg",
+        "https://timdobbsphoto.com/wp-content/uploads/2020/06/ilford-fuji-sensia-200-35mm-fuji-gw690iii-014.jpg",
+        "https://filmcolors.org/wp-content/uploads/2025/12/Fujichrome-Sensia-200-RM_AF-080E.pdf"
+      ],
+      "evidence": "135 Fujichrome Sensia 200 RM-962 in its own original E-6 physical edge at frame 2. Top RM-962 is used in frame 2; FUJI RM at frame 3 is not moved into it. Lower 36, closed hollow wedge and 2A match original. Positive gold edge is approximate; the photo exposed into both rails, so no sampled substrate/factory color calibration. No source pixels.",
+      "versions": [
+        "spektra135-v1-fujifilm_sensia_200-positive-white-3ff72a385f22"
+      ]
+    },
+    {
+      "stock": "kodak_ektachrome_e200",
+      "path": "fixed135/kodak_ektachrome_e200-e200-reversal-v1.webp",
+      "sha256": "a3d5001d45226881947e1cb4d700e4b45e23ab0ccdf92d78dce0a893cc4c5873",
+      "bytes": 179780,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://www.cloudynights.com/forums/topic/982489-success-with-e200-finally/",
+        "https://www.instagram.com/reel/DSuQ_5iCOqZ/embed/",
+        "https://www.lomography.com/photos/12227934",
+        "https://filmcolors.org/wp-content/uploads/2025/12/Kodak_Professional-Ektachrome-Film-E200_E-28.pdf"
+      ],
+      "evidence": "Exact E200 135 positive pattern. Owner AstroBobo specified 35mm diapositive and linked his physical light-table reel; public full-strip cover shows lettering and positive rails, not calibrated or independently confirmed chemistry. Cross-processed physical 8/9 reference corroborates under-A solid arrow and layout, never color. Reconstructed near-black violet and warm beige ink, no source pixels.",
+      "versions": [
+        "spektra135-v1-kodak_ektachrome_e200-positive-white-a3d5001d4522"
+      ]
+    },
+    {
+      "stock": "kodak_pro_400mc",
+      "path": "fixed135/kodak_pro_400mc-pmc5059-contact-print-v1.webp",
+      "sha256": "4ecf250a25bda3a9b050f7dacc3de8215c924d8579ab8028a0147c6bbc59cd77",
+      "bytes": 156040,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://irp.cdn-website.com/93835e39/files/uploaded/SpikeJonze_TheDayIMetBjork.pdf#page=6",
+        "https://125px.com/docs/film/kodak/e182-Pro_Films.pdf#page=3",
+        "https://www.hamrick.com/vuescan/html/vuesc25.htm"
+      ],
+      "evidence": "Spike Jonze Björk contact sheet, xref48, scan DB layout KODAK 5059 PMC for 135. Dual rails: exact integral 21, lower 21A and filled short-tail-less right wedge, two abstracted DX rows. Near-navy rails and warm ivory marks are positive contact-sheet appearance only. Nominal 135 geometry independently fit; phase recentered to keep full legend. No source pixels in output. No negative palette, 120/220 or machine-readability claim.",
+      "versions": [
+        "spektra135-v1-kodak_pro_400mc-positive-black-4ecf250a25bd",
+        "spektra135-v1-kodak_pro_400mc-positive-white-4ecf250a25bd"
+      ]
+    },
+    {
+      "stock": "kodak_high_definition_400",
+      "path": "fixed135/kodak_high_definition_400-ordinary14-positive-v1.webp",
+      "sha256": "e9144b65044084cc2bb770ce01d90b11fd8d6fd1aec5be7ae2f4a5b5f1d24341",
+      "bytes": 268178,
+      "direct": false,
+      "gapMm": 19.0,
+      "references": [
+        "https://www.jamescockroft.com/20161004/photography/what-happened-here/",
+        "https://www.jamescockroft.com/20160420/photography/enter-the-diana-mini/",
+        "https://125px.com/docs/film/kodak/e7013-HD400.pdf"
+      ],
+      "evidence": "Two separately tagged HD400 scans by the photographer: ordinary frame 14 with KODAK and clipped lower DX; dyed leader 4108 independently shows complete bilateral geometry and block arrangement. Brown charcoal and warm pale markings approximate the ordinary positive scan outside its leak; not factory inks, direct negative colors, a literal HDC stamp, a complete DX code or proof for HD200. Only confirmed letters redrawn, no source-image or light-leak pixels.",
+      "versions": [
+        "spektra135-v1-kodak_high_definition_400-positive-black-e9144b650440",
+        "spektra135-v1-kodak_high_definition_400-positive-white-e9144b650440"
+      ]
     }
   ],
   "evidence": [

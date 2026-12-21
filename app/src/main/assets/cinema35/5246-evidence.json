@@ -1,0 +1,26 @@
+{
+  "asset": "kodak_vision_250d-5246-ki-physical.webp",
+  "state": "source-based-runtime-candidate",
+  "registered": true,
+  "sha256": "635f18cb5acb3189e97a95c34f9d128fcb768808f41166a9addb7c04ac46b533",
+  "size_px": [
+    2098,
+    1138
+  ],
+  "exact_nominal_gate_mm": [
+    5.02,
+    0.145,
+    29.94,
+    18.815
+  ],
+  "rail_count": 2,
+  "pitch_mm": 4.74,
+  "geometry_sources": [
+    "https://pub.smpte.org/pub/st59/st0059-1998_stable2015.pdf#page=4",
+    "https://pub.smpte.org/latest/st93/st0093-2005_stable2015.pdf#page=3"
+  ],
+  "lettering_from_identified_physical_reference": true,
+  "referenced_stock_base_photo": "https://www.kodak.com/content/products-brochures/Film/kodak-essential-reference-guide-for-filmmakers.pdf#page=153",
+  "lettering_structure_source": "https://www.kodak.com/content/products-brochures/Film/kodak-essential-reference-guide-for-filmmakers.pdf#page=153",
+  "limits": "Exact published camera geometry, original independent redraw. Negative color is representative, not calibrated. The identified full-width upper strip in Kodak\u2019s conforming guide is the camera negative. Only the witnessed KI stock prefix redrawn; no fake meter/lot/barcode. The lower transferred print is excluded. Linux geometry verified; Android render not yet verified."
+}

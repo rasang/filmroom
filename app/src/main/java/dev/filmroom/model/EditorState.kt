@@ -107,8 +107,8 @@ data class EditorState(
     val effectiveNeutralFiltersFromDatabase get()=neutralFiltersFromDatabase && neutralDatabaseSupported
     val frameStock get()=dev.filmroom.border.BorderCatalog.frameStock(filmStock,paperStock,outputRoute)
     internal val frameFormats get()=FrameFormatCapabilities(
-        dev.filmroom.border.BorderCatalog.available(frameStock,null),
-        dev.filmroom.border.BorderCatalog.PROTOTYPE_ENABLED && dev.filmroom.border.MediumFormatStocks.available(frameStock))
+        dev.filmroom.border.BorderCatalog.availableForRoute(frameStock,outputRoute),
+        dev.filmroom.border.BorderCatalog.availableMediumForRoute(frameStock,outputRoute))
     fun selectFilmBorder(enabled:Boolean):EditorState {
         if(!enabled)return copy(filmBorder=false)
         val formats=frameFormats
@@ -117,7 +117,7 @@ data class EditorState(
         val framed=copy(filmBorder=true,filmBorderStage=1)
         return if(selected==effectiveMediumFormat)framed else framed.selectMediumFormat(selected,mediumPortrait)
     }
-    val effectiveMediumFormat get()=mediumFormat?.takeIf{dev.filmroom.border.MediumFormatStocks.available(frameStock)}
+    val effectiveMediumFormat get()=mediumFormat?.takeIf{dev.filmroom.border.BorderCatalog.availableMediumForRoute(frameStock,outputRoute)}
     val effectiveMediumPortrait get()=effectiveMediumFormat!=null && mediumPortrait
     val negativeWhiteHolesSupported get()=frameFormats.has135 && effectiveMediumFormat==null && (outputRoute=="print" || outputRoute=="direct") && dev.filmroom.border.FrameProfileCatalog.kinds[frameStock]==dev.filmroom.border.FrameAppearanceContext.FilmKind.NEGATIVE
     fun controlSupported(id:String):Boolean {
@@ -147,13 +147,18 @@ data class EditorState(
     val scannerCorrectionSupported get()=hasFilm && hasPaper && (outputRoute!="direct" || isReversalFilm)
     val effectiveScanWhiteCorrection get()=scanWhiteCorrection && scannerCorrectionSupported
     val effectiveScanBlackCorrection get()=scanBlackCorrection && scannerCorrectionSupported
+    // A route-only photographed atlas must not silently turn into another
+    // material or surface an invalid frame when the editor changes output.
+    internal val activeFrameSupported get() = !filmBorder || (hasFilm && frameFormats.available)
+    private fun withoutUnsupportedActiveFrame(): EditorState =
+        if(!activeFrameSupported) copy(filmBorder=false) else this
     fun selectPaper(id:String):EditorState = copy(
         paperStock=id,
         outputRoute=if(paperStock=="none" && id!="none" && !isReversalFilm) "print" else outputRoute
-    )
+    ).withoutUnsupportedActiveFrame()
     fun selectOutputRoute(route:String):EditorState {
         require(route=="print" || route=="direct")
-        return copy(outputRoute=if(isReversalFilm)"direct" else route,preferredOutputRoute=route)
+        return copy(outputRoute=if(isReversalFilm)"direct" else route,preferredOutputRoute=route).withoutUnsupportedActiveFrame()
     }
     fun selectFilm(id:String,defaultPaper:String,defaultRoute:String,previousDefaultPaper:String?):EditorState {
         // Legacy negative/direct states can only have arisen from a manual route choice.
@@ -171,12 +176,12 @@ data class EditorState(
         filmStock=filmStock,paperStock=defaultPaper,outputRoute=defaultRoute,filmFormatMm=if(filmStock=="kodak_trix")8f else 35f,
         imprint=imprint,filmBorder=filmBorder,filmBorderStage=filmBorderStage,mediumFormat=mediumFormat,mediumPortrait=mediumPortrait,negativeWhiteHoles=negativeWhiteHoles,composition=composition,crop=crop,
         useGpu=useGpu,outputColorSpace=outputColorSpace,outputGamut=outputGamut,
-    )
+    ).withoutUnsupportedActiveFrame()
     /** Only the active editor session is upgraded. Saved recipes and frozen queues use fromJson unchanged. */
     fun forLiveSessionRestore():EditorState = when {
         // None has no physical frame. Repair only the live session, preserving all
         // other settings and leaving serialized recipes/frozen queues unchanged.
-        !hasFilm && filmBorder -> copy(filmBorder=false)
+        !activeFrameSupported -> copy(filmBorder=false)
         filmBorder && filmBorderStage==0 -> copy(filmBorderStage=1)
         else -> this
     }
@@ -195,7 +200,7 @@ data class EditorState(
             val aspect=dev.filmroom.border.BorderCatalog.frameAspect(frameStock,mediumPortrait,format)
             return composition.copy(targetAspect=aspect).clamped(w,h)
         }
-        val bw=frameStock in setOf("kodak_doublex","kodak_trix","kodak_2302")
+        val bw=dev.filmroom.border.BorderCatalog.requiresExplicitFrameAspect(frameStock)
         // Keep legacy implicit colour orientation exactly; explicit orientation survives
         // stock switches while its physical aperture ratio follows the selected frame.
         val aspect=if(!bw && composition.targetAspect==null)null else dev.filmroom.border.BorderCatalog.frameAspect(frameStock,composition.targetAspect?.let{it<1.0} ?: (h>w))

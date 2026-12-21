@@ -12,7 +12,7 @@ internal class AuthoredBwBorderRaster(
     private val width:Int,private val height:Int,pixels:IntArray,
     override val featherTotalAt3072:Double,private val holeMatteSrgb:Int,
 ):BorderRaster {
-    private val geometry=requireNotNull(BwFrameGeometry.forStock(stock))
+    private val geometry=requireNotNull(BwFrameGeometry.forFrozenAsset(stock,version))
     private val super8Fringe=stock=="kodak_trix" && version==BwBorderDefinitions.SUPER8_EDGE_VERSION
     private val data=pixels.copyOf()
     private val linear=DoubleArray(256){i->val v=i/255.0;if(v<=.04045)v/12.92 else ((v+.055)/1.055).pow(2.4)}

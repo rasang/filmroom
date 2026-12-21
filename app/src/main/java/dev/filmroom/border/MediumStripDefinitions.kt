@@ -5,8 +5,10 @@ internal object MediumStripDefinitions {
     data class Definition(val stock:String,val path:String,val version:String,val width:Int,val height:Int,val pixelsPerMm:Int,val encodedBytes:Int,val sha256:String,
         val defaultCenterMm:Double=410.0,val coverageStartMm:Double=0.0,val coverageEndMm:Double=820.0,
         val monochrome:Boolean=false,
+        val allowedOutputRoutes:Set<String> = setOf("print","direct"),
     ) {
         init {
+            require(allowedOutputRoutes.isNotEmpty() && allowedOutputRoutes.all{it=="print" || it=="direct"})
             require(defaultCenterMm.isFinite() && coverageStartMm.isFinite() && coverageEndMm.isFinite())
             require(coverageStartMm>=0.0 && coverageEndMm<=820.0 && coverageStartMm<coverageEndMm)
             require(defaultCenterMm in coverageStartMm..coverageEndMm)
@@ -31,6 +33,8 @@ internal object MediumStripDefinitions {
     )
     // Append byte-pinned revisions here; never replace a definition referenced by a queue snapshot.
     private val currentRevisions=listOf<Definition>(
+        Definition("kodak_ektachrome_e100g","medium120/v13/e100g-rails.png","mf120-v13-e100g-a9e53068808a",8200,50,10,76323,"a9e53068808ab4b90a8da841a07f2cab23043a9a4af6e5410b50ac382cd8f018",410.0,312.0,510.0),
+        Definition("fujifilm_velvia_50","medium120/v12/velvia50-rails.png","mf120-v12-velvia50-417da11bfa57",8200,50,10,75343,"417da11bfa57d537a0ddd347d41f57a1d43a54d4904816a2af91641b1f1b9717",410.0,320.0,500.0),
         Definition("kodak_ektachrome_100","medium120/v2/e100-rails.png","mf120-v2-e100-221b4b71c6e5",8200,50,10,20263,"221b4b71c6e58730e5d5f0bab78ded240b9ff9c44ab7b6e3027327683e431329",410.0,319.6882909667428,500.3117090332572),
         Definition("fujifilm_pro_400h","medium120/v2/pro400h-rails.png","mf120-v2-pro400h-2d036c5cba8c",8200,50,10,7593,"2d036c5cba8cc72bb0388f681c4b831077e07d1118ae86bafe4334b274520f56",410.0,0.0,820.0),
         Definition("fujifilm_velvia_100","medium120/v2/velvia100-rails.png","mf120-v2-velvia100-9836225fb731",8200,50,10,7263,"9836225fb7315e1b763a92e94acd162ee2f69c10e9a96fc172301c26d15575fd",410.0,0.0,820.0),
@@ -57,6 +61,20 @@ internal object MediumStripDefinitions {
         Definition("ilford_hp5_plus_400","medium120/v7/hp5plus-rails.png","mf120-v11-hp5plus-imprint-cb94b4135551",8200,50,10,23307,"cb94b41355514c4d4f2f0d8c5489d0dad239c7d2a42076a642b180c83354843a",410.0,317.92039800995025,502.07960199004975,true),
         Definition("kodak_tmax_100","medium120/v7/tmax100-rails.png","mf120-v11-tmax100-imprint-15d981f5a232",8200,50,10,23250,"15d981f5a232143cf9716658b1a726191418a78e0812b48360c8723c86bc1f51",410.0,322.64268585131896,497.35731414868104,true),
         Definition("kodak_tri_x_400","medium120/v7/trix400-rails.png","mf120-v11-trix400-imprint-4eeb6adc6f6e",8200,50,10,20543,"4eeb6adc6f6ea1c5312a5006b501695fdf00279840b0f83d9a8ce2084247d127",410.0,312.2731707317073,507.7268292682927,true),
+
+        Definition("kodak_vericolor_iii","medium120/v14/vps6006-rails.png","mf120-v14-vps6006-e17e06f11719",8200,50,10,79533,"e17e06f11719caff751c429298b119889e67aedc9eed3c3cd9934490ddb3c490",410.0,320.0,500.0,allowedOutputRoutes=setOf("print")),
+
+        Definition("fujifilm_pro_160s","medium120/v15/pro160s-rails.png","mf120-v15-pro160s-51c5204c6eb2",8200,50,10,77192,"51c5204c6eb23403f19d36e47d4bfa05843bdf396d3f05bf5b5393adae002e7b",410.0,320.0,500.0,allowedOutputRoutes=setOf("print")),
+
+        Definition("fujifilm_velvia_100f","medium120/v16/rvp100f-rails.png","mf120-v16-rvp100f-a6a04c69de0c",8200,50,10,77141,"a6a04c69de0c30082e453c782547315da927ffd98a43251635b4de443a648501",410.0,320.0,500.0,allowedOutputRoutes=setOf("direct")),
+
+        Definition("kodak_ektachrome_100_plus","medium120/v17/epp6005-rails.png","mf120-v17-epp6005-468fae49735b",8200,50,10,152481,"468fae49735bee879813b6e9c039ddf05134172250efd9dfee45b207d02da716",410.0,322.5,497.5,allowedOutputRoutes=setOf("direct")),
+
+        Definition("fujifilm_64t_type_ii","medium120/v18/rtp2-709-rails.png","mf120-v18-rtp2-709-40921e488b42",8200,50,10,46255,"40921e488b42e1c431f0d659c033d83b8d1c02e6857838e0cb67ff0c969f9979",410.0,322.5,497.5,allowedOutputRoutes=setOf("direct")),
+
+        Definition("kodak_portra_100t","medium120/v19/portra100t-rails.png","mf120-v19-portra100t-eb91f660c096",8200,50,10,92366,"eb91f660c0960eb87fc84a39336cca97187062ca00ff12b33a0e1fbe9a4b7e2a",410.0,322.5,497.5,allowedOutputRoutes=setOf("print")),
+
+        Definition("kodak_ektachrome_400x","medium120/v20/epl6075-rails.png","mf120-v20-epl6075-2f264a42fac6",8200,50,10,165275,"2f264a42fac6131997f6134567885ee172f2337f1b1c7811271ff56456debdf1",410.0,322.5,497.5,allowedOutputRoutes=setOf("direct")),
     )
     internal class Registry(all:List<Definition>) {
         private val byVersion=all.associateBy{it.stock to it.version}

@@ -1,0 +1,30 @@
+{
+  "stock": "kodak_ektachrome_400x",
+  "path": "medium120/v20/epl6075-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    322.5,
+    497.5
+  ],
+  "sha256": "2f264a42fac6131997f6134567885ee172f2337f1b1c7811271ff56456debdf1",
+  "encoded_bytes": 165275,
+  "allowed_routes": [
+    "direct"
+  ],
+  "references": [
+    "https://palazzoducale.genova.it/wp-content/uploads/sociale2014.pdf#page=23",
+    "https://www.paris-experimental.fr/project/le-temps-deroule-time-unreeled-parby-christian-lebrat/",
+    "https://static1.squarespace.com/static/569d92cc1115e0984d2deb5b/t/677334b6ed808003613c5fd7/1735603384536/GAMHOF%2BConcepts.pdf#page=11",
+    "https://125px.com/docs/unsorted/kodak/ppi929.pdf#page=1",
+    "https://125px.com/docs/film/kodak/e161-Ektachrome_400X_EPL.pdf",
+    "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=91"
+  ],
+  "reference_sha256": {
+    "museum_p23_ppm": "0b40ecfcac8f31de07c56d83ed7b21a48cf196d0dbdc5d9adb7e2c146bd7a7ab",
+    "concept_p11_jpeg": "c47831953ab68a6626bbf9473f26c19942b4b0cd5e4a9cb23116e17c7d8d69fb"
+  },
+  "scope": "120 EPL 6075 positive visual display only. 50 / KODAK EPL 6075 / 51 on upper rail; 8 and 9 with filled wedges separated by a plain wedge on lower rail, after horizontally unmirroring a photographed real 120 artwork. A different full-border editorial reproduction shows 41/42 with lower filled wedge plus 1 and a plain wedge. Warm ink and near-black base are reproduction-based not calibrated, no first-hand report of chemistry for the artworks. Nominal camera windows; inferring distance from printed scene height puts 50-to-51 at about 49.4 mm, 8% above Kodak L-9 generic 120 brand interval of 45.72 mm (not claimed to be the same quantity or measured on the film). Adjacent 49/52 and 7/10 for wide crops approximate, no replication of source imagery, no 135/220."
+}

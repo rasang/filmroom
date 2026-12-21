@@ -16,14 +16,23 @@ development and paper defaults are unchanged. No existing film or paper data is 
 - Neutral-filter entries are added for supported negative/medium/illuminant combinations only.
   The two negative aliases share their base's matching packs. Missing pairs use manual settings,
   and separate catalog categories retain upstream cinema usage (without rewriting profile metadata).
-- Existing cartridge art and edge definitions are unchanged; imported IDs use the neutral
-  cartridge placeholder and have no stock-specific edge. This is rendered by Filmroom's own
-  pipeline, not the SpektraLab engine or a guarantee of pixel parity.
+- The initial profile-only import used a neutral roll placeholder. Current stock-specific model
+  and edge coverage, including 135, 120 and native cinema routes where independently verified, is
+  recorded in the [coverage ledger](evidence/spektralab-assets/coverage.json). A selectable profile
+  is not necessarily a distinct physical stock or supported by an edge in all formats and routes.
+  Filmroom still uses its own renderer; asset coverage and upstream profile bytes do not establish
+  pixel parity with SpektraLab.
 
 Re-run `python3 tools/generate-frame-profile-catalog.py` after changing the mirrored catalog or
 neutral database. Validate Android selection, recipes, and asset fallback with
 `SpektraLabCatalogExpansionHostTest`, and preview/export routes with
 `cargo test --release -p film-engine --features precision-f64 --test profile_routes` from `native/`.
+Run `python3 tools/spektralab-assets/verify_coverage.py` to reconcile distinct profile counts
+against registered artwork and evidence. The optional `--require-all-profiles` gate checks
+that each profile has both a model and at least one border, not all formats or output routes.
+After building the APK, run `python3 tools/spektralab-assets/verify_apk.py <apk-file>` from
+the same source checkout to check the packaged attribution and art provenance against source.
+This check does not replace Android preview/export testing.
 
 ## Stock grain response
 

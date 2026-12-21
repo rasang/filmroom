@@ -1,0 +1,22 @@
+{
+  "stock": "fujifilm_pro_160s",
+  "path": "medium120/v15/pro160s-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    320.0,
+    500.0
+  ],
+  "sha256": "51c5204c6eb23403f19d36e47d4bfa05843bdf396d3f05bf5b5393adae002e7b",
+  "encoded_bytes": 77192,
+  "allowed_routes": [
+    "print"
+  ],
+  "references": [
+    "https://dev.lydiamatthews.com/pdf/Artisterium08.pdf#page=49",
+    "https://asset.fujifilm.com/www/ca/files/2020-03/3ab271f46f8d71c7e4c91bcedb7de050/ProfessionalFilmDataGuide.pdf#page=6"
+  ],
+  "scope": "Independent positive-display recreation of the left photographic print of Tsibakhashvili, Genetic Memory (2008), physical film edge reads PRO160S, manufacturing lot 511, 7 and 8 separated by 41.5mm repeat, filled left wedge, alternating FUJI and lot. Opposite rail unprinted in published example. No inferred plant/control code; nearby 6 and 9 are cadence extrapolations for wider crop; 120 only (not 220 where outline wedge), no raw orange-mask palette and no source image pixels."
+}

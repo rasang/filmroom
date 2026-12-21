@@ -66,8 +66,14 @@ class NegativeWhiteHolesAvailabilityHostTest {
                 p=EditorState.fromJson(p.json());assertFalse(p.negativeWhiteHolesSupported);assertEquals(white,p.negativeWhiteHoles)
                 val reset=p.processingDefaults(p.paperStock,"direct")
                 assertEquals(white,reset.negativeWhiteHoles);assertFalse(reset.negativeWhiteHolesSupported)
+                val mediumOnReversal = p.effectiveMediumFormat
                 p=p.selectFilm("kodak_portra_400",p.paperStock,"print",p.paperStock)
-                assertEquals(route,p.outputRoute);assertTrue(p.negativeWhiteHolesSupported);assertEquals(white,p.negativeWhiteHoles)
+                assertEquals("$stock keeps requested output route",route,p.outputRoute)
+                assertEquals("$stock keeps an available frame format",mediumOnReversal,p.effectiveMediumFormat)
+                assertEquals(mediumOnReversal==null,p.negativeWhiteHolesSupported)
+                assertEquals(white,p.negativeWhiteHoles)
+                if(mediumOnReversal!=null) p=p.selectMediumFormat(null,portrait=false)
+                assertTrue(p.negativeWhiteHolesSupported);assertEquals(white,p.negativeWhiteHoles)
                 assertEquals(white,p.processingDefaults(p.paperStock,"print").negativeWhiteHoles)
             }
         }

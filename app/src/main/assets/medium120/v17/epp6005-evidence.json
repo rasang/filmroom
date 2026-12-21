@@ -1,0 +1,22 @@
+{
+  "stock": "kodak_ektachrome_100_plus",
+  "path": "medium120/v17/epp6005-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "encoded_bytes": 152481,
+  "sha256": "468fae49735bee879813b6e9c039ddf05134172250efd9dfee45b207d02da716",
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    322.5,
+    497.5
+  ],
+  "allowed_routes": [
+    "direct"
+  ],
+  "references": [
+    "https://www.flickr.com/photos/carstend/55550891787/",
+    "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=91"
+  ],
+  "scope": "EPP 6005 medium format 120 only, direct native E-6 positive display. Both rails redrawn from one 6x6 physical strip witness and cross-checked against the other strips in the same light-table photo. Approximate near-black base and amber marks, not measured reference color. The atlas is a nominal 120 geometry crop of the documented band, not a claim of matching physical frame registers for alternate masks. No 135/EPP 5005, 220, paper route, original reference pixels, or full-roll replay."
+}

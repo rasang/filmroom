@@ -1,0 +1,27 @@
+{
+  "asset": "fujifilm_f_64d-8522-positive.webp",
+  "state": "source-based-runtime-candidate",
+  "registered": true,
+  "sha256": "6168cc377a1bc6f5b94a91c820025d465cbc436b66ca0ba38f929f5851a76902",
+  "size_px": [
+    2098,
+    1138
+  ],
+  "exact_nominal_gate_mm": [
+    5.02,
+    0.145,
+    29.94,
+    18.815
+  ],
+  "rail_count": 2,
+  "pitch_mm": 4.74,
+  "geometry_sources": [
+    "https://pub.smpte.org/pub/st59/st0059-1998_stable2015.pdf#page=4",
+    "https://pub.smpte.org/latest/st93/st0093-2005_stable2015.pdf#page=3"
+  ],
+  "lettering_from_identified_physical_reference": true,
+  "output_route": "print",
+  "referenced_stock_base_photo": "https://www.lomography.com/films/871963098-fuji-super-f-64d/photos/22119858?order=popular",
+  "lettering_structure_source": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=35",
+  "limits": "Independently drawn original positive display from an identified ECN-2 processed physical neg scan (right-reading after un-mirroring the source). Observed FUJI F64D mark at one outer rail, representative warm ink and dark neutral surround. Exact 35mm BH camera stock geometry from Fuji and SMPTE; source photograph is a panoramic still made on that stock, the app uses one 4-perf cinema aperture. No transmitted palette, film meter values, lot copy or machine bar code. Linux geometry verified; Android render not yet verified."
+}

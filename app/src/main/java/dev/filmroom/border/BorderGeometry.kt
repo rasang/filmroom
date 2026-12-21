@@ -19,7 +19,7 @@ data class BorderSnapshot(
     val stripCenterMm:Double?=null,
 ) {
     internal val mediumLayout=mediumFormat?.geometry(mediumPortrait)
-    internal val layout get()=if(geometryVersion==4)BwFrameGeometry.forStock(stock) else null
+    internal val layout get()=if(geometryVersion==4)BwFrameGeometry.forFrozenAsset(stock,assetVersion) else null
     val portrait get()=if(geometryVersion==5)mediumPortrait else if(geometryVersion==1)photoHeight>photoWidth else if(geometryVersion>=3)composition.targetAspect!!<1.0 else canonicalHeight>canonicalWidth
     /** Legacy integer margins; new rendering/UI uses apertureLeft/apertureTop instead. */
     val left get()=if(geometryVersion==5)(mediumLayout!!.left*pixelsPerMm).roundToInt() else if(portrait)rail else end
@@ -96,7 +96,7 @@ data class BorderSnapshot(
             return BorderSnapshot(stock,version,5,pw,ph,1,1,featherTotalAt3072,sourceWidth,sourceHeight,canonicalWidth,canonicalHeight,c,null,mediumFormat,mediumPortrait,stripCenterMm)
         }
         fun authored(stock:String,version:String,sourceWidth:Int,sourceHeight:Int,canonicalWidth:Int=sourceWidth,canonicalHeight:Int=sourceHeight,composition:CompositionTransform=CompositionTransform(),featherTotalAt3072:Double=4.0):BorderSnapshot {
-            val g=BwFrameGeometry.forStock(stock)
+            val g=BwFrameGeometry.forFrozenAsset(stock,version)
             if(g==null){
                 val normalized=if(composition.targetAspect==null || composition.targetAspect==1.5 || composition.targetAspect==2.0/3.0)composition
                     else composition.copy(targetAspect=if(composition.targetAspect<1.0)2.0/3.0 else 1.5)

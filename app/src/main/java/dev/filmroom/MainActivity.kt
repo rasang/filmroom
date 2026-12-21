@@ -1273,23 +1273,25 @@ class MainActivity:ComponentActivity() {
         controls.addView(View(this).apply{setBackgroundColor(raised);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO},LinearLayout.LayoutParams(dp(1),dp(24)).apply{marginStart=dp(8);marginEnd=dp(8)})
         val hasMedium=p.frameFormats.has120
         val formats=p.frameFormats.formats
+        val isMax8=p.frameStock==dev.filmroom.border.Cinema8Definitions.STOCK
+        val fixedFormatKey=if(isMax8) "max8" else "135"
         val formatScroll=HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false;clipToPadding=false}
         val formatChoices=row();formatScroll.addView(formatChoices)
         for(format in formats){
-            val formatLabel=format?.label ?: "135"
+            val formatLabel=format?.label ?: if(isMax8) "Super 8 · Max8" else "135"
             formatChoices.addView(button(formatLabel){
                 val state=model.state.value
                 if(state.compositionEditing && state.parameters.effectiveMediumFormat!=format)haptic()
                 photo.finishCompositionGesture();model.chooseCompositionFormat(format)
             }.apply{
-                tag="composition-format:${format?.name ?: "135"}";maxLines=1;setHorizontallyScrolling(false)
+                tag="composition-format:${format?.name ?: fixedFormatKey}";maxLines=1;setHorizontallyScrolling(false)
                 isSelected=p.effectiveMediumFormat==format;setTextColor(if(isSelected)accent else ink)
                 contentDescription=dev.filmroom.i18n.L10n.text(R.string.medium_format_label)+" · "+formatLabel
                 background=android.graphics.drawable.InsetDrawable(shape(if(isSelected)raised else Color.TRANSPARENT),0,dp(4),0,dp(4))
                 setPadding(dp(12),dp(8),dp(12),dp(8));enabled(this,editable && editing && hasMedium)
             },LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(4)})
         }
-        retainStrip(formatScroll,formatChoices,"composition-formats", "composition-format:${p.effectiveMediumFormat?.name ?: "135"}")
+        retainStrip(formatScroll,formatChoices,"composition-formats", "composition-format:${p.effectiveMediumFormat?.name ?: fixedFormatKey}")
         controls.addView(formatScroll,LinearLayout.LayoutParams(0,-2,1f))
         target.addView(controls,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(4)})
     }

@@ -1,0 +1,26 @@
+{
+  "asset": "fujifilm_eterna_500-8573-physical.webp",
+  "state": "source-based-runtime-candidate",
+  "registered": true,
+  "sha256": "af534f22905f8304e710325e89fe0650b83cf805d51ca4867e17a4fbaafd3ef6",
+  "size_px": [
+    2098,
+    1138
+  ],
+  "exact_nominal_gate_mm": [
+    5.02,
+    0.145,
+    29.94,
+    18.815
+  ],
+  "rail_count": 2,
+  "pitch_mm": 4.74,
+  "geometry_sources": [
+    "https://pub.smpte.org/pub/st59/st0059-1998_stable2015.pdf#page=4",
+    "https://pub.smpte.org/latest/st93/st0093-2005_stable2015.pdf#page=3"
+  ],
+  "lettering_from_identified_physical_reference": false,
+  "referenced_stock_base_photo": "https://alfonsoparra.com/images/articulos/investigacion/digital_nohd/pdf/fuji_eterna_en.pdf#page=4",
+  "lettering_structure_source": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=35",
+  "limits": "Reconstruction combines the exact-stock developed film photo for transported geometry and representative amber substrate with matching manufacturer print wording. Full lettering cannot be read in the strip photograph; no exact ink color, lot, meter or optical code simulated. Only a short verified identifier is reproduced inside the physical outside-perf lane. Linux geometry verified; Android render not yet verified."
+}

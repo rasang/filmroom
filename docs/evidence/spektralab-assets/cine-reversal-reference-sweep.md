@@ -25,12 +25,12 @@
 | kodak_vision2_250d | 5205 / EQ | 规格，未核实片边实物；不是 Vision3 5207/EN。 |
 | kodak_vision2_500t | 5218 / EH | 规格，未核实片边实物；不是 Vision3 5219/EJ。 |
 | kodak_vision2_expression_500t | 5229 / EB | 规格，Expression 不可沿用普通 5218。 |
-| kodak_vision_200t | 5274 / KV | 规格。Kodak 表亦列 KV 用于 2244、5244 等，实扫要看到 5274，不能只看 KV。 |
+| kodak_vision_200t | 5274 / KZ | 原厂识别表及历史 H‑1 一致；KV 属于 2244、5244 等，不能借用。未核实完整片边实物。 |
 | kodak_vision_250d | 5246 / KI | 原厂手册用 KI 图示；不可拿 16 mm 用到 35 mm，完整配对片边待找。 |
-| kodak_vision_320t | 5277 / KR | 规格，未核实片边实物。 |
+| kodak_vision_320t | 5277 / KQ | 原厂识别表及历史 H‑1 一致；未核实完整片边实物。 |
 | kodak_vision_500t | 5279 / KU | [Jay Holben 同一负片的三段实扫](https://commons.wikimedia.org/wiki/File:Keykode-edgecode.jpg)，[原厂 H‑1‑5279 标记说明](https://125px.com/docs/motionpicture/kodak/5279.pdf#page=2)。是一侧分三段，不是三卷、三边或可直接拼接的母带。库源注明色彩未校准。 |
 | kodak_vision_500t_5263 | 5263 / EE | 规格，不能用 5279/KU 或 Vision2 5218/EH。 |
-| kodak_vision_800t | 5289 / KQ | 规格，KQ 还用于 2374，必须对照 5289。 |
+| kodak_vision_800t | 5289 / KR | 原厂识别表及历史 H‑1 一致；现行表也把 KR 用于 2374，须读取完整 5289 标记。 |
 | fujifilm_eterna_250 | 8553 / FN53 / FUJI 250 | 规格，35 mm 轨道实物待找。 |
 | fujifilm_eterna_250d | 8563 / FN63 / FUJI 250D | 规格；不能用 Vivid 250D 8546 或 16mm 8663 裁边测试。 |
 | fujifilm_f_64d | 8522 / FN22 / FUJI F-64D | 规格，不是 Fuji 64T 照相反转。 |

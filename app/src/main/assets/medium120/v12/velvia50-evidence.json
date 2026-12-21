@@ -1,0 +1,20 @@
+{
+  "stock": "fujifilm_velvia_50",
+  "path": "medium120/v12/velvia50-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    320.0,
+    500.0
+  ],
+  "sha256": "417da11bfa57d537a0ddd347d41f57a1d43a54d4904816a2af91641b1f1b9717",
+  "encoded_bytes": 75343,
+  "references": [
+    "https://www.reddit.com/r/AnalogCommunity/comments/mjhj1y/love_looking_at_slides_on_a_light_table/",
+    "https://i.redd.it/csa02msxy0r61.jpg",
+    "https://www.ishootfujifilm.com/uploads/VELVIA%2050%20Data%20Guide.pdf#page=6"
+  ],
+  "scope": "Independently drawn 120 processed transparency appearance from a photographed 6x6 light table. Actual visible 7/8/9 and older 3/4 repeats fix 41.5 mm phase, left wedge, only one printed rail and alternating RVP50 + FUJI or observed lot 524; 6 is interpolated from same cadence. Numbers and tint are illustrative, not measured, and no reference pixels are bundled. Existing 135 frame/format preserved."
+}

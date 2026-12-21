@@ -16,7 +16,7 @@ class LazyBorderRegistry(
     data class Key(val physicalStock:String,val version:String)
     data class Definition(val spec:StraightAlphaBorderLoader.Spec,val assetPath:String,val material:FrameAppearanceContext.Material=FrameAppearanceContext.Material.POSITIVE_DISPLAY) {
         val key get()=Key(spec.stock,spec.version)
-        init {require(assetPath.matches(Regex("fixed135/[a-zA-Z0-9_.-]+\\.(png|webp)")))}
+        init {require(assetPath.matches(Regex("(?:fixed135|cinema35|cinema8)/[a-zA-Z0-9_.-]+\\.(png|webp)")))}
     }
     private val definitions=definitions.associateBy{it.key}.also{require(it.size==definitions.size)}
     private val profiles=currentProfiles.toMap()
@@ -58,7 +58,8 @@ class LazyBorderRegistry(
         val definition=definition(snapshot.stock,snapshot.assetVersion)
         val expected=BorderSnapshot.authored(snapshot.stock,definition.spec.version,snapshot.sourceWidth,snapshot.sourceHeight,
             snapshot.canonicalWidth,snapshot.canonicalHeight,snapshot.composition,definition.spec.featherTotalAt3072)
-        if(definition.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)requireNotNull(snapshot.appearance) { "Missing negative frame appearance contract" }
+        if(definition.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION || snapshot.stock==Cinema8Definitions.STOCK)
+            requireNotNull(snapshot.appearance) { "Missing frozen frame appearance contract" }
         snapshot.appearance?.let {
             require(it.material==definition.material && it.holeMatteSrgb==definition.spec.holeMatteSrgb) { "Frame appearance does not match frozen asset contract" }
         }

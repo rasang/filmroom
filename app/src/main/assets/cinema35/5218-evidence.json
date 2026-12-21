@@ -1,0 +1,26 @@
+{
+  "asset": "kodak_vision2_500t-5218-physical.webp",
+  "state": "source-based-runtime-candidate",
+  "registered": true,
+  "sha256": "bd45e8306bb83fdee0afb0d1a3c8d0eaa70ad97e03dd099a129a822875eea8a1",
+  "size_px": [
+    2098,
+    1138
+  ],
+  "exact_nominal_gate_mm": [
+    5.02,
+    0.145,
+    29.94,
+    18.815
+  ],
+  "rail_count": 2,
+  "pitch_mm": 4.74,
+  "geometry_sources": [
+    "https://pub.smpte.org/pub/st59/st0059-1998_stable2015.pdf#page=4",
+    "https://pub.smpte.org/latest/st93/st0093-2005_stable2015.pdf#page=3"
+  ],
+  "lettering_from_identified_physical_reference": false,
+  "referenced_stock_base_photo": "https://www.aoassocies.com/wp-content/uploads/2023/03/LES_ESSAIS_CAMERA_FILMES_EN_ARGENTIQUE_v1.0_pourPublication.pdf#page=29",
+  "lettering_structure_source": "https://cinematography.net/Files-2/5218.pdf#page=3",
+  "limits": "Reconstruction combines the exact-stock developed film photo for transported geometry and representative amber substrate with matching manufacturer print wording. Full lettering cannot be read in the strip photograph; no exact ink color, lot, meter or optical code simulated. Only a short verified identifier is reproduced inside the physical outside-perf lane. Linux geometry verified; Android render not yet verified."
+}

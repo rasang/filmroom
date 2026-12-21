@@ -1,0 +1,24 @@
+{
+  "stock": "fujifilm_velvia_100f",
+  "path": "medium120/v16/rvp100f-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    320.0,
+    500.0
+  ],
+  "sha256": "a6a04c69de0c30082e453c782547315da927ffd98a43251635b4de443a648501",
+  "encoded_bytes": 77141,
+  "allowed_routes": [
+    "direct"
+  ],
+  "references": [
+    "https://dog-wrasse-jepb.squarespace.com/wei-leng-tay",
+    "https://images.squarespace-cdn.com/content/v1/5cf93d1f90f20000014c858b/1594224499800-4N5XC2UK6OM75RLWZGVO/image-asset.jpeg",
+    "https://asset.fujifilm.com/www/ca/files/2020-04/9cdee030ab7fc76bbcfddbcd38650038/ProfessionalFilmDataGuide.pdf#page=9"
+  ],
+  "reference_sha256": "833d9cf68594a65519bb0ee8cf672eeeb134b0f42d5b619659d855d51e3193e4",
+  "scope": "Original redraw from artist Wei Leng Tay, Kai Yuen Lane missing sign, rephotographed native slide. Actual 120 film shows yellow 424, 7 plus filled left wedge and RVP100F, alternating FUJI and 8 plus same intent, dark olive-neutral background, blank opposing rail. Approximate relative pitch by film cross-width, 6 and 9 are adjacent cadence extrapolations for wide crops. Presented only in direct slide route; no paper route, 135, colorimetric match, chemistry measurement, source photo pixels or other specimen claimed."
+}

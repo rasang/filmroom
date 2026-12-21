@@ -1,0 +1,31 @@
+{
+  "stock": "fujifilm_64t_type_ii",
+  "path": "medium120/v18/rtp2-709-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    322.5,
+    497.5
+  ],
+  "sha256": "40921e488b42e1c431f0d659c033d83b8d1c02e6857838e0cb67ff0c969f9979",
+  "encoded_bytes": 46255,
+  "allowed_routes": [
+    "direct"
+  ],
+  "references": [
+    "https://www.flickr.com/photos/dropletcafe/6010502265/",
+    "https://www.flickr.com/photos/dropletcafe/6010502589/",
+    "https://www.flickr.com/photos/dropletcafe/6011050782/",
+    "https://www.flickr.com/photos/dropletcafe/6011050910/",
+    "https://filmcolors.org/wp-content/uploads/2025/12/Fujichrome-64T-Type-II-Professional-RTP-II_AF3-024E.pdf#page=4"
+  ],
+  "reference_sha256": {
+    "6010502265": "087d4b087188166dcb8ac3a2cd1f75d887660ffee33b9a4c1d8787217c17519c",
+    "6010502589": "4e7672f2630832bcbf1ece520b3411f0291268ce382700aa9bd1f2b5b4046061",
+    "6011050782": "ff2a8fd92ee1cd0a46b9a65499be062784a4cc754e12a6fbaabed43fcd610879",
+    "6011050910": "7e35126899efeb1816a8bf6317d4ec619e2ef2a52ea29f2b270a8c40a4e09cfc"
+  },
+  "scope": "120 native positive route, RTP II 709. Frame 7 both rails matched to one real E-6 exposure; 645-shaped source nominally mapped. Other display widths crop the same physical motif scale; adjacent frame-number cadence is approximated from manufacturer diagram, not reconstructing any continuous roll. Near-black cool slate and warm yellow are scan-relative. No exact other camera gate, calibrated color, 135, 220, paper, or source photo pixels."
+}

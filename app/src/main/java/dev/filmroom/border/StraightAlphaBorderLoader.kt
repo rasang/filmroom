@@ -21,7 +21,7 @@ object StraightAlphaBorderLoader {
             require(holeMatteSrgb in 0..0xffffff)
             require(sha256.matches(Regex("[a-f0-9]{64}")))
             require(encodedBytes in 1..MAX_ENCODED_BYTES)
-            val bw=BwFrameGeometry.forStock(stock)
+            val bw=BwFrameGeometry.forFrozenAsset(stock,version)
             require(if(bw==null)width==1520 && height==1400 && width.toLong()*35==height.toLong()*38 else width.toDouble()==bw.width && height.toDouble()==bw.height)
             require(featherTotalAt3072.isFinite() && featherTotalAt3072 in 0.0..16.0)
         }
@@ -29,7 +29,7 @@ object StraightAlphaBorderLoader {
     fun load(spec:Spec,open:()->InputStream,checkActive:()->Unit={}):BorderRaster {
         val pixels=decodeStraight(spec,open,checkActive)
         checkActive()
-        val raster=if(matchesReviewed135Raster(spec.stock,spec.version))Reviewed135BorderRaster(spec.stock,spec.version,spec.width,spec.height,pixels,spec.featherTotalAt3072,spec.holeMatteSrgb) else if(BwFrameGeometry.forStock(spec.stock)!=null)AuthoredBwBorderRaster(spec.stock,spec.version,spec.width,spec.height,pixels,spec.featherTotalAt3072,spec.holeMatteSrgb) else StraightAlphaFixed135Raster(spec.stock,spec.version,spec.width,spec.height,pixels,spec.featherTotalAt3072,spec.holeMatteSrgb)
+        val raster=if(matchesReviewed135Raster(spec.stock,spec.version))Reviewed135BorderRaster(spec.stock,spec.version,spec.width,spec.height,pixels,spec.featherTotalAt3072,spec.holeMatteSrgb) else if(BwFrameGeometry.forFrozenAsset(spec.stock,spec.version)!=null)AuthoredBwBorderRaster(spec.stock,spec.version,spec.width,spec.height,pixels,spec.featherTotalAt3072,spec.holeMatteSrgb) else StraightAlphaFixed135Raster(spec.stock,spec.version,spec.width,spec.height,pixels,spec.featherTotalAt3072,spec.holeMatteSrgb)
         checkActive()
         return raster
     }

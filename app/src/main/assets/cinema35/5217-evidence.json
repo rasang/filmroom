@@ -1,0 +1,26 @@
+{
+  "asset": "kodak_vision2_200t-5217-ink-reference.webp",
+  "state": "source-based-runtime-candidate",
+  "registered": true,
+  "sha256": "f481396155b27e75445ea901353fb4b031ae3d77dbe1feb4df812456eed23942",
+  "size_px": [
+    2098,
+    1138
+  ],
+  "exact_nominal_gate_mm": [
+    5.02,
+    0.145,
+    29.94,
+    18.815
+  ],
+  "rail_count": 2,
+  "pitch_mm": 4.74,
+  "geometry_sources": [
+    "https://pub.smpte.org/pub/st59/st0059-1998_stable2015.pdf#page=4",
+    "https://pub.smpte.org/latest/st93/st0093-2005_stable2015.pdf#page=3"
+  ],
+  "lettering_from_identified_physical_reference": true,
+  "referenced_stock_base_photo": "https://www.kodak.com/content/products-brochures/Film/Guide-to-Identifying-Year-of-Manufacture-for-KODAK-Motion-Picture-Films.pdf#page=3",
+  "lettering_structure_source": "https://www.kodak.com/content/products-brochures/Film/Guide-to-Identifying-Year-of-Manufacture-for-KODAK-Motion-Picture-Films.pdf#page=3",
+  "limits": "Exact published camera geometry, original independent redraw. Negative color is representative, not calibrated. Printed name only, no added fake meter/lot/barcode. Linux geometry verified; Android render not yet verified."
+}

@@ -328,7 +328,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(!current.editable || current.compositionEditing || current.photo?.cacheKey!=expectedPhotoKey || current.parameters!=expectedParameters)return false
         // Preserve stored recipes verbatim, but reject impossible presentation before
         // parameters() can update undo history or persist the active session.
-        if (!next.hasFilm && next.filmBorder)
+        if (!next.activeFrameSupported)
             throw dev.filmroom.presets.SavedPresetStore.Failure(dev.filmroom.presets.SavedPresetStore.Problem.INCOMPATIBLE)
         parameters(next,true)
         return true

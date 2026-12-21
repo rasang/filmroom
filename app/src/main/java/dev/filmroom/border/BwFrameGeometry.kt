@@ -28,6 +28,8 @@ internal data class BwFrameGeometry(val width:Double,val height:Double,val left:
         private val doublex=BwFrameGeometry(1520.0,1400.0,40.0,220.0,1480.0,1180.0)
         private val trix=BwFrameGeometry(1404.0,926.0,250.0,80.0,1296.0,846.0,796.0)
         private val print=BwFrameGeometry(1400.0,760.0,202.0,20.0,1198.0,740.0)
+        fun forFrozenAsset(stock:String, version:String):BwFrameGeometry? =
+            Cinema8Definitions.forFrozenAsset(stock, version) ?: Cinema35Definitions.forFrozenAsset(stock, version) ?: forStock(stock)
         fun forStock(stock:String):BwFrameGeometry?=when(stock){
             "kodak_doublex"->doublex
             "kodak_trix"->trix

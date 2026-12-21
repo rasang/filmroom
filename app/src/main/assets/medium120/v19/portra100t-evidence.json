@@ -1,0 +1,30 @@
+{
+  "stock": "kodak_portra_100t",
+  "path": "medium120/v19/portra100t-rails.png",
+  "width": 8200,
+  "height": 50,
+  "pixels_per_mm": 10,
+  "default_center_mm": 410.0,
+  "supported_crop_interval_mm": [
+    322.5,
+    497.5
+  ],
+  "sha256": "eb91f660c0960eb87fc84a39336cca97187062ca00ff12b33a0e1fbe9a4b7e2a",
+  "encoded_bytes": 92366,
+  "allowed_routes": [
+    "print"
+  ],
+  "references": [
+    "https://www.flickr.com/photos/dritmiy/49646580613/",
+    "https://www.flickr.com/photos/dritmiy/49665779908/",
+    "https://www.flickr.com/photos/dritmiy/49639828451/",
+    "https://www.flickr.com/photos/dritmiy/48080421308/",
+    "https://filmcolors.org/wp-content/uploads/2025/12/KODAK-Professional-Portra-100T-Film-Tungsten_E-2468.pdf",
+    "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=90"
+  ],
+  "reference_sha256": {
+    "49646580613": "13eb29868988245b324eec8bcca8a7fb87c73b69b7c2afe77eda30a36f707c3f",
+    "49665779908": "6a414f78bb8a3a4915f6f7e40f11cd15d0263b8c10dde4989842135f8584af0e"
+  },
+  "scope": "Physically photographed 120, nominal square. Exact repeated KODAK 100T with upper 52 and lower solid right triangle + 10 in one Epson V700 positive scan of Portra 100T expired 2001 from dimush. Gold beiges on blue-black approximate scan display only, not a measured photographic paper or raw negative. Wider crops use approximate 9 and 11 with extrapolated wedge cadence, not documented contiguous roll. No 135, paper measurement, native transmission, second era legend, or source pixels."
+}
