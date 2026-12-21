@@ -85,7 +85,8 @@ class ImprintPlan private constructor(
             val legacyMedium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
             val medium=legacyMedium ?: border?.let{independentLowerRail(it)}
             val frame120=border?.mediumLayout
-            val templateGap=independent135Gap(border)
+            val templateGap=if(border?.independentLayout?.full135==true) IndependentFull135.CENTER_GAP_MM
+                else independent135Gap(border)
             val reviewed135=border?.let{Reviewed135ImprintGeometry.layout(it)}
             val bw=border?.takeIf{it.geometryVersion==4}?.layout
             val unit=if(bw!=null)40.0 else 1.0

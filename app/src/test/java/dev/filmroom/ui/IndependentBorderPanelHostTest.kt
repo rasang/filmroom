@@ -1,6 +1,8 @@
 package dev.filmroom.ui
 
 import android.app.Activity
+import android.app.AlertDialog
+import org.robolectric.shadows.ShadowAlertDialog
 import android.app.Application
 import android.view.View
 import android.view.ViewGroup
@@ -24,12 +26,16 @@ class IndependentBorderPanelHostTest {
         if(this@all is ViewGroup)for(i in 0 until childCount)yieldAll(getChildAt(i).all())
     }
 
+    private fun dialog() = (ShadowAlertDialog.getLatestAlertDialog() as AlertDialog).also { assertTrue(it.isShowing) }
+    private fun field(tag: String) = dialog().window!!.decorView.findViewWithTag<View>(tag)
+    private fun confirm() { dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
+
     @Test fun masterFirstDisablesControlsAndRemembersFormatOrientationsAndWhitePreference() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host->
             val activity=host.get()
             activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
             var now=EditorUiState(startupReady=true)
-            val panel=IndependentBorderPanel(activity,{now},{p,_,_->now=now.copy(parameters=p)},{})
+            val panel=IndependentBorderPanel(activity,{now},{p->now=now.copy(parameters=p)},{})
             fun root()=panel.create()
             fun find(tag:String)=root().all().first { it.tag==tag }
             fun click(tag:String){
@@ -64,14 +70,17 @@ class IndependentBorderPanelHostTest {
             click("border-master-switch")
             assertTrue(now.parameters.activeIndependentBorder!!.whiteHoles)
             click("border-white-holes")
-            assertEquals(1,root().all().count { it.tag=="border-orientation" })
-            val labelBefore=(find("border-orientation") as android.widget.Button).text
-            click("border-orientation")
+            assertFalse(root().all().any { it.tag?.toString().orEmpty().startsWith("border-inline-tool") })
+            val orientation = find("border-orientation-switch") as android.widget.RadioGroup
+            assertEquals(2,orientation.childCount)
+            assertTrue(orientation.getChildAt(0).isSelected)
+            click("border-orientation:1")
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
-            assertNotEquals(labelBefore,(find("border-orientation") as android.widget.Button).text)
+            assertTrue(find("border-orientation:1").isSelected)
             click("border-format:120")
             for(format in MediumFormat.entries){
-                click("border-size:${format.name}")
+                click("border-size")
+                field("border-size:${format.name}").performClick()
                 assertEquals(format,now.parameters.activeIndependentBorder!!.mediumFormat)
             }
             assertFalse(now.parameters.activeIndependentBorder!!.portrait)
@@ -80,7 +89,7 @@ class IndependentBorderPanelHostTest {
             assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
             click("border-master-switch")
             assertNull(now.parameters.activeIndependentBorder)
-            assertFalse(find("border-orientation").isEnabled)
+            assertFalse(find("border-orientation-switch").isEnabled)
             click("border-master-switch")
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
@@ -88,20 +97,21 @@ class IndependentBorderPanelHostTest {
             click("border-format:120")
             assertEquals(MediumFormat.MF617,now.parameters.activeIndependentBorder!!.mediumFormat)
             assertFalse(now.parameters.activeIndependentBorder!!.portrait)
-            click("border-orientation")
-            click("border-inline-tool:MARK")
-            (find("border-mark-input") as EditText).setText("USER 617")
-            click("border-inline-tool:FRAME")
-            (find("border-frame-input") as EditText).setText("37")
-            click("border-inline-tool:TEMPLATES")
+            click("border-orientation:1")
+            click("border-edit-mark")
+            (field("border-mark-input") as EditText).setText("USER 617")
+            confirm()
+            click("border-edit-frame")
+            (field("border-frame-input") as EditText).setText("37")
+            confirm()
             val beforeDisable=now.parameters.activeIndependentBorder!!
             assertTrue(beforeDisable.portrait)
             assertEquals(37,beforeDisable.frame)
             assertEquals("USER 617",beforeDisable.modelMark)
             click("border-master-switch")
             assertNull(now.parameters.activeIndependentBorder)
-            assertFalse(find("border-size:MF617").isEnabled)
-            assertTrue(find("border-size:MF617").isSelected)
+            assertFalse(find("border-size").isEnabled)
+            assertTrue((find("border-size") as android.widget.Button).text.contains(MediumFormat.MF617.label))
             click("border-master-switch")
             assertEquals(beforeDisable,now.parameters.activeIndependentBorder)
         }
@@ -116,72 +126,60 @@ class IndependentBorderPanelHostTest {
         }
     }
 
-    @Test fun customMarkNumberAndDateStayInInlinePanel() {
-        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
-        Robolectric.buildActivity(Activity::class.java).setup().use { host->
-            val activity=host.get()
+    @Test fun editsValidateBeforeApplyingAndCanBeCancelledOrReset() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
             activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
-            var now=EditorUiState(
-                photo=dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"panel"),"panel","image/jpeg",640,480,0),
-                original=android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888))
-            val panel=IndependentBorderPanel(activity,{now},{p,_,_->now=now.copy(parameters=p)},{})
-            fun find(tag:String)=panel.create().all().first { it.tag==tag }
-            fun click(tag:String){
-                val view=find(tag)
-                assertTrue("$tag must be enabled before click",view.isEnabled)
-                if(view is Switch){
-                    val before=view.isChecked
-                    view.performClick() // CompoundButton can report false with only a checked-change listener.
-                    assertNotEquals(before,view.isChecked)
-                }else assertTrue("$tag handled click",view.performClick())
-            }
+            var now = EditorUiState(photo=dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"panel"),
+                "panel","image/jpeg",640,480,0), original=android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888))
+            var dateCount = 0
+            val panel=IndependentBorderPanel(activity,{now},{now=now.copy(parameters=it)},{dateCount++})
+            fun click(tag:String) { panel.create().findViewWithTag<View>(tag).performClick() }
+            click("border-date-preview")
+            assertEquals(1,dateCount)
             click("border-master-switch")
-            click("border-inline-tool:MARK")
-            val markPanel=panel.create()
-            activity.setContentView(markPanel)
-            val markInput=markPanel.all().first { it.tag=="border-mark-input" } as EditText
-            markInput.clearFocus()
-            assertTrue(markPanel.all().first { it.tag=="border-edit-mark" }.performClick())
-            assertTrue(markInput.hasFocus())
-            val markError=markPanel.all().first { it.tag=="border-inline-error" }
-            markInput.setText("不支持")
-            markInput.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE)
-            assertEquals(View.VISIBLE,markError.visibility)
-            assertNull(markInput.error)
+            click("border-edit-mark")
+            val input = field("border-mark-input") as EditText
+            input.setText("不支持")
+            confirm()
+            assertEquals(View.VISIBLE,field("border-inline-error").visibility)
             assertNull(now.parameters.activeIndependentBorder?.modelMark)
-            markInput.setText("USER 400")
-            assertEquals(View.GONE,markError.visibility)
-            assertEquals("USER 400",now.parameters.activeIndependentBorder?.modelMark)
-            click("border-inline-tool:FRAME")
-            (find("border-frame-input") as EditText).setText("37")
-            assertEquals(37,now.parameters.activeIndependentBorder?.frame)
-            click("border-inline-tool:DATE")
-            assertFalse(panel.create().all().any { it.tag=="border-inline-value" })
-            val datePanel=panel.create()
-            activity.setContentView(datePanel)
-            assertFalse(datePanel.all().any { it is EditText })
-            val dateSwitch = datePanel.findViewWithTag<Switch>("imprint-date-switch")
-            dateSwitch.performClick()
-            assertTrue(now.parameters.imprint.dateEnabled)
-            val styles = datePanel.findViewWithTag<android.widget.RadioGroup>("imprint-style")
-            assertEquals(4, styles.childCount)
-            repeat(4) {
-                val radio = styles.getChildAt(it) as android.widget.RadioButton
-                assertNotNull(radio.compoundDrawables[3])
-                radio.performClick()
-                assertEquals(dev.filmroom.imprint.ImprintSettings.DATE_STYLES[it + 1], now.parameters.imprint.dateStyle)
-            }
-            assertEquals(View.GONE, datePanel.findViewWithTag<View>("imprint-placement").visibility)
-            assertTrue(datePanel.findViewWithTag<Switch>("imprint-exposure-switch").isEnabled)
-            datePanel.findViewWithTag<android.widget.Button>("imprint-date-value").performClick()
-            val picker = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog() as android.app.DatePickerDialog
-            picker.updateDate(2026, 11, 21)
-            picker.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertEquals("2026-12-21 00:00:00", now.parameters.imprint.manualDateTime)
-            assertEquals("photo", now.parameters.imprint.datePlacement)
-            assertTrue(datePanel.findViewWithTag<View>("imprint-restore-capture").performClick())
-            assertNull(now.parameters.imprint.manualDateTime)
+            input.setText("TEST 400")
+            assertEquals(View.GONE,field("border-inline-error").visibility)
+            confirm()
+            assertEquals("TEST 400",now.parameters.activeIndependentBorder?.modelMark)
+            click("border-edit-mark")
+            field("border-hide-mark").performClick()
+            confirm()
+            assertEquals("",now.parameters.activeIndependentBorder?.modelMark)
+            click("border-edit-mark")
+            field("border-restore-original-mark").performClick()
+            confirm()
+            assertNull(now.parameters.activeIndependentBorder?.modelMark)
+            click("border-edit-frame")
+            val number = field("border-frame-input") as EditText
+            number.setText("00")
+            confirm()
+            assertEquals(View.VISIBLE,field("border-inline-error").visibility)
+            number.setText("99")
+            confirm()
+            click("border-next-frame")
+            assertEquals(99,now.parameters.activeIndependentBorder?.frame)
+            click("border-previous-frame")
+            assertEquals(98,now.parameters.activeIndependentBorder?.frame)
+            click("border-edit-frame")
+            field("border-reset-frame").performClick()
+            confirm()
+            assertNull(now.parameters.activeIndependentBorder?.frame)
+            click("border-style-preview")
+            field("border-format:120").performClick()
+            field("border-size:MF617").performClick()
+            dialog().cancel()
+            assertFalse(now.parameters.activeIndependentBorder!!.style.isMedium)
+            click("border-style-preview")
+            field("border-format:120").performClick()
+            field("border-template:09-both").performClick()
+            assertEquals(MediumFormat.MF67,now.parameters.activeIndependentBorder!!.mediumFormat)
         }
     }
 }

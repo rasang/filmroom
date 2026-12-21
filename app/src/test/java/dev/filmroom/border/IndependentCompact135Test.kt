@@ -4,7 +4,7 @@ import org.junit.Test
 import org.junit.Assert.*
 
 class IndependentCompact135Test {
-    private val s=IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135)
+    private val s=IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135, artworkVersion=2)
 
     @Test fun leavesOnlyTwoRailsAndRotatesWithoutCroppingThePhoto() {
         val h=IndependentBorderLayout.freeze(s,1440,960)

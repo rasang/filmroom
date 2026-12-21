@@ -16,7 +16,7 @@ class IndependentBorderLayout private constructor(
     val outputWidth: Int,
     val outputHeight: Int,
     val aperture: Rect,
-    private val unitsPerPixel: Double,
+    internal val unitsPerPixel: Double,
     private val offsetX: Double,
     private val offsetY: Double,
     private val rotated: Boolean,
@@ -24,6 +24,7 @@ class IndependentBorderLayout private constructor(
 ) {
     internal val pixelsPerMm get()=(if(selection.style.isMedium)1.0 else 40.0)/unitsPerPixel
     internal val compact135 get() = selection.artworkVersion == IndependentCompact135.VERSION
+    internal val full135 get() = selection.artworkVersion == IndependentFull135.VERSION
     internal val frameOriginX get()=offsetX
     internal val frameOriginY get()=offsetY
 

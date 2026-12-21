@@ -500,10 +500,10 @@ class CompositionToolbarActivityHostTest {
             assertTrue(tools.isShown)
             assertNull("Large font does not replace inline editing with a dialog",field(a,"expandedTools"))
             assertFalse((all(tools).single{it.tag=="border-white-holes"} as Switch).isChecked)
-            val strip=all(tools).filterIsInstance<android.widget.HorizontalScrollView>().single{it.tag=="border-inline-format-orientation"}
+            val strip=all(tools).filterIsInstance<android.widget.HorizontalScrollView>().single{it.tag=="border-format-orientation"}
             val row=strip.getChildAt(0) as ViewGroup
             val first=row.getChildAt(0)
-            assertEquals("border-master-switch",first.tag)
+            assertEquals("border-exposure",first.tag)
             val last=row.getChildAt(row.childCount-1)
             val maximum=(row.width-strip.width).coerceAtLeast(0)
             assertTrue("Large-font overflow is scrollable",maximum>0)

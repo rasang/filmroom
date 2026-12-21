@@ -51,22 +51,25 @@ class IndependentBorderAutoRenderTest {
         assertTrue(runCatching{job(selected("kodak_gold_200",square.copy(portrait=true)),older)}.isFailure)
     }
 
-    @Test fun oldEditable135GetsCompactGeometryWhileFrozenQueueStaysExact() {
-        val legacy = square.copy(artworkVersion = 1)
-        val editor = selected("kodak_gold_200", legacy)
-        val restored = EditorState.fromJson(editor.json())
-        assertEquals(legacy, restored.activeIndependentBorder)
-        val old = BorderSnapshot.independent(legacy.copy(modelMark = "OLD 200"),1440,960,1440,960,editor.crop.transform)
-        val oldJson = old.json()
-        assertEquals(oldJson, BorderSnapshot.fromJson(oldJson).json())
-        assertEquals(1520 to 1400, old.outputWidth to old.outputHeight)
-        val fresh = ExportGeometry.freeze(restored,1440,960,1440,960).border!!
-        assertEquals(1440 to 1264, fresh.outputWidth to fresh.outputHeight)
-        assertEquals(2, fresh.independentSelection?.artworkVersion)
-        assertTrue(legacy.allowsFrozenInk(fresh.independentSelection!!))
-        val continued = ExportJob(ExportJobStore.newId(),1,restored,1440,960,ExportFormat.JPEG,95,
-            sourceWidth=1440,sourceHeight=960,border=old)
-        assertEquals(old,continued.border)
+    @Test fun oldEditable135GetsFullGeometryWhileFrozenQueueStaysExact() {
+        for (version in 1..2) {
+            val legacy = square.copy(artworkVersion = version)
+            val editor = selected("kodak_gold_200", legacy)
+            val restored = EditorState.fromJson(editor.json())
+            assertEquals(legacy, restored.activeIndependentBorder)
+            val old = BorderSnapshot.independent(legacy.copy(modelMark = "OLD 200"),1440,960,1440,960,editor.crop.transform)
+            val oldJson = old.json()
+            assertEquals(oldJson, BorderSnapshot.fromJson(oldJson).json())
+            assertEquals(if(version==1) 1520 to 1400 else 1440 to 1264, old.outputWidth to old.outputHeight)
+            val fresh = ExportGeometry.freeze(restored,1440,960,1440,960).border!!
+            assertEquals(1520 to 1400, fresh.outputWidth to fresh.outputHeight)
+            assertEquals(3, fresh.independentSelection?.artworkVersion)
+            assertTrue(legacy.allowsFrozenInk(fresh.independentSelection!!))
+            val continued = ExportJob(ExportJobStore.newId(),1,restored,1440,960,ExportFormat.JPEG,95,
+                sourceWidth=1440,sourceHeight=960,border=old)
+            assertEquals(old,continued.border)
+            assertFalse(square.allowsFrozenInk(old.independentSelection!!))
+        }
     }
 
     @Test fun every120SizeKeepsSameStockInkAndAFrozenEdgeDate() {

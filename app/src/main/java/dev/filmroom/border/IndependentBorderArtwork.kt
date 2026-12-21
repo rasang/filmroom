@@ -131,12 +131,36 @@ internal object IndependentBorderArtwork {
         }
     }
 
+    /** A small crop of the two source layers. Editing the frame number repeatedly
+     * should neither decode a full atlas each time nor replace the export cache. */
+    class Detail(private val style: IndependentBorderTemplate, private val assets: AssetManager, val bounds: Rect) {
+        val width = if (style.isMedium) IndependentMediumRailPlan.WINDOW_WIDTH else IndependentFull135.WIDTH
+        val height = if (style.isMedium) IndependentMediumRailPlan.HEIGHT else IndependentFull135.HEIGHT
+        private fun crop(suffix: String): Bitmap {
+            val atlas = decode("${style.assetKey}-$suffix.png", assets, width, height)
+            return try {
+                Bitmap.createBitmap(atlas, bounds.left, bounds.top, bounds.width(), bounds.height())
+            } finally { if (bounds.width() != width || bounds.height() != height) atlas.recycle() }
+        }
+        private val original = crop("default")
+        val base by lazy { crop("base") }
+        fun render(selection: IndependentBorderSelection.Template): Bitmap {
+            require(selection.style == style)
+            val dst = original.copy(Bitmap.Config.ARGB_8888, true)
+            if (selection.hasInkOverrides) drawEdits(selection, dst, slotsFor(selection, assets), assets, {}, this)
+            return dst
+        }
+    }
+
     private fun drawEdits(
         selection: IndependentBorderSelection.Template, dst: Bitmap, slots: JSONArray,
-        assets: AssetManager, checkActive: () -> Unit,
+        assets: AssetManager, checkActive: () -> Unit, detail: Detail? = null,
     ) {
-        val base=decode(selection.style.assetKey+"-base.png",assets,dst.width,dst.height)
+        val base=detail?.base ?: decode(selection.style.assetKey+"-base.png",assets,dst.width,dst.height)
         val canvas=Canvas(dst)
+        val atlas = Rect(0,0,detail?.width ?: dst.width,detail?.height ?: dst.height)
+        val region = detail?.bounds ?: atlas
+        if (detail != null) canvas.translate(-region.left.toFloat(), -region.top.toFloat())
         val brush=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{
             xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
         }
@@ -158,8 +182,12 @@ internal object IndependentBorderArtwork {
                 val edit=rect(mark.getJSONArray("editBounds"))
                 val ink=rect(mark.getJSONArray("originalInkBounds"))
                 require(!replaced.isEmpty && !edit.isEmpty && !ink.isEmpty &&
-                    Rect(0,0,dst.width,dst.height).contains(replaced) && Rect(0,0,dst.width,dst.height).contains(edit))
-                canvas.drawBitmap(base,replaced,replaced,null)
+                    atlas.contains(replaced) && atlas.contains(edit))
+                if (replaced.intersect(region)) {
+                    val source = if (detail == null) replaced else Rect(replaced).apply { offset(-region.left, -region.top) }
+                    canvas.drawBitmap(base,source,replaced,null)
+                }
+                if (!Rect.intersects(edit, region)) continue
                 if(string.isEmpty())continue
                 val font=mark.getJSONObject("font")
                 val builder=Typeface.Builder(assets,safe(font.getString("path")))
@@ -192,7 +220,7 @@ internal object IndependentBorderArtwork {
                 canvas.drawText(string,0f,0f,brush)
                 canvas.restore()
             }
-        } finally { base.recycle() }
+        } finally { if (detail == null) base.recycle() }
     }
 
     private class Raster(override val version:String,val w:Int,val h:Int,val pixels:IntArray): BorderRaster {
@@ -209,8 +237,11 @@ internal object IndependentBorderArtwork {
             val d=checkNotNull(s.independentLayout)
             val xy=d.artworkPoint(floor(x).toInt().coerceIn(0,d.outputWidth-1),floor(y).toInt().coerceIn(0,d.outputHeight-1))
             val format=checkNotNull(s.independentSelection).mediumFormat
-            if(format==null)return if(d.compact135) IndependentCompact135.sample(s.independentSelection.style,xy,::get)
-                else get(floor(xy.first).toInt(),floor(xy.second).toInt())
+            if(format==null)return when {
+                d.full135 -> IndependentFull135.sample(s.independentSelection.style,xy,d.unitsPerPixel,::get)
+                d.compact135 -> IndependentCompact135.sample(s.independentSelection.style,xy,::get)
+                else -> get(floor(xy.first).toInt(),floor(xy.second).toInt())
+            }
             val y0=xy.second
             if(y0>=2.5 && y0<58.5)return get(0,25)
             val x0=IndependentMediumRailPlan.sampleX(xy.first,format.longitudinalMm,w,
@@ -224,7 +255,7 @@ internal object IndependentBorderArtwork {
             x>=s.apertureLeft && x<s.apertureLeft+s.photoWidth && y>=s.apertureTop && y<s.apertureTop+s.photoHeight
         override fun photoCoverage(snapshot:BorderSnapshot,x:Double,y:Double):Double {
             if(!inside(snapshot,x,y))return 0.0
-            if(checkNotNull(snapshot.independentSelection).style.isMedium || snapshot.independentLayout?.compact135 == true)return 1.0
+            if(checkNotNull(snapshot.independentSelection).let{it.style.isMedium || it.artworkVersion != 1})return 1.0
             return 1-(p(snapshot,x,y) ushr 24)/255.0
         }
         override fun holeCoverage(snapshot:BorderSnapshot,x:Double,y:Double):Double =

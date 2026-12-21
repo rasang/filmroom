@@ -26,4 +26,10 @@
     <string name="border_panel_restore_capture_date">Use capture date</string>
     <string name="border_panel_edit_mark">Edit film lettering</string>
     <string name="border_panel_change_orientation">%1$s; switch to %2$s</string>
+    <string name="border_panel_styles">Border style</string>
+    <string name="border_panel_exposure_short">Data</string>
+    <string name="border_panel_landscape_short">Wide</string>
+    <string name="border_panel_portrait_short">Tall</string>
+    <string name="border_panel_mark_short">Label</string>
+    <string name="border_panel_frame_short">No.</string>
 </resources>

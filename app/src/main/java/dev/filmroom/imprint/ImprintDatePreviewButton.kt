@@ -22,6 +22,7 @@ internal class ImprintDatePreviewButton(
     glow: Double,
     backgroundColor: Int,
     iconColor: Int,
+    muted: Boolean = false,
 ) : Button(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val destination = RectF()
@@ -52,6 +53,8 @@ internal class ImprintDatePreviewButton(
     } else null
 
     init {
+        if (muted) paint.colorFilter = android.graphics.ColorMatrixColorFilter(
+            android.graphics.ColorMatrix().apply { setSaturation(0f) })
         text = ""
         isAllCaps = false
         minWidth = dp(48)

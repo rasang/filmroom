@@ -16,14 +16,14 @@ sealed class IndependentBorderSelection {
         val shortMark: String? = null,
         val portrait: Boolean = false,
         val whiteHoles: Boolean = !style.isMedium,
-        val artworkVersion: Int = if (style.isMedium) 1 else IndependentCompact135.VERSION,
+        val artworkVersion: Int = if (style.isMedium) 1 else IndependentFull135.VERSION,
         val mediumFormat: MediumFormat? = if (style.isMedium) MediumFormat.MF67 else null,
     ) : IndependentBorderSelection() {
         init {
             require(frame == null || frame in 1..99)
             require(modelMark == null || modelMark.length <= 32 && modelMark.all { it in ' '..'~' || it == 'Ⅲ' })
             require(shortMark == null || shortMark.length <= 12 && shortMark.all { it in ' '..'~' || it == 'Ⅲ' })
-            require(artworkVersion == 1 || (!style.isMedium && artworkVersion == IndependentCompact135.VERSION))
+            require(artworkVersion == 1 || (!style.isMedium && artworkVersion in 2..IndependentFull135.VERSION))
             require(style.isMedium == (mediumFormat != null))
             require(!style.isMedium || !whiteHoles) // 120 has no perforations
             require(style.hasShortMark || shortMark == null)
@@ -31,7 +31,8 @@ sealed class IndependentBorderSelection {
 
         /** Upgrade an editor selection, never a deserialized frozen export. */
         fun withCurrentRenderGeometry(): Template =
-            if (!style.isMedium && artworkVersion == 1) copy(artworkVersion = IndependentCompact135.VERSION) else this
+            if (!style.isMedium && artworkVersion < IndependentFull135.VERSION)
+                copy(artworkVersion = IndependentFull135.VERSION) else this
 
         // The reviewed slot art is mapped by the continuous-rail renderer on every 120 format.
         val hasEditedSlots get() = true
@@ -42,8 +43,8 @@ sealed class IndependentBorderSelection {
             style == frozen.style &&
                 (modelMark == null || modelMark == frozen.modelMark) &&
                 (shortMark == null || shortMark == frozen.shortMark) &&
-                (artworkVersion == frozen.artworkVersion ||
-                    (!style.isMedium && artworkVersion == 1 && frozen.artworkVersion == IndependentCompact135.VERSION)) &&
+                // An older editor selection can have been frozen by a newer renderer.
+                frozen.artworkVersion >= artworkVersion &&
                 frozen.copy(modelMark = modelMark, shortMark = shortMark, artworkVersion = artworkVersion) == this
     }
 
@@ -76,7 +77,7 @@ sealed class IndependentBorderSelection {
                     for(k in listOf("style","modelMark","shortMark","mediumFormat"))if(json.has(k))require(json.get(k) is String)
                     for(k in listOf("portrait","whiteHoles"))if(json.has(k))require(json.get(k) is Boolean)
                     val style = IndependentBorderTemplate.parse(json.getString("style"))
-                    val rev = integer(json, "artworkVersion", 1..IndependentCompact135.VERSION) ?: error("Missing artworkVersion")
+                    val rev = integer(json, "artworkVersion", 1..IndependentFull135.VERSION) ?: error("Missing artworkVersion")
                     val format = if (json.has("mediumFormat")) MediumFormat.valueOf(json.getString("mediumFormat")) else null
                     Template(
                         style = style,

@@ -83,6 +83,30 @@ class ImprintGeometryHostTest {
                 clearEdge(b,p,placement=="photo")
             }
     }
+    @Test fun fiveExposureFieldsFitTheShared135GapsInBothOrientations() {
+        for (style in IndependentBorderTemplate.entries.filterNot { it.isMedium })
+            for (portrait in listOf(false,true)) for (long in listOf(384,1440,6000)) {
+                val w = if (portrait) long * 2 / 3 else long
+                val h = if (portrait) long else long * 2 / 3
+                val t = IndependentBorderSelection.Template(style, portrait=portrait)
+                val b = BorderSnapshot.independent(t,w,h,w,h,dev.filmroom.model.CompositionTransform())
+                val p = plan(b)
+                assertEquals(6,p.stamps.size)
+                bounded(p)
+                val origin = if (portrait) b.frameOriginY else b.frameOriginX
+                p.stamps.drop(1).forEachIndexed { index, stamp ->
+                    val start = if (portrait) stamp.top else stamp.left
+                    val end = if (portrait) stamp.bottom else stamp.right
+                    val center = origin + (index + 2) * 4.75 * b.pixelsPerMm
+                    val halfGap = (4.75 - 1.98) * b.pixelsPerMm / 2
+                    assertTrue("Field overlaps a hole on $style at $long", start >= center - halfGap && end <= center + halfGap)
+                    assertEquals(center,(start+end)/2.0,.51)
+                    if (portrait) assertTrue(stamp.left >= b.left + b.photoWidth)
+                    else assertTrue(stamp.bottom <= b.top)
+                }
+            }
+    }
+
     @Test fun simpleBorderUsesTheSameWarmDateAndExposureAsOtherIndependent135Templates() {
         fun masks(style:IndependentBorderTemplate):List<List<Int>> {
             val t=IndependentBorderSelection.Template(style)

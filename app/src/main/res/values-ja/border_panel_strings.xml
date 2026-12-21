@@ -26,4 +26,10 @@
     <string name="border_panel_restore_capture_date">撮影日に戻す</string>
     <string name="border_panel_edit_mark">印字を編集</string>
     <string name="border_panel_change_orientation">現在は%1$s。%2$sに切り替える</string>
+    <string name="border_panel_styles">フィルム枠の種類</string>
+    <string name="border_panel_exposure_short">撮影情報</string>
+    <string name="border_panel_landscape_short">横</string>
+    <string name="border_panel_portrait_short">縦</string>
+    <string name="border_panel_mark_short">印字</string>
+    <string name="border_panel_frame_short">番号</string>
 </resources>

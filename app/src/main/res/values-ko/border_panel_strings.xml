@@ -26,4 +26,10 @@
     <string name="border_panel_restore_capture_date">촬영 날짜로 되돌리기</string>
     <string name="border_panel_edit_mark">인쇄 문자 편집</string>
     <string name="border_panel_change_orientation">현재 %1$s, %2$s으로 변경</string>
+    <string name="border_panel_styles">테두리 스타일</string>
+    <string name="border_panel_exposure_short">촬영 정보</string>
+    <string name="border_panel_landscape_short">가로</string>
+    <string name="border_panel_portrait_short">세로</string>
+    <string name="border_panel_mark_short">각인</string>
+    <string name="border_panel_frame_short">번호</string>
 </resources>

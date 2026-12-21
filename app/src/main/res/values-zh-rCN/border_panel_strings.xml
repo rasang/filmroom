@@ -26,4 +26,10 @@
     <string name="border_panel_restore_capture_date">恢复拍摄日期</string>
     <string name="border_panel_edit_mark">编辑印字</string>
     <string name="border_panel_change_orientation">当前%1$s，切换为%2$s</string>
+    <string name="border_panel_styles">片边样式</string>
+    <string name="border_panel_exposure_short">拍摄参数</string>
+    <string name="border_panel_landscape_short">横向</string>
+    <string name="border_panel_portrait_short">竖向</string>
+    <string name="border_panel_mark_short">印字</string>
+    <string name="border_panel_frame_short">序号</string>
 </resources>

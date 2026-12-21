@@ -49,7 +49,7 @@ class IndependentBorderSelectionTest {
         val bad = listOf(
             JSONObject(a.toString()).put("frame", 100),
             JSONObject(a.toString()).put("frame", 3.25),
-            JSONObject(a.toString()).put("artworkVersion", 3),
+            JSONObject(a.toString()).put("artworkVersion", 4),
             JSONObject(a.toString()).put("style", "kodak_portra_400"),
         )
         for (j in bad) assertTrue(runCatching { IndependentBorderSelection.fromJson(j) }.isFailure)
@@ -83,7 +83,7 @@ class IndependentBorderSelectionTest {
     }
     @Test fun sameLinearRowCanBeUsedForPreviewAndExportWithoutClippingThePhoto() {
         val layout = IndependentBorderLayout.freeze(
-            IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135, whiteHoles = true), 12, 8)
+            IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135, whiteHoles = true, artworkVersion = 1), 12, 8)
         // Blank atlas means transparent film holes; the same coverage in the aperture is the image.
         val atlas = IndependentBorderRows.Atlas(1520, 1400, IntArray(1520 * 1400))
         val photo = IndependentBorderRows.Photo { x, y, rgb ->

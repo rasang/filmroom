@@ -158,30 +158,13 @@ class MainActivity:ComponentActivity() {
     private var exportDetailsText:TextView?=null
     private lateinit var toolHost:FrameLayout
     private val independentBorderPanel by lazy {
-        dev.filmroom.ui.IndependentBorderPanel(this,{model.state.value},{next,commit,keepInput->
-            if(model.state.value.editable){
-                if(!keepInput || model.state.value.compositionEditing){
-                    finishCompositionForParameterEdit()
-                    photo.finishCompositionGesture()
-                }
-                if (keepInput && (selected == "independentBorder" || landscapeEditor)) {
-                    builtParameters = next
-                    // The mounted controls already show this edit. Invalidate their
-                    // previous key so undo can render the prior value in landscape.
-                    landscapeSections["independentBorder"]?.key = emptyList()
-                }
-                model.parameters(next,commit)
+        dev.filmroom.ui.IndependentBorderPanel(this, { model.state.value }, { next ->
+            if (model.state.value.editable) {
+                finishCompositionForParameterEdit()
+                photo.finishCompositionGesture()
+                model.parameters(next, true)
             }
-        },{
-            landscapeSections["independentBorder"]?.key=emptyList()
-            buildTools()
-        }, preview = { settings ->
-            imprintDialogSource = model.state.value.photo?.cacheKey
-            imprintDraftPreview = settings
-            bindImprintPreview(model.state.value)
-        }, retainStrip = { view, row, key, selection ->
-            retainStrip(view, row, key, selection)
-        })
+        }, openDate = { openImprintDialog(Bundle().apply { putBoolean("imprint-date-only", true) }) })
     }
     private var expandedTools:AlertDialog?=null
     private var expandedToolId:String?=null
@@ -267,7 +250,7 @@ class MainActivity:ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)}
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
     override fun onPause(){if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
-    override fun onDestroy(){val picker=filmPicker;filmPicker=null;picker?.dismiss(false);stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
+    override fun onDestroy(){independentBorderPanel.dismiss();val picker=filmPicker;filmPicker=null;picker?.dismiss(false);stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
     override fun onStop(){
         if(::photo.isInitialized)photo.setForeground(false)
         if(::histogram.isInitialized)histogram.setForeground(false)
@@ -289,7 +272,7 @@ class MainActivity:ComponentActivity() {
         outState.putString("filmFilterCategory",filmFilterCategory.name);outState.putString("filmFilterBrand",filmFilterBrand);outState.putInt("filmFilterScrollX",filmFilterScrollX)
         outState.putBoolean("filmPickerOpen",filmPicker?.isExpanded==true || restoringFilmPicker)
         (savedPresetDialogs.capture() ?: pendingSavedPreset)?.let{outState.putBundle("savedPresetDialog",it)}
-        independentBorderPanel.save(tools, outState)
+        independentBorderPanel.save(outState)
         imprintDialog?.takeIf{it.isShowing}?.let{outState.putBundle("imprintDraft",dev.filmroom.imprint.ImprintDialog.capture(it));outState.putString("imprintSource",imprintDialogSource)}
         exportBackgroundGuidance.save(outState)
         languageDialog?.takeIf{it.isShowing}?.let { outState.putInt("languageDraft",it.listView.checkedItemPosition) }
@@ -792,7 +775,7 @@ class MainActivity:ComponentActivity() {
         val photoChanged = shownPhoto !== s.photo
         if (photoChanged) {
             imprintDraftPreview = null
-            if (shownPhoto != null) { imprintDialog?.dismiss(); imprintDialog = null }
+            if (shownPhoto != null) { independentBorderPanel.dismiss(); imprintDialog?.dismiss(); imprintDialog = null }
         }
         shownPhoto = s.photo
         welcomeScroll.visibility=if(hasPhoto)View.GONE else View.VISIBLE
@@ -828,7 +811,7 @@ class MainActivity:ComponentActivity() {
             s.compositionEditing && presentationReady && !s.compare){transform,commit->model.composition(transform,commit)}
         pendingImprintDraft?.takeIf{s.editable}?.let{draft->
             pendingImprintDraft=null
-            if(pendingImprintSource==s.photo?.cacheKey)restoreLegacyImprintDialog(draft)
+            if(pendingImprintSource==s.photo?.cacheKey)openImprintDialog(draft)
             pendingImprintSource=null
         }
         bindImprintPreview(s)
@@ -1695,7 +1678,7 @@ class MainActivity:ComponentActivity() {
     private var imprintDialogSource:String?=null
     private var pendingImprintDraft:Bundle?=null
     private var pendingImprintSource:String?=null
-    private fun restoreLegacyImprintDialog(draft:Bundle){
+    private fun openImprintDialog(draft:Bundle){
         if(imprintDialog?.isShowing==true)return
         val current=model.state.value;val source=current.photo ?: return
         if(!current.editable)return
@@ -1707,7 +1690,11 @@ class MainActivity:ComponentActivity() {
         }
         imprintDialog=dev.filmroom.imprint.ImprintDialog.show(this,current.parameters,source.photoMetadata,draft,onPreview=publishPreview){settings->
             val latest=model.state.value
-            if(latest.editable && latest.photo===source)model.parameters(latest.parameters.copy(imprint=settings))
+            if (latest.editable && latest.photo === source) {
+                val next = if (draft.getBoolean("imprint-date-only"))
+                    settings.copy(exposure = latest.parameters.imprint.exposure) else settings
+                if (latest.parameters.imprint != next) model.parameters(latest.parameters.copy(imprint = next))
+            }
         }
     }
     private fun formatted(control:Control,value:Float):String=when(control.id){
