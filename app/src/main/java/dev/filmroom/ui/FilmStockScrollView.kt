@@ -13,6 +13,11 @@ class FilmStockScrollView @JvmOverloads constructor(context:Context,private val 
     var heightReferenceCards:List<View> = emptyList()
 
     override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+        val strip=getChildAt(0) as? ViewGroup
+        if(strip?.childCount==1&&strip.getChildAt(0).tag=="film-picker-placeholder"){
+            super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+            return
+        }
         val available=if(View.MeasureSpec.getMode(widthMeasureSpec)==View.MeasureSpec.UNSPECIFIED)preferredCardWidth
             else (View.MeasureSpec.getSize(widthMeasureSpec)-paddingLeft-paddingRight).coerceAtLeast(1)
         (getChildAt(0) as? ViewGroup)?.let{cards->

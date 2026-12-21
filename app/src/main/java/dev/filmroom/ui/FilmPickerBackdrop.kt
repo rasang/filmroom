@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.RenderEffect
-import android.graphics.RuntimeShader
+import android.graphics.BlendMode
+import android.graphics.LinearGradient
+import android.graphics.Shader
 import android.os.Build
 import android.view.View
 import android.widget.ImageView
@@ -21,16 +23,16 @@ internal class FilmPickerBackdrop(private val editor: View, private val fallback
     private var live: Live? = null
     private var liveUnavailable = false
 
-    fun setProgress(progress: Float, sheetY: Float, radius: Float) {
+    fun setProgress(progress: Float, radius: Float) {
         if (progress <= 0f) {
-            if (Build.VERSION.SDK_INT >= 33) live?.clear()
+            if (Build.VERSION.SDK_INT >= 31) live?.clear()
             fallback.alpha = 0f
             return
         }
-        if (Build.VERSION.SDK_INT >= 33 && !liveUnavailable && editor.isHardwareAccelerated) {
+        if (Build.VERSION.SDK_INT >= 31 && !liveUnavailable && editor.isHardwareAccelerated) {
             try {
                 val filter = live ?: Live(editor).also { live = it }
-                filter.show(progress * radius, sheetY.coerceAtLeast(editor.height * .22f))
+                filter.show(progress.coerceIn(0f,1f) * radius)
                 return
             } catch (_: RuntimeException) {
                 live?.clear()
@@ -48,57 +50,41 @@ internal class FilmPickerBackdrop(private val editor: View, private val fallback
     }
 
     fun clear() {
-        if (Build.VERSION.SDK_INT >= 33) live?.clear()
+        if (Build.VERSION.SDK_INT >= 31) live?.clear()
         fallback.setImageDrawable(null)
         fallback.visibility = View.GONE
     }
 
-    @RequiresApi(33)
-    private class Live(private val editor: View) {
-        private val horizontal = RuntimeShader(KERNEL).apply { setFloatUniform("axis", 1f, 0f) }
-        private val vertical = RuntimeShader(KERNEL).apply { setFloatUniform("axis", 0f, 1f) }
-        private val passes = arrayOf(horizontal, vertical)
-        private var applied = false
+    @RequiresApi(31)
+    private class Live(private val editor:View) {
+        private var applied=false
         private var lastRadius=-1f
-        private var lastEnd=-1f
-        private var lastWidth=0
-        private var lastHeight=0
-        fun show(radius: Float, endY: Float) {
-            if(applied && lastRadius==radius && lastEnd==endY && lastWidth==editor.width && lastHeight==editor.height)return
-            lastRadius=radius;lastEnd=endY;lastWidth=editor.width;lastHeight=editor.height
-            for (shader in passes) {
-                shader.setFloatUniform("radius", radius)
-                shader.setFloatUniform("endY", endY.coerceAtLeast(1f))
-                shader.setFloatUniform("bounds", editor.width.toFloat(), editor.height.toFloat())
+        private var maskHeight=0
+        private var mask:RenderEffect?=null
+
+        fun show(radius:Float){
+            val h=editor.height
+            if(h<=0 || radius<=0f){clear();return}
+            if(applied && lastRadius==radius && maskHeight==h)return
+            if(mask==null || maskHeight!=h){
+                mask=RenderEffect.createShaderEffect(LinearGradient(0f,0f,0f,h.toFloat(),
+                    intArrayOf(0x00ffffff,0x21ffffff,0x9cffffff.toInt(),0xffffffff.toInt()),
+                    floatArrayOf(0f,.25f,.68f,1f),Shader.TileMode.CLAMP))
+                maskHeight=h
             }
-            val first = RenderEffect.createRuntimeShaderEffect(horizontal, "src")
-            val last = RenderEffect.createRuntimeShaderEffect(vertical, "src")
-            editor.setRenderEffect(RenderEffect.createChainEffect(last, first))
-            applied = true
+            val r=radius.coerceAtLeast(.02f)
+            val weak=RenderEffect.createBlurEffect(r*.30f,r*.30f,Shader.TileMode.CLAMP)
+            val strong=RenderEffect.createBlurEffect(r,r,Shader.TileMode.CLAMP)
+            val lower=RenderEffect.createBlendModeEffect(strong,checkNotNull(mask),BlendMode.DST_IN)
+            // Both branches share the same editor surface, after the selector has been lifted.
+            // A continuous Y mask combines two native Gaussian scales, not separated image taps.
+            editor.setRenderEffect(RenderEffect.createBlendModeEffect(weak,lower,BlendMode.SRC_OVER))
+            applied=true;lastRadius=radius
         }
-        fun clear() {
-            if (applied) editor.setRenderEffect(null)
-            applied = false
-        }
-        companion object {
-            // Separable Gaussian with bilinear taps; the radius varies with vertical position.
-            private const val KERNEL = """
-                uniform shader src;
-                uniform float2 axis;
-                uniform float2 bounds;
-                uniform float radius;
-                uniform float endY;
-                half4 sampleAt(float2 p) {
-                    return src.eval(clamp(p, float2(.5), max(float2(.5), bounds - float2(.5))));
-                }
-                half4 main(float2 p) {
-                    float t = clamp(p.y / endY, 0.0, 1.0);
-                    float2 s = axis * (radius * mix(.16, 1.0, t) / 3.0);
-                    return sampleAt(p) * .227027 +
-                        (sampleAt(p - 1.384615*s) + sampleAt(p + 1.384615*s)) * .316216 +
-                        (sampleAt(p - 3.230769*s) + sampleAt(p + 3.230769*s)) * .070270;
-                }
-            """
+
+        fun clear(){
+            if(applied)editor.setRenderEffect(null)
+            applied=false
         }
     }
 

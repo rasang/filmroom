@@ -1,13 +1,15 @@
 package dev.filmroom.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
-import android.animation.ValueAnimator
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -15,81 +17,70 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityEvent
 import android.view.animation.PathInterpolator
-import android.widget.AbsListView
-import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import dev.filmroom.R
-import kotlin.math.max
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 internal data class FilmPickerChoice(val id:String,val name:String)
 
-/** The selector shares the editor's filter and stock identity; this view owns only presentation. */
+/**
+ * The compact selector lends its real row and stock cards for the lifetime of this window.
+ * An item's grid slot is its only attached view, even midway or at rest when fully open.
+ */
 internal class FilmPickerOverlay(
     context:Context,
     private val editor:View,
+    private val compact:FilmPickerCompactSource,
     private val choices:()->List<FilmPickerChoice>,
     private val current:()->String,
     private val editable:()->Boolean,
-    private val filterBar:(()->Unit)->View,
     private val choose:(String)->Unit,
     private val dismissed:()->Unit,
 ):FrameLayout(context) {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
+    private fun clamp(x:Float)=x.coerceIn(0f,1f)
+    private fun mix(a:Float,b:Float,p:Float)=a+(b-a)*p
     private val ease=PathInterpolator(.22f,.69f,.20f,1f)
-    private val scrim=View(context).apply{tag="film-stock-scrim";alpha=0f;setBackgroundColor(0x6615120f)}
-    private val frozen=ImageView(context).apply{tag="film-stock-frozen";scaleType=ImageView.ScaleType.FIT_XY;visibility=GONE}
-    private val pane=LinearLayout(context).apply{orientation=LinearLayout.VERTICAL;alpha=0f}
-    private val floating=FrameLayout(context).apply{clipChildren=false;clipToPadding=false;tag="film-stock-shared"}
-    private val shared=FilmPickerSharedViews(floating)
+    private val frozen=ImageView(context).apply{visibility=GONE;scaleType=ImageView.ScaleType.FIT_XY}
     private val backdrop=FilmPickerBackdrop(editor,frozen)
-    private val borrowed=hashSetOf<String>()
-    private var compact: View?=null
-    private var originY=0f
-    private var fraction=0f
-    private var animator:ValueAnimator?=null
-    private var sharedStarted=false
-    private var alignedInitially=false
-    private val filters=FrameLayout(context)
-    private val close=android.widget.ImageButton(context).apply{
-        contentDescription=context.getString(R.string.film_picker_close)
-        setImageResource(R.drawable.ic_film_picker_collapse)
-        imageTintList=ColorStateList.valueOf(FilmroomPalette.ink)
-        scaleType=ImageView.ScaleType.CENTER;background=tile(0xe13a352f.toInt(),18,0x12ffffff)
-        tag="film-stock-close"
+    private val scrim=View(context).apply{tag="film-stock-scrim";alpha=0f;setBackgroundColor(0x40171310)}
+    private val sheet=View(context).apply{
+        alpha=0f
+        background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0xff242220.toInt(),0xff191818.toInt()))
     }
-    private val top=action(context.getString(R.string.film_picker_top),false).apply{visibility=GONE;tag="film-stock-top"}
-    private val count=label(12f,FilmroomPalette.muted)
-    private val empty=label(14f,FilmroomPalette.muted).apply{gravity=Gravity.CENTER;visibility=GONE}
-    private val hint=label(11f,FilmroomPalette.muted).apply{gravity=Gravity.CENTER}
+    private val title=TextView(context).apply{
+        gravity=Gravity.CENTER_VERTICAL;textSize=22f;setTextColor(FilmroomPalette.ink)
+        typeface=Typeface.DEFAULT_BOLD;isAccessibilityHeading=true;tag="film-stock-title"
+    }
+    private val top=Button(context).apply{
+        text=context.getString(R.string.film_picker_top)
+        isAllCaps=false;textSize=12f;setTextColor(FilmroomPalette.ink);visibility=GONE
+        tag="film-stock-top"
+    }
+    private val deck=FrameLayout(context).apply{tag="film-stock-deck";clipChildren=false;clipToPadding=false}
     private val drag=FilmPickerGestures(ViewConfiguration.get(context).scaledTouchSlop.toFloat(),dp(70).toFloat())
-    private val grid=object:GridView(context){
+    private val grid=object:ScrollView(context){
         private var ownPull=false
         private var skipPull=false
-        private var consumeUntilEnd=false
         override fun dispatchTouchEvent(e:MotionEvent):Boolean{
-            val action=e.actionMasked
-            if(consumeUntilEnd && action!=MotionEvent.ACTION_DOWN){
-                if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL)consumeUntilEnd=false
-                return true
-            }
-            when(action){
+            when(e.actionMasked){
                 MotionEvent.ACTION_DOWN->{
-                    ownPull=false;skipPull=false;consumeUntilEnd=false
+                    ownPull=false;skipPull=false
                     drag.begin(e.rawX,e.rawY,!canScrollVertically(-1))
                 }
-                MotionEvent.ACTION_MOVE->if(committed && !closing && !skipPull && e.pointerCount==1){
+                MotionEvent.ACTION_MOVE->if(committed&&!closing&&!skipPull&&e.pointerCount==1){
                     val distance=drag.expandedDistance(e.rawX,e.rawY,!canScrollVertically(-1))
                     if(distance>dp(6)||ownPull){
                         if(!ownPull){
-                            val cancel=MotionEvent.obtain(e).apply{this.action=MotionEvent.ACTION_CANCEL}
-                            super.dispatchTouchEvent(cancel);cancel.recycle()
-                            ownPull=true
+                            val cancel=MotionEvent.obtain(e).apply{action=MotionEvent.ACTION_CANCEL}
+                            super.dispatchTouchEvent(cancel);cancel.recycle();ownPull=true
                         }
                         showPull(distance)
                         return true
@@ -97,329 +88,360 @@ internal class FilmPickerOverlay(
                 }
                 MotionEvent.ACTION_POINTER_DOWN->{
                     skipPull=true
-                    if(ownPull){
-                        ownPull=false;consumeUntilEnd=true
-                        stopPull(false)
-                        return true
-                    }
+                    if(ownPull){ownPull=false;stopPull(false);return true}
                 }
                 MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->if(ownPull){
-                    val closeNow=action==MotionEvent.ACTION_UP && drag.dismiss()
-                    ownPull=false;stopPull(closeNow)
+                    ownPull=false
+                    stopPull(e.actionMasked==MotionEvent.ACTION_UP&&drag.dismiss())
                     return true
                 }
             }
             return super.dispatchTouchEvent(e)
         }
+    }.apply{
+        tag="film-stock-grid";isVerticalScrollBarEnabled=false;overScrollMode=OVER_SCROLL_NEVER
+        clipChildren=false;clipToPadding=false;addView(deck,FrameLayout.LayoutParams(-1,1))
     }
+    private val empty=TextView(context).apply{
+        tag="film-stock-empty-expanded";gravity=Gravity.CENTER;textSize=14f;setTextColor(FilmroomPalette.muted)
+        text=FilmCatalogFilter.label("empty",dev.filmroom.i18n.L10n.language(context));visibility=GONE
+    }
+    private val rowStub=View(context)
+    private val stripStub=View(context).apply{tag="film-picker-placeholder"}
+    private var rowIndex=0
+    private var rowParams:ViewGroup.LayoutParams?=null
+    private var originalCards=emptyList<View>()
+    private var originalIndex=emptyList<String>()
+    private val originalLayout=hashMapOf<View,ViewGroup.LayoutParams>()
+    private val originalColors=hashMapOf<String,ColorStateList>()
+    private val originalSelected=hashMapOf<String,Boolean>()
+    private val start=hashMapOf<String,RectF>()
+    private var startRow=RectF()
+    private var startDeck=RectF()
+    private var choicesNow=emptyList<FilmPickerChoice>()
+    private var filterScroll=0
+    private var filmScroll=0
     private var selectedId=""
-    private var rows=emptyList<FilmPickerChoice>()
-    private var committed=false
-    val isExpanded get()=committed && !closing
-    val didOpen get()=committed
+    private var fraction=0f
+    internal val expansionProgress get()=fraction
+    private var animator:ValueAnimator?=null
+    private var mounted=false
     private var closing=false
     private var closed=false
-    private var shadeStarted=false
+    private var committed=false
+    private var initialScrollPending=false
+    private var initialFilterScrollPending=false
+    private var filterChanged=false
+    private var selectionChanged=false
     private var priorAccessibility=IMPORTANT_FOR_ACCESSIBILITY_AUTO
-    private var priorDescendantFocus:Int?=null
-    private val adapter=object:BaseAdapter(){
-        override fun getCount()=rows.size
-        override fun getItem(position:Int)=rows[position]
-        override fun getItemId(position:Int)=position.toLong()
-        override fun isEnabled(position:Int)=editable()
-        override fun getView(position:Int,convertView:View?,parent:ViewGroup):View{
-            val card=convertView as? TextView ?: TextView(context).apply{
-                layoutParams=AbsListView.LayoutParams(-1,-2)
-                minHeight=dp(114);gravity=Gravity.CENTER;setPadding(dp(5),dp(7),dp(5),dp(7))
-                textSize=12f;maxLines=3;minLines=3;ellipsize=TextUtils.TruncateAt.END
-                compoundDrawablePadding=dp(3)
-            }
-            val item=rows[position];val on=item.id==selectedId
-            card.tag="film-stock-cell:${item.id}";card.alpha=if(shared.hasViews && item.id in borrowed)unit((fraction-.83f)/.17f) else unit((fraction-.12f)/.70f);card.text=FilmStockArtwork.cardLabel(item.id,item.name)
-            card.contentDescription=item.name;card.isSelected=on
-            card.isEnabled=editable()
-            card.setTextColor(if(on)FilmroomPalette.accent else FilmroomPalette.ink)
-            card.background=tile(if(on)0xdf44362a.toInt() else 0xb82a2825.toInt(),12,
-                if(on)0xcce2a66a.toInt() else 0x16ffffff)
-            val icon=FilmStockArtwork.drawable(context,item.id)
-            icon.setBounds(0,0,dp(65),dp(65))
-            card.setCompoundDrawables(null,icon,null,null)
-            return card
-        }
-    }
+    private var laidGridWidth=0
+    private var priorDeckScroll=0
+    private var toggleExpanded=false
+    val didOpen get()=committed
+    val needsToolsRefresh get()=filterChanged||selectionChanged
+    val isExpanded get()=committed&&!closing
+    private val rowHeight get()=dp((118*resources.configuration.fontScale.coerceAtLeast(1f)).roundToInt())
+    private val gap get()=dp(7)
+    private val pitch get()=rowHeight+gap
+    private val headerTop get()=editor.paddingTop
+    private val endRowY get()=headerTop+dp(51)
+    private val endDeckY get()=endRowY+(startRow.height().roundToInt().coerceAtLeast(dp(40)))+dp(9)
+    private val travel get()=(startRow.top-endRowY).coerceAtLeast(dp(170).toFloat())
 
-    init {
-        tag="film-stock-expanded";isClickable=true;isFocusable=true
-        addView(frozen,LayoutParams(-1,-1));addView(scrim,LayoutParams(-1,-1))
-        addView(pane,LayoutParams(-1,-1));addView(floating,LayoutParams(-1,-1))
-        pane.isClickable=true
-        pane.background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0x96211f1d.toInt(),0xa91d1c1a.toInt(),0xf222211f.toInt()))
-        val header=LinearLayout(context).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(0xb5252321.toInt())}
-        val grip=View(context).apply{background=round(0xff76716a.toInt(),4)}
-        header.addView(FrameLayout(context).apply{addView(grip,LayoutParams(dp(29),dp(3),Gravity.CENTER))},
-            LinearLayout.LayoutParams(-1,dp(14)))
-        val titleRow=LinearLayout(context).apply{
-            gravity=Gravity.CENTER_VERTICAL;setPadding(dp(14),0,dp(12),0)
-            val title=label(23f,FilmroomPalette.ink).apply{text=context.getString(R.string.film_picker_title);typeface=Typeface.DEFAULT_BOLD;isAccessibilityHeading=true}
-            addView(title,LinearLayout.LayoutParams(-2,-2));addView(count,LinearLayout.LayoutParams(0,-2,1f).apply{marginStart=dp(8)})
-            addView(close,LinearLayout.LayoutParams(dp(48),dp(48)))
+    init{
+        tag="film-stock-expanded";isClickable=true;isFocusable=true;clipChildren=false
+        addView(frozen,LayoutParams(-1,-1));addView(scrim,LayoutParams(-1,-1));addView(sheet,LayoutParams(-1,-1))
+        addView(grid,LayoutParams(-1,-1));addView(empty,LayoutParams(-1,dp(56)))
+        addView(title,LayoutParams(-1,dp(48)));addView(top,LayoutParams(-2,dp(45),Gravity.BOTTOM or Gravity.END).apply{marginEnd=dp(13);bottomMargin=dp(14)})
+        grid.alpha=0f;title.alpha=0f
+        top.setOnClickListener{it.haptic();grid.smoothScrollTo(0,0)}
+        grid.setOnScrollChangeListener{_,_,y,_,_->
+            top.visibility=if(isExpanded&&fraction>=1f&&y>=pitch*2)VISIBLE else GONE
         }
-        header.addView(titleRow,LinearLayout.LayoutParams(-1,-2))
-        header.addView(filters,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(5);bottomMargin=dp(5);marginStart=dp(12);marginEnd=dp(12)})
-        pane.addView(header,LinearLayout.LayoutParams(-1,-2))
-        hint.text=context.getString(R.string.film_picker_pull_hint)
-        pane.addView(hint,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6);bottomMargin=dp(2)})
-        val body=FrameLayout(context)
-        grid.apply{
-            tag="film-stock-grid";numColumns=3;stretchMode=GridView.STRETCH_COLUMN_WIDTH
-            horizontalSpacing=dp(7);verticalSpacing=dp(7);setPadding(dp(12),dp(6),dp(12),dp(19))
-            clipToPadding=false;overScrollMode=OVER_SCROLL_NEVER;isVerticalScrollBarEnabled=false
-            this.adapter=this@FilmPickerOverlay.adapter
-            setOnItemClickListener{_,view,position,_->
-                val item=rows.getOrNull(position) ?: return@setOnItemClickListener
-                if(!committed || closing || !editable())return@setOnItemClickListener
-                if(current()!=item.id){view.haptic();choose(item.id)}
-                sync()
-                dismiss()
-            }
-            setOnScrollListener(object:AbsListView.OnScrollListener{
-                override fun onScrollStateChanged(view:AbsListView?,scrollState:Int)=Unit
-                override fun onScroll(view:AbsListView?,firstVisibleItem:Int,visibleItemCount:Int,totalItemCount:Int){
-                    this@FilmPickerOverlay.top.visibility=if(firstVisibleItem>=max(3,visibleItemCount/2) && canScrollVertically(-1))VISIBLE else GONE
-                }
-            })
-        }
-        body.addView(grid,LayoutParams(-1,-1));body.addView(empty,LayoutParams(-1,-1))
-        body.addView(top,LayoutParams(-2,dp(48),Gravity.BOTTOM or Gravity.END).apply{bottomMargin=dp(10);marginEnd=dp(15)})
-        pane.addView(body,LinearLayout.LayoutParams(-1,0,1f))
-        close.setOnClickListener{it.haptic();dismiss()}
-        top.setOnClickListener{it.haptic();grid.smoothScrollToPosition(0)}
-        setAccessibilityPaneTitle(context.getString(R.string.film_picker_title))
-        // The editor receives system-bar padding; copy it so the overlay respects the same insets.
-        copyInsets()
-        addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->
-            copyInsets()
-            if(shadeStarted && !closed){captureCompact();render(fraction)}
-        }
-        grid.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->if(shadeStarted && !closed)renderShared(fraction)}
-        filters.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->if(shadeStarted && !closed)renderShared(fraction)}
-        var headerPull=true
-        header.setOnTouchListener{_,e->
+        title.setOnTouchListener{_,e->
             when(e.actionMasked){
-                MotionEvent.ACTION_DOWN->{headerPull=true;drag.begin(e.rawX,e.rawY,true)}
-                MotionEvent.ACTION_POINTER_DOWN->{headerPull=false;stopPull(false)}
-                MotionEvent.ACTION_MOVE->if(headerPull && committed && !closing)
-                    showPull(drag.expandedDistance(e.rawX,e.rawY,true))
-                MotionEvent.ACTION_UP->stopPull(headerPull && drag.dismiss())
-                MotionEvent.ACTION_CANCEL->stopPull(false)
+                MotionEvent.ACTION_DOWN->drag.begin(e.rawX,e.rawY,true)
+                MotionEvent.ACTION_MOVE->if(committed&&!closing&&e.pointerCount==1)showPull(drag.expandedDistance(e.rawX,e.rawY,true))
+                MotionEvent.ACTION_POINTER_DOWN,MotionEvent.ACTION_CANCEL->stopPull(false)
+                MotionEvent.ACTION_UP->stopPull(drag.dismiss())
             }
             true
         }
-        refreshFilters()
+        setAccessibilityPaneTitle(context.getString(R.string.film_picker_title))
     }
 
-    private fun copyInsets(){
-        if(pane.paddingLeft!=editor.paddingLeft || pane.paddingTop!=editor.paddingTop ||
-            pane.paddingRight!=editor.paddingRight || pane.paddingBottom!=editor.paddingBottom)
-            pane.setPadding(editor.paddingLeft,editor.paddingTop,editor.paddingRight,editor.paddingBottom)
+    private fun bounds(view:View):RectF {
+        val a=IntArray(2);val b=IntArray(2)
+        view.getLocationInWindow(a)
+        if(isLaidOut)getLocationInWindow(b) else (parent as? View)?.getLocationInWindow(b)
+        val left=(a[0]-b[0]).toFloat();val top=(a[1]-b[1]).toFloat()
+        return RectF(left,top,left+view.width,top+view.height)
     }
 
-    private fun label(sp:Float,tint:Int)=TextView(context).apply{textSize=sp;setTextColor(tint)}
-    private fun round(color:Int,radius:Int)=GradientDrawable().apply{setColor(color);cornerRadius=dp(radius).toFloat()}
-    private fun tile(color:Int,radius:Int,stroke:Int)=RippleDrawable(ColorStateList.valueOf(0x30ffffff),
-        round(color,radius).apply{setStroke(dp(1),stroke)},null)
-    private fun action(title:String,primary:Boolean)=Button(context).apply{
-        text=title;isAllCaps=false;setSingleLine(true);textSize=13f;minWidth=dp(48);minHeight=dp(48)
-        setPadding(dp(13),0,dp(13),0)
-        background=tile(if(primary)FilmroomPalette.accent else 0xe13a352f.toInt(),14,0x12ffffff)
-        setTextColor(if(primary)FilmroomPalette.onAccent else FilmroomPalette.ink)
+    private fun mount(){
+        if(mounted||!isAttachedToWindow||compact.filterRow.width<=0)return
+        mounted=true
+        startRow=bounds(compact.filterRow)
+        startDeck=bounds(compact.carousel)
+        originalCards=(0 until compact.strip.childCount).map{compact.strip.getChildAt(it)}
+        originalIndex=choices().map(FilmPickerChoice::id)
+        filterScroll=compact.filters.scrollX;filmScroll=compact.carousel.scrollX
+        for(v in originalCards){
+            val id=v.tag as? String ?: continue
+            if(id in compact.cards)start[id]=bounds(v)
+        }
+        for((id,c) in compact.cards){
+            originalLayout[c]=c.layoutParams
+            originalColors[id]=c.textColors
+            originalSelected[id]=c.isSelected
+        }
+        val w=compact.strip.width.coerceAtLeast(compact.carousel.width)
+        val h=compact.carousel.height.coerceAtLeast(dp(96))
+        compact.strip.removeAllViews()
+        compact.strip.addView(stripStub,LinearLayout.LayoutParams(w,h))
+        rowIndex=compact.selector.indexOfChild(compact.filterRow)
+        rowParams=compact.filterRow.layoutParams
+        if(rowIndex>=0){
+            compact.selector.removeViewAt(rowIndex)
+            compact.selector.addView(rowStub,rowIndex,rowParams)
+        }
+        addView(compact.filterRow,LayoutParams(startRow.width().roundToInt(),startRow.height().roundToInt()))
+        initialFilterScrollPending=true
+        priorAccessibility=editor.importantForAccessibility
+        editor.importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        applyChoices(choices())
+        initialScrollPending=true
+        compact.filterRow.translationX=startRow.left
+        compact.filterRow.translationY=startRow.top
+        updatePlacement()
     }
 
-    private fun refreshFilters(){
-        filters.removeAllViews();filters.addView(filterBar(::refreshFilters),LayoutParams(-1,-2))
-        rows=choices()
-        count.text=context.getString(R.string.film_picker_count,rows.size)
-        empty.text=FilmCatalogFilter.label("empty",dev.filmroom.i18n.L10n.language(context))
-        empty.visibility=if(rows.isEmpty())VISIBLE else GONE
-        adapter.notifyDataSetChanged();grid.setSelection(0)
-        top.visibility=GONE
-        sync()
+    private fun cellWidth():Int=((if(width>0)width else editor.width)-editor.paddingLeft-editor.paddingRight-dp(24)-2*gap).coerceAtLeast(3)/3
+    private fun cellX(i:Int)=editor.paddingLeft+dp(12)+(i%3)*(cellWidth()+gap)
+    private fun cellY(i:Int)=(i/3)*pitch
+
+    private fun applyChoices(updated:List<FilmPickerChoice>){
+        val next=updated.filter{it.id in compact.cards}
+        if(next.map{it.id}!=choicesNow.map{it.id}){
+            deck.removeAllViews()
+            for(entry in next)deck.addView(compact.cards.getValue(entry.id),FrameLayout.LayoutParams(1,1))
+        }
+        choicesNow=next
+        sizeDeck(if(width>0)width else editor.width)
+        title.text=context.getString(R.string.film_picker_title)+"   "+context.getString(R.string.film_picker_count,next.size)
+        empty.visibility=if(next.isEmpty())VISIBLE else GONE
+        selectedId="";sync()
+    }
+
+    private fun sizeDeck(w:Int){
+        if(w<=0)return
+        val count=deck.childCount
+        val content=((count+2)/3*pitch+dp(12)+editor.paddingBottom).coerceAtLeast(1)
+        if(deck.layoutParams.height!=content)deck.layoutParams=deck.layoutParams.apply{height=content}
+        for(i in 0 until count){
+            val v=deck.getChildAt(i);val a=v.layoutParams as FrameLayout.LayoutParams
+            if(a.width!=cellWidth()||a.height!=rowHeight||a.leftMargin!=cellX(i)||a.topMargin!=cellY(i)){
+                a.width=cellWidth();a.height=rowHeight;a.leftMargin=cellX(i);a.topMargin=cellY(i)
+                v.layoutParams=a
+            }
+        }
+    }
+
+    fun refreshChoices(){
+        if(!mounted||closing)return
+        filterChanged=true;start.clear();filmScroll=0
+        grid.scrollTo(0,0);top.visibility=GONE
+        applyChoices(choices())
+        updatePlacement()
     }
 
     fun sync(){
-        if(closing)return
+        if(closing||!mounted)return
         val id=current()
-        if(selectedId!=id){selectedId=id;adapter.notifyDataSetChanged()}
-    }
-
-    fun bindCompact(view:View?) { if(compact==null)compact=view }
-
-    private fun travel()=originY.coerceAtLeast(dp(220).toFloat())
-    private fun unit(v:Float)=v.coerceIn(0f,1f)
-
-    private fun captureCompact(){
-        if(sharedStarted || width==0 || floating.width==0)return
-        val source=compact?.takeIf{it.isAttachedToWindow} ?: return
-        sharedStarted=true
-        val compactFilter=source.findViewWithTag<View>("film-filter-scroll")
-        if(compactFilter!=null)shared.take(FILTER,compactFilter,compactFilter)
-        val scroller=source.findViewWithTag<android.widget.HorizontalScrollView>("film-picker-compact-cards")
-        val strip=scroller?.getChildAt(0) as? ViewGroup
-        if(scroller!=null && strip!=null){
-            val ids=rows.mapTo(hashSetOf()){it.id}
-            val cards=(0 until strip.childCount).map{strip.getChildAt(it)}
-            for(card in cards){
-                val key=card.tag as? String ?: continue
-                if(key in ids)shared.take(key,card,scroller)
-            }
-        }
-        borrowed.clear()
-        borrowed.addAll(shared.keys)
-        if(!alignedInitially) {
-            alignedInitially=true
-            val first=rows.indexOfFirst{it.id in borrowed}
-            if(first>0)grid.setSelection(first/3*3)
+        if(selectedId==id)return
+        selectedId=id
+        compact.cards.forEach{(key,v)->
+            v.isSelected=key==id
+            v.setTextColor(if(key==id)FilmroomPalette.accent else FilmroomPalette.ink)
         }
     }
 
-    internal val expansionProgress get()=fraction
-
-    private fun target(view:View):RectF?{
-        if(!view.isLaidOut || view.width==0 || view.height==0)return null
-        val l=IntArray(2); val b=IntArray(2)
-        view.getLocationInWindow(l);floating.getLocationInWindow(b)
-        val x=(l[0]-b[0]).toFloat()
-        val y=l[1]-b[1]-pane.translationY
-        return RectF(x,y,x+view.width,y+view.height)
+    fun pick(id:String,source:View){
+        if(!isExpanded||fraction<.97f||!editable()||choicesNow.none{it.id==id})return
+        if(current()!=id){source.haptic();selectionChanged=true;choose(id)}
+        sync();dismiss()
     }
 
-    private fun renderShared(p:Float) {
-        val mix=unit((p-.83f)/.17f)
-        val matching=hashMapOf<String,RectF>()
-        for(i in 0 until grid.childCount){
-            val child=grid.getChildAt(i)
-            val key=(child.tag as? String)?.removePrefix("film-stock-cell:") ?: continue
-            child.alpha=if(key in borrowed && shared.hasViews)mix else unit((p-.12f)/.70f)
-            if(key in borrowed)target(child)?.let{matching[key]=it}
+    override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){
+        super.onSizeChanged(w,h,oldw,oldh)
+        if(w!=laidGridWidth){laidGridWidth=w;sizeDeck(w)}
+    }
+
+    override fun onMeasure(w:Int,h:Int){
+        super.onMeasure(w,h)
+        // Keep the scroll viewport's real height separate from its deck content.
+        val gridHeight=(measuredHeight-endDeckY).coerceAtLeast(1)
+        grid.measure(MeasureSpec.makeMeasureSpec(measuredWidth,MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(gridHeight,MeasureSpec.EXACTLY))
+    }
+
+    override fun onLayout(changed:Boolean,l:Int,t:Int,r:Int,b:Int){
+        super.onLayout(changed,l,t,r,b)
+        if(!mounted)mount()
+        grid.layout(0,endDeckY,width,height.coerceAtLeast(endDeckY))
+        title.layout(editor.paddingLeft+dp(13),headerTop,width-editor.paddingRight,headerTop+dp(48))
+        empty.layout(0,endDeckY,width,endDeckY+dp(56))
+        if(initialFilterScrollPending){
+            initialFilterScrollPending=false
+            compact.filters.scrollTo(filterScroll,0)
         }
-        filters.alpha=if(FILTER in borrowed && shared.hasViews)mix else unit((p-.12f)/.70f)
-        target(filters.getChildAt(0) ?: filters)?.let{matching[FILTER]=it}
-        shared.place(p,{matching[it]},mix)
+        if(initialScrollPending&&deck.height>1&&grid.height>0){
+            initialScrollPending=false
+            val first=choicesNow.indexOfFirst{c->start[c.id]?.let{it.right>startDeck.left&&it.left<startDeck.right}==true}
+            grid.scrollTo(0,(first.coerceAtLeast(0)/3)*pitch)
+            priorDeckScroll=grid.scrollY
+        }
+        updatePlacement()
     }
 
-    private fun render(value:Float){
-        fraction=unit(value)
+    private fun startFor(id:String,i:Int):RectF?{
+        val original=start[id]
+        if(original!=null)return original.takeIf{it.right>startDeck.left&&it.left<startDeck.right}
+        if(!filterChanged)return null
+        // A new category starts the original horizontal strip at its first card.
+        val w=((startDeck.width()-dp(8))/2.5f).coerceAtLeast(1f)
+        val x=startDeck.left+i*(w+dp(4))
+        if(x>=startDeck.right)return null
+        return RectF(x,startDeck.top,x+w,startDeck.bottom)
+    }
+
+    private fun updatePlacement(){
+        if(!mounted||closed)return
         val p=fraction
-        pane.translationY=originY*(1f-p)
-        pane.alpha=unit(p*1.32f)
+        val rowY=mix(startRow.top,endRowY.toFloat(),p)
+        val gridY=mix(startDeck.top,endDeckY.toFloat(),p)
+        val panelY=mix(startRow.top,headerTop.toFloat(),p)
+        sheet.translationY=panelY;sheet.alpha=clamp(p/.20f)
         scrim.alpha=p
-        backdrop.setProgress(p,pane.translationY,dp(25).toFloat())
-        renderShared(p)
+        title.alpha=clamp((p-.38f)/.62f)
+        title.translationY=panelY-headerTop
+        compact.filterRow.translationX=startRow.left
+        compact.filterRow.translationY=rowY
+        // Always lay the single row at the layer origin; only its translation changes.
+        val rowW=startRow.width().roundToInt()
+        val rowH=startRow.height().roundToInt()
+        if(compact.filterRow.left!=0||compact.filterRow.top!=0||compact.filterRow.width!=rowW||compact.filterRow.height!=rowH)
+            compact.filterRow.layout(0,0,rowW,rowH)
+        val expandedIcon=p>=.50f
+        if(expandedIcon!=toggleExpanded){
+            toggleExpanded=expandedIcon
+            compact.toggle.setImageResource(if(expandedIcon)R.drawable.ic_film_picker_collapse else R.drawable.ic_film_picker_expand)
+            compact.toggle.contentDescription=context.getString(if(expandedIcon)R.string.film_picker_close else R.string.film_picker_expand)
+        }
+        backdrop.setProgress(p,dp(13).toFloat())
+        grid.translationY=gridY-endDeckY;grid.alpha=1f
+        empty.translationY=grid.translationY;empty.alpha=clamp((p-.32f)/.55f)
+        val gridScroll=if(initialScrollPending)priorDeckScroll else grid.scrollY
+        val cw=cellWidth().toFloat()
+        val ch=rowHeight.toFloat()
+        for(i in 0 until deck.childCount){
+            val v=deck.getChildAt(i)
+            val id=choicesNow.getOrNull(i)?.id ?: continue
+            val start=startFor(id,i)
+            val gx=cellX(i).toFloat()
+            val gy=endDeckY+cellY(i).toFloat()-gridScroll
+            val dx=if(start!=null)mix(start.left,gx,p) else gx
+            val dy=if(start!=null)mix(start.top,gy,p) else gy+dp(30)*(1f-p)
+            v.pivotX=0f;v.pivotY=0f
+            v.translationX=dx-gx;v.translationY=dy-gy-grid.translationY
+            v.scaleX=if(start!=null)mix(start.width()/cw,1f,p) else 1f
+            v.scaleY=if(start!=null)mix(start.height()/ch,1f,p) else 1f
+            v.alpha=if(start!=null)1f else clamp((p-.34f)/.58f)
+            v.clipBounds=if(start!=null&&p<1f){
+                val left=((startDeck.left-start.left).coerceAtLeast(0f)/start.width()*cw*(1f-p)).roundToInt()
+                val right=(cw-(start.right-startDeck.right).coerceAtLeast(0f)/start.width()*cw*(1f-p)).roundToInt()
+                Rect(left,0,right,rowHeight)
+            }else null
+        }
+        top.visibility=if(isExpanded&&p>=1f&&grid.scrollY>=pitch*2)VISIBLE else GONE
     }
 
-    private fun settle(to:Float,duration:Int,after:()->Unit={}){
+    private fun render(p:Float){fraction=clamp(p);mount();updatePlacement()}
+    private fun between(to:Float,duration:Long,after:()->Unit={}){
         animator?.cancel()
         if(fraction==to){after();return}
-        var interrupted=false
+        var aborted=false
         animator=ValueAnimator.ofFloat(fraction,to).apply{
-            this.duration=duration.toLong()
-            interpolator=ease
+            this.duration=duration;interpolator=ease
             addUpdateListener{render(it.animatedValue as Float)}
-            addListener(object:android.animation.AnimatorListenerAdapter(){
-                override fun onAnimationCancel(animation:android.animation.Animator){interrupted=true}
-                override fun onAnimationEnd(animation:android.animation.Animator){if(!interrupted)after()}
+            addListener(object:AnimatorListenerAdapter(){
+                override fun onAnimationCancel(animation:Animator){aborted=true}
+                override fun onAnimationEnd(animation:Animator){if(!aborted)after()}
             })
             start()
         }
     }
 
-    fun preview(origin:Float,distance:Float){
+    fun preview(distance:Float){
         if(committed||closing)return
-        originY=origin
-        ensureShade()
-        captureCompact()
-        animator?.cancel()
-        render(FilmPickerMotion.dragProgress(distance,travel()))
+        mount();animator?.cancel()
+        render(FilmPickerMotion.dragProgress(distance,travel))
     }
-
-    fun completeDrag(releaseOpened:Boolean){
-        if(releaseOpened && fraction>=.17f)expand(originY) else dismiss()
-    }
-
-    fun expand(origin:Float){
+    fun completeDrag(open:Boolean){if(open&&fraction>=.17f)expand()else dismiss()}
+    fun expand(){
         if(committed||closing)return
-        if(!shadeStarted)originY=origin
-        ensureShade()
-        captureCompact()
-        committed=true
-        render(fraction)
-        settle(1f,290){
-            shared.returnToCompact()
-            render(1f)
-            if(committed && !closing){
-                if(!isInTouchMode)close.requestFocus()
-                close.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
-            }
+        committed=true;render(fraction)
+        between(1f,280){
+            if(!isInTouchMode)compact.toggle.requestFocus()
+            compact.toggle.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
         }
     }
-
-    fun dismiss(animated:Boolean=true){
-        if(closed || closing&&animated)return
-        closing=true
-        animator?.cancel()
-        if(!animated){finishDismiss();return}
-        prepareReverse()
-        settle(0f,260,::finishDismiss)
-    }
-
-    private fun prepareReverse(){
-        if(!shared.hasViews){
-            sharedStarted=false
-            captureCompact()
-        }
-    }
-
     private fun showPull(distance:Float){
-        if(!closing && distance>0f){
-            animator?.cancel()
-            prepareReverse()
-            render(1f-FilmPickerMotion.dragProgress((distance-dp(6)).coerceAtLeast(0f),travel()))
-            hint.text=context.getString(if(drag.dismiss())R.string.film_picker_release_to_close else R.string.film_picker_pull_hint)
-        }else if(!closing && shared.hasViews){
-            render(1f)
-        }
+        if(closing||!committed)return
+        animator?.cancel()
+        render(1f-FilmPickerMotion.dragProgress((distance-dp(6)).coerceAtLeast(0f),travel))
     }
-
     private fun stopPull(closeNow:Boolean){
-        if(closing)return
-        if(closeNow){haptic();dismiss();return}
-        settle(1f,180){shared.returnToCompact();render(1f)}
-        hint.text=context.getString(R.string.film_picker_pull_hint)
+        if(closing||!committed)return
+        if(closeNow){haptic();dismiss()}else between(1f,190)
     }
-
-    private fun ensureShade(){
-        if(shadeStarted)return
-        shadeStarted=true
-        priorAccessibility=editor.importantForAccessibility
-        editor.importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        (editor as? ViewGroup)?.let{
-            priorDescendantFocus=it.descendantFocusability
-            it.descendantFocusability=ViewGroup.FOCUS_BLOCK_DESCENDANTS
-        }
+    fun dismiss(animated:Boolean=true){
+        if(closed||closing&&animated)return
+        closing=true
+        if(animated&&mounted)between(0f,245,::finishDismiss)else finishDismiss()
     }
 
     private fun finishDismiss(){
         if(closed)return
-        closed=true
-        shared.returnToCompact()
-        if(shadeStarted){
+        closed=true;animator?.cancel();backdrop.clear()
+        if(mounted){
+            val lastTabs=compact.filters.scrollX
+            removeView(compact.filterRow)
+            compact.filterRow.translationX=0f;compact.filterRow.translationY=0f
+            compact.toggle.setImageResource(R.drawable.ic_film_picker_expand)
+            compact.toggle.contentDescription=context.getString(R.string.film_picker_expand)
+            val index=compact.selector.indexOfChild(rowStub)
+            if(index>=0){
+                compact.selector.removeViewAt(index)
+                compact.selector.addView(compact.filterRow,index,rowParams)
+            }
+            compact.filters.scrollTo(lastTabs,0)
+            deck.removeAllViews();compact.strip.removeAllViews()
+            compact.cards.forEach{(key,v)->
+                v.translationX=0f;v.translationY=0f;v.resetPivot();v.scaleX=1f;v.scaleY=1f
+                v.clipBounds=null;v.alpha=1f
+                originalColors[key]?.let{v.setTextColor(it)}
+                v.isSelected=originalSelected[key]==true
+            }
+            val returning=if(!filterChanged)originalCards else choicesNow.mapNotNull{compact.cards[it.id]}.ifEmpty{listOf(compact.empty)}
+            for(v in returning){
+                val params=originalLayout[v] ?: v.layoutParams ?: LinearLayout.LayoutParams(-2,-2)
+                (v.parent as? ViewGroup)?.removeView(v)
+                compact.strip.addView(v,params)
+            }
+            compact.carousel.scrollTo(if(filterChanged)0 else filmScroll,0)
             editor.importantForAccessibility=priorAccessibility
-            priorDescendantFocus?.let{(editor as? ViewGroup)?.descendantFocusability=it}
         }
-        backdrop.clear()
-        (parent as? ViewGroup)?.removeView(this)
-        dismissed()
+        (parent as? ViewGroup)?.removeView(this);dismissed()
     }
-    private companion object { const val FILTER="__filters" }
 }

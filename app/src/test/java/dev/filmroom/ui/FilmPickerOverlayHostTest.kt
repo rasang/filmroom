@@ -1,185 +1,225 @@
 package dev.filmroom.ui
 
 import android.app.Activity
-import android.graphics.Canvas
-import android.widget.ImageView
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.view.Gravity
-import android.widget.GridView
+import android.widget.ScrollView
 import android.widget.TextView
-import android.view.MotionEvent
-import android.view.View
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[30])
 class FilmPickerOverlayHostTest {
-    @Test fun threeColumnsFilterWithoutChangingSelectionAndTapAppliesWithoutDone() {
-        val a=Robolectric.buildActivity(Activity::class.java).setup().get()
-        val editor=View(a)
-        val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
-        a.setContentView(host)
-        val all=listOf(FilmPickerChoice("none","No stock"),FilmPickerChoice("kodak_portra_400","Kodak Portra 400"),
-            FilmPickerChoice("ilford_hp5_plus_400","Ilford HP5 Plus 400"),FilmPickerChoice("kodak_ektar_100","Kodak Ektar 100"))
-        var chosen=all[1].id
-        var confined=false
-        var applies=0
-        val view=FilmPickerOverlay(a,editor,{if(confined)all.takeLast(2)else all},{chosen},{true},
-            { changed-> TextView(a).apply{tag="test-filter";setOnClickListener{confined=true;changed()}} },
-            { chosen=it;applies++ },{})
-        host.addView(view,FrameLayout.LayoutParams(-1,-1))
-        view.expand(240f)
-        val grid=view.findViewWithTag<GridView>("film-stock-grid")
-        assertEquals(3,grid.numColumns)
-        assertEquals(4,grid.count)
-        view.findViewWithTag<View>("test-filter").performClick()
-        assertEquals(2,grid.count)
-        assertEquals(all[1].id,chosen)
-        assertEquals(0,applies)
-        val row=grid.adapter.getView(0,null,grid)
-        assertTrue(grid.performItemClick(row,0,0))
-        assertEquals(all[2].id,chosen)
-        assertEquals(1,applies)
-        assertFalse("Tapping a stock applies it and starts dismissing the sheet",view.isExpanded)
-        grid.performItemClick(grid.adapter.getView(1,null,grid),1,1)
-        assertEquals("A second tap during exit cannot apply a different stock",all[2].id,chosen)
-        assertEquals(1,applies)
-        view.dismiss(false)
-        assertEquals(1,host.childCount)
-        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,editor.importantForAccessibility)
-    }
-
-    @Test fun pullingDownAtTheTopClosesWithoutSelecting() {
-        val a=Robolectric.buildActivity(Activity::class.java).setup().get()
-        val editor=View(a)
-        val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
-        a.setContentView(host)
-        val one=FilmPickerChoice("kodak_portra_400","Kodak Portra 400")
-        var applies=0
-        val view=FilmPickerOverlay(a,editor,{listOf(one)},{one.id},{true},{View(a)},{applies++},{})
-        host.addView(view,FrameLayout.LayoutParams(-1,-1));view.expand(200f)
-        val grid=view.findViewWithTag<GridView>("film-stock-grid")
-        val down=1000L
-        fun touch(action:Int,y:Float,delta:Long){
-            val e=MotionEvent.obtain(down,down+delta,action,36f,y,0)
-            grid.dispatchTouchEvent(e);e.recycle()
-        }
-        touch(MotionEvent.ACTION_DOWN,22f,0)
-        touch(MotionEvent.ACTION_MOVE,22f+120*a.resources.displayMetrics.density,32)
-        touch(MotionEvent.ACTION_UP,22f+120*a.resources.displayMetrics.density,64)
-        assertFalse(view.isExpanded)
-        assertEquals(0,applies)
-        view.dismiss(false)
-        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,editor.importantForAccessibility)
-    }
-    @Test
-    @Config(sdk=[29, 30])
-    fun android10And11BlendBackdropOrKeepOnlyProgressiveScrim() {
-        for (captureFails in listOf(false, true)) {
-            val a=Robolectric.buildActivity(Activity::class.java).setup().get()
-            val editor=object:View(a) {
-                override fun draw(canvas:Canvas) {
-                    if(captureFails) throw IllegalStateException("Snapshot not supported")
-                    super.draw(canvas)
-                }
-            }
-            val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
-            a.setContentView(host)
-            host.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(720,View.MeasureSpec.EXACTLY))
-            host.layout(0,0,360,720)
-            val one=FilmPickerChoice("kodak_portra_400","Kodak Portra 400")
-            val view=FilmPickerOverlay(a,editor,{listOf(one)},{one.id},{true},{View(a)},{},{})
-            host.addView(view,FrameLayout.LayoutParams(-1,-1))
-            view.preview(200f,50f)
-            val frozen=view.findViewWithTag<ImageView>("film-stock-frozen")
-            val scrim=view.findViewWithTag<View>("film-stock-scrim")
-            if(captureFails){
-                assertEquals(View.GONE,frozen.visibility)
-                assertEquals(view.expansionProgress,scrim.alpha,.001f)
-                assertTrue(scrim.alpha<.5f)
-            }else{
-                assertEquals(View.VISIBLE,frozen.visibility)
-                assertNotNull(frozen.drawable)
-                assertEquals(view.expansionProgress,frozen.alpha,.001f)
-                view.preview(200f,10f)
-                assertEquals(view.expansionProgress,frozen.alpha,.001f)
-                assertTrue(frozen.alpha<.1f)
-            }
-            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,editor.importantForAccessibility)
-            view.dismiss(false)
-            assertNull(frozen.drawable)
-            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,editor.importantForAccessibility)
-        }
-    }
-
-    @Test fun returnToTopNeverDismissesOrAppliesAStock() {
-        val a=Robolectric.buildActivity(Activity::class.java).setup().get()
-        val editor=View(a)
-        val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
-        a.setContentView(host)
-        val choices=(0..55).map{FilmPickerChoice("stock_$it","Test stock $it")}
-        var applies=0
-        val view=FilmPickerOverlay(a,editor,{choices},{choices[0].id},{true},{View(a)},{applies++},{})
-        host.addView(view,FrameLayout.LayoutParams(-1,-1));view.expand(200f)
-        val grid=view.findViewWithTag<GridView>("film-stock-grid")
-        grid.setSelection(27)
-        view.findViewWithTag<View>("film-stock-top").performClick()
-        assertTrue(view.isExpanded)
-        assertEquals(0,applies)
-        view.dismiss(false)
-    }
-
-    @Test fun compactControlsAreTheSameLiveViewsDuringDragAndReturnOnCancellation() {
+    private class Fixture {
         val a=Robolectric.buildActivity(Activity::class.java).setup().get()
         val editor=FrameLayout(a)
         val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
+        val compact=FilmPickerDragLayout(a).apply{orientation=LinearLayout.VERTICAL}
+        val filterRow=LinearLayout(a)
+        val track=LinearLayout(a)
+        val filters=HorizontalScrollView(a).apply{tag="film-filter-scroll";addView(track)}
+        val toggle=ImageButton(a)
+        val strip=LinearLayout(a)
+        val carousel=HorizontalScrollView(a).apply{addView(strip)}
+        val cards=(0..20).associate{
+            val k="sample_$it";k to TextView(a).apply{
+                tag=k;text=k;layoutParams=LinearLayout.LayoutParams(108,100)
+            }
+        }
+        var rows=cards.keys.map{FilmPickerChoice(it,it)}
+        var chosen=rows[0].id
+        var applies=0
+        val source=FilmPickerCompactSource(compact,filterRow,filters,toggle,carousel,strip,cards,TextView(a))
+        private val hostLayout=FrameLayout.LayoutParams(360,160,Gravity.BOTTOM)
+        init{
+            a.setContentView(host)
+            editor.addView(compact,hostLayout)
+            compact.addView(filterRow,LinearLayout.LayoutParams(360,48))
+            filterRow.addView(filters,LinearLayout.LayoutParams(300,48))
+            filterRow.addView(toggle,LinearLayout.LayoutParams(48,48))
+            for(i in 0..9)track.addView(TextView(a).apply{text="Chip $i"},LinearLayout.LayoutParams(58,42))
+            compact.addView(carousel,LinearLayout.LayoutParams(360,100))
+            cards.values.forEach{strip.addView(it)}
+            layout()
+        }
+        val picker=FilmPickerOverlay(a,editor,source,{rows},{chosen},{true},
+            {chosen=it;applies++},{})
+        fun attach(){host.addView(picker,FrameLayout.LayoutParams(-1,-1));layout()}
         fun layout(){
             host.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(720,View.MeasureSpec.EXACTLY))
             host.layout(0,0,360,720)
         }
-        val compact=LinearLayout(a).apply{orientation=LinearLayout.VERTICAL}
-        editor.addView(compact,FrameLayout.LayoutParams(360,150,Gravity.BOTTOM))
-        val stock=FilmPickerChoice("kodak_portra_400","Kodak Portra 400")
-        val filter=HorizontalScrollView(a).apply{tag="film-filter-scroll";addView(TextView(a).apply{text="Existing"})}
-        compact.addView(filter,LinearLayout.LayoutParams(315,40))
-        val strip=LinearLayout(a).apply{orientation=LinearLayout.HORIZONTAL}
-        val card=TextView(a).apply{tag=stock.id;text=stock.name;isClickable=true}
-        strip.addView(card,LinearLayout.LayoutParams(100,95))
-        compact.addView(HorizontalScrollView(a).apply{tag="film-picker-compact-cards";addView(strip)},
-            LinearLayout.LayoutParams(360,95))
-        a.setContentView(host)
-        val overlay=FilmPickerOverlay(a,editor,{listOf(stock)},{stock.id},{true},
-            {TextView(a).apply{text="Expanded filters"}},{},{})
-        overlay.bindCompact(compact)
-        host.addView(overlay,FrameLayout.LayoutParams(-1,-1))
-        layout()
-        val floating=overlay.findViewWithTag<FrameLayout>("film-stock-shared")
-        val scrim=overlay.findViewWithTag<View>("film-stock-scrim")
-        overlay.preview(570f,0f)
-        assertEquals(0f,overlay.expansionProgress,.001f)
-        assertEquals(0f,scrim.alpha,.001f)
-        assertSame(floating,filter.parent)
-        assertSame(floating,card.parent)
-        val atRestY=card.translationY
-        overlay.preview(570f,170f)
-        assertEquals(170f/570f,overlay.expansionProgress,.001f)
-        assertTrue(card.translationY<atRestY)
-        assertEquals(overlay.expansionProgress,scrim.alpha,.001f)
-        overlay.preview(570f,20f)
-        assertTrue(card.translationY>atRestY-50f)
-        overlay.dismiss(false)
-        assertSame(compact,filter.parent)
-        assertSame(strip,card.parent)
-        assertTrue(card.isClickable)
-        assertEquals(1,host.childCount)
+        fun settle(){
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+            layout()
+        }
+        fun countTag(v:View,tag:String):Int{
+            var n=if(v.tag==tag)1 else 0
+            if(v is ViewGroup)for(i in 0 until v.childCount)n+=countTag(v.getChildAt(i),tag)
+            return n
+        }
+    }
+
+    @Test fun aSingleTabAndTheSameCardSurviveDragExpandedAndClose(){
+        val f=Fixture()
+        f.filters.scrollTo(142,0)
+        f.carousel.scrollTo(220,0)
+        val card=f.cards.getValue("sample_3")
+        f.attach()
+        f.picker.preview(160f);f.layout()
+        val deck=f.picker.findViewWithTag<FrameLayout>("film-stock-deck")
+        assertSame(f.picker,f.filterRow.parent)
+        assertSame(deck,card.parent)
+        assertEquals(1,f.countTag(f.host,"film-filter-scroll"))
+        assertEquals(1,f.countTag(f.host,"sample_3"))
+        assertEquals(142,f.filters.scrollX)
+        val dragY=f.filterRow.translationY
+        f.picker.preview(240f)
+        assertTrue(f.filterRow.translationY<dragY)
+        f.picker.preview(120f)
+        assertTrue(f.filterRow.translationY>dragY)
+
+        f.picker.expand();f.settle()
+        assertTrue(f.picker.isExpanded)
+        assertSame(f.picker,f.filterRow.parent)
+        assertSame(deck,card.parent)
+        assertEquals(1,f.countTag(f.host,"film-filter-scroll"))
+        assertEquals(142,f.filters.scrollX)
+        f.picker.dismiss();f.settle()
+        assertSame(f.compact,f.filterRow.parent)
+        assertSame(f.strip,card.parent)
+        assertEquals(1,f.countTag(f.host,"film-filter-scroll"))
+        assertEquals(142,f.filters.scrollX)
+        assertEquals(220,f.carousel.scrollX)
+    }
+
+    @Test fun compactTouchDispatchMovesTheOneFilterRowThenCommits(){
+        val f=Fixture()
+        f.filters.scrollTo(127,0)
+        f.toggle.isClickable=true
+        f.compact.progress={d->
+            if(d>0f&&f.picker.parent==null)f.attach()
+            if(f.picker.parent!=null)f.picker.preview(d)
+        }
+        f.compact.finish={f.picker.completeDrag(it)}
+        val start=SystemClock.uptimeMillis()
+        fun touch(action:Int,dy:Long,y:Float){
+            val event=MotionEvent.obtain(start,start+dy,action,318f,y,0)
+            try{f.compact.dispatchTouchEvent(event)}finally{event.recycle()}
+        }
+        touch(MotionEvent.ACTION_DOWN,0,25f)
+        assertNull(f.picker.parent)
+        touch(MotionEvent.ACTION_MOVE,16,0f)
+        touch(MotionEvent.ACTION_MOVE,32,-130f)
+        f.layout()
+        assertTrue(f.picker.expansionProgress in 0.10f..0.95f)
+        assertSame(f.picker,f.filterRow.parent)
+        assertEquals(1,f.countTag(f.host,"film-filter-scroll"))
+        assertEquals(127,f.filters.scrollX)
+        touch(MotionEvent.ACTION_UP,48,-160f)
+        f.settle()
+        assertTrue(f.picker.isExpanded)
+        assertEquals(1f,f.picker.expansionProgress,.01f)
+    }
+
+    @Test fun firstVisibleRollFollowsTheDragBothWaysWithoutFading(){
+        val f=Fixture()
+        val card=f.cards.getValue("sample_0")
+        val start=IntArray(2)
+        card.getLocationInWindow(start)
+        f.attach()
+        fun cardY():Int=IntArray(2).also{card.getLocationInWindow(it)}[1]
+        f.picker.preview(100f);f.layout()
+        val partialY=cardY()
+        assertTrue(partialY<start[1])
+        assertEquals(1f,card.alpha,0f)
+        f.picker.preview(200f);f.layout()
+        assertTrue(cardY()<partialY)
+        assertEquals(1f,card.alpha,0f)
+        f.picker.preview(100f);f.layout()
+        assertEquals(partialY,cardY())
+        assertEquals(1,f.countTag(f.host,"sample_0"))
+        f.picker.completeDrag(false);f.settle()
+        assertEquals(start[1],cardY())
+    }
+
+    @Test fun reachingFullKeepsGridAtThreeColumnsAndTapAppliesWithoutDone(){
+        val f=Fixture()
+        f.attach();f.picker.expand();f.settle()
+        assertEquals(3,f.cards.values.take(3).map{it.left}.toSet().size)
+        assertEquals(f.cards.getValue("sample_0").left,f.cards.getValue("sample_3").left)
+        assertTrue(f.cards.getValue("sample_3").top>f.cards.getValue("sample_0").top)
+        f.picker.pick("sample_4",f.cards.getValue("sample_4"))
+        assertEquals("sample_4",f.chosen)
+        assertEquals(1,f.applies)
+        f.picker.pick("sample_5",f.cards.getValue("sample_5"))
+        assertEquals(1,f.applies)
+        f.settle()
+        assertEquals(1,f.host.childCount)
+    }
+
+    @Test fun filteringReusesTheSameRowAndCardsAndDoesNotApplyStock(){
+        val f=Fixture()
+        f.filters.scrollTo(138,0)
+        f.attach();f.picker.expand();f.settle()
+        f.rows=f.rows.drop(5)
+        f.picker.refreshChoices();f.layout()
+        assertSame(f.picker,f.filterRow.parent)
+        assertEquals(138,f.filters.scrollX)
+        val deck=f.picker.findViewWithTag<FrameLayout>("film-stock-deck")
+        assertEquals(16,deck.childCount)
+        assertSame(deck,f.cards.getValue("sample_5").parent)
+        assertEquals("sample_0",f.chosen)
+        assertEquals(0,f.applies)
+        f.picker.dismiss(false);f.layout()
+        assertSame(f.filterRow,f.filters.parent)
+        assertSame(f.strip,f.cards.getValue("sample_5").parent)
+        assertEquals(138,f.filters.scrollX)
+    }
+
+    @Test fun cancellationAtSmallProgressRestoresViewsWithoutApplyingStock(){
+        val f=Fixture()
+        f.filters.scrollTo(94,0)
+        f.attach()
+        f.picker.preview(24f);f.layout()
+        val scrim=f.picker.findViewWithTag<View>("film-stock-scrim")
+        assertTrue(scrim.alpha<.12f)
+        assertEquals(f.picker.expansionProgress,scrim.alpha,.001f)
+        f.picker.completeDrag(false);f.settle()
+        assertSame(f.compact,f.filterRow.parent)
+        assertEquals(94,f.filters.scrollX)
+        assertEquals(1,f.host.childCount)
+        assertEquals(0,f.applies)
+    }
+
+    @Test fun verticalScrollHasAnIndependentExpandedViewport(){
+        val f=Fixture()
+        f.filters.scrollTo(111,0)
+        f.attach();f.picker.expand();f.settle()
+        val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        grid.scrollTo(0,460)
+        assertTrue(grid.scrollY>0)
+        assertEquals(111,f.filters.scrollX)
+        assertSame(f.picker,f.filterRow.parent)
+        f.picker.findViewWithTag<View>("film-stock-top").performClick()
+        assertTrue(f.picker.isExpanded)
+        assertEquals(0,f.applies)
+        f.picker.dismiss(false)
     }
 }

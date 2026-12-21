@@ -812,7 +812,7 @@ class MainActivity:ComponentActivity() {
         // Keep existing listeners/views during a gesture; every mutation reads current parameters.
         val rawSource=s.photo?.isRawSource==true
         val toolValues=builtParameters?.let{it.copy(composition=s.parameters.composition,crop=it.crop.copy(transform=s.parameters.crop.transform))}
-        if(!dragging && (sourceChanged || toolValues!=s.parameters || builtCompositionEditing!=s.compositionEditing ||
+        if(!dragging && filmPicker==null && (sourceChanged || toolValues!=s.parameters || builtCompositionEditing!=s.compositionEditing ||
             (s.compositionEditing && builtCompositionAspect!=s.parameters.composition.targetAspect) || tools.tag!=s.editable || builtRawSource!=rawSource)){buildTools()}
         val straighten=if(s.parameters.filmBorder)s.parameters.composition.straightenDegrees else s.parameters.crop.transform.straightenDegrees
         straightenDial?.angle=straighten
@@ -1388,6 +1388,20 @@ class MainActivity:ComponentActivity() {
             setOnScrollChangeListener{_,x,_,_,_->filmFilterScrollX=x}
             post{scrollTo(restoreTagsX,0)}
         }
+        fun refreshChips(){
+            for(i in 0 until tags.childCount){
+                val chip=tags.getChildAt(i) as? Button ?: continue
+                val key=(chip.tag as? String)?.removePrefix("film-filter:") ?: continue
+                val selected=if(key=="brand")filmFilterBrand!=null else key==filmFilterCategory.name && (key!="ALL"||filmFilterBrand==null)
+                if(chip.isSelected!=selected){
+                    chip.isSelected=selected
+                    chip.setTextColor(if(selected)FilmroomPalette.onAccent else ink)
+                    chip.background=shape(if(selected)accent else raised)
+                }
+                if(key=="brand")chip.text=label(filmFilterBrand ?: "brand")+" ▾"
+            }
+            changed()
+        }
         fun addTag(key:String,title:String,chosen:Boolean,action:Button.()->Unit):Button {
             val chip=button(title,action=action).apply{
                 tag="film-filter:$key";isSelected=chosen;textSize=12f
@@ -1404,7 +1418,7 @@ class MainActivity:ComponentActivity() {
                 if(!isSelected)haptic()
                 filmFilterCategory=category
                 if(category==dev.filmroom.ui.FilmCatalogFilter.Category.ALL)filmFilterBrand=null
-                changed()
+                refreshChips()
             }
         }
         lateinit var brandButton:Button
@@ -1418,14 +1432,14 @@ class MainActivity:ComponentActivity() {
                 setOnMenuItemClickListener{item->
                     val brand=available.getOrNull(item.itemId-1)
                     if(brand!=filmFilterBrand)brandButton.haptic()
-                    filmFilterBrand=brand;changed();true
+                    filmFilterBrand=brand;refreshChips();true
                 }
                 show()
             }
         }
         addTag("MOVIE",label("MOVIE"),filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE){
             if(!isSelected)haptic()
-            filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE;changed()
+            filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.Category.MOVIE;refreshChips()
         }
         return tagScroll
     }
@@ -1443,29 +1457,23 @@ class MainActivity:ComponentActivity() {
     private fun canOpenFilmPicker()=::editorHost.isInitialized && model.state.value.editable &&
         !model.state.value.compositionEditing && !model.state.value.exporting
 
-    private fun filmPickerOrigin(anchor:View?):Float {
-        if(anchor==null || !anchor.isAttachedToWindow)return editorHost.height*.68f
-        val loc=IntArray(2);val hostLoc=IntArray(2)
-        anchor.getLocationInWindow(loc);editorHost.getLocationInWindow(hostLoc)
-        return (loc[1]-hostLoc[1]).toFloat().coerceIn(0f,editorHost.height.toFloat())
-    }
-
-    private fun buildFilmPicker(anchor:View?):dev.filmroom.ui.FilmPickerOverlay? {
+    private fun buildFilmPicker(anchor:dev.filmroom.ui.FilmPickerDragLayout?):dev.filmroom.ui.FilmPickerOverlay? {
         if(!canOpenFilmPicker())return null
         filmPicker?.let{return it}
+        val selector=anchor ?: root.findViewWithTag<dev.filmroom.ui.FilmPickerDragLayout>("film-selector")
+        val source=selector?.compactSource ?: return null
         homeMotion?.showCover()
         lateinit var picker:dev.filmroom.ui.FilmPickerOverlay
-        picker=dev.filmroom.ui.FilmPickerOverlay(this,root,
+        picker=dev.filmroom.ui.FilmPickerOverlay(this,root,source,
             choices={filteredFilms().map{dev.filmroom.ui.FilmPickerChoice(it.id,it.name)}},
             current={model.state.value.parameters.filmStock},
             editable={model.state.value.editable},
-            filterBar={changed->filmFilterStrip(changed)},
             choose={id->films.firstOrNull{it.id==id}?.let{selectFilmStock(it)}},
             dismissed={
                 if(filmPicker===picker){
                     filmPicker=null
                     if(!isDestroyed && !isFinishing){
-                        if(picker.didOpen)buildTools()
+                        if(picker.needsToolsRefresh || builtParameters!=model.state.value.parameters)buildTools()
                         root.findViewWithTag<View>("film-stock-expand")?.let{
                             if(!it.isInTouchMode)it.requestFocus()
                             it.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
@@ -1475,35 +1483,43 @@ class MainActivity:ComponentActivity() {
             }
         )
         filmPicker=picker
-        picker.bindCompact(anchor ?: root.findViewWithTag<View>("film-selector"))
         editorHost.addView(picker,FrameLayout.LayoutParams(-1,-1))
         return picker
     }
 
-    private fun openFilmPicker(anchor:View?){buildFilmPicker(anchor)?.expand(filmPickerOrigin(anchor))}
+    private fun openFilmPicker(anchor:dev.filmroom.ui.FilmPickerDragLayout?){buildFilmPicker(anchor)?.expand()}
 
     private fun stockChoices(p:EditorState,s:EditorUiState,target:LinearLayout=tools){
             // Keep the existing tool tabs intact; only compact the stock cards to make room for filters.
             val selector=dev.filmroom.ui.FilmPickerDragLayout(this).apply{
                 orientation=LinearLayout.VERTICAL;tag="film-selector"
                 allowed={canOpenFilmPicker()}
-                progress={distance->if(distance>0f || filmPicker!=null)buildFilmPicker(this)?.preview(filmPickerOrigin(this),distance)}
+                progress={distance->if(distance>0f || filmPicker!=null)buildFilmPicker(this)?.preview(distance)}
                 finish={open->filmPicker?.completeDrag(open)}
             }
             target.addView(selector,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
             fun drawSelector(){
                 forgetSectionStrips(selector);selector.removeAllViews()
                 val filterRow=row()
-                filterRow.addView(filmFilterStrip{drawSelector()},LinearLayout.LayoutParams(0,dp(48),1f))
-                filterRow.addView(ImageButton(this).apply{
+                val filter=filmFilterStrip{
+                    val picker=filmPicker
+                    if(picker?.isExpanded==true)picker.refreshChoices() else if(picker==null)drawSelector()
+                }
+                filterRow.addView(filter,LinearLayout.LayoutParams(0,dp(48),1f))
+                val toggle=ImageButton(this).apply{
                     tag="film-stock-expand"
                     contentDescription=getString(R.string.film_picker_expand)
                     setImageResource(R.drawable.ic_film_picker_expand)
                     imageTintList=ColorStateList.valueOf(ink)
                     background=shape(raised);scaleType=ImageView.ScaleType.CENTER
-                    setOnClickListener{if(canOpenFilmPicker()){haptic();openFilmPicker(selector)}}
+                    setOnClickListener{
+                        val picker=filmPicker
+                        if(picker!=null){haptic();picker.dismiss()}
+                        else if(canOpenFilmPicker()){haptic();openFilmPicker(selector)}
+                    }
                     isEnabled=s.editable
-                },LinearLayout.LayoutParams(dp(48),dp(48)).apply{marginStart=dp(3)})
+                }
+                filterRow.addView(toggle,LinearLayout.LayoutParams(dp(48),dp(48)).apply{marginStart=dp(3)})
                 selector.addView(filterRow,LinearLayout.LayoutParams(-1,dp(48)))
                 fun label(key:String)=dev.filmroom.ui.FilmCatalogFilter.label(key,dev.filmroom.i18n.L10n.language(this))
                 val shown=filteredFilms()
@@ -1511,11 +1527,12 @@ class MainActivity:ComponentActivity() {
                 val labelLines=films.maxOf { dev.filmroom.ui.FilmStockArtwork.cardLabel(it.id,it.name).lines().size }
                 val carousel=dev.filmroom.ui.FilmStockScrollView(this,cardWidth,56).apply{tag="film-picker-compact-cards";isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false}
                 val cards=row().apply{gravity=Gravity.TOP;isBaselineAligned=false};carousel.addView(cards)
-                val referenceCards=ArrayList<View>()
+                val referenceCards=LinkedHashMap<String,TextView>()
                 for(film in films){
                     val chosen=p.filmStock==film.id
                     val stock=button(dev.filmroom.ui.FilmStockArtwork.cardLabel(film.id,film.name)){
-                        selectFilmStock(film,this)
+                        val picker=filmPicker
+                        if(picker==null)selectFilmStock(film,this) else picker.pick(film.id,this)
                     }.apply{
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -1530,13 +1547,15 @@ class MainActivity:ComponentActivity() {
                     stock.contentDescription="${film.name}，${if(film.kind=="none")"" else if(film.kind=="reversal")dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ed42cfc64f18)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d60c820b2be8)}"+if(chosen)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_657a8c2de63c)else ""
                     enabled(stock,s.editable)
                     stock.layoutParams=LinearLayout.LayoutParams(cardWidth,-2).apply{marginEnd=dp(4)}
-                    referenceCards.add(stock)
+                    referenceCards[film.id]=stock
                     if(film in shown)cards.addView(stock)
                 }
-                carousel.heightReferenceCards=referenceCards
-                if(shown.isEmpty())cards.addView(TextView(this).apply{tag="film-filter-empty";text=label("empty");setTextColor(ink);textSize=13f;gravity=Gravity.CENTER;setPadding(dp(12),dp(24),dp(12),dp(24))})
+                carousel.heightReferenceCards=referenceCards.values.toList()
+                val empty=TextView(this).apply{tag="film-filter-empty";text=label("empty");setTextColor(ink);textSize=13f;gravity=Gravity.CENTER;setPadding(dp(12),dp(24),dp(12),dp(24))}
+                if(shown.isEmpty())cards.addView(empty)
                 retainStrip(carousel,cards,if(filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.ALL && filmFilterBrand==null)"films" else "films:${filmFilterCategory.name}:${filmFilterBrand ?: "all"}",p.filmStock)
                 selector.addView(carousel,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)})
+                selector.compactSource=dev.filmroom.ui.FilmPickerCompactSource(selector,filterRow,filter,toggle,carousel,cards,referenceCards,empty)
             }
             drawSelector()
             val infoRow=row()
