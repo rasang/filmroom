@@ -9,7 +9,6 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -24,7 +23,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.filmroom.R
-import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 internal data class FilmPickerChoice(val id:String,val name:String)
@@ -54,6 +52,13 @@ internal class FilmPickerOverlay(
         alpha=0f
         background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(0xff242220.toInt(),0xff191818.toInt()))
+    }
+    // Keep the sticky controls on their own solid surface, above the scrolling cards.
+    private val headerSurface=View(context).apply{
+        tag="film-stock-header"
+        setBackgroundColor(0xff242220.toInt())
+        alpha=0f
+        importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private val title=TextView(context).apply{
         gravity=Gravity.CENTER_VERTICAL;textSize=22f;setTextColor(FilmroomPalette.ink)
@@ -111,7 +116,6 @@ internal class FilmPickerOverlay(
     private var rowIndex=0
     private var rowParams:ViewGroup.LayoutParams?=null
     private var originalCards=emptyList<View>()
-    private var originalIndex=emptyList<String>()
     private val originalLayout=hashMapOf<View,ViewGroup.LayoutParams>()
     private val originalColors=hashMapOf<String,ColorStateList>()
     private val originalSelected=hashMapOf<String,Boolean>()
@@ -152,6 +156,7 @@ internal class FilmPickerOverlay(
         tag="film-stock-expanded";isClickable=true;isFocusable=true;clipChildren=false
         addView(frozen,LayoutParams(-1,-1));addView(scrim,LayoutParams(-1,-1));addView(sheet,LayoutParams(-1,-1))
         addView(grid,LayoutParams(-1,-1));addView(empty,LayoutParams(-1,dp(56)))
+        addView(headerSurface,LayoutParams(-1,0))
         addView(title,LayoutParams(-1,dp(48)));addView(top,LayoutParams(-2,dp(45),Gravity.BOTTOM or Gravity.END).apply{marginEnd=dp(13);bottomMargin=dp(14)})
         grid.alpha=0f;title.alpha=0f
         top.setOnClickListener{it.haptic();grid.smoothScrollTo(0,0)}
@@ -184,7 +189,6 @@ internal class FilmPickerOverlay(
         startRow=bounds(compact.filterRow)
         startDeck=bounds(compact.carousel)
         originalCards=(0 until compact.strip.childCount).map{compact.strip.getChildAt(it)}
-        originalIndex=choices().map(FilmPickerChoice::id)
         filterScroll=compact.filters.scrollX;filmScroll=compact.carousel.scrollX
         for(v in originalCards){
             val id=v.tag as? String ?: continue
@@ -289,6 +293,9 @@ internal class FilmPickerOverlay(
         super.onLayout(changed,l,t,r,b)
         if(!mounted)mount()
         grid.layout(0,endDeckY,width,height.coerceAtLeast(endDeckY))
+        // RenderNode clips the translated viewport itself, not individual deck children.
+        // Scrolled rows must never draw into the stationary title/filter area.
+        grid.clipBounds=Rect(0,0,grid.width,grid.height)
         title.layout(editor.paddingLeft+dp(13),headerTop,width-editor.paddingRight,headerTop+dp(48))
         empty.layout(0,endDeckY,width,endDeckY+dp(56))
         if(initialFilterScrollPending){
@@ -323,6 +330,11 @@ internal class FilmPickerOverlay(
         val panelY=mix(startRow.top,headerTop.toFloat(),p)
         sheet.translationY=panelY;sheet.alpha=clamp(p/.20f)
         scrim.alpha=p
+        val headerY=panelY.roundToInt()
+        val headerBottom=gridY.roundToInt().coerceAtLeast(headerY)
+        if(headerSurface.top!=headerY||headerSurface.bottom!=headerBottom||headerSurface.width!=width)
+            headerSurface.layout(0,headerY,width,headerBottom)
+        headerSurface.alpha=clamp(p/.20f)
         title.alpha=clamp((p-.38f)/.62f)
         title.translationY=panelY-headerTop
         compact.filterRow.translationX=startRow.left
@@ -343,24 +355,23 @@ internal class FilmPickerOverlay(
         empty.translationY=grid.translationY;empty.alpha=clamp((p-.32f)/.55f)
         val gridScroll=if(initialScrollPending)priorDeckScroll else grid.scrollY
         val cw=cellWidth().toFloat()
-        val ch=rowHeight.toFloat()
         for(i in 0 until deck.childCount){
             val v=deck.getChildAt(i)
             val id=choicesNow.getOrNull(i)?.id ?: continue
             val start=startFor(id,i)
             val gx=cellX(i).toFloat()
             val gy=endDeckY+cellY(i).toFloat()-gridScroll
-            val dx=if(start!=null)mix(start.left,gx,p) else gx
+            // The drawable is already sized in dp in both layouts. Move its center, never
+            // stretch the whole TextView to a differently proportioned compact card.
+            val dx=if(start!=null)mix(start.centerX()-cw/2f,gx,p) else gx
             val dy=if(start!=null)mix(start.top,gy,p) else gy+dp(30)*(1f-p)
-            v.pivotX=0f;v.pivotY=0f
             v.translationX=dx-gx;v.translationY=dy-gy-grid.translationY
-            v.scaleX=if(start!=null)mix(start.width()/cw,1f,p) else 1f
-            v.scaleY=if(start!=null)mix(start.height()/ch,1f,p) else 1f
             v.alpha=if(start!=null)1f else clamp((p-.34f)/.58f)
             v.clipBounds=if(start!=null&&p<1f){
-                val left=((startDeck.left-start.left).coerceAtLeast(0f)/start.width()*cw*(1f-p)).roundToInt()
-                val right=(cw-(start.right-startDeck.right).coerceAtLeast(0f)/start.width()*cw*(1f-p)).roundToInt()
-                Rect(left,0,right,rowHeight)
+                val compactX=start.centerX()-cw/2f
+                val left=(startDeck.left-compactX).coerceIn(0f,cw)
+                val right=(startDeck.right-compactX).coerceIn(left,cw)
+                Rect(mix(left,0f,p).roundToInt(),0,mix(right,cw,p).roundToInt(),rowHeight)
             }else null
         }
         top.visibility=if(isExpanded&&p>=1f&&grid.scrollY>=pitch*2)VISIBLE else GONE
@@ -428,7 +439,7 @@ internal class FilmPickerOverlay(
             compact.filters.scrollTo(lastTabs,0)
             deck.removeAllViews();compact.strip.removeAllViews()
             compact.cards.forEach{(key,v)->
-                v.translationX=0f;v.translationY=0f;v.resetPivot();v.scaleX=1f;v.scaleY=1f
+                v.translationX=0f;v.translationY=0f
                 v.clipBounds=null;v.alpha=1f
                 originalColors[key]?.let{v.setTextColor(it)}
                 v.isSelected=originalSelected[key]==true

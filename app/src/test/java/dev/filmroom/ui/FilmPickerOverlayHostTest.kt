@@ -222,4 +222,65 @@ class FilmPickerOverlayHostTest {
         assertEquals(0,f.applies)
         f.picker.dismiss(false)
     }
+
+    @Test fun pullingDownKeepsTheArtworkScaleAndTheOriginalCard(){
+        val f=Fixture()
+        val card=f.cards.getValue("sample_0")
+        val artwork=android.graphics.drawable.ColorDrawable(android.graphics.Color.RED).apply{setBounds(0,0,48,48)}
+        card.setCompoundDrawables(null,artwork,null,null)
+        f.attach();f.picker.expand();f.settle()
+        val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        val parent=card.parent
+        val start=SystemClock.uptimeMillis()
+        fun touch(action:Int,ms:Long,y:Float){
+            val e=MotionEvent.obtain(start,start+ms,action,60f,y,0)
+            try{grid.dispatchTouchEvent(e)}finally{e.recycle()}
+        }
+        fun cardY()=IntArray(2).also{card.getLocationInWindow(it)}[1]
+        val openY=cardY()
+        touch(MotionEvent.ACTION_DOWN,0,24f)
+        touch(MotionEvent.ACTION_MOVE,20,124f)
+        val partlyClosedY=cardY()
+        assertTrue(f.picker.expansionProgress in 0.05f..0.95f)
+        assertTrue(partlyClosedY>openY)
+        touch(MotionEvent.ACTION_MOVE,40,175f)
+        assertTrue(cardY()>partlyClosedY)
+        assertSame(parent,card.parent)
+        assertSame(artwork,card.compoundDrawables[1])
+        assertEquals(48,artwork.bounds.width())
+        assertEquals(48,artwork.bounds.height())
+        assertEquals(1f,card.scaleX,0f)
+        assertEquals(1f,card.scaleY,0f)
+        touch(MotionEvent.ACTION_MOVE,60,124f)
+        assertTrue(kotlin.math.abs(partlyClosedY-cardY())<=1)
+        touch(MotionEvent.ACTION_CANCEL,80,124f)
+        f.settle()
+        assertTrue(kotlin.math.abs(openY-cardY())<=1)
+        assertEquals(1f,card.scaleX,0f)
+        assertEquals(1f,card.scaleY,0f)
+        f.picker.dismiss();f.settle()
+        assertSame(f.strip,card.parent)
+        assertSame(artwork,card.compoundDrawables[1])
+    }
+
+    @Test fun stickyHeaderIsOpaqueAndScrolledCardsStayInsideTheViewport(){
+        val f=Fixture()
+        f.attach();f.picker.expand();f.settle()
+        val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        val header=f.picker.findViewWithTag<View>("film-stock-header")
+        val title=f.picker.findViewWithTag<View>("film-stock-title")
+        val headerPaint=header.background as android.graphics.drawable.ColorDrawable
+        assertEquals(255,android.graphics.Color.alpha(headerPaint.color))
+        assertEquals(1f,header.alpha,0f)
+        assertEquals(grid.top,header.bottom)
+        assertTrue(header.top<=title.y)
+        assertTrue(f.filterRow.y+f.filterRow.height<=header.bottom)
+        assertTrue(f.picker.indexOfChild(grid)<f.picker.indexOfChild(header))
+        assertTrue(f.picker.indexOfChild(header)<f.picker.indexOfChild(title))
+        assertTrue(f.picker.indexOfChild(header)<f.picker.indexOfChild(f.filterRow))
+        grid.scrollTo(0,200)
+        assertTrue(grid.scrollY>0)
+        assertEquals(android.graphics.Rect(0,0,grid.width,grid.height),grid.clipBounds)
+        assertEquals(grid.top,header.bottom)
+    }
 }
