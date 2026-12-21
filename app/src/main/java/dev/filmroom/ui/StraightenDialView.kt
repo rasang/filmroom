@@ -42,18 +42,21 @@ class StraightenDialView(context:Context,private val ink:Int,private val muted:I
         super.onDraw(canvas);val cx=width/2f
         paint.color=ink;paint.alpha=if(isEnabled)255 else 100;paint.textAlign=Paint.Align.CENTER
         paint.textSize=13*resources.displayMetrics.scaledDensity
-        val labelBaseline=maxOf(18*density,-paint.fontMetrics.ascent+3*density)
+        val compact=height<minimumHeight
+        val labelBaseline=maxOf((if(compact)15 else 18)*density,-paint.fontMetrics.ascent+3*density)
         canvas.drawText(context.getString(R.string.composition_straighten_value,label()),cx,labelBaseline,paint)
-        val top=labelBaseline+12*density;val gap=9*density
+        val top=labelBaseline+if(compact)paint.fontMetrics.descent+5*density else 12*density
+        val tickUnit=if(compact)((height-top-3*density)/24f).coerceIn(0f,density) else density
+        val gap=9*density
         for(tick in -maxTick..maxTick){
             val x=cx+(tick-angle*10).toFloat()*gap
             if(x<12*density || x>width-12*density)continue
             val fade=(1-abs(x-cx)/(width/2f)).coerceIn(.12f,1f)
             paint.color=if(tick==0)accent else muted;paint.alpha=((if(isEnabled)220 else 90)*fade).toInt();paint.strokeWidth=density
-            val major=tick%10==0;canvas.drawLine(x,top,x,top+(if(major)21 else if(tick%5==0)15 else 9)*density,paint)
+            val major=tick%10==0;canvas.drawLine(x,top,x,top+(if(major)21 else if(tick%5==0)15 else 9)*tickUnit,paint)
         }
         paint.color=accent;paint.alpha=if(isEnabled)255 else 100;paint.strokeWidth=2*density
-        canvas.drawLine(cx,top-3*density,cx,top+24*density,paint)
+        canvas.drawLine(cx,top-3*tickUnit,cx,top+24*tickUnit,paint)
     }
     override fun onTouchEvent(event:MotionEvent):Boolean {
         if(!isEnabled)return false

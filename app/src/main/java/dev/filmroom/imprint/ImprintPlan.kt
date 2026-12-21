@@ -61,7 +61,7 @@ class ImprintPlan private constructor(
         }
         private fun advance(text:String,style:String)=text.sumOf{ImprintGlyphs.glyph(it,style).advance}
         private fun dimensions(text:String,style:String,h:Double):Pair<Int,Int> {
-            val p=ceil(h*.25+2).toInt()
+            val p=ImprintRaster.paddingFor(h)
             return (ceil(advance(text,style)*h).toInt().coerceAtLeast(1)+2*p) to (ceil(h).toInt()+2*p)
         }
         private fun fit(text:String,style:String,requested:Double,maxWidth:Double,maxHeight:Double,glow:Double,tone:ImprintTone,availableBytes:Long,rotated:Boolean):ImprintRaster? {
@@ -81,7 +81,7 @@ class ImprintPlan private constructor(
             if(!settings.enabled)return ImprintPlan(width,height,emptyList())
             val content=ImprintContent.from(metadata,settings);val stamps=mutableListOf<Stamp>();var omitted=0
             val tone=if(border?.appearance?.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)ImprintTone.DARK
-                else if(border?.stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms || border?.stock=="kodak_2302" || border?.independentSelection?.style==IndependentBorderTemplate.SIMPLE_135)ImprintTone.MONOCHROME else ImprintTone.WARM
+                else if(border?.stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms || border?.stock=="kodak_2302")ImprintTone.MONOCHROME else ImprintTone.WARM
             val legacyMedium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
             val medium=legacyMedium ?: border?.let{independentLowerRail(it)}
             val frame120=border?.mediumLayout
@@ -94,14 +94,20 @@ class ImprintPlan private constructor(
             val compact135=border?.independentLayout?.compact135==true
             val nativeWidth=when {medium!=null->medium.widthMm;frame120!=null->frame120.format.longitudinalMm+6.0;bw!=null->bw.width;border!=null->38.0;else->width.toDouble()}
             val nativeHeight=when {frame120!=null->61.0;bw!=null->bw.height;compact135->IndependentCompact135.HEIGHT_MM;border!=null->35.0;else->height.toDouble()}
-            fun add(r:ImprintRaster,bodyX:Double,bodyY:Double,reviewedGapCenter:Double?=null):Boolean {
+            fun add(r:ImprintRaster,bodyX:Double,bodyY:Double,reviewedGapCenter:Double?=null,lowerRailRows:Int?=null):Boolean {
                 val left=(bodyX*ppm-r.coreLeft).roundToInt();val top=(bodyY*ppm-r.coreTop).roundToInt()
                 val stamp=if(rotated){val rr=r.rotatedClockwise();Stamp(rr,((border?.frameOriginX ?: 0.0)+nativeHeight*ppm-top-r.height).roundToInt(),((border?.frameOriginY ?: 0.0)+left).roundToInt())}
                     else Stamp(r,((border?.frameOriginX ?: 0.0)+left).roundToInt(),((border?.frameOriginY ?: 0.0)+top).roundToInt())
                 // A new phase may land between output pixels. Round its absolute
                 // gap-axis position once, not local then absolute. Legacy snapshots
                 // retain the historical two-step arithmetic on both axes.
-                val aligned=if(reviewedGapCenter==null)stamp else {
+                val aligned=if(lowerRailRows!=null) {
+                    // The aperture and the strip origin round independently. Keep even
+                    // the last row of glow off the photo after that final rounding.
+                    if(r.height>lowerRailRows)return false
+                    if(rotated)stamp.copy(left=stamp.left.coerceIn(0,lowerRailRows-r.height))
+                    else stamp.copy(top=stamp.top.coerceIn(height-lowerRailRows,height-r.height))
+                } else if(reviewedGapCenter==null)stamp else {
                     val origin=if(rotated)border?.frameOriginY ?: 0.0 else border?.frameOriginX ?: 0.0
                     val coordinate=(origin+reviewedGapCenter*ppm-r.coreWidth/2.0-r.coreLeft).roundToInt()
                     if(rotated)stamp.copy(top=coordinate)else stamp.copy(left=coordinate)
@@ -171,31 +177,50 @@ class ImprintPlan private constructor(
                     fields.forEach{add(Piece(it.text,"pentax_mzs"))}
                 }
                 if(pieces.isNotEmpty()){
-                    val gaps=pieces.dropLast(1).map{if(it.date)2.0 else 1.8}
+                    val clearWidth=(medium.clearEndMm-medium.clearStartMm)*ppm
+                    val advances=pieces.map{advance(it.text,it.style)}
+                    val normalGaps=pieces.dropLast(1).map{if(it.date)2.0 else 1.8}
+                    // The short 645 double rail can run out of width even at the
+                    // minimum type size. Use tighter spacing only in that case.
+                    val minWidth=advances.sumOf{ceil(it)}+2*ImprintRaster.paddingFor(1.0)+1
+                    val gaps=if(legacyMedium==null && minWidth+normalGaps.sum()*ppm>clearWidth)
+                        normalGaps.map{min(it,max(it*.5,3.0/ppm))} else normalGaps
                     // Dates on the 120 edge share its fixed, fitted type size. Preserve the
                     // photo-date size preference, but never use it for film-edge lettering.
+                    // A 512x341 image in a rotated 6x17 frame has only five rows on the
+                    // rail. Even a one-pixel glyph used to demand seven. Limit only the
+                    // cross-film halo when the normal minimum mask cannot possibly fit.
+                    val railRows = border?.independentLayout?.let {
+                        if (rotated) it.aperture.left else height - it.aperture.bottomExclusive
+                    }
+                    val railPx = min(2.5 * ppm, railRows?.toDouble() ?: Double.POSITIVE_INFINITY)
+                    val maxPadY = when {
+                        legacyMedium != null || railPx >= 1 + 2 * ImprintRaster.paddingFor(1.0) -> Int.MAX_VALUE
+                        railPx >= 3 -> 1
+                        else -> 0
+                    }
                     var h=(.78*ppm).coerceIn(1.0,512.0)
                     var fittedHeight:Double?=null
                     repeat(64){
                         if(fittedHeight==null){
-                            val bodyWidth=pieces.sumOf{ceil(advance(it.text,it.style)*h)}+gaps.sum()*ppm
-                            val p=ceil(.25*h+2)
+                            val bodyWidth=advances.sumOf{ceil(it*h)}+gaps.sum()*ppm
+                            val p=ImprintRaster.paddingFor(h)
                             val bytes=pieces.map{dimensions(it.text,it.style,h).let{(w,hh)->w.toLong()*hh*3}}
                             val peak=stamps.sumOf{it.raster.residentBytes}+bytes.sum()+(if(rotated)bytes.maxOrNull() ?: 0L else 0L)
-                            val fits=bodyWidth+2*p+1<=(medium.clearEndMm-medium.clearStartMm)*ppm && ceil(h)+2*p<=2.5*ppm &&
+                            val fits=bodyWidth+2*p+1<=clearWidth && ceil(h)+2*min(p,maxPadY)<=railPx &&
                                 bytes.all{it<=ImprintRaster.MAX_MASK_BYTES} && peak<=MAX_WORKING_BYTES
                             if(fits)fittedHeight=h else h=(h*.90).coerceAtLeast(1.0)
                         }
                     }
                     val fh=fittedHeight
                     if(fh==null)omitted+=pieces.size else {
-                        val total=pieces.sumOf{ceil(advance(it.text,it.style)*fh)}+gaps.sum()*ppm
+                        val total=advances.sumOf{ceil(it*fh)}+gaps.sum()*ppm
                         var x=if(legacyMedium!=null)(nativeWidth-total/ppm)/2 else (medium.clearStartMm+medium.clearEndMm-total/ppm)/2
                         pieces.forEachIndexed { i,piece ->
                             // Create one raster at a time, so rotation cannot retain a second full set.
-                            val r=ImprintRaster.create(piece.text,piece.style,fh,if(piece.date)settings.glow else CAPTURE_DATA_GLOW,tone)
+                            val r=ImprintRaster.create(piece.text,piece.style,fh,if(piece.date)settings.glow else CAPTURE_DATA_GLOW,tone,maxPadY)
                             val y=(nativeHeight-.92-r.coreHeight/ppm).coerceIn(58.5+r.coreTop/ppm,61.0-(r.height-r.coreTop)/ppm)
-                            if(!add(r,x,y))omitted++
+                            if(!add(r,x,y,lowerRailRows=railRows))omitted++
                             x+=r.coreWidth/ppm+(gaps.getOrNull(i) ?: 0.0)
                         }
                     }

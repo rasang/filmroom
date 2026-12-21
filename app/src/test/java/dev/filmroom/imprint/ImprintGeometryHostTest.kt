@@ -83,6 +83,84 @@ class ImprintGeometryHostTest {
                 clearEdge(b,p,placement=="photo")
             }
     }
+    @Test fun simpleBorderUsesTheSameWarmDateAndExposureAsOtherIndependent135Templates() {
+        fun masks(style:IndependentBorderTemplate):List<List<Int>> {
+            val t=IndependentBorderSelection.Template(style)
+            val b=BorderSnapshot.independent(t,1200,800,1200,800,dev.filmroom.model.CompositionTransform())
+            val p=plan(b)
+            assertEquals(6,p.stamps.size)
+            return p.stamps.map { stamp ->
+                val row=IntArray(stamp.raster.width)
+                buildList {
+                    repeat(stamp.raster.height) { y ->
+                        stamp.raster.writeArgbRow(y,row)
+                        addAll(row.asList())
+                    }
+                }
+            }
+        }
+        val simple=masks(IndependentBorderTemplate.SIMPLE_135)
+        assertTrue("switching border art changed the imprint",simple==masks(IndependentBorderTemplate.BARCODE_135))
+        for (mask in simple) assertTrue("each stamp must contain amber ink",mask.any { pixel ->
+            pixel ushr 24 > 128 && ((pixel ushr 16) and 255) > (pixel and 255) + 30
+        })
+    }
+
+    @Test fun narrow617RailsKeepEdgeDatesAndExposureOffThePhotoInBothOrientations() {
+        val data = metadata()
+        for (style in IndependentBorderTemplate.entries.filter { it.isMedium }) {
+            for (portrait in listOf(false,true)) for (short in listOf(256, 288, 341, 384, 512)) {
+                val selection = IndependentBorderSelection.Template(style,portrait=portrait,mediumFormat=MediumFormat.MF617)
+                val state = dev.filmroom.model.EditorState(filmStock="kodak_portra_400").selectIndependentBorder(selection)
+                val b = BorderSnapshot.independent(checkNotNull(state.resolvedIndependentBorder),
+                    if(portrait) 512 else short, if(portrait) short else 512,
+                    if(portrait) 6000 else 4000, if(portrait) 4000 else 6000, state.crop.transform)
+                val frozen = BorderSnapshot.fromJson(b.json())
+                for (date in styles) for (exposure in listOf(false,true)) {
+                    val s = ImprintSettings(date,exposure=exposure,datePlacement="edge")
+                    val p = plan(b,s,data)
+                    val label = "$style $portrait $short $date exposure=$exposure"
+                    assertEquals(label, if(exposure) 6 else 1, p.stamps.size)
+                    assertEquals(label, 0, p.omittedFieldCount)
+                    bounded(p)
+                    val exported = plan(frozen,s,data)
+                    assertEquals(p.stamps.size,exported.stamps.size)
+                    for ((stamp,copy) in p.stamps.zip(exported.stamps)) {
+                        assertTrue(label, if(portrait) stamp.right<=b.left else stamp.top>=b.top+b.photoHeight)
+                        assertEquals(listOf(stamp.left,stamp.top,stamp.right,stamp.bottom),
+                            listOf(copy.left,copy.top,copy.right,copy.bottom))
+                        val live = IntArray(stamp.raster.width)
+                        val saved = IntArray(live.size)
+                        var ink = false
+                        repeat(stamp.raster.height) { y ->
+                            stamp.raster.writeArgbRow(y,live)
+                            copy.raster.writeArgbRow(y,saved)
+                            assertArrayEquals(live,saved)
+                            ink = ink || live.any { it ushr 24 != 0 }
+                        }
+                        assertTrue(label,ink)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun small645DoubleRailRetainsTheDateAndFiveSeparateFields() {
+        val t = IndependentBorderSelection.Template(IndependentBorderTemplate.DOUBLE_RAIL_120,
+            portrait=true,mediumFormat=MediumFormat.MF645,frame=8)
+        val b = BorderSnapshot.independent(t,384,256,6000,4000,dev.filmroom.model.CompositionTransform())
+        for (style in styles) {
+            val p = plan(b,ImprintSettings(style,exposure=true,datePlacement="edge"))
+            assertEquals(6,p.stamps.size)
+            assertEquals(0,p.omittedFieldCount)
+            bounded(p)
+            assertTrue(p.stamps.all { it.top>=b.top+b.photoHeight })
+            p.stamps.zipWithNext { a,c ->
+                assertTrue(a.left+a.raster.coreLeft+a.raster.coreWidth < c.left+c.raster.coreLeft)
+            }
+        }
+    }
+
     @Test fun extremeWholeMetadataValuesFitWithoutMutatingSource() {
         // Pairwise representative combinations avoid a huge repeated raster Cartesian product.
         val isos=listOf("6400","102400","4294967295")

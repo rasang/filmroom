@@ -99,25 +99,32 @@ class ImprintRaster private constructor(
                 }
             };src
         }}
-        fun create(text: String, style: String, heightPx: Double, glow: Double, tone:ImprintTone=ImprintTone.WARM): ImprintRaster {
+        internal fun paddingFor(heightPx: Double) = ceil(heightPx * .25 + 2).toInt()
+        fun create(text: String, style: String, heightPx: Double, glow: Double, tone:ImprintTone=ImprintTone.WARM): ImprintRaster =
+            create(text, style, heightPx, glow, tone, Int.MAX_VALUE)
+
+        internal fun create(text: String, style: String, heightPx: Double, glow: Double, tone:ImprintTone,
+                            maxVerticalPadding: Int): ImprintRaster {
             require(style in styles) {"Unknown imprint style: $style"}
             require(text.length in 1..48 && text.any{!it.isWhitespace()})
             require(heightPx.isFinite() && heightPx in 1.0..512.0)
             require(glow.isFinite() && glow in 0.0..1.0)
             val glyphs=text.map{ImprintGlyphs.glyph(it,style)}
             val scale=heightPx
-            val padding=ceil(scale*.25+2).toInt()
+            val padding=paddingFor(scale)
+            val padY=min(padding,maxVerticalPadding)
+            require(padY>=0)
             val coreWidth=ceil(glyphs.sumOf{it.advance}*scale).toInt().coerceAtLeast(1)
             val coreHeight=ceil(heightPx).toInt()
-            val width=coreWidth+padding*2;val height=coreHeight+padding*2
+            val width=coreWidth+padding*2;val height=coreHeight+padY*2
             val pixels=width.toLong()*height
             require(pixels*3<=MAX_MASK_BYTES) {"Imprint exceeds bounded stamp budget"}
             val core=ByteArray(pixels.toInt());val bloom=ByteArray(pixels.toInt());val halo=ByteArray(pixels.toInt())
             var cursor=padding.toDouble()
             glyphs.forEach { glyph ->
                 glyph.strokes.forEach { s ->
-                    val x1=cursor+s.x1*scale;val y1=padding+s.y1*scale
-                    val x2=cursor+s.x2*scale;val y2=padding+s.y2*scale
+                    val x1=cursor+s.x1*scale;val y1=padY+s.y1*scale
+                    val x2=cursor+s.x2*scale;val y2=padY+s.y2*scale
                     val radius=s.radius*scale
                     val reach=radius+scale*.19+1
                     val xStart=floor(min(x1,x2)-reach).toInt().coerceAtLeast(0)
@@ -150,7 +157,7 @@ class ImprintRaster private constructor(
                 }
                 cursor+=glyph.advance*scale
             }
-            return ImprintRaster(width,height,padding,padding,coreWidth,coreHeight,core,bloom,halo,tone)
+            return ImprintRaster(width,height,padding,padY,coreWidth,coreHeight,core,bloom,halo,tone)
         }
 
     }

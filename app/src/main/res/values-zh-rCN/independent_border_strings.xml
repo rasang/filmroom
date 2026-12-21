@@ -9,8 +9,8 @@
     <string name="independent_border_hide_model">隐藏胶卷印字</string>
     <string name="independent_border_portrait">竖向片边</string>
     <string name="independent_border_white_holes">白色齿孔</string>
-    <string name="independent_border_number_invalid">请输入 1 到 99。</string>
-    <string name="independent_border_mark_invalid">请使用字母、数字或常用英文标点。</string>
+    <string name="independent_border_number_invalid">帧号可填 1–99，留空恢复默认。</string>
+    <string name="independent_border_mark_invalid">请用英文、数字或半角符号，如 TRI-X 400。</string>
     <string name="independent_border_crop_edit_limit">目前只验证了 6×7 画幅的自定义印字。</string>
     <string name="independent_style_barcode">条码边</string>
     <string name="independent_style_color_lines">彩线边</string>

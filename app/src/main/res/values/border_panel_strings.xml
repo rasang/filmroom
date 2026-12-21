@@ -12,7 +12,7 @@
     <string name="border_panel_off">Off</string>
     <string name="border_panel_reset_mark">Use stock lettering</string>
     <string name="border_panel_show_mark">Show lettering</string>
-    <string name="border_panel_mark_help">Leave blank to follow the current film. Custom lettering stays when you switch film.</string>
+    <string name="border_panel_mark_help">Leave blank to follow the film. Custom text (up to 32 characters) stays when you switch films.</string>
     <string name="border_panel_original_frame">As on template</string>
     <string name="border_panel_frame_help">Enter 1–99. Neighboring numbers follow automatically.</string>
     <string name="border_panel_previous_frame">Previous frame</string>

@@ -12,7 +12,7 @@
     <string name="border_panel_off">关闭</string>
     <string name="border_panel_reset_mark">恢复原生</string>
     <string name="border_panel_show_mark">显示印字</string>
-    <string name="border_panel_mark_help">留空跟随当前胶卷，自定义后不跟着换卷。</string>
+    <string name="border_panel_mark_help">留空跟随胶卷。自定义印字最多 32 个字符，换卷后保留。</string>
     <string name="border_panel_original_frame">模板原样</string>
     <string name="border_panel_frame_help">直接输入 1–99，相邻帧号跟着变。</string>
     <string name="border_panel_previous_frame">上一格</string>

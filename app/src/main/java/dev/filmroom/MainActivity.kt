@@ -179,6 +179,8 @@ class MainActivity:ComponentActivity() {
             imprintDialogSource = model.state.value.photo?.cacheKey
             imprintDraftPreview = settings
             bindImprintPreview(model.state.value)
+        }, retainStrip = { view, row, key, selection ->
+            retainStrip(view, row, key, selection)
         })
     }
     private var expandedTools:AlertDialog?=null
@@ -1244,9 +1246,7 @@ class MainActivity:ComponentActivity() {
         target.addView(heading,LinearLayout.LayoutParams(-1,-2))
         if(p.filmBorder){
             buildFramedCompositionChoices(p,editable,editing,target)
-        }else if(p.activeIndependentBorder!=null){
-            target.addView(text(dev.filmroom.ui.IndependentBorderUi.title(this,checkNotNull(p.activeIndependentBorder).style),13f,muted))
-        }else{
+        }else if(p.activeIndependentBorder==null){
             val choices=listOf(
                 CropMode.ORIGINAL to dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4b1db520af46),CropMode.FREE to dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d1047eed5dd5),CropMode.SQUARE to "1:1",
                 CropMode.RATIO_3_2 to "3:2",CropMode.RATIO_2_3 to "2:3",CropMode.RATIO_4_3 to "4:3",
@@ -1282,7 +1282,10 @@ class MainActivity:ComponentActivity() {
                 onAngleChanged={angle,commit->photo.straighten(angle,commit)}
             }
             straightenDial=dial
-            wheelRow.addView(dial,LinearLayout.LayoutParams(0,-2,1f))
+            // An independent border already fixes the aspect ratio. Keep this row
+            // the same height as the adjacent film-format ruler in the tab layout.
+            val dialHeight=if(!landscapeEditor && p.activeIndependentBorder!=null) dp(48) else -2
+            wheelRow.addView(dial,LinearLayout.LayoutParams(0,dialHeight,1f))
             val reset=iconButton(getString(R.string.composition_straighten_reset),R.drawable.ic_reset){
                 if(dial.angle!=0.0)haptic(Haptic.DETENT)
                 photo.straighten(0.0,true)

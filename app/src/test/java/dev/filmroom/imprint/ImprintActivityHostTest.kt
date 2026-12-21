@@ -800,6 +800,112 @@ class ImprintActivityHostTest {
         }
     }
 
+    @Test fun compositionAndFilmFormatKeepTheSameViewportWithIndependentBorders() {
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            fun tap(tag: String) {
+                f.tagged(tag).performClick()
+                idleUi()
+                f.layout()
+            }
+            fun dimensions(): List<Int> {
+                f.layout()
+                val host = field(f.a,"toolHost") as View
+                val location = IntArray(2)
+                f.tagged("composition").getLocationInWindow(location)
+                return listOf(host.height, location[1], photo(f.a).height)
+            }
+            f.selectTool("independentBorder")
+            tap("border-master-switch")
+            f.settle()
+            for (medium in listOf(false,true)) {
+                if (medium) {
+                    tap("independentBorder")
+                    tap("border-format:120")
+                } else tap("border-template:02-line")
+                f.settle()
+                val template = checkNotNull(f.flow.value.parameters.activeIndependentBorder)
+                val description = dev.filmroom.ui.IndependentBorderUi.title(f.a,template.style)
+                tap("filmFormatMm")
+                f.settle()
+                val format = dimensions()
+                if (!medium) capture("format-panel", f.root)
+                tap("composition")
+                await("composition opened") { f.flow.value.compositionEditing }
+                val composition = dimensions()
+                if (!medium) capture("composition-panel", f.root)
+                assertEquals("host height, tab position and photo height for ${template.style}",format,composition)
+                assertFalse(all(f.root).filterIsInstance<TextView>().any { it.text.toString()==description })
+                assertTrue(f.tagged("composition-straighten-dial").height>=48)
+                assertTrue(f.tagged("crop-confirm").isShown && f.tagged("crop-cancel").isShown)
+                tap("filmFormatMm")
+                f.settle()
+                assertEquals(format,dimensions())
+                assertEquals(template,f.flow.value.parameters.activeIndependentBorder)
+            }
+        }
+    }
+
+    @Test fun pickingBorderStylesKeepsEachFormatsScrollPositionAndTheSelectedTileVisible() {
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.selectTool("independentBorder")
+            fun tap(tag:String) {
+                val v = f.tagged(tag)
+                assertTrue(tag, v.isEnabled)
+                v.performClick()
+                idleUi()
+                f.settle()
+                f.layout()
+            }
+            fun strip() = f.tagged("border-inline-template-strip") as android.widget.HorizontalScrollView
+            fun checkStyle(key:String, offset:Int? = null) {
+                val row = strip()
+                val tile = f.tagged("border-template:$key")
+                assertEquals(key, f.flow.value.parameters.activeIndependentBorder?.style?.assetKey)
+                assertEquals(key, f.flow.value.presentation?.independentSelection?.style?.assetKey)
+                assertTrue(key,tile.isSelected)
+                assertTrue("selected $key is offscreen at ${row.scrollX}", tile.left >= row.scrollX &&
+                    tile.right <= row.scrollX + row.width)
+                if(offset!=null) assertEquals("unexpected jump on $key",offset,row.scrollX)
+            }
+            fun pickLast(key:String):Int {
+                val row=strip()
+                row.scrollTo(row.getChildAt(0).width,0)
+                val offset=row.scrollX
+                assertTrue("exercise an offscreen style",offset>0)
+                tap("border-template:$key")
+                checkStyle(key,offset)
+                return offset
+            }
+            tap("border-master-switch")
+            val small=pickLast("06-plate")
+            tap("border-template:05-arrow")
+            checkStyle("05-arrow",small)
+            tap("border-format:120")
+            val medium=pickLast("10-mplate")
+            tap("border-size:MF617")
+            checkStyle("10-mplate",medium)
+            tap("border-orientation")
+            checkStyle("10-mplate",medium)
+            tap("border-format:135")
+            checkStyle("05-arrow",small)
+            tap("border-format:120")
+            checkStyle("10-mplate",medium)
+            tap("border-inline-tool:MARK")
+            tap("border-inline-tool:TEMPLATES")
+            checkStyle("10-mplate",medium)
+            tap("border-master-switch")
+            tap("border-master-switch")
+            checkStyle("10-mplate",medium)
+            f.vm.undo()
+            f.settle()
+            f.vm.redo()
+            f.settle()
+            f.layout()
+            checkStyle("10-mplate",medium)
+        }
+    }
+
     @Test fun independentFormatsRespectEdgeSupportAndCarryDateAndExposurePreferences() {
         dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->

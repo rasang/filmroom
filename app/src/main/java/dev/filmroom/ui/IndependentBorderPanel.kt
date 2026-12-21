@@ -47,6 +47,7 @@ internal class IndependentBorderPanel(
     private val update: (EditorState, Boolean, Boolean)->Unit,
     private val redraw: ()->Unit,
     private val preview: (ImprintSettings?) -> Unit = {},
+    private val retainStrip: (HorizontalScrollView, LinearLayout, String, String) -> Unit = { _, _, _, _ -> },
 ) {
     private enum class Section(val text: Int,val icon: Int) {
         TEMPLATES(R.string.border_panel_templates,R.drawable.ic_border),
@@ -153,7 +154,7 @@ internal class IndependentBorderPanel(
                     item.setCompoundDrawables(icon,null,null,null);item.compoundDrawablePadding=dp(4)
                     element(this,item)
                 }
-            }))
+            }, selectedTag="border-inline-tool:${section.name}"))
             if(section==Section.TEMPLATES){
                 addView(strip("border-inline-format-orientation",row().apply {
                     element(this,toggle(string(R.string.border_panel_tool),on,s.editable,"border-master-switch"){isOn->
@@ -180,14 +181,15 @@ internal class IndependentBorderPanel(
                     for(format in MediumFormat.entries)element(this,chip(
                         format.label,d.mediumFormat==format,enabled
                     ){mutate{it.copy(mediumFormat=format)}}.apply{tag="border-size:${format.name}"})
-                }))
+                }, selectedTag="border-size:${d.mediumFormat?.name}"))
                 addView(strip("border-inline-template-strip",row().apply{
                     for(style in IndependentBorderTemplate.entries.filter { it.isMedium==d.style.isMedium }){
                         element(this,templateTile(style,d.style==style,enabled){mutate{
                             it.copy(style=style,shortMark=it.shortMark?.takeIf{style.hasShortMark})
                         }},dp(if(style.isMedium)122 else 102))
                     }
-                }))
+                }, selectedTag="border-template:${d.style.assetKey}",
+                    positionKey=if(d.style.isMedium) "border-templates:120" else "border-templates:135"))
                 if(!d.style.isMedium) addView(strip("border-inline-template-toggles",row().apply {
                     element(this,toggle(string(R.string.independent_border_white_holes),d.whiteHoles,enabled,"border-white-holes"){checked->mutate{it.copy(whiteHoles=checked)}})
                     element(this,toggle(string(R.string.border_panel_exposure),s.parameters.imprint.exposure,enabled,"border-exposure"){checked->
@@ -490,9 +492,13 @@ internal class IndependentBorderPanel(
     private fun row()=LinearLayout(activity).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
     private fun column()=LinearLayout(activity).apply{orientation=LinearLayout.VERTICAL}
     private fun element(parent:LinearLayout,view:View,width:Int=-2)=parent.addView(view,LinearLayout.LayoutParams(width,-2).apply{marginEnd=dp(4)})
-    private fun strip(id:String,items:LinearLayout)=HorizontalScrollView(activity).apply{
-        tag=id;isHorizontalScrollBarEnabled=false
+    private fun strip(id:String,items:LinearLayout,selectedTag:String?=null,positionKey:String=id)=HorizontalScrollView(activity).apply{
+        isHorizontalScrollBarEnabled=false
         setPadding(0,0,0,dp(if(id=="border-inline-tools") 9 else 6))
         addView(items,ViewGroup.LayoutParams(-2,-2))
+        // The editor replaces the whole panel after a selection. Reuse its per-row
+        // scroll restoration and reveal the new selection only if it is clipped.
+        if (selectedTag != null) retainStrip(this,items,positionKey,selectedTag)
+        tag=id
     }
 }
