@@ -34,7 +34,7 @@ internal object SpektraLab135Definitions {
         Asset("fujifilm_sensia_100", "fixed135/fujifilm_sensia_100-ra-reference-v1.webp", "f6c5e962091546b9a78bd55f4d2e177bd09ebf5b85a712588491e90c445d1f41", 104926, false, 19.675),
         Asset("kodak_pro_image_100", "fixed135/kodak_pro_image_100-verified96-15-print-v1.webp", "a5a14c836898b1ef2c7d75aa1d3c7250acab151f8ab37d69391d6401a506267d", 90386, false, 19.0),
         Asset("kodak_pro_image_100", "fixed135/kodak_pro_image_100-verified96-15-direct-v1.webp", "2f42867062fdd9cc135b570d691b8bcf029900808a45da96cd5e165f630f723c", 92018, true, 19.0),
-        Asset("fujifilm_200", "fixed135/fujifilm_200-ishootfilm-positive-v1.webp", "ff5f8fced2406eaa6c43519614bfbe9d837499bfad7ccdcc13eb21ddeb521e22", 476058, false, 19.225),
+        Asset("fujifilm_200", "fixed135/fujifilm_200-ishootfilm-positive-v1.webp", "8ed2a52c5b7d5eb0a952c6762549db1937d50d5cbf869da802b994da1e2daf27", 477470, false, 19.225),
         Asset("fujifilm_provia_400f", "fixed135/fujifilm_provia_400f-rhpiii-reversal-v1.webp", "968ec897eff7a915441bf2da6230ff73c02a3b03df7a1a3f984ef8b757de0fc7", 105478, false, 18.7),
         Asset("kodak_elite_chrome_200", "fixed135/kodak_elite_chrome_200-ed200-physical-v1.webp", "4c3e6aa725b30df8e5002a4dd01cf467e2b2a3f595686cf341eff171686e6e78", 105586, false, 18.9),
         Asset("fujifilm_sensia_400", "fixed135/fujifilm_sensia_400-rh-reversal-v1.webp", "9aee4d76b377725ea02e7b0be7146503c04bd0f4b773983690ed297385c4fa30", 105424, false, 18.95),

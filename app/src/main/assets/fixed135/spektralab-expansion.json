@@ -428,18 +428,18 @@
     {
       "stock": "fujifilm_200",
       "path": "fixed135/fujifilm_200-ishootfilm-positive-v1.webp",
-      "sha256": "ff5f8fced2406eaa6c43519614bfbe9d837499bfad7ccdcc13eb21ddeb521e22",
-      "bytes": 476058,
+      "sha256": "8ed2a52c5b7d5eb0a952c6762549db1937d50d5cbf869da802b994da1e2daf27",
+      "bytes": 477470,
       "direct": false,
       "gapMm": 19.225,
       "references": [
         "https://ishootfilmmagazine.com/new-fuji-200-vs-kodak-gold-200/",
         "https://ishootfilmmagazine.com/wp-content/uploads/2023/04/newFuji200-1024x1024.jpg"
       ],
-      "evidence": "Photographer-authored modern Fujifilm 200 C-41 inverted 135 frame 25: FUJI 200, upper/lower 25 and lower 25A/arrow. Visual recreation from actual negative scan, uncalibrated grade. Barcode-like blocks are display only. Raw orange transmission route not verified.",
+      "evidence": "Photographer-authored modern Fujifilm 200 C-41 inverted 135 frame 25: FUJI 200, upper/lower 25 and lower 25A/arrow. Visual recreation from actual negative scan, uncalibrated grade. Arrow and adjacent barcode-like blocks retain the clear separation visible in the photo; blocks are display only. Raw orange transmission route not verified.",
       "versions": [
-        "spektra135-v1-fujifilm_200-positive-black-ff5f8fced240",
-        "spektra135-v1-fujifilm_200-positive-white-ff5f8fced240"
+        "spektra135-v1-fujifilm_200-positive-black-8ed2a52c5b7d",
+        "spektra135-v1-fujifilm_200-positive-white-8ed2a52c5b7d"
       ]
     },
     {

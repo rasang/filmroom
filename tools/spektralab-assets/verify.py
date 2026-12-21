@@ -31,6 +31,11 @@ alphas={}
 for row in borders['assets']:
     im=open_exact(ROOT/row['path'],row,(1520,1400))
     a=np.array(im.getchannel('A'))
+    if row['stock']=='fujifilm_200':
+        # The 25A arrow tip ends at x1286 and the nearest decorative bar starts at x1308.
+        rgb=np.asarray(im)[..., :3]
+        assert rgb[1388, 1285].max()>180 and rgb[1388, 1308].max()>180, row['path']
+        assert rgb[1355:1400, 1287:1308].max()<80, row['path']
     assert not a[220:1180,40:1480].any(),row['path']
     for y in (100,130,1270,1300):
         holes=np.flatnonzero(a[y]==0)
