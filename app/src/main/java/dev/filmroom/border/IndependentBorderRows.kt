@@ -41,7 +41,9 @@ internal object IndependentBorderRows {
             val inside = (x to y) in layout.aperture
             val p = layout.artworkPoint(x, y)
             val argb = if (medium) mediumAtlasArgb(layout, atlas, p)
-                       else atlas.argb(floor(p.first).toInt(), floor(p.second).toInt())
+                       else if (layout.compact135) {
+                           if (inside) 0 else IndependentCompact135.sample(layout.selection.style,p,atlas::argb)
+                       } else atlas.argb(floor(p.first).toInt(), floor(p.second).toInt())
             val a = (argb ushr 24) / 255f
             val at = 3 * x
             val frameAlpha = if (medium && inside) 0f else a

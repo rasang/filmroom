@@ -23,4 +23,7 @@
     <string name="border_panel_date_edge">下側の枠</string>
     <string name="border_panel_capture_date">撮影日</string>
     <string name="border_panel_invalid_date">有効な日付を YYYY-MM-DD 形式で入力してください。</string>
+    <string name="border_panel_restore_capture_date">撮影日に戻す</string>
+    <string name="border_panel_edit_mark">印字を編集</string>
+    <string name="border_panel_change_orientation">現在は%1$s。%2$sに切り替える</string>
 </resources>

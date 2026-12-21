@@ -209,7 +209,8 @@ internal object IndependentBorderArtwork {
             val d=checkNotNull(s.independentLayout)
             val xy=d.artworkPoint(floor(x).toInt().coerceIn(0,d.outputWidth-1),floor(y).toInt().coerceIn(0,d.outputHeight-1))
             val format=checkNotNull(s.independentSelection).mediumFormat
-            if(format==null)return get(floor(xy.first).toInt(),floor(xy.second).toInt())
+            if(format==null)return if(d.compact135) IndependentCompact135.sample(s.independentSelection.style,xy,::get)
+                else get(floor(xy.first).toInt(),floor(xy.second).toInt())
             val y0=xy.second
             if(y0>=2.5 && y0<58.5)return get(0,25)
             val x0=IndependentMediumRailPlan.sampleX(xy.first,format.longitudinalMm,w,
@@ -223,7 +224,7 @@ internal object IndependentBorderArtwork {
             x>=s.apertureLeft && x<s.apertureLeft+s.photoWidth && y>=s.apertureTop && y<s.apertureTop+s.photoHeight
         override fun photoCoverage(snapshot:BorderSnapshot,x:Double,y:Double):Double {
             if(!inside(snapshot,x,y))return 0.0
-            if(checkNotNull(snapshot.independentSelection).style.isMedium)return 1.0
+            if(checkNotNull(snapshot.independentSelection).style.isMedium || snapshot.independentLayout?.compact135 == true)return 1.0
             return 1-(p(snapshot,x,y) ushr 24)/255.0
         }
         override fun holeCoverage(snapshot:BorderSnapshot,x:Double,y:Double):Double =

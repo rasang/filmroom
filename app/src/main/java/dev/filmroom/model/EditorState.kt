@@ -210,7 +210,7 @@ data class EditorState(
                 else (if (filmStock == "fujifilm_superia_200") "${marks.short}   ${marks.model}"
                       else "${marks.model}   ${marks.short}").takeIf { it.length <= 32 } ?: marks.model
             }
-            raw.copy(
+            raw.withCurrentRenderGeometry().copy(
                 modelMark = raw.modelMark ?: autoModel.orEmpty(),
                 shortMark = if (raw.style.hasShortMark) raw.shortMark ?: native?.short ?: "" else null,
             )

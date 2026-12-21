@@ -47,14 +47,14 @@ class IndependentBorderSelectionTest {
         val bad = listOf(
             JSONObject(a.toString()).put("frame", 100),
             JSONObject(a.toString()).put("frame", 3.25),
-            JSONObject(a.toString()).put("artworkVersion", 2),
+            JSONObject(a.toString()).put("artworkVersion", 3),
             JSONObject(a.toString()).put("style", "kodak_portra_400"),
         )
         for (j in bad) assertTrue(runCatching { IndependentBorderSelection.fromJson(j) }.isFailure)
     }
 
     @Test fun artRotationAndApertureUseSameGeometry() {
-        val s = IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135)
+        val s = IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135, artworkVersion = 1)
         val landscape = IndependentBorderLayout.freeze(s, 1440, 960)
         assertEquals(1520, landscape.outputWidth)
         assertEquals(1400, landscape.outputHeight)

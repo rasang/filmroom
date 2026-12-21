@@ -23,6 +23,7 @@ class IndependentBorderLayout private constructor(
     private val referenceHeight: Double,
 ) {
     internal val pixelsPerMm get()=(if(selection.style.isMedium)1.0 else 40.0)/unitsPerPixel
+    internal val compact135 get() = selection.artworkVersion == IndependentCompact135.VERSION
     internal val frameOriginX get()=offsetX
     internal val frameOriginY get()=offsetY
 
@@ -63,8 +64,12 @@ class IndependentBorderLayout private constructor(
             require(sourceWidth in 1..MAX_DIMENSION && sourceHeight in 1..MAX_DIMENSION)
             require(sourceWidth.toLong() * sourceHeight <= MAX_AREA)
             val medium = s.mediumFormat
-            val ref = if (medium == null) Design(1520.0, 1400.0, 40.0, 220.0, 1440.0, 960.0, s.portrait)
-                      else Design(medium.longitudinalMm + 6, 61.0, 3.0, 2.5, medium.longitudinalMm,
+            val ref = if (medium == null) {
+                if (s.artworkVersion == IndependentCompact135.VERSION)
+                    Design(1440.0, IndependentCompact135.HEIGHT, 0.0, IndependentCompact135.RAIL,
+                        1440.0, 960.0, s.portrait)
+                else Design(1520.0, 1400.0, 40.0, 220.0, 1440.0, 960.0, s.portrait)
+            } else Design(medium.longitudinalMm + 6, 61.0, 3.0, 2.5, medium.longitudinalMm,
                           56.0, medium.geometry(s.portrait).rotated)
             val aw = if (ref.rotate) ref.apertureHeight else ref.apertureWidth
             val ah = if (ref.rotate) ref.apertureWidth else ref.apertureHeight

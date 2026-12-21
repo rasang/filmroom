@@ -91,8 +91,9 @@ class ImprintPlan private constructor(
             val unit=if(bw!=null)40.0 else 1.0
             val ppm=border?.pixelsPerMm ?: 1.0
             val rotated=border?.mediumLayout?.rotated ?: (border?.portrait ?: false)
+            val compact135=border?.independentLayout?.compact135==true
             val nativeWidth=when {medium!=null->medium.widthMm;frame120!=null->frame120.format.longitudinalMm+6.0;bw!=null->bw.width;border!=null->38.0;else->width.toDouble()}
-            val nativeHeight=when {frame120!=null->61.0;bw!=null->bw.height;border!=null->35.0;else->height.toDouble()}
+            val nativeHeight=when {frame120!=null->61.0;bw!=null->bw.height;compact135->IndependentCompact135.HEIGHT_MM;border!=null->35.0;else->height.toDouble()}
             fun add(r:ImprintRaster,bodyX:Double,bodyY:Double,reviewedGapCenter:Double?=null):Boolean {
                 val left=(bodyX*ppm-r.coreLeft).roundToInt();val top=(bodyY*ppm-r.coreTop).roundToInt()
                 val stamp=if(rotated){val rr=r.rotatedClockwise();Stamp(rr,((border?.frameOriginX ?: 0.0)+nativeHeight*ppm-top-r.height).roundToInt(),((border?.frameOriginY ?: 0.0)+left).roundToInt())}
@@ -110,8 +111,8 @@ class ImprintPlan private constructor(
                 stamps+=aligned;return true
             }
             if(settings.datePlacement=="photo" || medium==null)content.date?.let { text ->
-                val ax=when {frame120!=null->3.0;bw!=null->bw.left;border!=null->1.0;else->0.0}
-                val ay=when {frame120!=null->2.5;bw!=null->bw.top;border!=null->5.5;else->0.0}
+                val ax=when {frame120!=null->3.0;bw!=null->bw.left;compact135->0.0;border!=null->1.0;else->0.0}
+                val ay=when {frame120!=null->2.5;bw!=null->bw.top;compact135->IndependentCompact135.RAIL_MM;border!=null->5.5;else->0.0}
                 val aw=when {frame120!=null->frame120.format.longitudinalMm;bw!=null->bw.apertureWidth;border!=null->36.0;else->width.toDouble()}
                 val ah=when {frame120!=null->56.0;bw!=null->bw.apertureHeight;border!=null->24.0;else->height.toDouble()}
                 val mx=if(border!=null)1.4*unit else min(aw,ah)*.045
@@ -143,7 +144,7 @@ class ImprintPlan private constructor(
                         val sizes=fields.map{dimensions(it.text,"pentax_mzs",h)}
                         val bytes=sizes.map{(w,hh)->w.toLong()*hh*3}
                         val peak=stamps.sumOf{it.raster.residentBytes}+bytes.sum()+(if(rotated)bytes.maxOrNull() ?: 0L else 0L)
-                        if(sizes.all{(w,hh)->w<=2.35*unit*ppm && hh<=1.9*unit*ppm} &&
+                        if(sizes.all{(w,hh)->w<=2.35*unit*ppm*(if(compact135) IndependentCompact135.ALONG_SCALE else 1.0) && hh<=1.9*unit*ppm} &&
                             bytes.all{it<=ImprintRaster.MAX_MASK_BYTES} && peak<=MAX_WORKING_BYTES)commonHeight=h
                         else h=(h*.90).coerceAtLeast(1.0)
                     }
@@ -154,11 +155,13 @@ class ImprintPlan private constructor(
                     // gap empty rather than moving lettering onto a perforation.
                     val half=fields.size/2
                     val offset=if(fields.size%2==1) index-half else if(index<half) index-half else index-half+1
-                    val center=((templateGap ?: reviewed135?.centralGapMm ?: 19.0)+offset*(reviewed135?.pitchMm ?: 4.75))*unit
+                    val atlasCenter=((templateGap ?: reviewed135?.centralGapMm ?: 19.0)+offset*(reviewed135?.pitchMm ?: 4.75))*unit
+                    val center=if(compact135) atlasCenter*IndependentCompact135.ALONG_SCALE else atlasCenter
                     val r=ImprintRaster.create(field.text,"pentax_mzs",fh,CAPTURE_DATA_GLOW,tone)
                     val base=if(border.independentSelection?.style==IndependentBorderTemplate.COLOR_LINES_135)30.4 else if(border.stock in setOf("fujifilm_c200","fujifilm_xtra_400","fujifilm_pro_400h"))30.48 else 31.28
                     val x=center-r.coreWidth/ppm/2
-                    val y=nativeHeight-base*unit-r.coreHeight/ppm
+                    val baseline=if(compact135) IndependentCompact135.topRailMm(35.0-base) else nativeHeight-base*unit
+                    val y=baseline-r.coreHeight/ppm
                     if(!add(r,x,y,if(reviewed135!=null || templateGap!=null)center else null))omitted++
                 }
             }else if(medium!=null){

@@ -203,7 +203,7 @@ class FilmPickerOverlayHostTest {
         assertEquals(destination,f.carousel.scrollX)
     }
 
-    @Test fun pickingTheOnlyFilteredRollCentersItWithoutClipping(){
+    @Test fun pickingTheOnlyFilteredRollStaysAtStartWithoutBlankSlot(){
         val f=Fixture(shared=true)
         f.attach();f.picker.expand();f.settle()
         f.rows=f.rows.takeLast(1)
@@ -214,7 +214,32 @@ class FilmPickerOverlayHostTest {
         f.settle()
         assertEquals(id,f.chosen)
         assertEquals(1,f.strip.childCount)
-        assertEquals(f.carousel.width/2f,(picked.left+picked.right)/2f-f.carousel.scrollX,1f)
+        assertEquals(0,f.carousel.scrollX)
+        assertEquals(0,picked.left)
+        assertTrue(picked.right<=f.carousel.width)
+    }
+
+    @Test fun firstAndLastRollsReturnToNaturalStripEdgesWithoutArtificialSlots(){
+        for(first in listOf(true,false)){
+            val f=Fixture(shared=true)
+            assertEquals(0,f.strip.paddingLeft)
+            assertEquals(0,f.strip.paddingRight)
+            assertEquals(0,f.cards.values.first().left)
+            f.attach();f.picker.expand();f.settle()
+            val id=if(first)f.rows.first().id else f.rows.last().id
+            val picked=f.cards.getValue(id)
+            f.picker.pick(id,picked);f.settle()
+            assertEquals(id,f.chosen)
+            val limit=(f.strip.width-f.carousel.width).coerceAtLeast(0)
+            val expected=if(first)0 else limit
+            assertEquals(expected,f.picker.pickedCompactScroll)
+            assertEquals(expected,f.carousel.scrollX)
+            assertTrue(picked.left>=f.carousel.scrollX)
+            assertTrue(picked.right<=f.carousel.scrollX+f.carousel.width)
+            val trailingMargin=(picked.layoutParams as ViewGroup.MarginLayoutParams).marginEnd
+            assertEquals(if(first)0 else trailingMargin,
+                if(first)picked.left-f.carousel.scrollX else f.carousel.width-(picked.right-f.carousel.scrollX))
+        }
     }
 
     @Test fun filteringReusesTheSameRowAndCardsAndDoesNotApplyStock(){

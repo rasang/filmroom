@@ -23,4 +23,7 @@
     <string name="border_panel_date_edge">Lower edge</string>
     <string name="border_panel_capture_date">Capture date</string>
     <string name="border_panel_invalid_date">Enter a valid date as YYYY-MM-DD.</string>
+    <string name="border_panel_restore_capture_date">Use capture date</string>
+    <string name="border_panel_edit_mark">Edit film lettering</string>
+    <string name="border_panel_change_orientation">%1$s; switch to %2$s</string>
 </resources>

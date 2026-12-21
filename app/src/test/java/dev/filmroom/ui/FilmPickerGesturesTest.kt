@@ -44,20 +44,19 @@ class FilmPickerGesturesTest {
         assertEquals(0f,g.expandedDistance(51f,60f,true),.1f)
         assertFalse(g.dismiss())
     }
-    @Test fun selectionScrollCentersMiddleAndBoundaryCards() {
-        val v=360
-        val width=108
-        val pad=FilmPickerMotion.compactCenterInset(v,width)
+    @Test fun selectionCentersMiddleAndClampsToRealStripEdges() {
+        val viewport=360
+        val card=108
         val pitch=144
-        assertEquals(126,pad)
-        val content=pad*2+3*pitch
-        assertEquals(0,FilmPickerMotion.compactSelectionScroll(v,content,pad,width))
-        assertEquals(pitch,FilmPickerMotion.compactSelectionScroll(v,content,pad+pitch,width))
-        assertEquals(2*pitch,FilmPickerMotion.compactSelectionScroll(v,content,pad+2*pitch,width))
-        assertEquals(0,FilmPickerMotion.compactSelectionScroll(v,2*pad+width,pad,width))
-        val oddPad=FilmPickerMotion.compactCenterInset(360,107)
-        assertEquals(127,oddPad)
-        assertTrue(kotlin.math.abs(oddPad+107/2f-180f)<=.5f)
+        val content=5*pitch
+        assertEquals(0,FilmPickerMotion.compactSelectionScroll(viewport,content,0,card))
+        val middle=FilmPickerMotion.compactSelectionScroll(viewport,content,2*pitch,card)
+        assertEquals(viewport/2,2*pitch+card/2-middle)
+        assertEquals(content-viewport,FilmPickerMotion.compactSelectionScroll(viewport,content,4*pitch,card))
+        assertEquals(0,FilmPickerMotion.compactSelectionScroll(viewport,card,0,card))
+        assertEquals(0,FilmPickerMotion.compactSelectionScroll(viewport,2*pitch,pitch,card))
+        val odd=FilmPickerMotion.compactSelectionScroll(viewport,content,2*pitch,107)
+        assertTrue(kotlin.math.abs(2*pitch+107/2f-odd-viewport/2f)<=.5f)
     }
 
     @Test fun progressAndBlurStartAtZeroFollowTheFingerAndWeakenTowardTheTop() {

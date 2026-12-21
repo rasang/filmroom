@@ -9,10 +9,7 @@ internal object FilmPickerMotion {
     fun lerp(from: Float, to: Float, progress: Float): Float =
         from + (to - from) * progress
 
-    /** Symmetric room to center even the first, last, or only stock. */
-    fun compactCenterInset(viewport: Int, cardWidth: Int): Int =
-        ((viewport-cardWidth).coerceAtLeast(0)+1)/2
-
+    /** Center only within the real strip; the outer cards never create dead space. */
     fun compactSelectionScroll(viewport: Int, content: Int, left: Int, cardWidth: Int): Int =
         (left+(cardWidth-viewport)/2f).roundToInt().coerceIn(0,(content-viewport).coerceAtLeast(0))
 

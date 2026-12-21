@@ -23,4 +23,7 @@
     <string name="border_panel_date_edge">下边</string>
     <string name="border_panel_capture_date">拍摄日期</string>
     <string name="border_panel_invalid_date">请输入有效日期（年-月-日）。</string>
+    <string name="border_panel_restore_capture_date">恢复拍摄日期</string>
+    <string name="border_panel_edit_mark">编辑印字</string>
+    <string name="border_panel_change_orientation">当前%1$s，切换为%2$s</string>
 </resources>

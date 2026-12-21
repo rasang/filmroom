@@ -41,7 +41,10 @@ class IndependentBorderPanelHostTest {
                     assertNotEquals(before,view.isChecked)
                 }else assertTrue("$tag handled click",view.performClick())
             }
-            assertFalse((find("border-master-switch") as Switch).isChecked)
+            val master=find("border-master-switch") as Switch
+            assertFalse(master.isChecked)
+            assertTrue(master.trackDrawable.intrinsicWidth>master.thumbDrawable.intrinsicWidth)
+            assertTrue(master.trackDrawable.intrinsicHeight>master.thumbDrawable.intrinsicHeight)
             assertFalse(find("border-format:120").isEnabled)
             val first=root().all().filter { it.tag in setOf("border-master-switch","border-format:135","border-format:120") }.map{it.tag}.toList()
             assertEquals(listOf("border-master-switch","border-format:135","border-format:120"),first)
@@ -51,7 +54,11 @@ class IndependentBorderPanelHostTest {
             click("border-master-switch")
             assertTrue(now.parameters.activeIndependentBorder!!.whiteHoles)
             click("border-white-holes")
-            click("border-orientation:portrait")
+            assertEquals(1,root().all().count { it.tag=="border-orientation" })
+            val labelBefore=(find("border-orientation") as android.widget.Button).text
+            click("border-orientation")
+            assertTrue(now.parameters.activeIndependentBorder!!.portrait)
+            assertNotEquals(labelBefore,(find("border-orientation") as android.widget.Button).text)
             click("border-format:120")
             for(format in MediumFormat.entries){
                 click("border-size:${format.name}")
@@ -63,7 +70,7 @@ class IndependentBorderPanelHostTest {
             assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
             click("border-master-switch")
             assertNull(now.parameters.activeIndependentBorder)
-            assertFalse(find("border-orientation:portrait").isEnabled)
+            assertFalse(find("border-orientation").isEnabled)
             click("border-master-switch")
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
@@ -71,10 +78,10 @@ class IndependentBorderPanelHostTest {
             click("border-format:120")
             assertEquals(MediumFormat.MF617,now.parameters.activeIndependentBorder!!.mediumFormat)
             assertFalse(now.parameters.activeIndependentBorder!!.portrait)
-            click("border-orientation:portrait")
-            click("border-inline-tool:MARK");click("border-inline-value")
+            click("border-orientation")
+            click("border-inline-tool:MARK")
             (find("border-mark-input") as EditText).setText("USER 617")
-            click("border-inline-tool:FRAME");click("border-inline-value")
+            click("border-inline-tool:FRAME")
             (find("border-frame-input") as EditText).setText("37")
             click("border-inline-tool:TEMPLATES")
             val beforeDisable=now.parameters.activeIndependentBorder!!
@@ -87,6 +94,15 @@ class IndependentBorderPanelHostTest {
             assertTrue(find("border-size:MF617").isSelected)
             click("border-master-switch")
             assertEquals(beforeDisable,now.parameters.activeIndependentBorder)
+        }
+    }
+
+    @Test fun mediumThumbnailsShowBothRailsButMagnifyTheInk() {
+        for(style in IndependentBorderTemplate.entries.filter { it.isMedium }) {
+            val region=IndependentBorderPanel.detailBounds(style,720,50)
+            assertEquals(50,region.height())
+            assertTrue("crop should magnify lettering by at least 3x",region.width()<=240)
+            assertTrue(region.left>=0 && region.right<=720)
         }
     }
 
@@ -109,16 +125,37 @@ class IndependentBorderPanelHostTest {
                 }else assertTrue("$tag handled click",view.performClick())
             }
             click("border-master-switch")
-            click("border-inline-tool:MARK");click("border-inline-value")
-            (find("border-mark-input") as EditText).setText("USER 400")
+            click("border-inline-tool:MARK")
+            val markPanel=panel.create()
+            activity.setContentView(markPanel)
+            val markInput=markPanel.all().first { it.tag=="border-mark-input" } as EditText
+            markInput.clearFocus()
+            assertTrue(markPanel.all().first { it.tag=="border-edit-mark" }.performClick())
+            assertTrue(markInput.hasFocus())
+            val markError=markPanel.all().first { it.tag=="border-inline-error" }
+            markInput.setText("不支持")
+            markInput.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE)
+            assertEquals(View.VISIBLE,markError.visibility)
+            assertNull(markInput.error)
+            assertNull(now.parameters.activeIndependentBorder?.modelMark)
+            markInput.setText("USER 400")
+            assertEquals(View.GONE,markError.visibility)
             assertEquals("USER 400",now.parameters.activeIndependentBorder?.modelMark)
-            click("border-inline-tool:FRAME");click("border-inline-value")
+            click("border-inline-tool:FRAME")
             (find("border-frame-input") as EditText).setText("37")
             assertEquals(37,now.parameters.activeIndependentBorder?.frame)
-            click("border-inline-tool:DATE");click("border-inline-value")
-            (find("border-date-input") as EditText).setText("2026-12-21")
+            click("border-inline-tool:DATE")
+            assertFalse(panel.create().all().any { it.tag=="border-inline-value" })
+            val datePanel=panel.create()
+            val restore=datePanel.all().first { it.tag=="border-restore-capture-date" }
+            assertEquals(View.GONE,restore.visibility)
+            (datePanel.all().first { it.tag=="border-date-input" } as EditText).setText("2026-12-21")
             assertEquals("2026-12-21 00:00:00",now.parameters.imprint.manualDateTime)
             assertEquals("photo",now.parameters.imprint.datePlacement)
+            assertEquals(View.VISIBLE,restore.visibility)
+            assertTrue(restore.performClick())
+            assertNull(now.parameters.imprint.manualDateTime)
+            assertEquals(View.GONE,find("border-restore-capture-date").visibility)
         }
     }
 }

@@ -51,7 +51,7 @@ class FilmStockScrollView @JvmOverloads constructor(context:Context,private val 
             val density=resources.displayMetrics.density
             fun dp(n:Int)=(n*density).roundToInt()
             val gap=if(sharePickerCardSize)dp(4) else (margins?.marginStart ?: 0)+(margins?.marginEnd ?: 0)
-            // Centering space belongs to the scrolling contents, not to the card measurement.
+            // Compact cards share the full visible pitch without artificial edge insets.
             val viewport=if(sharePickerCardSize)available
                 else (available-cards.paddingLeft-cards.paddingRight).coerceAtLeast(1)
             val scale=resources.configuration.fontScale
@@ -65,11 +65,6 @@ class FilmStockScrollView @JvmOverloads constructor(context:Context,private val 
             if(sharePickerCardSize){
                 pickerCardWidth=sharedWidth
                 pickerSlotPitch=ideal+gap
-                val hasStock=(0 until cards.childCount).any{cards.getChildAt(it).tag!="film-filter-empty"}
-                val inset=if(hasStock)FilmPickerMotion.compactCenterInset(viewport,sharedWidth) else 0
-                cards.clipToPadding=false
-                if(cards.paddingLeft!=inset||cards.paddingRight!=inset)
-                    cards.setPadding(inset,cards.paddingTop,inset,cards.paddingBottom)
             }
             fun sizeArtwork(card:View,width:Int){
                 (card as? TextView)?.let { label ->
