@@ -46,18 +46,22 @@ internal class FilmPickerOverlay(
     private fun clamp(x:Float)=x.coerceIn(0f,1f)
     private fun mix(a:Float,b:Float,p:Float)=a+(b-a)*p
     private val ease=PathInterpolator(.22f,.69f,.20f,1f)
-    private val frozen=ImageView(context).apply{visibility=GONE;scaleType=ImageView.ScaleType.FIT_XY}
+    private val frozen=FilmPickerFallback(context)
     private val backdrop=FilmPickerBackdrop(editor,frozen)
-    private val scrim=View(context).apply{tag="film-stock-scrim";alpha=0f;setBackgroundColor(0x40171310)}
-    private val sheet=View(context).apply{
-        alpha=0f
+    private val scrim=View(context).apply{
+        tag="film-stock-scrim";alpha=0f;pivotY=0f
         background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0xff242220.toInt(),0xff191818.toInt()))
+            intArrayOf(0x00171310,0x38171310))
+    }
+    private val pickerSurface=0xff242220.toInt()
+    private val sheet=View(context).apply{
+        tag="film-stock-sheet";alpha=0f
+        setBackgroundColor(pickerSurface)
     }
     // Keep the sticky controls on their own solid surface, above the scrolling cards.
     private val headerSurface=View(context).apply{
         tag="film-stock-header"
-        setBackgroundColor(0xff242220.toInt())
+        setBackgroundColor(pickerSurface)
         alpha=0f
         importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO
     }
@@ -349,9 +353,12 @@ internal class FilmPickerOverlay(
         val rowY=mix(startRow.top,endRowY.toFloat(),p)
         val gridY=mix(startDeck.top,endDeckY.toFloat(),p)
         val panelY=mix(startRow.top,headerTop.toFloat(),p)
-        sheet.translationY=panelY;sheet.alpha=clamp(p/.20f)
+        // Fill the status-bar inset with the same surface, but leave controls inset.
+        val surfaceY=mix(startRow.top,0f,p)
+        sheet.translationY=surfaceY;sheet.alpha=clamp(p/.20f)
+        scrim.scaleY=clamp(surfaceY/height.coerceAtLeast(1))
         scrim.alpha=p
-        val headerY=panelY.roundToInt()
+        val headerY=surfaceY.roundToInt()
         val headerBottom=gridY.roundToInt().coerceAtLeast(headerY)
         if(headerSurface.top!=headerY||headerSurface.bottom!=headerBottom||headerSurface.width!=width)
             headerSurface.layout(0,headerY,width,headerBottom)
@@ -371,7 +378,7 @@ internal class FilmPickerOverlay(
             compact.toggle.setImageResource(if(expandedIcon)R.drawable.ic_film_picker_collapse else R.drawable.ic_film_picker_expand)
             compact.toggle.contentDescription=context.getString(if(expandedIcon)R.string.film_picker_close else R.string.film_picker_expand)
         }
-        backdrop.setProgress(p,dp(13).toFloat())
+        backdrop.setProgress(p,dp(24).toFloat(),surfaceY)
         grid.translationY=gridY-endDeckY;grid.alpha=1f
         empty.translationY=grid.translationY;empty.alpha=clamp((p-.32f)/.55f)
         val gridScroll=if(initialScrollPending)priorDeckScroll else grid.scrollY

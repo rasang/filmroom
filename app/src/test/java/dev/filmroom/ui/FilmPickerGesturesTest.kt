@@ -47,13 +47,24 @@ class FilmPickerGesturesTest {
     @Test fun progressAndBlurStartAtZeroFollowTheFingerAndWeakenTowardTheTop() {
         val points=(0..5).map{FilmPickerMotion.dragProgress(it*40f,200f)}
         assertEquals(listOf(0f,.2f,.4f,.6f,.8f,1f),points)
-        for(y in listOf(0f,.25f,.5f,1f)){
-            assertEquals(0f,FilmPickerMotion.blurAt(0f,y),0f)
-            assertEquals(.4f*FilmPickerMotion.blurAt(1f,y),FilmPickerMotion.blurAt(.4f,y),.0001f)
-            assertTrue(FilmPickerMotion.blurAt(.7f,y)>FilmPickerMotion.blurAt(.4f,y))
+        for (medium in listOf(false,true)) {
+            fun weight(p:Float,y:Float,edge:Float)=FilmPickerMotion.blurAt(p,y,edge,medium)
+            assertEquals(0f,weight(1f,180f,0f),0f) // Fully covered: no exposed editor.
+            assertEquals(0f,weight(.7f,0f,360f),0f) // Top genuinely stays sharp.
+            for (y in listOf(72f,180f,360f)) {
+                assertEquals(0f,weight(0f,y,360f),0f)
+                assertEquals(0f,weight(.0001f,y,360f),.0001f)
+                assertEquals(.4f*weight(1f,y,360f),weight(.4f,y,360f),.0001f)
+                assertTrue(weight(.7f,y,360f)>weight(.4f,y,360f))
+            }
+            assertTrue(weight(.5f,72f,360f)<weight(.5f,180f,360f))
+            assertTrue(weight(.5f,180f,360f)<weight(.5f,360f,360f))
+            assertEquals(.5f,weight(.5f,180f,180f),.0001f) // Strongest just above the moving edge.
+            assertEquals(weight(.5f,90f,180f),weight(.5f,180f,360f),.0001f)
+            val reversed = listOf(.15f,.60f,.15f).map { weight(it,140f,300f) }
+            assertTrue(reversed[1]>reversed[0])
+            assertEquals(reversed[0],reversed[2],0f)
         }
-        assertTrue(FilmPickerMotion.blurAt(.5f,0f)<FilmPickerMotion.blurAt(.5f,.5f))
-        assertTrue(FilmPickerMotion.blurAt(.5f,.5f)<FilmPickerMotion.blurAt(.5f,1f))
         val g=FilmPickerGestures(10f,44f)
         g.begin(25f,200f)
         assertEquals(0f,g.compactDistance(25f,190f),0f)

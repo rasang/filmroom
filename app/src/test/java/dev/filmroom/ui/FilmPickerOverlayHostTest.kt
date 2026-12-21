@@ -217,6 +217,34 @@ class FilmPickerOverlayHostTest {
         assertEquals(0,f.applies)
     }
 
+    @Test fun pickerSurfaceCoversStatusInsetWhileTitleStaysInset(){
+        val f=Fixture()
+        f.editor.setPadding(0,42,0,0)
+        f.layout()
+        f.attach()
+        val header=f.picker.findViewWithTag<View>("film-stock-header")
+        val sheet=f.picker.findViewWithTag<View>("film-stock-sheet")
+        val title=f.picker.findViewWithTag<View>("film-stock-title")
+        val scrim=f.picker.findViewWithTag<View>("film-stock-scrim")
+        f.picker.preview(120f);f.layout()
+        assertTrue(header.top>0)
+        assertEquals(header.top.toFloat(),f.picker.height*scrim.scaleY,1.01f)
+        val partial=header.top
+        f.picker.preview(200f);f.layout()
+        assertTrue(header.top<partial)
+        f.picker.preview(120f);f.layout()
+        assertEquals(partial,header.top)
+        f.picker.expand();f.settle()
+        assertEquals(0,header.top)
+        assertEquals(0f,sheet.y,0f)
+        assertEquals(
+            (header.background as android.graphics.drawable.ColorDrawable).color,
+            (sheet.background as android.graphics.drawable.ColorDrawable).color
+        )
+        assertEquals(42f,title.y,.01f)
+        assertEquals(0f,scrim.scaleY,0f)
+    }
+
     @Test fun verticalScrollHasAnIndependentExpandedViewport(){
         val f=Fixture()
         f.filters.scrollTo(111,0)
