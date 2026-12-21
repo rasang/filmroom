@@ -157,6 +157,22 @@ class MainActivity:ComponentActivity() {
     private var exportProgressText:TextView?=null
     private var exportDetailsText:TextView?=null
     private lateinit var toolHost:FrameLayout
+    private val independentBorderPanel by lazy {
+        dev.filmroom.ui.IndependentBorderPanel(this,{model.state.value},{next,commit,keepInput->
+            if(model.state.value.editable){
+                if(!keepInput){
+                    if(next!=model.state.value.parameters)photo.haptic()
+                    finishCompositionForParameterEdit()
+                    photo.finishCompositionGesture()
+                }
+                if(keepInput && (selected=="independentBorder" || landscapeEditor))builtParameters=next
+                model.parameters(next,commit)
+            }
+        },{
+            landscapeSections["independentBorder"]?.key=emptyList()
+            buildTools()
+        })
+    }
     private var expandedTools:AlertDialog?=null
     private var expandedToolId:String?=null
     private var exportAnimation:ProcessingAnimationView?=null
@@ -438,7 +454,7 @@ class MainActivity:ComponentActivity() {
         // A reusable film-tool action, never an image overlay or a parameter selection.
         compositionButton=toolButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08),R.drawable.ic_composition,false){
             val current=model.state.value
-            val ready=if(current.parameters.activeIndependentBorder!=null)current.presentation?.independentSelection==current.parameters.activeIndependentBorder
+            val ready=if(current.parameters.activeIndependentBorder!=null)current.presentation?.independentSelection==current.parameters.resolvedIndependentBorder
                 else if(current.parameters.filmBorder)current.presentation!=null && current.renderedParameters?.filmBorder==true && current.renderedParameters.filmBorderStage==current.parameters.filmBorderStage && current.presentation.mediumFormat==current.parameters.effectiveMediumFormat && current.presentation.mediumPortrait==current.parameters.effectiveMediumPortrait
                 else current.cropPresentation!=null && current.renderedParameters?.filmBorder==false
             if(current.editable && current.rendered!=null && ready && !current.compare && !current.compositionEditing){
@@ -766,14 +782,14 @@ class MainActivity:ComponentActivity() {
         val presentationChanged=s.renderedParameters?.let{it.filmBorder!=s.parameters.filmBorder || it.negativeWhiteHoles!=s.parameters.negativeWhiteHoles || it.composition!=s.parameters.composition || it.crop!=s.parameters.crop || it.mediumFormat!=s.parameters.mediumFormat || it.mediumPortrait!=s.parameters.mediumPortrait || it.independentBorder!=s.parameters.independentBorder}==true
         val compositionOnly=s.compositionSource!=null && scienceReady && (s.compositionEditing || presentationChanged)
         // Never enter a new presentation kind through the previous bitmap's gesture adapter.
-        val presentationReady=if(s.parameters.activeIndependentBorder!=null)s.presentation?.independentSelection==s.parameters.activeIndependentBorder
+        val presentationReady=if(s.parameters.activeIndependentBorder!=null)s.presentation?.independentSelection==s.parameters.resolvedIndependentBorder
             else if(s.parameters.filmBorder)s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait
             else s.cropPresentation!=null && s.renderedParameters?.filmBorder==false
         photo.bindDetail(s.photo,s.parameters,!(s.parameters.filmBorder && s.parameters.filmBorderStage==1) && s.parameters.activeIndependentBorder==null && model.localDetailEnabled && s.startupReady && s.busy==null && ((!s.updating && !s.previewRefining) || compositionOnly) && !s.exporting && s.rendered!=null && scienceReady,s.compare,presentedBorder=!s.compare && s.rendered!=null && (s.renderedParameters?.filmBorder==true || s.renderedParameters?.activeIndependentBorder!=null || s.cropPresentation!=null))
         if(sourceChanged){if(restoredSource==s.photo?.cacheKey&&restoredViewer!=null)photo.restoreViewerState(restoredViewer!!)else if(restoredSource==s.photo?.cacheKey&&restoredZoom!=null)photo.restoreTransform(restoredZoom!!)else photo.resetZoom();restoredZoom=null;restoredViewer=null}
         photo.preImagingCompositionPreview=!s.compare && s.renderedParameters?.preImagingBorder==true
         bindZoomFrame(s)
-        if((s.parameters.activeIndependentBorder!=null && s.presentation?.independentSelection==s.parameters.activeIndependentBorder) || (s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait) || (s.rendered==null && s.parameters.filmBorder))photo.bindComposition(if(s.compare)null else s.presentation,s.compositionSource,s.photo?.let{s.parameters.presentationTransform(it.originalWidth,it.originalHeight)} ?: s.parameters.composition,
+        if((s.parameters.activeIndependentBorder!=null && s.presentation?.independentSelection==s.parameters.resolvedIndependentBorder) || (s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait) || (s.rendered==null && s.parameters.filmBorder))photo.bindComposition(if(s.compare)null else s.presentation,s.compositionSource,s.photo?.let{s.parameters.presentationTransform(it.originalWidth,it.originalHeight)} ?: s.parameters.composition,
             s.compositionEditing && presentationReady && !s.compare,interactiveBorder=s.interactiveBorder){transform,commit->model.composition(transform,commit)}
         else photo.bindCrop(if(s.compare)null else s.cropPresentation,s.compositionSource,s.parameters.crop,
             s.compositionEditing && presentationReady && !s.compare){transform,commit->model.composition(transform,commit)}
@@ -835,6 +851,9 @@ class MainActivity:ComponentActivity() {
                     .setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.raw_restore_later_action)){_,_->recoveryDialog=null;model.postponeRestore()}.showReadable()
             }
         }else{recoveryDialog?.dismiss();recoveryDialog=null}
+        if(s.legacyBorderRetiredNotice && model.consumeLegacyBorderRetiredNotice()){
+            toast(getString(R.string.independent_border_legacy_retired_toast))
+        }
         val message=s.messageDisplay?.takeUnless{it==s.photo?.developmentWarning||s.recoveryFailed||s.restoreRetryAvailable}
         if(message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
         lastToastMessage=message;lastToastAttempt=s.messageAttempt
@@ -933,6 +952,7 @@ class MainActivity:ComponentActivity() {
     private fun extraControlsRaw():List<Control> = when(group){
         "film"->listOf(
             Control("filmStock",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c4d38d9c07cc),R.drawable.ic_film,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f86d5d545f8)),
+            Control("independentBorder",getString(R.string.border_panel_tool),R.drawable.ic_border,getString(R.string.independent_border_title)),
             Control("filmFormatMm",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9b7a0bf8b525),R.drawable.ic_tool_radius,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_13d6c864eb05),8f,120f,35f,{it.filmFormatMm},{p,v->p.copy(filmFormatMm=v)},exactValue=true),
             Control("filmDevelopmentTime",getString(R.string.bw_film_development),R.drawable.ic_tool_curve,getString(R.string.bw_development_help)),
             Control("autoExposure",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3c14663c1cfa),R.drawable.ic_tool_auto_exposure,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_eeb4cdfe3959),exactValue=true,parameterIds=setOf("autoExposure","metering")),
@@ -1063,7 +1083,7 @@ class MainActivity:ComponentActivity() {
         val strip=row();selector.addView(strip)
         for(control in choices){
             strip.addView(toolButton(control.label,control.icon,selected==control.id){if(selected!=control.id)haptic();finishCompositionForToolChange();selected=control.id;buildTools()}.apply{tag=control.id},LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(4)})
-            if(control.id=="filmStock"){
+            if(control.id=="independentBorder"){
                 (compositionButton.parent as? ViewGroup)?.removeView(compositionButton)
                 strip.addView(compositionButton,LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(4)})
             }
@@ -1092,7 +1112,7 @@ class MainActivity:ComponentActivity() {
         val controls=controls()+extraControls()
         for(control in controls){
             val id=control.id
-            val value=when(id){"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
+            val value=when(id){"independentBorder"->listOf(p.independentBorder,p.imprint);"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
             val key=listOf(value,p.filmStock,p.paperStock,p.outputRoute,s.editable,control.active(p),if(group=="print")p.outputRoute else null,
                 if(id=="outputRoute" || id=="scanWhiteCorrection" || id=="scanBlackCorrection")listOf(p.isReversalFilm,p.preferredOutputRoute,p.scannerCorrectionSupported,p.scanWhiteCorrection,p.scanBlackCorrection)else null,
                 if(id=="profileCorrections")(s.photo?.isRawSource==true)else null)
@@ -1109,7 +1129,7 @@ class MainActivity:ComponentActivity() {
                 }
                 section.key=key
             }
-            if(id=="filmStock"){
+            if(id=="independentBorder"){
                 val cropKey=listOf(s.compositionEditing,s.editable,p.frameStock,p.filmBorder,p.crop.mode,p.composition.targetAspect,p.effectiveMediumFormat,p.effectiveMediumPortrait)
                 val crop=landscapeSections.getOrPut("composition"){
                     ParameterSection(LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="parameter-section:composition";setPadding(0,dp(8),0,dp(12))},emptyList()).also{tools.addView(it.view,LinearLayout.LayoutParams(-1,-2))}
@@ -1168,6 +1188,7 @@ class MainActivity:ComponentActivity() {
         }
         when(control.id){
             "filmStock"->stockChoices(p,s,target)
+            "independentBorder"->target.addView(independentBorderPanel.create(),LinearLayout.LayoutParams(-1,-2))
             "paper"->{
                 paperChoices(p,s,target)
                 if(p.outputRoute=="print" && p.isMonochromePrint)
@@ -1329,12 +1350,14 @@ class MainActivity:ComponentActivity() {
     private fun mountTools(){
         if(landscapeEditor)return
         if(expandedTools?.isShowing==true){
+            // The preceding tool's large-text dialog must not capture this inline panel.
+            if(selected=="independentBorder"){expandedTools?.dismiss();return}
             if(expandedToolId!=selected)(tools.parent as? ScrollView)?.scrollTo(0,0)
             expandedToolId=selected
             return
         }
         (tools.parent as? ViewGroup)?.removeView(tools);toolHost.removeAllViews()
-        val largeText=resources.configuration.fontScale>1.35f && !model.state.value.compositionEditing
+        val largeText=resources.configuration.fontScale>1.35f && selected!="independentBorder" && !model.state.value.compositionEditing
         if(largeText){
             val label=if(model.state.value.compositionEditing)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08) else (controls()+extraControls()).firstOrNull{it.id==selected}?.label ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9634fb0832be)
             toolHost.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_06ea736a7066, label),R.drawable.ic_adjust){
@@ -1571,46 +1594,7 @@ class MainActivity:ComponentActivity() {
             drawSelector()
             val infoRow=row()
             val infoScroll=HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false;tag="border-options-scroll";addView(infoRow)}
-            if(dev.filmroom.border.BorderCatalog.PROTOTYPE_ENABLED){
-                val active=p.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template
-                infoRow.addView(button(active?.let{dev.filmroom.ui.IndependentBorderUi.title(this,it.style)}
-                    ?: getString(R.string.independent_border_title)){chooseIndependentBorder()}.apply{
-                    tag="independent-border-template";maxLines=1;enabled(this,s.editable)
-                },LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(8)})
-                if(active!=null)infoRow.addView(button(getString(R.string.independent_border_edit)){editIndependentBorder()}.apply{
-                    tag="independent-border-edit";maxLines=1;enabled(this,s.editable)
-                },LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(8)})
-            }
-            if(dev.filmroom.border.BorderCatalog.PROTOTYPE_ENABLED){
-                infoRow.addView(Switch(this).apply{
-                    text=getString(R.string.independent_border_legacy);contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_369143830b0b);tag="film-border-switch";maxLines=1;setHorizontallyScrolling(false);minHeight=dp(48);isChecked=p.filmBorder
-                    isEnabled=s.editable && p.independentBorder==null && (p.filmBorder || p.frameFormats.available)
-                    setOnCheckedChangeListener{_,checked->
-                        if(isEnabled && model.state.value.editable){
-                            if(checked!=model.state.value.parameters.filmBorder)haptic()
-                            finishCompositionForParameterEdit();photo.finishCompositionGesture()
-                            model.parameters(model.state.value.parameters.selectFilmBorder(checked))
-                        }
-                    }
-                },LinearLayout.LayoutParams(-2,-2))
-
-            }
-            if(dev.filmroom.border.BorderCatalog.PROTOTYPE_ENABLED){
-                infoRow.addView(Switch(this).apply{
-                    text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4b96acdd5e96);contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6d2683a65646);tag="negative-white-holes-switch"
-                    maxLines=1;setHorizontallyScrolling(false);minHeight=dp(48);isChecked=p.negativeWhiteHoles
-                    enabled(this,s.editable && p.filmBorder && p.negativeWhiteHolesSupported)
-                    setOnCheckedChangeListener{_,checked->
-                        val current=model.state.value
-                        if(isEnabled && current.editable && current.parameters.filmBorder && current.parameters.negativeWhiteHolesSupported){
-                            if(checked!=current.parameters.negativeWhiteHoles)haptic()
-                            finishCompositionForParameterEdit();photo.finishCompositionGesture()
-                            model.parameters(model.state.value.parameters.copy(negativeWhiteHoles=checked))
-                        }
-                    }
-                },LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(8)})
-            }
-            // Keep imprint settings next to the film-edge controls in every editor layout.
+            // Retain the general photo-imprint launcher beside the film description.
             infoRow.addView(button(dev.filmroom.imprint.ImprintText.SETTINGS.text(this),R.drawable.ic_time_date_settings){if(model.state.value.editable)haptic();showImprintDialog()}.apply{
                 tag="imprint-settings-button";background=shape(Color.TRANSPARENT)
                 maxLines=1;setHorizontallyScrolling(false);minimumHeight=dp(48)
@@ -1618,42 +1602,6 @@ class MainActivity:ComponentActivity() {
             },LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(8)})
             target.addView(infoScroll,LinearLayout.LayoutParams(-1,-2))
     }
-    private fun chooseIndependentBorder() {
-        if(!model.state.value.editable)return
-        val p=model.state.value.parameters
-        val selected=p.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template
-        val entries=dev.filmroom.border.IndependentBorderTemplate.entries
-        val labels=entries.map{dev.filmroom.ui.IndependentBorderUi.title(this,it)}
-        val all=listOf(getString(R.string.independent_border_off))+labels
-        android.app.AlertDialog.Builder(this)
-            .setTitle(R.string.independent_border_title)
-            .setSingleChoiceItems(all.toTypedArray(),if(selected==null)if(p.independentBorder==dev.filmroom.border.IndependentBorderSelection.Off)0 else -1 else entries.indexOf(selected.style)+1){dialog,index->
-                dialog.dismiss()
-                val next=if(index==0)dev.filmroom.border.IndependentBorderSelection.Off else {
-                    val style=entries[index-1]
-                    if(selected?.style==style)selected else dev.filmroom.border.IndependentBorderSelection.Template(
-                        style=style,portrait=selected?.portrait ?: p.crop.transform.targetAspect?.let{it<1.0} ?:
-                            (model.state.value.photo?.let{it.originalHeight>it.originalWidth} ?: false),
-                        whiteHoles=!style.isMedium && (selected?.whiteHoles ?: false))
-                }
-                finishCompositionForParameterEdit();photo.finishCompositionGesture()
-                model.parameters(model.state.value.parameters.selectIndependentBorder(next));photo.haptic()
-            }
-            .setNegativeButton(android.R.string.cancel,null).show()
-    }
-
-    private fun editIndependentBorder() {
-        val current=model.state.value.parameters.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template ?: return
-        if(!model.state.value.editable)return
-        dev.filmroom.ui.IndependentBorderUi.edit(this,current){edited->
-            val state=model.state.value
-            if(state.editable && state.parameters.independentBorder==current) {
-                finishCompositionForParameterEdit();photo.finishCompositionGesture()
-                model.parameters(model.state.value.parameters.selectIndependentBorder(edited));photo.haptic()
-            }
-        }
-    }
-
     private fun paperChoices(p:EditorState,s:EditorUiState,target:LinearLayout){
         val textPaint=android.text.TextPaint().apply{textSize=12f*resources.displayMetrics.scaledDensity}
         val longestLine=catalog.filter{it.kind=="paper"||it.kind=="cine_print"}
@@ -1961,7 +1909,7 @@ class MainActivity:ComponentActivity() {
         content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4a7b0d4654d7),16f).apply{setPadding(0,dp(16),0,dp(4))})
         val choices=RadioGroup(this)
         val largest=maxOf(p.originalWidth,p.originalHeight)
-        fun outputOption(w:Int,h:Int)=dev.filmroom.border.BorderExportPolicy.option(s.parameters.frameStock,w,h,s.parameters.filmBorder,canonicalWidth=p.originalWidth,canonicalHeight=p.originalHeight,composition=if(s.parameters.independentBorder is dev.filmroom.border.IndependentBorderSelection.Template)s.parameters.crop.transform else s.parameters.composition,negativeWhiteHoles=s.parameters.negativeWhiteHoles,outputRoute=s.parameters.outputRoute,mediumFormat=s.parameters.effectiveMediumFormat,mediumPortrait=s.parameters.effectiveMediumPortrait,independent=s.parameters.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template)
+        fun outputOption(w:Int,h:Int)=dev.filmroom.border.BorderExportPolicy.option(s.parameters.frameStock,w,h,s.parameters.filmBorder,canonicalWidth=p.originalWidth,canonicalHeight=p.originalHeight,composition=if(s.parameters.independentBorder is dev.filmroom.border.IndependentBorderSelection.Template)s.parameters.crop.transform else s.parameters.composition,negativeWhiteHoles=s.parameters.negativeWhiteHoles,outputRoute=s.parameters.outputRoute,mediumFormat=s.parameters.effectiveMediumFormat,mediumPortrait=s.parameters.effectiveMediumPortrait,independent=s.parameters.resolvedIndependentBorder)
         val standard=p.outputSize(2560)
         val standardOption=outputOption(standard.width,standard.height)
         val small=HapticRadioButton(this).apply{isEnabled=standardOption.available;id=View.generateViewId();text=(if(largest<=2560)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f60066ec4bbf)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6bea77acefb3))+" · ${standardOption.label}";minHeight=dp(48);setTextColor(ink);textSize=14f}

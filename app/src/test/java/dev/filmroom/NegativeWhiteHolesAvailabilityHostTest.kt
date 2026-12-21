@@ -78,12 +78,17 @@ class NegativeWhiteHolesAvailabilityHostTest {
             }
         }
     }
-    @Test fun bothLayoutsImmediatelyGrayEveryReversalAndRestoreNegativeChoice() {
+    @Test fun independentWhiteMatteIsStockAgnosticInBothLayouts(){
         val app=RuntimeEnvironment.getApplication();L10n.choose(app,"zh")
-        val stocks=FrameProfileCatalog.kinds.filterValues{it==FrameAppearanceContext.FilmKind.REVERSAL}.keys-FrameProfileCatalog.importedFilms+"kodak_portra_400"
+        val bar=dev.filmroom.border.IndependentBorderTemplate.BARCODE_135
+        val rail=dev.filmroom.border.IndependentBorderTemplate.SINGLE_RAIL_120
+        fun frame(style:dev.filmroom.border.IndependentBorderTemplate,white:Boolean)=
+            dev.filmroom.border.IndependentBorderSelection.Template(style,whiteHoles=white)
         try { for((w,h) in listOf(400 to 800,740 to 360)) {
             RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-${if(w>h)"land" else "port"}-mdpi")
-            resetAndroidViewModelFactoryForHostTest();app.getSharedPreferences("local-session",0).edit().clear().commit()
+            resetAndroidViewModelFactoryForHostTest()
+            app.getSharedPreferences("local-session",0).edit().clear().commit()
+            app.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
             Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
                 val a=controller.get();val vm=ViewModelProvider(a)[EditorViewModel::class.java]
                 val operation=EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}
@@ -93,46 +98,39 @@ class NegativeWhiteHolesAvailabilityHostTest {
                 }
                 assertTrue((operation.get(vm) as? Job)?.isCompleted!=false);vm.localDetailEnabled=false
                 @Suppress("UNCHECKED_CAST") val flow=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(vm) as MutableStateFlow<EditorUiState>
-                for((field,value) in listOf("group" to "film","selected" to "filmStock"))MainActivity::class.java.getDeclaredField(field).apply{isAccessible=true}.set(a,value)
+                MainActivity::class.java.getDeclaredField("selected").apply{isAccessible=true}.set(a,"independentBorder")
                 val tools=MainActivity::class.java.getDeclaredField("tools").apply{isAccessible=true}.get(a) as ViewGroup
                 val bitmap=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888)
                 val photo=PhotoSource(File(app.cacheDir,"holes-ui.png"),"fixture","image/png",96,64,1)
-                fun bind(p:EditorState,editable:Boolean=true):Switch {
+                fun bind(p:EditorState,editable:Boolean=true):Switch? {
                     val state=EditorUiState(photo=photo,original=bitmap,rendered=bitmap,parameters=p,renderedParameters=p,busy=if(editable)null else "busy")
                     flow.value=state
                     MainActivity::class.java.getDeclaredMethod("bind",EditorUiState::class.java).apply{isAccessible=true}.invoke(a,state)
-                    return all(tools).filterIsInstance<Switch>().single{it.tag=="negative-white-holes-switch"}
+                    return all(tools).filterIsInstance<Switch>().singleOrNull{it.tag=="border-white-holes"}
                 }
-                for(stock in stocks)for(route in if(FrameProfileCatalog.kind(stock)==FrameAppearanceContext.FilmKind.REVERSAL)listOf("direct")else listOf("print","direct"))
-                    for(border in listOf(false,true))for(white in listOf(false,true)) {
-                        val p=EditorState(filmStock=stock,outputRoute=route,filmBorder=border,negativeWhiteHoles=white)
-                        val toggle=bind(p);val expected=border && p.negativeWhiteHolesSupported
-                        assertEquals("$w/$stock/$route/$border",expected,toggle.isEnabled)
-                        assertEquals(if(expected)1f else .38f,toggle.alpha,0f)
-                        assertEquals(white,toggle.isChecked);assertEquals("负片白孔",toggle.text.toString())
-                        val node=toggle.createAccessibilityNodeInfo();assertEquals(expected,node.isEnabled);node.recycle()
-                        if(!expected){toggle.isChecked=!white;assertEquals(p,vm.state.value.parameters)}
-                        val restored=bind(p.copy(filmStock="kodak_portra_400",outputRoute=route,filmBorder=true))
-                        assertTrue(restored.isEnabled);assertEquals(white,restored.isChecked)
-                }
-                assertFalse(bind(EditorState(filmBorder=true),editable=false).isEnabled)
-                for(route in listOf("print","direct")) {
-                    val p=EditorState(filmStock="kodak_portra_400",outputRoute=route,filmBorder=true,negativeWhiteHoles=false)
-                    val active=bind(p)
-                    vm.renderPreview={b,_,_,_->b.copy(Bitmap.Config.ARGB_8888,false)}
-                    active.performClick()
-                    assertTrue("Enabled $route click updates preference",vm.state.value.parameters.negativeWhiteHoles)
-                    assertEquals(p.copy(negativeWhiteHoles=true),vm.state.value.parameters)
-                    vm.cancel()
-                }
-                for(stock in listOf("kodak_portra_400","kodak_ektachrome_100")) {
-                    bind(EditorState(filmStock=stock,outputRoute="direct",filmBorder=true,negativeWhiteHoles=true))
-                    val row=all(tools).single{it.tag=="border-options-scroll"}
-                    row.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(100,View.MeasureSpec.AT_MOST));row.layout(0,0,w,row.measuredHeight)
-                    val image=Bitmap.createBitmap(w,row.height,Bitmap.Config.ARGB_8888);row.draw(Canvas(image))
-                    val out=File("build/white-hole-availability-host-renders").apply{mkdirs()}
-                    File(out,"$stock-${w}x$h.png").outputStream().use{image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()
-                }
+                for(stock in listOf("kodak_portra_400","kodak_ektachrome_100","none"))
+                    for(white in listOf(false,true)){
+                        val p=EditorState(filmStock=stock,outputRoute="direct").selectIndependentBorder(frame(bar,white))
+                        val toggle=checkNotNull(bind(p))
+                        assertTrue("$w/$stock",toggle.isEnabled)
+                        assertEquals(white,toggle.isChecked)
+                        val node=toggle.createAccessibilityNodeInfo();assertTrue(node.isEnabled);node.recycle()
+                        val off=p.selectIndependentBorder(dev.filmroom.border.IndependentBorderSelection.Off)
+                        val disabled=checkNotNull(bind(off))
+                        assertFalse(disabled.isEnabled)
+                        assertEquals(.38f,disabled.alpha,0f)
+                        assertEquals(white,disabled.isChecked)
+                        disabled.isChecked=!white
+                        assertEquals(off,vm.state.value.parameters)
+                    }
+                val p=EditorState().selectIndependentBorder(frame(bar,false))
+                assertFalse(checkNotNull(bind(p,editable=false)).isEnabled)
+                assertNull("120 has no white hole setting",bind(p.selectIndependentBorder(frame(rail,false))))
+                val active=checkNotNull(bind(p))
+                vm.renderPreview={b,_,_,_->b.copy(Bitmap.Config.ARGB_8888,false)}
+                active.performClick()
+                assertTrue(vm.state.value.parameters.activeIndependentBorder!!.whiteHoles)
+                vm.cancel()
             }
         }}finally{RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")}
     }

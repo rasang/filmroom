@@ -1,0 +1,76 @@
+package dev.filmroom.export
+
+import dev.filmroom.border.BorderSnapshot
+import dev.filmroom.border.IndependentBorderSelection
+import dev.filmroom.border.IndependentBorderTemplate
+import dev.filmroom.border.MediumFormat
+import dev.filmroom.imprint.ImprintPlan
+import dev.filmroom.imprint.ImprintSettings
+import dev.filmroom.io.ExportFormat
+import dev.filmroom.io.PhotoMetadata
+import dev.filmroom.model.EditorState
+import org.junit.Assert.*
+import org.junit.Test
+
+class IndependentBorderAutoRenderTest {
+    private val square = IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135)
+    private fun selected(stock: String, frame: IndependentBorderSelection.Template = square) =
+        EditorState(filmStock=stock).selectIndependentBorder(frame)
+
+    @Test fun currentStockSuppliesAutomaticInkWhileTemplateAndManualInkStayPut() {
+        val before=selected("kodak_gold_200")
+        assertEquals("KODAK GB 200-7",before.resolvedIndependentBorder?.modelMark)
+        val after=before.selectFilm("fujifilm_superia_200","kodak_portra_endura","print",null)
+        assertEquals(square,after.activeIndependentBorder)
+        assertEquals("CA-6   S-200",after.resolvedIndependentBorder?.modelMark)
+        assertNull(after.activeIndependentBorder?.modelMark)
+        assertEquals("USER 400",selected("fujifilm_superia_200",square.copy(modelMark="USER 400")).resolvedIndependentBorder?.modelMark)
+        assertEquals("",selected("fujifilm_superia_200",square.copy(modelMark="")).resolvedIndependentBorder?.modelMark)
+        assertEquals("",selected("unverified_sample").resolvedIndependentBorder?.modelMark)
+    }
+
+    @Test fun frozenQueueKeepsResolvedInkWithoutRequiringCurrentCatalogAndRejectsDifferentManualInk() {
+        val raw=selected("kodak_gold_200")
+        val b=ExportGeometry.freeze(raw,1200,800,2400,1600).border!!
+        assertEquals("KODAK GB 200-7",b.independentSelection?.modelMark)
+        val switched=raw.selectFilm("fujifilm_superia_200","kodak_portra_endura","print",null)
+        assertEquals("CA-6   S-200",ExportGeometry.freeze(switched,1200,800,2400,1600).border?.independentSelection?.modelMark)
+        val reopened=BorderSnapshot.fromJson(b.json())
+        val thumbnail=BorderSnapshot.independent(requireNotNull(reopened.independentSelection),480,320,2400,1600,reopened.composition)
+        assertEquals("KODAK GB 200-7",reopened.independentSelection?.modelMark)
+        assertEquals(reopened.independentSelection,thumbnail.independentSelection)
+        val oldInk=requireNotNull(b.independentSelection).copy(modelMark="PREVIOUS 200")
+        val older=BorderSnapshot.independent(oldInk,1200,800,2400,1600,raw.crop.transform)
+        fun job(state:EditorState, frame:BorderSnapshot)=ExportJob(
+            ExportJobStore.newId(),1,state,1200,800,ExportFormat.JPEG,95,sourceWidth=2400,sourceHeight=1600,border=frame,
+        )
+        assertEquals("PREVIOUS 200",job(raw,older).border?.independentSelection?.modelMark)
+        assertTrue(runCatching{job(selected("kodak_gold_200",square.copy(modelMark="NEW 200")),older)}.isFailure)
+        assertTrue(runCatching{job(selected("kodak_gold_200",square.copy(portrait=true)),older)}.isFailure)
+    }
+
+    @Test fun every120SizeKeepsSameStockInkAndAFrozenEdgeDate() {
+        for (format in MediumFormat.entries) for(portrait in listOf(false,true)) {
+            val template=IndependentBorderSelection.Template(IndependentBorderTemplate.DOUBLE_RAIL_120,
+                portrait=portrait,mediumFormat=format,frame=8)
+            val raw=selected("kodak_gold_200",template)
+            val border=ExportGeometry.freeze(raw,2400,1600,2400,1600).border!!
+            assertEquals("KODAK 200",border.independentSelection?.modelMark)
+            assertEquals("",border.independentSelection?.shortMark)
+            assertTrue(format.toString(),ImprintPlan.edgeDateSupported(border))
+            val settings=ImprintSettings(dateEnabled=true,datePlacement="edge",manualDateTime="2026-12-21 20:07:00")
+            val plan=ImprintPlan.create(settings,PhotoMetadata.unavailable(),border.outputWidth,border.outputHeight,border)
+            assertEquals("$format / $portrait",1,plan.stamps.size)
+            assertEquals(0,plan.omittedFieldCount)
+        }
+    }
+
+    @Test fun legacySessionIsUnframedWithoutChangingModernSelectionOrLegacyArchiveJson() {
+        val legacy=EditorState(filmBorder=true,filmBorderStage=0)
+        assertFalse(legacy.forLiveSessionRestore().filmBorder)
+        assertTrue(EditorState.fromJson(legacy.json()).filmBorder)
+        assertEquals(square,selected("kodak_gold_200").forLiveSessionRestore().activeIndependentBorder)
+        assertTrue(square.whiteHoles)
+        assertFalse((IndependentBorderSelection.fromJson(square.copy(whiteHoles=false).json()) as IndependentBorderSelection.Template).whiteHoles)
+    }
+}

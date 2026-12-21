@@ -66,18 +66,11 @@ internal object IndependentBorderRows {
     ): Int {
         require(atlas.height == 50)
         val format = checkNotNull(layout.selection.mediumFormat)
-        val span = format.longitudinalMm + 6.0
         val across = point.second
         // The unprinted end rails share the same material as the bottom edge, not the image.
         if (across in 2.5..58.5) return atlas.argb(0, 25)
-        val atlasX = if (atlas.width == 720) {
-            require(format == MediumFormat.MF67)
-            floor(point.first / span * atlas.width).toInt()
-        } else {
-            require(atlas.width == 8200)
-            val centerMm = if (layout.selection.style == IndependentBorderTemplate.REVERSE_PLATE_120) 418.9 else 410.0
-            floor((centerMm - span / 2 + point.first) * 10).toInt()
-        }
+        val atlasX = IndependentMediumRailPlan.sampleX(point.first, format.longitudinalMm, atlas.width,
+            layout.selection.style == IndependentBorderTemplate.REVERSE_PLATE_120)
         val atlasY = if (across < 2.5) floor(across * 10).toInt().coerceIn(0, 24)
                      else (25 + floor((across - 58.5) * 10).toInt()).coerceIn(25, 49)
         return atlas.argb(atlasX, atlasY)

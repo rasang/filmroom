@@ -124,8 +124,10 @@ class PreImagingEditorHostTest {
             assertEquals(legacy.copy(filmBorderStage=1),state.value.parameters)
             assertEquals(state.value.parameters,state.value.renderedParameters)
             assertEquals(sourceFile.name,state.value.photo!!.cacheKey)
-            // Restore/render alone does not call saveSession; later user edits may save live1.
-            assertEquals(persisted,session.getString("parameters",null))
+            // Only the session that was reopened is migrated, so the notice won't repeat on next launch.
+            assertEquals(state.value.parameters,EditorState.fromJson(session.getString("parameters",null)!!))
+            assertTrue(restored.consumeLegacyBorderRetiredNotice())
+            assertFalse(restored.consumeLegacyBorderRetiredNotice())
             assertArrayEquals(presetBytes,presetFile.readBytes())
             assertEquals(legacy,presetStore.list().single{it.id==preset.id}.parameters())
             assertArrayEquals(queueBytes,manifest.readBytes())

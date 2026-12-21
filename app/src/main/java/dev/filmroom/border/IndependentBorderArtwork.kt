@@ -9,6 +9,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.Typeface
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.floor
 
@@ -32,24 +33,34 @@ internal object IndependentBorderArtwork {
         val cachedArt=cached?.takeIf{it.selection==selected}?.artwork
         if(cachedArt!=null){checkActive();return cachedArt}
         val fileStem=selected.style.assetKey
-        val longStrip=selected.style.isMedium && selected.mediumFormat!=MediumFormat.MF67
-        val expectedWidth=if(longStrip)8200 else if(selected.style.isMedium)720 else 1520
-        val expectedHeight=if(selected.style.isMedium)50 else 1400
-        val path="$fileStem-"+if(longStrip)"continuous.png" else "default.png"
+        val medium=selected.mediumFormat
+        val wideCrop=medium!=null && medium!=MediumFormat.MF67
         val edits=selected.frame!=null || selected.modelMark!=null || selected.shortMark!=null
+        // Keep the historical continuous assets for unedited snapshots. Explicit edits
+        // start from the verified stock-independent window and its matching removal layer.
+        val continuous=wideCrop && !edits
+        val adaptive=wideCrop && edits
+        val sourceWidth=if(continuous) IndependentMediumRailPlan.CONTINUOUS_WIDTH
+            else if(medium!=null) IndependentMediumRailPlan.WINDOW_WIDTH else 1520
+        val height=if(medium!=null) IndependentMediumRailPlan.HEIGHT else 1400
+        val width=if(adaptive) IndependentMediumRailPlan.cropWidth(checkNotNull(medium).longitudinalMm) else sourceWidth
+        val path="$fileStem-"+if(continuous)"continuous.png" else "default.png"
         checkActive()
-        val art=decode(path,assets,expectedWidth,expectedHeight)
+        val art=decode(path,assets,sourceWidth,height)
         try {
             val a = if(!edits) pixels(art) else {
-                require(!longStrip)
                 val dst=art.copy(Bitmap.Config.ARGB_8888,true)
                 try {
-                    drawEdits(selected,dst,assets,checkActive)
-                    pixels(dst)
+                    val slots=slotsFor(selected,assets)
+                    drawEdits(selected,dst,slots,assets,checkActive)
+                    if(adaptive) {
+                        val crop=fitMediumWindow(selected.style,dst,slots,width,checkActive)
+                        try { pixels(crop) } finally { crop.recycle() }
+                    } else pixels(dst)
                 } finally { dst.recycle() }
             }
             checkActive()
-            return Raster(s.assetVersion,expectedWidth,expectedHeight,a).also{cached=Entry(selected,it)}
+            return Raster(s.assetVersion,width,height,a).also{cached=Entry(selected,it)}
         } finally { art.recycle() }
     }
 
@@ -74,12 +85,56 @@ internal object IndependentBorderArtwork {
         return Rect(array.getInt(0),array.getInt(1),array.getInt(2),array.getInt(3))
     }
 
-    private fun drawEdits(selection:IndependentBorderSelection.Template,dst:Bitmap,assets:AssetManager,checkActive:()->Unit) {
+    private fun slotsFor(selection: IndependentBorderSelection.Template, assets: AssetManager): JSONArray {
         val root=assets.open(safe("manifest.json")).bufferedReader().use{JSONObject(it.readText())}
         val templates=root.getJSONArray("templates")
-        val t=(0 until templates.length()).map{templates.getJSONObject(it)}
-            .single{it.getString("key")==selection.style.assetKey}
-        val slots=t.getJSONArray("slots")
+        return (0 until templates.length()).map{templates.getJSONObject(it)}
+            .single{it.getString("key")==selection.style.assetKey}.getJSONArray("slots")
+    }
+
+    /**
+     * Fit only unprinted gaps. Copy the measured slots (including ink, clean panel,
+     * and slot padding) one-to-one. Never paste new glyphs over the continuous print.
+     */
+    private fun fitMediumWindow(
+        style: IndependentBorderTemplate, edited: Bitmap, slots: JSONArray,
+        width: Int, checkActive: () -> Unit,
+    ): Bitmap {
+        val half=IndependentMediumRailPlan.HALF_HEIGHT
+        val height=IndependentMediumRailPlan.HEIGHT
+        require(edited.width==IndependentMediumRailPlan.WINDOW_WIDTH && edited.height==height)
+        val output=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
+        try {
+            val canvas=Canvas(output)
+            val filter=Paint(Paint.FILTER_BITMAP_FLAG)
+            val source=Rect()
+            val target=Rect()
+            for(top in listOf(0,half)) {
+                val bottom=top+half
+                val spans=(0 until slots.length()).map{rect(slots.getJSONObject(it).getJSONArray("editBounds"))}
+                    .filter{it.top in top until bottom}.map{
+                        require(it.bottom<=bottom)
+                        IndependentMediumRailPlan.Span(it.left,it.right)
+                    }
+                if(top==half)check(spans.sortedBy{it.start}==IndependentMediumRailPlan.lowerSlots(style))
+                for(piece in IndependentMediumRailPlan.plan(width,spans)){
+                    checkActive()
+                    source.set(piece.source.start,top,piece.source.end,bottom)
+                    target.set(piece.left,top,piece.right,bottom)
+                    canvas.drawBitmap(edited,source,target,if(piece.fixed)null else filter)
+                }
+            }
+            return output
+        } catch(error: Throwable){
+            output.recycle()
+            throw error
+        }
+    }
+
+    private fun drawEdits(
+        selection: IndependentBorderSelection.Template, dst: Bitmap, slots: JSONArray,
+        assets: AssetManager, checkActive: () -> Unit,
+    ) {
         val base=decode(selection.style.assetKey+"-base.png",assets,dst.width,dst.height)
         val canvas=Canvas(dst)
         val brush=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{
@@ -155,13 +210,13 @@ internal object IndependentBorderArtwork {
             val xy=d.artworkPoint(floor(x).toInt().coerceIn(0,d.outputWidth-1),floor(y).toInt().coerceIn(0,d.outputHeight-1))
             val format=checkNotNull(s.independentSelection).mediumFormat
             if(format==null)return get(floor(xy.first).toInt(),floor(xy.second).toInt())
-            val span=format.longitudinalMm+6
             val y0=xy.second
             if(y0>=2.5 && y0<58.5)return get(0,25)
-            val x0=if(w==720)xy.first/span*w else (410.0+(if(s.independentSelection.style==IndependentBorderTemplate.REVERSE_PLATE_120)8.9 else 0.0)-span/2+xy.first)*10
+            val x0=IndependentMediumRailPlan.sampleX(xy.first,format.longitudinalMm,w,
+                s.independentSelection.style==IndependentBorderTemplate.REVERSE_PLATE_120)
             val ty=if(y0<2.5)floor(y0*10).toInt().coerceIn(0,24) else
                 (25+floor((y0-58.5)*10).toInt()).coerceIn(25,49)
-            return get(floor(x0).toInt(),ty)
+            return get(x0,ty)
         }
         private fun get(x:Int,y:Int)=pixels[y.coerceIn(0,h-1)*w+x.coerceIn(0,w-1)]
         private fun inside(s:BorderSnapshot,x:Double,y:Double)=

@@ -1,0 +1,26 @@
+<resources>
+    <string name="border_panel_tool">片边</string>
+    <string name="border_panel_templates">模板</string>
+    <string name="border_panel_mark">印字</string>
+    <string name="border_panel_frame">序号</string>
+    <string name="border_panel_date">日期</string>
+    <string name="border_panel_portrait">竖向</string>
+    <string name="border_panel_landscape">横向</string>
+    <string name="border_panel_exposure">拍摄参数</string>
+    <string name="border_panel_no_reference">无原生印字参考</string>
+    <string name="border_panel_hidden">已隐藏</string>
+    <string name="border_panel_off">关闭</string>
+    <string name="border_panel_reset_mark">恢复原生</string>
+    <string name="border_panel_show_mark">显示印字</string>
+    <string name="border_panel_mark_help">留空跟随当前胶卷，自定义后不跟着换卷。</string>
+    <string name="border_panel_original_frame">模板原样</string>
+    <string name="border_panel_frame_help">直接输入 1–99，相邻帧号跟着变。</string>
+    <string name="border_panel_previous_frame">上一格</string>
+    <string name="border_panel_next_frame">下一格</string>
+    <string name="border_panel_show_date">显示日期</string>
+    <string name="border_panel_hide_date">隐藏日期</string>
+    <string name="border_panel_date_photo">照片内</string>
+    <string name="border_panel_date_edge">下边</string>
+    <string name="border_panel_capture_date">拍摄日期</string>
+    <string name="border_panel_invalid_date">请输入有效日期（年-月-日）。</string>
+</resources>

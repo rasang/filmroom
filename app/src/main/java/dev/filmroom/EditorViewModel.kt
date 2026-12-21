@@ -32,6 +32,7 @@ data class EditorUiState(
     val imprintPlan:dev.filmroom.imprint.ImprintPlan?=null,
     val busy: String?=null, val busyUi:dev.filmroom.i18n.UiMessage?=null, val updating: Boolean=false, val previewRefining:Boolean=false, val message: String?=null, val messageUi:dev.filmroom.i18n.UiMessage?=null, val messageIsDiagnostic:Boolean=false,
     val messageAttempt:Long=0,
+    val legacyBorderRetiredNotice:Boolean=false,
     val engineUnavailable: String?=null, val compare: Boolean=false,
     val canUndo: Boolean=false, val canRedo: Boolean=false,
     val exporting:Boolean=false, val cancelling:Boolean=false, val exportSpaceNote:String?=null,
@@ -129,13 +130,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(key!=null) {
             val restoreLabel=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf)
             mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=restoreLabel)
-            val restoredParameters=runCatching { EditorState.fromJson(preferences.getString("parameters","{}")!!).forLiveSessionRestore() }.getOrDefault(EditorState())
+            val savedParameters=runCatching { EditorState.fromJson(preferences.getString("parameters","{}")!!) }.getOrDefault(EditorState())
+            val restoredParameters=savedParameters.forLiveSessionRestore()
+            val retiredLegacyBorder=savedParameters.filmBorder && !restoredParameters.filmBorder
             idlePrewarmer.begin(restoredParameters)
             try {
                 val p=repository.reopen(key,preferences.getString("name",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e))!!,ENGINE_EDGE,preferences.getString("rawSource",null),preferences.getString("originalUri",null),profileCorrections=restoredParameters.profileCorrections)
                 idlePrewarmer.end()
                 history=EditHistory(restoredParameters)
-                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null)
+                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
                 // A changed RAW development policy may have produced a new owned spool.
                 saveSession()
                 scheduleRender()
@@ -168,7 +171,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val previousParameters=mutable.value.parameters
         // A fresh photo with reset enabled also starts without a border. Toolbar preset restore
         // intentionally keeps its existing presentation policy; do not change processingPreset.
-        val importParameters=(if(EditorPreferences(getApplication()).resetOnImport)processingPreset(previousParameters).copy(filmBorder=false) else previousParameters).let{it.copy(imprint=it.imprint.forNewPhoto())}
+        val importParameters=(if(EditorPreferences(getApplication()).resetOnImport)processingPreset(previousParameters).copy(filmBorder=false) else previousParameters).forLiveSessionRestore().let{it.copy(imprint=it.imprint.forNewPhoto())}
             .copy(composition=CompositionTransform(),crop=CropSettings())
         operationJob=viewModelScope.launch {
             mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
@@ -327,11 +330,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     fun applySavedPreset(expectedPhotoKey:String,expectedParameters:EditorState,next:EditorState):Boolean {
         val current=mutable.value
         if(!current.editable || current.compositionEditing || current.photo?.cacheKey!=expectedPhotoKey || current.parameters!=expectedParameters)return false
-        // Preserve stored recipes verbatim, but reject impossible presentation before
-        // parameters() can update undo history or persist the active session.
-        if (!next.activeFrameSupported)
+        // Archives are read verbatim; drop the retired linked edge before applying old recipes.
+        val live=next.forLiveSessionRestore()
+        if (!live.activeFrameSupported)
             throw dev.filmroom.presets.SavedPresetStore.Failure(dev.filmroom.presets.SavedPresetStore.Problem.INCOMPATIBLE)
-        parameters(next,true)
+        parameters(live,true)
         return true
     }
     private fun processingPreset(parameters:EditorState):EditorState {
@@ -344,6 +347,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     fun reset() { val s=mutable.value;s.photo?.let{restorePreset(it.cacheKey,s.parameters)} }
 
     fun compare() { if(mutable.value.rendered!=null) mutable.value=mutable.value.copy(compare=!mutable.value.compare) }
+    fun consumeLegacyBorderRetiredNotice(): Boolean {
+        val current = mutable.value
+        if (!current.legacyBorderRetiredNotice) return false
+        mutable.value = current.copy(legacyBorderRetiredNotice = false)
+        return true
+    }
     fun clearMessage() { if(mutable.value.recoveryFailed)return; mutable.value=mutable.value.copy(messageUi=null,messageIsDiagnostic=false,message=null) }
     fun cancel() {
         idlePrewarmer.end()
@@ -550,9 +559,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         if(mutable.value.photo===activePhoto && previewScience(newest)==science)params=newest
                         val photo=checkNotNull(activePhoto)
                         val preImaging=params.filmBorder && params.filmBorderStage==1
+                        val independent = params.resolvedIndependentBorder
                         val border=if(preImaging)checkNotNull(if(existing!=null)processedBorder else presentationContext.border){"Missing pre-imaging presentation metadata"}
-                        else if(params.independentBorder is dev.filmroom.border.IndependentBorderSelection.Template)
-                            dev.filmroom.border.BorderSnapshot.independent(params.independentBorder as dev.filmroom.border.IndependentBorderSelection.Template,
+                        else if(independent!=null)
+                            dev.filmroom.border.BorderSnapshot.independent(independent,
                                 filmResult.width,filmResult.height,photo.originalWidth,photo.originalHeight,params.crop.transform)
                             .also{borderProvider.verifySnapshot(it)}
                         else if(params.filmBorder)borderProvider.snapshot(dev.filmroom.border.BorderCatalog.frameStock(params.filmStock,params.paperStock,params.outputRoute),filmResult.width,filmResult.height,

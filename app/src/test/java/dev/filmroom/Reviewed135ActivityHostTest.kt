@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Switch
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.engine.NativeMemorySnapshot
@@ -34,7 +33,7 @@ import java.time.Duration
 class Reviewed135ActivityHostTest {
     private fun all(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList())
     private fun await(done:()->Boolean){repeat(2000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(done())return;Thread.sleep(5)};error("reviewed 135 activity timeout")}
-    @Test fun fiveApprovedPrintFramesExpose135AndAll120ChoicesWithoutChangingScience(){
+    @Test fun archivedReviewedFramesRetain135AndAll120ChoicesWithoutChangingScience(){
         resetAndroidViewModelFactoryForHostTest()
         val app=RuntimeEnvironment.getApplication()
         dev.filmroom.i18n.L10n.choose(app,"en")
@@ -59,16 +58,17 @@ class Reviewed135ActivityHostTest {
                 val p=EditorState(filmStock=stock,paperStock=if(stock=="cinestill_800t")"kodak_2383" else "ilford_multigrade_iv_rc",outputRoute=route,filmFormatMm=60f)
                 flow.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"reviewed-135-$stock"),"fixture.jpg","image/jpeg",6000,4000,0),original=original,
                     rendered=original.copy(Bitmap.Config.ARGB_8888,false),parameters=p,renderedParameters=p)
-                await{all(root).any{it.tag=="film-border-switch"}};layout()
-                val toggle=tagged("film-border-switch") as Switch
-                assertTrue("$stock must expose its independently approved 135",toggle.isEnabled)
-                assertFalse(toggle.isChecked);toggle.performClick()
+                await{all(root).any{it.tag=="independentBorder"}};layout()
+                // Exercise this historical geometry through the old recipe boundary, not an editor switch.
+                val archived=p.selectFilmBorder(true)
+                assertTrue(archived.filmBorder)
+                vm.parameters(archived)
                 await{flow.value.canExport && flow.value.presentation?.stock==stock}
                 assertTrue(flow.value.parameters.filmBorder)
                 assertNull(flow.value.parameters.effectiveMediumFormat)
                 assertNull(flow.value.presentation!!.mediumFormat)
                 assertTrue(dev.filmroom.border.Reviewed135Definitions.matches(stock,flow.value.presentation!!.assetVersion))
-                assertTrue((tagged("negative-white-holes-switch") as Switch).isEnabled)
+                assertTrue(flow.value.parameters.negativeWhiteHolesSupported)
                 assertEquals(p.json(includePresentation=false),flow.value.parameters.json(includePresentation=false))
                 tagged("composition").performClick()
                 await{flow.value.compositionEditing && all(root).any{it.tag=="composition-format:135"}};layout()
@@ -81,10 +81,10 @@ class Reviewed135ActivityHostTest {
                 }
                 tagged("crop-confirm").performClick();await{flow.value.canExport}
                 assertEquals(MediumFormat.MF617,flow.value.parameters.effectiveMediumFormat)
-                assertFalse((tagged("negative-white-holes-switch") as Switch).isEnabled)
+                assertFalse(flow.value.parameters.negativeWhiteHolesSupported)
                 // Repeated toggles retain the explicitly selected 120 format and original science.
-                (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport && !flow.value.parameters.filmBorder}
-                (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport && flow.value.parameters.filmBorder}
+                vm.parameters(flow.value.parameters.selectFilmBorder(false));await{flow.value.canExport && !flow.value.parameters.filmBorder}
+                vm.parameters(flow.value.parameters.selectFilmBorder(true));await{flow.value.canExport && flow.value.parameters.filmBorder}
                 assertEquals(MediumFormat.MF617,flow.value.presentation!!.mediumFormat)
                 tagged("composition").performClick()
                 await{flow.value.compositionEditing && all(root).any{it.tag=="composition-format:135"}};layout()

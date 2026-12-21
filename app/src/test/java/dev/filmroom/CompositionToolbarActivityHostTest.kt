@@ -283,7 +283,7 @@ class CompositionToolbarActivityHostTest {
             (field(a,"undo") as Button).performClick();await{state.value.canExport}
             assertEquals(before,state.value.parameters)
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            all(tools).filterIsInstance<Switch>().single{it.tag=="film-border-switch"}.performClick();await{state.value.canExport}
+            vm.parameters(state.value.parameters.selectFilmBorder(true));await{state.value.canExport}
             assertTrue(state.value.parameters.preImagingBorder)
             assertTrue((field(a,"photo") as PhotoView).preImagingCompositionPreview)
             assertNull(state.value.interactiveBorder)
@@ -488,12 +488,12 @@ class CompositionToolbarActivityHostTest {
         }}finally{RuntimeEnvironment.setFontScale(1f);RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi");dev.filmroom.i18n.L10n.choose(app,"zh")}
     }
 
-    @Test fun borderOptionsRetainWhitePreferenceAndNeverWrapAtNarrowLargeText(){
+    @Test fun independentBorderPanelStaysInlineAndItsFormatStripScrollsAtNarrowLargeText(){
         val app=RuntimeEnvironment.getApplication()
         RuntimeEnvironment.setQualifiers("w320dp-h640dp-port-mdpi");RuntimeEnvironment.setFontScale(2f)
         app.getSharedPreferences("local-session",0).edit().clear().commit()
         val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
-        try{
+        try {
             val a=controller.get();val vm=model(a);val mutable=state(vm)
             val operation=EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}
             await{(operation.get(vm) as? Job)?.isCompleted==true}
@@ -501,83 +501,30 @@ class CompositionToolbarActivityHostTest {
             val source=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888)
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             val tools=field(a,"tools") as ViewGroup
-            fun bind(p:EditorState){
-                mutable.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"holes-controls"),"fixture","image/jpeg",96,64,0),original=source,rendered=source,parameters=p,renderedParameters=p)
-                await{all(tools).filterIsInstance<Switch>().any{it.tag=="negative-white-holes-switch" && it.isChecked==p.negativeWhiteHoles && it.isEnabled==(p.filmBorder && p.negativeWhiteHolesSupported)}}
-                if(!tools.isShown){
-                    all(root).filterIsInstance<Button>().single{it.text.toString().startsWith("调整") && it.text.toString()!="调整"}.performClick();idle()
-                }
-                val dialogRoot=checkNotNull(ShadowAlertDialog.getLatestAlertDialog()).window!!.decorView
-                repeat(2){dialogRoot.measure(View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(640,View.MeasureSpec.EXACTLY));dialogRoot.layout(0,0,320,640)}
-                repeat(2){root.measure(View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(640,View.MeasureSpec.EXACTLY));root.layout(0,0,320,640)}
-            }
-            for(stock in listOf("kodak_portra_400","kodak_ektachrome_100"))for(white in listOf(true,false))for(border in listOf(false,true)){
-                bind(EditorState(filmStock=stock,filmBorder=border,negativeWhiteHoles=white))
-                val controls=all(tools).filterIsInstance<Switch>().filter{it.tag in listOf("film-border-switch","negative-white-holes-switch")}
-                assertEquals(2,controls.size)
-                assertEquals(listOf("边框水印","负片白孔"),controls.map{it.text.toString()})
-                controls.forEach{assertEquals(1,it.lineCount);assertTrue(it.height>=48)}
-                val strip=all(tools).filterIsInstance<android.widget.HorizontalScrollView>().single{it.tag=="border-options-scroll"}
-                assertFalse(strip.isHorizontalScrollBarEnabled)
-                assertTrue("Overflow scrolls instead of squeezing labels",strip.getChildAt(0).width>strip.width)
-                assertTrue(controls[0].right<=controls[1].left)
-                val dateControl=all(tools).filterIsInstance<Button>().single{it.tag=="imprint-settings-button"}
-                assertTrue("Date control follows white-hole control",controls[1].right<=dateControl.left)
-                assertEquals(1,dateControl.lineCount);assertTrue(dateControl.height>=48)
-                val row=strip.getChildAt(0)
-                val maximum=(row.width-strip.width).coerceAtLeast(0)
-                assertTrue(maximum>0)
-                // White holes are now the middle item, not the end of the row. Every
-                // complete touch target must be reachable at the 320dp/2x-font setting.
-                val rowControls=listOf<View>(controls[0],controls[1],dateControl)
-                for(control in rowControls){
-                    assertTrue("${control.tag} fits one viewport",control.width<=strip.width)
-                    val position=(control.right-strip.width).coerceIn(0,maximum)
-                    strip.scrollTo(position,0)
-                    assertEquals("Actual scroll position for ${control.tag}",position,strip.scrollX)
-                    assertTrue("${control.tag} is fully reachable",control.left>=strip.scrollX && control.right<=strip.scrollX+strip.width)
-                }
-                strip.scrollTo(0,0)
-                assertTrue("First control is visible at start",controls[0].left>=strip.scrollX && controls[0].right<=strip.scrollX+strip.width)
-                strip.scrollTo(maximum,0)
-                assertTrue("Last control is visible at end",dateControl.left>=strip.scrollX && dateControl.right<=strip.scrollX+strip.width)
-                System.getenv("FILMROOM_HOLES_UI_QA_DIR")?.let{path->
-                    val directory=File(path).canonicalFile
-                    require(!directory.toPath().startsWith(File(System.getProperty("user.dir")).canonicalFile.toPath()))
-                    directory.mkdirs()
-                    val prefix="${stock}-border${border}-white${white}"
-                    fun save(name:String,w:Int,h:Int,draw:(Canvas)->Unit){
-                        val image=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
-                        try{draw(Canvas(image));File(directory,"$prefix-$name.png").outputStream().use{check(image.compress(Bitmap.CompressFormat.PNG,100,it))}}
-                        finally{image.recycle()}
-                    }
-                    // Full actual Android row, not reconstructed text or mock switches.
-                    save("full-row",row.width,row.height){row.draw(it)}
-                    for(end in listOf(false,true)){
-                        val expected=if(end)maximum else 0
-                        strip.scrollTo(expected,0)
-                        assertEquals("Actual scroll position",expected,strip.scrollX)
-                        // Explicit viewport translation avoids Robolectric's direct ScrollView.draw
-                        // snapshot path omitting its child display-list scroll transform.
-                        save(if(end)"end" else "start",strip.width,strip.height){canvas->
-                            canvas.clipRect(0,0,strip.width,strip.height)
-                            canvas.translate((row.left-strip.scrollX).toFloat(),(row.top-strip.scrollY).toFloat())
-                            row.draw(canvas)
-                        }
-                        if(end)assertTrue("Date control is inside end viewport",dateControl.right<=strip.scrollX+strip.width && dateControl.left>=strip.scrollX)
-                    }
-                    strip.scrollTo((controls[1].right-strip.width).coerceIn(0,maximum),0)
-                    save("white-control",strip.width,strip.height){canvas->
-                        canvas.clipRect(0,0,strip.width,strip.height)
-                        canvas.translate((row.left-strip.scrollX).toFloat(),(row.top-strip.scrollY).toFloat())
-                        row.draw(canvas)
-                    }
-                    assertTrue("White-hole control is inside its viewport",controls[1].left>=strip.scrollX && controls[1].right<=strip.scrollX+strip.width)
-                    strip.scrollTo(maximum,0)
-                    File(directory,"$prefix-layout.txt").writeText("Actual Activity row in large-font dialog; native Android Canvas. row=${row.width}x${row.height}; viewport=${strip.width}x${strip.height}; maxScroll=$maximum; endScroll=${strip.scrollX}; whiteControl=${controls[1].left}..${controls[1].right}. Full-row is unscrolled; start/end explicitly apply real viewport translation. Host render, not device screenshot.\n")
-                }
-            }
-        }finally{controller.pause().stop().destroy();RuntimeEnvironment.setFontScale(1f);RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")}
+            MainActivity::class.java.getDeclaredField("selected").apply{isAccessible=true}.set(a,"independentBorder")
+            val template=dev.filmroom.border.IndependentBorderSelection.Template(
+                dev.filmroom.border.IndependentBorderTemplate.BARCODE_135,whiteHoles=false)
+            val p=EditorState().selectIndependentBorder(template)
+            mutable.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"holes-controls"),"fixture","image/jpeg",96,64,0),original=source,rendered=source,parameters=p,renderedParameters=p)
+            await{all(tools).any{it.tag=="independent-border-panel"}}
+            repeat(2){root.measure(View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(640,View.MeasureSpec.EXACTLY));root.layout(0,0,320,640)}
+            assertTrue(tools.isShown)
+            assertNull("Large font does not replace inline editing with a dialog",field(a,"expandedTools"))
+            assertFalse((all(tools).single{it.tag=="border-white-holes"} as Switch).isChecked)
+            val strip=all(tools).filterIsInstance<android.widget.HorizontalScrollView>().single{it.tag=="border-inline-format-orientation"}
+            val row=strip.getChildAt(0) as ViewGroup
+            val first=row.getChildAt(0)
+            assertEquals("border-master-switch",first.tag)
+            val last=row.getChildAt(row.childCount-1)
+            val maximum=(row.width-strip.width).coerceAtLeast(0)
+            assertTrue("Large-font overflow is scrollable",maximum>0)
+            assertTrue(first.left>=0 && first.right<=strip.width)
+            strip.scrollTo(maximum,0)
+            assertTrue("Trailing direction toggle can be reached",last.left>=strip.scrollX && last.right<=strip.scrollX+strip.width)
+        } finally {
+            controller.pause().stop().destroy()
+            RuntimeEnvironment.setFontScale(1f);RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")
+        }
     }
 
     @Test fun compositionGlyphUsesCompareGeometryAndOptionalBeforeAfterSheet(){

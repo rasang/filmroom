@@ -403,66 +403,48 @@ class SavedPresetsUiHostTest {
         }
     }
 
-    @Test(timeout=30000) fun noFilmFramedRecipeRoundTripsButCannotPolluteEditorOrSession() {
-        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
-            val activity=host.get();val before=EditorState(brightness=.5f)
-            val(vm,flow)=setup(activity,before)
-            val session=activity.getSharedPreferences("local-session",0)
-            session.edit().putString("parameters",before.json()).commit()
-            val sessionBefore=session.all.toMap()
-            val history=EditorViewModel::class.java.getDeclaredField("history").apply{isAccessible=true}
-            val historyBefore=history.get(vm)
-            val uiBefore=flow.value
-            val store=SavedPresetStore(activity)
-            var previousDialog: AlertDialog? = null
-            for(stage in 0..1) {
-                val bad=before.copy(filmStock="none",paperStock="none",filmBorder=true,filmBorderStage=stage,
+    @Test(timeout=30000) fun archivedNoFilmRecipeAppliesWithoutBringingItsLegacyBorderBack() {
+        for(stage in 0..1) {
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+                val activity=host.get()
+                val before=EditorState(brightness=.5f)
+                val(vm,flow)=setup(activity,before)
+                val archived=before.copy(filmStock="none",paperStock="none",filmBorder=true,filmBorderStage=stage,
                     composition=dev.filmroom.model.CompositionTransform(.55,.45,1.3))
-                assertEquals(bad,EditorState.fromJson(bad.json()))
-                assertEquals(bad,dev.filmroom.presets.PresetQrCodec.decode(
-                    dev.filmroom.presets.PresetQrCodec.encode("No film",bad)).parameters)
-                val saved=store.save("No film $stage",bad)
-                val document=dev.filmroom.backup.AppBackupCodec.Document(org.json.JSONObject(),listOf(saved),org.json.JSONArray())
-                val restored=dev.filmroom.backup.AppBackupCodec.read(
-                    dev.filmroom.backup.AppBackupCodec.encode(document).inputStream())
-                assertEquals(bad,restored.recipes.single().parameters())
+                assertEquals(archived,EditorState.fromJson(archived.json()))
+                assertEquals(archived,dev.filmroom.presets.PresetQrCodec.decode(
+                    dev.filmroom.presets.PresetQrCodec.encode("No film",archived)).parameters)
+                val store=SavedPresetStore(activity)
+                val saved=store.save("No film $stage",archived)
                 try {
-                    vm.applySavedPreset(flow.value.photo!!.cacheKey,before,bad)
-                    fail("Expected incompatible recipe")
-                } catch(error:SavedPresetStore.Failure) {
-                    assertEquals(SavedPresetStore.Problem.INCOMPATIBLE,error.problem)
+                    val document=dev.filmroom.backup.AppBackupCodec.Document(org.json.JSONObject(),listOf(saved),org.json.JSONArray())
+                    val restored=dev.filmroom.backup.AppBackupCodec.read(
+                        dev.filmroom.backup.AppBackupCodec.encode(document).inputStream())
+                    assertEquals(archived,restored.recipes.single().parameters())
+                    assertTrue(vm.applySavedPreset(flow.value.photo!!.cacheKey,before,archived))
+                    val live=archived.copy(filmBorder=false)
+                    assertEquals(live,flow.value.parameters)
+                    assertEquals(live,EditorState.fromJson(activity.getSharedPreferences("local-session",0)
+                        .getString("parameters",null)!!))
+                    assertEquals(archived,store.list().single { it.id==saved.id }.parameters())
+                } finally {
+                    vm.cancel()
+                    store.delete(saved.id)
                 }
-                assertEquals(uiBefore,flow.value);assertSame(historyBefore,history.get(vm))
-                assertEquals(sessionBefore,session.all)
-                button(activity,"recipeButton").performClick();val dialog=latest()
-                assertTrue("Each stage must open a live recipe dialog",dialog.isShowing)
-                previousDialog?.let { assertNotSame("Do not reuse the dismissed stage dialog",it,dialog) }
-                choose(dialog)
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-                await { all(dialog.window!!.decorView).filterIsInstance<TextView>().any {
-                    it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.saved_preset_incompatible) } }
-                assertTrue(dialog.isShowing);assertEquals(uiBefore,flow.value)
-                assertSame(historyBefore,history.get(vm));assertEquals(sessionBefore,session.all)
-                dialog.cancel()
-                // AlertDialog posts OnDismiss; let track() clear its reference before reopening.
-                shadowOf(Looper.getMainLooper()).idle()
-                assertFalse(dialog.isShowing)
-                previousDialog=dialog
-                store.delete(saved.id)
             }
-            vm.cancel()
         }
     }
 
-    @Test(timeout=30000) fun validNoneAndFramedStagesApplyWithoutNormalization() {
+    @Test(timeout=30000) fun validNoneAndArchivedFramedStagesApplyWithoutRetiredBorder() {
         for(next in listOf(EditorState(filmStock="none",filmBorder=false),
             EditorState(filmBorder=true,filmBorderStage=0),EditorState(filmBorder=true,filmBorderStage=1))) {
             Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
                 val before=EditorState(brightness=.5f)
                 val(vm,flow)=setup(host.get(),before)
                 assertTrue(vm.applySavedPreset(flow.value.photo!!.cacheKey,before,next))
-                assertEquals(next,flow.value.parameters);assertTrue(flow.value.canUndo)
-                assertEquals(next,EditorState.fromJson(host.get().getSharedPreferences("local-session",0)
+                val live=next.copy(filmBorder=false)
+                assertEquals(live,flow.value.parameters);assertTrue(flow.value.canUndo)
+                assertEquals(live,EditorState.fromJson(host.get().getSharedPreferences("local-session",0)
                     .getString("parameters",null)!!))
                 // This test exercises adoption, not the JNI render; stop before scheduled work.
                 vm.cancel()

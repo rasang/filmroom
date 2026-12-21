@@ -2,6 +2,7 @@ package dev.filmroom.model
 
 import org.json.JSONObject
 import dev.filmroom.border.IndependentBorderSelection
+import dev.filmroom.border.IndependentBorderNativeMarks
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -187,14 +188,9 @@ data class EditorState(
         imprint=imprint,filmBorder=filmBorder,filmBorderStage=filmBorderStage,mediumFormat=mediumFormat,mediumPortrait=mediumPortrait,negativeWhiteHoles=negativeWhiteHoles,composition=composition,crop=crop,
         useGpu=useGpu,outputColorSpace=outputColorSpace,outputGamut=outputGamut,independentBorder=independentBorder,
     ).withoutUnsupportedActiveFrame()
-    /** Only the active editor session is upgraded. Saved recipes and frozen queues use fromJson unchanged. */
-    fun forLiveSessionRestore():EditorState = when {
-        // None has no physical frame. Repair only the live session, preserving all
-        // other settings and leaving serialized recipes/frozen queues unchanged.
-        !activeFrameSupported -> copy(filmBorder=false)
-        filmBorder && filmBorderStage==0 -> copy(filmBorderStage=1)
-        else -> this
-    }
+    /** Old stock-linked edges are retired in editable sessions, not in queued snapshots or archives. */
+    fun forLiveSessionRestore(): EditorState =
+        if (filmBorder && independentBorder == null) copy(filmBorder = false) else this
 
     /** Switching the output frame does not silently alter grain/optical filmFormatMm. */
     fun selectMediumFormat(format:dev.filmroom.border.MediumFormat?,portrait:Boolean):EditorState {
@@ -203,6 +199,22 @@ data class EditorState(
             composition=composition.copy(targetAspect=dev.filmroom.border.BorderCatalog.frameAspect(frameStock,portrait,format)))
     }
     val activeIndependentBorder get()=independentBorder as? IndependentBorderSelection.Template
+    /** Resolve auto markings for the current stock. Persist manual intent separately from rendered text. */
+    internal val resolvedIndependentBorder: IndependentBorderSelection.Template?
+        get() = activeIndependentBorder?.let { raw ->
+            val native = IndependentBorderNativeMarks.resolve(filmStock, raw.style.isMedium)
+            val autoModel = native?.let { marks ->
+                // 135 templates have one editable model slot. Keep both verified codes
+                // when they fit; never substitute the unselected template's sample code.
+                if (raw.style.isMedium || marks.short == null) marks.model
+                else (if (filmStock == "fujifilm_superia_200") "${marks.short}   ${marks.model}"
+                      else "${marks.model}   ${marks.short}").takeIf { it.length <= 32 } ?: marks.model
+            }
+            raw.copy(
+                modelMark = raw.modelMark ?: autoModel.orEmpty(),
+                shortMark = if (raw.style.hasShortMark) raw.shortMark ?: native?.short ?: "" else null,
+            )
+        }
     fun presentationTransform(w:Int,h:Int):CompositionTransform {
         val independent=activeIndependentBorder
         return if(independent!=null)crop.transform

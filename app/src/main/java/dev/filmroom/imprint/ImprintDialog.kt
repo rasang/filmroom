@@ -108,7 +108,7 @@ internal object ImprintDialog {
         val old = state.imprint
         // The dialog and renderer must agree on the exact current layout. This is a
         // metadata-only snapshot: no atlas decoding or disk I/O occurs on Main.
-        val independent=state.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template
+        val independent=state.resolvedIndependentBorder
         val border=if(independent!=null)runCatching{
             dev.filmroom.border.BorderSnapshot.independent(independent,1280,960,1280,960,state.crop.transform)
         }.getOrNull() else if (state.filmBorder) runCatching {
@@ -117,7 +117,7 @@ internal object ImprintDialog {
                 state.effectiveMediumFormat, state.effectiveMediumPortrait)
         }.getOrNull() else null
         val exposureSupported = ImprintPlan.exposureSupported(border)
-        val edgeDateSupported = (border?.geometryVersion == 5 || independent?.mediumFormat == dev.filmroom.border.MediumFormat.MF67) && exposureSupported
+        val edgeDateSupported = ImprintPlan.edgeDateSupported(border)
         // Keep the framework hierarchy intact: clock-mode actions live inside TimePicker, and
         // wrapping it in scroll views can mismeasure/clip those actions. Use native spinners when
         // a calendar/clock would not fit comfortably instead of making users pan the picker.

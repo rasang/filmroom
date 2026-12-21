@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Switch
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.engine.NativeMemorySnapshot
@@ -81,9 +80,9 @@ class MediumFormatActivityHostTest {
                 val chosen=tagged(formatTag(format))
                 assertTrue("Selected format remains visible after rebuild",chosen.left>=strip.scrollX && chosen.right<=strip.scrollX+strip.width)
             }
-            await{all(root).any{it.tag=="film-border-switch"}};layout();noMisplacedControls()
+            await{all(root).any{it.tag=="independentBorder"}};layout();noMisplacedControls()
             assertFalse(all(root).any{(it.tag as? String)?.startsWith("composition-format:")==true})
-            (tagged("film-border-switch") as Switch).performClick()
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)})
             await{flow.value.canExport && flow.value.presentation!=null}
             assertFalse("Film cards must not contain frame controls",all(root).any{(it.tag as? String)?.startsWith("composition-format:")==true})
             val baseline=flow.value.parameters;val initialCalls=scienceCalls
@@ -124,17 +123,17 @@ class MediumFormatActivityHostTest {
             val committed=flow.value.parameters
             tagged("crop-confirm").performClick();await{flow.value.canExport}
             assertEquals(committed,flow.value.parameters)
-            assertFalse((tagged("negative-white-holes-switch") as Switch).isEnabled)
+            assertFalse(flow.value.parameters.negativeWhiteHolesSupported)
             noMisplacedControls()
             vm.undo();await{flow.value.canExport};assertEquals("One undo restores the entire draft",baseline,flow.value.parameters)
             vm.redo();await{flow.value.canExport};assertEquals(committed,flow.value.parameters)
             enter();select(null)
             assertEquals("Returning to 135 keeps portrait",2.0/3.0,flow.value.parameters.composition.targetAspect!!,0.0)
             tagged("crop-confirm").performClick();await{flow.value.canExport}
-            assertTrue(tagged("negative-white-holes-switch").isEnabled)
+            assertTrue(flow.value.parameters.negativeWhiteHolesSupported)
             assertEquals(initialCalls,scienceCalls);assertEquals(35f,flow.value.parameters.filmFormatMm,0f)
             // Border OFF keeps all existing plain crop modes and never shows 120 choices.
-            (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport}
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)});await{flow.value.canExport}
             tagged("composition").performClick();await{flow.value.compositionEditing};idle()
             assertEquals(9,all(root).count{(it.tag as? String)?.startsWith("crop-mode:")==true})
             assertFalse(all(root).any{(it.tag as? String)?.startsWith("composition-format:")==true})
@@ -142,7 +141,7 @@ class MediumFormatActivityHostTest {
             vm.chooseCompositionFormat(MediumFormat.MF617);assertEquals(unframed,flow.value.parameters)
             a.onBackPressedDispatcher.onBackPressed();await{flow.value.canExport};assertEquals(unframed,flow.value.parameters)
             noMisplacedControls()
-            (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport}
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)});await{flow.value.canExport}
             val rapidBaseline=flow.value.parameters
             enter()
             // Do not wait for rendering between rapid taps and Back: stale drafts must not publish later.
@@ -181,8 +180,8 @@ class MediumFormatActivityHostTest {
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             fun layout(){repeat(2){root.measure(View.MeasureSpec.makeMeasureSpec(1080,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(2400,View.MeasureSpec.EXACTLY));root.layout(0,0,1080,2400)}}
             fun tagged(tag:String)=all(root).single{it.tag==tag}
-            await{all(root).any{it.tag=="film-border-switch"}};layout()
-            (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport}
+            await{all(root).any{it.tag=="independentBorder"}};layout()
+            vm.parameters(flow.value.parameters.let{it.selectFilmBorder(!it.filmBorder)});await{flow.value.canExport}
             tagged("composition").performClick();await{flow.value.compositionEditing};layout()
             val toggle=tagged("composition-orientation-toggle") as android.widget.Button
             val strip=tagged("strip:composition-formats") as android.widget.HorizontalScrollView

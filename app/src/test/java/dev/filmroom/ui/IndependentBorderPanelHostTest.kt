@@ -1,0 +1,124 @@
+package dev.filmroom.ui
+
+import android.app.Activity
+import android.app.Application
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.Switch
+import dev.filmroom.EditorUiState
+import dev.filmroom.border.IndependentBorderTemplate
+import dev.filmroom.border.MediumFormat
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[29],application=Application::class)
+class IndependentBorderPanelHostTest {
+    private fun View.all():Sequence<View> = sequence {
+        yield(this@all)
+        if(this@all is ViewGroup)for(i in 0 until childCount)yieldAll(getChildAt(i).all())
+    }
+
+    @Test fun masterFirstDisablesControlsAndRemembersFormatOrientationsAndWhitePreference() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host->
+            val activity=host.get()
+            activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
+            var now=EditorUiState(startupReady=true)
+            val panel=IndependentBorderPanel(activity,{now},{p,_,_->now=now.copy(parameters=p)},{})
+            fun root()=panel.create()
+            fun find(tag:String)=root().all().first { it.tag==tag }
+            fun click(tag:String){
+                val view=find(tag)
+                assertTrue("$tag must be enabled before click",view.isEnabled)
+                if(view is Switch){
+                    val before=view.isChecked
+                    view.performClick() // CompoundButton can report false with only a checked-change listener.
+                    assertNotEquals(before,view.isChecked)
+                }else assertTrue("$tag handled click",view.performClick())
+            }
+            assertFalse((find("border-master-switch") as Switch).isChecked)
+            assertFalse(find("border-format:120").isEnabled)
+            val first=root().all().filter { it.tag in setOf("border-master-switch","border-format:135","border-format:120") }.map{it.tag}.toList()
+            assertEquals(listOf("border-master-switch","border-format:135","border-format:120"),first)
+            // Drive state using the same callback as the screen. A busy/empty editor disables all controls.
+            now=now.copy(photo=dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"panel"),"panel","image/jpeg",640,480,0),
+                original=android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888))
+            click("border-master-switch")
+            assertTrue(now.parameters.activeIndependentBorder!!.whiteHoles)
+            click("border-white-holes")
+            click("border-orientation:portrait")
+            click("border-format:120")
+            for(format in MediumFormat.entries){
+                click("border-size:${format.name}")
+                assertEquals(format,now.parameters.activeIndependentBorder!!.mediumFormat)
+            }
+            assertFalse(now.parameters.activeIndependentBorder!!.portrait)
+            click("border-format:135")
+            assertTrue(now.parameters.activeIndependentBorder!!.portrait)
+            assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
+            click("border-master-switch")
+            assertNull(now.parameters.activeIndependentBorder)
+            assertFalse(find("border-orientation:portrait").isEnabled)
+            click("border-master-switch")
+            assertTrue(now.parameters.activeIndependentBorder!!.portrait)
+            assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
+            assertEquals(IndependentBorderTemplate.SOLID_SQUARES_135,now.parameters.activeIndependentBorder!!.style)
+            click("border-format:120")
+            assertEquals(MediumFormat.MF617,now.parameters.activeIndependentBorder!!.mediumFormat)
+            assertFalse(now.parameters.activeIndependentBorder!!.portrait)
+            click("border-orientation:portrait")
+            click("border-inline-tool:MARK");click("border-inline-value")
+            (find("border-mark-input") as EditText).setText("USER 617")
+            click("border-inline-tool:FRAME");click("border-inline-value")
+            (find("border-frame-input") as EditText).setText("37")
+            click("border-inline-tool:TEMPLATES")
+            val beforeDisable=now.parameters.activeIndependentBorder!!
+            assertTrue(beforeDisable.portrait)
+            assertEquals(37,beforeDisable.frame)
+            assertEquals("USER 617",beforeDisable.modelMark)
+            click("border-master-switch")
+            assertNull(now.parameters.activeIndependentBorder)
+            assertFalse(find("border-size:MF617").isEnabled)
+            assertTrue(find("border-size:MF617").isSelected)
+            click("border-master-switch")
+            assertEquals(beforeDisable,now.parameters.activeIndependentBorder)
+        }
+    }
+
+    @Test fun customMarkNumberAndDateStayInInlinePanel() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host->
+            val activity=host.get()
+            activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
+            var now=EditorUiState(
+                photo=dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"panel"),"panel","image/jpeg",640,480,0),
+                original=android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888))
+            val panel=IndependentBorderPanel(activity,{now},{p,_,_->now=now.copy(parameters=p)},{})
+            fun find(tag:String)=panel.create().all().first { it.tag==tag }
+            fun click(tag:String){
+                val view=find(tag)
+                assertTrue("$tag must be enabled before click",view.isEnabled)
+                if(view is Switch){
+                    val before=view.isChecked
+                    view.performClick() // CompoundButton can report false with only a checked-change listener.
+                    assertNotEquals(before,view.isChecked)
+                }else assertTrue("$tag handled click",view.performClick())
+            }
+            click("border-master-switch")
+            click("border-inline-tool:MARK");click("border-inline-value")
+            (find("border-mark-input") as EditText).setText("USER 400")
+            assertEquals("USER 400",now.parameters.activeIndependentBorder?.modelMark)
+            click("border-inline-tool:FRAME");click("border-inline-value")
+            (find("border-frame-input") as EditText).setText("37")
+            assertEquals(37,now.parameters.activeIndependentBorder?.frame)
+            click("border-inline-tool:DATE");click("border-inline-value")
+            (find("border-date-input") as EditText).setText("2026-12-21")
+            assertEquals("2026-12-21 00:00:00",now.parameters.imprint.manualDateTime)
+            assertEquals("photo",now.parameters.imprint.datePlacement)
+        }
+    }
+}

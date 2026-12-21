@@ -66,13 +66,18 @@ class IndependentBorderSelectionTest {
         assertEquals(.5 to 1399.5, portrait.artworkPoint(0, 0))
     }
 
-    @Test fun medium67UsesPhysicalGeometryAndRejectsUnverifiedEditCrop() {
+    @Test fun medium67And617UsePhysicalGeometryWithEditableSlots() {
         val s = IndependentBorderSelection.Template(IndependentBorderTemplate.SPLIT_MARKS_120)
         val seven = IndependentBorderLayout.freeze(s, 700, 560)
         assertEquals(760, seven.outputWidth)
         assertEquals(610, seven.outputHeight)
         assertEquals(IndependentBorderLayout.Rect(30, 25, 730, 585), seven.aperture)
-        assertTrue(runCatching { IndependentBorderLayout.freeze(s.copy(mediumFormat = MediumFormat.MF617, frame = 17), 700, 560) }.isFailure)
+        val pano=s.copy(mediumFormat=MediumFormat.MF617,frame=17)
+        val wide=IndependentBorderLayout.freeze(pano,1680,560)
+        assertEquals(pano,wide.selection)
+        assertEquals(1740,wide.outputWidth)
+        assertEquals(610,wide.outputHeight)
+        assertEquals(IndependentBorderLayout.Rect(30,25,1710,585),wide.aperture)
     }
     @Test fun sameLinearRowCanBeUsedForPreviewAndExportWithoutClippingThePhoto() {
         val layout = IndependentBorderLayout.freeze(

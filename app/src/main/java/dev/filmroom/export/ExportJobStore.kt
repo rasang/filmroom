@@ -80,7 +80,11 @@ data class ExportJob(
         val independent=parameters.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template
         if(independent!=null){
             require(crop==null)
-            require(border==BorderSnapshot.independent(independent,width,height,sourceWidth,sourceHeight,
+            // Read the saved ink, not today's stock catalog. An Auto appearance frozen
+            // earlier must survive a subsequent catalog change, or the job may disappear.
+            val frozen = requireNotNull(border?.independentSelection)
+            require(independent.allowsFrozenInk(frozen))
+            require(border==BorderSnapshot.independent(frozen,width,height,sourceWidth,sourceHeight,
                 parameters.crop.transform)) { "Queued independent border differs from frozen parameters" }
         } else {
         require(border?.independentSelection==null)

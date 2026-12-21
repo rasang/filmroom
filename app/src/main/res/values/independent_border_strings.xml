@@ -22,4 +22,5 @@
     <string name="independent_style_single">Single-rail imprint</string>
     <string name="independent_style_double">Dual-rail imprint</string>
     <string name="independent_border_legacy">Legacy stock edge</string>
+    <string name="independent_border_legacy_retired_toast">Photo restored without the retired film border.</string>
 </resources>

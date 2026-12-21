@@ -38,4 +38,34 @@ class IndependentBorderArtworkHostTest {
         assertEquals(original.photoCoverage(unedited,x,y),edited.photoCoverage(frame,x,y))
         assertEquals(original.holeCoverage(unedited,x,y),edited.holeCoverage(frame,x,y),0.0)
     }
+
+    @Test fun every120CropUsesRealEditableArtworkAndPhysicalMarkHeight() {
+        val assets=RuntimeEnvironment.getApplication().assets
+        val markedRgb=FloatArray(3)
+        val erasedRgb=FloatArray(3)
+        for(style in IndependentBorderTemplate.entries.filter{it.isMedium}) {
+            var height67:Int?=null
+            val ordered=listOf(MediumFormat.MF67)+MediumFormat.entries.filter{it!=MediumFormat.MF67}
+            for(format in ordered) {
+                // Use an unrotated strip in this physical reference test, at exactly 10px/mm.
+                val s=IndependentBorderSelection.Template(style,modelMark="TEST",frame=27,
+                    mediumFormat=format,portrait=format==MediumFormat.MF645)
+                val width=(format.longitudinalMm*10).toInt()
+                val snapshot=BorderSnapshot.independent(s,width,560,width,560,CompositionTransform())
+                val erased=snapshot.copy(independentSelection=s.copy(modelMark=""))
+                val markedArt=IndependentBorderArtwork.load(snapshot,assets){}
+                val erasedArt=IndependentBorderArtwork.load(erased,assets){}
+                val rows=(0 until 25).count{y->
+                    (0 until snapshot.outputWidth).any{x->
+                        markedArt.sample(snapshot,x+.5,y+.5,markedRgb)
+                        erasedArt.sample(erased,x+.5,y+.5,erasedRgb)
+                        (0..2).any{ kotlin.math.abs(markedRgb[it]-erasedRgb[it])>.12 }
+                    }
+                }
+                assertTrue("$style $format has no editable model imprint",rows>0)
+                if(format==MediumFormat.MF67)height67=rows
+                else assertEquals("$style $format changed physical glyph height",height67,rows)
+            }
+        }
+    }
 }

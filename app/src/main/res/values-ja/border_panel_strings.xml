@@ -1,0 +1,26 @@
+<resources>
+    <string name="border_panel_tool">フィルム枠</string>
+    <string name="border_panel_templates">テンプレート</string>
+    <string name="border_panel_mark">フィルム印字</string>
+    <string name="border_panel_frame">コマ番号</string>
+    <string name="border_panel_date">日付</string>
+    <string name="border_panel_portrait">縦向き</string>
+    <string name="border_panel_landscape">横向き</string>
+    <string name="border_panel_exposure">撮影情報</string>
+    <string name="border_panel_no_reference">確認済みの印字なし</string>
+    <string name="border_panel_hidden">非表示</string>
+    <string name="border_panel_off">オフ</string>
+    <string name="border_panel_reset_mark">元の印字に戻す</string>
+    <string name="border_panel_show_mark">印字を表示</string>
+    <string name="border_panel_mark_help">空欄では選択中のフィルムに従います。入力した印字はフィルムを変更しても残ります。</string>
+    <string name="border_panel_original_frame">テンプレートの番号</string>
+    <string name="border_panel_frame_help">1〜99を入力すると隣の番号も変わります。</string>
+    <string name="border_panel_previous_frame">前のコマ</string>
+    <string name="border_panel_next_frame">次のコマ</string>
+    <string name="border_panel_show_date">日付を表示</string>
+    <string name="border_panel_hide_date">日付を非表示</string>
+    <string name="border_panel_date_photo">写真の中</string>
+    <string name="border_panel_date_edge">下側の枠</string>
+    <string name="border_panel_capture_date">撮影日</string>
+    <string name="border_panel_invalid_date">有効な日付を YYYY-MM-DD 形式で入力してください。</string>
+</resources>

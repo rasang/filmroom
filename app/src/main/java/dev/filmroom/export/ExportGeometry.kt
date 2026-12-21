@@ -13,7 +13,7 @@ internal class ExportGeometry private constructor(val border: BorderSnapshot?, v
     companion object {
         fun freeze(parameters: EditorState, width: Int, height: Int, canonicalWidth: Int, canonicalHeight: Int,
                    provider: BorderProvider = BorderCatalog): ExportGeometry {
-            val independent=parameters.independentBorder as? dev.filmroom.border.IndependentBorderSelection.Template
+            val independent=parameters.resolvedIndependentBorder
             if(independent!=null) {
                 val border=BorderSnapshot.independent(independent,width,height,canonicalWidth,canonicalHeight,parameters.crop.transform)
                 provider.verifySnapshot(border)

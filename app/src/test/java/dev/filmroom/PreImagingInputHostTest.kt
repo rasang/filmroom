@@ -110,14 +110,15 @@ class PreImagingInputHostTest {
         val frozenJson="{\"filmBorder\":true,\"filmBorderStage\":0,\"brightness\":0.25}"
         val saved=EditorState.fromJson(frozenJson)
         val live=saved.forLiveSessionRestore()
-        assertTrue(live.preImagingBorder)
-        assertEquals(saved.copy(filmBorderStage=1),live)
+        assertFalse(live.preImagingBorder)
+        assertEquals(saved.copy(filmBorder=false),live)
         assertEquals(0,saved.filmBorderStage)
         assertEquals(0,EditorState.fromJson(frozenJson).filmBorderStage)
         assertSame(live,live.forLiveSessionRestore())
         val disabled=EditorState(filmBorder=false,filmBorderStage=0)
         assertSame(disabled,disabled.forLiveSessionRestore())
-        assertEquals(1,live.processingDefaults(live.paperStock,live.outputRoute).filmBorderStage)
+        assertFalse(live.processingDefaults(live.paperStock,live.outputRoute).filmBorder)
+        assertEquals(0,live.processingDefaults(live.paperStock,live.outputRoute).filmBorderStage)
         assertEquals(0,saved.processingDefaults(saved.paperStock,saved.outputRoute).filmBorderStage)
     }
     @Test fun pendingOriginalDiskBudgetDoesNotShrinkWithAPanoramaCrop(){

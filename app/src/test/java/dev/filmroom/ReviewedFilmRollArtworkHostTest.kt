@@ -10,7 +10,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.HorizontalScrollView
-import android.widget.Switch
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.engine.NativeMemorySnapshot
@@ -145,8 +144,9 @@ class ReviewedFilmRollArtworkHostTest {
                 assertEquals(.43f,p.brightness,0f);assertEquals(.4f,p.grain,0f);assertEquals(60f,p.filmFormatMm,0f);assertEquals("direct",p.outputRoute)
                 vm.undo();await{flow.value.parameters==baseline && flow.value.canExport};layout();selected(baseline.filmStock)
                 vm.redo();await{flow.value.parameters==p && flow.value.canExport};layout();selected(stock)
-                val toggle=all(root).filterIsInstance<Switch>().single{it.tag=="film-border-switch"}
-                assertEquals(stock in reviewed120,toggle.isEnabled);assertEquals(stock in reviewed120,toggle.isChecked)
+                // Legacy presentation stays readable for historical frames while the stock browser no longer exposes it.
+                assertEquals(stock in reviewed120,p.frameFormats.available)
+                assertEquals(stock in reviewed120,p.filmBorder)
                 if(stock in reviewed120) {
                     assertEquals(MediumFormat.MF67,p.effectiveMediumFormat)
                     all(root).single{it.tag=="composition"}.performClick()
@@ -154,8 +154,8 @@ class ReviewedFilmRollArtworkHostTest {
                     assertEquals(6,all(root).count{(it.tag as? String)?.startsWith("composition-format:")==true})
                     assertTrue(all(root).any{it.tag=="composition-format:135"})
                     all(root).single{it.tag=="crop-confirm"}.performClick();await{flow.value.canExport};layout()
-                } else {toggle.performClick();assertFalse(flow.value.parameters.filmBorder);assertNull(p.effectiveMediumFormat)}
-                assertFalse((all(root).single{it.tag=="negative-white-holes-switch"} as Switch).isEnabled)
+                } else {assertFalse(flow.value.parameters.filmBorder);assertNull(p.effectiveMediumFormat)}
+                assertFalse(p.filmBorder && p.negativeWhiteHolesSupported)
                 val beforeRepeat=flow.value.parameters
                 all(strip()).filterIsInstance<Button>().single{it.tag==stock}.performClick();layout();assertEquals(beforeRepeat,flow.value.parameters)
                 all(root).filterIsInstance<Button>().first{it.text.toString()=="调整"}.performClick();layout()

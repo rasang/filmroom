@@ -242,6 +242,11 @@ class ImprintActivityHostTest {
         fun selectTool(id:String){all(controlsRoot).singleOrNull{it.tag==id}?.performClick();layout()}
         fun imprintTools(){filmTools()}
         fun filmTools(){selectTool("filmStock")}
+        fun toggleArchivedBorder(){
+            val p=flow.value.parameters
+            vm.parameters(p.selectFilmBorder(!p.filmBorder))
+            settle()
+        }
         fun tagged(tag:String)=all(controlsRoot).single{it.tag==tag}
         fun open():AlertDialog {
             idleUi();filmTools();tagged("imprint-settings-button").performClick();idleUi()
@@ -294,12 +299,8 @@ class ImprintActivityHostTest {
         assertNotNull(root.findViewWithTag<TextView>("imprint-date-error"))
     }
     private fun assertSelectorGap(f:Fixture) {
-        val holes=f.tagged("negative-white-holes-switch")
         val settings=f.tagged("imprint-settings-button")
-        assertSame(holes.parent,settings.parent)
-        val row=holes.parent as ViewGroup
-        assertEquals(row.indexOfChild(holes)+1,row.indexOfChild(settings))
-        assertTrue("Settings follow white holes without overlap",settings.left>=holes.right)
+        assertEquals("border-options-scroll",((settings.parent as View).parent as View).tag)
         assertTrue(settings.height>=48)
         assertTrue(all(f.controlsRoot).none { it.tag=="imprint" || it.tag=="parameter-section:imprint" })
     }
@@ -481,7 +482,7 @@ class ImprintActivityHostTest {
             assertTrue("Opening a disabled date must not paint a preview",boundPlan(photo(f.a))?.isEmpty!=false)
             assertEquals(initial,f.flow.value.parameters.imprint)
             click(off,AlertDialog.BUTTON_NEGATIVE)
-            f.filmTools();f.tagged("film-border-switch").performClick();f.settle()
+            f.toggleArchivedBorder()
             val dialog=f.open();val root=dialog.window!!.decorView
             val exposure=root.findViewWithTag<Switch>("imprint-exposure-switch")
             val date=root.findViewWithTag<Switch>("imprint-date-switch")
@@ -544,19 +545,19 @@ class ImprintActivityHostTest {
             assertFalse(disabled.createAccessibilityNodeInfo().isEnabled)
             disabled.isChecked=true;idleUi();assertFalse(disabled.isChecked)
             f.apply(blocked,f.flow.value.parameters.imprint)
-            f.filmTools();f.tagged("film-border-switch").performClick();f.settle()
+            f.toggleArchivedBorder()
             val active=f.open();val enabled=active.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
             assertTrue(enabled.isEnabled);enabled.performClick()
             f.apply(active,f.flow.value.parameters.imprint.copy(exposure=true))
             val saved=f.flow.value.parameters.imprint
             repeat(2) {
-                f.filmTools();f.tagged("film-border-switch").performClick();f.settle()
+                f.toggleArchivedBorder()
                 val hidden=f.open();val off=hidden.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
                 assertFalse(off.isEnabled);assertTrue(off.isChecked)
                 assertEquals(saved,f.flow.value.parameters.imprint)
                 assertTrue(checkNotNull(boundPlan(photo(f.a))).isEmpty)
                 click(hidden,AlertDialog.BUTTON_NEGATIVE)
-                f.filmTools();f.tagged("film-border-switch").performClick();f.settle()
+                f.toggleArchivedBorder()
                 val available=f.open();val on=available.window!!.decorView.findViewWithTag<Switch>("imprint-exposure-switch")
                 assertTrue(on.isEnabled);assertTrue(on.isChecked)
                 assertFalse(checkNotNull(boundPlan(photo(f.a))).isEmpty)
@@ -617,7 +618,7 @@ class ImprintActivityHostTest {
             assertEquals(CropMode.FREE,f.flow.value.parameters.crop.mode)
             f.tagged("crop-confirm").performClick();f.settle()
             assertEquals(settings,f.flow.value.parameters.imprint);assertNotNull(f.flow.value.cropPresentation)
-            f.filmTools();(f.tagged("film-border-switch") as Switch).performClick();f.settle()
+            f.toggleArchivedBorder()
             assertTrue(f.flow.value.parameters.filmBorder);assertNotNull(f.flow.value.presentation)
             assertEquals(settings,f.flow.value.parameters.imprint);assertFalse(checkNotNull(f.flow.value.imprintPlan).isEmpty)
             f.tagged("composition").performClick();await("frame editor opens"){f.flow.value.compositionEditing};f.layout()
@@ -635,7 +636,7 @@ class ImprintActivityHostTest {
             (field(f.a,"compare") as Button).performClick()
             await("comparison exit rebinds imprint"){!f.flow.value.compare && boundPlan(view)===f.flow.value.imprintPlan}
             f.tagged("crop-confirm").performClick();f.settle()
-            f.filmTools();(f.tagged("film-border-switch") as Switch).performClick();f.settle()
+            f.toggleArchivedBorder()
             assertFalse(f.flow.value.parameters.filmBorder);assertNotNull(f.flow.value.cropPresentation)
             assertEquals(CropMode.FREE,f.flow.value.parameters.crop.mode)
             assertEquals(settings,f.flow.value.parameters.imprint)

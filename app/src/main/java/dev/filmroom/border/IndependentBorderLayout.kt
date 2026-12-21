@@ -62,9 +62,6 @@ class IndependentBorderLayout private constructor(
         fun freeze(s: IndependentBorderSelection.Template, sourceWidth: Int, sourceHeight: Int): IndependentBorderLayout {
             require(sourceWidth in 1..MAX_DIMENSION && sourceHeight in 1..MAX_DIMENSION)
             require(sourceWidth.toLong() * sourceHeight <= MAX_AREA)
-            require(s.hasEditedSlots || (s.frame == null && s.modelMark == null && s.shortMark == null)) {
-                "Custom marks are not yet validated for this 120 crop"
-            }
             val medium = s.mediumFormat
             val ref = if (medium == null) Design(1520.0, 1400.0, 40.0, 220.0, 1440.0, 960.0, s.portrait)
                       else Design(medium.longitudinalMm + 6, 61.0, 3.0, 2.5, medium.longitudinalMm,

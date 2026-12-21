@@ -30,10 +30,14 @@ class ImprintPlan private constructor(
         fun exposureSupported(border:BorderSnapshot?)=border!=null &&
             (border.geometryVersion in 2..3 || (border.geometryVersion==4 && border.stock=="kodak_doublex") ||
              (border.geometryVersion==5 && MediumImprintMarks.layout(border)!=null) ||
-             (border.independentSelection?.let{!it.style.isMedium || it.mediumFormat==MediumFormat.MF67}==true))
+             (border.independentSelection?.let{!it.style.isMedium || independentLowerRail(border)!=null}==true))
+        fun edgeDateSupported(border: BorderSnapshot?) = border != null &&
+            (if (border.geometryVersion == 5) MediumImprintMarks.layout(border) != null else independentLowerRail(border) != null)
         private fun independentLowerRail(s:BorderSnapshot):MediumImprintMarks.Layout? {
             val x=s.independentSelection ?: return null
-            if(x.mediumFormat!=MediumFormat.MF67)return null
+            val format=x.mediumFormat ?: return null
+            // A pre-upgrade frozen long crop still uses its historical artwork and date placement.
+            if(format!=MediumFormat.MF67 && !x.hasInkOverrides)return null
             // Use a measured blank interval in each actual reviewed crop. No relocation
             // of factory marks on the independent artwork, including custom mark bounds.
             val (l,r)=when(x.style){
@@ -43,7 +47,10 @@ class ImprintPlan private constructor(
                 IndependentBorderTemplate.REVERSE_PLATE_120->38.6 to 73.0
                 else->return null
             }
-            return MediumImprintMarks.Layout(s.assetVersion,76.0,0,720,10,l,r,emptyList(),true)
+            val mappedL = IndependentMediumRailPlan.mapReviewedLowerRailMm(x, l)
+            val mappedR = IndependentMediumRailPlan.mapReviewedLowerRailMm(x, r)
+            if (mappedL >= mappedR) return null
+            return MediumImprintMarks.Layout(s.assetVersion,format.longitudinalMm+6.0,0,720,10,mappedL,mappedR,emptyList(),true)
         }
         private fun independent135Gap(s: BorderSnapshot?):Double? = when(s?.independentSelection?.style){
             IndependentBorderTemplate.COLOR_LINES_135->757/40.0

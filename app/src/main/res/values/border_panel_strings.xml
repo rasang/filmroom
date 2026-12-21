@@ -1,0 +1,26 @@
+<resources>
+    <string name="border_panel_tool">Border</string>
+    <string name="border_panel_templates">Templates</string>
+    <string name="border_panel_mark">Film lettering</string>
+    <string name="border_panel_frame">Frame number</string>
+    <string name="border_panel_date">Date</string>
+    <string name="border_panel_portrait">Portrait</string>
+    <string name="border_panel_landscape">Landscape</string>
+    <string name="border_panel_exposure">Capture settings</string>
+    <string name="border_panel_no_reference">No verified lettering</string>
+    <string name="border_panel_hidden">Hidden</string>
+    <string name="border_panel_off">Off</string>
+    <string name="border_panel_reset_mark">Use stock lettering</string>
+    <string name="border_panel_show_mark">Show lettering</string>
+    <string name="border_panel_mark_help">Leave blank to follow the current film. Custom lettering stays when you switch film.</string>
+    <string name="border_panel_original_frame">As on template</string>
+    <string name="border_panel_frame_help">Enter 1–99. Neighboring numbers follow automatically.</string>
+    <string name="border_panel_previous_frame">Previous frame</string>
+    <string name="border_panel_next_frame">Next frame</string>
+    <string name="border_panel_show_date">Show date</string>
+    <string name="border_panel_hide_date">Hide date</string>
+    <string name="border_panel_date_photo">Inside photo</string>
+    <string name="border_panel_date_edge">Lower edge</string>
+    <string name="border_panel_capture_date">Capture date</string>
+    <string name="border_panel_invalid_date">Enter a valid date as YYYY-MM-DD.</string>
+</resources>

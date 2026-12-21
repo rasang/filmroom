@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Switch
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.engine.NativeMemorySnapshot
@@ -34,7 +33,7 @@ import java.time.Duration
 class Medium120OnlyActivityHostTest {
     private fun all(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList())
     private fun await(done:()->Boolean){repeat(2000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(done())return;Thread.sleep(5)};error("120-only activity timeout")}
-    @Test fun previous120SelectionsStayOn120AndNowOfferTheirOwnReviewed135(){
+    @Test fun archived120SelectionsStayOn120AndExposeTheirOwnReviewed135(){
         resetAndroidViewModelFactoryForHostTest()
         val app=RuntimeEnvironment.getApplication()
         dev.filmroom.i18n.L10n.choose(app,"en")
@@ -59,10 +58,11 @@ class Medium120OnlyActivityHostTest {
                 val p=EditorState(filmStock=stock,paperStock="ilford_multigrade_iv_rc",mediumFormat=MediumFormat.MF66)
                 flow.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"120-only-$stock"),"fixture.jpg","image/jpeg",6000,4000,0),original=original,
                     rendered=original.copy(Bitmap.Config.ARGB_8888,false),parameters=p,renderedParameters=p)
-                await{all(root).any{it.tag=="film-border-switch"}};layout()
-                val toggle=tagged("film-border-switch") as Switch
-                assertTrue("$stock must be enterable without borrowed 135",toggle.isEnabled)
-                assertFalse(toggle.isChecked);toggle.performClick()
+                await{all(root).any{it.tag=="independentBorder"}};layout()
+                // Exercise this historical geometry through the old recipe boundary, not an editor switch.
+                val archived=p.selectFilmBorder(true)
+                assertTrue(archived.filmBorder)
+                vm.parameters(archived)
                 await{flow.value.canExport && flow.value.presentation?.stock==stock}
                 assertTrue(flow.value.parameters.filmBorder)
                 assertEquals(MediumFormat.MF66,flow.value.parameters.effectiveMediumFormat)
@@ -75,10 +75,10 @@ class Medium120OnlyActivityHostTest {
                 await{!flow.value.updating && flow.value.presentation?.mediumFormat==MediumFormat.MF617}
                 tagged("crop-confirm").performClick();await{flow.value.canExport}
                 assertEquals(MediumFormat.MF617,flow.value.parameters.effectiveMediumFormat)
-                assertFalse((tagged("negative-white-holes-switch") as Switch).isEnabled)
+                assertFalse(flow.value.parameters.negativeWhiteHolesSupported)
                 // Turning the frame off and on preserves this valid format, not a missing 135.
-                (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport && !flow.value.parameters.filmBorder}
-                (tagged("film-border-switch") as Switch).performClick();await{flow.value.canExport && flow.value.parameters.filmBorder}
+                vm.parameters(flow.value.parameters.selectFilmBorder(false));await{flow.value.canExport && !flow.value.parameters.filmBorder}
+                vm.parameters(flow.value.parameters.selectFilmBorder(true));await{flow.value.canExport && flow.value.parameters.filmBorder}
                 assertEquals(MediumFormat.MF617,flow.value.presentation!!.mediumFormat)
                 println("120-ONLY UI PASS stock=$stock enabled=MF66 selected=MF617 own135=true")
             }

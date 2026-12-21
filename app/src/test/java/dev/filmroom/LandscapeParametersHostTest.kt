@@ -52,7 +52,7 @@ class LandscapeParametersHostTest {
     @Test(timeout=60000) fun compositionFormatOptionsFollowStockCapabilityAndOnlyEditInsideDraft(){
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();fixture(a,true);val model=vm(a)
-            all(section(a,"filmStock")).single{it.tag=="film-border-switch"}.performClick()
+            model.parameters(model.state.value.parameters.selectFilmBorder(true))
             await{model.state.value.canExport};layout(a)
             fun formats()=all(section(a,"composition")).filter{(it.tag as? String)?.startsWith("composition-format:")==true}
             assertEquals(6,formats().size);assertTrue(formats().all{!it.isEnabled})

@@ -15,7 +15,7 @@ sealed class IndependentBorderSelection {
         val modelMark: String? = null,
         val shortMark: String? = null,
         val portrait: Boolean = false,
-        val whiteHoles: Boolean = false,
+        val whiteHoles: Boolean = !style.isMedium,
         val artworkVersion: Int = 1,
         val mediumFormat: MediumFormat? = if (style.isMedium) MediumFormat.MF67 else null,
     ) : IndependentBorderSelection() {
@@ -29,8 +29,16 @@ sealed class IndependentBorderSelection {
             require(style.hasShortMark || shortMark == null)
         }
 
-        // Slot v1 has only one edited 120 window. Do not fake slot coverage for other crops.
-        val hasEditedSlots get() = !style.isMedium || mediumFormat == MediumFormat.MF67
+        // The reviewed slot art is mapped by the continuous-rail renderer on every 120 format.
+        val hasEditedSlots get() = true
+        internal val hasInkOverrides get() = frame != null || modelMark != null || shortMark != null
+
+        /** Frozen snapshots may materialize Auto ink; explicit user inputs must match verbatim. */
+        internal fun allowsFrozenInk(frozen: Template): Boolean =
+            style == frozen.style &&
+                (modelMark == null || modelMark == frozen.modelMark) &&
+                (shortMark == null || shortMark == frozen.shortMark) &&
+                frozen.copy(modelMark = modelMark, shortMark = shortMark) == this
     }
 
     fun json(): JSONObject = JSONObject().apply {

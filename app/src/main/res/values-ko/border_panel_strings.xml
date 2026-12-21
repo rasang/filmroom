@@ -1,0 +1,26 @@
+<resources>
+    <string name="border_panel_tool">필름 테두리</string>
+    <string name="border_panel_templates">템플릿</string>
+    <string name="border_panel_mark">필름 각인</string>
+    <string name="border_panel_frame">프레임 번호</string>
+    <string name="border_panel_date">날짜</string>
+    <string name="border_panel_portrait">세로</string>
+    <string name="border_panel_landscape">가로</string>
+    <string name="border_panel_exposure">촬영 설정</string>
+    <string name="border_panel_no_reference">확인된 각인 없음</string>
+    <string name="border_panel_hidden">숨김</string>
+    <string name="border_panel_off">끄기</string>
+    <string name="border_panel_reset_mark">원래 필름 각인</string>
+    <string name="border_panel_show_mark">각인 표시</string>
+    <string name="border_panel_mark_help">비워 두면 현재 필름의 각인을 따릅니다. 직접 입력한 각인은 필름을 바꿔도 유지됩니다.</string>
+    <string name="border_panel_original_frame">템플릿 원본</string>
+    <string name="border_panel_frame_help">1~99를 입력하면 인접 번호도 바뀝니다.</string>
+    <string name="border_panel_previous_frame">이전 프레임</string>
+    <string name="border_panel_next_frame">다음 프레임</string>
+    <string name="border_panel_show_date">날짜 표시</string>
+    <string name="border_panel_hide_date">날짜 숨기기</string>
+    <string name="border_panel_date_photo">사진 안</string>
+    <string name="border_panel_date_edge">아래 테두리</string>
+    <string name="border_panel_capture_date">촬영 날짜</string>
+    <string name="border_panel_invalid_date">유효한 날짜를 YYYY-MM-DD 형식으로 입력하세요.</string>
+</resources>
