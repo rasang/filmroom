@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.BitmapRegionDecoder
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -144,7 +143,7 @@ internal class IndependentBorderPanel(
                     for(style in IndependentBorderTemplate.entries.filter { it.isMedium==d.style.isMedium }){
                         element(this,templateTile(style,d.style==style,enabled){mutate{
                             it.copy(style=style,shortMark=it.shortMark?.takeIf{style.hasShortMark})
-                        }},dp(122))
+                        }},dp(if(style.isMedium)122 else 102))
                     }
                 }))
                 if(!d.style.isMedium) addView(strip("border-inline-template-toggles",row().apply {
@@ -167,6 +166,10 @@ internal class IndependentBorderPanel(
                 val input=entry(t.modelMark.orEmpty(),modelLabel(p,t) ?: string(R.string.border_panel_no_reference),32,
                     InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,"border-mark-input",enabled)
                 val chips=row()
+                val restore=chip(string(R.string.border_panel_reset_mark),false,enabled){mutate{it.copy(modelMark=null)}}.apply{
+                    tag="border-restore-original-mark"
+                    visibility=if(t.modelMark==null) View.GONE else View.VISIBLE
+                }
                 addView(row().apply{
                     addView(input,LinearLayout.LayoutParams(0,-2,1f))
                     element(this,ImageButton(activity).apply{
@@ -186,7 +189,7 @@ internal class IndependentBorderPanel(
                                 .showSoftInput(input,InputMethodManager.SHOW_IMPLICIT)
                         }
                     },dp(44))
-                    element(this,chip(string(R.string.border_panel_reset_mark),false,enabled){mutate{it.copy(modelMark=null)}})
+                    element(this,restore)
                 },lp())
                 val error=addInlineError(this,R.string.independent_border_mark_invalid)
                 addView(label(R.string.border_panel_mark_help))
@@ -194,7 +197,7 @@ internal class IndependentBorderPanel(
                     mutate{it.copy(modelMark=if(it.modelMark=="")null else "")}
                 })
                 addView(chips)
-                bindEntry(input,error) { now,s,raw->
+                bindEntry(input,error,{updated->restore.visibility=if(updated.activeIndependentBorder?.modelMark==null) View.GONE else View.VISIBLE}) { now,s,raw->
                     if(raw.any{it !in ' '..'~' && it!='Ⅲ'})null
                     else now.selectIndependentBorder(s.copy(modelMark=raw.trim().ifEmpty{null}))
                 }
@@ -232,14 +235,14 @@ internal class IndependentBorderPanel(
                 }
                 entryRow(this,input,restore)
                 val error=addInlineError(this,R.string.border_panel_invalid_date)
-                val r=row()
-                element(r,chip(string(R.string.border_panel_date_photo),!t.style.isMedium || i.datePlacement=="photo",enabled){
-                    updateImprint{old,_->old.copy(dateEnabled=true,datePlacement="photo")}
-                }.apply{tag="border-date-placement:photo"})
-                if(t.style.isMedium)element(r,chip(string(R.string.border_panel_date_edge),i.datePlacement=="edge",enabled){
-                    updateImprint{old,_->old.copy(dateEnabled=true,datePlacement="edge")}
-                }.apply{tag="border-date-placement:edge"})
-                addView(r)
+                if(t.style.isMedium)addView(row().apply{
+                    element(this,chip(string(R.string.border_panel_date_photo),i.datePlacement=="photo",enabled){
+                        updateImprint{old,_->old.copy(dateEnabled=true,datePlacement="photo")}
+                    }.apply{tag="border-date-placement:photo"})
+                    element(this,chip(string(R.string.border_panel_date_edge),i.datePlacement=="edge",enabled){
+                        updateImprint{old,_->old.copy(dateEnabled=true,datePlacement="edge")}
+                    }.apply{tag="border-date-placement:edge"})
+                },lp().apply{topMargin=dp(4)})
                 bindEntry(input,error,{updated->restore.visibility=if(updated.imprint.manualDateTime==null) View.GONE else View.VISIBLE}){now,b,raw->
                     if(raw.isNotEmpty()&&ImprintSettings.parseDate(raw)==null) null else {
                         val time=now.imprint.manualDateTime?.substringAfter(' ') ?: "00:00:00"
@@ -328,22 +331,14 @@ internal class IndependentBorderPanel(
     }
 
     /** Zoom the existing ink/texture, not the preview/export geometry or text. */
-    @Suppress("DEPRECATION")
     private fun loadDetail(style:IndependentBorderTemplate):Bitmap?=runCatching {
-        activity.assets.open("independent-border/v1/${style.assetKey}-default.png").use { stream ->
-            val decoder=BitmapRegionDecoder.newInstance(stream,false) ?: return@use null
-            try {
-                val bounds=detailBounds(style,decoder.width,decoder.height)
-                if(style.isMedium)
-                    decoder.decodeRegion(bounds,BitmapFactory.Options())
-                else {
-                    val strip=decoder.decodeRegion(bounds,BitmapFactory.Options()) ?: return@use null
-                    try { compactThumbnail(style,strip,bounds) } finally { strip.recycle() }
-                }
-            }finally{
-                decoder.recycle()
-            }
-        }
+        val source=activity.assets.open("independent-border/v1/${style.assetKey}-default.png").use {
+            BitmapFactory.decodeStream(it)
+        } ?: return@runCatching null
+        val bounds=detailBounds(style,source.width,source.height)
+        val strip=Bitmap.createBitmap(source,bounds.left,bounds.top,bounds.width(),bounds.height())
+        if(strip!==source)source.recycle()
+        if(style.isMedium)strip else try { compactThumbnail(style,strip,bounds) } finally { strip.recycle() }
     }.getOrNull()
 
     private fun compactThumbnail(style:IndependentBorderTemplate,source:Bitmap,bounds:Rect):Bitmap {
@@ -436,7 +431,7 @@ internal class IndependentBorderPanel(
         tag=id;inputType=type;isSingleLine=true;imeOptions=EditorInfo.IME_ACTION_DONE
         filters=arrayOf(InputFilter.LengthFilter(max));setText(value);this.hint=hint;contentDescription=hint
         setPadding(dp(10),0,dp(8),0);minHeight=dp(44);textSize=13f
-        setTextColor(FilmroomPalette.ink);setHintTextColor(FilmroomPalette.muted);background=background(FilmroomPalette.surface)
+        setTextColor(FilmroomPalette.ink);setHintTextColor(FilmroomPalette.muted);background=background(FilmroomPalette.inset,FilmroomPalette.divider)
         isEnabled=enabled
     }
     private fun entryRow(parent:LinearLayout,input:EditText,action:Button){
