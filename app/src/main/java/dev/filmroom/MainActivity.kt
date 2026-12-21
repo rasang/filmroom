@@ -164,7 +164,12 @@ class MainActivity:ComponentActivity() {
                     finishCompositionForParameterEdit()
                     photo.finishCompositionGesture()
                 }
-                if(keepInput && (selected=="independentBorder" || landscapeEditor))builtParameters=next
+                if (keepInput && (selected == "independentBorder" || landscapeEditor)) {
+                    builtParameters = next
+                    // The mounted controls already show this edit. Invalidate their
+                    // previous key so undo can render the prior value in landscape.
+                    landscapeSections["independentBorder"]?.key = emptyList()
+                }
                 model.parameters(next,commit)
             }
         },{

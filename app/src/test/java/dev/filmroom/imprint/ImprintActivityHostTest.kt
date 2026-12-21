@@ -922,4 +922,26 @@ class ImprintActivityHostTest {
             assertTrue(all(f.root).none { it.tag=="border-tools-scroll" })
         }
     }
+
+    @Test fun landscapeUndoAndRedoRebindTheDateFormWithoutLosingThePhoto() {
+        RuntimeEnvironment.setQualifiers("w800dp-h400dp-land-mdpi")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.imprintTools()
+            fun enabled() = (f.tagged("imprint-date-switch") as Switch).isChecked
+            assertFalse(enabled())
+            f.tagged("imprint-date-switch").performClick()
+            f.settle()
+            assertTrue(enabled())
+            assertTrue(f.flow.value.parameters.imprint.dateEnabled)
+            f.vm.undo()
+            f.settle()
+            assertFalse(f.flow.value.parameters.imprint.dateEnabled)
+            assertFalse("Undo must uncheck the date switch as well as clear the preview", enabled())
+            f.vm.redo()
+            f.settle()
+            assertTrue(f.flow.value.parameters.imprint.dateEnabled)
+            assertTrue(enabled())
+            assertSame(f.source, f.flow.value.photo)
+        }
+    }
 }
