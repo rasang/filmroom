@@ -170,12 +170,16 @@ internal class IndependentBorderPanel(
             tag = "border-edit-mark"
             val name = when (val custom = t.modelMark) {
                 "" -> string(R.string.border_panel_hidden)
-                null -> s.parameters.resolvedIndependentBorder?.modelMark?.ifEmpty { null }
+                null -> s.parameters.selectIndependentBorder(t).resolvedIndependentBorder?.modelMark?.ifEmpty { null }
                     ?: string(R.string.border_panel_no_reference)
                 else -> custom
             }
             addView(caption(string(R.string.border_panel_mark_short)))
-            addView(caption(name, muted = true).apply { tag = "border-mark-value" }, weight())
+            addView(caption(name, muted = true).apply {
+                tag = "border-mark-value"
+                maxLines = 2
+                includeFontPadding = false
+            }, weight())
             addView(ImageView(activity).apply {
                 setImageResource(R.drawable.ic_border_edit_mark)
                 setColorFilter(FilmroomPalette.muted)
@@ -246,13 +250,20 @@ internal class IndependentBorderPanel(
         // Keep both segments reachable even with system accessibility fonts.
         val font = resources.configuration.fontScale
         val large = font > 1.22f
-        val min = (dp(if (key == "border-format-orientation") 294 else 274) * maxOf(1f,font)).toInt()
+        val base = when (key) {
+            "border-letters" -> 344
+            "border-format-orientation" -> 294
+            else -> 274
+        }
+        val min = (dp(base) * maxOf(1f,font)).toInt()
         val height = maxOf(dp(48), (dp(34) * font).toInt())
         if (large || resources.configuration.screenWidthDp < 320) {
             addView(HorizontalScrollView(activity).apply {
                 tag = key
                 isFillViewport = true
                 isHorizontalScrollBarEnabled = false
+                // HorizontalScrollView can pass UNSPECIFIED width even to a fixed-width child.
+                controls.minimumWidth = min
                 addView(controls, ViewGroup.LayoutParams(min, -1))
             }, -1, height)
         } else {
