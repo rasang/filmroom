@@ -2,15 +2,11 @@ package dev.filmroom.ui
 
 import android.content.Context
 import android.content.res.ColorStateList
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.RenderEffect
-import android.graphics.Shader
+import android.animation.ValueAnimator
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -28,10 +24,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.filmroom.R
-import kotlin.math.ceil
-import kotlin.math.exp
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal data class FilmPickerChoice(val id:String,val name:String)
@@ -49,9 +42,19 @@ internal class FilmPickerOverlay(
 ):FrameLayout(context) {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
     private val ease=PathInterpolator(.22f,.69f,.20f,1f)
-    private val scrim=View(context).apply{tag="film-stock-scrim";setBackgroundColor(0x6615120f)}
+    private val scrim=View(context).apply{tag="film-stock-scrim";alpha=0f;setBackgroundColor(0x6615120f)}
     private val frozen=ImageView(context).apply{tag="film-stock-frozen";scaleType=ImageView.ScaleType.FIT_XY;visibility=GONE}
-    private val pane=LinearLayout(context).apply{orientation=LinearLayout.VERTICAL}
+    private val pane=LinearLayout(context).apply{orientation=LinearLayout.VERTICAL;alpha=0f}
+    private val floating=FrameLayout(context).apply{clipChildren=false;clipToPadding=false;tag="film-stock-shared"}
+    private val shared=FilmPickerSharedViews(floating)
+    private val backdrop=FilmPickerBackdrop(editor,frozen)
+    private val borrowed=hashSetOf<String>()
+    private var compact: View?=null
+    private var originY=0f
+    private var fraction=0f
+    private var animator:ValueAnimator?=null
+    private var sharedStarted=false
+    private var alignedInitially=false
     private val filters=FrameLayout(context)
     private val close=android.widget.ImageButton(context).apply{
         contentDescription=context.getString(R.string.film_picker_close)
@@ -113,13 +116,12 @@ internal class FilmPickerOverlay(
     private var rows=emptyList<FilmPickerChoice>()
     private var committed=false
     val isExpanded get()=committed && !closing
+    val didOpen get()=committed
     private var closing=false
     private var closed=false
-    private var appliedBlur=-1
     private var shadeStarted=false
     private var priorAccessibility=IMPORTANT_FOR_ACCESSIBILITY_AUTO
     private var priorDescendantFocus:Int?=null
-    private var bitmap:Bitmap?=null
     private val adapter=object:BaseAdapter(){
         override fun getCount()=rows.size
         override fun getItem(position:Int)=rows[position]
@@ -133,7 +135,7 @@ internal class FilmPickerOverlay(
                 compoundDrawablePadding=dp(3)
             }
             val item=rows[position];val on=item.id==selectedId
-            card.tag="film-stock-cell:${item.id}";card.text=FilmStockArtwork.cardLabel(item.id,item.name)
+            card.tag="film-stock-cell:${item.id}";card.alpha=if(shared.hasViews && item.id in borrowed)unit((fraction-.83f)/.17f) else unit((fraction-.12f)/.70f);card.text=FilmStockArtwork.cardLabel(item.id,item.name)
             card.contentDescription=item.name;card.isSelected=on
             card.isEnabled=editable()
             card.setTextColor(if(on)FilmroomPalette.accent else FilmroomPalette.ink)
@@ -149,7 +151,7 @@ internal class FilmPickerOverlay(
     init {
         tag="film-stock-expanded";isClickable=true;isFocusable=true
         addView(frozen,LayoutParams(-1,-1));addView(scrim,LayoutParams(-1,-1))
-        addView(pane,LayoutParams(-1,-1))
+        addView(pane,LayoutParams(-1,-1));addView(floating,LayoutParams(-1,-1))
         pane.isClickable=true
         pane.background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(0x96211f1d.toInt(),0xa91d1c1a.toInt(),0xf222211f.toInt()))
@@ -196,7 +198,12 @@ internal class FilmPickerOverlay(
         setAccessibilityPaneTitle(context.getString(R.string.film_picker_title))
         // The editor receives system-bar padding; copy it so the overlay respects the same insets.
         copyInsets()
-        addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->copyInsets()}
+        addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->
+            copyInsets()
+            if(shadeStarted && !closed){captureCompact();render(fraction)}
+        }
+        grid.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->if(shadeStarted && !closed)renderShared(fraction)}
+        filters.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->if(shadeStarted && !closed)renderShared(fraction)}
         var headerPull=true
         header.setOnTouchListener{_,e->
             when(e.actionMasked){
@@ -246,24 +253,110 @@ internal class FilmPickerOverlay(
         if(selectedId!=id){selectedId=id;adapter.notifyDataSetChanged()}
     }
 
+    fun bindCompact(view:View?) { if(compact==null)compact=view }
+
+    private fun travel()=originY.coerceAtLeast(dp(220).toFloat())
+    private fun unit(v:Float)=v.coerceIn(0f,1f)
+
+    private fun captureCompact(){
+        if(sharedStarted || width==0 || floating.width==0)return
+        val source=compact?.takeIf{it.isAttachedToWindow} ?: return
+        sharedStarted=true
+        val compactFilter=source.findViewWithTag<View>("film-filter-scroll")
+        if(compactFilter!=null)shared.take(FILTER,compactFilter,compactFilter)
+        val scroller=source.findViewWithTag<android.widget.HorizontalScrollView>("film-picker-compact-cards")
+        val strip=scroller?.getChildAt(0) as? ViewGroup
+        if(scroller!=null && strip!=null){
+            val ids=rows.mapTo(hashSetOf()){it.id}
+            val cards=(0 until strip.childCount).map{strip.getChildAt(it)}
+            for(card in cards){
+                val key=card.tag as? String ?: continue
+                if(key in ids)shared.take(key,card,scroller)
+            }
+        }
+        borrowed.clear()
+        borrowed.addAll(shared.keys)
+        if(!alignedInitially) {
+            alignedInitially=true
+            val first=rows.indexOfFirst{it.id in borrowed}
+            if(first>0)grid.setSelection(first/3*3)
+        }
+    }
+
+    internal val expansionProgress get()=fraction
+
+    private fun target(view:View):RectF?{
+        if(!view.isLaidOut || view.width==0 || view.height==0)return null
+        val l=IntArray(2); val b=IntArray(2)
+        view.getLocationInWindow(l);floating.getLocationInWindow(b)
+        val x=(l[0]-b[0]).toFloat()
+        val y=l[1]-b[1]-pane.translationY
+        return RectF(x,y,x+view.width,y+view.height)
+    }
+
+    private fun renderShared(p:Float) {
+        val mix=unit((p-.83f)/.17f)
+        val matching=hashMapOf<String,RectF>()
+        for(i in 0 until grid.childCount){
+            val child=grid.getChildAt(i)
+            val key=(child.tag as? String)?.removePrefix("film-stock-cell:") ?: continue
+            child.alpha=if(key in borrowed && shared.hasViews)mix else unit((p-.12f)/.70f)
+            if(key in borrowed)target(child)?.let{matching[key]=it}
+        }
+        filters.alpha=if(FILTER in borrowed && shared.hasViews)mix else unit((p-.12f)/.70f)
+        target(filters.getChildAt(0) ?: filters)?.let{matching[FILTER]=it}
+        shared.place(p,{matching[it]},mix)
+    }
+
+    private fun render(value:Float){
+        fraction=unit(value)
+        val p=fraction
+        pane.translationY=originY*(1f-p)
+        pane.alpha=unit(p*1.32f)
+        scrim.alpha=p
+        backdrop.setProgress(p,pane.translationY,dp(25).toFloat())
+        renderShared(p)
+    }
+
+    private fun settle(to:Float,duration:Int,after:()->Unit={}){
+        animator?.cancel()
+        if(fraction==to){after();return}
+        var interrupted=false
+        animator=ValueAnimator.ofFloat(fraction,to).apply{
+            this.duration=duration.toLong()
+            interpolator=ease
+            addUpdateListener{render(it.animatedValue as Float)}
+            addListener(object:android.animation.AnimatorListenerAdapter(){
+                override fun onAnimationCancel(animation:android.animation.Animator){interrupted=true}
+                override fun onAnimationEnd(animation:android.animation.Animator){if(!interrupted)after()}
+            })
+            start()
+        }
+    }
+
     fun preview(origin:Float,distance:Float){
         if(committed||closing)return
+        originY=origin
         ensureShade()
-        pane.animate().cancel()
-        pane.translationY=(origin-distance*2.4f).coerceAtLeast(0f)
-        scrim.alpha=(.33f+distance/dp(160)).coerceIn(.3f,1f)
-        renderBlur((dp(6)+distance*.31f).roundToInt().coerceAtMost(dp(20)))
+        captureCompact()
+        animator?.cancel()
+        render(FilmPickerMotion.dragProgress(distance,travel()))
+    }
+
+    fun completeDrag(releaseOpened:Boolean){
+        if(releaseOpened && fraction>=.17f)expand(originY) else dismiss()
     }
 
     fun expand(origin:Float){
         if(committed||closing)return
-        val hadShade=shadeStarted
-        ensureShade();committed=true
-        renderBlur(dp(20))
-        if(!hadShade)pane.translationY=origin
-        pane.animate().translationY(0f).setDuration(330).setInterpolator(ease).start()
-        scrim.animate().alpha(1f).setDuration(270).setInterpolator(ease).start()
-        close.post{
+        if(!shadeStarted)originY=origin
+        ensureShade()
+        captureCompact()
+        committed=true
+        render(fraction)
+        settle(1f,290){
+            shared.returnToCompact()
+            render(1f)
             if(committed && !closing){
                 if(!isInTouchMode)close.requestFocus()
                 close.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
@@ -274,24 +367,34 @@ internal class FilmPickerOverlay(
     fun dismiss(animated:Boolean=true){
         if(closed || closing&&animated)return
         closing=true
-        pane.animate().withEndAction(null).cancel();scrim.animate().cancel()
+        animator?.cancel()
         if(!animated){finishDismiss();return}
-        pane.animate().translationY(height.coerceAtLeast(dp(320)).toFloat()).setDuration(270)
-            .setInterpolator(ease).withEndAction(::finishDismiss).start()
-        scrim.animate().alpha(0f).setDuration(240).start()
+        prepareReverse()
+        settle(0f,260,::finishDismiss)
+    }
+
+    private fun prepareReverse(){
+        if(!shared.hasViews){
+            sharedStarted=false
+            captureCompact()
+        }
     }
 
     private fun showPull(distance:Float){
-        if(!closing){
-            pane.animate().cancel()
-            pane.translationY=(distance*.47f).coerceAtMost(dp(155).toFloat())
+        if(!closing && distance>0f){
+            animator?.cancel()
+            prepareReverse()
+            render(1f-FilmPickerMotion.dragProgress((distance-dp(6)).coerceAtLeast(0f),travel()))
             hint.text=context.getString(if(drag.dismiss())R.string.film_picker_release_to_close else R.string.film_picker_pull_hint)
+        }else if(!closing && shared.hasViews){
+            render(1f)
         }
     }
+
     private fun stopPull(closeNow:Boolean){
         if(closing)return
         if(closeNow){haptic();dismiss();return}
-        pane.animate().translationY(0f).setDuration(195).setInterpolator(ease).start()
+        settle(1f,180){shared.returnToCompact();render(1f)}
         hint.text=context.getString(R.string.film_picker_pull_hint)
     }
 
@@ -304,63 +407,19 @@ internal class FilmPickerOverlay(
             priorDescendantFocus=it.descendantFocusability
             it.descendantFocusability=ViewGroup.FOCUS_BLOCK_DESCENDANTS
         }
-        if(Build.VERSION.SDK_INT<31){
-            bitmap=blurredSnapshot(editor)
-            bitmap?.let{frozen.setImageBitmap(it);frozen.visibility=VISIBLE}
-                ?: scrim.setBackgroundColor(0xff15120f.toInt())
-        }
-    }
-
-    private fun renderBlur(radius:Int){
-        if(Build.VERSION.SDK_INT>=31 && appliedBlur!=radius && radius>0){
-            val r=radius.toFloat()
-            editor.setRenderEffect(RenderEffect.createBlurEffect(r,r,Shader.TileMode.CLAMP))
-            appliedBlur=radius
-        }
     }
 
     private fun finishDismiss(){
         if(closed)return
         closed=true
+        shared.returnToCompact()
         if(shadeStarted){
             editor.importantForAccessibility=priorAccessibility
             priorDescendantFocus?.let{(editor as? ViewGroup)?.descendantFocusability=it}
-            if(Build.VERSION.SDK_INT>=31)editor.setRenderEffect(null)
         }
-        frozen.setImageDrawable(null);bitmap=null
+        backdrop.clear()
         (parent as? ViewGroup)?.removeView(this)
         dismissed()
     }
-
-    /** Android 10/11: capture at bounded resolution and Gaussian-filter only once per opening. */
-    private fun blurredSnapshot(view:View):Bitmap? {
-        if(view.width<=0||view.height<=0)return null
-        return try{
-            val factor=min(1f,276f/max(view.width,view.height))
-            val w=(view.width*factor).roundToInt().coerceAtLeast(1)
-            val h=(view.height*factor).roundToInt().coerceAtLeast(1)
-            val image=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
-            val c=Canvas(image);c.scale(w.toFloat()/view.width,h.toFloat()/view.height)
-            c.drawColor(FilmroomPalette.background);view.draw(c)
-            val pixels=IntArray(w*h);image.getPixels(pixels,0,w,0,0,w,h)
-            val sigma=(dp(12)*factor).coerceIn(1.5f,4.5f)
-            val rad=ceil(sigma*2).toInt()
-            val kernel=FloatArray(rad*2+1){i->exp(-((i-rad)*(i-rad))/(2*sigma*sigma))}
-            val sum=kernel.sum();for(i in kernel.indices)kernel[i]/=sum
-            val tmp=IntArray(w*h)
-            fun pass(input:IntArray,output:IntArray,horizontal:Boolean){
-                for(y in 0 until h)for(x in 0 until w){
-                    var r=0f;var g=0f;var b=0f
-                    for(k in -rad..rad){
-                        val xx=if(horizontal)(x+k).coerceIn(0,w-1)else x
-                        val yy=if(horizontal)y else (y+k).coerceIn(0,h-1)
-                        val p=input[yy*w+xx];val a=kernel[k+rad]
-                        r+=((p ushr 16) and 255)*a;g+=((p ushr 8) and 255)*a;b+=(p and 255)*a
-                    }
-                    output[y*w+x]=Color.rgb(r.roundToInt(),g.roundToInt(),b.roundToInt())
-                }
-            }
-            pass(pixels,tmp,true);pass(tmp,pixels,false);image.setPixels(pixels,0,w,0,0,w,h);image
-        }catch(_:RuntimeException){null}catch(_:OutOfMemoryError){null}
-    }
+    private companion object { const val FILTER="__filters" }
 }

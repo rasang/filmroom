@@ -1450,7 +1450,7 @@ class MainActivity:ComponentActivity() {
         return (loc[1]-hostLoc[1]).toFloat().coerceIn(0f,editorHost.height.toFloat())
     }
 
-    private fun buildFilmPicker():dev.filmroom.ui.FilmPickerOverlay? {
+    private fun buildFilmPicker(anchor:View?):dev.filmroom.ui.FilmPickerOverlay? {
         if(!canOpenFilmPicker())return null
         filmPicker?.let{return it}
         homeMotion?.showCover()
@@ -1465,7 +1465,7 @@ class MainActivity:ComponentActivity() {
                 if(filmPicker===picker){
                     filmPicker=null
                     if(!isDestroyed && !isFinishing){
-                        buildTools()
+                        if(picker.didOpen)buildTools()
                         root.findViewWithTag<View>("film-stock-expand")?.let{
                             if(!it.isInTouchMode)it.requestFocus()
                             it.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
@@ -1475,19 +1475,20 @@ class MainActivity:ComponentActivity() {
             }
         )
         filmPicker=picker
+        picker.bindCompact(anchor ?: root.findViewWithTag<View>("film-selector"))
         editorHost.addView(picker,FrameLayout.LayoutParams(-1,-1))
         return picker
     }
 
-    private fun openFilmPicker(anchor:View?){buildFilmPicker()?.expand(filmPickerOrigin(anchor))}
+    private fun openFilmPicker(anchor:View?){buildFilmPicker(anchor)?.expand(filmPickerOrigin(anchor))}
 
     private fun stockChoices(p:EditorState,s:EditorUiState,target:LinearLayout=tools){
             // Keep the existing tool tabs intact; only compact the stock cards to make room for filters.
             val selector=dev.filmroom.ui.FilmPickerDragLayout(this).apply{
                 orientation=LinearLayout.VERTICAL;tag="film-selector"
                 allowed={canOpenFilmPicker()}
-                progress={distance->buildFilmPicker()?.preview(filmPickerOrigin(this),distance)}
-                finish={open->if(open)openFilmPicker(this) else filmPicker?.dismiss()}
+                progress={distance->if(distance>0f || filmPicker!=null)buildFilmPicker(this)?.preview(filmPickerOrigin(this),distance)}
+                finish={open->filmPicker?.completeDrag(open)}
             }
             target.addView(selector,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
             fun drawSelector(){
@@ -1508,7 +1509,7 @@ class MainActivity:ComponentActivity() {
                 val shown=filteredFilms()
                 val cardWidth=dp(112)
                 val labelLines=films.maxOf { dev.filmroom.ui.FilmStockArtwork.cardLabel(it.id,it.name).lines().size }
-                val carousel=dev.filmroom.ui.FilmStockScrollView(this,cardWidth,56).apply{isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false}
+                val carousel=dev.filmroom.ui.FilmStockScrollView(this,cardWidth,56).apply{tag="film-picker-compact-cards";isHorizontalScrollBarEnabled=false;isVerticalScrollBarEnabled=false}
                 val cards=row().apply{gravity=Gravity.TOP;isBaselineAligned=false};carousel.addView(cards)
                 val referenceCards=ArrayList<View>()
                 for(film in films){

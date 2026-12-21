@@ -2,9 +2,11 @@ package dev.filmroom.ui
 
 import android.app.Activity
 import android.graphics.Canvas
-import android.graphics.drawable.ColorDrawable
 import android.widget.ImageView
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.view.Gravity
 import android.widget.GridView
 import android.widget.TextView
 import android.view.MotionEvent
@@ -79,7 +81,7 @@ class FilmPickerOverlayHostTest {
     }
     @Test
     @Config(sdk=[29, 30])
-    fun android10And11CaptureBackdropOrFullyHideTheEditor() {
+    fun android10And11BlendBackdropOrKeepOnlyProgressiveScrim() {
         for (captureFails in listOf(false, true)) {
             val a=Robolectric.buildActivity(Activity::class.java).setup().get()
             val editor=object:View(a) {
@@ -96,15 +98,20 @@ class FilmPickerOverlayHostTest {
             val one=FilmPickerChoice("kodak_portra_400","Kodak Portra 400")
             val view=FilmPickerOverlay(a,editor,{listOf(one)},{one.id},{true},{View(a)},{},{})
             host.addView(view,FrameLayout.LayoutParams(-1,-1))
-            view.expand(200f)
+            view.preview(200f,50f)
             val frozen=view.findViewWithTag<ImageView>("film-stock-frozen")
             val scrim=view.findViewWithTag<View>("film-stock-scrim")
             if(captureFails){
                 assertEquals(View.GONE,frozen.visibility)
-                assertEquals(255,(scrim.background as ColorDrawable).color ushr 24)
+                assertEquals(view.expansionProgress,scrim.alpha,.001f)
+                assertTrue(scrim.alpha<.5f)
             }else{
                 assertEquals(View.VISIBLE,frozen.visibility)
                 assertNotNull(frozen.drawable)
+                assertEquals(view.expansionProgress,frozen.alpha,.001f)
+                view.preview(200f,10f)
+                assertEquals(view.expansionProgress,frozen.alpha,.001f)
+                assertTrue(frozen.alpha<.1f)
             }
             assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,editor.importantForAccessibility)
             view.dismiss(false)
@@ -130,4 +137,49 @@ class FilmPickerOverlayHostTest {
         view.dismiss(false)
     }
 
+    @Test fun compactControlsAreTheSameLiveViewsDuringDragAndReturnOnCancellation() {
+        val a=Robolectric.buildActivity(Activity::class.java).setup().get()
+        val editor=FrameLayout(a)
+        val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
+        fun layout(){
+            host.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(720,View.MeasureSpec.EXACTLY))
+            host.layout(0,0,360,720)
+        }
+        val compact=LinearLayout(a).apply{orientation=LinearLayout.VERTICAL}
+        editor.addView(compact,FrameLayout.LayoutParams(360,150,Gravity.BOTTOM))
+        val stock=FilmPickerChoice("kodak_portra_400","Kodak Portra 400")
+        val filter=HorizontalScrollView(a).apply{tag="film-filter-scroll";addView(TextView(a).apply{text="Existing"})}
+        compact.addView(filter,LinearLayout.LayoutParams(315,40))
+        val strip=LinearLayout(a).apply{orientation=LinearLayout.HORIZONTAL}
+        val card=TextView(a).apply{tag=stock.id;text=stock.name;isClickable=true}
+        strip.addView(card,LinearLayout.LayoutParams(100,95))
+        compact.addView(HorizontalScrollView(a).apply{tag="film-picker-compact-cards";addView(strip)},
+            LinearLayout.LayoutParams(360,95))
+        a.setContentView(host)
+        val overlay=FilmPickerOverlay(a,editor,{listOf(stock)},{stock.id},{true},
+            {TextView(a).apply{text="Expanded filters"}},{},{})
+        overlay.bindCompact(compact)
+        host.addView(overlay,FrameLayout.LayoutParams(-1,-1))
+        layout()
+        val floating=overlay.findViewWithTag<FrameLayout>("film-stock-shared")
+        val scrim=overlay.findViewWithTag<View>("film-stock-scrim")
+        overlay.preview(570f,0f)
+        assertEquals(0f,overlay.expansionProgress,.001f)
+        assertEquals(0f,scrim.alpha,.001f)
+        assertSame(floating,filter.parent)
+        assertSame(floating,card.parent)
+        val atRestY=card.translationY
+        overlay.preview(570f,170f)
+        assertEquals(170f/570f,overlay.expansionProgress,.001f)
+        assertTrue(card.translationY<atRestY)
+        assertEquals(overlay.expansionProgress,scrim.alpha,.001f)
+        overlay.preview(570f,20f)
+        assertTrue(card.translationY>atRestY-50f)
+        overlay.dismiss(false)
+        assertSame(compact,filter.parent)
+        assertSame(strip,card.parent)
+        assertTrue(card.isClickable)
+        assertEquals(1,host.childCount)
+    }
 }

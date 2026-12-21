@@ -18,11 +18,11 @@ internal class FilmPickerDragLayout(context:Context):LinearLayout(context) {
     override fun dispatchTouchEvent(e:MotionEvent):Boolean {
         when(e.actionMasked){
             MotionEvent.ACTION_DOWN->if(allowed()){
-                downY=e.y
+                downY=e.rawY
                 // Give this region the first vertical move inside the landscape tools scroller.
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
-            MotionEvent.ACTION_MOVE->if(!dragging&&e.y-downY>ViewConfiguration.get(context).scaledTouchSlop)
+            MotionEvent.ACTION_MOVE->if(!dragging&&e.rawY-downY>ViewConfiguration.get(context).scaledTouchSlop)
                 parent?.requestDisallowInterceptTouchEvent(false)
             MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->parent?.requestDisallowInterceptTouchEvent(false)
         }
@@ -31,11 +31,11 @@ internal class FilmPickerDragLayout(context:Context):LinearLayout(context) {
 
     override fun onInterceptTouchEvent(e:MotionEvent):Boolean {
         when(e.actionMasked){
-            MotionEvent.ACTION_DOWN->{recognizer.begin(e.x,e.y);dragging=false}
-            MotionEvent.ACTION_MOVE->if(e.pointerCount==1 && allowed() && recognizer.compactDistance(e.x,e.y)>0f){
+            MotionEvent.ACTION_DOWN->{recognizer.begin(e.rawX,e.rawY);dragging=false}
+            MotionEvent.ACTION_MOVE->if(e.pointerCount==1 && allowed() && recognizer.compactDistance(e.rawX,e.rawY)>0f){
                 dragging=true
                 parent?.requestDisallowInterceptTouchEvent(true)
-                progress(recognizer.compactDistance(e.x,e.y))
+                // Android cancels the old child target before controls are lifted on the next move.
                 return true
             }
         }
@@ -45,8 +45,11 @@ internal class FilmPickerDragLayout(context:Context):LinearLayout(context) {
     override fun onTouchEvent(e:MotionEvent):Boolean {
         if(!dragging)return super.onTouchEvent(e)
         when(e.actionMasked){
-            MotionEvent.ACTION_MOVE->progress(recognizer.compactDistance(e.x,e.y))
-            MotionEvent.ACTION_UP->{dragging=false;finish(recognizer.expand(e.x,e.y))}
+            MotionEvent.ACTION_MOVE->progress(recognizer.compactDistance(e.rawX,e.rawY))
+            MotionEvent.ACTION_UP->{
+                progress(recognizer.compactDistance(e.rawX,e.rawY))
+                dragging=false;finish(recognizer.expand(e.rawX,e.rawY))
+            }
             MotionEvent.ACTION_POINTER_DOWN,MotionEvent.ACTION_CANCEL->{dragging=false;finish(false)}
         }
         return true

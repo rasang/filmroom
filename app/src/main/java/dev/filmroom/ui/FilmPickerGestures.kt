@@ -9,13 +9,14 @@ internal class FilmPickerGestures(private val slop: Float, private val commit: F
     private var lastY=0f
     private var horizontal=false
     private var compactLocked=false
+    private var verticalStart=0f
     private var topReady=false
     var pull=0f
         private set
 
     fun begin(x:Float,y:Float,atTop:Boolean=false) {
         originX=x;originY=y;lastY=y;topReady=atTop
-        horizontal=false;compactLocked=false;pull=0f
+        horizontal=false;compactLocked=false;verticalStart=0f;pull=0f
     }
 
     fun compactDistance(x:Float,y:Float):Float {
@@ -23,8 +24,11 @@ internal class FilmPickerGestures(private val slop: Float, private val commit: F
         val up=originY-y
         if(!compactLocked && dx>slop && dx>abs(up))horizontal=true
         if(horizontal)return 0f
-        if(!compactLocked && up>slop && up>dx*1.2f)compactLocked=true
-        return if(compactLocked)up.coerceAtLeast(0f) else 0f
+        if(!compactLocked && up>slop && up>dx*1.2f){
+            compactLocked=true
+            verticalStart=slop
+        }
+        return if(compactLocked)(up-verticalStart).coerceAtLeast(0f) else 0f
     }
 
     fun expand(x:Float,y:Float)=compactDistance(x,y)>=commit
