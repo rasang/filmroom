@@ -70,12 +70,12 @@ internal class FilmPickerOverlay(
         tooltipText=contentDescription
         setImageResource(R.drawable.ic_film_picker_top)
         scaleType=ImageView.ScaleType.CENTER
-        imageTintList=ColorStateList.valueOf(FilmroomPalette.ink)
-        background=RippleDrawable(ColorStateList.valueOf(0x24ffffff),GradientDrawable().apply{
+        imageTintList=ColorStateList.valueOf(FilmroomPalette.onAccent)
+        background=RippleDrawable(ColorStateList.valueOf(0x22181818),GradientDrawable().apply{
             shape=GradientDrawable.OVAL
-            setColor(FilmroomPalette.raised)
-            setStroke(dp(1),FilmroomPalette.divider)
+            setColor(FilmroomPalette.accent)
         },null)
+        elevation=dp(3).toFloat()
         setPadding(0,0,0,0)
         visibility=GONE
         tag="film-stock-top"

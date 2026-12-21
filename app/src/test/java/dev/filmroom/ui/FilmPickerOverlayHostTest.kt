@@ -336,6 +336,10 @@ class FilmPickerOverlayHostTest {
         assertEquals(View.GONE,top.visibility)
         assertNotNull(top.drawable)
         assertTrue(top.contentDescription.isNotBlank())
+        assertEquals(FilmroomPalette.onAccent,top.imageTintList?.defaultColor)
+        val plate=(top.background as android.graphics.drawable.RippleDrawable).getDrawable(0)
+                as android.graphics.drawable.GradientDrawable
+        assertEquals(FilmroomPalette.accent,plate.color?.defaultColor)
         grid.scrollTo(0,390)
         f.layout()
         assertTrue("scroll=${grid.scrollY} viewport=${grid.height}",grid.scrollY>0)
