@@ -1,6 +1,8 @@
 package dev.filmroom.presets
 
 import android.app.Application
+import dev.filmroom.border.IndependentBorderSelection
+import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.imprint.ImprintSettings
 import dev.filmroom.model.CompositionTransform
@@ -171,10 +173,16 @@ class SavedPresetStoreHostTest {
         val fields = EditorState::class.java.declaredFields.filter {
             !Modifier.isStatic(it.modifiers) && !it.isSynthetic
         }
-        assertEquals("Update this fixture when the editor parameters change", 91, fields.size)
+        val selected = IndependentBorderSelection.Template(
+            IndependentBorderTemplate.SINGLE_RAIL_120, frame = 27, modelMark = "TEST 400",
+        )
+        val modern = input.selectIndependentBorder(selected)
+        assertEquals("Update this fixture when the editor parameters change", 92, fields.size)
         fields.forEach { field ->
             field.isAccessible = true
-            assertNotEquals("Fixture must exercise ${field.name}", field.get(defaults), field.get(input))
+            // Keep the legacy border fixture populated while exercising the mutually exclusive new selection.
+            val sample = if (field.name == "independentBorder") modern else input
+            assertNotEquals("Fixture must exercise ${field.name}", field.get(defaults), field.get(sample))
         }
         val file = target()
         val saved = SavedPresetStore(file).save("金色 120 全参数", input)
@@ -187,7 +195,15 @@ class SavedPresetStoreHostTest {
         assertEquals(input.composition, restored.parameters().composition)
         assertTrue("Stored correction preference is not its disabled direct-route value", restored.parameters().scanWhiteCorrection)
         assertFalse(restored.parameters().effectiveScanWhiteCorrection)
-        assertTrue(JSONObject(restored.snapshot).has("preferredOutputRoute"))
+        val legacyJson = JSONObject(restored.snapshot)
+        assertTrue(legacyJson.has("preferredOutputRoute"))
+        assertFalse(legacyJson.has("independentBorder"))
+
+        val modernSaved = SavedPresetStore(file).save("独立 120 片边", modern)
+        val modernRestored = SavedPresetStore(file).list().single { it.id == modernSaved.id }
+        assertEquals(modern, modernRestored.parameters())
+        assertEquals(selected, modernRestored.parameters().independentBorder)
+        assertEquals(modern.json(), modernRestored.snapshot)
     }
 
     @Test fun all120FormatsBothDirectionsAnd135LatentDirectionAreRetained() {
