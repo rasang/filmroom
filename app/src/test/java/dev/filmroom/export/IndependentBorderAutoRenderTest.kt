@@ -102,7 +102,7 @@ class IndependentBorderAutoRenderTest {
     }
 
     @Test fun oldEditable135GetsFullGeometryWhileFrozenQueueStaysExact() {
-        for (version in 1..4) {
+        for (version in 1..5) {
             val legacy = square.copy(artworkVersion = version)
             val editor = selected("kodak_gold_200", legacy)
             val restored = EditorState.fromJson(editor.json())
@@ -113,7 +113,7 @@ class IndependentBorderAutoRenderTest {
             assertEquals(if(version==2) 1440 to 1264 else 1520 to 1400, old.outputWidth to old.outputHeight)
             val fresh = ExportGeometry.freeze(restored,1440,960,1440,960).border!!
             assertEquals(1520 to 1400, fresh.outputWidth to fresh.outputHeight)
-            assertEquals(5, fresh.independentSelection?.artworkVersion)
+            assertEquals(6, fresh.independentSelection?.artworkVersion)
             assertTrue(legacy.allowsFrozenInk(fresh.independentSelection!!))
             val continued = ExportJob(ExportJobStore.newId(),1,restored,1440,960,ExportFormat.JPEG,95,
                 sourceWidth=1440,sourceHeight=960,border=old)

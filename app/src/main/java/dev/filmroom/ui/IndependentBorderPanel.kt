@@ -95,11 +95,17 @@ internal class IndependentBorderPanel(
             portrait=portrait,whiteHoles=!medium)
     }
     private fun preferred(medium:Boolean)=(if(medium)draft120 else draft135) ?: default(medium)
-    // Keep style and orientation per format. Carry the user's intent verbatim:
+    // The destination supplies its style, 120 size or 135 perforations.
+    // Carry the current orientation, visible frame number and lettering intent:
     // null follows the target gauge, "" hides the mark, other text is shared.
     private fun forFormat(current: Template, medium: Boolean): Template =
         if (current.style.isMedium == medium) current
-        else preferred(medium).copy(frame = current.displayedFrame, modelMark = current.modelMark, shortMark = null)
+        else preferred(medium).copy(
+            portrait = current.portrait,
+            frame = current.displayedFrame,
+            modelMark = current.modelMark,
+            shortMark = null,
+        )
     private fun mutate(transform:(Template)->Template){
         val s=state();val t=s.parameters.activeIndependentBorder ?:return
         if(!s.editable)return

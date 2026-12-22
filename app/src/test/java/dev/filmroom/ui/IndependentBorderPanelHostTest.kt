@@ -96,7 +96,7 @@ class IndependentBorderPanelHostTest {
         }
     }
 
-    @Test fun masterFirstDisablesControlsAndRemembersFormatOrientationsAndWhitePreference() {
+    @Test fun masterDisablesControlsAndSharesOrientationButKeepsFormatAndWhitePreference() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host->
             val activity=host.get()
             activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
@@ -153,13 +153,14 @@ class IndependentBorderPanelHostTest {
             assertTrue(find("border-orientation:1").isSelected)
             click("border-format:120")
             verifyRows("border-size")
+            assertTrue(find("border-orientation:1").isSelected)
             assertEquals(29,now.parameters.activeIndependentBorder!!.frame)
             for(format in MediumFormat.entries){
                 click("border-size")
                 field("border-size:${format.name}").performClick()
                 assertEquals(format,now.parameters.activeIndependentBorder!!.mediumFormat)
+                assertTrue(format.name, now.parameters.activeIndependentBorder!!.portrait)
             }
-            assertFalse(now.parameters.activeIndependentBorder!!.portrait)
             click("border-format:135")
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
@@ -172,8 +173,7 @@ class IndependentBorderPanelHostTest {
             assertEquals(IndependentBorderTemplate.SOLID_SQUARES_135,now.parameters.activeIndependentBorder!!.style)
             click("border-format:120")
             assertEquals(MediumFormat.MF617,now.parameters.activeIndependentBorder!!.mediumFormat)
-            assertFalse(now.parameters.activeIndependentBorder!!.portrait)
-            click("border-orientation:1")
+            assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             click("border-edit-mark")
             (field("border-mark-input") as EditText).setText("USER 617")
             confirm()
@@ -203,6 +203,49 @@ class IndependentBorderPanelHostTest {
             click("border-next-frame")
             click("border-format:120")
             assertEquals(beforeDisable.copy(frame=38),now.parameters.activeIndependentBorder)
+        }
+    }
+
+    @Test fun formatPickerUsesCurrentOrientationEvenAfterRestartWithOppositeSavedDrafts() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
+            var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
+                "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
+            fun panel() = IndependentBorderPanel(activity, { now }, { now = now.copy(parameters = it) }, {})
+            var ui = panel()
+            fun click(tag: String) { ui.create().findViewWithTag<View>(tag).performClick() }
+            fun active() = checkNotNull(now.parameters.activeIndependentBorder)
+            click("border-master-switch")
+            click("border-white-holes")
+            click("border-format:120")
+            click("border-size")
+            field("border-size:MF617").performClick()
+            click("border-orientation:1")
+            val portrait = active()
+            assertTrue(portrait.portrait)
+
+            ui = panel()
+            click("border-style-preview")
+            field("border-format:135").performClick()
+            dialog().cancel()
+            assertEquals(portrait, active())
+            click("border-style-preview")
+            field("border-format:135").performClick()
+            field("border-template:02-line").performClick()
+            assertTrue(active().portrait)
+            assertFalse(active().whiteHoles)
+            click("border-orientation:0")
+            assertFalse(active().portrait)
+
+            ui = panel()
+            click("border-style-preview")
+            field("border-format:120").performClick()
+            confirm()
+            assertEquals(portrait.copy(portrait = false), active())
+            click("border-format:135")
+            assertFalse(active().portrait)
+            assertEquals(IndependentBorderTemplate.COLOR_LINES_135, active().style)
         }
     }
 

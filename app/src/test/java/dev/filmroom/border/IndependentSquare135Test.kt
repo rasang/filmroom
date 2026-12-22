@@ -57,6 +57,34 @@ class IndependentSquare135Test {
         listOf(image, old, last).forEach { it.recycle() }
     }
 
+    @Test fun lastNumberedHalfFrameStaysContinuousAcrossFrames60And61() {
+        val lower = IndependentBorderArtwork.Detail(style, assets, Rect(0, 1280, 1520, 1400))
+        val frames = (60..62).map { lower.render(selection.copy(frame = it)) }
+        val frozen61 = lower.render(selection.copy(frame = 61, artworkVersion = 5))
+        try {
+            fun verify(start: Int, halfFrame: Int?) {
+                val data = IndependentSquare135.dataTrack(halfFrame)
+                val clock = IndependentSquare135.clockTrack(data.length)
+                for (bit in data.indices) {
+                    val x = start + 16 * bit + 8
+                    val image = frames[x / 1520]
+                    fun printed(y: Int) = Color.red(image.getPixel(x % 1520, y - 1280)) > 100
+                    assertEquals("clock at x=$x", clock[bit] == '1', printed(1344))
+                    assertEquals("data at x=$x", data[bit] == '1', printed(1381))
+                }
+            }
+            verify(1276, 121) // Both halves of 60A still carry the frame number.
+            verify(1520 + 580, null) // 61 and 61A use the shorter product-only code.
+            verify(1520 + 1340, null)
+            // The final clock module of 60A is absent in a queued v5 frame 61.
+            assertTrue(Color.red(frames[1].getPixel(244, 1344 - 1280)) > 100)
+            assertTrue(Color.red(frozen61.getPixel(244, 1344 - 1280)) < 64)
+        } finally {
+            frozen61.recycle()
+            frames.forEach { it.recycle() }
+        }
+    }
+
     @Test fun squarePairsStayWithTheTextAndDisappearWhenItIsCleared() {
         val upper = IndependentBorderArtwork.Detail(style, assets, Rect(0, 0, 1520, 80))
         fun pixels(model: String): List<Int> {

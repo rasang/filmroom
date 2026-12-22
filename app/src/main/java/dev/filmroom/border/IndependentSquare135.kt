@@ -8,12 +8,13 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import kotlin.math.roundToInt
 
-/** 03-square v5, in the original 40 px/mm landscape atlas. Reference frames
+/** 03-square, in the original 40 px/mm landscape atlas. Reference frames
  * 26A, 27 and 27A: https://www.abroad-o.com/image/2color_nega1.jpg
  * The DX product belongs to this early 160NC design, independent of editable text.
  * This is a display reconstruction, not a machine-readability guarantee.
  */
 internal object IndependentSquare135 {
+    const val VERSION = 6
     private const val HALF_PITCH = 760 // 19 mm between successive full/half-frame marks
     private const val NUMBER_X = 428
     private const val STEP = 16 // 0.40 mm per clock element
@@ -34,8 +35,10 @@ internal object IndependentSquare135 {
     internal fun clockTrack(length: Int): String =
         "11111" + "01".repeat((length - 8) / 2) + "0" + "111"
 
-    fun draw(canvas: Canvas, base: Bitmap, region: Rect, frame: Int, model: String?,
+    fun draw(canvas: Canvas, base: Bitmap, region: Rect, selection: IndependentBorderSelection.Template,
              numbers: Typeface, letters: Typeface) {
+        val frame = selection.displayedFrame
+        val model = selection.modelMark
         val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = INK; textSize = 128f }
         // The original model and numbers are already absent from the clean plate.
         // Extend adjacent unprinted emulsion over the baked bars and square pairs.
@@ -86,7 +89,11 @@ internal object IndependentSquare135 {
         clear(Rect(0, 1324, 1520, 1344), Rect(0, 1325, 1520, 1400))
         // The two cropped ends belong to adjacent A marks, not a repeated whole code.
         for (offset in -1..1) {
-            val data = dataTrack(if (frame <= 60) frame * 2 + offset else null)
+            val halfFrame = frame * 2 + offset
+            // Frozen v5 jobs chose one length for the whole image. In v6 the
+            // left edge of 61 completes the numbered 60A started in frame 60.
+            val numbered = if (selection.artworkVersion == 5) frame <= 60 else halfFrame in 0..121
+            val data = dataTrack(if (numbered) halfFrame else null)
             val start = START + offset * HALF_PITCH + (31 - data.length) * STEP / 2
             fun track(bits: String, top: Float, bottom: Float) {
                 for (i in bits.indices) if (bits[i] == '1') {

@@ -9,7 +9,7 @@ class IndependentFull135Test {
     @Test fun every135KeepsFullRailsAndEndsWithoutResamplingTheOpening() {
         for (style in styles) for (portrait in listOf(false, true)) {
             val s = IndependentBorderSelection.Template(style, portrait = portrait)
-            assertEquals(if (style == IndependentBorderTemplate.SOLID_SQUARES_135) 5 else 4, s.artworkVersion)
+            assertEquals(if (style == IndependentBorderTemplate.SOLID_SQUARES_135) 6 else 4, s.artworkVersion)
             val w = if (portrait) 960 else 1440
             val h = if (portrait) 1440 else 960
             val layout = IndependentBorderLayout.freeze(s, w, h)

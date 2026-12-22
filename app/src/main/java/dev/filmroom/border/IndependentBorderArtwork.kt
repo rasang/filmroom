@@ -256,7 +256,7 @@ internal object IndependentBorderArtwork {
                     return checkNotNull(Typeface.Builder(assets, safe(slot.getJSONObject("font").getString("path"))).build())
                 }
                 checkActive()
-                IndependentSquare135.draw(canvas, base, region, selection.displayedFrame, selection.modelMark,
+                IndependentSquare135.draw(canvas, base, region, selection,
                     font("n"), font("model"))
                 return
             }

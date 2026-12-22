@@ -128,7 +128,7 @@ enum class IndependentBorderTemplate(
     // Earlier snapshots include stock-specific codes baked into the template scans.
     internal val modelOnlyVersion get() = if (isMedium) 3 else 4
     // The positions of the four 160NC squares were baked in through v4.
-    internal val currentArtworkVersion get() = if (this == SOLID_SQUARES_135) 5 else modelOnlyVersion
+    internal val currentArtworkVersion get() = if (this == SOLID_SQUARES_135) IndependentSquare135.VERSION else modelOnlyVersion
 
     companion object {
         fun parse(wireId: String): IndependentBorderTemplate = entries.firstOrNull { it.wireId == wireId }
