@@ -466,10 +466,10 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         val rw=right-l;val rh=bottom-top
         if(rw<=0.0 || rh<=0.0)return
         val aspect=rw*canonicalWidth/(rh*canonicalHeight)
+        // Reject an impossible handle move before constructing the rotation transform.
+        if(!aspect.isFinite() || aspect !in (1.0/30000.0)..30000.0)return
         val zoom=minOf(1.0,aspect/(canonicalWidth.toDouble()/canonicalHeight))/rw/CompositionTransform(targetAspect=aspect,straightenDegrees=composition.straightenDegrees).rotationCover(canonicalWidth,canonicalHeight)
-        // Extreme source aspects can make a handle request impossible within the serialized contract.
-        // Reject that MOVE, preserving the last valid crop rather than crashing or stretching it.
-        if(!aspect.isFinite() || aspect !in (1.0/30000.0)..30000.0 || !zoom.isFinite() || zoom<1.0-1e-9 || zoom>16.0+1e-9)return
+        if(!zoom.isFinite() || zoom<1.0-1e-9 || zoom>16.0+1e-9)return
         editComposition(CropSettings.fromRect(CompositionTransform.Rect(l,top,rw,rh),canonicalWidth,canonicalHeight,straightenDegrees=composition.straightenDegrees).transform)
     }
     override fun onTouchEvent(e:MotionEvent):Boolean {
