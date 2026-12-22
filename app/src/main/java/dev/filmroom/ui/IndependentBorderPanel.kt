@@ -22,6 +22,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioGroup
@@ -92,6 +93,10 @@ internal class IndependentBorderPanel(
             portrait=portrait,whiteHoles=!medium)
     }
     private fun preferred(medium:Boolean)=(if(medium)draft120 else draft135) ?: default(medium)
+    // Keep each format's style and orientation, but carry the number the user sees.
+    private fun forFormat(current: Template, medium: Boolean): Template =
+        if (current.style.isMedium == medium) current
+        else preferred(medium).copy(frame = current.displayedFrame)
     private fun mutate(transform:(Template)->Template){
         val s=state();val t=s.parameters.activeIndependentBorder ?:return
         if(!s.editable)return
@@ -134,7 +139,7 @@ internal class IndependentBorderPanel(
         }
         val controls = row().apply {
             addView(exposure, weight(1.22f))
-            addView(formats(medium, enabled) { use120 -> mutate { preferred(use120) } }, weight())
+            addView(formats(medium, enabled) { use120 -> mutate { forFormat(it, use120) } }, weight())
             val names = listOf(string(R.string.border_panel_landscape_short), string(R.string.border_panel_portrait_short))
             addView(segments("border-orientation", names, if (t.portrait) 1 else 0, enabled) { i ->
                 mutate { it.copy(portrait = i == 1) }
@@ -186,9 +191,13 @@ internal class IndependentBorderPanel(
             }, dp(17), dp(17))
             action(enabled, string(R.string.border_panel_edit_mark) + " · " + name) { showInput(true) }
         }
-        val n = t.frame ?: initialNumber(t)
+        val n = t.displayedFrame
         val frame = row().apply {
-            addView(caption(string(R.string.border_panel_frame_short)), weight(1.12f))
+            addView(caption(string(R.string.border_panel_frame_short)).apply {
+                tag = "border-frame-label"
+                isEnabled = enabled
+                alpha = if (enabled) 1f else .38f
+            }, weight(1.12f))
             fun numberButton(label: String, key: String, hint: Int, available: Boolean, click: () -> Unit) =
                 chip(label, false, enabled && available, click).apply {
                     tag = key
@@ -199,13 +208,13 @@ internal class IndependentBorderPanel(
                     textSize = 16f
                 }
             addView(numberButton("−", "border-previous-frame", R.string.border_panel_previous_frame, n > 1) {
-                mutate { it.copy(frame = ((it.frame ?: initialNumber(it)) - 1).coerceAtLeast(1)) }
+                mutate { it.copy(frame = (it.displayedFrame - 1).coerceAtLeast(1)) }
             }, weight())
             addView(numberButton(n.toString(), "border-edit-frame", R.string.border_panel_frame, true) {
                 showInput(false)
             }.apply { setTextColor(FilmroomPalette.accent); textSize = 14f }, weight())
             addView(numberButton("+", "border-next-frame", R.string.border_panel_next_frame, n < 99) {
-                mutate { it.copy(frame = ((it.frame ?: initialNumber(it)) + 1).coerceAtMost(99)) }
+                mutate { it.copy(frame = (it.displayedFrame + 1).coerceAtMost(99)) }
             }, weight())
         }
         return column().apply {
@@ -328,9 +337,6 @@ internal class IndependentBorderPanel(
                 if (active) check(option.id)
             }
         }
-    private fun initialNumber(t:Template)=when(t.style.assetKey){
-        "02-line"->17;"03-square"->29;"06-plate","07-split"->8;"08-one","09-both"->10;"10-mplate"->9;else->25
-    }
     private fun addInlineError(parent:LinearLayout,message:Int)=TextView(activity).apply{
         tag="border-inline-error"
         text=string(message)
@@ -355,7 +361,7 @@ internal class IndependentBorderPanel(
             .setNegativeButton(ImprintText.CANCEL.text(activity), null)
             .setPositiveButton(ImprintText.APPLY.text(activity), null)
             .create()
-        fun draft(medium: Boolean): Template = if (medium == before.style.isMedium) before else preferred(medium)
+        fun draft(medium: Boolean): Template = forFormat(before, medium)
         var medium = restored?.getBoolean("medium") ?: before.style.isMedium
         var size = restored?.getString("format")?.let { MediumFormat.valueOf(it) }
             ?: draft(true).mediumFormat!!
@@ -415,22 +421,29 @@ internal class IndependentBorderPanel(
         val before = now.parameters.activeIndependentBorder ?: return
         if (!now.editable || dialog?.isShowing == true) return
         val content = column().apply { setPadding(dp(18),dp(8),dp(18),dp(8)) }
-        val initial = if (mark) before.modelMark.orEmpty() else before.frame?.toString().orEmpty()
-        val placeholder = if (mark)
+        val stockText = if (mark)
             now.parameters.selectIndependentBorder(before.copy(modelMark=null)).resolvedIndependentBorder
-                ?.modelMark?.takeIf { it.isNotEmpty() } ?: string(R.string.border_panel_no_reference)
-            else string(R.string.border_panel_original_frame)
-        val input = entry(restored?.getString("text") ?: initial, placeholder, if (mark) 32 else 2,
+                ?.modelMark.orEmpty()
+        else ""
+        // A stock without a reference and an explicitly hidden label can both be blank.
+        // Keep the user's intent when applying an untouched field or restoring a draft.
+        var followStock = restored?.getBoolean("followStock") ?: (before.modelMark == null)
+        val initial = if (mark) before.modelMark ?: stockText else before.frame?.toString().orEmpty()
+        fun placeholder() = string(when {
+            !mark -> R.string.border_panel_original_frame
+            followStock && stockText.isEmpty() -> R.string.border_panel_no_reference
+            else -> R.string.border_panel_hidden
+        })
+        val input = entry(restored?.getString("text") ?: initial, placeholder(), if (mark) 32 else 2,
             if (mark) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else InputType.TYPE_CLASS_NUMBER,
             if (mark) "border-mark-input" else "border-frame-input", true)
-        content.addView(input,lp())
+        val markRow = if (mark) row().apply {
+            input.contentDescription = string(R.string.border_panel_mark)
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+        } else null
+        content.addView(markRow ?: input, lp())
         val error = addInlineError(content,if (mark) R.string.independent_border_mark_invalid else R.string.independent_border_number_invalid)
         content.addView(label(if (mark) R.string.border_panel_mark_help else R.string.border_panel_frame_help),lp())
-        val hidden = if (mark) toggle(string(R.string.independent_border_hide_model),
-            restored?.getBoolean("hidden") ?: (before.modelMark == ""), true, "border-hide-mark") {
-            input.isEnabled = !it
-            if (it) error.visibility = View.GONE
-        }.also { content.addView(it,lp()); input.isEnabled = !it.isChecked } else null
         val picker = AlertDialog.Builder(activity)
             .setTitle(if (mark) R.string.border_panel_mark else R.string.border_panel_frame)
             .setView(ScrollView(activity).apply { addView(content) })
@@ -440,7 +453,7 @@ internal class IndependentBorderPanel(
         fun valid(): Boolean {
             val text = input.text.toString()
             val ok = when {
-                hidden?.isChecked == true || text.isEmpty() -> true
+                text.isEmpty() -> true
                 mark -> text.all { it in ' '..'~' || it == 'Ⅲ' }
                 else -> text.toIntOrNull() in 1..99
             }
@@ -454,38 +467,57 @@ internal class IndependentBorderPanel(
                 when {
                     it != before -> it
                     !mark -> it.copy(frame = text.toIntOrNull())
-                    hidden?.isChecked == true -> it.copy(modelMark = "")
-                    else -> it.copy(modelMark = text.trim().ifEmpty { null })
+                    else -> it.copy(modelMark = if (followStock) null else text.trim())
                 }
             }
             picker.dismiss()
         }
-        input.doAfterTextChanged { valid() }
+        input.doAfterTextChanged {
+            if (mark) {
+                followStock = false
+                input.hint = placeholder()
+            }
+            valid()
+        }
         input.setOnEditorActionListener { _, action, event ->
             val done = action == EditorInfo.IME_ACTION_DONE ||
                 (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_UP)
             if (done) applyInput()
             done
         }
-        content.addView(chip(string(if (mark) R.string.border_panel_reset_mark else R.string.border_panel_original_frame),false,true) {
-            hidden?.isChecked = false
-            input.setText("")
-        }.apply { tag = if (mark) "border-restore-original-mark" else "border-reset-frame" })
+        if (markRow != null) {
+            val restoreLabel = string(R.string.border_panel_reset_mark)
+            markRow.addView(ImageButton(activity).apply {
+                tag = "border-restore-original-mark"
+                setImageResource(R.drawable.ic_reset)
+                imageTintList = ColorStateList.valueOf(FilmroomPalette.muted)
+                tooltipText = restoreLabel
+                action(true, restoreLabel) {
+                    input.setText(stockText)
+                    followStock = true
+                    input.hint = placeholder()
+                    input.selectAll()
+                }
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+            }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        } else {
+            content.addView(chip(string(R.string.border_panel_original_frame), false, true) {
+                input.setText("")
+            }.apply { tag = "border-reset-frame" })
+        }
         attach(picker, if (mark) "mark" else "frame") {
             putString("text",input.text.toString())
-            putBoolean("hidden",hidden?.isChecked == true)
+            if (mark) putBoolean("followStock",followStock)
         }
         picker.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { applyInput() }
         valid()
-        if (input.isEnabled) {
-            input.requestFocus()
-            input.selectAll()
-            picker.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
-                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            input.post {
-                if (picker.isShowing) (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-                    .showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-            }
+        input.requestFocus()
+        input.selectAll()
+        picker.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        input.post {
+            if (picker.isShowing) (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -568,13 +600,14 @@ internal class IndependentBorderPanel(
             val cropHeight=if(style.isMedium)h else IndependentFull135.RAIL
             val cropWidth=when {
                 style == IndependentBorderTemplate.SPLIT_MARKS_120 -> (cropHeight*22/5).coerceIn(1,w)
+                style == IndependentBorderTemplate.SINGLE_RAIL_120 -> (cropHeight*4).coerceIn(1,w)
                 style.isMedium -> (cropHeight*7/2).coerceIn(1,w)
                 else -> w/2
             }
             val center=when (style.assetKey) {
                 "03-square"->w*18/38
                 "07-split"->w*32/72
-                "08-one"->w*16/72
+                "08-one"->w*17/72
                 "09-both"->w*22/72
                 "10-mplate"->w*10/72
                 else->w/2

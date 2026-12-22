@@ -12,7 +12,7 @@
     <string name="border_panel_off">オフ</string>
     <string name="border_panel_reset_mark">元の印字に戻す</string>
     <string name="border_panel_show_mark">印字を表示</string>
-    <string name="border_panel_mark_help">空欄では選択中のフィルムに従います。入力した印字はフィルムを変更しても残ります。</string>
+    <string name="border_panel_mark_help">空欄にすると印字を隠します。右のリセットでフィルムに連動します。入力した印字（32文字まで）はフィルムを変えても残ります。</string>
     <string name="border_panel_original_frame">テンプレートの番号</string>
     <string name="border_panel_frame_help">1〜99を入力すると隣の番号も変わります。</string>
     <string name="border_panel_previous_frame">前のコマ</string>

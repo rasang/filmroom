@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.Switch
 import android.widget.TextView
 import dev.filmroom.border.*
+import dev.filmroom.export.ExportGeometry
 import dev.filmroom.io.PhotoMetadata
 import dev.filmroom.model.EditorState
 import org.junit.Assert.*
@@ -21,11 +22,38 @@ import org.robolectric.annotation.Config
 @Config(sdk=[35])
 class ThreeBw120ControlsHostTest {
     @Test fun everyCurrent120FormatHasARegisteredRendererLayout() {
+        val settings=ImprintSettings("contax_t2",exposure=true,datePlacement="edge")
+        val metadata=PhotoMetadata.fromAttributes(mapOf("DateTimeOriginal" to "2026:11:07 12:34:56",
+            "PhotographicSensitivity" to "400","ExposureTime" to "1/250","FNumber" to "56/10",
+            "ExposureBiasValue" to "1/2","FocalLength" to "65/1"))
+        for(stock in MediumFormatStocks.profiles.keys)for(format in MediumFormat.entries)
+            for(style in IndependentBorderTemplate.entries.filter { it.isMedium }) for(portrait in listOf(false,true)) {
+                val frame=IndependentBorderSelection.Template(style,frame=28,mediumFormat=format,portrait=portrait)
+                val editor=EditorState(filmStock=stock,imprint=settings).selectIndependentBorder(frame)
+                val b=checkNotNull(ExportGeometry.freeze(editor,1280,960,4000,3000).border)
+                val label="$stock/$format/$style/$portrait"
+                assertEquals(label,editor.resolvedIndependentBorder,b.independentSelection)
+                assertTrue(label,ImprintPlan.edgeDateSupported(b))
+                assertTrue(label,ImprintPlan.exposureSupported(b))
+                val p=ImprintPlan.create(settings,metadata,b.outputWidth,b.outputHeight,b)
+                assertEquals(label,6,p.stamps.size)
+                assertEquals(label,0,p.omittedFieldCount)
+                assertTrue(label,p.stamps.all { if(b.mediumLayout!!.rotated) it.right<=b.left else it.top>=b.top+b.photoHeight })
+            }
+    }
+
+    @Test fun frozenStockLinkedStripsKeepTheirHistoricalImprintSupport() {
+        // These v12–v20 strips never had a reviewed relocation map for legacy jobs.
+        // Today's independent templates provide their own clear interval instead.
+        val withoutLegacyMap=setOf("fujifilm_velvia_50","kodak_ektachrome_e100g","kodak_vericolor_iii",
+            "fujifilm_pro_160s","fujifilm_velvia_100f","kodak_ektachrome_100_plus","fujifilm_64t_type_ii",
+            "kodak_portra_100t","kodak_ektachrome_400x")
         for(stock in MediumFormatStocks.profiles.keys)for(format in MediumFormat.entries) {
             val route=if(FrameProfileCatalog.kind(stock)==FrameAppearanceContext.FilmKind.REVERSAL)"direct" else "print"
             val b=BorderCatalog.snapshot(stock,1280,960,1280,960,dev.filmroom.model.CompositionTransform(),true,route,format,false)
-            assertNotNull("Missing 120 imprint for $stock/$format",MediumImprintMarks.layout(b))
-            assertTrue(ImprintPlan.exposureSupported(b))
+            val supported=MediumFormatStocks.physicalStock(stock) !in withoutLegacyMap
+            assertEquals("$stock/$format",supported,MediumImprintMarks.layout(b)!=null)
+            assertEquals("$stock/$format",supported,ImprintPlan.exposureSupported(b))
         }
     }
     @Test fun allFiveNewFilmDialogsMatchActual135And120RendererCapabilities() {

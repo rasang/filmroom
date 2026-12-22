@@ -40,7 +40,7 @@ class IndependentMediumRailPlanTest {
             IndependentBorderTemplate.REVERSE_PLATE_120 to (38.6 to 73.0),
         )
         for((style, interval) in safe)for(format in MediumFormat.entries.filter{it!=MediumFormat.MF67}){
-            val selection=IndependentBorderSelection.Template(style,frame=15,mediumFormat=format)
+            val selection=IndependentBorderSelection.Template(style,frame=15,mediumFormat=format,artworkVersion=1)
             val a=IndependentMediumRailPlan.mapReviewedLowerRailMm(selection,interval.first)
             val b=IndependentMediumRailPlan.mapReviewedLowerRailMm(selection,interval.second)
             val width=IndependentMediumRailPlan.cropWidth(format.longitudinalMm)

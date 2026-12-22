@@ -48,8 +48,8 @@ class IndependentBorderArtworkHostTest {
             val ordered=listOf(MediumFormat.MF67)+MediumFormat.entries.filter{it!=MediumFormat.MF67}
             for(format in ordered) {
                 // Use an unrotated strip in this physical reference test, at exactly 10px/mm.
-                val s=IndependentBorderSelection.Template(style,modelMark="TEST",frame=27,
-                    mediumFormat=format,portrait=format==MediumFormat.MF645)
+                val s=IndependentBorderSelection.Template(style,modelMark="KODAK PORTRA 160",frame=27,
+                    mediumFormat=format,portrait=format==MediumFormat.MF645).withCurrentRenderGeometry()
                 val width=(format.longitudinalMm*10).toInt()
                 val snapshot=BorderSnapshot.independent(s,width,560,width,560,CompositionTransform())
                 val erased=snapshot.copy(independentSelection=s.copy(modelMark=""))
@@ -63,9 +63,96 @@ class IndependentBorderArtworkHostTest {
                     }
                 }
                 assertTrue("$style $format has no editable model imprint",rows>0)
+                if (style==IndependentBorderTemplate.SINGLE_RAIL_120) assertTrue("Long film name is too small",rows>=10)
                 if(format==MediumFormat.MF67)height67=rows
                 else assertEquals("$style $format changed physical glyph height",height67,rows)
             }
+        }
+    }
+
+    @Test fun edited120CutsKeepTheSamePixelsAndDoNotPrintInTheCaptureDataGap() {
+        val assets=RuntimeEnvironment.getApplication().assets
+        val rgb=FloatArray(3)
+        for(style in IndependentBorderTemplate.entries.filter { it.isMedium }) {
+            val seen=IntArray(IndependentMediumRailPlan.CONTINUOUS_WIDTH * 50) { -1 }
+            for(format in MediumFormat.entries) {
+                val t=IndependentBorderSelection.Template(style,frame=28,modelMark="TEST 400",
+                    shortMark=if(style.hasShortMark)"TEST" else null,
+                    mediumFormat=format,portrait=format==MediumFormat.MF645).withCurrentRenderGeometry()
+                val crop=checkNotNull(IndependentMediumRailPlan.crop(t))
+                val w=(format.longitudinalMm*10).toInt()
+                val s=BorderSnapshot.independent(t,w,560,w,560,CompositionTransform())
+                val art=IndependentBorderArtwork.load(s,assets){}
+                assertEquals(w+60,s.outputWidth)
+                assertEquals(610,s.outputHeight)
+                var overlap=0
+                for(y in 0 until 50) for(x in 0 until s.outputWidth) {
+                    art.sample(s,x+.5,y+.5+if(y>=25)560 else 0,rgb)
+                    val color=rgb.fold(0) { value,c -> (value shl 8) or (c*255f+.5f).toInt() }
+                    val at=y*IndependentMediumRailPlan.CONTINUOUS_WIDTH+crop.left+x
+                    if(seen[at]!=-1) {
+                        if(seen[at]!=color)fail("$style/$format changed the strip at ${crop.left+x},$y")
+                        overlap++
+                    }
+                    seen[at]=color
+                    val clear=y>=25 && (x+.5)/10.0 in crop.clearStartMm..crop.clearEndMm
+                    if((clear || x<4 || x>=s.outputWidth-4) && rgb.any { it>.12f })
+                        fail("$style/$format unexpected ink at $x,$y")
+                }
+                if(format!=MediumFormat.MF645)assertTrue(overlap>0)
+            }
+        }
+    }
+
+    @Test fun successiveNumbersMatchSeparateEditsAtTheOriginalStripPitch() {
+        val assets=RuntimeEnvironment.getApplication().assets
+        val rgb=FloatArray(3)
+        // Independently measured first number bounds and distances on the four long assets.
+        for((style,starts) in mapOf(
+            IndependentBorderTemplate.SPLIT_MARKS_120 to listOf(636,1259),
+            IndependentBorderTemplate.SINGLE_RAIL_120 to listOf(165,573,981,1389),
+            IndependentBorderTemplate.DOUBLE_RAIL_120 to listOf(273,690,1107,1524),
+            IndependentBorderTemplate.REVERSE_PLATE_120 to listOf(313,829,1346),
+        )) {
+            val top=if(style==IndependentBorderTemplate.SINGLE_RAIL_120)0 else 585
+            fun numbers(frame:Int):List<List<Int>> {
+                val t=IndependentBorderSelection.Template(style,frame=frame,mediumFormat=MediumFormat.MF617)
+                    .withCurrentRenderGeometry()
+                val s=BorderSnapshot.independent(t,1680,560,1680,560,CompositionTransform())
+                val art=IndependentBorderArtwork.load(s,assets){}
+                return starts.map { left -> List(25*25) { i ->
+                    art.sample(s,left+i%25+.5,top+i/25+.5,rgb)
+                    (rgb[0]*255f+.5f).toInt()
+                } }
+            }
+            val series=numbers(28)
+            for(i in starts.indices) {
+                assertTrue("$style number ${28+i} missing",series[i].any { it>64 })
+                assertTrue("$style number ${28+i} differs",series[i]==numbers(28+i).first())
+            }
+            assertEquals(starts.size,series.distinct().size)
+            assertTrue(numbers(99).drop(1).all { samples -> samples.none { it>64 } })
+        }
+    }
+
+    @Test fun hidden120LettersLeaveNoDarkOutlinesOfTheReferenceFilm() {
+        val assets=RuntimeEnvironment.getApplication().assets
+        for(style in IndependentBorderTemplate.entries.filter { it.isMedium }) {
+            val bounds=android.graphics.Rect(0,0,720,50)
+            val tile=IndependentBorderArtwork.Detail(style,assets,bounds).render(
+                IndependentBorderSelection.Template(style,modelMark="",shortMark=if(style.hasShortMark)"" else null))
+            try {
+                val area=when(style) {
+                    IndependentBorderTemplate.SPLIT_MARKS_120 -> android.graphics.Rect(225,2,418,22)
+                    IndependentBorderTemplate.SINGLE_RAIL_120 -> android.graphics.Rect(130,3,209,20)
+                    IndependentBorderTemplate.DOUBLE_RAIL_120 -> android.graphics.Rect(159,27,230,47)
+                    else -> android.graphics.Rect(249,30,298,48)
+                }
+                val blank=tile.getPixel(0,0)
+                for(y in area.top until area.bottom) for(x in area.left until area.right) {
+                    if(tile.getPixel(x,y)!=blank) fail("$style left sample text at $x,$y")
+                }
+            } finally { tile.recycle() }
         }
     }
 }

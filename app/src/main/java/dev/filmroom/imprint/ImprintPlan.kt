@@ -36,6 +36,10 @@ class ImprintPlan private constructor(
         private fun independentLowerRail(s:BorderSnapshot):MediumImprintMarks.Layout? {
             val x=s.independentSelection ?: return null
             val format=x.mediumFormat ?: return null
+            IndependentMediumRailPlan.crop(x)?.let {
+                return MediumImprintMarks.Layout(s.assetVersion,IndependentMediumRailPlan.spanMm(format.longitudinalMm),
+                    it.left,it.width,10,it.clearStartMm,it.clearEndMm,emptyList(),true)
+            }
             // A pre-upgrade frozen long crop still uses its historical artwork and date placement.
             if(format!=MediumFormat.MF67 && !x.hasInkOverrides)return null
             // Use a measured blank interval in each actual reviewed crop. No relocation
@@ -181,11 +185,18 @@ class ImprintPlan private constructor(
                     val clearWidth=(medium.clearEndMm-medium.clearStartMm)*ppm
                     val advances=pieces.map{advance(it.text,it.style)}
                     val normalGaps=pieces.dropLast(1).map{if(it.date)2.0 else 1.8}
-                    // The short 645 double rail can run out of width even at the
-                    // minimum type size. Use tighter spacing only in that case.
+                    // At draft resolution a physical gap can be only 42 pixels wide.
+                    // Keep the ordinary spacing when it fits. Otherwise divide the
+                    // remaining whole pixels, leaving at least one between glyphs.
                     val minWidth=advances.sumOf{ceil(it)}+2*ImprintRaster.paddingFor(1.0)+1
-                    val gaps=if(legacyMedium==null && minWidth+normalGaps.sum()*ppm>clearWidth)
-                        normalGaps.map{min(it,max(it*.5,3.0/ppm))} else normalGaps
+                    val gaps=when {
+                        legacyMedium!=null || normalGaps.isEmpty() || minWidth+normalGaps.sum()*ppm<=clearWidth -> normalGaps
+                        border?.independentSelection?.usesContinuous120==true -> {
+                            val gapPx=floor((clearWidth-minWidth)/normalGaps.size).coerceAtLeast(1.0)
+                            normalGaps.map { min(it,gapPx/ppm) }
+                        }
+                        else -> normalGaps.map{min(it,max(it*.5,3.0/ppm))}
+                    }
                     // Dates on the 120 edge share its fixed, fitted type size. Preserve the
                     // photo-date size preference, but never use it for film-edge lettering.
                     // A 512x341 image in a rotated 6x17 frame has only five rows on the

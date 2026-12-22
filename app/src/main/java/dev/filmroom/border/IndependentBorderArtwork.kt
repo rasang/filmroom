@@ -35,27 +35,29 @@ internal object IndependentBorderArtwork {
         val fileStem=selected.style.assetKey
         val medium=selected.mediumFormat
         val wideCrop=medium!=null && medium!=MediumFormat.MF67
-        val edits=selected.frame!=null || selected.modelMark!=null || selected.shortMark!=null
-        // Keep the historical continuous assets for unedited snapshots. Explicit edits
-        // start from the verified stock-independent window and its matching removal layer.
+        val crop=IndependentMediumRailPlan.crop(selected)
+        val edits=selected.hasInkOverrides || crop!=null
+        // Older frozen snapshots keep their original crop and sampling rules.
         val continuous=wideCrop && !edits
-        val adaptive=wideCrop && edits
+        val adaptive=crop==null && wideCrop && edits
         val sourceWidth=if(continuous) IndependentMediumRailPlan.CONTINUOUS_WIDTH
             else if(medium!=null) IndependentMediumRailPlan.WINDOW_WIDTH else 1520
         val height=if(medium!=null) IndependentMediumRailPlan.HEIGHT else 1400
-        val width=if(adaptive) IndependentMediumRailPlan.cropWidth(checkNotNull(medium).longitudinalMm) else sourceWidth
+        val width=crop?.width ?: if(adaptive) IndependentMediumRailPlan.cropWidth(checkNotNull(medium).longitudinalMm) else sourceWidth
         val path="$fileStem-"+if(continuous)"continuous.png" else "default.png"
         checkActive()
         val art=decode(path,assets,sourceWidth,height)
         try {
-            val a = if(!edits) pixels(art) else {
+            val a = if(crop!=null) {
+                stripPixels(selected,crop,art,assets,checkActive)
+            } else if(!edits) pixels(art) else {
                 val dst=art.copy(Bitmap.Config.ARGB_8888,true)
                 try {
                     val slots=slotsFor(selected,assets)
                     drawEdits(selected,dst,slots,assets,checkActive)
                     if(adaptive) {
-                        val crop=fitMediumWindow(selected.style,dst,slots,width,checkActive)
-                        try { pixels(crop) } finally { crop.recycle() }
+                        val fitted=fitMediumWindow(selected.style,dst,slots,width,checkActive)
+                        try { pixels(fitted) } finally { fitted.recycle() }
                     } else pixels(dst)
                 } finally { dst.recycle() }
             }
@@ -78,6 +80,49 @@ internal object IndependentBorderArtwork {
 
     private fun pixels(bitmap:Bitmap):IntArray=IntArray(bitmap.width*bitmap.height).also {
         bitmap.getPixels(it,0,bitmap.width,0,0,bitmap.width,bitmap.height)
+    }
+
+    /** Use the same continuous strip at every 120 size. Replace each complete print group
+     * one-to-one, including its background, so no example glyphs show through. */
+    private fun stripPixels(
+        selection: IndependentBorderSelection.Template, plan: IndependentMediumRailPlan.Crop,
+        original: Bitmap, assets: AssetManager, checkActive: () -> Unit,
+    ): IntArray {
+        val stem = selection.style.assetKey
+        val height = IndependentMediumRailPlan.HEIGHT
+        val half = IndependentMediumRailPlan.HALF_HEIGHT
+        val width = plan.width
+        val result = IntArray(width * height)
+        val strip = decode("$stem-continuous.png", assets, IndependentMediumRailPlan.CONTINUOUS_WIDTH, height)
+        try {
+            strip.getPixels(result, 0, width, plan.left, 0, width, height)
+        } finally { strip.recycle() }
+
+        // Each repeat is taken from the first occurrence of each role. The
+        // second occurrence, when present in the 6×7 window, is outside the copy.
+        val slots = slotsFor(selection, assets)
+        val first = JSONArray((0 until slots.length()).map { slots.getJSONObject(it) }.distinctBy { it.getString("role") })
+        val base = decode("$stem-base.png", assets, original.width, height)
+        try {
+            val tile = original.copy(Bitmap.Config.ARGB_8888,true)
+            try {
+                val canvas = Canvas(tile)
+                for (index in 0 until plan.repeats) {
+                    checkActive()
+                    if (index > 0) canvas.drawBitmap(original,0f,0f,null)
+                    drawEdits(selection,tile,first,assets,checkActive,clean=base,frame=selection.displayedFrame+index)
+                    fun copy(run: IndependentMediumRailPlan.Repeat, top: Int) {
+                        val offset = (run.offsets.getOrNull(index) ?: return) - plan.left
+                        val span = run.source
+                        if (span.start + offset >= width) return
+                        tile.getPixels(result, top*width+span.start+offset, width, span.start, top, span.width, half)
+                    }
+                    copy(plan.strip.upper,0)
+                    plan.strip.lower?.let { copy(it,half) }
+                }
+            } finally { tile.recycle() }
+        } finally { base.recycle() }
+        return result
     }
 
     private fun rect(array:org.json.JSONArray):Rect {
@@ -155,12 +200,16 @@ internal object IndependentBorderArtwork {
     private fun drawEdits(
         selection: IndependentBorderSelection.Template, dst: Bitmap, slots: JSONArray,
         assets: AssetManager, checkActive: () -> Unit, detail: Detail? = null,
+        clean: Bitmap? = detail?.base, frame: Int? = selection.frame,
     ) {
-        val base=detail?.base ?: decode(selection.style.assetKey+"-base.png",assets,dst.width,dst.height)
+        val base=clean ?: decode(selection.style.assetKey+"-base.png",assets,dst.width,dst.height)
         val canvas=Canvas(dst)
         val atlas = Rect(0,0,detail?.width ?: dst.width,detail?.height ?: dst.height)
         val region = detail?.bounds ?: atlas
         if (detail != null) canvas.translate(-region.left.toFloat(), -region.top.toFloat())
+        // Some removal layers retain near-black silhouettes of the sample text.
+        // Restore the unprinted emulsion on flat slots only, never the textured plate.
+        val blank = if (selection.usesContinuous120) Paint().apply { color = base.getPixel(0,0) } else null
         val brush=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{
             xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
         }
@@ -172,7 +221,7 @@ internal object IndependentBorderArtwork {
                 val string=when(role){
                     "model"->selection.modelMark
                     "short"->selection.shortMark
-                    "n","a"->selection.frame?.let{
+                    "n","a"->frame?.let{
                         val n=it+mark.getInt("frameNumberOffset")
                         if(n !in 1..99)"" else n.toString()+if(role=="a")"A" else ""
                     }
@@ -181,11 +230,17 @@ internal object IndependentBorderArtwork {
                 val replaced=rect(mark.getJSONArray("sourceBounds"))
                 val edit=rect(mark.getJSONArray("editBounds"))
                 val ink=rect(mark.getJSONArray("originalInkBounds"))
+                if (selection.usesContinuous120 && selection.style == IndependentBorderTemplate.SINGLE_RAIL_120 && role == "model")
+                    edit.right += IndependentMediumRailPlan.SINGLE_RAIL_EXTRA
                 require(!replaced.isEmpty && !edit.isEmpty && !ink.isEmpty &&
                     atlas.contains(replaced) && atlas.contains(edit))
                 if (replaced.intersect(region)) {
-                    val source = if (detail == null) replaced else Rect(replaced).apply { offset(-region.left, -region.top) }
-                    canvas.drawBitmap(base,source,replaced,null)
+                    val plate = selection.style == IndependentBorderTemplate.REVERSE_PLATE_120 && role == "model"
+                    if (blank != null && !plate) canvas.drawRect(replaced,blank)
+                    else {
+                        val source = if (detail == null) replaced else Rect(replaced).apply { offset(-region.left, -region.top) }
+                        canvas.drawBitmap(base,source,replaced,null)
+                    }
                 }
                 if (!Rect.intersects(edit, region)) continue
                 if(string.isEmpty())continue
@@ -220,7 +275,7 @@ internal object IndependentBorderArtwork {
                 canvas.drawText(string,0f,0f,brush)
                 canvas.restore()
             }
-        } finally { if (detail == null) base.recycle() }
+        } finally { if (clean == null) base.recycle() }
     }
 
     private class Raster(override val version:String,val w:Int,val h:Int,val pixels:IntArray): BorderRaster {

@@ -3,15 +3,9 @@
     <string name="independent_border_off">No border</string>
     <string name="independent_border_edit">Edit border</string>
     <string name="independent_border_format">Frame format</string>
-    <string name="independent_border_model">Film label (blank restores default)</string>
-    <string name="independent_border_short">Short mark (blank restores default)</string>
-    <string name="independent_border_number">Frame number (blank restores default)</string>
-    <string name="independent_border_hide_model">Hide film label</string>
-    <string name="independent_border_portrait">Portrait border</string>
     <string name="independent_border_white_holes">White perforations</string>
     <string name="independent_border_number_invalid">Enter a frame number from 1 to 99 or leave it blank for the default.</string>
     <string name="independent_border_mark_invalid">Use English letters, digits, spaces or basic punctuation, e.g. TRI-X 400.</string>
-    <string name="independent_border_crop_edit_limit">Custom marks are currently validated in 6 × 7.</string>
     <string name="independent_style_barcode">Barcode</string>
     <string name="independent_style_color_lines">Color stripes</string>
     <string name="independent_style_squares">Solid marks</string>

@@ -88,6 +88,28 @@ class IndependentBorderAutoRenderTest {
         }
     }
 
+    @Test fun continuous120ResolvesStockTextOnceAndKeepsFrozenV1JobsIntact() {
+        val plate=IndependentBorderSelection.Template(IndependentBorderTemplate.REVERSE_PLATE_120,
+            frame=28,mediumFormat=MediumFormat.MF617,artworkVersion=1)
+        val raw=selected("kodak_kodachrome_64",plate)
+        val current=checkNotNull(raw.resolvedIndependentBorder)
+        assertEquals("KODAK PKR",current.modelMark)
+        assertEquals("PKR",current.shortMark)
+        assertEquals("MY 6033",selected(raw.filmStock,plate.copy(modelMark="MY 6033")).resolvedIndependentBorder!!.modelMark)
+        val hidden=selected(raw.filmStock,plate.copy(modelMark="")).resolvedIndependentBorder!!
+        assertEquals("",hidden.modelMark)
+        assertEquals("",hidden.shortMark)
+        val frozen=BorderSnapshot.independent(plate.copy(modelMark="KODAK PKR 6033",shortMark="PKR"),
+            1680,560,1680,560,raw.crop.transform)
+        val restored=BorderSnapshot.fromJson(frozen.json())
+        assertEquals(frozen,restored)
+        assertEquals(1,restored.independentSelection!!.artworkVersion)
+        assertEquals(2,current.artworkVersion)
+        assertTrue(plate.allowsFrozenInk(current))
+        assertEquals(restored,ExportJob(ExportJobStore.newId(),1,raw,1680,560,ExportFormat.JPEG,95,
+            sourceWidth=1680,sourceHeight=560,border=restored).border)
+    }
+
     @Test fun legacySessionIsUnframedWithoutChangingModernSelectionOrLegacyArchiveJson() {
         val legacy=EditorState(filmBorder=true,filmBorderStage=0)
         assertFalse(legacy.forLiveSessionRestore().filmBorder)

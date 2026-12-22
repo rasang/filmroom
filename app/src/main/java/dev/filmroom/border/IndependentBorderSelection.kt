@@ -16,26 +16,33 @@ sealed class IndependentBorderSelection {
         val shortMark: String? = null,
         val portrait: Boolean = false,
         val whiteHoles: Boolean = !style.isMedium,
-        val artworkVersion: Int = if (style.isMedium) 1 else IndependentFull135.VERSION,
+        val artworkVersion: Int = if (style.isMedium) IndependentMediumRailPlan.STRIP_VERSION else IndependentFull135.VERSION,
         val mediumFormat: MediumFormat? = if (style.isMedium) MediumFormat.MF67 else null,
     ) : IndependentBorderSelection() {
         init {
             require(frame == null || frame in 1..99)
             require(modelMark == null || modelMark.length <= 32 && modelMark.all { it in ' '..'~' || it == 'Ⅲ' })
             require(shortMark == null || shortMark.length <= 12 && shortMark.all { it in ' '..'~' || it == 'Ⅲ' })
-            require(artworkVersion == 1 || (!style.isMedium && artworkVersion in 2..IndependentFull135.VERSION))
+            require(artworkVersion == 1 || usesContinuous120 ||
+                (!style.isMedium && artworkVersion in 2..IndependentFull135.VERSION))
             require(style.isMedium == (mediumFormat != null))
             require(!style.isMedium || !whiteHoles) // 120 has no perforations
             require(style.hasShortMark || shortMark == null)
         }
 
         /** Upgrade an editor selection, never a deserialized frozen export. */
-        fun withCurrentRenderGeometry(): Template =
-            if (!style.isMedium && artworkVersion < IndependentFull135.VERSION)
-                copy(artworkVersion = IndependentFull135.VERSION) else this
+        fun withCurrentRenderGeometry(): Template = when {
+            style.isMedium && !usesContinuous120 ->
+                copy(artworkVersion = IndependentMediumRailPlan.STRIP_VERSION)
+            !style.isMedium && artworkVersion < IndependentFull135.VERSION ->
+                copy(artworkVersion = IndependentFull135.VERSION)
+            else -> this
+        }
 
-        // The reviewed slot art is mapped by the continuous-rail renderer on every 120 format.
-        val hasEditedSlots get() = true
+        internal val usesContinuous120 get() = style.isMedium &&
+            artworkVersion == IndependentMediumRailPlan.STRIP_VERSION
+        internal val displayedFrame get() = frame ?: style.firstFrame
+
         internal val hasInkOverrides get() = frame != null || modelMark != null || shortMark != null
 
         /** Frozen snapshots may materialize Auto ink; explicit user inputs must match verbatim. */
@@ -109,17 +116,18 @@ enum class IndependentBorderTemplate(
     val assetKey: String,
     val isMedium: Boolean = false,
     val hasShortMark: Boolean = false,
+    val firstFrame: Int = 25,
 ) {
     BARCODE_135("135.barcode", "01-bar"),
-    COLOR_LINES_135("135.color-lines", "02-line"),
-    SOLID_SQUARES_135("135.solid-squares", "03-square"),
+    COLOR_LINES_135("135.color-lines", "02-line", firstFrame = 17),
+    SOLID_SQUARES_135("135.solid-squares", "03-square", firstFrame = 29),
     SIMPLE_135("135.simple", "04-plain"),
     OUTLINE_ARROW_135("135.outline-arrow", "05-arrow"),
-    REVERSE_PLATE_135("135.reverse-plate", "06-plate"),
-    SPLIT_MARKS_120("120.split-marks", "07-split", isMedium = true),
-    SINGLE_RAIL_120("120.single-rail", "08-one", isMedium = true),
-    DOUBLE_RAIL_120("120.double-rail", "09-both", isMedium = true, hasShortMark = true),
-    REVERSE_PLATE_120("120.reverse-plate", "10-mplate", isMedium = true, hasShortMark = true);
+    REVERSE_PLATE_135("135.reverse-plate", "06-plate", firstFrame = 8),
+    SPLIT_MARKS_120("120.split-marks", "07-split", isMedium = true, firstFrame = 8),
+    SINGLE_RAIL_120("120.single-rail", "08-one", isMedium = true, firstFrame = 10),
+    DOUBLE_RAIL_120("120.double-rail", "09-both", isMedium = true, hasShortMark = true, firstFrame = 10),
+    REVERSE_PLATE_120("120.reverse-plate", "10-mplate", isMedium = true, hasShortMark = true, firstFrame = 9);
 
     companion object {
         fun parse(wireId: String): IndependentBorderTemplate = entries.firstOrNull { it.wireId == wireId }

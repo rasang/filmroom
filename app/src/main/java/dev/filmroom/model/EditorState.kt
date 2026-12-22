@@ -3,6 +3,7 @@ package dev.filmroom.model
 import org.json.JSONObject
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderNativeMarks
+import dev.filmroom.border.IndependentBorderTemplate
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -204,6 +205,9 @@ data class EditorState(
         get() = activeIndependentBorder?.let { raw ->
             val native = IndependentBorderNativeMarks.resolve(filmStock, raw.style.isMedium)
             val autoModel = native?.let { marks ->
+                // The reverse 120 plate already prints the fixed 6033 code.
+                if (raw.style == IndependentBorderTemplate.REVERSE_PLATE_120)
+                    return@let marks.model.removeSuffix(" 6033")
                 // 135 templates have one editable model slot. Keep both verified codes
                 // when they fit; never substitute the unselected template's sample code.
                 if (raw.style.isMedium || marks.short == null) marks.model
@@ -212,7 +216,9 @@ data class EditorState(
             }
             raw.withCurrentRenderGeometry().copy(
                 modelMark = raw.modelMark ?: autoModel.orEmpty(),
-                shortMark = if (raw.style.hasShortMark) raw.shortMark ?: native?.short ?: "" else null,
+                shortMark = if (raw.style.hasShortMark)
+                    raw.shortMark ?: native?.short?.takeUnless { raw.modelMark == "" }.orEmpty()
+                else null,
             )
         }
     fun presentationTransform(w:Int,h:Int):CompositionTransform {

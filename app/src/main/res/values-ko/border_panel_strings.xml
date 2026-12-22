@@ -12,7 +12,7 @@
     <string name="border_panel_off">끄기</string>
     <string name="border_panel_reset_mark">원래 필름 각인</string>
     <string name="border_panel_show_mark">각인 표시</string>
-    <string name="border_panel_mark_help">비워 두면 현재 필름의 각인을 따릅니다. 직접 입력한 각인은 필름을 바꿔도 유지됩니다.</string>
+    <string name="border_panel_mark_help">비우면 각인이 숨겨집니다. 오른쪽 초기화 버튼을 누르면 필름을 따릅니다. 직접 입력한 각인(최대 32자)은 필름을 바꿔도 유지됩니다.</string>
     <string name="border_panel_original_frame">템플릿 원본</string>
     <string name="border_panel_frame_help">1~99를 입력하면 인접 번호도 바뀝니다.</string>
     <string name="border_panel_previous_frame">이전 프레임</string>
