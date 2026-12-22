@@ -475,7 +475,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     if(android.os.StatFs(dir.path).availableBytes<CropCompositor.additionalDiskBytes(crop,initial.parameters.imprint.enabled)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
                     val coroutine=currentCoroutineContext()
                     BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
-                        val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight)
+                        val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight,monochromeFilm=initial.parameters.isMonochromeFilm)
                         if (ultraHdr) {
                             hdrPhotoMask = UltraHdrJpeg.photoMask(crop.outputWidth, crop.outputHeight, null, imprint,
                                 checkNotNull(gainDimensions)) { coroutine.ensureActive() }

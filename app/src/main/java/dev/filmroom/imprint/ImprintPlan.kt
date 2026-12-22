@@ -79,13 +79,14 @@ class ImprintPlan private constructor(
             }
             return null
         }
-        fun create(settings:ImprintSettings,metadata:PhotoMetadata,width:Int,height:Int,border:BorderSnapshot?=null):ImprintPlan {
+        fun create(settings:ImprintSettings,metadata:PhotoMetadata,width:Int,height:Int,border:BorderSnapshot?=null,
+                   monochromeFilm:Boolean=border?.monochrome == true):ImprintPlan {
             require(width in 1..30000 && height in 1..30000)
             require(border==null || (width==border.outputWidth && height==border.outputHeight))
             if(!settings.enabled)return ImprintPlan(width,height,emptyList())
             val content=ImprintContent.from(metadata,settings);val stamps=mutableListOf<Stamp>();var omitted=0
-            val tone=if(border?.appearance?.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)ImprintTone.DARK
-                else if(border?.stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms || border?.stock=="kodak_2302")ImprintTone.MONOCHROME else ImprintTone.WARM
+            val tone=if(!monochromeFilm && border?.appearance?.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)
+                ImprintTone.DARK else ImprintTone.forFilm(monochromeFilm)
             val legacyMedium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
             val medium=legacyMedium ?: border?.let{independentLowerRail(it)}
             val frame120=border?.mediumLayout

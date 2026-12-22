@@ -24,7 +24,7 @@ internal object IndependentBorderArtwork {
 
     fun verify(s:BorderSnapshot) {
         val selected=checkNotNull(s.independentSelection)
-        check(s==BorderSnapshot.independent(selected,s.sourceWidth,s.sourceHeight,s.canonicalWidth,s.canonicalHeight,s.composition))
+        check(s==BorderSnapshot.independent(selected,s.sourceWidth,s.sourceHeight,s.canonicalWidth,s.canonicalHeight,s.composition,s.independentMonochrome))
     }
 
     fun load(s:BorderSnapshot, assets: AssetManager, checkActive:()->Unit): BorderRaster {
@@ -36,7 +36,7 @@ internal object IndependentBorderArtwork {
         val medium=selected.mediumFormat
         val wideCrop=medium!=null && medium!=MediumFormat.MF67
         val crop=IndependentMediumRailPlan.crop(selected)
-        val edits=selected.hasInkOverrides || crop!=null
+        val edits=selected.hasInkOverrides || selected.usesSquareRail || crop!=null
         // Older frozen snapshots keep their original crop and sampling rules.
         val continuous=wideCrop && !edits
         val adaptive=crop==null && wideCrop && edits
@@ -192,7 +192,7 @@ internal object IndependentBorderArtwork {
         fun render(selection: IndependentBorderSelection.Template): Bitmap {
             require(selection.style == style)
             val dst = original.copy(Bitmap.Config.ARGB_8888, true)
-            if (selection.hasInkOverrides) drawEdits(selection, dst, slotsFor(selection, assets), assets, {}, this)
+            if (selection.hasInkOverrides || selection.usesSquareRail) drawEdits(selection, dst, slotsFor(selection, assets), assets, {}, this)
             return dst
         }
     }
@@ -250,6 +250,16 @@ internal object IndependentBorderArtwork {
             xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
         }
         try {
+            if (selection.usesSquareRail) {
+                fun font(role: String): Typeface {
+                    val slot = (0 until slots.length()).map { slots.getJSONObject(it) }.first { it.getString("role") == role }
+                    return checkNotNull(Typeface.Builder(assets, safe(slot.getJSONObject("font").getString("path"))).build())
+                }
+                checkActive()
+                IndependentSquare135.draw(canvas, base, region, selection.displayedFrame, selection.modelMark,
+                    font("n"), font("model"))
+                return
+            }
             for(i in 0 until slots.length()){
                 checkActive()
                 val mark=slots.getJSONObject(i)

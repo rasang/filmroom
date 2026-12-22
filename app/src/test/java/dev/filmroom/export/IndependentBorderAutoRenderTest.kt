@@ -72,8 +72,37 @@ class IndependentBorderAutoRenderTest {
         assertTrue(runCatching{job(selected("kodak_gold_200",square.copy(portrait=true)),older)}.isFailure)
     }
 
+    @Test fun monochromeIsFrozenForTheJobButNeverStoredAsAUserTemplateChoice() {
+        val custom = square.copy(modelMark = "CUSTOM")
+        val color = selected("kodak_portra_400", custom)
+        val bw = color.copy(filmStock = "ilford_hp5_plus_400")
+        fun freeze(p: EditorState) = ExportGeometry.freeze(p, 1200, 800, 1200, 800).border!!
+        val frame = freeze(bw)
+        val other = freeze(color)
+        assertTrue(frame.monochrome)
+        assertFalse(other.monochrome)
+        assertEquals(other.independentSelection, frame.independentSelection)
+        assertNotEquals(dev.filmroom.border.InteractiveBorderPreview.key(frame),
+            dev.filmroom.border.InteractiveBorderPreview.key(other))
+        assertFalse(bw.matchesIndependentSnapshot(other))
+        val loaded = BorderSnapshot.fromJson(frame.json())
+        assertEquals(frame, loaded)
+        assertTrue(bw.matchesIndependentSnapshot(loaded))
+        fun queued(editor: EditorState, snapshot: BorderSnapshot) =
+            ExportJob(ExportJobStore.newId(), 1, editor, 1200, 800, ExportFormat.PNG, 95, border = snapshot)
+        assertTrue(queued(bw, loaded).border!!.monochrome)
+        assertTrue(runCatching { queued(color, loaded) }.isFailure)
+        // Prior independent jobs have no extra field, even for black-and-white profiles.
+        assertFalse(other.json().contains("independentMonochrome"))
+        assertFalse(queued(bw, BorderSnapshot.fromJson(other.json())).border!!.monochrome)
+        assertFalse(bw.json().toString().contains("independentMonochrome"))
+        for (stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms)
+            assertTrue(stock, freeze(bw.copy(filmStock = stock)).monochrome)
+        assertFalse(freeze(color.copy(paperStock = "kodak_2302")).monochrome)
+    }
+
     @Test fun oldEditable135GetsFullGeometryWhileFrozenQueueStaysExact() {
-        for (version in 1..3) {
+        for (version in 1..4) {
             val legacy = square.copy(artworkVersion = version)
             val editor = selected("kodak_gold_200", legacy)
             val restored = EditorState.fromJson(editor.json())
@@ -84,7 +113,7 @@ class IndependentBorderAutoRenderTest {
             assertEquals(if(version==2) 1440 to 1264 else 1520 to 1400, old.outputWidth to old.outputHeight)
             val fresh = ExportGeometry.freeze(restored,1440,960,1440,960).border!!
             assertEquals(1520 to 1400, fresh.outputWidth to fresh.outputHeight)
-            assertEquals(4, fresh.independentSelection?.artworkVersion)
+            assertEquals(5, fresh.independentSelection?.artworkVersion)
             assertTrue(legacy.allowsFrozenInk(fresh.independentSelection!!))
             val continued = ExportJob(ExportJobStore.newId(),1,restored,1440,960,ExportFormat.JPEG,95,
                 sourceWidth=1440,sourceHeight=960,border=old)

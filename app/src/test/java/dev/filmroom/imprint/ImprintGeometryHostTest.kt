@@ -130,6 +130,45 @@ class ImprintGeometryHostTest {
         })
     }
 
+    @Test fun blackAndWhiteDateAndExposureHaveNeutralCoresAndHalosWithOrWithoutBorders() {
+        fun verifyWhite(p: ImprintPlan, count: Int) {
+            assertEquals(count, p.stamps.size)
+            for ((raster) in p.stamps) {
+                val argb = IntArray(raster.width)
+                val row = FloatArray(raster.width * 3)
+                var visible = false
+                for (y in 0 until raster.height) {
+                    raster.writeArgbRow(y, argb)
+                    for (pixel in argb) if (pixel ushr 24 > 0) {
+                        visible = true
+                        assertEquals(0xffffff, pixel and 0xffffff)
+                    }
+                    for (space in dev.filmroom.io.OutputColorSpace.entries) {
+                        row.fill(0f)
+                        raster.blendRow(y, row, 0, space)
+                        for (x in row.indices step 3) {
+                            assertEquals(row[x], row[x+1], 1e-6f)
+                            assertEquals(row[x], row[x+2], 1e-6f)
+                        }
+                    }
+                }
+                assertTrue(visible)
+            }
+        }
+        for (date in styles) {
+            val im = settings.copy(dateStyle = date)
+            verifyWhite(ImprintPlan.create(im, metadata(), 720, 480, monochromeFilm = true), 1)
+            for (style in listOf(IndependentBorderTemplate.COLOR_LINES_135, IndependentBorderTemplate.SIMPLE_135,
+                    IndependentBorderTemplate.DOUBLE_RAIL_120)) {
+                val selection = IndependentBorderSelection.Template(style, portrait = style.isMedium,
+                    mediumFormat = if (style.isMedium) MediumFormat.MF617 else null)
+                val state = dev.filmroom.model.EditorState(filmStock = "kodak_tri_x_400").selectIndependentBorder(selection)
+                val b = state.independentSnapshot(1200, 800, 1200, 800)!!
+                verifyWhite(plan(b, im.copy(datePlacement = "edge")), 6)
+            }
+        }
+    }
+
     @Test fun narrow617RailsKeepEdgeDatesAndExposureOffThePhotoInBothOrientations() {
         val data = metadata()
         for (style in IndependentBorderTemplate.entries.filter { it.isMedium }) {

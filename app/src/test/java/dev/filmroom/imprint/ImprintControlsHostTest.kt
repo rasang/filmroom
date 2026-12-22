@@ -39,6 +39,27 @@ class ImprintControlsHostTest {
         try { block(host.get()) } finally { host.pause().stop().destroy() }
     }
 
+    @Test fun allDateStylePreviewsFollowTheFilmEvenWhenBordersAreOff() = host { a ->
+        for (stock in listOf("kodak_tmax_100", "kodak_portra_400")) {
+            val state = EditorState(filmStock = stock, imprint = ImprintSettings("contax_t2"))
+            val d = ImprintDialog.show(a, state, metadata, Bundle().apply { putBoolean("imprint-date-only", true) }) {}
+            idle()
+            val group = d.view("imprint-style") as RadioGroup
+            assertEquals(4, group.childCount)
+            for (i in 0 until group.childCount) {
+                val button = group.getChildAt(i) as android.widget.RadioButton
+                val image = (button.compoundDrawables[1] as android.graphics.drawable.BitmapDrawable).bitmap
+                val pixels = IntArray(image.width * image.height)
+                image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+                val ink = pixels.filter { it ushr 24 > 64 }
+                assertTrue(ink.isNotEmpty())
+                assertEquals(state.isMonochromeFilm, ink.all { it and 0xffffff == 0xffffff })
+            }
+            d.dismiss()
+            idle()
+        }
+    }
+
     @Test fun openingAndApplyingDisabledDefaultsNeverInventsDateOrChangesPreferences()=host { a ->
         var preview:ImprintSettings?=null
         var applied:ImprintSettings?=null

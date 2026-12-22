@@ -2,7 +2,8 @@ package dev.filmroom.border
 
 /**
  * Gauge-specific lettering. A referenceAsset points to shipped artwork only.
- * Text-only entries come from Filmroom-native-edge-lettering-135-120 (2026-12-22).
+ * Text-only entries come from Filmroom-native-edge-lettering-135-120 (2026-12-22)
+ * or the supplementary transcripts cited below.
  * Their short codes are reference data, never appended to the model in the app.
  */
 internal object IndependentBorderNativeMarks {
@@ -215,6 +216,10 @@ internal object IndependentBorderNativeMarks {
         "fujifilm_superia_reala" to NativeMarks("REALA"),
         "fujifilm_xtra_400" to NativeMarks("S-400"),
         // VueScan negative identification transcriptions, not original artwork.
+        // https://www.hamrick.com/vuescan/html/vuesc25.htm lists PRN 6329 or 4329.
+        // https://havecamerawilltravel.com/kodak-film-edgeprint-codes/ places 6329
+        // in the 120/220 table. The 135 table lists a different number (5329).
+        "kodak_pro_100" to NativeMarks("KODAK PRN 6329"),
         "kodak_pro_400mc" to NativeMarks("KODAK 6059 PMC"),
     ))
 }

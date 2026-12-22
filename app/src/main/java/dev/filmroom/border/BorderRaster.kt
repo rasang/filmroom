@@ -32,6 +32,18 @@ interface BorderRaster {
     fun sample(snapshot: BorderSnapshot, x: Double, y: Double, rgb: FloatArray)
 }
 
+/** Sample only the film material. The photo and aperture coverage stay untouched.
+ * Use the same sRGB luma weights as the desaturated Android style thumbnails. */
+internal fun BorderRaster.sampleForDisplay(s: BorderSnapshot, x: Double, y: Double, rgb: FloatArray) {
+    sample(s, x, y, rgb)
+    if (s.monochrome) {
+        val grey = rgb[0] + .715f * (rgb[1] - rgb[0]) + .072f * (rgb[2] - rgb[0])
+        rgb[0] = grey
+        rgb[1] = grey
+        rgb[2] = grey
+    }
+}
+
 /** Snapshot metadata is cheap; physical atlases resolve lazily on a worker thread. */
 interface BorderProvider {
     fun snapshot(stock:String,width:Int,height:Int):BorderSnapshot

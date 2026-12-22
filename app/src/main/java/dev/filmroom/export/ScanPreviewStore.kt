@@ -68,7 +68,7 @@ internal object ScanPreviewStore {
                 }
                 val snapshot=(if(frozen.geometryVersion==1)BorderSnapshot.create(frozen.stock,frozen.assetVersion,original.width,original.height,raster.railRatio,raster.endRatio,frozen.featherTotalAt3072)
                     else if(frozen.independentSelection!=null)BorderSnapshot.independent(frozen.independentSelection,
-                        original.width,original.height,frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition)
+                        original.width,original.height,frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition,frozen.independentMonochrome)
                     else if(frozen.geometryVersion==5)BorderSnapshot.medium120(frozen.stock,frozen.assetVersion,original.width,original.height,
                         frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition,checkNotNull(frozen.mediumFormat),frozen.mediumPortrait,
                         checkNotNull(frozen.stripCenterMm),frozen.featherTotalAt3072)
@@ -77,7 +77,7 @@ internal object ScanPreviewStore {
                 BorderPreview.compose(original,snapshot,raster,imprint,checkActive)
             } ?: job.crop?.takeUnless{it.isIdentity && !job.parameters.imprint.enabled}?.let{crop->
                 val snapshot=CropSnapshot.create(original.width,original.height,crop.canonicalWidth,crop.canonicalHeight,crop.settings)
-                val imprint=dev.filmroom.imprint.ImprintPlan.create(job.parameters.imprint,job.photoMetadata?.let(dev.filmroom.io.PhotoMetadata::fromJson) ?: dev.filmroom.io.PhotoMetadata.unavailable(),snapshot.outputWidth,snapshot.outputHeight)
+                val imprint=dev.filmroom.imprint.ImprintPlan.create(job.parameters.imprint,job.photoMetadata?.let(dev.filmroom.io.PhotoMetadata::fromJson) ?: dev.filmroom.io.PhotoMetadata.unavailable(),snapshot.outputWidth,snapshot.outputHeight,monochromeFilm=job.parameters.isMonochromeFilm)
                 CropPreview.compose(original,snapshot,imprint,checkActive)
             } ?: original
             val image=checkNotNull(composed);val scale=minOf(1.0,MAX_EDGE.toDouble()/maxOf(image.width,image.height))

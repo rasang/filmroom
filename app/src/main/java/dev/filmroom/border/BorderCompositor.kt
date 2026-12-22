@@ -56,7 +56,7 @@ object BorderCompositor {
             val a=raster.photoCoverage(s,x+.5,y+.5) ?: if(s.featherRadius==0.0)if(distance>=0)1.0 else 0.0 else ((distance+s.featherRadius)/(2*s.featherRadius)).coerceIn(0.0,1.0).let{it*it*(3-2*it)}
             val at=x*3
             if(a<1.0){
-                raster.sample(s,x+.5,y+.5,rgb)
+                raster.sampleForDisplay(s,x+.5,y+.5,rgb)
                 if(overlay!=null)overlay[x]=InteractiveBorderPreview.pixel(a,rgb)
                 BorderColor.convert(rgb,color)
             }else if(overlay!=null)overlay[x]=0

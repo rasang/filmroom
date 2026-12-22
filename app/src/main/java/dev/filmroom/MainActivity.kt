@@ -451,7 +451,7 @@ class MainActivity:ComponentActivity() {
         // A reusable film-tool action, never an image overlay or a parameter selection.
         compositionButton=toolButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08),R.drawable.ic_composition,false){
             val current=model.state.value
-            val ready=if(current.parameters.activeIndependentBorder!=null)current.presentation?.independentSelection==current.parameters.resolvedIndependentBorder
+            val ready=if(current.parameters.activeIndependentBorder!=null)current.parameters.matchesIndependentSnapshot(current.presentation)
                 else if(current.parameters.filmBorder)current.presentation!=null && current.renderedParameters?.filmBorder==true && current.renderedParameters.filmBorderStage==current.parameters.filmBorderStage && current.presentation.mediumFormat==current.parameters.effectiveMediumFormat && current.presentation.mediumPortrait==current.parameters.effectiveMediumPortrait
                 else current.cropPresentation!=null && current.renderedParameters?.filmBorder==false
             if(current.editable && current.rendered!=null && ready && !current.compare && !current.compositionEditing){
@@ -798,14 +798,14 @@ class MainActivity:ComponentActivity() {
         val presentationChanged=s.renderedParameters?.let{it.filmBorder!=s.parameters.filmBorder || it.negativeWhiteHoles!=s.parameters.negativeWhiteHoles || it.composition!=s.parameters.composition || it.crop!=s.parameters.crop || it.mediumFormat!=s.parameters.mediumFormat || it.mediumPortrait!=s.parameters.mediumPortrait || it.independentBorder!=s.parameters.independentBorder}==true
         val compositionOnly=s.compositionSource!=null && scienceReady && (s.compositionEditing || presentationChanged)
         // Never enter a new presentation kind through the previous bitmap's gesture adapter.
-        val presentationReady=if(s.parameters.activeIndependentBorder!=null)s.presentation?.independentSelection==s.parameters.resolvedIndependentBorder
+        val presentationReady=if(s.parameters.activeIndependentBorder!=null)s.parameters.matchesIndependentSnapshot(s.presentation)
             else if(s.parameters.filmBorder)s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait
             else s.cropPresentation!=null && s.renderedParameters?.filmBorder==false
         photo.bindDetail(s.photo,s.parameters,!(s.parameters.filmBorder && s.parameters.filmBorderStage==1) && s.parameters.activeIndependentBorder==null && model.localDetailEnabled && s.startupReady && s.busy==null && ((!s.updating && !s.previewRefining) || compositionOnly) && !s.exporting && s.rendered!=null && scienceReady,s.compare,presentedBorder=!s.compare && s.rendered!=null && (s.renderedParameters?.filmBorder==true || s.renderedParameters?.activeIndependentBorder!=null || s.cropPresentation!=null))
         if(sourceChanged){if(restoredSource==s.photo?.cacheKey&&restoredViewer!=null)photo.restoreViewerState(restoredViewer!!)else if(restoredSource==s.photo?.cacheKey&&restoredZoom!=null)photo.restoreTransform(restoredZoom!!)else photo.resetZoom();restoredZoom=null;restoredViewer=null}
         photo.preImagingCompositionPreview=!s.compare && s.renderedParameters?.preImagingBorder==true
         bindZoomFrame(s)
-        if((s.parameters.activeIndependentBorder!=null && s.presentation?.independentSelection==s.parameters.resolvedIndependentBorder) || (s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait) || (s.rendered==null && s.parameters.filmBorder))photo.bindComposition(if(s.compare)null else s.presentation,s.compositionSource,s.photo?.let{s.parameters.presentationTransform(it.originalWidth,it.originalHeight)} ?: s.parameters.composition,
+        if((s.parameters.activeIndependentBorder!=null && s.parameters.matchesIndependentSnapshot(s.presentation)) || (s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait) || (s.rendered==null && s.parameters.filmBorder))photo.bindComposition(if(s.compare)null else s.presentation,s.compositionSource,s.photo?.let{s.parameters.presentationTransform(it.originalWidth,it.originalHeight)} ?: s.parameters.composition,
             s.compositionEditing && presentationReady && !s.compare,interactiveBorder=s.interactiveBorder){transform,commit->model.composition(transform,commit)}
         else photo.bindCrop(if(s.compare)null else s.cropPresentation,s.compositionSource,s.parameters.crop,
             s.compositionEditing && presentationReady && !s.compare){transform,commit->model.composition(transform,commit)}
@@ -1128,7 +1128,7 @@ class MainActivity:ComponentActivity() {
         val controls=controls()+extraControls()
         for(control in controls){
             val id=control.id
-            val value=when(id){"independentBorder"->listOf(p.independentBorder,p.imprint,s.photo,p.filmBorder,p.effectiveMediumFormat);"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
+            val value=when(id){"independentBorder"->listOf(p.independentBorder,p.filmStock,p.imprint,s.photo,p.filmBorder,p.effectiveMediumFormat);"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
             val key=listOf(value,p.filmStock,p.paperStock,p.outputRoute,s.editable,control.active(p),if(group=="print")p.outputRoute else null,
                 if(id=="outputRoute" || id=="scanWhiteCorrection" || id=="scanBlackCorrection")listOf(p.isReversalFilm,p.preferredOutputRoute,p.scannerCorrectionSupported,p.scanWhiteCorrection,p.scanBlackCorrection)else null,
                 if(id=="profileCorrections")(s.photo?.isRawSource==true)else null)
@@ -1670,7 +1670,7 @@ class MainActivity:ComponentActivity() {
         val crop=s.cropPresentation
         val plan=if(draft!=null && s.photo!=null && (border!=null || crop!=null)) {
             dev.filmroom.imprint.ImprintPlan.create(draft,s.photo.photoMetadata,
-                border?.outputWidth ?: crop!!.outputWidth,border?.outputHeight ?: crop!!.outputHeight,border)
+                border?.outputWidth ?: crop!!.outputWidth,border?.outputHeight ?: crop!!.outputHeight,border,s.parameters.isMonochromeFilm)
         }else if(s.compare)null else s.imprintPlan
         photo.bindImprint(plan,draftPreview=draft!=null)
     }

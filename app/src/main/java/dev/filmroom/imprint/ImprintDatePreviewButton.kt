@@ -23,13 +23,14 @@ internal class ImprintDatePreviewButton(
     backgroundColor: Int,
     iconColor: Int,
     muted: Boolean = false,
+    tone: ImprintTone = ImprintTone.WARM,
 ) : Button(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val destination = RectF()
     private val bitmap: Bitmap? = displayedDate?.let { date ->
         // Bounded to a small control-sized stamp, independent of imported photo dimensions.
         val raster = ImprintRaster.create(date, dateStyle,
-            (18.0 * resources.displayMetrics.density * size).coerceIn(1.0, 64.0), glow)
+            (18.0 * resources.displayMetrics.density * size).coerceIn(1.0, 64.0), glow, tone)
         val image = Bitmap.createBitmap(raster.width, raster.height, Bitmap.Config.ARGB_8888)
         fun linear(value: Int): Float {
             val v = value / 255.0

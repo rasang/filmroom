@@ -84,8 +84,9 @@ data class ExportJob(
             // earlier must survive a subsequent catalog change, or the job may disappear.
             val frozen = requireNotNull(border?.independentSelection)
             require(independent.allowsFrozenInk(frozen))
+            require(!border.independentMonochrome || parameters.isMonochromeFilm)
             require(border==BorderSnapshot.independent(frozen,width,height,sourceWidth,sourceHeight,
-                parameters.crop.transform)) { "Queued independent border differs from frozen parameters" }
+                parameters.crop.transform, border.independentMonochrome)) { "Queued independent border differs from frozen parameters" }
         } else {
         require(border?.independentSelection==null)
         val frozen2302=border?.let{dev.filmroom.border.BorderCatalog.isFrozen2302Frame(it,parameters.filmStock,parameters.paperStock,parameters.outputRoute)}==true

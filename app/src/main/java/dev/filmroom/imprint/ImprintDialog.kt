@@ -154,9 +154,8 @@ internal object ImprintDialog {
         val old = state.imprint
         // The dialog and renderer must agree on the exact current layout. This is a
         // metadata-only snapshot: no atlas decoding or disk I/O occurs on Main.
-        val independent=state.resolvedIndependentBorder
-        val border=if(independent!=null)runCatching{
-            dev.filmroom.border.BorderSnapshot.independent(independent,1280,960,1280,960,state.crop.transform)
+        val border=if(state.activeIndependentBorder!=null)runCatching{
+            state.independentSnapshot(1280,960,1280,960)
         }.getOrNull() else if (state.filmBorder) runCatching {
             dev.filmroom.border.BorderCatalog.snapshot(state.frameStock, 1280, 960, 1280, 960,
                 state.composition, state.negativeWhiteHoles, state.outputRoute,
@@ -395,7 +394,7 @@ internal object ImprintDialog {
                 val text = ImprintContent.formatDate(sample, styles[i])
                 val drawable = text?.let {
                     // Fixed 20px lettering bounds all four previews independently of photo dimensions.
-                    val raster = ImprintRaster.create(it, styles[i], 20.0, glow.progress / 100.0)
+                    val raster = ImprintRaster.create(it, styles[i], 20.0, glow.progress / 100.0, ImprintTone.forFilm(state.isMonochromeFilm))
                     val bitmap = Bitmap.createBitmap(raster.width, raster.height, Bitmap.Config.ARGB_8888)
                     val row = IntArray(raster.width)
                     for (y in 0 until raster.height) {

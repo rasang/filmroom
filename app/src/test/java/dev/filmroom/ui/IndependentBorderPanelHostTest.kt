@@ -4,6 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import org.robolectric.shadows.ShadowAlertDialog
 import android.app.Application
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -16,6 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -29,6 +33,68 @@ class IndependentBorderPanelHostTest {
     private fun dialog() = (ShadowAlertDialog.getLatestAlertDialog() as AlertDialog).also { assertTrue(it.isShowing) }
     private fun field(tag: String) = dialog().window!!.decorView.findViewWithTag<View>(tag)
     private fun confirm() { dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
+
+    private fun touchCapsule(view: View, xFraction: Float, cancel: Boolean = false) {
+        val density = view.resources.displayMetrics.density
+        val w = (104 * density).toInt()
+        val h = (48 * density).toInt()
+        view.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        view.layout(0, 0, w, h)
+        val time = SystemClock.uptimeMillis()
+        fun send(action: Int) {
+            val event = MotionEvent.obtain(time, SystemClock.uptimeMillis(), action, w * xFraction, h / 2f, 0)
+            try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        send(MotionEvent.ACTION_DOWN)
+        send(if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test fun tappingAnywhereOnEitherCapsuleTogglesExactlyOnceAndPickerRemainsADraft() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
+            var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
+                "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
+            var changes = 0
+            val panel = IndependentBorderPanel(activity, { now }, { changes++; now = now.copy(parameters = it) }, {})
+            fun view(tag: String): View {
+                val root = panel.create()
+                activity.setContentView(root)
+                shadowOf(Looper.getMainLooper()).idle()
+                return root.findViewWithTag(tag)
+            }
+            val keys = listOf("border-format-switch", "border-orientation-switch")
+            for (key in keys) touchCapsule(view(key), .75f)
+            assertEquals(0, changes)
+            view("border-master-switch").performClick()
+            view("border-next-frame").performClick()
+            for (key in keys) {
+                fun selected() = now.parameters.activeIndependentBorder!!.let {
+                    if (key == "border-format-switch") it.style.isMedium else it.portrait
+                }
+                val start = changes
+                touchCapsule(view(key), .25f, cancel = true)
+                assertEquals(start, changes)
+                for (x in listOf(.25f, .75f, .75f, .25f, .03f, .97f, .50f, .50f)) {
+                    val before = selected()
+                    val count = changes
+                    touchCapsule(view(key), x)
+                    assertEquals("$key at $x", count + 1, changes)
+                    assertEquals(!before, selected())
+                    assertEquals(30, now.parameters.activeIndependentBorder!!.displayedFrame)
+                }
+            }
+            val before = now.parameters
+            view("border-style-preview").performClick()
+            touchCapsule(field("border-format-switch"), .25f)
+            assertTrue(field("border-format:120").isSelected)
+            assertEquals(before, now.parameters)
+            dialog().cancel()
+            assertEquals(before, now.parameters)
+        }
+    }
 
     @Test fun masterFirstDisablesControlsAndRemembersFormatOrientationsAndWhitePreference() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host->
@@ -47,6 +113,14 @@ class IndependentBorderPanelHostTest {
                     assertNotEquals(before,view.isChecked)
                 }else assertTrue("$tag handled click",view.performClick())
             }
+            fun verifyRows(option: String) {
+                fun rowTags(tag: String) = find(tag).all().mapNotNull { it.tag as? String }
+                    .filter { it in setOf("border-master-switch", "border-exposure", "border-size",
+                        "border-white-holes", "border-format-switch", "border-orientation-switch") }.toList()
+                assertEquals(listOf("border-master-switch", "border-exposure"), rowTags("border-switches"))
+                assertEquals(listOf(option, "border-format-switch", "border-orientation-switch"), rowTags("border-format-orientation"))
+            }
+            verifyRows("border-white-holes")
             val master=find("border-master-switch") as Switch
             assertFalse(master.isChecked)
             val native = Switch(activity)
@@ -78,6 +152,7 @@ class IndependentBorderPanelHostTest {
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             assertTrue(find("border-orientation:1").isSelected)
             click("border-format:120")
+            verifyRows("border-size")
             assertEquals(29,now.parameters.activeIndependentBorder!!.frame)
             for(format in MediumFormat.entries){
                 click("border-size")
@@ -128,6 +203,49 @@ class IndependentBorderPanelHostTest {
             click("border-next-frame")
             click("border-format:120")
             assertEquals(beforeDisable.copy(frame=38),now.parameters.activeIndependentBorder)
+        }
+    }
+
+    @Test fun manualAndClearedMarksTravelWithTheFrameAndResetRestoresPerGaugeDefaults() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
+            var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
+                "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
+            now = now.copy(parameters = now.parameters.copy(filmStock = "kodak_ektachrome_400x"))
+            fun panel() = IndependentBorderPanel(activity, { now }, { now = now.copy(parameters = it) }, {})
+            var ui = panel()
+            fun click(tag: String) { ui.create().findViewWithTag<View>(tag).performClick() }
+            fun edit(value: String?) {
+                click("border-edit-mark")
+                if (value == null) field("border-restore-original-mark").performClick()
+                else (field("border-mark-input") as EditText).setText(value)
+                confirm()
+            }
+            fun checkMark(raw: String?, drawn: String) {
+                assertEquals(raw, now.parameters.activeIndependentBorder!!.modelMark)
+                assertEquals(drawn, now.parameters.resolvedIndependentBorder!!.modelMark)
+            }
+            click("border-master-switch")
+            checkMark(null, "KODAK 5075 EPL")
+            edit("MY ROLL")
+            click("border-format:120")
+            checkMark("MY ROLL", "MY ROLL")
+            edit("SECOND")
+            click("border-style-preview")
+            field("border-format:135").performClick()
+            field("border-template:02-line").performClick()
+            checkMark("SECOND", "SECOND")
+            edit("")
+            click("border-master-switch")
+            ui = panel()
+            click("border-master-switch")
+            click("border-format:120")
+            checkMark("", "")
+            edit(null)
+            checkMark(null, "KODAK EPL 6075")
+            click("border-format:135")
+            checkMark(null, "KODAK 5075 EPL")
         }
     }
 

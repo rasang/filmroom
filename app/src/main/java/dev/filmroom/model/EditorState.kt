@@ -210,6 +210,15 @@ data class EditorState(
                 shortMark = if (raw.style.hasShortMark) raw.shortMark.orEmpty() else null,
             )
         }
+    internal fun independentSnapshot(width:Int, height:Int, canonicalWidth:Int, canonicalHeight:Int) =
+        resolvedIndependentBorder?.let {
+            dev.filmroom.border.BorderSnapshot.independent(it, width, height, canonicalWidth, canonicalHeight,
+                crop.transform, isMonochromeFilm)
+        }
+    internal fun matchesIndependentSnapshot(snapshot:dev.filmroom.border.BorderSnapshot?) =
+        snapshot?.independentSelection != null && snapshot.independentMonochrome == isMonochromeFilm &&
+            snapshot.independentSelection == resolvedIndependentBorder
+
     fun presentationTransform(w:Int,h:Int):CompositionTransform {
         val independent=activeIndependentBorder
         return if(independent!=null)crop.transform

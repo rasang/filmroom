@@ -563,12 +563,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         if(mutable.value.photo===activePhoto && previewScience(newest)==science)params=newest
                         val photo=checkNotNull(activePhoto)
                         val preImaging=params.filmBorder && params.filmBorderStage==1
-                        val independent = params.resolvedIndependentBorder
+                        val independent = params.independentSnapshot(filmResult.width,filmResult.height,photo.originalWidth,photo.originalHeight)
                         val border=if(preImaging)checkNotNull(if(existing!=null)processedBorder else presentationContext.border){"Missing pre-imaging presentation metadata"}
-                        else if(independent!=null)
-                            dev.filmroom.border.BorderSnapshot.independent(independent,
-                                filmResult.width,filmResult.height,photo.originalWidth,photo.originalHeight,params.crop.transform)
-                            .also{borderProvider.verifySnapshot(it)}
+                        else if(independent!=null)independent.also{borderProvider.verifySnapshot(it)}
                         else if(params.filmBorder)borderProvider.snapshot(dev.filmroom.border.BorderCatalog.frameStock(params.filmStock,params.paperStock,params.outputRoute),filmResult.width,filmResult.height,
                             photo.originalWidth,photo.originalHeight,params.composition,params.negativeWhiteHoles,params.outputRoute,params.effectiveMediumFormat,params.effectiveMediumPortrait) else null
                         if(preImaging)check(filmResult.width==border!!.outputWidth && filmResult.height==border.outputHeight){"Invalid pre-imaging frame dimensions"}
@@ -594,7 +591,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         } else if(crop!=null && (!crop.isIdentity || params.imprint.enabled))dev.filmroom.border.BorderPreview.owned {
                             val bytes=(if(params.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L)+dev.filmroom.crop.CropCompositor.workingBytes(crop)+crop.outputWidth.toLong()*crop.outputHeight*4L
                             dev.filmroom.border.BorderMemoryAdmission.withBudget(bytes,borderMemorySnapshot){
-                                imprintPlan=dev.filmroom.imprint.ImprintPlan.create(params.imprint,photo.photoMetadata,crop.outputWidth,crop.outputHeight)
+                                imprintPlan=dev.filmroom.imprint.ImprintPlan.create(params.imprint,photo.photoMetadata,crop.outputWidth,crop.outputHeight,monochromeFilm=params.isMonochromeFilm)
                                 dev.filmroom.crop.CropPreview.compose(filmResult,crop,imprintPlan){coroutine.ensureActive()}
                             }
                         } else filmResult

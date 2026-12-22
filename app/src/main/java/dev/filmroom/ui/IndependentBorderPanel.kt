@@ -15,6 +15,7 @@ import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -42,6 +43,7 @@ import dev.filmroom.imprint.ImprintContent
 import dev.filmroom.imprint.ImprintText
 import dev.filmroom.imprint.ImprintDatePreviewButton
 import dev.filmroom.imprint.ImprintDialog
+import dev.filmroom.imprint.ImprintTone
 import dev.filmroom.model.EditorState
 import org.json.JSONObject
 
@@ -93,10 +95,11 @@ internal class IndependentBorderPanel(
             portrait=portrait,whiteHoles=!medium)
     }
     private fun preferred(medium:Boolean)=(if(medium)draft120 else draft135) ?: default(medium)
-    // Keep each format's style and orientation, but carry the number the user sees.
+    // Keep style and orientation per format. Carry the user's intent verbatim:
+    // null follows the target gauge, "" hides the mark, other text is shared.
     private fun forFormat(current: Template, medium: Boolean): Template =
         if (current.style.isMedium == medium) current
-        else preferred(medium).copy(frame = current.displayedFrame)
+        else preferred(medium).copy(frame = current.displayedFrame, modelMark = current.modelMark, shortMark = null)
     private fun mutate(transform:(Template)->Template){
         val s=state();val t=s.parameters.activeIndependentBorder ?:return
         if(!s.editable)return
@@ -126,8 +129,13 @@ internal class IndependentBorderPanel(
                 }
             }
         }
-        val right = if (medium) chip(string(R.string.independent_border_format) + "   " + t.mediumFormat!!.label + "  ›",
-            false, enabled) { showChoices(true) }.apply { tag = "border-size" }
+        val formatOption = if (medium) chip(string(R.string.independent_border_format) + "  " + t.mediumFormat!!.label + " ›",
+            false, enabled) { showChoices(true) }.apply {
+                tag = "border-size"
+                setPadding(dp(2), 0, dp(2), 0)
+                maxLines = 2
+                setHorizontallyScrolling(false)
+            }
         else toggle(string(R.string.independent_border_white_holes), t.whiteHoles, enabled, "border-white-holes") {
             checked -> mutate { it.copy(whiteHoles = checked) }
         }
@@ -138,7 +146,7 @@ internal class IndependentBorderPanel(
                 update(now.parameters.copy(imprint = now.parameters.imprint.copy(exposure = checked)))
         }
         val controls = row().apply {
-            addView(exposure, weight(1.22f))
+            addView(formatOption, weight(1.22f))
             addView(formats(medium, enabled) { use120 -> mutate { forFormat(it, use120) } }, weight())
             val names = listOf(string(R.string.border_panel_landscape_short), string(R.string.border_panel_portrait_short))
             addView(segments("border-orientation", names, if (t.portrait) 1 else 0, enabled) { i ->
@@ -159,7 +167,7 @@ internal class IndependentBorderPanel(
         val specimen = ImprintContent.formatDate(date ?: ImprintDialog.sampleDate, dateStyle)
         val muted = !settings.dateEnabled || date == null
         val dateImage = ImprintDatePreviewButton(activity, specimen, dateStyle, settings.size, settings.glow,
-            FilmroomPalette.surface, FilmroomPalette.muted, muted).apply {
+            FilmroomPalette.surface, FilmroomPalette.muted, muted, ImprintTone.forFilm(s.parameters.isMonochromeFilm)).apply {
             tag = "border-date-glyph"
             background = null
             isClickable = false
@@ -220,7 +228,7 @@ internal class IndependentBorderPanel(
         return column().apply {
             tag = "independent-border-panel"
             setPadding(dp(4), dp(2), dp(4), dp(4))
-            addRow("border-switches", pair(master, right))
+            addRow("border-switches", pair(master, exposure))
             addRow("border-format-orientation", controls)
             addRow("border-previews", pair(styleButton, dateButton))
             addRow("border-letters", pair(mark, frame))
@@ -300,7 +308,11 @@ internal class IndependentBorderPanel(
         segments("border-format", listOf("135", "120"), if (medium) 1 else 0, enabled) { choose(it == 1) }
 
     private fun segments(key: String, names: List<String>, index: Int, enabled: Boolean, choose: (Int) -> Unit) =
-        RadioGroup(activity).apply {
+        object : RadioGroup(activity) {
+            // The whole two-way switch is one touch target. Keep both radio choices
+            // independently addressable for keyboard and accessibility actions.
+            override fun onInterceptTouchEvent(ev: MotionEvent) = isEnabled
+        }.apply {
             tag = "$key-switch"
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -312,6 +324,9 @@ internal class IndependentBorderPanel(
             }
             background = android.graphics.drawable.InsetDrawable(capsule(FilmroomPalette.inset), dp(2), dp(6), dp(2), dp(6))
             setPadding(dp(5), 0, dp(5), 0)
+            setOnClickListener { if (isEnabled) getChildAt(1 - index).performClick() }
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             names.forEachIndexed { i, label ->
                 val active = i == index
                 val option = HapticRadioButton(activity).apply {
@@ -323,6 +338,7 @@ internal class IndependentBorderPanel(
                     setPadding(0, 0, 0, 0)
                     textSize = 12f
                     isSingleLine = true
+                    isDuplicateParentStateEnabled = !active
                     isSelected = active
                     isEnabled = enabled
                     setTextColor(if (active) FilmroomPalette.onAccent else FilmroomPalette.ink)
@@ -398,7 +414,8 @@ internal class IndependentBorderPanel(
                 for (styles in IndependentBorderTemplate.entries.filter { it.isMedium == medium }.chunked(2)) {
                     val line = row()
                     for (style in styles) {
-                        val candidate = selection.copy(style = style, shortMark = selection.shortMark?.takeIf { style.hasShortMark })
+                        val candidate = selection.copy(style = style, artworkVersion = style.currentArtworkVersion,
+                            shortMark = selection.shortMark?.takeIf { style.hasShortMark })
                         val tile = templateTile(candidate, style == selection.style) { commit(candidate) }
                         line.addView(tile, LinearLayout.LayoutParams(0,-2,1f).apply {
                             setMargins(dp(3),dp(4),dp(3),dp(4))
@@ -530,9 +547,13 @@ internal class IndependentBorderPanel(
     }
 
     private fun ImageView.showThumbnail(selection: Template) {
-        // A 135 detail shows only the bottom rail. Its lettering is on the opposite rail.
+        // The cached artwork stays in colour so reusing a style after a film switch is safe.
+        colorFilter = if (state().parameters.isMonochromeFilm) android.graphics.ColorMatrixColorFilter(
+            android.graphics.ColorMatrix().apply { setSaturation(0f) }) else null
+        // The square-pair design is identified by its upper rail. Other 135
+        // styles show the lower rail and don't need to cache model variants.
         val style = selection.style
-        val ink = if (style.isMedium) {
+        val ink = if (style.isMedium || style == IndependentBorderTemplate.SOLID_SQUARES_135) {
             val resolved = checkNotNull(state().parameters.selectIndependentBorder(selection).resolvedIndependentBorder)
             Template(style, frame = resolved.frame, modelMark = resolved.modelMark, shortMark = resolved.shortMark,
                 artworkVersion = resolved.artworkVersion)
@@ -598,6 +619,8 @@ internal class IndependentBorderPanel(
         internal fun detailBounds(style:IndependentBorderTemplate,w:Int,h:Int):Rect {
             // Medium atlases hold both rails in one strip. Crop around the identifying mark,
             // leaving both rails visible; cropping the full-width strip unreadably shrinks them.
+            if (style == IndependentBorderTemplate.SOLID_SQUARES_135)
+                return Rect(w * 330 / IndependentFull135.WIDTH, 0, w * 1480 / IndependentFull135.WIDTH, IndependentFull135.RAIL)
             val cropHeight=if(style.isMedium)h else IndependentFull135.RAIL
             val cropWidth=when {
                 style == IndependentBorderTemplate.SPLIT_MARKS_120 -> (cropHeight*22/5).coerceIn(1,w)
@@ -607,7 +630,6 @@ internal class IndependentBorderPanel(
                 else -> w/2
             }
             val center=when (style.assetKey) {
-                "03-square"->w*18/38
                 "07-split"->w*32/72
                 "08-one"->w*17/72
                 "09-both"->w*22/72

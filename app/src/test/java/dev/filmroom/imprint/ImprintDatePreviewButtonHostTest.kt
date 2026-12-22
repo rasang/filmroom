@@ -42,6 +42,14 @@ class ImprintDatePreviewButtonHostTest {
         assertTrue(clicked)
     }
 
+    @Test fun enabledBlackAndWhiteDatesAreNeutralAndLegible() {
+        val button = ImprintDatePreviewButton(RuntimeEnvironment.getApplication(), "'25 08 17", "contax_t2",
+            1.0, 1.0, Color.BLACK, Color.WHITE, tone = ImprintTone.MONOCHROME)
+        val image = pixels(button, 240)
+        assertTrue(image.any { Color.red(it) > 220 })
+        assertTrue(image.all { Color.red(it) == Color.green(it) && Color.green(it) == Color.blue(it) })
+    }
+
     @Test fun missingDateKeepsAnAccessibleClickablePlaceholderWithoutFakeDate() {
         val button = button(null)
         button.contentDescription = "Date imprint · No photo time available"

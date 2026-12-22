@@ -3,7 +3,13 @@ package dev.filmroom.imprint
 import dev.filmroom.io.OutputColorSpace
 import kotlin.math.*
 
-enum class ImprintTone { WARM, MONOCHROME, DARK }
+enum class ImprintTone {
+    WARM, MONOCHROME, DARK;
+
+    companion object {
+        internal fun forFilm(monochrome: Boolean) = if (monochrome) MONOCHROME else WARM
+    }
+}
 
 /** Bounded stamp masks shared by preview and scanline export. Coordinates include the halo padding.
  * Row pixels are interleaved RGB in linear output primaries. Never allocates a photo-sized image. */
@@ -87,7 +93,7 @@ class ImprintRaster private constructor(
         private val palettes=ImprintTone.entries.map { tone -> OutputColorSpace.entries.map { space ->
             val src=when(tone){
                 ImprintTone.WARM->floatArrayOf(1f,.7874f,.3424f, 1f,.243f,.01165f, 1f,.04324f,.001935f)
-                ImprintTone.MONOCHROME->floatArrayOf(.7874f,.7874f,.6921f,.7874f,.7874f,.6921f,.7874f,.7874f,.6921f)
+                ImprintTone.MONOCHROME->FloatArray(9) { 1f }
                 ImprintTone.DARK->floatArrayOf(.001548f,.001161f,.000774f,.001548f,.001161f,.000774f,.001548f,.001161f,.000774f)
             }
             for(i in 0..2) {
