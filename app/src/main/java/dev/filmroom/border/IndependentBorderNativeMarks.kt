@@ -133,6 +133,9 @@ internal object IndependentBorderNativeMarks {
         "kodak_ektachrome_e100g" to NativeMarks("KODAK E100G"),
         "kodak_portra_100t" to NativeMarks("KODAK 100T"),
         "kodak_ultra_color_100uc" to NativeMarks("KODAK 100UC"),
+        // 135 Kodachrome 25 (KM), Olympus photomicrography guide, p.60, frame 20.
+        // https://www.alanwood.net/downloads/how-to-improve-photography-through-the-microscope.pdf#page=63
+        "kodak_kodachrome_25" to NativeMarks("KODAK SAFETY FILM 5073"),
         // Manufacturer model fields only.
         "fujifilm_neopan_1600" to NativeMarks("1600PR"),
         "fujifilm_superia_xtra_800" to NativeMarks("S-800"),

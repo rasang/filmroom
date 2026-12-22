@@ -16,6 +16,8 @@ class IndependentBorderNativeMarksTest {
         assertEquals("KODAK PORTRA 800-3", mark("kodak_portra_800", false).model)
         assertEquals("KODAK PORTRA 800-2", mark("kodak_portra_800", true).model)
         assertEquals("KODAK 5002 PKL", mark("kodak_kodachrome_200", false).model)
+        assertEquals("KODAK SAFETY FILM 5073", mark("kodak_kodachrome_25", false).model)
+        assertNull(IndependentBorderNativeMarks.resolve("kodak_kodachrome_25", true))
         assertEquals("KODAK PKR 6033", mark("kodak_kodachrome_64", true).model)
     }
 

@@ -2,7 +2,10 @@ package dev.filmroom.border
 
 import dev.filmroom.model.CompositionTransform
 import dev.filmroom.model.EditorState
+import dev.filmroom.imprint.ImprintSettings
 import dev.filmroom.presets.PresetQrCodec
+import dev.filmroom.presets.PresetQrImage
+import dev.filmroom.presets.SavedPresetStore
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -10,6 +13,46 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk=[29], application=android.app.Application::class)
 class IndependentBorderPersistenceTest {
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun panelSelectionsSurvivePresetReopenAndQrImageImport() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val folder = java.nio.file.Files.createTempDirectory("border-recipes").toFile()
+        val settings = ImprintSettings("contax_t2", corner = "top_left", size = 1.2, glow = .35,
+            exposure = true, datePlacement = "edge", manualDateTime = "2025-08-17 12:34:56")
+        var id = 0
+        fun verify(choice: IndependentBorderSelection, stamp: ImprintSettings) {
+            val state = EditorState(filmStock = "ilford_hp5_plus_400", imprint = stamp)
+                .selectIndependentBorder(choice)
+            val file = folder.resolve("recipes.json")
+            val saved = SavedPresetStore(file).save("片边 ${++id}", state)
+            val reopened = SavedPresetStore(file).list().single { it.id == saved.id }.parameters()
+            assertEquals(state, reopened.forLiveSessionRestore())
+            val qr = PresetQrImage.render(app, PresetQrCodec.encode(saved.name, reopened))
+            try {
+                val imported = PresetQrCodec.decode(PresetQrImage.decode(qr)).parameters
+                assertEquals(state, imported.forLiveSessionRestore())
+                assertEquals(state.resolvedIndependentBorder, imported.resolvedIndependentBorder)
+            } finally { qr.recycle() }
+        }
+        try {
+            verify(IndependentBorderSelection.Off, settings.copy(exposure = false))
+            for (style in IndependentBorderTemplate.entries) {
+                val sizes = if (style.isMedium) MediumFormat.entries else listOf(null)
+                for (size in sizes) for (portrait in listOf(false, true)) {
+                    val mark = when {
+                        !portrait -> "MY ROLL"
+                        style.isMedium -> ""
+                        else -> null
+                    }
+                    verify(IndependentBorderSelection.Template(style, frame = 28, modelMark = mark,
+                        whiteHoles = !style.isMedium && !portrait, portrait = portrait, mediumFormat = size),
+                        if (portrait) settings.copy(manualDateTime = null, datePlacement = "photo") else settings)
+                }
+            }
+        } finally { folder.deleteRecursively() }
+    }
+
     @Test fun frozenSnapshotAndSmallerThumbnailKeepSelectionAfterEditorSwitch() {
         val start=IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135,frame=27,modelMark="TEST 200")
         val screenshot=BorderSnapshot.independent(start,3000,2000,6000,4000,CompositionTransform())
