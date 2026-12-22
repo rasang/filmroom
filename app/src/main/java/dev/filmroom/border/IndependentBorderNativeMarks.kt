@@ -1,12 +1,21 @@
 package dev.filmroom.border
 
 /**
- * Gauge-specific transcripts manually read from Filmroom's existing #54 edge assets.
- * These are references to the artwork's lettering, not claims about all production lots,
- * strip layouts, scanner-readable barcodes, or film base colors.
+ * Gauge-specific lettering. A referenceAsset points to shipped artwork only.
+ * Text-only entries come from Filmroom-native-edge-lettering-135-120 (2026-12-22).
+ * Their short codes are reference data, never appended to the model in the app.
  */
 internal object IndependentBorderNativeMarks {
-    internal data class NativeMarks(val model: String, val short: String?, val referenceAsset: String)
+    internal data class NativeMarks(
+        val model: String,
+        val short: String? = null,
+        val referenceAsset: String? = null,
+    ) {
+        init {
+            require(model.isNotBlank() && model.length <= 32 && (short?.length ?: 0) <= 12)
+            require((model + short.orEmpty()).all { it in ' '..'~' || it == 'Ⅲ' })
+        }
+    }
 
     // Only physical aliases explicitly recorded by the existing catalogs, not name heuristics.
     private val commonAliases = mapOf(
@@ -27,13 +36,14 @@ internal object IndependentBorderNativeMarks {
         return (if (medium) marks120 else marks135)[stock]
     }
 
-    private fun catalog(prefix: String, rows: String): Map<String, NativeMarks> = buildMap {
+    private fun catalog(
+        prefix: String, rows: String, transcripts: Map<String, NativeMarks>,
+    ): Map<String, NativeMarks> = buildMap {
+        putAll(transcripts)
         rows.trimIndent().lineSequence().forEach { row ->
             val parts = row.split('|')
             check(parts.size == 4)
             val (stock, model, code, asset) = parts
-            check(model.isNotBlank() && model.length <= 32 && code.length <= 12)
-            check(model.all { it in ' '..'~' || it == 'Ⅲ' } && code.all { it in ' '..'~' || it == 'Ⅲ' })
             check(put(stock, NativeMarks(model, code.ifEmpty { null }, prefix + asset)) == null) {
                 "Duplicate stock-native imprint: $stock"
             }
@@ -108,7 +118,51 @@ internal object IndependentBorderNativeMarks {
         kodak_vision3_250d|EASTMAN 5207|EN|kodak_vision3_250d.webp
         kodak_vision3_500t|5219|EJ|kodak_vision3_500t.webp
         kodak_vision_500t|EASTMAN 5279||kodak_vision_500t-manufacturing-print.webp
-    """)
+    """, mapOf(
+        // Manufacturer edgeprint charts and film diagrams.
+        "fujifilm_64t_type_ii" to NativeMarks("FUJI RTP II"),
+        "fujifilm_pro_160c" to NativeMarks("PRO160C", "FUJI"),
+        "fujifilm_pro_160s" to NativeMarks("PRO160S", "FUJI"),
+        "fujifilm_pro_800z" to NativeMarks("PRO800Z", "FUJI"),
+        "fujifilm_superia_1600" to NativeMarks("S-1600", "CU-4"),
+        "fujifilm_true_definition_400" to NativeMarks("TD400", "CH11"),
+        "fujifilm_velvia_100f" to NativeMarks("RVP100F", "FUJI"),
+        "kodak_ektachrome_320t" to NativeMarks("KODAK 5042 EPJ"),
+        "kodak_ektachrome_400x" to NativeMarks("KODAK 5075 EPL"),
+        "kodak_ektachrome_e100g" to NativeMarks("KODAK E100G"),
+        "kodak_portra_100t" to NativeMarks("KODAK 100T"),
+        "kodak_ultra_color_100uc" to NativeMarks("KODAK 100UC"),
+        // Manufacturer model fields only.
+        "fujifilm_neopan_1600" to NativeMarks("1600PR"),
+        "fujifilm_superia_xtra_800" to NativeMarks("S-800"),
+        // VueScan negative identification transcriptions, not original artwork.
+        "kodak_ektapress_pj100" to NativeMarks("KODAK PJ100"),
+        "kodak_royal_gold_100" to NativeMarks("ROYAL 100-2 RA KODAK FILM"),
+        "kodak_royal_gold_200" to NativeMarks("ROYAL 200-2 RB KODAK FILM"),
+        "kodak_royal_gold_400" to NativeMarks("ROYAL 400-2 RC KODAK FILM"),
+        "kodak_supra_400" to NativeMarks("KODAK Supra 400"),
+        "kodak_vericolor_iii" to NativeMarks("KODAK 5026 VPS"),
+        // 35 mm motion picture stock, Fuji main lettering only.
+        "fujifilm_eterna_250" to NativeMarks("FUJI 250"),
+        "fujifilm_eterna_250d" to NativeMarks("FUJI 250D"),
+        "fujifilm_eterna_400" to NativeMarks("FUJI 400"),
+        "fujifilm_eterna_500" to NativeMarks("FUJI 500"),
+        "fujifilm_eterna_vivid_160" to NativeMarks("FUJI 160"),
+        "fujifilm_f_64d" to NativeMarks("FUJI F-64D"),
+        "fujifilm_reala_500d" to NativeMarks("FUJI 500D"),
+        // 35 mm motion picture stock, Kodak stock numbers only (no KEYKODE prefix).
+        "kodak_vision2_100t" to NativeMarks("5212"),
+        "kodak_vision2_200t" to NativeMarks("5217"),
+        "kodak_vision2_250d" to NativeMarks("5205"),
+        "kodak_vision2_500t" to NativeMarks("5218"),
+        "kodak_vision2_50d" to NativeMarks("5201"),
+        "kodak_vision2_expression_500t" to NativeMarks("5229"),
+        "kodak_vision_200t" to NativeMarks("5274"),
+        "kodak_vision_250d" to NativeMarks("5246"),
+        "kodak_vision_320t" to NativeMarks("5277"),
+        "kodak_vision_500t_5263" to NativeMarks("5263"),
+        "kodak_vision_800t" to NativeMarks("5289"),
+    ))
 
     private val marks120 = catalog("medium120/", """
         cinestill_800t|CINESTILL 800T|4819|v8/cinestill800t-rails.png
@@ -135,5 +189,32 @@ internal object IndependentBorderNativeMarks {
         kodak_tmax_100|KODAK 100TMX||v7/tmax100-rails.png
         kodak_tri_x_400|KODAK 400TX||v7/trix400-rails.png
         kodak_vericolor_iii|KODAK VPS 6006|VPS|v14/vps6006-rails.png
-    """)
+    """, mapOf(
+        // Manufacturer edgeprint charts and film diagrams.
+        "fujifilm_astia_100f" to NativeMarks("RAP100F", "FUJI"),
+        "fujifilm_neopan_400" to NativeMarks("FUJI NP400PR", "NP400PR"),
+        "fujifilm_pro_160c" to NativeMarks("PRO160C", "FUJI"),
+        "fujifilm_pro_800z" to NativeMarks("PRO800Z", "FUJI"),
+        "fujifilm_provia_400f" to NativeMarks("FUJI RHPⅢ", "RHPⅢ"),
+        "kodak_ektachrome_160t" to NativeMarks("KODAK EPT 6037"),
+        "kodak_ektachrome_64" to NativeMarks("KODAK EPR 6017"),
+        "kodak_ektachrome_64t" to NativeMarks("KODAK EPY 6018"),
+        "kodak_ektachrome_e100vs" to NativeMarks("KODAK E100VS"),
+        "kodak_ektachrome_e200" to NativeMarks("KODAK E200"),
+        "kodak_plus_x_125" to NativeMarks("KODAK 125PX"),
+        "kodak_portra_160nc" to NativeMarks("KODAK 160NC"),
+        "kodak_portra_160vc" to NativeMarks("KODAK 160VC"),
+        "kodak_portra_400nc" to NativeMarks("KODAK 400NC"),
+        "kodak_portra_400vc" to NativeMarks("KODAK 400VC"),
+        "kodak_tmax_400" to NativeMarks("KODAK 400TMY"),
+        "kodak_ultra_color_100uc" to NativeMarks("KODAK 100UC"),
+        "kodak_ultra_color_400uc" to NativeMarks("KODAK 400UC"),
+        // Manufacturer model fields only.
+        "fujifilm_npl_160" to NativeMarks("NPL160"),
+        "fujifilm_superia_100" to NativeMarks("S-100"),
+        "fujifilm_superia_reala" to NativeMarks("REALA"),
+        "fujifilm_xtra_400" to NativeMarks("S-400"),
+        // VueScan negative identification transcriptions, not original artwork.
+        "kodak_pro_400mc" to NativeMarks("KODAK 6059 PMC"),
+    ))
 }

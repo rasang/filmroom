@@ -24,11 +24,32 @@ class IndependentBorderAutoRenderTest {
         assertEquals("KODAK GB 200-7",before.resolvedIndependentBorder?.modelMark)
         val after=before.selectFilm("fujifilm_superia_200","kodak_portra_endura","print",null)
         assertEquals(square,after.activeIndependentBorder)
-        assertEquals("CA-6   S-200",after.resolvedIndependentBorder?.modelMark)
+        assertEquals("S-200",after.resolvedIndependentBorder?.modelMark)
         assertNull(after.activeIndependentBorder?.modelMark)
         assertEquals("USER 400",selected("fujifilm_superia_200",square.copy(modelMark="USER 400")).resolvedIndependentBorder?.modelMark)
         assertEquals("",selected("fujifilm_superia_200",square.copy(modelMark="")).resolvedIndependentBorder?.modelMark)
         assertEquals("",selected("unverified_sample").resolvedIndependentBorder?.modelMark)
+    }
+
+    @Test fun onlyTheMainInscriptionFollowsTheStockOnEveryTemplateAndSize() {
+        for (style in IndependentBorderTemplate.entries) {
+            val formats = if (style.isMedium) MediumFormat.entries else listOf(null)
+            for (format in formats) for (portrait in listOf(false, true)) {
+                val template = IndependentBorderSelection.Template(style, frame = 28, portrait = portrait, mediumFormat = format)
+                val editor = selected("fujifilm_pro_400h", template)
+                val resolved = checkNotNull(editor.resolvedIndependentBorder)
+                assertEquals("PRO400H", resolved.modelMark)
+                assertEquals(if (style.hasShortMark) "" else null, resolved.shortMark)
+                assertEquals(28, resolved.frame)
+                val frozen = ExportGeometry.freeze(editor, 900, 600, 1800, 1200).border!!
+                assertEquals(resolved, BorderSnapshot.fromJson(frozen.json()).independentSelection)
+                for (text in listOf("", "CUSTOM 400")) {
+                    val custom = selected(editor.filmStock, template.copy(modelMark = text)).resolvedIndependentBorder!!
+                    assertEquals(text, custom.modelMark)
+                    assertEquals(resolved.shortMark, custom.shortMark)
+                }
+            }
+        }
     }
 
     @Test fun frozenQueueKeepsResolvedInkWithoutRequiringCurrentCatalogAndRejectsDifferentManualInk() {
@@ -36,7 +57,7 @@ class IndependentBorderAutoRenderTest {
         val b=ExportGeometry.freeze(raw,1200,800,2400,1600).border!!
         assertEquals("KODAK GB 200-7",b.independentSelection?.modelMark)
         val switched=raw.selectFilm("fujifilm_superia_200","kodak_portra_endura","print",null)
-        assertEquals("CA-6   S-200",ExportGeometry.freeze(switched,1200,800,2400,1600).border?.independentSelection?.modelMark)
+        assertEquals("S-200",ExportGeometry.freeze(switched,1200,800,2400,1600).border?.independentSelection?.modelMark)
         val reopened=BorderSnapshot.fromJson(b.json())
         val thumbnail=BorderSnapshot.independent(requireNotNull(reopened.independentSelection),480,320,2400,1600,reopened.composition)
         assertEquals("KODAK GB 200-7",reopened.independentSelection?.modelMark)
@@ -52,7 +73,7 @@ class IndependentBorderAutoRenderTest {
     }
 
     @Test fun oldEditable135GetsFullGeometryWhileFrozenQueueStaysExact() {
-        for (version in 1..2) {
+        for (version in 1..3) {
             val legacy = square.copy(artworkVersion = version)
             val editor = selected("kodak_gold_200", legacy)
             val restored = EditorState.fromJson(editor.json())
@@ -60,10 +81,10 @@ class IndependentBorderAutoRenderTest {
             val old = BorderSnapshot.independent(legacy.copy(modelMark = "OLD 200"),1440,960,1440,960,editor.crop.transform)
             val oldJson = old.json()
             assertEquals(oldJson, BorderSnapshot.fromJson(oldJson).json())
-            assertEquals(if(version==1) 1520 to 1400 else 1440 to 1264, old.outputWidth to old.outputHeight)
+            assertEquals(if(version==2) 1440 to 1264 else 1520 to 1400, old.outputWidth to old.outputHeight)
             val fresh = ExportGeometry.freeze(restored,1440,960,1440,960).border!!
             assertEquals(1520 to 1400, fresh.outputWidth to fresh.outputHeight)
-            assertEquals(3, fresh.independentSelection?.artworkVersion)
+            assertEquals(4, fresh.independentSelection?.artworkVersion)
             assertTrue(legacy.allowsFrozenInk(fresh.independentSelection!!))
             val continued = ExportJob(ExportJobStore.newId(),1,restored,1440,960,ExportFormat.JPEG,95,
                 sourceWidth=1440,sourceHeight=960,border=old)
@@ -93,8 +114,8 @@ class IndependentBorderAutoRenderTest {
             frame=28,mediumFormat=MediumFormat.MF617,artworkVersion=1)
         val raw=selected("kodak_kodachrome_64",plate)
         val current=checkNotNull(raw.resolvedIndependentBorder)
-        assertEquals("KODAK PKR",current.modelMark)
-        assertEquals("PKR",current.shortMark)
+        assertEquals("KODAK PKR 6033",current.modelMark)
+        assertEquals("",current.shortMark)
         assertEquals("MY 6033",selected(raw.filmStock,plate.copy(modelMark="MY 6033")).resolvedIndependentBorder!!.modelMark)
         val hidden=selected(raw.filmStock,plate.copy(modelMark="")).resolvedIndependentBorder!!
         assertEquals("",hidden.modelMark)
@@ -104,7 +125,7 @@ class IndependentBorderAutoRenderTest {
         val restored=BorderSnapshot.fromJson(frozen.json())
         assertEquals(frozen,restored)
         assertEquals(1,restored.independentSelection!!.artworkVersion)
-        assertEquals(2,current.artworkVersion)
+        assertEquals(3,current.artworkVersion)
         assertTrue(plate.allowsFrozenInk(current))
         assertEquals(restored,ExportJob(ExportJobStore.newId(),1,raw,1680,560,ExportFormat.JPEG,95,
             sourceWidth=1680,sourceHeight=560,border=restored).border)

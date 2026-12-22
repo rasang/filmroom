@@ -16,31 +16,26 @@ sealed class IndependentBorderSelection {
         val shortMark: String? = null,
         val portrait: Boolean = false,
         val whiteHoles: Boolean = !style.isMedium,
-        val artworkVersion: Int = if (style.isMedium) IndependentMediumRailPlan.STRIP_VERSION else IndependentFull135.VERSION,
+        val artworkVersion: Int = style.currentArtworkVersion,
         val mediumFormat: MediumFormat? = if (style.isMedium) MediumFormat.MF67 else null,
     ) : IndependentBorderSelection() {
         init {
             require(frame == null || frame in 1..99)
             require(modelMark == null || modelMark.length <= 32 && modelMark.all { it in ' '..'~' || it == 'Ⅲ' })
             require(shortMark == null || shortMark.length <= 12 && shortMark.all { it in ' '..'~' || it == 'Ⅲ' })
-            require(artworkVersion == 1 || usesContinuous120 ||
-                (!style.isMedium && artworkVersion in 2..IndependentFull135.VERSION))
+            require(artworkVersion in 1..style.currentArtworkVersion)
             require(style.isMedium == (mediumFormat != null))
             require(!style.isMedium || !whiteHoles) // 120 has no perforations
             require(style.hasShortMark || shortMark == null)
         }
 
-        /** Upgrade an editor selection, never a deserialized frozen export. */
-        fun withCurrentRenderGeometry(): Template = when {
-            style.isMedium && !usesContinuous120 ->
-                copy(artworkVersion = IndependentMediumRailPlan.STRIP_VERSION)
-            !style.isMedium && artworkVersion < IndependentFull135.VERSION ->
-                copy(artworkVersion = IndependentFull135.VERSION)
-            else -> this
-        }
+        /** Upgrade only the resolved rendering. Keep recipes and queued snapshots on their own versions. */
+        fun withCurrentRenderGeometry(): Template =
+            if (artworkVersion == style.currentArtworkVersion) this else copy(artworkVersion = style.currentArtworkVersion)
 
         internal val usesContinuous120 get() = style.isMedium &&
-            artworkVersion == IndependentMediumRailPlan.STRIP_VERSION
+            artworkVersion >= IndependentMediumRailPlan.STRIP_VERSION
+        internal val usesModelOnlyArtwork get() = artworkVersion >= style.modelOnlyVersion
         internal val displayedFrame get() = frame ?: style.firstFrame
 
         internal val hasInkOverrides get() = frame != null || modelMark != null || shortMark != null
@@ -84,7 +79,7 @@ sealed class IndependentBorderSelection {
                     for(k in listOf("style","modelMark","shortMark","mediumFormat"))if(json.has(k))require(json.get(k) is String)
                     for(k in listOf("portrait","whiteHoles"))if(json.has(k))require(json.get(k) is Boolean)
                     val style = IndependentBorderTemplate.parse(json.getString("style"))
-                    val rev = integer(json, "artworkVersion", 1..IndependentFull135.VERSION) ?: error("Missing artworkVersion")
+                    val rev = integer(json, "artworkVersion", 1..style.currentArtworkVersion) ?: error("Missing artworkVersion")
                     val format = if (json.has("mediumFormat")) MediumFormat.valueOf(json.getString("mediumFormat")) else null
                     Template(
                         style = style,
@@ -128,6 +123,10 @@ enum class IndependentBorderTemplate(
     SINGLE_RAIL_120("120.single-rail", "08-one", isMedium = true, firstFrame = 10),
     DOUBLE_RAIL_120("120.double-rail", "09-both", isMedium = true, hasShortMark = true, firstFrame = 10),
     REVERSE_PLATE_120("120.reverse-plate", "10-mplate", isMedium = true, hasShortMark = true, firstFrame = 9);
+
+    // Earlier snapshots include stock-specific codes baked into the template scans.
+    internal val modelOnlyVersion get() = if (isMedium) 3 else 4
+    internal val currentArtworkVersion get() = modelOnlyVersion
 
     companion object {
         fun parse(wireId: String): IndependentBorderTemplate = entries.firstOrNull { it.wireId == wireId }

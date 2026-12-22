@@ -49,7 +49,7 @@ class IndependentBorderSelectionTest {
         val bad = listOf(
             JSONObject(a.toString()).put("frame", 100),
             JSONObject(a.toString()).put("frame", 3.25),
-            JSONObject(a.toString()).put("artworkVersion", 4),
+            JSONObject(a.toString()).put("artworkVersion", 5),
             JSONObject(a.toString()).put("style", "kodak_portra_400"),
         )
         for (j in bad) assertTrue(runCatching { IndependentBorderSelection.fromJson(j) }.isFailure)

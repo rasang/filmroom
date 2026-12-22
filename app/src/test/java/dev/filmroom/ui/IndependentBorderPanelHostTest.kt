@@ -140,6 +140,42 @@ class IndependentBorderPanelHostTest {
         }
     }
 
+    @Test fun openingClearingAndRestoringUsesTheSameMainTextAsTheActiveGauge() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
+            var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
+                "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
+            val panel = IndependentBorderPanel(activity, { now }, { now = now.copy(parameters = it) }, {})
+            fun click(tag: String) { panel.create().findViewWithTag<View>(tag).performClick() }
+            fun value() = panel.create().findViewWithTag<android.widget.TextView>("border-mark-value").text.toString()
+            fun input() = field("border-mark-input") as EditText
+            now = now.copy(parameters = now.parameters.copy(filmStock = "fujifilm_pro_400h"))
+            click("border-master-switch")
+            assertEquals("PRO400H", value())
+            click("border-style-preview")
+            field("border-format:120").performClick()
+            field("border-template:10-mplate").performClick()
+            assertEquals("PRO400H", value())
+            click("border-edit-mark")
+            assertEquals("PRO400H", input().text.toString())
+            input().text.clear()
+            confirm()
+            now = now.copy(parameters = now.parameters.copy(filmStock = "kodak_kodachrome_64"))
+            assertEquals("", now.parameters.resolvedIndependentBorder!!.modelMark)
+            click("border-edit-mark")
+            field("border-restore-original-mark").performClick()
+            assertEquals("KODAK PKR 6033", input().text.toString())
+            confirm()
+            assertEquals("KODAK PKR 6033", value())
+            assertEquals("", now.parameters.resolvedIndependentBorder!!.shortMark)
+            now = now.copy(parameters = now.parameters.copy(filmStock = "kodak_ektachrome_400x"))
+            assertEquals("KODAK EPL 6075", value())
+            click("border-format:135")
+            assertEquals("KODAK 5075 EPL", value())
+        }
+    }
+
     @Test fun editsValidateBeforeApplyingAndCanBeCancelledOrReset() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             val activity = host.get()

@@ -197,6 +197,42 @@ internal object IndependentBorderArtwork {
         }
     }
 
+    /**
+     * Measured, unprinted patches on the same 135 rail or 120 plate. The removal
+     * layers still have outlines of the sample stock. Two templates also have
+     * a second code outside the editable slot, so clear both as one inscription.
+     */
+    private fun modelBackground(style: IndependentBorderTemplate, edit: Rect, replaced: Rect): Rect? {
+        fun band(left: Int, right: Int) = Rect(left, replaced.top, right, replaced.bottom)
+        return when (style) {
+            IndependentBorderTemplate.BARCODE_135 -> band(1168, 1450)
+            IndependentBorderTemplate.COLOR_LINES_135 -> {
+                edit.set(100, 15, 1420, 79) // CA-6 and S-200, between frame numbers
+                replaced.set(edit)
+                band(600, 920)
+            }
+            IndependentBorderTemplate.SOLID_SQUARES_135 -> band(500, 720)
+            IndependentBorderTemplate.SIMPLE_135 -> {
+                edit.left = 230
+                edit.right = 1166
+                band(992, 1380)
+            }
+            IndependentBorderTemplate.OUTLINE_ARROW_135 -> {
+                edit.left = 260
+                edit.right = 1184
+                replaced.set(486, 14, 960, 78) // include the glow around the old lettering
+                band(982, 1360)
+            }
+            IndependentBorderTemplate.REVERSE_PLATE_135 -> Rect(edit.left, 7, edit.right, 11)
+            IndependentBorderTemplate.REVERSE_PLATE_120 -> {
+                edit.right = edit.left + 161 // include 6033 on both plates
+                replaced.set(edit)
+                band(edit.left + 109, edit.left + 112)
+            }
+            else -> null
+        }
+    }
+
     private fun drawEdits(
         selection: IndependentBorderSelection.Template, dst: Bitmap, slots: JSONArray,
         assets: AssetManager, checkActive: () -> Unit, detail: Detail? = null,
@@ -220,7 +256,9 @@ internal object IndependentBorderArtwork {
                 val role=mark.getString("role")
                 val string=when(role){
                     "model"->selection.modelMark
-                    "short"->selection.shortMark
+                    // A previous recipe may still contain a short field. Preserve
+                    // it for round trips without drawing it alongside a model.
+                    "short"->if (selection.usesModelOnlyArtwork && selection.modelMark != null) "" else selection.shortMark
                     "n","a"->frame?.let{
                         val n=it+mark.getInt("frameNumberOffset")
                         if(n !in 1..99)"" else n.toString()+if(role=="a")"A" else ""
@@ -230,13 +268,18 @@ internal object IndependentBorderArtwork {
                 val replaced=rect(mark.getJSONArray("sourceBounds"))
                 val edit=rect(mark.getJSONArray("editBounds"))
                 val ink=rect(mark.getJSONArray("originalInkBounds"))
+                val background = if (selection.usesModelOnlyArtwork && role == "model")
+                    modelBackground(selection.style, edit, replaced) else null
                 if (selection.usesContinuous120 && selection.style == IndependentBorderTemplate.SINGLE_RAIL_120 && role == "model")
                     edit.right += IndependentMediumRailPlan.SINGLE_RAIL_EXTRA
                 require(!replaced.isEmpty && !edit.isEmpty && !ink.isEmpty &&
                     atlas.contains(replaced) && atlas.contains(edit))
                 if (replaced.intersect(region)) {
                     val plate = selection.style == IndependentBorderTemplate.REVERSE_PLATE_120 && role == "model"
-                    if (blank != null && !plate) canvas.drawRect(replaced,blank)
+                    if (background != null && region.contains(background)) {
+                        background.offset(-region.left, -region.top)
+                        canvas.drawBitmap(base, background, replaced, null)
+                    } else if (blank != null && !plate) canvas.drawRect(replaced,blank)
                     else {
                         val source = if (detail == null) replaced else Rect(replaced).apply { offset(-region.left, -region.top) }
                         canvas.drawBitmap(base,source,replaced,null)
@@ -257,17 +300,18 @@ internal object IndependentBorderArtwork {
                 brush.typeface=checkNotNull(builder.build())
                 brush.textScaleX=1f
                 brush.textSize=128f
-                val sample=Rect();brush.getTextBounds(string,0,string.length,sample)
                 val color=mark.getJSONArray("inkSrgb8bit")
                 brush.setARGB(255,color.getInt(0),color.getInt(1),color.getInt(2))
                 // Use the measured default glyph bounding box. Date/EXIF doesn't use this font.
                 val cap=Rect();brush.getTextBounds("H",0,1,cap)
                 require(cap.height()>0)
                 val flattened=font.optDouble("sameWidthVerticalScaleApprox",1.0).toFloat()
-                val scale=minOf(ink.height()/(cap.height()*flattened),edit.width()/brush.measureText(string).coerceAtLeast(1f))
-                val left=ink.left.toFloat().coerceIn(edit.left.toFloat(),
-                    maxOf(edit.left.toFloat(),edit.right-brush.measureText(string)*scale))
-                val baseline=minOf(ink.bottom,edit.bottom).toFloat()
+                val width = brush.measureText(string)
+                val scale=minOf(ink.height()/(cap.height()*flattened),edit.width()/width.coerceAtLeast(1f))
+                val left = if (background != null) edit.exactCenterX() - width * scale / 2
+                    else ink.left.toFloat().coerceIn(edit.left.toFloat(), maxOf(edit.left.toFloat(),edit.right-width*scale))
+                val baseline = if (background != null) ink.exactCenterY() + cap.height() * scale * flattened / 2
+                    else minOf(ink.bottom, edit.bottom).toFloat()
                 canvas.save()
                 canvas.clipRect(edit)
                 canvas.translate(left,baseline)

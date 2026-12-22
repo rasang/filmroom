@@ -155,4 +155,63 @@ class IndependentBorderArtworkHostTest {
             } finally { tile.recycle() }
         }
     }
+
+    @Test fun aLegacyShortCodeCannotLeakThroughAnEditedOrHiddenModel() {
+        val assets = RuntimeEnvironment.getApplication().assets
+        for (style in IndependentBorderTemplate.entries.filter { it.hasShortMark }) {
+            val detail = IndependentBorderArtwork.Detail(style, assets, android.graphics.Rect(0, 0, 720, 50))
+            for (model in listOf("PRO400H", "")) {
+                val selection = IndependentBorderSelection.Template(style, modelMark = model, shortMark = "FUJI")
+                val edited = detail.render(selection)
+                val clean = detail.render(selection.copy(shortMark = ""))
+                val legacy = detail.render(selection.copy(artworkVersion = 2))
+                try {
+                    assertTrue(edited.sameAs(clean))
+                    val first = if (style == IndependentBorderTemplate.DOUBLE_RAIL_120) 159 else 249
+                    val last = if (style == IndependentBorderTemplate.DOUBLE_RAIL_120) 229 else 297
+                    assertTrue((first..last).any { x -> (30..46).any { y -> legacy.getPixel(x, y) != clean.getPixel(x, y) } })
+                } finally {
+                    edited.recycle()
+                    clean.recycle()
+                    legacy.recycle()
+                }
+            }
+        }
+    }
+
+    @Test fun modelOnlyArtworkErasesFixedCodesButOlderSnapshotsKeepTheirPixels() {
+        val assets = RuntimeEnvironment.getApplication().assets
+        for (style in listOf(IndependentBorderTemplate.COLOR_LINES_135, IndependentBorderTemplate.REVERSE_PLATE_120)) {
+            val plate = style.isMedium
+            val original = IndependentBorderSelection.Template(style, modelMark = "", shortMark = if (plate) "" else null,
+                artworkVersion = if (plate) 2 else 3)
+            val bounds = if (plate) android.graphics.Rect(0, 0, 720, 50) else android.graphics.Rect(0, 0, 1520, 80)
+            val detail = IndependentBorderArtwork.Detail(style, assets, bounds)
+            val current = original.withCurrentRenderGeometry()
+            val old = detail.render(original)
+            val cleared = detail.render(current)
+            val printed = detail.render(current.copy(modelMark = "TEST"))
+            try {
+                val codes = if (plate) listOf(147..191, 663..707) else listOf(298..465)
+                val rows = if (plate) 5..16 else 18..77
+                fun hasInk(image: android.graphics.Bitmap, columns: IntRange) =
+                    rows.any { y -> columns.any { x ->
+                        val red = android.graphics.Color.red(image.getPixel(x, y))
+                        if (plate) red < 120 else red > 80
+                    } }
+                for (columns in codes) {
+                    assertTrue("missing legacy control", hasInk(old, columns))
+                    assertFalse("stale code on hidden label", hasInk(cleared, columns))
+                    assertFalse("stale code on short model", hasInk(printed, columns))
+                }
+                val center = if (plate) 90..138 else 690..830
+                assertFalse(hasInk(cleared, center))
+                assertTrue(hasInk(printed, center))
+            } finally {
+                old.recycle()
+                cleared.recycle()
+                printed.recycle()
+            }
+        }
+    }
 }

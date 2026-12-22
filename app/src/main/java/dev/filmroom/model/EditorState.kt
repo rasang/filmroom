@@ -3,7 +3,6 @@ package dev.filmroom.model
 import org.json.JSONObject
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderNativeMarks
-import dev.filmroom.border.IndependentBorderTemplate
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -203,22 +202,12 @@ data class EditorState(
     /** Resolve auto markings for the current stock. Persist manual intent separately from rendered text. */
     internal val resolvedIndependentBorder: IndependentBorderSelection.Template?
         get() = activeIndependentBorder?.let { raw ->
-            val native = IndependentBorderNativeMarks.resolve(filmStock, raw.style.isMedium)
-            val autoModel = native?.let { marks ->
-                // The reverse 120 plate already prints the fixed 6033 code.
-                if (raw.style == IndependentBorderTemplate.REVERSE_PLATE_120)
-                    return@let marks.model.removeSuffix(" 6033")
-                // 135 templates have one editable model slot. Keep both verified codes
-                // when they fit; never substitute the unselected template's sample code.
-                if (raw.style.isMedium || marks.short == null) marks.model
-                else (if (filmStock == "fujifilm_superia_200") "${marks.short}   ${marks.model}"
-                      else "${marks.model}   ${marks.short}").takeIf { it.length <= 32 } ?: marks.model
-            }
+            // The stock's model is the entire automatic inscription for both gauges.
+            // An empty override clears the print. Null would leave the sample artwork intact.
+            val model = raw.modelMark ?: IndependentBorderNativeMarks.resolve(filmStock, raw.style.isMedium)?.model
             raw.withCurrentRenderGeometry().copy(
-                modelMark = raw.modelMark ?: autoModel.orEmpty(),
-                shortMark = if (raw.style.hasShortMark)
-                    raw.shortMark ?: native?.short?.takeUnless { raw.modelMark == "" }.orEmpty()
-                else null,
+                modelMark = model.orEmpty(),
+                shortMark = if (raw.style.hasShortMark) raw.shortMark.orEmpty() else null,
             )
         }
     fun presentationTransform(w:Int,h:Int):CompositionTransform {

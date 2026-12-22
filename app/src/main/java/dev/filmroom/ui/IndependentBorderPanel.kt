@@ -467,7 +467,7 @@ internal class IndependentBorderPanel(
                 when {
                     it != before -> it
                     !mark -> it.copy(frame = text.toIntOrNull())
-                    else -> it.copy(modelMark = if (followStock) null else text.trim())
+                    else -> it.copy(modelMark = if (followStock) null else text.trim(), shortMark = null)
                 }
             }
             picker.dismiss()
@@ -534,7 +534,8 @@ internal class IndependentBorderPanel(
         val style = selection.style
         val ink = if (style.isMedium) {
             val resolved = checkNotNull(state().parameters.selectIndependentBorder(selection).resolvedIndependentBorder)
-            Template(style, frame = resolved.frame, modelMark = resolved.modelMark, shortMark = resolved.shortMark)
+            Template(style, frame = resolved.frame, modelMark = resolved.modelMark, shortMark = resolved.shortMark,
+                artworkVersion = resolved.artworkVersion)
         } else Template(style, frame = selection.frame)
         setImageBitmap(thumbCache.get(ink) ?: loadDetail(ink)?.also { thumbCache.put(ink,it) })
         if (style.isMedium) return
@@ -601,6 +602,7 @@ internal class IndependentBorderPanel(
             val cropWidth=when {
                 style == IndependentBorderTemplate.SPLIT_MARKS_120 -> (cropHeight*22/5).coerceIn(1,w)
                 style == IndependentBorderTemplate.SINGLE_RAIL_120 -> (cropHeight*4).coerceIn(1,w)
+                style == IndependentBorderTemplate.REVERSE_PLATE_120 -> (cropHeight*4).coerceIn(1,w)
                 style.isMedium -> (cropHeight*7/2).coerceIn(1,w)
                 else -> w/2
             }
@@ -609,7 +611,7 @@ internal class IndependentBorderPanel(
                 "07-split"->w*32/72
                 "08-one"->w*17/72
                 "09-both"->w*22/72
-                "10-mplate"->w*10/72
+                "10-mplate"->w*114/720
                 else->w/2
             }
             val left=(center-cropWidth/2).coerceIn(0,w-cropWidth)

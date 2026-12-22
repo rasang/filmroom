@@ -21,7 +21,9 @@ class IndependentBorderNativeMarksTest {
 
     @Test fun unknownNeverInheritsTemplateOrOtherGauge() {
         assertNull(IndependentBorderNativeMarks.resolve("fujifilm_superia_200", true))
-        assertNull(IndependentBorderNativeMarks.resolve("fujifilm_pro_160s", false))
+        assertNull(IndependentBorderNativeMarks.resolve("fujifilm_true_definition_400", true))
+        assertNull(IndependentBorderNativeMarks.resolve("fujifilm_npl_160", false))
+        assertNull(IndependentBorderNativeMarks.resolve("kodak_pro_100", false))
         assertNull(IndependentBorderNativeMarks.resolve("unknown_800", false))
         assertNull(IndependentBorderNativeMarks.resolve("KODAK PORTRA 400", true))
     }
@@ -40,7 +42,7 @@ class IndependentBorderNativeMarksTest {
         assertEquals("CA-6", s.short)
         assertEquals("fixed135/fujifilm_superia_200-reviewed-A-v1.webp", s.referenceAsset)
         val p = mark("fujifilm_provia_100f", true)
-        assertTrue(p.referenceAsset.startsWith("medium120/"))
+        assertTrue(checkNotNull(p.referenceAsset).startsWith("medium120/"))
         assertEquals("RDPIII", p.short)
     }
 
@@ -48,7 +50,30 @@ class IndependentBorderNativeMarksTest {
         val assets = listOf(File("src/main/assets"), File("app/src/main/assets")).first { it.isDirectory }
         MediumFormatStocks.profiles.keys.forEach { stock ->
             val entry = mark(stock, true)
-            assertTrue("Missing source for $stock: ${entry.referenceAsset}", File(assets, entry.referenceAsset).isFile)
+            assertTrue("Missing source for $stock: ${entry.referenceAsset}", File(assets, checkNotNull(entry.referenceAsset)).isFile)
         }
+    }
+
+    @Test fun newTranscriptsKeepTheirGaugeAndDoNotInventAssetPaths() {
+        assertEquals("PRO160S", mark("fujifilm_pro_160s", false).model)
+        assertEquals("KODAK 5075 EPL", mark("kodak_ektachrome_400x", false).model)
+        assertEquals("KODAK EPL 6075", mark("kodak_ektachrome_400x", true).model)
+        assertEquals("KODAK 6059 PMC", mark("kodak_pro_400mc", true).model)
+        assertEquals("KODAK 5059 PMC", mark("kodak_pro_400mc", false).model)
+        assertEquals("FUJI RHPⅢ", mark("fujifilm_provia_400f", true).model)
+        assertEquals("KODAK 125PX", mark("kodak_plus_x_125", true).model)
+        assertEquals("ROYAL 400-2 RC KODAK FILM", mark("kodak_royal_gold_400", false).model)
+        assertNull(mark("fujifilm_pro_160s", false).referenceAsset)
+        assertNull(mark("fujifilm_pro_800z", true).referenceAsset)
+    }
+
+    @Test fun motionStockUsesOnly35mmManufacturerLetteringOrStockNumber() {
+        for ((stock, text) in mapOf("fujifilm_eterna_250d" to "FUJI 250D", "kodak_vision2_500t" to "5218")) {
+            assertEquals(text, mark(stock, false).model)
+            assertNull(mark(stock, false).short)
+            assertNull(IndependentBorderNativeMarks.resolve(stock, true))
+        }
+        for (name in listOf("kodak_trix", "kodak_ektachrome_100d_7294", "fujifilm_nexia_400"))
+            for (medium in listOf(false, true)) assertNull(IndependentBorderNativeMarks.resolve(name, medium))
     }
 }
