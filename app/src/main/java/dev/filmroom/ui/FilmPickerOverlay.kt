@@ -145,13 +145,12 @@ internal class FilmPickerOverlay(
         }
     }.apply{
         tag="film-stock-grid";isVerticalScrollBarEnabled=false;overScrollMode=OVER_SCROLL_NEVER
-        clipChildren=false;clipToPadding=false;addView(deck,FrameLayout.LayoutParams(-1,1))
+        clipChildren=false;clipToPadding=false;addView(deck,FrameLayout.LayoutParams(-1,-2))
     }
     private val reflow = FilmPickerReflow(grid, deck)
     // The filtered, horizontal strip is always in catalog order. Only these slots are regrouped.
     private data class Slot(val compactIndex: Int, val column: Int, val y: Int, val heading: Boolean = false)
     private val slots = ArrayList<Slot>()
-    private var deckHeight = 0
     private var pendingAnchor: Int? = null
     private var pickedOffset: PointF? = null
     private val noFilm = compact.cards["none"]
@@ -385,13 +384,20 @@ internal class FilmPickerOverlay(
         } else {
             cards(choicesNow.indices.toList())
         }
-        deckHeight = y + dp(12) + editor.paddingBottom
+        var deckHeight = y + dp(12) + editor.paddingBottom
+        // A complete last row needs to scroll clear of the floating back-to-top button.
+        val viewport = (if (height > 0) height else editor.height) - endDeckY
+        if (slots.lastOrNull()?.column == 2 && deckHeight > viewport) {
+            val button = top.layoutParams as LayoutParams
+            deckHeight += button.height + button.bottomMargin - gap
+        }
+        // ScrollView measures its child with an unspecified height, ignoring fixed LayoutParams.
+        deck.minimumHeight = deckHeight
         sizeDeck(if (width > 0) width else editor.width)
     }
 
     private fun sizeDeck(w: Int) {
         if (w <= 0) return
-        if (deck.layoutParams.height != deckHeight) deck.layoutParams = deck.layoutParams.apply { height = deckHeight }
         for ((i, slot) in slots.withIndex()) {
             val v = deck.getChildAt(i)
             val a = v.layoutParams as FrameLayout.LayoutParams
