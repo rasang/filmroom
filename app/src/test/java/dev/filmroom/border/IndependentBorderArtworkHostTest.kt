@@ -14,6 +14,96 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk=[29],application=Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class IndependentBorderArtworkHostTest {
+    @Test fun mediumFilmNamesAndNumbersHaveDetailWithinEachEnlargedAtlasPixel() {
+        val assets = RuntimeEnvironment.getApplication().assets
+        val rgb = FloatArray(3)
+        // First model and frame-number slots, in the unrotated 6x7 reference crop.
+        for ((style, slots) in mapOf(
+            IndependentBorderTemplate.SPLIT_MARKS_120 to listOf(43..235, 408..441),
+            IndependentBorderTemplate.SINGLE_RAIL_120 to listOf(134..272, 83..107),
+            IndependentBorderTemplate.DOUBLE_RAIL_120 to listOf(106..237, 200..226),
+            IndependentBorderTemplate.REVERSE_PLATE_120 to listOf(42..202, 335..364),
+        )) {
+            val selection = IndependentBorderSelection.Template(style, modelMark = "PORTRA 400", frame = 38)
+            fun frame(scale: Int, template: IndependentBorderSelection.Template = selection) =
+                BorderSnapshot.independent(template, 700 * scale, 560 * scale, 7000, 5600, CompositionTransform())
+            val preview = frame(1)
+            val small = IndependentBorderArtwork.load(preview, assets) {}
+            val output = frame(6)
+            val large = IndependentBorderArtwork.load(output, assets) {}
+            val old = frame(6, selection.copy(artworkVersion = 3))
+            val frozen = IndependentBorderArtwork.load(old, assets) {}
+            // At 60 px/mm a nearest-neighbour copy would only change at multiples of six.
+            fun changes(s: BorderSnapshot, art: BorderRaster, slot: Int): Int {
+                val x = slots[slot]
+                val y = if (slot == 1 && style != IndependentBorderTemplate.SINGLE_RAIL_120) 585 else 0
+                var edges = 0
+                for (row in (y + 5) * 6 until (y + 17) * 6) {
+                    var last = 0f
+                    for (col in x.first * 6 until (x.last + 1) * 6) {
+                        art.sample(s, col + .5, row + .5, rgb)
+                        if (col % 6 != 0 && kotlin.math.abs(last - rgb[0]) > .22f) edges++
+                        last = rgb[0]
+                    }
+                }
+                return edges
+            }
+            for (i in slots.indices) {
+                assertEquals("Frozen $style/$i", 0, changes(old, frozen, i))
+                assertTrue("Pixelated $style/$i", changes(output, large, i) > 30)
+            }
+            assertNotSame(small, large)
+            assertTrue(runCatching { small.validate(output) }.isFailure)
+            small.validate(preview)
+        }
+    }
+
+    @Test fun highResolutionMediumInkStaysWithinTheAtlasBudget() {
+        val assets = RuntimeEnvironment.getApplication().assets
+        for (style in IndependentBorderTemplate.entries.filter { it.isMedium }) {
+            for ((format, ppm) in listOf(MediumFormat.MF645 to 220, MediumFormat.MF617 to 118)) {
+                val t = IndependentBorderSelection.Template(style, modelMark = "W".repeat(32), frame = 28,
+                    mediumFormat = format, portrait = format == MediumFormat.MF645)
+                val w = (format.longitudinalMm * ppm).toInt()
+                val h = 56 * ppm
+                val s = BorderSnapshot.independent(t, w, h, w, h, CompositionTransform())
+                assertTrue(s.outputWidth.toLong() * s.outputHeight > 140_000_000)
+                val art = IndependentBorderArtwork.load(s, assets) {}
+                art.validate(s)
+                assertTrue(art.residentBytes in 1..BorderCompositor.MAX_ATLAS_BYTES)
+            }
+        }
+    }
+
+    @Test fun rotatedInkMatchesTheSameUnrotatedCutAtFractionalScale() {
+        val assets = RuntimeEnvironment.getApplication().assets
+        val a = FloatArray(3)
+        val b = FloatArray(3)
+        for (format in MediumFormat.entries) {
+            val t = IndependentBorderSelection.Template(IndependentBorderTemplate.SPLIT_MARKS_120, frame = 38,
+                modelMark = "FUJI RHPⅢ", mediumFormat = format, portrait = format == MediumFormat.MF645)
+            val w = (format.longitudinalMm * 23.71).toInt()
+            val h = 1329
+            val s = BorderSnapshot.independent(t, w, h, w, h, CompositionTransform())
+            val r = BorderSnapshot.independent(t.copy(portrait = !t.portrait), h, w, h, w, CompositionTransform())
+            val flat = IndependentBorderArtwork.load(s, assets) {}
+            val turned = IndependentBorderArtwork.load(r, assets) {}
+            for (bottom in listOf(false, true)) {
+                var marks = 0
+                val start = if (bottom) s.outputHeight - s.top else 0
+                for (y in start until start + s.top) for (x in 0 until s.outputWidth step 3) {
+                    flat.sample(s, x + .5, y + .5, a)
+                    turned.sample(r, s.outputHeight - y - .5, x + .5, b)
+                    if (a[0] > .4f) {
+                        marks++
+                        assertArrayEquals("$format at $x,$y", a, b, 0f)
+                    }
+                }
+                assertTrue("$format missing rail", marks > 50)
+            }
+        }
+    }
+
     @Test fun everyPackagedTemplateResolvesWithARealPhotoAperture() {
         val assets=RuntimeEnvironment.getApplication().assets
         IndependentBorderTemplate.entries.forEach { style ->

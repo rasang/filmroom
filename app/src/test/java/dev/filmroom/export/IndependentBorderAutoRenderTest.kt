@@ -154,7 +154,7 @@ class IndependentBorderAutoRenderTest {
         val restored=BorderSnapshot.fromJson(frozen.json())
         assertEquals(frozen,restored)
         assertEquals(1,restored.independentSelection!!.artworkVersion)
-        assertEquals(3,current.artworkVersion)
+        assertEquals(4,current.artworkVersion)
         assertTrue(plate.allowsFrozenInk(current))
         assertEquals(restored,ExportJob(ExportJobStore.newId(),1,raw,1680,560,ExportFormat.JPEG,95,
             sourceWidth=1680,sourceHeight=560,border=restored).border)

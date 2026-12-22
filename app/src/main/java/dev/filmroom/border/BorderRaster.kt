@@ -115,7 +115,7 @@ object BorderCatalog:BorderProvider {
     internal fun requiresExplicitFrameAspect(stock: String) =
         BwFrameGeometry.forStock(stock) != null || Cinema35Definitions.currentGeometry(stock) != null ||
             Cinema8Definitions.currentGeometry(stock) != null
-    fun clearCache(){registry.clearCache();MediumStripProvider.clearCache()}
+    fun clearCache(){registry.clearCache();MediumStripProvider.clearCache();IndependentBorderArtwork.clearCache()}
     override fun verifySnapshot(snapshot:BorderSnapshot){enabled();when(snapshot.geometryVersion){
         6->IndependentBorderArtwork.verify(snapshot)
         5->MediumStripProvider.verify(snapshot)

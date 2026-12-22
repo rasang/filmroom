@@ -10,10 +10,11 @@ internal object IndependentMediumRailPlan {
     const val HALF_HEIGHT = 25
     const val HEIGHT = HALF_HEIGHT * 2
     const val STRIP_VERSION = 2
+    const val OUTPUT_INK_VERSION = 4
     // The reference name PRO400H uses only part of the blank space after the
     // arrow. Six more millimetres fit even the last complete group on 6×6.
     const val SINGLE_RAIL_EXTRA = 60
-    private const val PIXELS_PER_MM = 10
+    const val PIXELS_PER_MM = 10
 
     data class Span(val start: Int, val end: Int) {
         init { require(start in 0 until end && end <= WINDOW_WIDTH) }

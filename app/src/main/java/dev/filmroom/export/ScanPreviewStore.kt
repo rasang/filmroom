@@ -51,7 +51,13 @@ internal object ScanPreviewStore {
             checkActive()
             composed=job.border?.let{frozen->
                 provider.verifySnapshot(frozen)
-                val raster=provider.resolve(frozen,checkActive)
+                // Independent lettering is rasterized for this scan's pixel grid.
+                // Keep the job's frozen version and resolved text at thumbnail size.
+                val target = frozen.independentSelection?.let {
+                    BorderSnapshot.independent(it, original.width, original.height, frozen.canonicalWidth,
+                        frozen.canonicalHeight, frozen.composition, frozen.independentMonochrome)
+                }
+                val raster=provider.resolve(target ?: frozen,checkActive)
                 if(job.parameters.preImagingBorder){
                     // Native scan preview already contains the imaged photograph, rail and date.
                     // Recreate only the cut-out mask at thumbnail scale, never compose a second frame.
@@ -66,9 +72,7 @@ internal object ScanPreviewStore {
                     try {PreImagingInput.restoreHoles(mutable,mask,raster,checkActive);return@let mutable}
                     catch(t:Throwable){mutable.recycle();throw t}
                 }
-                val snapshot=(if(frozen.geometryVersion==1)BorderSnapshot.create(frozen.stock,frozen.assetVersion,original.width,original.height,raster.railRatio,raster.endRatio,frozen.featherTotalAt3072)
-                    else if(frozen.independentSelection!=null)BorderSnapshot.independent(frozen.independentSelection,
-                        original.width,original.height,frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition,frozen.independentMonochrome)
+                val snapshot=target ?: (if(frozen.geometryVersion==1)BorderSnapshot.create(frozen.stock,frozen.assetVersion,original.width,original.height,raster.railRatio,raster.endRatio,frozen.featherTotalAt3072)
                     else if(frozen.geometryVersion==5)BorderSnapshot.medium120(frozen.stock,frozen.assetVersion,original.width,original.height,
                         frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition,checkNotNull(frozen.mediumFormat),frozen.mediumPortrait,
                         checkNotNull(frozen.stripCenterMm),frozen.featherTotalAt3072)

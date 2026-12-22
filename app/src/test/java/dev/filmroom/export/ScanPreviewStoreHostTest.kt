@@ -35,6 +35,23 @@ class ScanPreviewStoreHostTest {
   val b=Bitmap.createBitmap(240,160,Bitmap.Config.ARGB_8888);Canvas(b).apply{drawColor(Color.BLUE);drawRect(0f,0f,120f,160f,Paint().apply{color=Color.RED})}
   return File(d,"scan-source-${UUID.randomUUID()}.png").also{it.outputStream().use{o->b.compress(Bitmap.CompressFormat.PNG,100,o)};b.recycle()}
  }
+ @Test fun mediumScanResolvesLetteringAtThumbnailScaleWithoutChangingFrozenText(){
+  val d=dir();try{
+   val settings=EditorState().selectIndependentBorder(IndependentBorderSelection.Template(
+       IndependentBorderTemplate.DOUBLE_RAIL_120,frame=19,modelMark="TEST 400"))
+   val full=checkNotNull(settings.independentSnapshot(2400,1600,2400,1600))
+   val seen=mutableListOf<BorderSnapshot>()
+   val independent=object:BorderProvider by provider {
+    override fun resolve(snapshot:BorderSnapshot,checkActive:()->Unit):BorderRaster {
+     seen.add(snapshot)
+     return IndependentBorderArtwork.load(snapshot,RuntimeEnvironment.getApplication().assets,checkActive)
+    }
+   }
+   ScanPreviewStore.publish(d,ScanPreviewStore.begin(d),source(d),job(settings,full),independent){}
+   assertEquals(checkNotNull(settings.independentSnapshot(240,160,2400,1600)),seen.single())
+   assertNotNull(ScanPreviewStore.select(d))
+  }finally{d.deleteRecursively()}
+ }
  @Test fun onlyMatchingAttemptAtStageSixSelectsRealColorAndFinalStillWins(){
   val d=dir();try{
    val id=ScanPreviewStore.begin(d);val input=source(d);val bytes=input.readBytes();val j=job();ScanPreviewStore.publish(d,id,input,j,provider){}

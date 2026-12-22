@@ -37,6 +37,8 @@ sealed class IndependentBorderSelection {
 
         internal val usesContinuous120 get() = style.isMedium &&
             artworkVersion >= IndependentMediumRailPlan.STRIP_VERSION
+        internal val usesOutputInk get() = style.isMedium &&
+            artworkVersion >= IndependentMediumRailPlan.OUTPUT_INK_VERSION
         internal val usesModelOnlyArtwork get() = artworkVersion >= style.modelOnlyVersion
         internal val usesSquareRail get() = style == IndependentBorderTemplate.SOLID_SQUARES_135 && artworkVersion >= 5
         internal val displayedFrame get() = frame ?: style.firstFrame
@@ -132,7 +134,11 @@ enum class IndependentBorderTemplate(
     // Earlier snapshots include stock-specific codes baked into the template scans.
     internal val modelOnlyVersion get() = if (isMedium) 3 else 4
     // The positions of the four 160NC squares were baked in through v4.
-    internal val currentArtworkVersion get() = if (this == SOLID_SQUARES_135) IndependentSquare135.VERSION else modelOnlyVersion
+    internal val currentArtworkVersion get() = when {
+        isMedium -> IndependentMediumRailPlan.OUTPUT_INK_VERSION
+        this == SOLID_SQUARES_135 -> IndependentSquare135.VERSION
+        else -> modelOnlyVersion
+    }
 
     companion object {
         fun parse(wireId: String): IndependentBorderTemplate = entries.firstOrNull { it.wireId == wireId }

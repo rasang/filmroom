@@ -18,8 +18,14 @@ import kotlin.math.floor
 internal object IndependentBorderArtwork {
     private const val ROOT = "independent-border/v1/"
     private val namePattern=Regex("[a-zA-Z0-9%, _.\\/-]+")
-    private data class Entry(val selection:IndependentBorderSelection.Template,val artwork:BorderRaster)
-    @Volatile private var cached:Entry?=null
+    // The same material can be reused across crops. Output-sized glyphs must
+    // never cross between the editor, a queued thumbnail and the full export.
+    private data class Key(val selection: IndependentBorderSelection.Template, val pixelsPerMm: Double?)
+    private fun key(s: BorderSnapshot): Key {
+        val t = checkNotNull(s.independentSelection)
+        return Key(t, if (t.usesOutputInk) s.pixelsPerMm else null)
+    }
+    @Volatile private var cached: Raster? = null
     fun clearCache(){ cached=null }
 
     fun verify(s:BorderSnapshot) {
@@ -29,13 +35,16 @@ internal object IndependentBorderArtwork {
 
     fun load(s:BorderSnapshot, assets: AssetManager, checkActive:()->Unit): BorderRaster {
         verify(s)
-        val selected=checkNotNull(s.independentSelection)
-        val cachedArt=cached?.takeIf{it.selection==selected}?.artwork
+        val key = key(s)
+        val selected = key.selection
+        val cachedArt = cached?.takeIf { it.key == key }
         if(cachedArt!=null){checkActive();return cachedArt}
         val fileStem=selected.style.assetKey
         val medium=selected.mediumFormat
         val wideCrop=medium!=null && medium!=MediumFormat.MF67
         val crop=IndependentMediumRailPlan.crop(selected)
+        val ink = if (selected.usesOutputInk)
+            IndependentMediumInk(checkNotNull(s.independentLayout), checkNotNull(crop)) else null
         val edits=selected.hasInkOverrides || selected.usesSquareRail || crop!=null
         // Older frozen snapshots keep their original crop and sampling rules.
         val continuous=wideCrop && !edits
@@ -51,11 +60,11 @@ internal object IndependentBorderArtwork {
             if (selected.format135 != Format135.STANDARD) {
                 val rails = strip135(selected, art, assets, checkActive)
                 checkActive()
-                return Raster(s.assetVersion, selected.format135.widthPx, 2 * IndependentFull135.RAIL, rails)
-                    .also { cached = Entry(selected, it) }
+                return Raster(key, selected.format135.widthPx, 2 * IndependentFull135.RAIL, rails)
+                    .also { cached = it }
             }
             val a = if(crop!=null) {
-                stripPixels(selected,crop,art,assets,checkActive)
+                stripPixels(selected,crop,art,assets,checkActive,ink)
             } else if(!edits) pixels(art) else {
                 val dst=art.copy(Bitmap.Config.ARGB_8888,true)
                 try {
@@ -68,7 +77,7 @@ internal object IndependentBorderArtwork {
                 } finally { dst.recycle() }
             }
             checkActive()
-            return Raster(s.assetVersion,width,height,a).also{cached=Entry(selected,it)}
+            return Raster(key,width,height,a,ink).also{cached=it}
         } finally { art.recycle() }
     }
 
@@ -135,6 +144,7 @@ internal object IndependentBorderArtwork {
     private fun stripPixels(
         selection: IndependentBorderSelection.Template, plan: IndependentMediumRailPlan.Crop,
         original: Bitmap, assets: AssetManager, checkActive: () -> Unit,
+        ink: IndependentMediumInk?,
     ): IntArray {
         val stem = selection.style.assetKey
         val height = IndependentMediumRailPlan.HEIGHT
@@ -158,7 +168,8 @@ internal object IndependentBorderArtwork {
                 for (index in 0 until plan.repeats) {
                     checkActive()
                     if (index > 0) canvas.drawBitmap(original,0f,0f,null)
-                    drawEdits(selection,tile,first,assets,checkActive,clean=base,frame=selection.displayedFrame+index)
+                    drawEdits(selection,tile,first,assets,checkActive,clean=base,frame=selection.displayedFrame+index,
+                        outputInk=ink,repeatIndex=index)
                     fun copy(run: IndependentMediumRailPlan.Repeat, top: Int) {
                         val offset = (run.offsets.getOrNull(index) ?: return) - plan.left
                         val span = run.source
@@ -285,6 +296,7 @@ internal object IndependentBorderArtwork {
         selection: IndependentBorderSelection.Template, dst: Bitmap, slots: JSONArray,
         assets: AssetManager, checkActive: () -> Unit, detail: Detail? = null,
         clean: Bitmap? = detail?.base, frame: Int? = selection.frame,
+        outputInk: IndependentMediumInk? = null, repeatIndex: Int = 0,
     ) {
         val base=clean ?: decode(selection.style.assetKey+"-base.png",assets,dst.width,dst.height)
         val canvas=Canvas(dst)
@@ -295,7 +307,7 @@ internal object IndependentBorderArtwork {
         // Restore the unprinted emulsion on flat slots only, never the textured plate.
         val blank = if (selection.usesContinuous120) Paint().apply { color = base.getPixel(0,0) } else null
         val brush=Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{
-            xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+            if (outputInk == null) xfermode=PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
         }
         try {
             if (selection.usesSquareRail) {
@@ -377,29 +389,38 @@ internal object IndependentBorderArtwork {
                     else ink.left.toFloat().coerceIn(edit.left.toFloat(), maxOf(edit.left.toFloat(),edit.right-width*scale))
                 val baseline = if (background != null) ink.exactCenterY() + cap.height() * scale * flattened / 2
                     else minOf(ink.bottom, edit.bottom).toFloat()
-                canvas.save()
-                canvas.clipRect(edit)
-                canvas.translate(left,baseline)
-                canvas.scale(scale,scale*flattened)
-                canvas.drawText(string,0f,0f,brush)
-                canvas.restore()
+                fun drawText(target: Canvas) {
+                    target.save()
+                    target.clipRect(edit)
+                    target.translate(left, baseline)
+                    target.scale(scale, scale * flattened)
+                    target.drawText(string, 0f, 0f, brush)
+                    target.restore()
+                }
+                if (outputInk == null) drawText(canvas)
+                else outputInk.draw(repeatIndex, edit, brush.color, ::drawText)
             }
         } finally { if (clean == null) base.recycle() }
     }
 
-    private class Raster(override val version:String,val w:Int,val h:Int,val pixels:IntArray): BorderRaster {
+    private class Raster(val key: Key, val w:Int, val h:Int, val pixels:IntArray,
+                         val ink: IndependentMediumInk? = null): BorderRaster {
+        override val version = BorderSnapshot.independentAssetVersion(key.selection)
         override val stock=BorderSnapshot.INDEPENDENT_STOCK
         override val railRatio=.20
         override val endRatio=.03
-        override val residentBytes=pixels.size*4L
+        override val residentBytes = pixels.size * 4L + (ink?.residentBytes ?: 0L)
+        init { require(residentBytes in 1..BorderCompositor.MAX_ATLAS_BYTES) }
         override val featherTotalAt3072=0.0
         override fun validate(snapshot:BorderSnapshot) {
             verify(snapshot)
-            require(snapshot.assetVersion==version)
+            require(snapshot.assetVersion==version && key == key(snapshot))
         }
         private fun p(s:BorderSnapshot,x:Double,y:Double):Int {
             val d=checkNotNull(s.independentLayout)
-            val xy=d.artworkPoint(floor(x).toInt().coerceIn(0,d.outputWidth-1),floor(y).toInt().coerceIn(0,d.outputHeight-1))
+            val col = floor(x).toInt().coerceIn(0, d.outputWidth - 1)
+            val row = floor(y).toInt().coerceIn(0, d.outputHeight - 1)
+            val xy = d.artworkPoint(col, row)
             val format=checkNotNull(s.independentSelection).mediumFormat
             if(format==null)return when {
                 d.full135 -> IndependentFull135.sample(s.independentSelection.style,xy,d.unitsPerPixel,w,::get)
@@ -412,7 +433,8 @@ internal object IndependentBorderArtwork {
                 s.independentSelection.style==IndependentBorderTemplate.REVERSE_PLATE_120)
             val ty=if(y0<2.5)floor(y0*10).toInt().coerceIn(0,24) else
                 (25+floor((y0-58.5)*10).toInt()).coerceIn(25,49)
-            return get(x0,ty)
+            val material = get(x0,ty)
+            return ink?.sample(col, row, y0 >= 58.5, material) ?: material
         }
         private fun get(x:Int,y:Int):Int {
             if (h == 2 * IndependentFull135.RAIL) {
