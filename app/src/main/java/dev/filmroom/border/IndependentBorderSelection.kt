@@ -18,6 +18,7 @@ sealed class IndependentBorderSelection {
         val whiteHoles: Boolean = !style.isMedium,
         val artworkVersion: Int = style.currentArtworkVersion,
         val mediumFormat: MediumFormat? = if (style.isMedium) MediumFormat.MF67 else null,
+        val format135: Format135 = Format135.STANDARD,
     ) : IndependentBorderSelection() {
         init {
             require(frame == null || frame in 1..99)
@@ -25,6 +26,7 @@ sealed class IndependentBorderSelection {
             require(shortMark == null || shortMark.length <= 12 && shortMark.all { it in ' '..'~' || it == 'Ⅲ' })
             require(artworkVersion in 1..style.currentArtworkVersion)
             require(style.isMedium == (mediumFormat != null))
+            require(format135 == Format135.STANDARD || (!style.isMedium && artworkVersion >= style.modelOnlyVersion))
             require(!style.isMedium || !whiteHoles) // 120 has no perforations
             require(style.hasShortMark || shortMark == null)
         }
@@ -65,6 +67,7 @@ sealed class IndependentBorderSelection {
                 put("portrait", s.portrait)
                 put("whiteHoles", s.whiteHoles)
                 s.mediumFormat?.let { put("mediumFormat", it.name) }
+                if (s.format135 != Format135.STANDARD) put("format135", s.format135.name)
             }
         }
     }
@@ -76,8 +79,8 @@ sealed class IndependentBorderSelection {
                 "off" -> { require(json.keys().asSequence().toSet()==setOf("schema","mode")); Off }
                 "template" -> {
                     require(json.keys().asSequence().all{it in setOf("schema","mode","style","artworkVersion","frame",
-                        "modelMark","shortMark","portrait","whiteHoles","mediumFormat")})
-                    for(k in listOf("style","modelMark","shortMark","mediumFormat"))if(json.has(k))require(json.get(k) is String)
+                        "modelMark","shortMark","portrait","whiteHoles","mediumFormat","format135")})
+                    for(k in listOf("style","modelMark","shortMark","mediumFormat","format135"))if(json.has(k))require(json.get(k) is String)
                     for(k in listOf("portrait","whiteHoles"))if(json.has(k))require(json.get(k) is Boolean)
                     val style = IndependentBorderTemplate.parse(json.getString("style"))
                     val rev = integer(json, "artworkVersion", 1..style.currentArtworkVersion) ?: error("Missing artworkVersion")
@@ -91,6 +94,7 @@ sealed class IndependentBorderSelection {
                         portrait = if (json.has("portrait")) json.getBoolean("portrait") else false,
                         whiteHoles = if (json.has("whiteHoles")) json.getBoolean("whiteHoles") else false,
                         mediumFormat = format,
+                        format135 = if (json.has("format135")) Format135.valueOf(json.getString("format135")) else Format135.STANDARD,
                     )
                 }
                 else -> error("Unknown independent border selection mode")

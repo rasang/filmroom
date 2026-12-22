@@ -110,16 +110,16 @@ class ImprintRaster private constructor(
             create(text, style, heightPx, glow, tone, Int.MAX_VALUE)
 
         internal fun create(text: String, style: String, heightPx: Double, glow: Double, tone:ImprintTone,
-                            maxVerticalPadding: Int): ImprintRaster {
+                            maxVerticalPadding: Int, maxHorizontalPadding: Int = Int.MAX_VALUE): ImprintRaster {
             require(style in styles) {"Unknown imprint style: $style"}
             require(text.length in 1..48 && text.any{!it.isWhitespace()})
             require(heightPx.isFinite() && heightPx in 1.0..512.0)
             require(glow.isFinite() && glow in 0.0..1.0)
             val glyphs=text.map{ImprintGlyphs.glyph(it,style)}
             val scale=heightPx
-            val padding=paddingFor(scale)
-            val padY=min(padding,maxVerticalPadding)
-            require(padY>=0)
+            val padding=min(paddingFor(scale),maxHorizontalPadding)
+            val padY=min(paddingFor(scale),maxVerticalPadding)
+            require(padding>=0 && padY>=0)
             val coreWidth=ceil(glyphs.sumOf{it.advance}*scale).toInt().coerceAtLeast(1)
             val coreHeight=ceil(heightPx).toInt()
             val width=coreWidth+padding*2;val height=coreHeight+padY*2

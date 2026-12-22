@@ -6,6 +6,7 @@ import android.app.DatePickerDialog
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -20,6 +21,9 @@ import dev.filmroom.EditorViewModel
 import dev.filmroom.MainActivity
 import dev.filmroom.resetAndroidViewModelFactoryForHostTest
 import dev.filmroom.border.BorderCatalog
+import dev.filmroom.border.Format135
+import dev.filmroom.border.MediumFormat
+import dev.filmroom.ui.CenteredChoiceRail
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.io.PhotoMetadata
 import dev.filmroom.io.PhotoSource
@@ -261,6 +265,29 @@ class ImprintActivityHostTest {
             layout()
         }
         fun filmTools(){selectTool("filmStock")}
+        fun openComposition() {
+            tagged("composition").performClick()
+            await("composition opened") { flow.value.compositionEditing }
+            idleUi(); layout()
+        }
+        fun formatRail() = all(tagged("composition-frame-format")).filterIsInstance<CenteredChoiceRail>().single()
+        fun selectFormat(index: Int) {
+            formatRail().select(index)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))
+            await("composition format $index") {
+                val s = flow.value
+                val active = s.parameters.activeIndependentBorder!!
+                (active.mediumFormat?.ordinal ?: active.format135.ordinal) == index &&
+                    !s.updating && s.renderedParameters == s.parameters && s.parameters.matchesIndependentSnapshot(s.presentation)
+            }
+            idleUi(); layout()
+            assertEquals(index, formatRail().selectedIndex)
+        }
+        fun applyFormat(format: MediumFormat) {
+            openComposition()
+            selectFormat(format.ordinal)
+            tap("crop-confirm")
+        }
         fun toggleArchivedBorder(stage:Int = 1){
             val p=flow.value.parameters
             vm.parameters(p.selectFilmBorder(!p.filmBorder).copy(filmBorderStage=stage))
@@ -841,6 +868,144 @@ class ImprintActivityHostTest {
         }
     }
 
+    @Test fun compositionFormatsPreviewCancelAndCommitOnceWithoutChangingTheFilmScale() {
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.imprintTools()
+            f.tap("border-master-switch")
+            f.tap("border-next-frame")
+            f.tap("border-exposure")
+            val initial = f.flow.value.parameters
+            val frame = initial.activeIndependentBorder!!
+            assertEquals(30,frame.frame)
+            f.openComposition()
+            assertEquals(3, f.formatRail().items.childCount)
+            val height = photo(f.a).height
+            for (format in Format135.entries) {
+                f.selectFormat(format.ordinal)
+                assertEquals(frame.copy(format135 = format), f.flow.value.parameters.activeIndependentBorder)
+                assertEquals(height, photo(f.a).height)
+                assertEquals(initial.filmFormatMm, f.flow.value.parameters.filmFormatMm)
+                assertEquals(5, f.flow.value.imprintPlan!!.stamps.size)
+                capture("format-${format.name}", f.root)
+            }
+            f.tap("crop-cancel")
+            assertEquals(initial, f.flow.value.parameters)
+            f.openComposition()
+            f.selectFormat(Format135.HALF.ordinal)
+            // Do not idle here. Confirmation must accept an in-flight snap.
+            f.formatRail().select(Format135.XPAN.ordinal)
+            f.tap("crop-confirm")
+            val panorama = f.flow.value.parameters
+            assertEquals(Format135.XPAN, panorama.activeIndependentBorder!!.format135)
+            f.vm.undo(); f.settle(); f.layout()
+            assertEquals(initial, f.flow.value.parameters)
+            f.vm.redo(); f.settle(); f.layout()
+            assertEquals(panorama, f.flow.value.parameters)
+            f.tap("border-format:120")
+            assertFalse(f.tagged("border-white-holes").isEnabled)
+            assertEquals(.38f, f.tagged("border-white-holes").alpha, 0f)
+            val medium = f.flow.value.parameters
+            f.openComposition()
+            assertEquals(5, f.formatRail().items.childCount)
+            for (format in MediumFormat.entries) {
+                f.selectFormat(format.ordinal)
+                assertEquals(format, f.flow.value.parameters.activeIndependentBorder!!.mediumFormat)
+                assertEquals(height, photo(f.a).height)
+            }
+            capture("format-120", f.root)
+            f.formatRail().select(MediumFormat.MF66.ordinal)
+            f.tap("crop-cancel")
+            assertEquals(medium, f.flow.value.parameters)
+            f.tap("border-format:135")
+            assertEquals(panorama, f.flow.value.parameters)
+            assertTrue((f.tagged("border-white-holes") as Switch).isChecked)
+        }
+    }
+
+    @Test fun compositionNarrowSwipeSnapsToHalfAndCancelRestoresTheWholeDraft() {
+        RuntimeEnvironment.setQualifiers("w320dp-h720dp-port-mdpi")
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.imprintTools()
+            f.tap("border-master-switch")
+            f.tap("border-orientation:1")
+            f.tap("border-exposure")
+            val initial = f.flow.value.parameters
+            f.openComposition()
+            val rail = f.formatRail()
+            assertTrue(rail.width >= rail.itemWidth)
+            val start = android.os.SystemClock.uptimeMillis()
+            fun touch(action: Int, delta: Float) {
+                val x = rail.width / 2f + delta * rail.itemWidth
+                MotionEvent.obtain(start,android.os.SystemClock.uptimeMillis(),action,x,rail.height / 2f,0).also {
+                    rail.dispatchTouchEvent(it)
+                    it.recycle()
+                }
+                idleUi()
+            }
+            // A deliberate single-step drag, followed by a stationary finger.
+            // VelocityTracker needs MOVE samples to distinguish this from a fling.
+            touch(MotionEvent.ACTION_DOWN,.64f)
+            repeat(12) { touch(MotionEvent.ACTION_MOVE,.64f - .105f * (it + 1)) }
+            repeat(6) { touch(MotionEvent.ACTION_MOVE,-.62f) }
+            assertTrue(rail.scrollX > 0)
+            assertEquals(initial,f.flow.value.parameters)
+            val drag = rail.scrollX
+            assertTrue(drag in rail.itemWidth / 2 until rail.itemWidth * 3 / 2)
+            touch(MotionEvent.ACTION_UP,-.62f)
+            await("half frame after swipe", { "drag=$drag width=${rail.width}, selected=${rail.selectedIndex}, active=${f.flow.value.parameters.activeIndependentBorder}" }) {
+                val s = f.flow.value
+                s.parameters.activeIndependentBorder?.format135 == Format135.HALF &&
+                    !s.updating && s.renderedParameters == s.parameters
+            }
+            idleUi(); f.layout()
+            assertEquals(rail.itemWidth, f.formatRail().scrollX)
+            assertEquals(5, f.flow.value.imprintPlan!!.stamps.size)
+            capture("format-half-upright",f.root)
+            f.tap("crop-cancel")
+            assertEquals(initial,f.flow.value.parameters)
+            f.tap("border-format:120")
+            f.tap("border-format:135")
+            val frame = initial.activeIndependentBorder!!
+            assertEquals(frame.copy(frame = frame.displayedFrame),f.flow.value.parameters.activeIndependentBorder)
+        }
+    }
+
+    @Test fun compositionLandscapeKeepsOnlyConfirmedFormatsAcrossFilmChanges() {
+        RuntimeEnvironment.setQualifiers("w800dp-h400dp-land-mdpi")
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.tap("border-master-switch")
+            fun edit(index: Int) {
+                f.tagged("crop-adjust").performClick()
+                await("landscape composition") { f.flow.value.compositionEditing }
+                idleUi(); f.layout()
+                f.selectFormat(index)
+            }
+            edit(Format135.HALF.ordinal)
+            f.tap("crop-confirm")
+            edit(Format135.XPAN.ordinal)
+            val scroll = f.root.findViewWithTag<ScrollView>("landscape-parameters-scroll")
+            scroll.scrollTo(0,f.tagged("parameter-section:composition").top)
+            idleUi()
+            assertTrue(f.formatRail().width >= f.formatRail().itemWidth)
+            capture("format-landscape",f.root)
+            f.tap("crop-cancel")
+            f.tap("border-format:120")
+            f.tap("border-format:135")
+            assertEquals(Format135.HALF, f.flow.value.parameters.activeIndependentBorder!!.format135)
+            f.tagged("crop-adjust").performClick()
+            await("second landscape edit") { f.flow.value.compositionEditing }
+            idleUi(); f.layout()
+            f.formatRail().select(Format135.XPAN.ordinal)
+            f.tap("border-white-holes")
+            val changed = f.flow.value.parameters.activeIndependentBorder!!
+            assertEquals(Format135.XPAN,changed.format135)
+            assertFalse(changed.whiteHoles)
+        }
+    }
+
     @Test fun fourRowsOpenOnlyTheSelectedStyleAndRememberBothFormatsAcrossUndo() {
         dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
@@ -868,7 +1033,7 @@ class ImprintActivityHostTest {
             capture("styles-135",grid,390,760)
             grid.findViewWithTag<View>("border-format:120").performClick()
             assertEquals(4,all(grid).count { it.tag?.toString().orEmpty().startsWith("border-template:") })
-            grid.findViewWithTag<View>("border-size:MF617").performClick()
+            assertNull(grid.findViewWithTag<View>("border-size:MF617"))
             click(first,AlertDialog.BUTTON_NEGATIVE)
             assertEquals(initial,f.flow.value.parameters)
             fun select(key:String,medium:Boolean) {
@@ -876,10 +1041,8 @@ class ImprintActivityHostTest {
                 val view=picker.window!!.decorView
                 view.findViewWithTag<View>(if(medium)"border-format:120" else "border-format:135").performClick()
                 if (medium) {
-                    view.findViewWithTag<View>("border-size:MF617").performClick()
                     idleUi()
                     assertTrue(view.findViewWithTag<View>("border-format:120").isSelected)
-                    assertTrue(view.findViewWithTag<View>("border-size:MF617").isSelected)
                     capture("styles-120",view,390,760)
                 }
                 view.findViewWithTag<View>("border-template:$key").performClick()
@@ -898,6 +1061,7 @@ class ImprintActivityHostTest {
             selected("06-plate")
             select("05-arrow",false)
             select("10-mplate",true)
+            f.applyFormat(MediumFormat.MF617)
             assertEquals(dev.filmroom.border.MediumFormat.MF617,f.flow.value.parameters.activeIndependentBorder!!.mediumFormat)
             selected("10-mplate")
             f.tap("border-orientation:1")
@@ -939,9 +1103,7 @@ class ImprintActivityHostTest {
             f.layout()
             capture("panel-active",f.root)
             f.tap("border-format:120")
-            val sizes=f.popup("border-size")
-            sizes.window!!.decorView.findViewWithTag<View>("border-size:MF66").performClick()
-            f.settle();f.layout()
+            f.applyFormat(MediumFormat.MF66)
             capture("panel-120",f.root)
             val d=f.popup("border-date-preview")
             val root=d.window!!.decorView
@@ -985,8 +1147,7 @@ class ImprintActivityHostTest {
             f.tap("border-master-switch")
             f.tap("border-format:120")
             assertEquals(edge.parameters,f.flow.value.parameters)
-            f.popup("border-size").window!!.decorView.findViewWithTag<View>("border-size:MF617").performClick()
-            f.settle(); f.layout()
+            f.applyFormat(MediumFormat.MF617)
             val panorama = f.flow.value
             val full = checkNotNull(panorama.presentation)
             val bottom = checkNotNull(panorama.imprintPlan).stamps

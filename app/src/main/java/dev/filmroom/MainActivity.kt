@@ -1,6 +1,8 @@
 package dev.filmroom
 
 import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.border.Format135
+import dev.filmroom.border.MediumFormat
 import dev.filmroom.effects.*
 import dev.filmroom.diagnostics.HomeMotionEvent
 import dev.filmroom.diagnostics.HomeMotionReason
@@ -160,11 +162,11 @@ class MainActivity:ComponentActivity() {
     private val independentBorderPanel by lazy {
         dev.filmroom.ui.IndependentBorderPanel(this, { model.state.value }, { next ->
             if (model.state.value.editable) {
-                finishCompositionForParameterEdit()
                 photo.finishCompositionGesture()
                 model.parameters(next, true)
             }
-        }, openDate = { openImprintDialog(Bundle().apply { putBoolean("imprint-date-only", true) }) })
+        }, openDate = { openImprintDialog(Bundle().apply { putBoolean("imprint-date-only", true) }) },
+            beforeEdit = ::commitComposition)
     }
     private var expandedTools:AlertDialog?=null
     private var expandedToolId:String?=null
@@ -1098,7 +1100,7 @@ class MainActivity:ComponentActivity() {
         val selector=HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false}
         val strip=row();selector.addView(strip)
         for(control in choices){
-            strip.addView(toolButton(control.label,control.icon,selected==control.id){if(selected!=control.id)haptic();finishCompositionForToolChange();selected=control.id;buildTools()}.apply{tag=control.id},LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(4)})
+            strip.addView(toolButton(control.label,control.icon,selected==control.id){if(selected!=control.id)haptic();commitComposition();selected=control.id;buildTools()}.apply{tag=control.id},LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(4)})
             if(control.id=="independentBorder"){
                 (compositionButton.parent as? ViewGroup)?.removeView(compositionButton)
                 strip.addView(compositionButton,LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(4)})
@@ -1130,6 +1132,7 @@ class MainActivity:ComponentActivity() {
             val id=control.id
             val value=when(id){"independentBorder"->listOf(p.independentBorder,p.filmStock,p.imprint,s.photo,p.filmBorder,p.effectiveMediumFormat);"filmStock"->listOf(p.filmStock,p.filmBorder,p.negativeWhiteHoles,p.outputRoute,p.effectiveMediumFormat,p.effectiveMediumPortrait,p.independentBorder);"paper"->p.paperStock;else->if(choiceValues(id).isNotEmpty())choiceValue(p,id)else control.read(p)}
             val key=listOf(value,p.filmStock,p.paperStock,p.outputRoute,s.editable,control.active(p),if(group=="print")p.outputRoute else null,
+                if(id=="independentBorder")s.compositionEditing else null,
                 if(id=="outputRoute" || id=="scanWhiteCorrection" || id=="scanBlackCorrection")listOf(p.isReversalFilm,p.preferredOutputRoute,p.scannerCorrectionSupported,p.scanWhiteCorrection,p.scanBlackCorrection)else null,
                 if(id=="profileCorrections")(s.photo?.isRawSource==true)else null)
             val section=landscapeSections.getOrPut(id){
@@ -1146,7 +1149,7 @@ class MainActivity:ComponentActivity() {
                 section.key=key
             }
             if(id=="independentBorder"){
-                val cropKey=listOf(s.compositionEditing,s.editable,p.frameStock,p.filmBorder,p.activeIndependentBorder?.style,p.crop.mode,p.composition.targetAspect,p.effectiveMediumFormat,p.effectiveMediumPortrait)
+                val cropKey=listOf(s.compositionEditing,s.editable,p.frameStock,p.filmBorder,p.activeIndependentBorder,p.crop.mode,p.composition.targetAspect,p.effectiveMediumFormat,p.effectiveMediumPortrait)
                 val crop=landscapeSections.getOrPut("composition"){
                     ParameterSection(LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="parameter-section:composition";setPadding(0,dp(8),0,dp(12))},emptyList()).also{tools.addView(it.view,LinearLayout.LayoutParams(-1,-2))}
                 }
@@ -1172,12 +1175,12 @@ class MainActivity:ComponentActivity() {
         (categoryBar.parent as HorizontalScrollView).background=shape(raised)
         val groups=listOf(Triple("film",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a97cb6107f92),R.drawable.ic_film),Triple("adjust",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f65c42a2540b),R.drawable.ic_adjust),Triple("light",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_83219449b5eb),R.drawable.ic_halation),Triple("grain",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b82bd426d236),R.drawable.ic_grain),Triple("develop",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1b5d3d55ef48),R.drawable.ic_adjust),Triple("print",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_499e8c373806),R.drawable.ic_film),Triple("scan",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c2a291b64f6b),R.drawable.ic_gallery))
         if(groups.none{it.first==group})group="film"
-        for((key,label,_) in groups)categoryBar.addView(button(label){if(group!=key || model.state.value.compositionEditing)haptic();rememberLandscapeScroll();finishCompositionForToolChange();group=key;selected="";buildTools()}.apply{
+        for((key,label,_) in groups)categoryBar.addView(button(label){if(group!=key || model.state.value.compositionEditing)haptic();rememberLandscapeScroll();commitComposition();group=key;selected="";buildTools()}.apply{
             tag=key;setTextColor(if(group==key)accent else muted);background=shape(if(group==key)surface else Color.TRANSPARENT);isSelected=group==key
         })
         retainStrip(categoryBar.parent as HorizontalScrollView,categoryBar,"categories",group)
     }
-    private fun finishCompositionForParameterEdit(){if(landscapeEditor && model.state.value.compositionEditing)finishCompositionForToolChange()}
+    private fun finishCompositionForParameterEdit(){if(landscapeEditor && model.state.value.compositionEditing)commitComposition()}
     private fun renderControl(control:Control,p:EditorState,s:EditorUiState,target:LinearLayout){
         val optionValues=choiceValues(control.id)
         if(optionValues.isNotEmpty()){
@@ -1218,14 +1221,42 @@ class MainActivity:ComponentActivity() {
         group=compositionReturnGroup ?: "film"
         compositionReturnTool=null;compositionReturnGroup=null
     }
-    private fun finishCompositionForToolChange(){
-        if(model.state.value.compositionEditing){photo.finishCompositionGesture();model.confirmComposition()}
+    private fun commitComposition(){
+        if (!model.state.value.compositionEditing) return
+        tools.findViewWithTag<dev.filmroom.ui.SettledChoiceSelector>("composition-frame-format")?.finishPendingSelection()
+        photo.finishCompositionGesture()
+        model.confirmComposition()
         if(selected=="composition")restoreCompositionTool()
     }
     private fun buildCompositionTools(p:EditorState,editable:Boolean,target:LinearLayout=tools){
         val editing=model.state.value.compositionEditing
         val heading=dev.filmroom.ui.ResponsiveSectionHeading(this)
-        heading.addView(sectionTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08),R.drawable.ic_composition).apply{tag="crop-title";if(!landscapeEditor)maxLines=1},LinearLayout.LayoutParams(0,-2,1f))
+        val title = sectionTitle(getString(R.string.text_f02806d5dc08), R.drawable.ic_composition).apply {
+            tag = "crop-title"
+            if (!landscapeEditor) maxLines = 1
+        }
+        val independent = p.activeIndependentBorder
+        val leading = if (editing && independent != null) row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(title)
+            val medium = independent.mediumFormat
+            val options = if (medium != null) MediumFormat.entries.map { it.label } else
+                Format135.entries.map { when (it) {
+                    Format135.STANDARD -> getString(R.string.independent_border_standard)
+                    Format135.HALF -> getString(R.string.independent_border_half)
+                    Format135.XPAN -> "XPan"
+                } }
+            addView(dev.filmroom.ui.SettledChoiceSelector(this@MainActivity, compact = true).apply {
+                bind(getString(R.string.independent_border_format), options, medium?.ordinal ?: independent.format135.ordinal) { index ->
+                    photo.finishCompositionGesture()
+                    if (medium != null) model.chooseIndependentFormat(medium = MediumFormat.entries[index])
+                    else model.chooseIndependentFormat(format135 = Format135.entries[index])
+                }
+                tag = "composition-frame-format"
+                enabled(this, editable)
+            }, LinearLayout.LayoutParams(0,-2,1f).apply { marginStart = dp(6); marginEnd = dp(6) })
+        } else title
+        heading.addView(leading,LinearLayout.LayoutParams(0,-2,1f))
         target.addView(heading,LinearLayout.LayoutParams(-1,-2))
         if(p.filmBorder){
             buildFramedCompositionChoices(p,editable,editing,target)
@@ -1283,7 +1314,7 @@ class MainActivity:ComponentActivity() {
             })
         }else{
             actions.addView(compositionAction(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738),compactPortrait=true){if(model.state.value.compositionEditing)haptic();photo.discardCompositionGesture();model.cancelComposition()}.apply{tag="crop-cancel";enabled(this,editable)})
-            actions.addView(compositionAction(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_36f33adaf094),true,compactPortrait=true){if(model.state.value.compositionEditing)haptic(Haptic.CONFIRM);photo.finishCompositionGesture();model.confirmComposition()}.apply{tag="crop-confirm";enabled(this,editable)},LinearLayout.LayoutParams(-2,-2).apply{if(!landscapeEditor)marginStart=dp(4)})
+            actions.addView(compositionAction(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_36f33adaf094),true,compactPortrait=true){if(model.state.value.compositionEditing)haptic(Haptic.CONFIRM);commitComposition()}.apply{tag="crop-confirm";enabled(this,editable)},LinearLayout.LayoutParams(-2,-2).apply{if(!landscapeEditor)marginStart=dp(4)})
         }
     }
     private fun compositionPortrait(p:EditorState):Boolean = if(p.effectiveMediumFormat!=null)p.effectiveMediumPortrait

@@ -19,7 +19,7 @@ class IndependentBorderLayout private constructor(
     internal val unitsPerPixel: Double,
     private val offsetX: Double,
     private val offsetY: Double,
-    private val rotated: Boolean,
+    internal val rotated: Boolean,
     private val referenceHeight: Double,
 ) {
     internal val pixelsPerMm get()=(if(selection.style.isMedium)1.0 else 40.0)/unitsPerPixel
@@ -69,7 +69,10 @@ class IndependentBorderLayout private constructor(
                 if (s.artworkVersion == IndependentCompact135.VERSION)
                     Design(1440.0, IndependentCompact135.HEIGHT, 0.0, IndependentCompact135.RAIL,
                         1440.0, 960.0, s.portrait)
-                else Design(1520.0, 1400.0, 40.0, 220.0, 1440.0, 960.0, s.portrait)
+                else with(s.format135) {
+                    Design(widthPx.toDouble(), 1400.0, endMm * 40.0, 220.0,
+                        apertureMm * 40.0, 960.0, rotated(s.portrait))
+                }
             } else Design(medium.longitudinalMm + 6, 61.0, 3.0, 2.5, medium.longitudinalMm,
                           56.0, medium.geometry(s.portrait).rotated)
             val aw = if (ref.rotate) ref.apertureHeight else ref.apertureWidth

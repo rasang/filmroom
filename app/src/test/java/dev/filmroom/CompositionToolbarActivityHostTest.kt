@@ -503,13 +503,15 @@ class CompositionToolbarActivityHostTest {
             val strip=all(tools).filterIsInstance<android.widget.HorizontalScrollView>().single{it.tag=="border-format-orientation"}
             val row=strip.getChildAt(0) as ViewGroup
             val first=row.getChildAt(0)
-            assertEquals("border-exposure",first.tag)
+            assertEquals("border-format-switch",first.tag)
+            assertEquals("border-orientation-switch",row.getChildAt(1).tag)
             val last=row.getChildAt(row.childCount-1)
+            assertEquals("border-white-holes",last.tag)
             val maximum=(row.width-strip.width).coerceAtLeast(0)
             assertTrue("Large-font overflow is scrollable",maximum>0)
             assertTrue(first.left>=0 && first.right<=strip.width)
             strip.scrollTo(maximum,0)
-            assertTrue("Trailing direction toggle can be reached",last.left>=strip.scrollX && last.right<=strip.scrollX+strip.width)
+            assertTrue("Trailing white holes switch can be reached",last.left>=strip.scrollX && last.right<=strip.scrollX+strip.width)
         } finally {
             controller.pause().stop().destroy()
             RuntimeEnvironment.setFontScale(1f);RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")

@@ -31,8 +31,16 @@ data class BorderSnapshot(
     val left get()=if(independentLayout!=null)independentLayout.aperture.left else if(geometryVersion==5)(mediumLayout!!.left*pixelsPerMm).roundToInt() else if(portrait)rail else end
     val top get()=if(independentLayout!=null)independentLayout.aperture.top else if(geometryVersion==5)(mediumLayout!!.top*pixelsPerMm).roundToInt() else if(portrait)end else rail
     val pixelsPerMm get()=independentLayout?.pixelsPerMm ?: mediumLayout?.let{photoWidth/it.apertureWidth} ?: layout?.let{photoWidth/(if(portrait)it.apertureHeight else it.apertureWidth)} ?: (minOf(photoWidth,photoHeight)/24.0)
-    val frameWidthMm get()=if(independentLayout?.compact135==true) (if(portrait) IndependentCompact135.HEIGHT_MM else 36.0) else mediumLayout?.width ?: layout?.let{if(portrait)it.height else it.width} ?: (if(portrait)35.0 else 38.0)
-    val frameHeightMm get()=if(independentLayout?.compact135==true) (if(portrait) 36.0 else IndependentCompact135.HEIGHT_MM) else mediumLayout?.height ?: layout?.let{if(portrait)it.width else it.height} ?: (if(portrait)38.0 else 35.0)
+    val frameWidthMm get()=when {
+        independentLayout?.compact135==true -> if(portrait) IndependentCompact135.HEIGHT_MM else 36.0
+        independentLayout?.full135==true -> if(independentLayout.rotated) 35.0 else independentLayout.selection.format135.widthMm
+        else -> mediumLayout?.width ?: layout?.let{if(portrait)it.height else it.width} ?: (if(portrait)35.0 else 38.0)
+    }
+    val frameHeightMm get()=when {
+        independentLayout?.compact135==true -> if(portrait) 36.0 else IndependentCompact135.HEIGHT_MM
+        independentLayout?.full135==true -> if(independentLayout.rotated) independentLayout.selection.format135.widthMm else 35.0
+        else -> mediumLayout?.height ?: layout?.let{if(portrait)it.width else it.height} ?: (if(portrait)38.0 else 35.0)
+    }
     val outputWidth get()=if(independentLayout!=null)independentLayout.outputWidth else if(geometryVersion==1)photoWidth+2*left else ceil(frameWidthMm*pixelsPerMm).toInt()
     val outputHeight get()=if(independentLayout!=null)independentLayout.outputHeight else if(geometryVersion==1)photoHeight+2*top else ceil(frameHeightMm*pixelsPerMm).toInt()
     val frameOriginX get()=independentLayout?.frameOriginX ?: if(geometryVersion==1)0.0 else (outputWidth-frameWidthMm*pixelsPerMm)/2
@@ -106,10 +114,11 @@ data class BorderSnapshot(
         }
         internal const val INDEPENDENT_STOCK = "independent_border"
         internal fun independentAssetVersion(s: IndependentBorderSelection.Template) =
-            "independent-v${s.artworkVersion}-${s.style.assetKey}"
+            "independent-v${s.artworkVersion}-${s.style.assetKey}" +
+                if (s.format135 == Format135.STANDARD) "" else "-${s.format135.name}"
 
         internal fun independentAspect(s: IndependentBorderSelection.Template): Double =
-            s.mediumFormat?.geometry(s.portrait)?.aspect ?: if(s.portrait) 2.0/3.0 else 1.5
+            s.mediumFormat?.geometry(s.portrait)?.aspect ?: s.format135.aspect(s.portrait)
 
         internal fun independent(s: IndependentBorderSelection.Template, sourceWidth:Int, sourceHeight:Int,
             canonicalWidth:Int, canonicalHeight:Int, composition:CompositionTransform, monochrome:Boolean=false): BorderSnapshot {

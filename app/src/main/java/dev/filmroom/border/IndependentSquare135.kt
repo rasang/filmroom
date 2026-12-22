@@ -35,9 +35,8 @@ internal object IndependentSquare135 {
     internal fun clockTrack(length: Int): String =
         "11111" + "01".repeat((length - 8) / 2) + "0" + "111"
 
-    fun draw(canvas: Canvas, base: Bitmap, region: Rect, selection: IndependentBorderSelection.Template,
+    fun draw(canvas: Canvas, base: Bitmap, region: Rect, selection: IndependentBorderSelection.Template, frame: Int,
              numbers: Typeface, letters: Typeface) {
-        val frame = selection.displayedFrame
         val model = selection.modelMark
         val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = INK; textSize = 128f }
         // The original model and numbers are already absent from the clean plate.
@@ -63,7 +62,7 @@ internal object IndependentSquare135 {
 
         if (region.top < 60) {
             clear(Rect(500, 0, 710, 60), Rect(380, 0, 470, 60))
-            number(frame.toString(), NUMBER_X, 30, 36, 88)
+            if (frame <= 99) number(frame.toString(), NUMBER_X, 30, 36, 88)
             if (model != null) {
                 clear(Rect(664, 5, 730, 59), Rect(740, 5, 1450, 59))
                 if (model.isNotBlank()) {
@@ -104,6 +103,7 @@ internal object IndependentSquare135 {
             track(clockTrack(data.length), 1325f, 1363f)
             track(data, 1363f, 1400f)
         }
+        if (frame > 99) return
         val halfX = NUMBER_X + HALF_PITCH
         number(frame.toString(), NUMBER_X, 1363, 48, 98)
         number("${frame}A", halfX, 1354, 32, 116)

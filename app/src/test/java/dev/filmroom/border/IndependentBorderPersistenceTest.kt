@@ -45,9 +45,12 @@ class IndependentBorderPersistenceTest {
                         style.isMedium -> ""
                         else -> null
                     }
-                    verify(IndependentBorderSelection.Template(style, frame = 28, modelMark = mark,
-                        whiteHoles = !style.isMedium && !portrait, portrait = portrait, mediumFormat = size),
-                        if (portrait) settings.copy(manualDateTime = null, datePlacement = "photo") else settings)
+                    val gates = if (style.isMedium) listOf(Format135.STANDARD) else Format135.entries
+                    for (gate in gates) {
+                        verify(IndependentBorderSelection.Template(style, frame = 28, modelMark = mark,
+                            whiteHoles = !style.isMedium && !portrait, portrait = portrait, mediumFormat = size, format135 = gate),
+                            if (portrait) settings.copy(manualDateTime = null, datePlacement = "photo") else settings)
+                    }
                 }
             }
         } finally { folder.deleteRecursively() }

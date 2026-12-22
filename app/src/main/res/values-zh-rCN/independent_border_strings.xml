@@ -3,6 +3,8 @@
     <string name="independent_border_off">不加片边</string>
     <string name="independent_border_edit">编辑片边</string>
     <string name="independent_border_format">画幅</string>
+    <string name="independent_border_standard">标准</string>
+    <string name="independent_border_half">半格</string>
     <string name="independent_border_white_holes">白色齿孔</string>
     <string name="independent_border_number_invalid">帧号可填 1–99，留空恢复默认。</string>
     <string name="independent_border_mark_invalid">请用英文、数字或半角符号，如 TRI-X 400。</string>

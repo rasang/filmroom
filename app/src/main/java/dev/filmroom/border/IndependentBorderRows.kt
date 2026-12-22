@@ -42,7 +42,7 @@ internal object IndependentBorderRows {
             val p = layout.artworkPoint(x, y)
             val argb = if (medium) mediumAtlasArgb(layout, atlas, p)
                        else if (layout.full135) {
-                           if (inside) 0 else IndependentFull135.sample(layout.selection.style,p,layout.unitsPerPixel,atlas::argb)
+                           if (inside) 0 else IndependentFull135.sample(layout.selection.style,p,layout.unitsPerPixel,layout.selection.format135.widthPx,atlas::argb)
                        }
                        else if (layout.compact135) {
                            if (inside) 0 else IndependentCompact135.sample(layout.selection.style,p,atlas::argb)

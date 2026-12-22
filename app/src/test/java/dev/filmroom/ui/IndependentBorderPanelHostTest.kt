@@ -113,14 +113,14 @@ class IndependentBorderPanelHostTest {
                     assertNotEquals(before,view.isChecked)
                 }else assertTrue("$tag handled click",view.performClick())
             }
-            fun verifyRows(option: String) {
+            fun verifyRows() {
                 fun rowTags(tag: String) = find(tag).all().mapNotNull { it.tag as? String }
                     .filter { it in setOf("border-master-switch", "border-exposure", "border-size",
                         "border-white-holes", "border-format-switch", "border-orientation-switch") }.toList()
                 assertEquals(listOf("border-master-switch", "border-exposure"), rowTags("border-switches"))
-                assertEquals(listOf(option, "border-format-switch", "border-orientation-switch"), rowTags("border-format-orientation"))
+                assertEquals(listOf("border-format-switch", "border-orientation-switch", "border-white-holes"), rowTags("border-format-orientation"))
             }
-            verifyRows("border-white-holes")
+            verifyRows()
             val master=find("border-master-switch") as Switch
             assertFalse(master.isChecked)
             val native = Switch(activity)
@@ -152,15 +152,19 @@ class IndependentBorderPanelHostTest {
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             assertTrue(find("border-orientation:1").isSelected)
             click("border-format:120")
-            verifyRows("border-size")
+            verifyRows()
             assertTrue(find("border-orientation:1").isSelected)
             assertEquals(29,now.parameters.activeIndependentBorder!!.frame)
-            for(format in MediumFormat.entries){
-                click("border-size")
-                field("border-size:${format.name}").performClick()
-                assertEquals(format,now.parameters.activeIndependentBorder!!.mediumFormat)
-                assertTrue(format.name, now.parameters.activeIndependentBorder!!.portrait)
-            }
+            val disabledHoles = find("border-white-holes") as Switch
+            assertFalse(disabledHoles.isEnabled)
+            assertFalse(disabledHoles.isChecked)
+            assertEquals(.38f,disabledHoles.alpha,0f)
+            val medium = now.parameters
+            disabledHoles.performClick()
+            assertEquals(medium,now.parameters)
+            // A confirmed composition is rebound the next time the panel opens.
+            now=now.copy(parameters=medium.selectIndependentBorder(
+                medium.activeIndependentBorder!!.copy(mediumFormat=MediumFormat.MF617)))
             click("border-format:135")
             assertTrue(now.parameters.activeIndependentBorder!!.portrait)
             assertFalse(now.parameters.activeIndependentBorder!!.whiteHoles)
@@ -186,14 +190,14 @@ class IndependentBorderPanelHostTest {
             assertEquals("USER 617",beforeDisable.modelMark)
             click("border-master-switch")
             assertNull(now.parameters.activeIndependentBorder)
-            assertFalse(find("border-size").isEnabled)
+            assertFalse(find("border-white-holes").isEnabled)
             val disabledLabel=find("border-frame-label")
             assertFalse(disabledLabel.isEnabled)
             assertEquals(.38f,disabledLabel.alpha,0f)
             for (tag in listOf("border-edit-frame","border-previous-frame","border-next-frame","border-edit-mark")) {
                 assertEquals(disabledLabel.alpha,find(tag).alpha,0f)
             }
-            assertTrue((find("border-size") as android.widget.Button).text.contains(MediumFormat.MF617.label))
+            assertTrue(root().all().none { it.tag=="border-size" })
             click("border-master-switch")
             assertEquals(1f,find("border-frame-label").alpha,0f)
             assertTrue(find("border-frame-label").isEnabled)
@@ -219,8 +223,7 @@ class IndependentBorderPanelHostTest {
             click("border-master-switch")
             click("border-white-holes")
             click("border-format:120")
-            click("border-size")
-            field("border-size:MF617").performClick()
+            now=now.copy(parameters=now.parameters.selectIndependentBorder(active().copy(mediumFormat=MediumFormat.MF617)))
             click("border-orientation:1")
             val portrait = active()
             assertTrue(portrait.portrait)
@@ -410,7 +413,7 @@ class IndependentBorderPanelHostTest {
             click("border-previous-frame")
             click("border-style-preview")
             field("border-format:120").performClick()
-            field("border-size:MF617").performClick()
+            assertNull(dialog().window!!.decorView.findViewWithTag<View>("border-size:MF617"))
             dialog().cancel()
             assertFalse(now.parameters.activeIndependentBorder!!.style.isMedium)
             assertEquals(28,now.parameters.activeIndependentBorder!!.frame)

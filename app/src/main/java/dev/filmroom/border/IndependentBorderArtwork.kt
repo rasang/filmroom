@@ -48,6 +48,12 @@ internal object IndependentBorderArtwork {
         checkActive()
         val art=decode(path,assets,sourceWidth,height)
         try {
+            if (selected.format135 != Format135.STANDARD) {
+                val rails = strip135(selected, art, assets, checkActive)
+                checkActive()
+                return Raster(s.assetVersion, selected.format135.widthPx, 2 * IndependentFull135.RAIL, rails)
+                    .also { cached = Entry(selected, it) }
+            }
             val a = if(crop!=null) {
                 stripPixels(selected,crop,art,assets,checkActive)
             } else if(!edits) pixels(art) else {
@@ -80,6 +86,48 @@ internal object IndependentBorderArtwork {
 
     private fun pixels(bitmap:Bitmap):IntArray=IntArray(bitmap.width*bitmap.height).also {
         bitmap.getPixels(it,0,bitmap.width,0,0,bitmap.width,bitmap.height)
+    }
+
+    /** Cut the two printed rails on whole perforation pitches. Keep the model and
+     * frame number in view independently. A panorama spans two consecutive frames.
+     * Only retain the rails, not the large empty centre of a 14-perforation atlas. */
+    private fun strip135(
+        selection: IndependentBorderSelection.Template, original: Bitmap,
+        assets: AssetManager, checkActive: () -> Unit,
+    ): IntArray {
+        val half = selection.format135 == Format135.HALF
+        val width = selection.format135.widthPx
+        val rail = IndependentFull135.RAIL
+        val style = selection.style
+        val upper = when (style) {
+            IndependentBorderTemplate.SOLID_SQUARES_135, IndependentBorderTemplate.REVERSE_PLATE_135 ->
+                if (half) 760 else 380
+            else -> if (half) 380 else 190
+        }
+        val lower = when {
+            half && style == IndependentBorderTemplate.COLOR_LINES_135 -> 380
+            !half && style == IndependentBorderTemplate.SOLID_SQUARES_135 -> 190
+            else -> 0
+        }
+        val result = IntArray(2 * rail * width)
+        val slots = slotsFor(selection, assets)
+        val tile = original.copy(Bitmap.Config.ARGB_8888, true)
+        try {
+            for (i in 0 until if (half) 1 else 2) {
+                checkActive()
+                if (i != 0) Canvas(tile).drawBitmap(original, 0f, 0f, null)
+                drawEdits(selection, tile, slots, assets, checkActive, frame = selection.displayedFrame + i)
+                fun copy(start: Int, y: Int, destY: Int) {
+                    val from = if (i == 0) start else 0
+                    val to = if (i == 0) 0 else tile.width - start
+                    tile.getPixels(result, destY * width + to, width, from, y,
+                        minOf(tile.width - from, width - to), rail)
+                }
+                copy(upper, 0, 0)
+                copy(lower, tile.height - rail, rail)
+            }
+        } finally { tile.recycle() }
+        return result
     }
 
     /** Use the same continuous strip at every 120 size. Replace each complete print group
@@ -256,7 +304,7 @@ internal object IndependentBorderArtwork {
                     return checkNotNull(Typeface.Builder(assets, safe(slot.getJSONObject("font").getString("path"))).build())
                 }
                 checkActive()
-                IndependentSquare135.draw(canvas, base, region, selection,
+                IndependentSquare135.draw(canvas, base, region, selection, frame ?: selection.displayedFrame,
                     font("n"), font("model"))
                 return
             }
@@ -280,6 +328,13 @@ internal object IndependentBorderArtwork {
                 val ink=rect(mark.getJSONArray("originalInkBounds"))
                 val background = if (selection.usesModelOnlyArtwork && role == "model")
                     modelBackground(selection.style, edit, replaced) else null
+                if (role == "model" && selection.format135 != Format135.STANDARD &&
+                    selection.style != IndependentBorderTemplate.REVERSE_PLATE_135) {
+                    // Keep long custom lettering fully inside both ends of the cut.
+                    val inset = if (selection.format135 == Format135.HALF) 400 else 210
+                    edit.left = maxOf(edit.left, inset)
+                    edit.right = minOf(edit.right, atlas.width() - inset)
+                }
                 if (selection.usesContinuous120 && selection.style == IndependentBorderTemplate.SINGLE_RAIL_120 && role == "model")
                     edit.right += IndependentMediumRailPlan.SINGLE_RAIL_EXTRA
                 require(!replaced.isEmpty && !edit.isEmpty && !ink.isEmpty &&
@@ -347,7 +402,7 @@ internal object IndependentBorderArtwork {
             val xy=d.artworkPoint(floor(x).toInt().coerceIn(0,d.outputWidth-1),floor(y).toInt().coerceIn(0,d.outputHeight-1))
             val format=checkNotNull(s.independentSelection).mediumFormat
             if(format==null)return when {
-                d.full135 -> IndependentFull135.sample(s.independentSelection.style,xy,d.unitsPerPixel,::get)
+                d.full135 -> IndependentFull135.sample(s.independentSelection.style,xy,d.unitsPerPixel,w,::get)
                 d.compact135 -> IndependentCompact135.sample(s.independentSelection.style,xy,::get)
                 else -> get(floor(xy.first).toInt(),floor(xy.second).toInt())
             }
@@ -359,7 +414,18 @@ internal object IndependentBorderArtwork {
                 (25+floor((y0-58.5)*10).toInt()).coerceIn(25,49)
             return get(x0,ty)
         }
-        private fun get(x:Int,y:Int)=pixels[y.coerceIn(0,h-1)*w+x.coerceIn(0,w-1)]
+        private fun get(x:Int,y:Int):Int {
+            if (h == 2 * IndependentFull135.RAIL) {
+                val rail = IndependentFull135.RAIL
+                val row = when {
+                    y < rail -> y
+                    y >= IndependentFull135.HEIGHT - rail -> y - IndependentFull135.HEIGHT + 2 * rail
+                    else -> rail - 4 // unprinted material in the two end margins
+                }
+                return pixels[row * w + x]
+            }
+            return pixels[y.coerceIn(0,h-1)*w+x.coerceIn(0,w-1)]
+        }
         private fun inside(s:BorderSnapshot,x:Double,y:Double)=
             x>=s.apertureLeft && x<s.apertureLeft+s.photoWidth && y>=s.apertureTop && y<s.apertureTop+s.photoHeight
         override fun photoCoverage(snapshot:BorderSnapshot,x:Double,y:Double):Double {

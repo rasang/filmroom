@@ -70,6 +70,9 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
         snapTo(target)
     }
 
+    /** Explicit confirmation accepts the destination of a released swipe or tap. */
+    internal fun finishPendingSelection() { snapping?.end() }
+
     private fun stopAnimation() {
         val old = snapping
         snapping = null

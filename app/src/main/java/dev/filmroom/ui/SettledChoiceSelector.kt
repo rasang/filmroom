@@ -15,11 +15,12 @@ import android.widget.TextView
 import kotlin.math.roundToInt
 
 /** A camera-style choice rail. Only a settled user gesture commits; layout/restoration is silent. */
-class SettledChoiceSelector(context: Context) : LinearLayout(context) {
+class SettledChoiceSelector(context: Context, private val compact: Boolean = false) : LinearLayout(context) {
     private val ink = FilmroomPalette.ink
     private val accent = FilmroomPalette.accent
     private val rail get() = scroll.items
     private var labels = emptyList<String>()
+    private var title = ""
     private var selected = 0
     private var itemWidth = 1
     private var changed: ((Int) -> Unit)? = null
@@ -42,16 +43,19 @@ class SettledChoiceSelector(context: Context) : LinearLayout(context) {
     }
     fun bind(title: String, options: List<String>, index: Int, onChanged: (Int) -> Unit) {
         require(options.isNotEmpty())
+        this.title = title
         labels = options
         selected = index.coerceIn(options.indices)
         changed = onChanged
         tag = title
         rail.removeAllViews()
-        val sample = TextView(context).apply { textSize = 15f }
-        itemWidth = (options.maxOf { sample.paint.measureText(it) } + dp(32)).roundToInt().coerceAtLeast(dp(88))
+        val labelSize = if (compact) 13f else 15f
+        val sample = TextView(context).apply { textSize = labelSize }
+        itemWidth = (options.maxOf { sample.paint.measureText(it) } + dp(if (compact) 22 else 32))
+            .roundToInt().coerceAtLeast(dp(if (compact) 60 else 88))
         options.forEachIndexed { i, label ->
             rail.addView(TextView(context).apply {
-                text = label; textSize = 15f; gravity = Gravity.CENTER
+                text = label; textSize = labelSize; gravity = Gravity.CENTER
                 minHeight = dp(48)
                 maxLines = 1; setHorizontallyScrolling(false)
                 setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -67,11 +71,26 @@ class SettledChoiceSelector(context: Context) : LinearLayout(context) {
         updateAppearance()
         scroll.requestLayout()
     }
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (!compact) return super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        // A responsive heading probes the natural width first. Budget one complete
+        // option, then let the real viewport show neighbours and arrows when they fit.
+        if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+            setMeasuredDimension(itemWidth + dp(8), dp(48))
+            return
+        }
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val arrows = if (width >= 2 * itemWidth + dp(96) && resources.configuration.fontScale <= 1.35f) VISIBLE else GONE
+        previous.visibility = arrows
+        next.visibility = arrows
+        super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightMeasureSpec)
+    }
     private fun arrow(glyph: String, description: String, delta: Int) = TextView(context).apply {
         text = glyph; textSize = 28f; gravity = Gravity.CENTER; setTextColor(ink)
         contentDescription = description; isFocusable = true
         setOnClickListener { if (this@SettledChoiceSelector.isEnabled) commit(selected + delta) }
     }
+    internal fun finishPendingSelection() = scroll.finishPendingSelection()
     private fun commit(index: Int) {
         if (isEnabled && labels.isNotEmpty()) scroll.select(index)
     }
@@ -82,7 +101,7 @@ class SettledChoiceSelector(context: Context) : LinearLayout(context) {
             // The outline belongs to the stationary viewport, never to a moving label.
             background = null
         }
-        contentDescription = "${tag}，${labels[selected]}，${selected + 1}/${labels.size}"
+        contentDescription = "$title，${labels[selected]}，${selected + 1}/${labels.size}"
         previous.isEnabled = isEnabled && selected > 0
         next.isEnabled = isEnabled && selected < labels.lastIndex
         previous.alpha = if (previous.isEnabled) 1f else .3f

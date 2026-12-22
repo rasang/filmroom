@@ -56,8 +56,13 @@ internal object IndependentFull135 {
     inline fun sample(
         style: IndependentBorderTemplate, point: Pair<Double, Double>, unitsPerPixel: Double,
         read: (Int, Int) -> Int,
+    ) = sample(style, point, unitsPerPixel, WIDTH, read)
+
+    inline fun sample(
+        style: IndependentBorderTemplate, point: Pair<Double, Double>, unitsPerPixel: Double,
+        width: Int, read: (Int, Int) -> Int,
     ): Int {
-        val x = point.first.toInt().coerceIn(0, WIDTH - 1)
+        val x = point.first.toInt().coerceIn(0, width - 1)
         val y = point.second.toInt().coerceIn(0, HEIGHT - 1)
         val a = opacity(point.first, point.second, unitsPerPixel)
         if (a == 0) return 0

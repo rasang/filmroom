@@ -64,9 +64,11 @@ class ImprintPlan private constructor(
             else->null
         }
         private fun advance(text:String,style:String)=text.sumOf{ImprintGlyphs.glyph(it,style).advance}
-        private fun dimensions(text:String,style:String,h:Double):Pair<Int,Int> {
+        private fun dimensions(text:String,style:String,h:Double,
+                               maxPadX:Int = Int.MAX_VALUE,maxPadY:Int = Int.MAX_VALUE):Pair<Int,Int> {
             val p=ImprintRaster.paddingFor(h)
-            return (ceil(advance(text,style)*h).toInt().coerceAtLeast(1)+2*p) to (ceil(h).toInt()+2*p)
+            return (ceil(advance(text,style)*h).toInt().coerceAtLeast(1)+2*min(p,maxPadX)) to
+                (ceil(h).toInt()+2*min(p,maxPadY))
         }
         private fun fit(text:String,style:String,requested:Double,maxWidth:Double,maxHeight:Double,glow:Double,tone:ImprintTone,availableBytes:Long,rotated:Boolean):ImprintRaster? {
             var h=requested.coerceIn(1.0,512.0)
@@ -90,13 +92,14 @@ class ImprintPlan private constructor(
             val legacyMedium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
             val medium=legacyMedium ?: border?.let{independentLowerRail(it)}
             val frame120=border?.mediumLayout
-            val templateGap=if(border?.independentLayout?.full135==true) IndependentFull135.CENTER_GAP_MM
+            val format135 = border?.independentSelection?.takeIf { border.independentLayout?.full135 == true }?.format135
+            val templateGap=if(format135!=null) format135.widthMm / 2
                 else independent135Gap(border)
             val reviewed135=border?.let{Reviewed135ImprintGeometry.layout(it)}
             val bw=border?.takeIf{it.geometryVersion==4}?.layout
             val unit=if(bw!=null)40.0 else 1.0
             val ppm=border?.pixelsPerMm ?: 1.0
-            val rotated=border?.mediumLayout?.rotated ?: (border?.portrait ?: false)
+            val rotated=border?.mediumLayout?.rotated ?: border?.independentLayout?.rotated ?: (border?.portrait ?: false)
             val compact135=border?.independentLayout?.compact135==true
             val nativeWidth=when {medium!=null->medium.widthMm;frame120!=null->frame120.format.longitudinalMm+6.0;bw!=null->bw.width;border!=null->38.0;else->width.toDouble()}
             val nativeHeight=when {frame120!=null->61.0;bw!=null->bw.height;compact135->IndependentCompact135.HEIGHT_MM;border!=null->35.0;else->height.toDouble()}
@@ -123,9 +126,9 @@ class ImprintPlan private constructor(
                 stamps+=aligned;return true
             }
             if(settings.datePlacement=="photo" || medium==null)content.date?.let { text ->
-                val ax=when {frame120!=null->3.0;bw!=null->bw.left;compact135->0.0;border!=null->1.0;else->0.0}
+                val ax=when {frame120!=null->3.0;bw!=null->bw.left;compact135->0.0;format135!=null->format135.endMm;border!=null->1.0;else->0.0}
                 val ay=when {frame120!=null->2.5;bw!=null->bw.top;compact135->IndependentCompact135.RAIL_MM;border!=null->5.5;else->0.0}
-                val aw=when {frame120!=null->frame120.format.longitudinalMm;bw!=null->bw.apertureWidth;border!=null->36.0;else->width.toDouble()}
+                val aw=when {frame120!=null->frame120.format.longitudinalMm;bw!=null->bw.apertureWidth;format135!=null->format135.apertureMm;border!=null->36.0;else->width.toDouble()}
                 val ah=when {frame120!=null->56.0;bw!=null->bw.apertureHeight;border!=null->24.0;else->height.toDouble()}
                 val mx=if(border!=null)1.4*unit else min(aw,ah)*.045
                 val my=if(border!=null)1.25*unit else min(aw,ah)*.045
@@ -150,30 +153,53 @@ class ImprintPlan private constructor(
                 // Fit the whole set at one height. Per-field shrinking made ISO/aperture
                 // much smaller than the shutter and exposure compensation.
                 var h=((if(border.independentSelection?.style==IndependentBorderTemplate.COLOR_LINES_135).44 else .60)*unit*ppm).coerceIn(1.0,512.0)
+                // On a small XPan preview the entire gap can be only nine pixels.
+                // Trim the halo at that resolution before dropping a capture field.
+                val gapWidth = 2.35 * unit * ppm * (if (compact135) IndependentCompact135.ALONG_SCALE else 1.0)
+                val limitPadding = format135 == Format135.XPAN || format135 == Format135.HALF
+                val minCore = if (limitPadding) fields.maxOfOrNull { ceil(advance(it.text, "pentax_mzs")).toInt() } ?: 0 else 0
+                val padX = if (limitPadding) ((gapWidth.toInt() - minCore) / 2).coerceAtLeast(0) else Int.MAX_VALUE
+                val padY = if (limitPadding) (((1.9 * ppm).toInt() - 1) / 2).coerceAtLeast(0) else Int.MAX_VALUE
                 var commonHeight:Double?=null
                 repeat(64) {
                     if(commonHeight==null && fields.isNotEmpty()) {
-                        val sizes=fields.map{dimensions(it.text,"pentax_mzs",h)}
+                        val sizes=fields.map{dimensions(it.text,"pentax_mzs",h,padX,padY)}
                         val bytes=sizes.map{(w,hh)->w.toLong()*hh*3}
                         val peak=stamps.sumOf{it.raster.residentBytes}+bytes.sum()+(if(rotated)bytes.maxOrNull() ?: 0L else 0L)
-                        if(sizes.all{(w,hh)->w<=2.35*unit*ppm*(if(compact135) IndependentCompact135.ALONG_SCALE else 1.0) && hh<=1.9*unit*ppm} &&
+                        if(sizes.all{(w,hh)->w<=gapWidth && hh<=1.9*unit*ppm} &&
                             bytes.all{it<=ImprintRaster.MAX_MASK_BYTES} && peak<=MAX_WORKING_BYTES)commonHeight=h
                         else h=(h*.90).coerceAtLeast(1.0)
                     }
                 }
                 val fh=commonHeight
+                // Keep EV and focal length on the lower rail even if some EXIF fields
+                // are missing. ImprintContent emits these two fields last.
+                val upperCount = if (format135 == Format135.HALF) fields.count {
+                    it.kind != ImprintFieldKind.EXPOSURE_BIAS && it.kind != ImprintFieldKind.FOCAL_LENGTH
+                } else fields.size
                 if(fh==null)omitted+=fields.size else fields.forEachIndexed { index,field ->
                     // Center on real inter-perforation gaps. Even counts leave the center
                     // gap empty rather than moving lettering onto a perforation.
-                    val half=fields.size/2
-                    val offset=if(fields.size%2==1) index-half else if(index<half) index-half else index-half+1
+                    val lower = index >= upperCount
+                    val count = if (lower) fields.size - upperCount else upperCount
+                    val slot = if (lower) index - upperCount else index
+                    val half = count / 2
+                    val offset = if (count % 2 == 1 || slot < half) slot - half else slot - half + 1
                     val atlasCenter=((templateGap ?: reviewed135?.centralGapMm ?: 19.0)+offset*(reviewed135?.pitchMm ?: 4.75))*unit
                     val center=if(compact135) atlasCenter*IndependentCompact135.ALONG_SCALE else atlasCenter
-                    val r=ImprintRaster.create(field.text,"pentax_mzs",fh,CAPTURE_DATA_GLOW,tone)
+                    val r=ImprintRaster.create(field.text,"pentax_mzs",fh,CAPTURE_DATA_GLOW,tone,
+                        maxVerticalPadding = padY, maxHorizontalPadding = padX)
                     val base=if(border.independentSelection?.style==IndependentBorderTemplate.COLOR_LINES_135)30.4 else if(border.stock in setOf("fujifilm_c200","fujifilm_xtra_400","fujifilm_pro_400h"))30.48 else 31.28
                     val x=center-r.coreWidth/ppm/2
                     val baseline=if(compact135) IndependentCompact135.topRailMm(35.0-base) else nativeHeight-base*unit
-                    val y=baseline-r.coreHeight/ppm
+                    val y = when {
+                        !lower -> baseline - r.coreHeight / ppm
+                        // Below the photo the unprinted strip ends at the green line
+                        // (1228/40 mm). Centre the glyph between that line and 29.5 mm.
+                        border.independentSelection?.style == IndependentBorderTemplate.COLOR_LINES_135 ->
+                            30.1 - r.coreHeight / (2 * ppm)
+                        else -> base
+                    }
                     if(!add(r,x,y,if(reviewed135!=null || templateGap!=null)center else null))omitted++
                 }
             }else if(medium!=null){

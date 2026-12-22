@@ -263,6 +263,23 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         mutable.value=s.copy(parameters=next,compare=false)
         schedulePresentationRender()
     }
+    /** Keep the new gate in the composition draft until confirmation. */
+    fun chooseIndependentFormat(format135: dev.filmroom.border.Format135? = null,
+                                medium: dev.filmroom.border.MediumFormat? = null) {
+        val s = mutable.value
+        val frame = s.parameters.activeIndependentBorder ?: return
+        if (!s.editable || !s.compositionEditing) return
+        val next = if (frame.style.isMedium) {
+            if (medium == null || medium == frame.mediumFormat) return
+            frame.copy(mediumFormat = medium)
+        } else {
+            if (format135 == null || format135 == frame.format135) return
+            frame.withCurrentRenderGeometry().copy(format135 = format135)
+        }
+        compositionGestureActive = false
+        mutable.value = s.copy(parameters = s.parameters.selectIndependentBorder(next), compare = false)
+        schedulePresentationRender()
+    }
     private var compositionGestureActive=false
     fun composition(transform:CompositionTransform,commit:Boolean=true) {
         val s=mutable.value; val photo=s.photo ?: return
