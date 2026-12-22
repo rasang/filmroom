@@ -12,7 +12,10 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
+import androidx.core.view.children
 import android.widget.TextView
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,7 +28,7 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[30])
 class FilmPickerOverlayHostTest {
-    private class Fixture(shared:Boolean=false,carouselWidth:Int=360) {
+    private class Fixture(shared:Boolean=false,carouselWidth:Int=360,ids:List<String> = (0..20).map { "sample_$it" }) {
         val a=Robolectric.buildActivity(Activity::class.java).setup().get()
         val editor=FrameLayout(a)
         val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
@@ -37,11 +40,11 @@ class FilmPickerOverlayHostTest {
         val strip=LinearLayout(a)
         val carousel=if(shared)FilmStockScrollView(a,112,56).apply{sharePickerCardSize=true;addView(strip)}
             else HorizontalScrollView(a).apply{addView(strip)}
-        val cards=(0..20).associate{
-            val k="sample_$it";k to TextView(a).apply{
+        val cards=ids.withIndex().associate { (index, k) ->
+            k to TextView(a).apply{
                 tag=k;text=k;layoutParams=LinearLayout.LayoutParams(108,100)
                 if(shared){
-                    text=when(it){0->"Kodak\nHigh Definition 400";1->"Kodak\nPro Image 100";else->k}
+                    text=if (k=="none") k else when(index){0->"Kodak\nHigh Definition 400";1->"Kodak\nPro Image 100";else->k}
                     gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
                     setPadding(8,4,8,4)
                     background=filmPickerCardBackground(a)
@@ -359,8 +362,9 @@ class FilmPickerOverlayHostTest {
         assertSame(artwork,card.compoundDrawables[1])
     }
 
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test fun stickyHeaderIsOpaqueAndScrolledCardsStayInsideTheViewport(){
-        val f=Fixture()
+        val f=Fixture(ids=(0..56).map { "sample_$it" })
         f.attach();f.picker.expand();f.settle()
         val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
         val header=f.picker.findViewWithTag<View>("film-stock-header")
@@ -374,10 +378,16 @@ class FilmPickerOverlayHostTest {
         assertTrue(f.picker.indexOfChild(grid)<f.picker.indexOfChild(header))
         assertTrue(f.picker.indexOfChild(header)<f.picker.indexOfChild(title))
         assertTrue(f.picker.indexOfChild(header)<f.picker.indexOfChild(f.filterRow))
-        grid.scrollTo(0,200)
-        assertTrue(grid.scrollY>0)
-        assertEquals(android.graphics.Rect(0,0,grid.width,grid.height),grid.clipBounds)
+        val card = f.cards.getValue("sample_30")
+        card.setBackgroundColor(android.graphics.Color.MAGENTA)
+        grid.scrollTo(0,card.top)
+        assertTrue(grid.scrollY > grid.height)
         assertEquals(grid.top,header.bottom)
+        val pixels = android.graphics.Bitmap.createBitmap(f.picker.width, f.picker.height, android.graphics.Bitmap.Config.ARGB_8888)
+        f.picker.draw(android.graphics.Canvas(pixels))
+        assertEquals(android.graphics.Color.MAGENTA, pixels.getPixel(card.left + 6, grid.top + card.height - 6))
+        assertEquals(headerPaint.color, pixels.getPixel(card.left + 6, grid.top - 2))
+        pixels.recycle()
     }
 
     @Test fun longLabelsAndSelectedRingUseExactlyTheSameBoxDuringAReversedGesture(){
@@ -434,5 +444,135 @@ class FilmPickerOverlayHostTest {
         assertTrue(top.performClick())
         assertTrue(f.picker.isExpanded)
         assertEquals(0,f.applies)
+    }
+
+    @Test fun allCatalogStocksHaveExactlyOneReviewedStyle() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val catalog = app.assets.open("engine-data/profile_catalog.json").bufferedReader().use {
+            JSONObject(it.readText()).getJSONArray("profiles")
+        }
+        val stocks = (0 until catalog.length()).map { catalog.getJSONObject(it) }
+            .filter { it.getString("kind") in setOf("negative", "reversal") }.map { it.getString("id") }
+        val mapped = FilmStyle.entries.flatMap { it.stockIds.toList() }
+        assertEquals(stocks.sorted(), mapped.sorted())
+        assertEquals(listOf(32, 30, 11, 8, 22, 8, 12, 0), FilmStyle.entries.map { it.stockIds.size })
+        assertEquals(FilmStyle.NATURAL, FilmStyle.of("kodak_portra_160"))
+        assertEquals(FilmStyle.NATURAL, FilmStyle.of("kodak_portra_800"))
+        assertEquals(FilmStyle.BRIGHT, FilmStyle.of("cinestill_800t"))
+        assertEquals(FilmStyle.OTHER, FilmStyle.of("future_stock"))
+        assertNull(FilmStyle.of("none"))
+        val bw = FilmStyle.SOFT_BW.stockIds.toSet() + FilmStyle.HARD_BW.stockIds
+        assertEquals(dev.filmroom.model.FilmProfileCapabilities.monochromeFilms, bw)
+    }
+
+    private val mixed = listOf("none", "fujifilm_c200", "kodak_vision3_500t", "kodak_portra_400",
+        "kodak_ektachrome_e100g", "ilford_delta_100", "kodak_portra_160", "kodak_portra_800",
+        "kodak_tri_x_400", "fujifilm_superia_200", "ilford_hp5_plus_400", "kodak_tmax_400")
+
+    @Test fun groupingLendsTheSameCardsAndOnlyReordersTheExpandedDeck() {
+        val f = Fixture(shared = true, ids = mixed)
+        f.attach()
+        f.picker.expand()
+        f.settle()
+        val deck = f.picker.findViewWithTag<FrameLayout>("film-stock-deck")
+        val toggle = f.picker.findViewWithTag<Switch>("film-stock-group-by-style")
+        assertFalse(toggle.isChecked)
+        assertEquals(mixed, deck.children.map { it.tag }.toList())
+        toggle.performClick()
+        f.layout()
+        f.settle()
+        val natural = deck.findViewWithTag<TextView>("film-style:NATURAL")
+        val first = f.cards.getValue("kodak_portra_400")
+        assertTrue(natural.isAccessibilityHeading)
+        assertTrue(first.top > natural.bottom)
+        assertEquals(first.top, f.cards.getValue("kodak_portra_800").top)
+        assertTrue(f.cards.getValue("none").isSelected)
+        assertEquals(7, deck.children.count { it.isAccessibilityHeading })
+        assertEquals(mixed.size + 7, deck.childCount)
+        assertEquals(0, f.applies)
+        assertSame(deck, first.parent)
+        assertEquals(1, f.countTag(f.host, "kodak_portra_400"))
+        val last = f.cards.getValue(mixed.last())
+        f.picker.pick(mixed.last(), last)
+        f.settle()
+        assertEquals(1, f.applies)
+        assertTrue(last.isSelected)
+        assertEquals(mixed, f.strip.children.map { it.tag }.toList())
+        assertTrue(last.left >= f.carousel.scrollX && last.right <= f.carousel.scrollX + f.carousel.width)
+        assertEquals("none", f.cards.getValue("none").text.toString())
+        assertEquals(0, f.countTag(f.host, "film-stock-group-by-style"))
+        val reopened = Fixture(ids = mixed)
+        reopened.attach()
+        reopened.picker.expand()
+        reopened.settle()
+        assertTrue(reopened.picker.findViewWithTag<Switch>("film-stock-group-by-style").isChecked)
+        reopened.picker.dismiss(false)
+    }
+
+    @Test fun pickingDuringReflowRestoresTheTouchedStockAndRemovesAllTransforms() {
+        val f = Fixture(shared = true, ids = mixed)
+        f.attach()
+        f.picker.expand()
+        f.settle()
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        f.picker.findViewWithTag<Switch>("film-stock-group-by-style").performClick()
+        f.layout()
+        repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+        val id = "kodak_portra_400"
+        val card = f.cards.getValue(id)
+        val before = card.y
+        assertNotEquals(0f, card.translationY)
+        f.picker.pick(id, card)
+        assertEquals(before, card.y, 1f)
+        repeat(24) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+        f.settle()
+        assertEquals(id, f.chosen)
+        assertEquals(1, f.applies)
+        assertEquals(mixed, f.strip.children.map { it.tag }.toList())
+        assertTrue(f.strip.children.all { it.visibility == View.VISIBLE && it.alpha == 1f &&
+            it.translationX == 0f && it.translationY == 0f && it.translationZ == 0f })
+    }
+
+    @Test fun switchingMidMotionAndFilteringNeverLeavesStaleCardsOrEmptyHeaders() {
+        val f = Fixture(shared = true, ids = mixed)
+        f.attach()
+        f.picker.expand()
+        f.settle()
+        val deck = f.picker.findViewWithTag<FrameLayout>("film-stock-deck")
+        val toggle = f.picker.findViewWithTag<Switch>("film-stock-group-by-style")
+        val card = f.cards.getValue("kodak_portra_400")
+        val initialY = card.y
+        // Step vsync explicitly so the test observes intermediate, not just final, positions.
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+        org.robolectric.shadows.ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        toggle.performClick()
+        f.layout()
+        repeat(4) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+        assertTrue("Card moves between rows: $initialY -> ${card.y} -> ${card.top}",
+            card.y > minOf(initialY,card.top.toFloat()) && card.y < maxOf(initialY,card.top.toFloat()))
+        val midwayY = card.y
+        toggle.performClick()
+        f.layout()
+        assertEquals(midwayY, card.y, 1f)
+        repeat(24) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+        f.settle()
+        assertEquals(mixed, deck.children.map { it.tag }.toList())
+        assertEquals(initialY, card.y, 0f)
+        toggle.performClick()
+        f.layout()
+        f.rows = f.rows.filter { it.id.startsWith("ilford") }
+        f.picker.refreshChoices()
+        f.settle()
+        assertEquals(listOf("film-style:HARD_BW", "ilford_delta_100", "ilford_hp5_plus_400"),
+            deck.children.map { it.tag }.toList())
+        assertTrue(deck.children.all { it.alpha == 1f && it.translationY == 0f })
+        f.rows = emptyList()
+        f.picker.refreshChoices()
+        f.settle()
+        assertEquals(0, deck.childCount)
+        assertEquals(View.VISIBLE, f.picker.findViewWithTag<View>("film-stock-empty-expanded").visibility)
+        f.picker.dismiss(false)
+        assertEquals(0, f.applies)
     }
 }

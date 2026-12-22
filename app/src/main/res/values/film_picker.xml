@@ -7,4 +7,14 @@
     <string name="film_picker_top">回顶部</string>
     <string name="film_picker_pull_hint">在顶部继续下滑收起</string>
     <string name="film_picker_release_to_close">松开收起</string>
+    <string name="film_picker_group_by_style">按风格分组</string>
+    <string name="film_picker_no_film">无胶卷</string>
+    <string name="film_style_natural">自然</string>
+    <string name="film_style_muted">淡彩</string>
+    <string name="film_style_bright">明快</string>
+    <string name="film_style_vivid">浓彩</string>
+    <string name="film_style_deep">暗调</string>
+    <string name="film_style_soft_bw">柔调黑白</string>
+    <string name="film_style_hard_bw">硬调黑白</string>
+    <string name="film_style_other">其他</string>
 </resources>

@@ -7,4 +7,14 @@
     <string name="film_picker_top">先頭に戻る</string>
     <string name="film_picker_pull_hint">先頭でさらに下に引くと閉じます</string>
     <string name="film_picker_release_to_close">離すと閉じます</string>
+    <string name="film_picker_group_by_style">スタイル別</string>
+    <string name="film_picker_no_film">フィルムなし</string>
+    <string name="film_style_natural">ナチュラル</string>
+    <string name="film_style_muted">淡い色</string>
+    <string name="film_style_bright">明るめ</string>
+    <string name="film_style_vivid">鮮やか</string>
+    <string name="film_style_deep">ダーク</string>
+    <string name="film_style_soft_bw">軟調モノクロ</string>
+    <string name="film_style_hard_bw">硬調モノクロ</string>
+    <string name="film_style_other">その他</string>
 </resources>

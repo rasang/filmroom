@@ -7,4 +7,14 @@
     <string name="film_picker_top">맨 위로</string>
     <string name="film_picker_pull_hint">맨 위에서 아래로 더 당기면 접힙니다</string>
     <string name="film_picker_release_to_close">놓으면 접힙니다</string>
+    <string name="film_picker_group_by_style">스타일별 그룹화</string>
+    <string name="film_picker_no_film">필름 없음</string>
+    <string name="film_style_natural">자연스러운 색감</string>
+    <string name="film_style_muted">옅은 색감</string>
+    <string name="film_style_bright">화사한 색감</string>
+    <string name="film_style_vivid">선명한 색감</string>
+    <string name="film_style_deep">어두운 톤</string>
+    <string name="film_style_soft_bw">부드러운 흑백</string>
+    <string name="film_style_hard_bw">고대비 흑백</string>
+    <string name="film_style_other">기타</string>
 </resources>

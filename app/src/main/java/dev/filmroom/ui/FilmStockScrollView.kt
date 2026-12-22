@@ -110,11 +110,11 @@ class FilmStockScrollView @JvmOverloads constructor(context:Context,private val 
 }
 
 /** The selection ring belongs to the card itself, in both layouts. */
-internal fun filmPickerCardBackground(context:Context):StateListDrawable {
+internal fun filmPickerCardBackground(context:Context, filled:Boolean=false):StateListDrawable {
     val density=context.resources.displayMetrics.density
     fun tile(selected:Boolean)=GradientDrawable().apply{
         cornerRadius=12f*density
-        setColor(if(selected)FilmroomPalette.raised else Color.TRANSPARENT)
+        setColor(if(selected || filled)FilmroomPalette.raised else Color.TRANSPARENT)
         if(selected)setStroke(density.roundToInt().coerceAtLeast(1),FilmroomPalette.accent)
     }
     return StateListDrawable().apply{
