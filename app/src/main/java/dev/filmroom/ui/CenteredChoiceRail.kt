@@ -19,7 +19,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** A fixed camera selection window. Content moves; only a completed snap changes the model. */
-class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
+class CenteredChoiceRail(context: Context, verticalInsetDp: Float = 2f) : HorizontalScrollView(context) {
+    private val verticalInset = dp(verticalInsetDp)
     val items = LinearLayout(context)
     var selectedIndex = 0; private set
     var itemWidth = 1; private set
@@ -177,7 +178,7 @@ class CenteredChoiceRail(context: Context) : HorizontalScrollView(context) {
     override fun onLayout(changed: Boolean,l:Int,t:Int,r:Int,b:Int) {
         super.onLayout(changed,l,t,r,b)
         if (!touching && !userScroll && snapping == null) scrollTo(selectedIndex*itemWidth,0)
-        window.set((width-itemWidth)/2f+dp(2f),dp(2f),(width+itemWidth)/2f-dp(2f),height-dp(2f))
+        window.set((width-itemWidth)/2f+dp(2f),verticalInset,(width+itemWidth)/2f-dp(2f),height-verticalInset)
         val fraction = (minOf(dp(32f), ((width-itemWidth)/2f-dp(4f)).coerceAtLeast(0f))/width.coerceAtLeast(1)).coerceIn(0f,.25f)
         fade = LinearGradient(0f,0f,width.toFloat(),0f,
             intArrayOf(Color.TRANSPARENT,Color.BLACK,Color.BLACK,Color.TRANSPARENT),

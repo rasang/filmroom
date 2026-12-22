@@ -1,5 +1,6 @@
 package dev.filmroom
 
+import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.engine.ExportDisplayProgress
 import android.app.Application
@@ -37,7 +38,15 @@ data class EditorUiState(
     val canUndo: Boolean=false, val canRedo: Boolean=false,
     val exporting:Boolean=false, val cancelling:Boolean=false, val exportSpaceNote:String?=null,
     val exportProgress:ExportDisplayProgress?=null,
+    // Keep a temporarily disabled border with its photo. It is not part of an
+    // Off recipe, an export, or the global 135/120 style preferences.
+    internal val disabledBorder: IndependentBorderSelection.Template? = null,
 ) {
+    internal fun disabledBorderFor(next: EditorState): IndependentBorderSelection.Template? =
+        if (next.independentBorder == IndependentBorderSelection.Off)
+            parameters.activeIndependentBorder ?: disabledBorder
+        else null
+
     val engineUnavailableDisplay:String? get()=engineUnavailable?.let{dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0a9765e80ef5)}
     val messageDisplay:String? get()=if(message==null)null else messageUi?.render() ?: if(messageIsDiagnostic)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.queue_original_details)+"\n"+message else message
     val busyDisplay:String? get()=if(busy==null)null else busyUi?.render() ?: busy
@@ -124,21 +133,31 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     private suspend fun restoreSession() {
         val application=getApplication<Application>()
-        val key=if(EditorPreferences(application).restoreLastPhoto)preferences.getString("source",null)else null
+        // Use one snapshot: reopening can suspend while another editor saves a photo.
+        val session = if (EditorPreferences(application).restoreLastPhoto) preferences.all else emptyMap<String,Any>()
+        val key = session["source"] as? String
         operationJob=currentCoroutineContext()[Job]
         mutable.value=mutable.value.copy(startupReady=true,restoreRetryAvailable=false,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=if(key!=null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf)else null)
         if(key!=null) {
             val restoreLabel=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf)
             mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=restoreLabel)
-            val savedParameters=runCatching { EditorState.fromJson(preferences.getString("parameters","{}")!!) }.getOrDefault(EditorState())
+            val savedParameters=runCatching { EditorState.fromJson(session["parameters"] as? String ?: "{}") }.getOrDefault(EditorState())
             val restoredParameters=savedParameters.forLiveSessionRestore()
             val retiredLegacyBorder=savedParameters.filmBorder && !restoredParameters.filmBorder
             idlePrewarmer.begin(restoredParameters)
             try {
-                val p=repository.reopen(key,preferences.getString("name",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e))!!,ENGINE_EDGE,preferences.getString("rawSource",null),preferences.getString("originalUri",null),profileCorrections=restoredParameters.profileCorrections)
+                val name = session["name"] as? String ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e)
+                val p=repository.reopen(key,name,ENGINE_EDGE,session["rawSource"] as? String,
+                    session["originalUri"] as? String,profileCorrections=restoredParameters.profileCorrections)
                 idlePrewarmer.end()
-                history=EditHistory(restoredParameters)
-                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
+                val disabled = if (restoredParameters.independentBorder == IndependentBorderSelection.Off) {
+                    runCatching {
+                        val json = session["disabledBorder"] as? String ?: return@runCatching null
+                        IndependentBorderSelection.fromJson(org.json.JSONObject(json)) as? IndependentBorderSelection.Template
+                    }.getOrNull()
+                } else null
+                history=EditHistory(restoredParameters,disabled)
+                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,disabledBorder=disabled,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
                 // A changed RAW development policy may have produced a new owned spool.
                 saveSession()
                 scheduleRender()
@@ -171,7 +190,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val previousParameters=mutable.value.parameters
         // A fresh photo with reset enabled also starts without a border. Toolbar preset restore
         // intentionally keeps its existing presentation policy; do not change processingPreset.
-        val startingParameters = if (EditorPreferences(getApplication()).resetOnImport)
+        val reset = EditorPreferences(getApplication()).resetOnImport
+        val disabled = if (reset) null else mutable.value.disabledBorder
+        val startingParameters = if (reset)
             processingPreset(previousParameters).selectFilmBorder(false)
         else previousParameters
         val importParameters = startingParameters.forLiveSessionRestore().copy(
@@ -194,8 +215,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 pendingScientificRender=null;pendingRefinement=null;scientificGestureAwaitingCommit=false
                 cancelPreviewEngine();renderJob?.cancelAndJoin();clearProcessedCache()
                 val old=mutable.value.photo
-                generation++;compositionBaseline=null;history=EditHistory(importParameters)
-                mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
+                generation++;compositionBaseline=null;history=EditHistory(importParameters,disabled)
+                mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,disabledBorder=disabled,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
                 adopted=true;trace.commitState()
                 saveSession();old?.let { repository.discard(it) }
                 }
@@ -318,8 +339,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(scienceChanged && !commit)scientificGestureAwaitingCommit=true
         if(commit)scientificGestureAwaitingCommit=false
         if(scienceChanged)detailInvalidator?.invoke()
-        if(commit && !mutable.value.compositionEditing) history.update(next)
-        mutable.value=mutable.value.copy(parameters=next,compositionEditing=mutable.value.compositionEditing,compare=false,canUndo=history.canUndo,canRedo=history.canRedo,messageUi=null,messageIsDiagnostic=false,message=null)
+        val disabled = mutable.value.disabledBorderFor(next)
+        if(commit && !mutable.value.compositionEditing) history.update(next,disabled)
+        mutable.value=mutable.value.copy(parameters=next,disabledBorder=disabled,compare=false,
+            canUndo=history.canUndo,canRedo=history.canRedo,messageUi=null,messageIsDiagnostic=false,message=null)
         if(commit) saveSession()
         // Confirming an already exact draft changes history, not pixels or scientific work.
         if(!scienceChanged && !refineOnCommit && mutable.value.renderedParameters==next && mutable.value.rendered!=null &&
@@ -337,7 +360,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     fun undo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.undo();applyHistory() }
     fun redo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.redo();applyHistory() }
-    private fun applyHistory() { compositionGestureActive=false;val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(history.current);if(scienceChanged)detailInvalidator?.invoke();mutable.value=mutable.value.copy(parameters=history.current,compositionEditing=false,canUndo=history.canUndo,canRedo=history.canRedo,compare=false);saveSession();scheduleRender(requestRefinement=scienceChanged) }
+    private fun applyHistory() {
+        compositionGestureActive=false
+        val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(history.current)
+        if (scienceChanged) detailInvalidator?.invoke()
+        mutable.value=mutable.value.copy(parameters=history.current,disabledBorder=history.disabledBorder,
+            compositionEditing=false,canUndo=history.canUndo,canRedo=history.canRedo,compare=false)
+        saveSession()
+        scheduleRender(requestRefinement=scienceChanged)
+    }
     /** Confirmation is bound to the exact photo and parameter state that the user reviewed. */
     fun restorePreset(expectedPhotoKey:String,expectedParameters:EditorState):Boolean {
         val current=mutable.value
@@ -390,7 +421,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     fun cancelExportForSharing() = Unit
     private fun saveSession() {
         val s=mutable.value;val p=s.photo ?: return
-        preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name).putString("parameters",(compositionBaseline ?: s.parameters).json()).apply()
+        preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name)
+            .putString("parameters",(compositionBaseline ?: s.parameters).json())
+            .putString("disabledBorder",s.disabledBorder?.json()?.toString()).apply()
     }
     /** In pre-imaging mode geometry, artwork and imprints are scientific input, not overlays. */
     private fun previewScience(parameters:EditorState)="${parameters.json(includePresentation=parameters.filmBorder && parameters.filmBorderStage==1)}|profileCorrections=${parameters.profileCorrections}"

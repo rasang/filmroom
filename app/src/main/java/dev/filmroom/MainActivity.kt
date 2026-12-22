@@ -1107,7 +1107,11 @@ class MainActivity:ComponentActivity() {
             }
         }
         retainStrip(selector,strip,"tools:$group",selected)
-        tools.addView(selector)
+        // Move part of the existing bottom padding below the tool strip. The
+        // composition panel must keep the same height as the film-format panel.
+        val gap = if (s.compositionEditing && p.activeIndependentBorder != null) dp(4) else 0
+        tools.setPadding(0,0,0,dp(8) - gap)
+        tools.addView(selector,LinearLayout.LayoutParams(-1,-2).apply { bottomMargin = gap })
         if(s.compositionEditing){buildCompositionTools(p,s.editable);return}
         val control=choices.first{it.id==selected}
         renderControl(control,p,s,tools)

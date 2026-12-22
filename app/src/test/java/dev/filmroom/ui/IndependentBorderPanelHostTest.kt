@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.Switch
 import dev.filmroom.EditorUiState
+import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.border.MediumFormat
 import org.junit.Assert.*
@@ -25,6 +26,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],application=Application::class)
 class IndependentBorderPanelHostTest {
+    private fun EditorUiState.edit(next: dev.filmroom.model.EditorState) =
+        copy(parameters = next, disabledBorder = disabledBorderFor(next))
+
     private fun View.all():Sequence<View> = sequence {
         yield(this@all)
         if(this@all is ViewGroup)for(i in 0 until childCount)yieldAll(getChildAt(i).all())
@@ -58,7 +62,7 @@ class IndependentBorderPanelHostTest {
             var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
                 "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
             var changes = 0
-            val panel = IndependentBorderPanel(activity, { now }, { changes++; now = now.copy(parameters = it) }, {})
+            val panel = IndependentBorderPanel(activity, { now }, { changes++; now = now.edit(it) }, {})
             fun view(tag: String): View {
                 val root = panel.create()
                 activity.setContentView(root)
@@ -101,7 +105,7 @@ class IndependentBorderPanelHostTest {
             val activity=host.get()
             activity.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
             var now=EditorUiState(startupReady=true)
-            val panel=IndependentBorderPanel(activity,{now},{p->now=now.copy(parameters=p)},{})
+            val panel=IndependentBorderPanel(activity,{now},{p->now=now.edit(p)},{})
             fun root()=panel.create()
             fun find(tag:String)=root().all().first { it.tag==tag }
             fun click(tag:String){
@@ -216,7 +220,7 @@ class IndependentBorderPanelHostTest {
             activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
             var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
                 "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
-            fun panel() = IndependentBorderPanel(activity, { now }, { now = now.copy(parameters = it) }, {})
+            fun panel() = IndependentBorderPanel(activity, { now }, { now = now.edit(it) }, {})
             var ui = panel()
             fun click(tag: String) { ui.create().findViewWithTag<View>(tag).performClick() }
             fun active() = checkNotNull(now.parameters.activeIndependentBorder)
@@ -252,6 +256,37 @@ class IndependentBorderPanelHostTest {
         }
     }
 
+    @Test fun freshSessionIgnoresOldCustomAndHiddenMarksAndKeepsStyleChoices() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
+            val prefs = activity.getSharedPreferences("independent-border-editor-ui",0)
+            val old135 = IndependentBorderSelection.Template(IndependentBorderTemplate.COLOR_LINES_135,
+                frame = 42, modelMark = "OLD MANUAL", whiteHoles = false)
+            val old120 = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,
+                modelMark = "", mediumFormat = MediumFormat.MF617)
+            for (medium in listOf(false,true)) {
+                prefs.edit().clear().putString("135",old135.json().toString()).putString("120",old120.json().toString())
+                    .putBoolean("last_medium",medium).commit()
+                var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"new"),
+                    "new","image/jpeg",640,480,0), original = android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888))
+                val ui = IndependentBorderPanel(activity, { now }, { now = now.edit(it) }, {})
+                fun click(tag:String) { ui.create().findViewWithTag<View>(tag).performClick() }
+                click("border-master-switch")
+                assertEquals((if (medium) old120 else old135).copy(modelMark = null),now.parameters.activeIndependentBorder)
+                click("border-edit-mark")
+                (field("border-mark-input") as EditText).setText("NEW")
+                confirm()
+                click(if (medium) "border-format:135" else "border-format:120")
+                assertEquals("NEW",now.parameters.activeIndependentBorder!!.modelMark)
+                for (key in listOf("135","120")) {
+                    val saved = org.json.JSONObject(prefs.getString(key,null)!!)
+                    assertFalse(saved.has("modelMark"))
+                    assertFalse(saved.has("shortMark"))
+                }
+            }
+        }
+    }
+
     @Test fun manualAndClearedMarksTravelWithTheFrameAndResetRestoresPerGaugeDefaults() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             val activity = host.get()
@@ -259,7 +294,7 @@ class IndependentBorderPanelHostTest {
             var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
                 "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
             now = now.copy(parameters = now.parameters.copy(filmStock = "kodak_ektachrome_400x"))
-            fun panel() = IndependentBorderPanel(activity, { now }, { now = now.copy(parameters = it) }, {})
+            fun panel() = IndependentBorderPanel(activity, { now }, { now = now.edit(it) }, {})
             var ui = panel()
             fun click(tag: String) { ui.create().findViewWithTag<View>(tag).performClick() }
             fun edit(value: String?) {
@@ -310,7 +345,7 @@ class IndependentBorderPanelHostTest {
             activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
             var now = EditorUiState(photo = dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir, "panel"),
                 "panel", "image/jpeg", 640, 480, 0), original = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888))
-            val panel = IndependentBorderPanel(activity, { now }, { now = now.copy(parameters = it) }, {})
+            val panel = IndependentBorderPanel(activity, { now }, { now = now.edit(it) }, {})
             fun click(tag: String) { panel.create().findViewWithTag<View>(tag).performClick() }
             fun value() = panel.create().findViewWithTag<android.widget.TextView>("border-mark-value").text.toString()
             fun input() = field("border-mark-input") as EditText
@@ -347,7 +382,7 @@ class IndependentBorderPanelHostTest {
             var now = EditorUiState(photo=dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"panel"),
                 "panel","image/jpeg",640,480,0), original=android.graphics.Bitmap.createBitmap(8,8,android.graphics.Bitmap.Config.ARGB_8888))
             var dateCount = 0
-            val panel=IndependentBorderPanel(activity,{now},{now=now.copy(parameters=it)},{dateCount++})
+            val panel=IndependentBorderPanel(activity,{now},{now=now.edit(it)},{dateCount++})
             fun click(tag:String) { panel.create().findViewWithTag<View>(tag).performClick() }
             click("border-date-preview")
             assertEquals(1,dateCount)

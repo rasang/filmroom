@@ -24,7 +24,8 @@ class SettledChoiceSelector(context: Context, private val compact: Boolean = fal
     private var selected = 0
     private var itemWidth = 1
     private var changed: ((Int) -> Unit)? = null
-    private val scroll = CenteredChoiceRail(context)
+    // Match the adjacent composition buttons while keeping the full rail touch area.
+    private val scroll = CenteredChoiceRail(context, verticalInsetDp = if (compact) 4f else 2f)
     private val previous = arrow("‹", dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b88f02974ea0), -1)
     private val next = arrow("›", dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f8baad25a051), 1)
     init {

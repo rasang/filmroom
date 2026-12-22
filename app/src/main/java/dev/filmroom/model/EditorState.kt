@@ -425,17 +425,25 @@ data class EditorState(
     }
 }
 
-class EditHistory(initial: EditorState = EditorState()) {
-    var current: EditorState = initial; private set
-    private val previous = ArrayDeque<EditorState>()
-    private val future = ArrayDeque<EditorState>()
+class EditHistory(initial: EditorState = EditorState(),
+                  initialDisabledBorder: IndependentBorderSelection.Template? = null) {
+    // Restoring an Off entry must also restore its own draft, not the border
+    // from the preset being undone. Keep this UI state out of saved recipes.
+    private data class Entry(val parameters: EditorState, val disabled: IndependentBorderSelection.Template?)
+    private var present = Entry(initial, initialDisabledBorder)
+    private val previous = ArrayDeque<Entry>()
+    private val future = ArrayDeque<Entry>()
+    val current get() = present.parameters
+    internal val disabledBorder get() = present.disabled
     val canUndo get() = previous.isNotEmpty()
     val canRedo get() = future.isNotEmpty()
-    fun update(next: EditorState) {
-        if (next == current) return
-        previous.addLast(current); if (previous.size > 50) previous.removeFirst()
-        current = next; future.clear()
+    fun update(next: EditorState, disabled: IndependentBorderSelection.Template? = null) {
+        if (next == current && disabled == disabledBorder) return
+        previous.addLast(present)
+        if (previous.size > 50) previous.removeFirst()
+        present = Entry(next, disabled)
+        future.clear()
     }
-    fun undo() { if(canUndo) { future.addLast(current); current=previous.removeLast() } }
-    fun redo() { if(canRedo) { previous.addLast(current); current=future.removeLast() } }
+    fun undo() { if(canUndo) { future.addLast(present); present=previous.removeLast() } }
+    fun redo() { if(canRedo) { previous.addLast(present); present=future.removeLast() } }
 }

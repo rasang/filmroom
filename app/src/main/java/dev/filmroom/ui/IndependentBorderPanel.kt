@@ -78,14 +78,25 @@ internal class IndependentBorderPanel(
     private val detailCache=android.util.LruCache<IndependentBorderTemplate,IndependentBorderArtwork.Detail>(2)
     private fun string(id:Int)=activity.getString(id)
     private fun dp(n:Int)=(n*activity.resources.displayMetrics.density+.5f).toInt()
-    private fun saved(format:String)=runCatching {
-        IndependentBorderSelection.fromJson(JSONObject(prefs.getString(format,null)!!)) as Template
-    }.getOrNull()
+    // An empty string also overrides the stock (hidden). Neither form of
+    // lettering belongs to the style cache, including data saved by older builds.
+    private fun Template.withoutLettering() =
+        if (modelMark == null && shortMark == null) this else copy(modelMark = null, shortMark = null)
+    private fun saved(format:String): Template? {
+        val json = prefs.getString(format,null) ?: return null
+        val old = runCatching { IndependentBorderSelection.fromJson(JSONObject(json)) as Template }.getOrNull()
+            ?: return null
+        val style = old.withoutLettering()
+        if (style != old) prefs.edit().putString(format,style.json().toString()).apply()
+        return style
+    }
     private fun remember(s:Template){
         val medium=s.style.isMedium
-        if(medium)draft120=s else draft135=s
+        val style=s.withoutLettering()
+        if (medium == lastMedium && style == (if (medium) draft120 else draft135)) return
+        if(medium)draft120=style else draft135=style
         lastMedium=medium
-        prefs.edit().putString(if(medium)"120" else "135",s.json().toString()).putBoolean("last_medium",medium).apply()
+        prefs.edit().putString(if(medium)"120" else "135",style.json().toString()).putBoolean("last_medium",medium).apply()
     }
     private fun default(medium:Boolean):Template {
         val src=state().photo
@@ -124,9 +135,8 @@ internal class IndependentBorderPanel(
     fun create(): View {
         val s = state()
         val active = s.parameters.activeIndependentBorder
-        if (!s.compositionEditing && active != null && (active != (if (active.style.isMedium) draft120 else draft135) || active.style.isMedium != lastMedium))
-            remember(active)
-        val t = active ?: preferred(lastMedium)
+        if (!s.compositionEditing && active != null) remember(active)
+        val t = active ?: s.disabledBorder ?: preferred(lastMedium)
         val on = active != null
         val enabled = s.editable && on
         val medium = t.style.isMedium
@@ -135,7 +145,7 @@ internal class IndependentBorderPanel(
             if (now.editable) {
                 val selected = now.parameters.activeIndependentBorder
                 if (checked && selected == null) {
-                    val next = preferred(lastMedium)
+                    val next = now.disabledBorder ?: preferred(lastMedium)
                     remember(next)
                     update(now.parameters.selectIndependentBorder(next))
                 } else if (!checked && selected != null) {
@@ -160,7 +170,7 @@ internal class IndependentBorderPanel(
             addView(segments("border-orientation", names, if (t.portrait) 1 else 0, enabled) { i ->
                 mutate { it.copy(portrait = i == 1) }
             }, weight())
-            addView(holes, weight(1.22f))
+            addView(holes, weight(1.22f).apply { marginStart = dp(9) })
         }
         val style = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
