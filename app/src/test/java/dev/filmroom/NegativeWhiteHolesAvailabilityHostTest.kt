@@ -125,7 +125,14 @@ class NegativeWhiteHolesAvailabilityHostTest {
                     }
                 val p=EditorState().selectIndependentBorder(frame(bar,false))
                 assertFalse(checkNotNull(bind(p,editable=false)).isEnabled)
-                assertNull("120 has no white hole setting",bind(p.selectIndependentBorder(frame(rail,false))))
+                val medium = p.selectIndependentBorder(frame(rail,false))
+                val unavailable = checkNotNull(bind(medium))
+                assertTrue(unavailable.isShown)
+                assertFalse(unavailable.isEnabled)
+                assertFalse(unavailable.isChecked)
+                assertEquals(.38f,unavailable.alpha,0f)
+                unavailable.performClick()
+                assertEquals(medium,vm.state.value.parameters)
                 val active=checkNotNull(bind(p))
                 vm.renderPreview={b,_,_,_->b.copy(Bitmap.Config.ARGB_8888,false)}
                 active.performClick()
