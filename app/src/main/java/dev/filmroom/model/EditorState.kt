@@ -3,6 +3,8 @@ package dev.filmroom.model
 import org.json.JSONObject
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderNativeMarks
+import dev.filmroom.border.Format135
+import dev.filmroom.border.MediumFormat
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -425,23 +427,48 @@ data class EditorState(
     }
 }
 
-class EditHistory(initial: EditorState = EditorState(),
-                  initialDisabledBorder: IndependentBorderSelection.Template? = null) {
-    // Restoring an Off entry must also restore its own draft, not the border
-    // from the preset being undone. Keep this UI state out of saved recipes.
-    private data class Entry(val parameters: EditorState, val disabled: IndependentBorderSelection.Template?)
-    private var present = Entry(initial, initialDisabledBorder)
+/** Photo-local choices that are outside the active recipe, presets and export queue. */
+data class BorderDrafts(
+    val disabled: IndependentBorderSelection.Template? = null,
+    val inactive135: Format135? = null,
+    val inactive120: MediumFormat? = null,
+) {
+    // The active (or temporarily disabled) template owns its size. Save the
+    // departing size when changing gauges and let the incoming template win.
+    fun transition(current: IndependentBorderSelection.Template?, next: IndependentBorderSelection?): BorderDrafts {
+        val previous = current ?: disabled
+        val hidden = if (next == IndependentBorderSelection.Off) previous else null
+        val target = next as? IndependentBorderSelection.Template ?: hidden
+        if (previous?.style?.isMedium == target?.style?.isMedium)
+            return if (hidden == disabled) this else copy(disabled = hidden)
+        val small = previous?.takeUnless { it.style.isMedium }?.format135 ?: inactive135
+        val medium = previous?.mediumFormat ?: inactive120
+        return BorderDrafts(hidden,
+            inactive135 = small.takeUnless { target?.style?.isMedium == false },
+            inactive120 = medium.takeUnless { target?.style?.isMedium == true })
+    }
+
+    fun applySize(template: IndependentBorderSelection.Template): IndependentBorderSelection.Template = when {
+        template.style.isMedium -> inactive120?.let { template.copy(mediumFormat = it) } ?: template
+        inactive135 != null -> template.withCurrentRenderGeometry().copy(format135 = inactive135)
+        else -> template
+    }
+}
+
+class EditHistory(initial: EditorState = EditorState(), initialDrafts: BorderDrafts = BorderDrafts()) {
+    private data class Entry(val parameters: EditorState, val drafts: BorderDrafts)
+    private var present = Entry(initial, initialDrafts)
     private val previous = ArrayDeque<Entry>()
     private val future = ArrayDeque<Entry>()
     val current get() = present.parameters
-    internal val disabledBorder get() = present.disabled
+    internal val borderDrafts get() = present.drafts
     val canUndo get() = previous.isNotEmpty()
     val canRedo get() = future.isNotEmpty()
-    fun update(next: EditorState, disabled: IndependentBorderSelection.Template? = null) {
-        if (next == current && disabled == disabledBorder) return
+    fun update(next: EditorState, drafts: BorderDrafts = borderDrafts.transition(current.activeIndependentBorder, next.independentBorder)) {
+        if (next == current && drafts == borderDrafts) return
         previous.addLast(present)
         if (previous.size > 50) previous.removeFirst()
-        present = Entry(next, disabled)
+        present = Entry(next, drafts)
         future.clear()
     }
     fun undo() { if(canUndo) { future.addLast(present); present=previous.removeLast() } }

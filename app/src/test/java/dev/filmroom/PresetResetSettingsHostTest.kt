@@ -10,9 +10,12 @@ import android.view.ViewGroup
 import android.widget.*
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.io.PhotoSource
+import dev.filmroom.border.BorderSnapshot
+import dev.filmroom.border.Format135
 import dev.filmroom.border.IndependentBorderNativeMarks
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderTemplate
+import dev.filmroom.border.MediumFormat
 import dev.filmroom.model.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -230,7 +233,7 @@ class PresetResetSettingsHostTest {
             Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
                 val a=c.get()
                 val frame = IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135,
-                    frame=19, whiteHoles=whiteHoles, modelMark=if (whiteHoles) "" else "CUSTOM 19")
+                    frame=19, whiteHoles=whiteHoles, modelMark=if (whiteHoles) "" else "CUSTOM 19", format135=Format135.XPAN)
                 val p=EditorState(filmStock=stock,outputRoute=if(stock=="kodak_ektachrome_100")"direct" else "print",brightness=2f,grain=.2f,independentBorder=frame,negativeWhiteHoles=whiteHoles,composition=CompositionTransform(.4,.6,1.7),crop=CropSettings(CropMode.SQUARE))
                 val(vm,flow)=setup(a,p);val original=flow.value.photo
                 val oldHistory=EditHistory().apply{update(p)}
@@ -261,6 +264,7 @@ class PresetResetSettingsHostTest {
                 assertEquals("Only successful reset-ON import disables the border",
                     if (reset) IndependentBorderSelection.Off else frame, flow.value.parameters.independentBorder)
                 assertNull("A reset must not turn the previous frame into a disabled draft",flow.value.disabledBorder)
+                if (reset) assertEquals(BorderDrafts(), flow.value.borderDrafts)
                 assertEquals("White-hole preference is independent of border enablement",whiteHoles,flow.value.parameters.negativeWhiteHoles)
                 assertEquals("Import retains film-specific white-hole capability",stock=="kodak_gold_200",flow.value.parameters.negativeWhiteHolesSupported)
                 assertEquals("Old photo edit/history must not be mutated",p,oldHistory.current)
@@ -276,7 +280,59 @@ class PresetResetSettingsHostTest {
             app.getSharedPreferences("local-session",0).edit().clear().commit()
         }}finally{app.getSharedPreferences("editor-preferences",0).edit().clear().commit()}
     }
-    @Test(timeout=60000) fun disabledLetteringFollowsImportAndSessionSettingsOnlyAfterSuccess() {
+    @Test(timeout=30000) fun importWhileComposingOnlyCarriesConfirmedFrameSizes() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = EditorPreferences(app)
+        val session = app.getSharedPreferences("local-session",0)
+        org.robolectric.shadows.ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000)
+        try {
+            prefs.resetOnImport = false
+            prefs.restoreLastPhoto = false
+            session.edit().clear().commit()
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+                val start = IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135,
+                    frame=37,format135=Format135.XPAN)
+                val confirmed = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,
+                    frame=37,mediumFormat=MediumFormat.MF66)
+                val (vm,flow) = setup(controller.get(),EditorState(independentBorder=start))
+                vm.parameters(flow.value.parameters.selectIndependentBorder(confirmed))
+                val p = flow.value.parameters
+                flow.value = flow.value.copy(renderedParameters=p,
+                    presentation=BorderSnapshot.independent(confirmed,96,64,96,64,p.composition))
+                vm.beginComposition()
+                vm.chooseIndependentFormat(medium=MediumFormat.MF617)
+                assertEquals(MediumFormat.MF617,flow.value.parameters.activeIndependentBorder?.mediumFormat)
+                vm.importPhoto(android.net.Uri.parse("content://missing-import-provider/photo"))
+                awaitOperation(vm)
+                assertTrue(flow.value.compositionEditing)
+                assertEquals(MediumFormat.MF617,flow.value.parameters.activeIndependentBorder?.mediumFormat)
+                val uri=android.net.Uri.parse("content://border-import-test/confirm.png")
+                val data=java.io.ByteArrayOutputStream()
+                val bitmap=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888)
+                try { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,data)) }
+                finally { bitmap.recycle() }
+                shadowOf(app.contentResolver).registerInputStream(uri,data.toByteArray().inputStream())
+                val before = flow.value.photo
+                vm.importPhoto(uri)
+                awaitOperation(vm)
+                assertNotSame(flow.value.message,before,flow.value.photo)
+                assertFalse(flow.value.compositionEditing)
+                assertEquals(confirmed,flow.value.parameters.activeIndependentBorder)
+                assertEquals(Format135.XPAN,flow.value.borderDrafts.inactive135)
+                prefs.restoreLastPhoto = true
+                val restored=EditorViewModel(app).apply { renderPreview={b,_,_,_->b.copy(Bitmap.Config.ARGB_8888,false)} }
+                awaitOperation(restored)
+                assertEquals(confirmed,restored.state.value.parameters.activeIndependentBorder)
+                assertEquals(Format135.XPAN,restored.state.value.borderDrafts.inactive135)
+                restored.cancel()
+                vm.cancel()
+            }
+        } finally {
+            session.edit().clear().commit()
+            app.getSharedPreferences("editor-preferences",0).edit().clear().commit()
+        }
+    }
+    @Test(timeout=60000) fun disabledLetteringAndBothFrameSizesFollowImportAndSessionSettingsOnlyAfterSuccess() {
         val app = RuntimeEnvironment.getApplication()
         val prefs = EditorPreferences(app)
         val session = app.getSharedPreferences("local-session",0)
@@ -284,31 +340,42 @@ class PresetResetSettingsHostTest {
         try {
             for (reset in listOf(false,true)) for (mark in listOf("FRAME 42","")) {
                 session.edit().clear().commit()
+                app.getSharedPreferences("independent-border-editor-ui",0).edit().clear().commit()
                 prefs.resetOnImport = reset
                 prefs.restoreLastPhoto = false
                 Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
                     val activity = controller.get()
+                    val half = IndependentBorderSelection.Template(IndependentBorderTemplate.COLOR_LINES_135,
+                        frame=42,modelMark=mark,format135=Format135.HALF)
                     val frame = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,
-                        frame=42,modelMark=mark)
-                    val (vm,flow) = setup(activity,EditorState(independentBorder=frame))
+                        frame=42,modelMark=mark,mediumFormat=MediumFormat.MF617)
+                    val (vm,flow) = setup(activity,EditorState(independentBorder=half))
+                    val panel = dev.filmroom.ui.IndependentBorderPanel(activity,{ flow.value },{ vm.parameters(it) },{})
+                    panel.create().findViewWithTag<View>("border-format:120").performClick()
+                    vm.parameters(flow.value.parameters.selectIndependentBorder(frame))
+                    panel.create()
                     vm.parameters(flow.value.parameters.selectIndependentBorder(IndependentBorderSelection.Off))
                     assertEquals(frame,flow.value.disabledBorder)
+                    assertEquals(Format135.HALF,flow.value.borderDrafts.inactive135)
                     vm.undo()
                     assertEquals(frame,flow.value.parameters.activeIndependentBorder)
                     assertNull(flow.value.disabledBorder)
                     vm.redo()
                     assertEquals(frame,flow.value.disabledBorder)
                     val off = flow.value.parameters
-                    val preset = off.selectIndependentBorder(frame.copy(modelMark="PRESET"))
+                    val preset = off.selectIndependentBorder(half.copy(modelMark="PRESET",format135=Format135.XPAN))
                     assertTrue(vm.applySavedPreset(flow.value.photo!!.cacheKey,off,preset))
                     assertNull(flow.value.disabledBorder)
+                    assertEquals(MediumFormat.MF617,flow.value.borderDrafts.inactive120)
                     vm.undo()
                     assertEquals(off,flow.value.parameters)
                     assertEquals("Undo restores the draft that belonged to this photo",frame,flow.value.disabledBorder)
+                    assertEquals(Format135.HALF,flow.value.borderDrafts.inactive135)
                     val saved = session.all.toMap()
                     vm.importPhoto(android.net.Uri.parse("content://missing-import-provider/photo"))
                     awaitOperation(vm)
                     assertEquals(frame,flow.value.disabledBorder)
+                    assertEquals(Format135.HALF,flow.value.borderDrafts.inactive135)
                     assertEquals(saved,session.all)
                     val uri = android.net.Uri.parse("content://border-import-test/next.png")
                     val data = java.io.ByteArrayOutputStream()
@@ -325,29 +392,42 @@ class PresetResetSettingsHostTest {
                     val expected = if (reset) null else frame
                     assertEquals(expected,flow.value.disabledBorder)
                     assertEquals(!reset,session.contains("disabledBorder"))
-                    fun checkReenable(editor: EditorUiState) {
-                        var selected: EditorState? = null
-                        val panel = dev.filmroom.ui.IndependentBorderPanel(activity,
-                            { editor.copy(engineUnavailable=null,busy=null) },{ selected=it },{})
-                        panel.create().findViewWithTag<Switch>("border-master-switch").performClick()
-                        val enabled = checkNotNull(selected?.activeIndependentBorder)
-                        assertEquals(expected?.modelMark,enabled.modelMark)
-                        if (reset) assertEquals(IndependentBorderNativeMarks.resolve(
+                    assertEquals(!reset,session.contains("inactive135"))
+                    assertFalse(session.contains("inactive120"))
+                    fun checkReenable(editor: EditorUiState, keep: Boolean) {
+                        var state = editor.copy(photo=flow.value.photo,original=flow.value.original,engineUnavailable=null,busy=null)
+                        val controls = dev.filmroom.ui.IndependentBorderPanel(activity,{ state },{ next ->
+                            state = state.copy(parameters=next,borderDrafts=state.draftsFor(next))
+                        },{})
+                        fun tap(tag: String) { controls.create().findViewWithTag<View>(tag).performClick() }
+                        tap("border-master-switch")
+                        val enabled = checkNotNull(state.parameters.activeIndependentBorder)
+                        assertEquals(if (keep) mark else null,enabled.modelMark)
+                        assertEquals(if (keep) MediumFormat.MF617 else MediumFormat.MF67,enabled.mediumFormat)
+                        if (!keep) assertEquals(IndependentBorderNativeMarks.resolve(
                             editor.parameters.filmStock,enabled.style.isMedium)?.model.orEmpty(),
-                            selected!!.resolvedIndependentBorder!!.modelMark)
+                            state.parameters.resolvedIndependentBorder!!.modelMark)
+                        tap("border-format:135")
+                        val small = checkNotNull(state.parameters.activeIndependentBorder)
+                        assertEquals(if (keep) Format135.HALF else Format135.STANDARD,small.format135)
+                        assertEquals(half.style,small.style)
+                        assertEquals(42,small.frame)
+                        tap("border-format:120")
+                        assertEquals(enabled,state.parameters.activeIndependentBorder)
                     }
-                    checkReenable(flow.value)
+                    checkReenable(flow.value,!reset)
                     val skipped = EditorViewModel(app)
                     awaitOperation(skipped)
                     assertNull(skipped.state.value.photo)
                     assertNull(skipped.state.value.disabledBorder)
+                    checkReenable(skipped.state.value,false)
                     skipped.cancel()
                     prefs.restoreLastPhoto = true
                     val restored = EditorViewModel(app).apply { renderPreview = { b,_,_,_ -> b.copy(Bitmap.Config.ARGB_8888,false) } }
                     awaitOperation(restored)
                     assertEquals(flow.value.photo!!.cacheKey,restored.state.value.photo!!.cacheKey)
                     assertEquals(expected,restored.state.value.disabledBorder)
-                    checkReenable(restored.state.value)
+                    checkReenable(restored.state.value,!reset)
                     restored.cancel()
                     vm.cancel()
                 }

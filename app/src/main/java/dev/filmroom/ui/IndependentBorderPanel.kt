@@ -78,21 +78,21 @@ internal class IndependentBorderPanel(
     private val detailCache=android.util.LruCache<IndependentBorderTemplate,IndependentBorderArtwork.Detail>(2)
     private fun string(id:Int)=activity.getString(id)
     private fun dp(n:Int)=(n*activity.resources.displayMetrics.density+.5f).toInt()
-    // An empty string also overrides the stock (hidden). Neither form of
-    // lettering belongs to the style cache, including data saved by older builds.
-    private fun Template.withoutLettering() =
-        if (modelMark == null && shortMark == null) this else copy(modelMark = null, shortMark = null)
+    // Only these preferences span photos. Older builds also cached lettering
+    // and composition sizes here, so normalize on read as well as write.
+    private fun Template.stylePreferences() = Template(style, frame = frame, portrait = portrait,
+        whiteHoles = whiteHoles, artworkVersion = artworkVersion)
     private fun saved(format:String): Template? {
         val json = prefs.getString(format,null) ?: return null
         val old = runCatching { IndependentBorderSelection.fromJson(JSONObject(json)) as Template }.getOrNull()
             ?: return null
-        val style = old.withoutLettering()
+        val style = old.stylePreferences()
         if (style != old) prefs.edit().putString(format,style.json().toString()).apply()
         return style
     }
     private fun remember(s:Template){
         val medium=s.style.isMedium
-        val style=s.withoutLettering()
+        val style=s.stylePreferences()
         if (medium == lastMedium && style == (if (medium) draft120 else draft135)) return
         if(medium)draft120=style else draft135=style
         lastMedium=medium
@@ -105,8 +105,11 @@ internal class IndependentBorderPanel(
         return Template(style=if(medium)IndependentBorderTemplate.SINGLE_RAIL_120 else IndependentBorderTemplate.SOLID_SQUARES_135,
             portrait=portrait,whiteHoles=!medium)
     }
-    private fun preferred(medium:Boolean)=(if(medium)draft120 else draft135) ?: default(medium)
-    // The destination supplies its style, 120 size or 135 perforations.
+    private fun preferred(medium:Boolean): Template {
+        val style = (if (medium) draft120 else draft135) ?: default(medium)
+        return state().borderDrafts.applySize(style)
+    }
+    // The destination supplies its style and this photo's last size for that gauge.
     // Carry the current orientation, visible frame number and lettering intent:
     // null follows the target gauge, "" hides the mark, other text is shared.
     private fun forFormat(current: Template, medium: Boolean): Template =

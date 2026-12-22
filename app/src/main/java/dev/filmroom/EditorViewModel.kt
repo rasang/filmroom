@@ -1,6 +1,8 @@
 package dev.filmroom
 
 import dev.filmroom.border.IndependentBorderSelection
+import dev.filmroom.border.Format135
+import dev.filmroom.border.MediumFormat
 import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.engine.ExportDisplayProgress
 import android.app.Application
@@ -38,14 +40,11 @@ data class EditorUiState(
     val canUndo: Boolean=false, val canRedo: Boolean=false,
     val exporting:Boolean=false, val cancelling:Boolean=false, val exportSpaceNote:String?=null,
     val exportProgress:ExportDisplayProgress?=null,
-    // Keep a temporarily disabled border with its photo. It is not part of an
-    // Off recipe, an export, or the global 135/120 style preferences.
-    internal val disabledBorder: IndependentBorderSelection.Template? = null,
+    internal val borderDrafts: BorderDrafts = BorderDrafts(),
 ) {
-    internal fun disabledBorderFor(next: EditorState): IndependentBorderSelection.Template? =
-        if (next.independentBorder == IndependentBorderSelection.Off)
-            parameters.activeIndependentBorder ?: disabledBorder
-        else null
+    internal val disabledBorder get() = borderDrafts.disabled
+    internal fun draftsFor(next: EditorState) =
+        borderDrafts.transition(parameters.activeIndependentBorder, next.independentBorder)
 
     val engineUnavailableDisplay:String? get()=engineUnavailable?.let{dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0a9765e80ef5)}
     val messageDisplay:String? get()=if(message==null)null else messageUi?.render() ?: if(messageIsDiagnostic)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.queue_original_details)+"\n"+message else message
@@ -156,8 +155,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         IndependentBorderSelection.fromJson(org.json.JSONObject(json)) as? IndependentBorderSelection.Template
                     }.getOrNull()
                 } else null
-                history=EditHistory(restoredParameters,disabled)
-                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,disabledBorder=disabled,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
+                val drafts = BorderDrafts(disabled,
+                    inactive135 = Format135.entries.firstOrNull { it.name == session["inactive135"] },
+                    inactive120 = MediumFormat.entries.firstOrNull { it.name == session["inactive120"] })
+                history=EditHistory(restoredParameters,drafts)
+                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,borderDrafts=drafts,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
                 // A changed RAW development policy may have produced a new owned spool.
                 saveSession()
                 scheduleRender()
@@ -187,11 +189,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         mutable.value=mutable.value.copy(restoreRetryAvailable=false)
         detailInvalidator?.invoke()
         // Capture the editing preference once. A failed/cancelled import never adopts this state.
-        val previousParameters=mutable.value.parameters
+        // A size preview on the composition rail is provisional until confirmed.
+        val previousParameters=compositionBaseline ?: mutable.value.parameters
         // A fresh photo with reset enabled also starts without a border. Toolbar preset restore
         // intentionally keeps its existing presentation policy; do not change processingPreset.
         val reset = EditorPreferences(getApplication()).resetOnImport
-        val disabled = if (reset) null else mutable.value.disabledBorder
+        val drafts = if (reset) BorderDrafts() else mutable.value.borderDrafts
         val startingParameters = if (reset)
             processingPreset(previousParameters).selectFilmBorder(false)
         else previousParameters
@@ -215,8 +218,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 pendingScientificRender=null;pendingRefinement=null;scientificGestureAwaitingCommit=false
                 cancelPreviewEngine();renderJob?.cancelAndJoin();clearProcessedCache()
                 val old=mutable.value.photo
-                generation++;compositionBaseline=null;history=EditHistory(importParameters,disabled)
-                mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,disabledBorder=disabled,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
+                generation++;compositionBaseline=null;history=EditHistory(importParameters,drafts)
+                mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,borderDrafts=drafts,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
                 adopted=true;trace.commitState()
                 saveSession();old?.let { repository.discard(it) }
                 }
@@ -339,9 +342,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(scienceChanged && !commit)scientificGestureAwaitingCommit=true
         if(commit)scientificGestureAwaitingCommit=false
         if(scienceChanged)detailInvalidator?.invoke()
-        val disabled = mutable.value.disabledBorderFor(next)
-        if(commit && !mutable.value.compositionEditing) history.update(next,disabled)
-        mutable.value=mutable.value.copy(parameters=next,disabledBorder=disabled,compare=false,
+        val drafts = mutable.value.draftsFor(next)
+        if(commit && !mutable.value.compositionEditing) history.update(next,drafts)
+        mutable.value=mutable.value.copy(parameters=next,borderDrafts=drafts,compare=false,
             canUndo=history.canUndo,canRedo=history.canRedo,messageUi=null,messageIsDiagnostic=false,message=null)
         if(commit) saveSession()
         // Confirming an already exact draft changes history, not pixels or scientific work.
@@ -364,7 +367,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         compositionGestureActive=false
         val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(history.current)
         if (scienceChanged) detailInvalidator?.invoke()
-        mutable.value=mutable.value.copy(parameters=history.current,disabledBorder=history.disabledBorder,
+        mutable.value=mutable.value.copy(parameters=history.current,borderDrafts=history.borderDrafts,
             compositionEditing=false,canUndo=history.canUndo,canRedo=history.canRedo,compare=false)
         saveSession()
         scheduleRender(requestRefinement=scienceChanged)
@@ -423,7 +426,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val s=mutable.value;val p=s.photo ?: return
         preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name)
             .putString("parameters",(compositionBaseline ?: s.parameters).json())
-            .putString("disabledBorder",s.disabledBorder?.json()?.toString()).apply()
+            .putString("disabledBorder",s.disabledBorder?.json()?.toString())
+            .putString("inactive135",s.borderDrafts.inactive135?.name)
+            .putString("inactive120",s.borderDrafts.inactive120?.name).apply()
     }
     /** In pre-imaging mode geometry, artwork and imprints are scientific input, not overlays. */
     private fun previewScience(parameters:EditorState)="${parameters.json(includePresentation=parameters.filmBorder && parameters.filmBorderStage==1)}|profileCorrections=${parameters.profileCorrections}"

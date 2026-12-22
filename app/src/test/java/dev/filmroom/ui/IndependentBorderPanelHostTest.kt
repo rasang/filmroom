@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.Switch
 import dev.filmroom.EditorUiState
+import dev.filmroom.border.Format135
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.border.MediumFormat
@@ -27,7 +28,7 @@ import org.robolectric.annotation.Config
 @Config(sdk=[29],application=Application::class)
 class IndependentBorderPanelHostTest {
     private fun EditorUiState.edit(next: dev.filmroom.model.EditorState) =
-        copy(parameters = next, disabledBorder = disabledBorderFor(next))
+        copy(parameters = next, borderDrafts = draftsFor(next))
 
     private fun View.all():Sequence<View> = sequence {
         yield(this@all)
@@ -256,14 +257,14 @@ class IndependentBorderPanelHostTest {
         }
     }
 
-    @Test fun freshSessionIgnoresOldCustomAndHiddenMarksAndKeepsStyleChoices() {
+    @Test fun freshSessionIgnoresOldMarksAndFrameSizesButKeepsStyleAndNumber() {
         Robolectric.buildActivity(Activity::class.java).setup().use { host ->
             val activity = host.get()
             val prefs = activity.getSharedPreferences("independent-border-editor-ui",0)
             val old135 = IndependentBorderSelection.Template(IndependentBorderTemplate.COLOR_LINES_135,
-                frame = 42, modelMark = "OLD MANUAL", whiteHoles = false)
+                frame = 42, modelMark = "OLD MANUAL", whiteHoles = false, format135 = Format135.HALF)
             val old120 = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,
-                modelMark = "", mediumFormat = MediumFormat.MF617)
+                frame = 42, modelMark = "", mediumFormat = MediumFormat.MF617)
             for (medium in listOf(false,true)) {
                 prefs.edit().clear().putString("135",old135.json().toString()).putString("120",old120.json().toString())
                     .putBoolean("last_medium",medium).commit()
@@ -272,16 +273,21 @@ class IndependentBorderPanelHostTest {
                 val ui = IndependentBorderPanel(activity, { now }, { now = now.edit(it) }, {})
                 fun click(tag:String) { ui.create().findViewWithTag<View>(tag).performClick() }
                 click("border-master-switch")
-                assertEquals((if (medium) old120 else old135).copy(modelMark = null),now.parameters.activeIndependentBorder)
+                val standard = old135.copy(modelMark = null, format135 = Format135.STANDARD)
+                val sixSeven = old120.copy(modelMark = null, mediumFormat = MediumFormat.MF67)
+                assertEquals(if (medium) sixSeven else standard, now.parameters.activeIndependentBorder)
                 click("border-edit-mark")
                 (field("border-mark-input") as EditText).setText("NEW")
                 confirm()
                 click(if (medium) "border-format:135" else "border-format:120")
-                assertEquals("NEW",now.parameters.activeIndependentBorder!!.modelMark)
+                assertEquals((if (medium) standard else sixSeven).copy(modelMark = "NEW"),
+                    now.parameters.activeIndependentBorder)
                 for (key in listOf("135","120")) {
                     val saved = org.json.JSONObject(prefs.getString(key,null)!!)
                     assertFalse(saved.has("modelMark"))
                     assertFalse(saved.has("shortMark"))
+                    assertFalse(saved.has("format135"))
+                    if (key == "120") assertEquals("MF67", saved.getString("mediumFormat"))
                 }
             }
         }
