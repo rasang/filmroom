@@ -1,8 +1,8 @@
-name: Build Filmroom APK
+name: Build Filmroom GPU comparison APK
 
 on:
   push:
-    branches: [ "main", "dev" ]
+    branches: [ "experiment/gpu-lut-ab" ]
     paths-ignore:
       - "docs/**"
       - "*.md"
@@ -144,11 +144,14 @@ jobs:
 
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs filmroom-arm64-signed.apk | grep -qi "1cf7b23f5c954a781ef1260634fb8b4df3e84a59bae486dc5b357bd5fabaf37a"
           python3 tools/effect-audio/verify-package.py filmroom-arm64-signed.apk
-          ls -lh filmroom-arm64-signed.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging filmroom-arm64-signed.apk > /tmp/gpuab-badging.txt
+          grep -F "package: name='dev.filmroom.gpuab'" /tmp/gpuab-badging.txt
+          grep -F "application-label:'Filmroom GPU'" /tmp/gpuab-badging.txt
+          mv filmroom-arm64-signed.apk Filmroom-GPU-0.1.23-arm64-v8a.apk
 
       - name: Upload Signed ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: filmroom-arm64-signed-apk
-          path: filmroom-arm64-signed.apk
+          name: Filmroom-GPU-0.1.23-arm64-v8a
+          path: Filmroom-GPU-0.1.23-arm64-v8a.apk
           retention-days: 14
