@@ -87,7 +87,7 @@ class LocaleHostTest {
             NativePhase.entries.forEach { phase ->
                 assertEquals(ProcessingVisualStage.fromNativePhase(phase),ProcessingVisualStage.fromMessage("${phase.chinese} · 50%"))
             }
-            assertEquals("Filmroom",L10n.wrap(app).getString(R.string.app_name))
+            assertEquals("Filmroom GPU",L10n.wrap(app).getString(R.string.app_name))
         }
         assertEquals(4,labels.size)
     }

@@ -15,27 +15,30 @@ import org.robolectric.annotation.Config
 class OfficialReleaseIdentityHostTest {
     private val app get()=RuntimeEnvironment.getApplication() as FilmroomApplication
 
-    @Test fun applicationAndGeneratedMetadataUseOfficialUpgradeIdentity() {
-        assertEquals("dev.filmroom",app.packageName)
-        assertEquals("dev.filmroom",BuildConfig.APPLICATION_ID)
+    @Test fun applicationAndGeneratedMetadataUseIsolatedGpuIdentity() {
+        assertEquals("dev.filmroom.gpuab",app.packageName)
+        assertEquals("dev.filmroom.gpuab",BuildConfig.APPLICATION_ID)
         assertEquals(120,BuildConfig.VERSION_CODE)
-        assertEquals("0.1.23",BuildConfig.VERSION_NAME)
+        assertEquals("0.1.23-gpuab",BuildConfig.VERSION_NAME)
     }
 
-    @Test fun manifestVersionAndApplicationLabelMatchOfficialRelease() {
+    @Test fun manifestVersionAndApplicationLabelMatchGpuComparisonRelease() {
         val info=app.packageManager.getPackageInfo(app.packageName,0)
         assertEquals(120L,info.longVersionCode)
-        assertEquals("0.1.23",info.versionName)
-        assertEquals("Filmroom",app.getString(R.string.app_name))
-        assertEquals("Filmroom",app.applicationInfo.loadLabel(app.packageManager).toString())
+        assertEquals("0.1.23-gpuab",info.versionName)
+        assertEquals("Filmroom GPU",app.getString(R.string.app_name))
+        assertEquals("Filmroom GPU",app.applicationInfo.loadLabel(app.packageManager).toString())
     }
 
-    @Test fun diagnosticProviderKeepsPrivateOfficialAuthority() {
+    @Test fun providersKeepPrivateComparisonAuthorities() {
         val provider=app.packageManager.getProviderInfo(ComponentName(app,DiagnosticFileProvider::class.java),0)
-        assertEquals("dev.filmroom.diagnostics",provider.authority)
+        assertEquals("dev.filmroom.gpuab.diagnostics",provider.authority)
         assertFalse(provider.exported)
         assertTrue(provider.grantUriPermissions)
         val providers=app.packageManager.getPackageInfo(app.packageName,PackageManager.GET_PROVIDERS).providers.orEmpty()
+        val qr = providers.single { it.authority == "dev.filmroom.gpuab.presetqr" }
+        assertFalse(qr.exported)
+        assertTrue(qr.grantUriPermissions)
         assertTrue(providers.none{it.authority.orEmpty().contains(".perf")})
     }
 
