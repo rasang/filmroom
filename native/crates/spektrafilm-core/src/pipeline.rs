@@ -2033,7 +2033,7 @@ impl Pipeline {
     pub fn gpu_scattered_raw_halo(&self,width:u32,height:u32)->u32 {
         let mut params=self.params.clone();
         params.film_render.halation.back_reflection=false;
-        params.film_render.halation.halation_first_sigma_um=[0.;3];
+        params.film_render.halation.halation_amount=0.;
         self.clone().with_params(params).gpu_split_halo_pixels(self.full_image_pitch(width,height)).0
     }
 
@@ -2309,19 +2309,22 @@ impl Pipeline {
         }
         // Halation: scatter mix (chained) then the bounce stack (chained).
         let h = &p.film_render.halation;
-        if h.active {
-            let avg = |a: [f64; 3]| (a[0] + a[1] + a[2]) / 3.0;
+        let avg = |a: [f64; 3]| (a[0] + a[1] + a[2]) / 3.0;
+        if h.active && h.scatter_amount > 0.0 {
             let core_px = avg(h.scatter_core_um) * h.scatter_spatial_scale / pitch;
             let tail_px = avg(h.scatter_tail_um) * h.scatter_spatial_scale / pitch;
             radius += fir(core_px.max(tail_px));
+        }
+        // Use the same independent guards as the two sets of GPU blur jobs.
+        if h.active && h.halation_amount > 0.0 {
             let first_px = avg(h.halation_first_sigma_um) * h.halation_spatial_scale / pitch;
-            radius = radius.saturating_add(if h.back_reflection && h.halation_amount > 0.0 && h.base_thickness_um > 0.0 {
+            radius = radius.saturating_add(if h.back_reflection && h.base_thickness_um > 0.0 {
                 let components = spektrafilm_math::halation::back_reflection_components(
                     h.base_thickness_um, h.halation_spatial_scale, h.halation_amount, pitch);
                 components.iter().flat_map(|c| c.sigma_px).map(|sigma|
                     support(spektrafilm_gpu::back_reflection_fir_radius(sigma as f32).unwrap_or(u32::MAX / 2), sigma as f32))
                     .max().unwrap_or(0)
-            } else { fir(first_px * (h.halation_n_bounces.max(1) as f64).sqrt()) });
+            } else { fir(first_px * (h.halation_n_bounces as f64).sqrt()) });
         }
         let prefix_radius = radius;
         radius = 0;
@@ -2713,7 +2716,9 @@ impl Pipeline {
         // stage is active. Mirrors `apply_halation_um`: averages the
         // per-channel µm sigmas, converts to pixel space, and passes the
         // resulting scalars to the shaders.
-        let halation = if self.params.film_render.halation.active {
+        let h = &self.params.film_render.halation;
+        let reflect = h.halation_amount > 0.0 && chain_stop != spektrafilm_gpu::ChainStop::ScatteredRaw;
+        let halation = if h.active && (reflect || h.scatter_amount > 0.0) {
             // Honor the export chunking override (full-image physical
             // pitch) exactly like the CPU stages; falls back to input dims.
             let pix_um = self.params.camera.pixel_size_um_override.unwrap_or_else(|| {
@@ -2723,7 +2728,6 @@ impl Pipeline {
                     image.height(),
                 )
             });
-            let h = &self.params.film_render.halation;
             // GPU shaders take f32 — narrow at the boundary.
             let avg_f64 = |a: [f64; 3]| (a[0] + a[1] + a[2]) / 3.0;
             let strength_avg = (avg_f64(h.halation_strength) * h.halation_amount) as f32;
@@ -2733,7 +2737,7 @@ impl Pipeline {
                 (h.halation_strength[2] * h.halation_amount) as f32,
             ];
             Some(spektrafilm_gpu::HalationGpuParams {
-                back_reflection: if h.back_reflection && h.halation_amount > 0.0 && h.base_thickness_um > 0.0 {
+                back_reflection: if reflect && h.back_reflection && h.base_thickness_um > 0.0 {
                     Some(spektrafilm_math::halation::back_reflection_components(
                         h.base_thickness_um, h.halation_spatial_scale, h.halation_amount, pix_um as f64,
                     ).map(|c| spektrafilm_gpu::HalationComponentGpu {
@@ -2750,7 +2754,7 @@ impl Pipeline {
                     h.scatter_tail_weight[1] as f32,
                     h.scatter_tail_weight[2] as f32,
                 ],
-                halation_amount: h.halation_amount as f32,
+                halation_amount: if reflect { h.halation_amount as f32 } else { 0.0 },
                 halation_strength_avg: strength_avg,
                 halation_a_tot: a_tot,
                 halation_first_sigma_px: (avg_f64(h.halation_first_sigma_um)
@@ -3093,7 +3097,27 @@ impl Pipeline {
         let diffusion_scattered = camera_window.as_deref().map(|s| s.to_gpu(band_x0, band_y0));
         let enlarger_scattered = enlarger_window.as_deref().map(|s| s.to_gpu(band_x0, band_y0));
 
+        // Keep the optical reference and the explicit digital/negative
+        // bridges on their original path. Build the same CMY domain as CPU
+        // only for the stages reached by this tile.
+        let settings = &self.params.settings;
+        let optical_lut = !self.params.gpu_render_mode.is_reference()
+            && neutral_media.is_none() && (3..=33).contains(&settings.lut_resolution);
+        let grid = |(low, high): ([f64; 3], [f64; 3])| spektrafilm_gpu::SpectralGrid {
+            size: settings.lut_resolution,
+            low: low.map(|x| x as f32),
+            high: high.map(|x| x as f32),
+        };
+        let print_grid = (optical_lut && settings.use_enlarger_lut && !self.params.io.scan_film
+            && matches!(chain_stop, spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::PrintLinear))
+            .then(|| grid(stages::printing::enlarger_lut_bounds(&self.film, &self.params)));
+        let scan_grid = (optical_lut && settings.use_scanner_lut
+            && chain_stop == spektrafilm_gpu::ChainStop::Full)
+            .then(|| grid(stages::scanning::scanner_lut_bounds(scan_profile, &self.params)));
+
         let mut params = spektrafilm_gpu::FilmChainParams {
+            print_grid,
+            scan_grid,
             neutral_media,
             multiscale_origin: (!self.params.gpu_render_mode.is_reference()).then_some([band_x0, band_y0]),
             start_at: chain_start,
@@ -3685,6 +3709,26 @@ mod resident_contract_tests {
         pipe.params.film_render.halation.back_reflection=false;
         pipe.params.film_render.halation.boost_ev=-1.;
         assert!(pipe.tap_gpu_film_log_preview_controlled(&image,&backend,||true).is_some(),"legacy behavior changed");
+    }
+
+    #[test]
+    fn independent_optics_charge_only_their_active_tile_support() {
+        let mut pipe = pipe();
+        pipe.params.camera.lens_blur_um = 0.;
+        let h = &mut pipe.params.film_render.halation;
+        h.active = true;
+        h.back_reflection = false;
+        h.halation_first_sigma_um = [65.; 3];
+        h.halation_n_bounces = 3;
+        h.scatter_core_um = [2.; 3];
+        h.scatter_tail_um = [9.4; 3];
+        h.scatter_spatial_scale = 1.;
+        h.halation_spatial_scale = 1.;
+        for (scatter, halo, expected) in [(0.,0.,2),(1.,0.,9),(0.,1.,82),(1.,1.,89)] {
+            pipe.params.film_render.halation.scatter_amount = scatter;
+            pipe.params.film_render.halation.halation_amount = halo;
+            assert_eq!(pipe.gpu_split_halo_pixels(35000. / 8192.).0, expected);
+        }
     }
 
     #[test]
