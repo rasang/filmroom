@@ -11,6 +11,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
@@ -80,7 +81,13 @@ class FilmStoryActivityHostTest {
         L10n.choose(app, "zh")
         app.getSharedPreferences("local-session", 0).edit().clear().commit()
         app.getSharedPreferences("film-picker-ui", 0).edit().clear().commit()
-        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+        // Simulate the launcher sending its task to the background instead of finishing it.
+        var rootBacks = 0
+        controller.get().onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { rootBacks++ }
+        })
+        controller.setup().use { host ->
             val a = host.get()
             val vm = MainActivity::class.java.getDeclaredMethod("getModel").apply { isAccessible = true }
                 .invoke(a) as EditorViewModel
@@ -149,13 +156,13 @@ class FilmStoryActivityHostTest {
             assertEquals(View.VISIBLE, get("film-story-link").visibility)
             capture("source")
             for (action in listOf("prev", "next", "close")) assertNull(find("film-story-$action"))
-            fun swipe(dx: Float) {
+            fun swipe(dx: Float, settleMs: Long = 480) {
                 val time = SystemClock.uptimeMillis()
                 touch(MotionEvent.ACTION_DOWN, 180f, 320f, time)
                 touch(MotionEvent.ACTION_MOVE, 180f + dx * .45f, 320f, time)
                 touch(MotionEvent.ACTION_MOVE, 180f + dx * .9f, 320f, time)
                 touch(MotionEvent.ACTION_UP, 180f + dx, 320f, time)
-                advance(480); layout()
+                advance(settleMs); layout()
             }
             swipe(-30f)
             assertEquals("Kodak Portra 400", get(modal).accessibilityPaneTitle)
@@ -178,6 +185,21 @@ class FilmStoryActivityHostTest {
             assertNull(find(modal))
             assertEquals(View.VISIBLE, card.visibility)
             assertSame(card, get("kodak_portra_400"))
+            assertEquals(original, state.value.parameters)
+
+            assertEquals(0, rootBacks)
+            a.onBackPressedDispatcher.onBackPressed()
+            assertEquals(1, rootBacks)
+            host.pause().stop().restart().start().resume()
+            advance(400); layout()
+            assertTrue(get("kodak_portra_400").performLongClick())
+            await { find(modal) != null }
+            layout(); advance(850)
+            a.onBackPressedDispatcher.onBackPressed()
+            assertEquals("Back must stay in the editor after task resume", 1, rootBacks)
+            advance(650); layout()
+            assertNull(find(modal))
+            assertFalse(a.isFinishing)
             assertEquals(original, state.value.parameters)
 
             get("film-stock-expand").performClick()
@@ -203,6 +225,17 @@ class FilmStoryActivityHostTest {
             assertNull(find(modal))
             assertSame(grid, get("film-stock-grid"))
             assertEquals(scroll, grid.scrollY)
+            assertEquals(original, state.value.parameters)
+            assertTrue(cine.performLongClick())
+            await { find(modal) != null }
+            layout(); advance(850); layout()
+            swipe(-130f, settleMs = 50)
+            a.onBackPressedDispatcher.onBackPressed()
+            advance(1000); layout()
+            assertNull(find(modal))
+            assertSame(grid, get("film-stock-grid"))
+            assertEquals(scroll, grid.scrollY)
+            assertEquals(1, rootBacks)
             assertEquals(original, state.value.parameters)
             get("film-stock-group-by-style").performClick()
             layout(); advance(500); layout()

@@ -242,15 +242,35 @@ class MainActivity:ComponentActivity() {
             languageDialog=null
             if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate()
         }
-        onBackPressedDispatcher.addCallback(this,object:OnBackPressedCallback(true){override fun handleOnBackPressed(){
-            if(!model.state.value.startupReady){isEnabled=false;onBackPressedDispatcher.onBackPressed();return}
-            filmStory?.let { it.dismiss(); return }
-            if (storyRequest?.isActive == true) { storyRequest?.cancel(); return }
-            filmPicker?.let{it.dismiss();return}
-            if(model.state.value.compositionEditing){photo.discardCompositionGesture();model.cancelComposition();return}
-            if(model.state.value.busy!=null) AlertDialog.Builder(this@MainActivity).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_dde174726d3f)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_aa7d5766b326)).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7084fcb218d)){_,_->model.cancel()}.setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b),null).showReadable()
-            else { isEnabled=false;onBackPressedDispatcher.onBackPressed() }
-        }})
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                filmStory?.let { it.dismiss(); return }
+                if (storyRequest?.isActive == true) { storyRequest?.cancel(); return }
+                filmPicker?.let { it.dismiss(); return }
+                val state = model.state.value
+                when {
+                    !state.startupReady -> delegateBack()
+                    state.compositionEditing -> { photo.discardCompositionGesture(); model.cancelComposition() }
+                    state.busy != null -> AlertDialog.Builder(this@MainActivity)
+                        .setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_dde174726d3f))
+                        .setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_aa7d5766b326))
+                        .setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7084fcb218d)) { _, _ -> model.cancel() }
+                        .setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b), null)
+                        .showReadable()
+                    else -> delegateBack()
+                }
+            }
+
+            private fun delegateBack() {
+                // Back can background the launcher task and later resume this very activity.
+                isEnabled = false
+                try {
+                    onBackPressedDispatcher.onBackPressed()
+                } finally {
+                    isEnabled = true
+                }
+            }
+        })
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED){model.state.collect{bind(it)}} }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.RESUMED){model.exportQueued.collect{root.haptic(Haptic.CONFIRM)}} }
         lifecycleScope.launch {
