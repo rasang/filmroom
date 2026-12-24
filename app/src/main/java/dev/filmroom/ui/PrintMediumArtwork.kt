@@ -1,12 +1,14 @@
 package dev.filmroom.ui
 
 import android.content.Context
+import android.content.res.AssetManager
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import dev.filmroom.R
 
 /** Profile identity, never carousel position, chooses the packaging model. */
 internal object PrintMediumArtwork {
+    const val CONTENT_FRACTION = 48f / 72f
     val profileIds = setOf(
         "fujifilm_crystal_archive_typeii", "kodak_2383", "kodak_2393",
         "kodak_ektacolor_edge", "kodak_endura_premier", "kodak_portra_endura",
@@ -15,6 +17,11 @@ internal object PrintMediumArtwork {
     private data class Artwork(val bitmap: Bitmap, val visible: Rect)
     private val cache = mutableMapOf<String, Artwork>()
     fun assetPath(id: String): String? = id.takeIf { it in profileIds }?.let { "print-media/$it.webp" }
+    fun detailDrawable(assets: AssetManager, id: String): Drawable? {
+        if (id !in profileIds) return null
+        val bitmap = StoryArtworkCache.load(assets, "print-media-hd/$id.webp") ?: return null
+        return CenteredArtworkDrawable(Artwork(bitmap, Rect(0, 0, bitmap.width, bitmap.height)))
+    }
     fun drawable(context: Context, id: String): Drawable {
         if (id == "none") return EmptyPaperDrawable()
         val bitmap = assetPath(id)?.let { path -> synchronized(cache) {
@@ -37,7 +44,7 @@ internal object PrintMediumArtwork {
     private class CenteredArtworkDrawable(private val art: Artwork): Drawable() {
         private val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         override fun draw(canvas:Canvas) {
-            val size=minOf(bounds.width(),bounds.height())*48f/72f
+            val size=minOf(bounds.width(),bounds.height())*CONTENT_FRACTION
             val scale=size/maxOf(art.visible.width(),art.visible.height())
             val w=art.visible.width()*scale;val h=art.visible.height()*scale
             val cx=bounds.exactCenterX();val cy=bounds.exactCenterY()

@@ -38,4 +38,17 @@
     <string name="film_story_chamber">Chamber</string>
     <string name="film_story_empty">Empty</string>
     <string name="film_story_as_shot">As shot</string>
+    <string name="print_story_read">Read print medium story</string>
+    <string name="print_story_prev">Previous medium</string>
+    <string name="print_story_next">Next medium</string>
+    <string name="print_story_select">Use this</string>
+    <string name="print_story_none_select">Use none</string>
+    <string name="print_story_none_active">None selected</string>
+    <string name="print_story_missing">Print medium information is unavailable</string>
+    <string name="print_story_material">Medium</string>
+    <string name="print_story_feature">Feature</string>
+    <string name="print_story_paper">Color paper</string>
+    <string name="print_story_paper_bw">B&amp;W paper</string>
+    <string name="print_story_film">Color print film</string>
+    <string name="print_story_film_bw">B&amp;W print film</string>
 </resources>

@@ -44,6 +44,8 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
     val headingView: View get() = sleeve
     private val barcode: View
     private val paper = LinearLayout(context).apply { orientation = VERTICAL }
+    private val facts = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+    private val divider = View(context).apply { setBackgroundColor(0x30302417) }
     private val captions = List(3) { fitted(12, muted) }
     private val values = List(3) { fitted(14, bold = true) }
     private val scroll = ScrollView(context).apply { tag = "film-story-scroll"; overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS }
@@ -91,7 +93,6 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         addView(sleeve)
         addView(paper)
 
-        val facts = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         for (i in captions.indices) {
             if (i != 0) facts.addView(View(context).apply { setBackgroundColor(0x2b302417) },
                 LayoutParams(dp(1), dp(30)))
@@ -105,7 +106,6 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
             facts.addView(cell, LayoutParams(0, -1, 1f))
         }
         paper.addView(facts, LayoutParams(-1, dp(59)).apply { marginStart = dp(8); marginEnd = dp(8) })
-        val divider = View(context).apply { setBackgroundColor(0x30302417) }
         paper.addView(divider, LayoutParams(-1, dp(1)).apply { marginStart = dp(20); marginEnd = dp(20) })
 
         val content = LinearLayout(context).apply {
@@ -172,17 +172,21 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
     fun bind(s: FilmStory, current: Boolean) {
         story = s
         sleeve.bind(s)
-        s.facts(context).forEachIndexed { i, (caption, value) ->
+        val fields = s.facts(context)
+        facts.visibility = if (fields.isEmpty()) GONE else VISIBLE
+        divider.visibility = facts.visibility
+        fields.forEachIndexed { i, (caption, value) ->
             captions[i].setText(caption)
             values[i].text = value
         }
         val action = when {
-            s.isEmptyChamber && current -> R.string.film_story_no_film_active
-            s.isEmptyChamber -> R.string.film_story_no_film_select
+            s.isPrint && s.isNone -> if (current) R.string.print_story_none_active else R.string.print_story_none_select
+            s.isNone -> if (current) R.string.film_story_no_film_active else R.string.film_story_no_film_select
             current -> R.string.film_story_active
+            s.isPrint -> R.string.print_story_select
             else -> R.string.film_story_select
         }
-        info.visibility = if (s.isEmptyChamber) GONE else VISIBLE
+        info.visibility = if (s.isNone) GONE else VISIBLE
         use.text = if (current) "✓  " + context.getString(action) else context.getString(action) + "  →"
         use.background = pill(if (current) 0xffe5dfd4.toInt() else ink)
         use.setTextColor(if (current) muted else cream)

@@ -38,4 +38,17 @@
     <string name="film_story_chamber">フィルム室</string>
     <string name="film_story_empty">空</string>
     <string name="film_story_as_shot">撮影時のまま</string>
+    <string name="print_story_read">プリント素材の物語を読む</string>
+    <string name="print_story_prev">前の素材</string>
+    <string name="print_story_next">次の素材</string>
+    <string name="print_story_select">これを使う</string>
+    <string name="print_story_none_select">素材なしにする</string>
+    <string name="print_story_none_active">素材なし</string>
+    <string name="print_story_missing">このプリント素材の資料はありません</string>
+    <string name="print_story_material">種類</string>
+    <string name="print_story_feature">特徴</string>
+    <string name="print_story_paper">カラー印画紙</string>
+    <string name="print_story_paper_bw">白黒印画紙</string>
+    <string name="print_story_film">カラー正フィルム</string>
+    <string name="print_story_film_bw">白黒正フィルム</string>
 </resources>

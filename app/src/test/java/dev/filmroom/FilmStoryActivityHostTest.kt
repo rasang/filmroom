@@ -18,6 +18,8 @@ import dev.filmroom.model.EditorState
 import dev.filmroom.ui.FilmStockCard
 import dev.filmroom.ui.FilmStory
 import dev.filmroom.ui.PhotoView
+import dev.filmroom.ui.PrintMediumArtwork
+import dev.filmroom.ui.StoryDeck
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
@@ -83,6 +85,52 @@ class FilmStoryActivityHostTest {
             assertEquals("E-6P +2", eph.process)
             assertEquals("D-94A", records.getValue("kodak_trix").process)
             assertEquals("D-96", records.getValue("kodak_double_x_5222").process)
+        }
+    }
+
+    @Test fun printDeckMatchesTheEngineInEveryLanguage() {
+        val app = RuntimeEnvironment.getApplication()
+        val catalog = app.assets.open("engine-data/profile_catalog.json").bufferedReader().use {
+            JSONObject(it.readText()).getJSONArray("profiles")
+        }
+        val media = (0 until catalog.length()).map { catalog.getJSONObject(it) }
+            .filter { it.getString("kind") in listOf("paper", "cine_print") }
+        val ids = media.map { it.getString("id") }.toSet()
+        assertEquals(PrintMediumArtwork.profileIds, ids)
+        val hd = app.assets.list("print-media-hd")!!.toSet()
+        assertEquals(ids.map { "$it.webp" }.toSet(), hd)
+        for (file in hd) {
+            val size = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            app.assets.open("print-media-hd/$file").use { android.graphics.BitmapFactory.decodeStream(it, null, size) }
+            assertTrue(file, minOf(size.outWidth, size.outHeight) > 0)
+            assertEquals(file, 480, maxOf(size.outWidth, size.outHeight))
+        }
+        assertNull(PrintMediumArtwork.detailDrawable(app.assets, "none"))
+        assertNotNull(PrintMediumArtwork.detailDrawable(app.assets, "kodak_2383"))
+        for (language in L10n.supported) {
+            val records = FilmStory.load(app.assets, language, StoryDeck.PRINT)
+            assertEquals(ids + "none", records.keys)
+            assertEquals(records.size, records.values.map { it.body }.distinct().size)
+            assertTrue(records.values.all { it.isPrint && it.title.isNotBlank() && it.body.isNotBlank() })
+            val empty = records.getValue("none")
+            assertEquals("Nº 000 / 010", empty.serial)
+            assertTrue(empty.facts(app).isEmpty() && empty.doc.isEmpty() && empty.url.isEmpty())
+            media.forEachIndexed { i, item ->
+                val entry = records.getValue(item.getString("id"))
+                assertEquals("Nº " + (i + 1).toString().padStart(3, '0') + " / 010", entry.serial)
+                assertEquals(item.getString("name"), entry.name)
+                assertEquals(item.getString("kind"), entry.type)
+                assertTrue(entry.url.startsWith("https://") && entry.doc.isNotBlank())
+                assertEquals(entry.doc, entry.reference(app))
+                assertEquals(3, entry.facts(app).size)
+                assertTrue(entry.facts(app).all { it.second.isNotBlank() })
+                assertEquals(R.string.print_story_material, entry.facts(app).first().first)
+                assertTrue(entry.speed.isEmpty() && entry.code.isEmpty())
+            }
+            assertEquals("RA-4", records.getValue("kodak_portra_endura").process)
+            assertEquals("ECP-2D", records.getValue("kodak_2393").process)
+            assertEquals(R.string.film_story_developer to "D-97", records.getValue("kodak_2302").facts(app)[1])
+            assertEquals("B&W", records.getValue("ilford_multigrade_iv_rc").process)
         }
     }
 
@@ -205,14 +253,17 @@ class FilmStoryActivityHostTest {
                 assertNull(find(modal))
                 assertSame(picker, find("film-stock-expanded"))
                 assertEquals(prior, state.value.parameters)
-                assertTrue(get(prior.filmStock).isSelected)
+                assertTrue(get(if (find("strip:papers") != null) prior.paperStock else prior.filmStock).isSelected)
                 assertEquals(View.VISIBLE, to.visibility)
                 assertArrayEquals(pos, IntArray(2).also { to.getLocationInWindow(it) })
             }
             fun confirmAndCheckLanding(id: String) {
+                val prior = state.value.parameters
+                val print = find("strip:papers") != null
                 get("film-story-apply").performClick()
                 layout(); advance(80); layout()
-                assertEquals(id, state.value.parameters.filmStock)
+                if (print) assertEquals(prior.selectPaper(id), state.value.parameters)
+                else assertEquals(id, state.value.parameters.filmStock)
                 assertNull(find("film-stock-expanded"))
                 assertNotNull(find(modal))
                 val target = get(id) as FilmStockCard
@@ -352,6 +403,49 @@ class FilmStoryActivityHostTest {
             repeat(3) { swipe(-130f) }
             confirmAndCheckLanding("kodak_portra_160")
             assertFalse(get("kodak_ektar_100").isSelected)
+
+            // Stay in the same activity: the two "none" pages must never share a lookup or action.
+            get("print").performClick()
+            await { find("strip:papers") != null }
+            // The previously chosen film determines the default paper. Set a known starting point.
+            get("kodak_portra_endura").performClick()
+            await { state.value.parameters.paperStock == "kodak_portra_endura" && state.value.canExport }
+            layout(); advance(450); layout()
+            val selected = get(state.value.parameters.paperStock) as FilmStockCard
+            val prints = FilmStory.load(a.assets, "zh", StoryDeck.PRINT)
+            fun read(tile: FilmStockCard) {
+                assertTrue(tile.performLongClick())
+                await { find(modal) != null }
+                layout(); advance(850); layout()
+                assertEquals(prints.getValue(tile.stockId).name, get(modal).accessibilityPaneTitle)
+            }
+            read(selected)
+            capture("print")
+            get("film-story-info").performClick()
+            layout()
+            assertEquals(prints.getValue(selected.stockId).doc, (get("film-story-text") as TextView).text)
+            assertEquals(View.VISIBLE, get("film-story-link").visibility)
+            repeat(3) { swipe(-130f) }
+            val destination = get("kodak_2302") as FilmStockCard
+            assertEquals(prints.getValue(destination.stockId).name, get(modal).accessibilityPaneTitle)
+            checkBrowseReturn(selected, destination, byBack = true)
+            assertEquals(1, rootBacks)
+            read(destination)
+            swipe(-130f)
+            assertEquals("Ilford Multigrade IV RC", get(modal).accessibilityPaneTitle)
+            confirmAndCheckLanding("ilford_multigrade_iv_rc")
+            read(get("ilford_multigrade_iv_rc") as FilmStockCard)
+            swipe(-130f)
+            assertEquals("Filmroom No Print", get(modal).accessibilityPaneTitle)
+            capture("print-none")
+            confirmAndCheckLanding("none")
+            read(get("none") as FilmStockCard)
+            assertEquals(View.GONE, get("film-story-info").visibility)
+            swipe(-130f)
+            checkBrowseReturn(get("none") as FilmStockCard, get("fujifilm_crystal_archive_typeii") as FilmStockCard,
+                byBack = false)
+            assertEquals("none", state.value.parameters.paperStock)
+            assertEquals("kodak_portra_160", state.value.parameters.filmStock)
             vm.cancel()
         }
     }

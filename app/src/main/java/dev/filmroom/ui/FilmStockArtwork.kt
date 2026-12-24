@@ -2,11 +2,8 @@ package dev.filmroom.ui
 
 import android.content.Context
 import android.content.res.AssetManager
-import android.util.LruCache
-import java.io.IOException
 import android.graphics.*
 import android.graphics.BitmapFactory
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import dev.filmroom.R
 
@@ -146,23 +143,10 @@ object FilmStockArtwork {
     private fun physicalStock(id: String) = expansionPhysicalStockByProfile[id] ?: physicalStockByProfile[id]
     fun assetPath(profileId: String): String? = physicalStock(profileId)?.let { "film-rolls/$it.webp" }
 
-    // Three visible/preloaded cards and a short return path. Keep these out of the picker cache.
-    private val details = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
-    }
-
     /** Worker thread only. The offline detail renders are already trimmed to the artwork. */
     internal fun detailDrawable(assets: AssetManager, profileId: String): Drawable? {
         val key = physicalStock(profileId) ?: return null
-        val bitmap = details.get(key) ?: try {
-            assets.open("film-rolls-hd/$key.webp").use { BitmapFactory.decodeStream(it) }
-                ?.also { details.put(key, it) } ?: return null
-        } catch (_: IOException) {
-            return null
-        } catch (_: OutOfMemoryError) {
-            details.evictAll()
-            return null
-        }
+        val bitmap = StoryArtworkCache.load(assets, "film-rolls-hd/$key.webp") ?: return null
         return CenteredFilmDrawable(Artwork(bitmap, Rect(0, 0, bitmap.width, bitmap.height)))
     }
 

@@ -38,4 +38,17 @@
     <string name="film_story_chamber">필름실</string>
     <string name="film_story_empty">비어 있음</string>
     <string name="film_story_as_shot">촬영 시 설정</string>
+    <string name="print_story_read">인화 재료 이야기 읽기</string>
+    <string name="print_story_prev">이전 재료</string>
+    <string name="print_story_next">다음 재료</string>
+    <string name="print_story_select">이 재료 사용</string>
+    <string name="print_story_none_select">선택 안 함</string>
+    <string name="print_story_none_active">선택 없음</string>
+    <string name="print_story_missing">이 인화 재료에 대한 정보가 없습니다</string>
+    <string name="print_story_material">종류</string>
+    <string name="print_story_feature">특징</string>
+    <string name="print_story_paper">컬러 인화지</string>
+    <string name="print_story_paper_bw">흑백 인화지</string>
+    <string name="print_story_film">컬러 상영 필름</string>
+    <string name="print_story_film_bw">흑백 상영 필름</string>
 </resources>

@@ -38,4 +38,17 @@
     <string name="film_story_chamber">片仓</string>
     <string name="film_story_empty">留空</string>
     <string name="film_story_as_shot">随原片</string>
+    <string name="print_story_read">翻看印相材料的故事</string>
+    <string name="print_story_prev">上一款材料</string>
+    <string name="print_story_next">下一款材料</string>
+    <string name="print_story_select">选用这款</string>
+    <string name="print_story_none_select">不选材料</string>
+    <string name="print_story_none_active">未选材料</string>
+    <string name="print_story_missing">暂无这款印相材料的资料</string>
+    <string name="print_story_material">介质</string>
+    <string name="print_story_feature">特点</string>
+    <string name="print_story_paper">彩色相纸</string>
+    <string name="print_story_paper_bw">黑白相纸</string>
+    <string name="print_story_film">彩色拷贝片</string>
+    <string name="print_story_film_bw">黑白拷贝片</string>
 </resources>

@@ -4,6 +4,7 @@ import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.FilmStockCard
 import dev.filmroom.ui.FilmStory
 import dev.filmroom.ui.FilmStoryOverlay
+import dev.filmroom.ui.StoryDeck
 import dev.filmroom.border.Format135
 import dev.filmroom.border.MediumFormat
 import dev.filmroom.effects.*
@@ -145,10 +146,12 @@ class MainActivity:ComponentActivity() {
     private var filmPicker:dev.filmroom.ui.FilmPickerOverlay?=null
     private var filmStory: FilmStoryOverlay? = null
     private var storyRequest: Job? = null
-    private val filmStories by lazy {
+    private val filmStories by stories(StoryDeck.FILM)
+    private val printStories by stories(StoryDeck.PRINT)
+    private fun stories(deck: StoryDeck) = lazy {
         lifecycleScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
-                FilmStory.load(assets, dev.filmroom.i18n.L10n.language(this@MainActivity))
+                FilmStory.load(assets, dev.filmroom.i18n.L10n.language(this@MainActivity), deck)
             } catch (_: java.io.IOException) {
                 emptyMap()
             } catch (_: org.json.JSONException) {
@@ -1632,18 +1635,28 @@ class MainActivity:ComponentActivity() {
         filmStory?.dismiss(animated = false)
     }
 
-    private fun showFilmStory(card: FilmStockCard): Boolean {
+    private fun FilmStockCard.enableStory(deck: StoryDeck) {
+        setOnLongClickListener { showFilmStory(this, deck) }
+        androidx.core.view.ViewCompat.replaceAccessibilityAction(
+            this, androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK,
+            getString(if (deck == StoryDeck.PRINT) R.string.print_story_read else R.string.film_story_read)
+        ) { v, _ -> v.performLongClick() }
+    }
+
+    private fun showFilmStory(card: FilmStockCard, deck: StoryDeck): Boolean {
+        val print = deck == StoryDeck.PRINT
         val picker = filmPicker
-        fun allowed() = filmStory == null && canOpenFilmPicker() && card.isAttachedToWindow &&
+        fun allowed() = filmStory == null && canOpenFilmPicker() && card.isEnabled && card.isAttachedToWindow &&
             card.width > 0 && card.height > 0 && card.isShown && picker === filmPicker &&
-            (picker == null || picker.isExpanded && picker.expansionProgress == 1f)
+            (picker == null || !print && picker.isExpanded && picker.expansionProgress == 1f)
         if (!allowed()) return false
         storyRequest?.cancel()
         storyRequest = lifecycleScope.launch {
-            val catalog = filmStories.await()
+            val catalog = (if (print) printStories else filmStories).await()
             if (!allowed()) return@launch
             if (card.stockId !in catalog) {
-                Toast.makeText(this@MainActivity, R.string.film_story_missing, Toast.LENGTH_SHORT).show()
+                val message = if (print) R.string.print_story_missing else R.string.film_story_missing
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
                 return@launch
             }
             // Finish the held touch in its original ScrollView. A continuing finger must not
@@ -1657,7 +1670,8 @@ class MainActivity:ComponentActivity() {
                 else {
                     if (picker == null) pick.performClick()
                     else picker.pick(pick.stockId, pick, animated = false)
-                    model.state.value.parameters.filmStock == pick.stockId
+                    val params = model.state.value.parameters
+                    (if (print) params.paperStock else params.filmStock) == pick.stockId
                 }
             }) { filmStory = null }
             filmStory = overlay
@@ -1715,11 +1729,7 @@ class MainActivity:ComponentActivity() {
                             val picker=filmPicker
                             if(picker==null)selectFilmStock(film,this) else picker.pick(film.id,this)
                         }
-                        setOnLongClickListener { showFilmStory(this) }
-                        androidx.core.view.ViewCompat.replaceAccessibilityAction(
-                            this, androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK,
-                            getString(R.string.film_story_read)
-                        ) { v, _ -> v.performLongClick() }
+                        enableStory(StoryDeck.FILM)
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
                         setPadding(dp(8),dp(4),dp(8),dp(4))
@@ -1746,6 +1756,7 @@ class MainActivity:ComponentActivity() {
             drawSelector()
     }
     private fun paperChoices(p:EditorState,s:EditorUiState,target:LinearLayout){
+        if (s.editable) printStories.start()
         val textPaint=android.text.TextPaint().apply{textSize=12f*resources.displayMetrics.scaledDensity}
         val longestLine=catalog.filter{it.kind=="paper"||it.kind=="cine_print"}
             .flatMap{dev.filmroom.ui.PrintMediumLabels.cardLabel(it.id,it.name,it.kind).lines()}
@@ -1765,14 +1776,17 @@ class MainActivity:ComponentActivity() {
             val medium=catalog.firstOrNull{it.id==id}
             val label=if(medium==null)name else dev.filmroom.ui.PrintMediumLabels.label(id,name,medium.kind)
             val cardLabel=if(medium==null)name else dev.filmroom.ui.PrintMediumLabels.cardLabel(id,name,medium.kind)
-            val stock=button(cardLabel){
-                val current=model.state.value
-                if(current.editable && (current.parameters.outputRoute=="print" || !current.parameters.hasFilm || !current.parameters.hasPaper) && current.parameters.paperStock!=id){
-                    haptic()
-                    finishCompositionForParameterEdit()
-                    model.parameters(model.state.value.parameters.selectPaper(id))
+            val stock=FilmStockCard(this,id).apply{
+                text=cardLabel;isAllCaps=false;ellipsize=null;minWidth=dp(48);minHeight=dp(48)
+                enableStory(StoryDeck.PRINT)
+                setOnClickListener {
+                    val current=model.state.value
+                    if(current.editable && (current.parameters.outputRoute=="print" || !current.parameters.hasFilm || !current.parameters.hasPaper) && current.parameters.paperStock!=id){
+                        haptic()
+                        finishCompositionForParameterEdit()
+                        model.parameters(model.state.value.parameters.selectPaper(id))
+                    }
                 }
-            }.apply{
                 tag=id;isSelected=chosen;textSize=12f;minimumWidth=dp(48);minimumHeight=dp(48)
                 gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL;minLines=labelLines
                 setPadding(dp(8),dp(6),dp(8),dp(8))

@@ -28,7 +28,8 @@ internal class FilmStorySleeve(context: Context) : View(context) {
         story = s
         contentDescription = s.name + ", " + s.kind
         isAccessibilityHeading = true
-        roll = FilmStockArtwork.drawable(context, s.id)
+        roll = if (s.isPrint) PrintMediumArtwork.drawable(context, s.id)
+            else FilmStockArtwork.drawable(context, s.id)
         colors = inks(s.ink)
         if (isAttachedToWindow) loadDetail(s)
         invalidate()
@@ -46,11 +47,12 @@ internal class FilmStorySleeve(context: Context) : View(context) {
     }
 
     private fun loadDetail(s: FilmStory) {
-        if (s.isEmptyChamber) return // The dashed outline is vector artwork at every size.
+        if (s.isNone) return // Both empty slots have vector artwork.
         val assets = context.assets
         load = CoroutineScope(Dispatchers.Main.immediate).launch {
             val hd = withContext(Dispatchers.IO) {
-                FilmStockArtwork.detailDrawable(assets, s.id)
+                if (s.isPrint) PrintMediumArtwork.detailDrawable(assets, s.id)
+                else FilmStockArtwork.detailDrawable(assets, s.id)
             } ?: return@launch
             if (story === s && isAttachedToWindow) {
                 roll = hd
@@ -126,13 +128,23 @@ internal class FilmStorySleeve(context: Context) : View(context) {
         canvas.restore()
 
         val cx = if (portrait) w * .55f else w * .759f
-        val cy = if (portrait) h * .685f else if (s.isEmptyChamber) h * .492f else h * .515f
-        val half = (if (portrait) min(w * .465f, h * .289f) else min(w * .224f, h * .37f))
-        // The dashed outline needs clear paper under it, unlike a solid cartridge.
-        val edge = (half * (if (s.isEmptyChamber) .84f else 1f) / .75f).roundToInt()
+        val cy: Float
+        val edge: Int
+        if (s.isPrint) {
+            // Allow for the corners of a tilted carton between the header and stripe.
+            val top = if (portrait) 60f else 10.55f
+            val room = (bandY - 1.85f - top).coerceAtLeast(0f) * unit
+            cy = top * unit + room / 2
+            val half = min(w * (if (portrait) .41f else .21f), room * .445f)
+            edge = (half / PrintMediumArtwork.CONTENT_FRACTION).roundToInt()
+        } else {
+            cy = if (portrait) h * .685f else if (s.isNone) h * .492f else h * .515f
+            val half = if (portrait) min(w * .465f, h * .289f) else min(w * .224f, h * .37f)
+            edge = (half * (if (s.isNone) .84f else 1f) / .75f).roundToInt()
+        }
         canvas.save()
         canvas.translate(cx, cy)
-        canvas.rotate(8f)
+        canvas.rotate(if (s.isPrint) 5f else 8f)
         roll?.let {
             it.setBounds(-edge, -edge, edge, edge)
             it.draw(canvas)
@@ -146,6 +158,11 @@ internal class FilmStorySleeve(context: Context) : View(context) {
         fun silver(accent: Int) = set(0xdfdfd8, 0x1a1a19, accent, 0x161615, accent, 0xffffff)
         return when (key) {
             "original" -> set(0x252d33, 0xf4f3ee, 0xced7dc, 0x9dbbd1, 0xc2d4df, 0x23333f)
+            "blank" -> set(0x323832, 0xf8f6ee, 0xe2e3ce, 0xbec8ad, 0xdde1cc, 0x343d31)
+            "pearl" -> set(0x262731, 0xf8f4eb, 0xe7acbf, 0xe7acbf, 0xe7acbf, 0x332131)
+            "portra" -> set(0x352431, 0xfff3e2, 0xffc65e, 0xe5a199, 0xe5a199, 0x302029)
+            "supra" -> set(0x153744, 0xfff6e7, 0xfbc348, 0x9bd5d0, 0x9bd5d0, 0x173539)
+            "edge" -> set(0x593721, 0xfff4df, 0xffc158, 0xffc158, 0xffdc9d, 0x44230f)
             "night" -> set(0x191b22, 0xfff5dd, 0xff583b, 0xfa4a31, 0xcd2e22, 0xfff4e6)
             "silver" -> silver(0xad2926)
             "grey" -> silver(0x186349)

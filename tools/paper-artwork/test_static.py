@@ -1,5 +1,5 @@
 """Lightweight pre-render contract checks. Does not replace Android UI tests."""
-import json,re,xml.etree.ElementTree as ET
+import json,xml.etree.ElementTree as ET
 from pathlib import Path
 R=Path(__file__).resolve().parents[2]
 cat=json.loads((R/'app/src/main/assets/engine-data/profile_catalog.json').read_text())['profiles']
@@ -10,6 +10,9 @@ assert len({x['id'] for x in models})==len(models)
 from PIL import Image
 for x in models:
  im=Image.open(R/'app/src/main/assets/print-media'/f"{x['id']}.webp");assert im.size==(240,240) and im.mode=='RGBA'
+ with Image.open(R/'app/src/main/assets/print-media-hd'/f"{x['id']}.webp") as detail:
+  assert max(detail.size)==480 and detail.mode=='RGBA'
+  detail.load()
 for x in models:assert (R/'tools/paper-artwork/labels'/f"{x['id']}.png").exists()
 source=(R/'app/src/main/java/dev/filmroom/ui/PrintMediumArtwork.kt').read_text()
 for id in expected:assert '"'+id+'"' in source
@@ -19,7 +22,22 @@ assert 'AlertDialog' not in paper and 'retainStrip' in paper
 assert 'current.parameters.paperStock!=id' in paper
 assert 'current.parameters.outputRoute=="print"' in paper
 assert 'PrintMediumLabels.label' in paper
+stories=R/'app/src/main/assets/print-stories'
+records=json.loads((stories/'catalog.json').read_text())
+assert set(records)==expected
+for profile in cat:
+ if profile['id'] not in records: continue
+ record=records[profile['id']]
+ assert record['type']==profile['kind']
+ assert record['brand']+' '+record['model']==profile['name']
+ assert record['url'].startswith('https://') and record['doc']
+for locale in ['en','zh','ja','ko']:
+ entries=json.loads((stories/f'{locale}.json').read_text())
+ assert set(entries)==expected|{'none'}
+ for key,fields in entries.items():
+  assert len(fields)==(2 if key=='none' else 3) and all(s.strip() for s in fields)
 for language in ['values','values-en','values-zh','values-ja','values-ko']:
- strings={e.attrib['name'] for e in ET.parse(R/f'app/src/main/res/{language}/paper_carousel.xml').getroot()}
- assert strings=={'paper_none','film_none'}
-print('PASS: 10 profile identities, labels, nonmodal selection contract, 5 language resource files; Android not run')
+ res=R/f'app/src/main/res/{language}'
+ for path,key in [('paper_carousel.xml','paper_none'),('strings.xml','film_none')]:
+  assert ET.parse(res/path).find(f"./string[@name='{key}']") is not None
+print('PASS: 10 print media, picker and detail artwork, four story locales and both empty slots')

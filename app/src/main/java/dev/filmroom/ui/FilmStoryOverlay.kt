@@ -63,6 +63,7 @@ internal class FilmStoryOverlay(
         }
     }
     private var index = pages.indexOfFirst { it.first === source }
+    private val printDeck = pages[index].second.isPrint
     private val motion = FilmStoryMotion(density)
     private val cards = List(if (pages.size > 1) 3 else 1) {
         FilmStoryCard(context) { choose(pages[index].first) }
@@ -99,13 +100,15 @@ internal class FilmStoryOverlay(
         addView(fallback, LayoutParams(-1, -1))
         addView(dim, LayoutParams(-1, -1))
         addView(front)
+        val previous = if (printDeck) R.string.print_story_prev else R.string.film_story_prev
+        val next = if (printDeck) R.string.print_story_next else R.string.film_story_next
         for (item in cards) {
             item.visibility = INVISIBLE
             if (pages.size > 1) {
-                ViewCompat.addAccessibilityAction(item.headingView, context.getString(R.string.film_story_prev)) { _, _ ->
+                ViewCompat.addAccessibilityAction(item.headingView, context.getString(previous)) { _, _ ->
                     page(-1); true
                 }
-                ViewCompat.addAccessibilityAction(item.headingView, context.getString(R.string.film_story_next)) { _, _ ->
+                ViewCompat.addAccessibilityAction(item.headingView, context.getString(next)) { _, _ ->
                     page(1); true
                 }
             }
@@ -376,14 +379,18 @@ internal class FilmStoryOverlay(
 
     private fun resolveLanding(): Boolean {
         val id = applyingId ?: return false
-        val strip = editor.findViewWithTag<FilmPickerDragLayout>("film-selector")?.compactSource ?: return false
-        val tile = strip.cards[id] as? FilmStockCard ?: return false
+        // Selection may have rebuilt the controls. Scope the lookup because both decks have "none".
+        val tile = if (printDeck) {
+            editor.findViewWithTag<HorizontalScrollView>("strip:papers")?.findViewWithTag<View>(id)
+        } else {
+            editor.findViewWithTag<FilmPickerDragLayout>("film-selector")?.compactSource?.cards?.get(id)
+        } as? FilmStockCard ?: return false
         if (!tile.isAttachedToWindow || tile.width <= 0 || tile.height <= 0) return false
         if (landing !== tile) {
-            // Selecting the current roll after browsing need not rebuild the strip.
-            val scroller = strip.carousel
+            val row = tile.parent as? View ?: return false
+            val scroller = row.parent as? HorizontalScrollView ?: return false
             if (tile.left < scroller.scrollX || tile.right > scroller.scrollX + scroller.width) {
-                scroller.scrollTo(FilmPickerMotion.compactSelectionScroll(scroller.width, strip.strip.width,
+                scroller.scrollTo(FilmPickerMotion.compactSelectionScroll(scroller.width, row.width,
                     tile.left, tile.width), 0)
             }
             useLanding(tile)
