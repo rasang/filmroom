@@ -61,10 +61,10 @@ class FilmStoryMotionHostTest {
             a.setContentView(host)
             val ids = listOf("kodak_portra_400", "cinestill_800t", "ilford_hp5_plus_400", "fujifilm_c200")
             val tiles = ids.map { FilmStockCard(a, it).also { v -> deck.addView(v, 87, 134) } }
-            fun layout() {
-                host.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
-                host.layout(0, 0, 360, 800)
+            fun layout(width: Int = 360, height: Int = 800) {
+                host.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                host.layout(0, 0, width, height)
             }
             fun advance(ms: Long) {
                 var remaining = ms
@@ -92,8 +92,12 @@ class FilmStoryMotionHostTest {
             val second = cards().single { title(it) == stories.getValue(ids[1]).title }
             val last = cards().single { title(it) == stories.getValue(ids.last()).title }
             assertEquals(3, cards().size)
-            assertEquals(first.width, second.width)
-            assertTrue(second.height > 0)
+            layout(800, 360)
+            assertTrue(cards().all { it.width == 485 && it.height == 323 })
+            layout()
+            assertTrue(cards().all { it.width == 312 && it.height == 489 })
+            assertEquals(24, first.left)
+            assertEquals(24, 360 - first.right)
             touch(MotionEvent.ACTION_DOWN, 180f)
             touch(MotionEvent.ACTION_MOVE, 149f)
             assertEquals(View.VISIBLE, second.visibility)

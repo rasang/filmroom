@@ -16,6 +16,8 @@ import dev.filmroom.R
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private const val STORY_CARD_SCALE = .95f
+
 /** A modal sibling of the editor and expanded picker. Neither the deck nor its scroll position moves. */
 internal class FilmStoryOverlay(
     private val source: FilmStockCard,
@@ -135,15 +137,18 @@ internal class FilmStoryOverlay(
         val availableW = (measuredWidth - editor.paddingLeft - editor.paddingRight).coerceAtLeast(1)
         val availableH = (measuredHeight - editor.paddingTop - editor.paddingBottom).coerceAtLeast(1)
         val wide = availableH < dp(560) && availableW >= dp(500) && availableW > availableH
-        val cardW: Int
-        val cardH: Int
+        val fittedW: Int
+        val fittedH: Int
         if (wide) {
-            cardW = minOf(dp(620), availableW - dp(32), ((availableH - dp(20)) * 1.5f).toInt()).coerceAtLeast(1)
-            cardH = (cardW / 1.5f).roundToInt()
+            fittedW = minOf(dp(620), availableW - dp(32), ((availableH - dp(20)) * 1.5f).toInt()).coerceAtLeast(1)
+            fittedH = (fittedW / 1.5f).roundToInt()
         } else {
-            cardW = minOf(dp(390), (availableW * .91f).roundToInt()).coerceAtLeast(1)
-            cardH = minOf((cardW * 1.57f).roundToInt(), availableH - dp(48)).coerceAtLeast(1)
+            fittedW = minOf(dp(390), (availableW * .91f).roundToInt()).coerceAtLeast(1)
+            fittedH = minOf((fittedW * 1.57f).roundToInt(), availableH - dp(48)).coerceAtLeast(1)
         }
+        // Measure the smaller card so captions, controls and swipe hit areas match the visible edges.
+        val cardW = (fittedW * STORY_CARD_SCALE).roundToInt().coerceAtLeast(1)
+        val cardH = (fittedH * STORY_CARD_SCALE).roundToInt().coerceAtLeast(1)
         val x = editor.paddingLeft + (availableW - cardW) / 2
         val y = editor.paddingTop + (availableH - cardH) / 2
         bounds.set(x, y, x + cardW, y + cardH)
