@@ -1232,11 +1232,25 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
   let small_pixels=prepass_bytes/192;
   let retained=small_pixels*36+std::mem::size_of::<spektrafilm_core::pipeline::DiffusionScatteredFields>()as u64;
   let after=tile_plan(w,h,halo,budget,128*1024*1024,retained).unwrap();
-  // Prior released GPU.2 used max-core-area geometry301x301 (588tiles).
-  // Current cost planner may already choose a better shape at the same peak.
-  assert!(tile_count(w,h,before)<=588);
+  // 301x301 (588 tiles) fit the old 256 B/px estimate. At 272 B/px that
+  // geometry exceeds 415 MiB before the prepass workspace is released.
+  // For this fixture verify optimality independently of the planner: try
+  // every column count with the most rows possible using one fewer tile.
+  let check_minimum = |plan: TilePlan, fields: u64| {
+      let limit = u64::from(budget) * 1024 * 1024;
+      assert!(plan.estimated_bytes <= limit);
+      let tiles = tile_count(w,h,plan);
+      for cols in 1..tiles {
+          let rows = (tiles - 1) / cols;
+          let ew = (w.div_ceil(cols) + 2 * halo).min(w);
+          let eh = (h.div_ceil(rows) + 2 * halo).min(h);
+          let bytes = FIXED_BYTES + fields + u64::from(ew) * u64::from(eh) * BAND_BYTES_PER_PIXEL;
+          assert!(bytes > limit, "{cols}x{rows} also fits with {fields} B retained");
+      }
+  };
+  check_minimum(before,prepass_bytes);
+  check_minimum(after,retained);
   assert!(after.width>before.width&&after.rows>before.rows);
-  assert!(after.estimated_bytes<=budget as u64*1024*1024);
   assert_eq!(after.expanded_width,after.width+2*halo);
   assert_eq!(after.expanded_rows,after.rows+2*halo);
   assert!(w.div_ceil(after.width)*h.div_ceil(after.rows)<588);
