@@ -643,11 +643,30 @@ internal class FilmPickerOverlay(
         updateTopVisibility()
     }
 
-    private fun updateTopVisibility(){
-        val range=(deck.height-grid.height).coerceAtLeast(0)
-        val threshold=minOf(pitch*2,maxOf(pitch/2,range*2/3))
-        val next=if(isExpanded&&fraction>=1f&&grid.scrollY>0&&grid.scrollY>=threshold)VISIBLE else GONE
-        if(top.visibility!=next)top.visibility=next
+    private fun showsTopAt(y: Int): Boolean {
+        val range = (deck.height - grid.height).coerceAtLeast(0)
+        val threshold = minOf(pitch * 2, maxOf(pitch / 2, range * 2 / 3))
+        return isExpanded && fraction >= 1f && y > 0 && y >= threshold
+    }
+
+    private fun updateTopVisibility() {
+        val next = if (showsTopAt(grid.scrollY)) VISIBLE else GONE
+        if (top.visibility != next) top.visibility = next
+    }
+
+    /** Return into the real grid without selecting a stock, regrouping or folding it. */
+    fun revealStoryCard(tile: FilmStockCard) {
+        if (tile.parent !== deck || grid.height <= 0) return
+        val viewport = (grid.height - editor.paddingBottom).coerceAtLeast(1)
+        var y = maxOf(grid.scrollY, tile.bottom - viewport).coerceAtMost(tile.top)
+        // The floating button may appear as a result of the new scroll position.
+        val button = top.layoutParams as LayoutParams
+        val buttonLeft = width - button.marginEnd - button.width
+        if (tile.right > buttonLeft && showsTopAt(y)) {
+            val clearHeight = viewport - button.height - button.bottomMargin - gap
+            y = maxOf(y, tile.bottom - clearHeight).coerceAtMost(tile.top)
+        }
+        grid.scrollTo(0, y)
     }
 
     private fun render(p:Float){fraction=clamp(p);mount();updatePlacement()}

@@ -10,6 +10,7 @@ import android.view.*
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import androidx.core.view.ViewCompat
 import dev.filmroom.R
@@ -18,7 +19,7 @@ import kotlin.math.roundToInt
 
 private const val STORY_CARD_SCALE = .92f
 
-/** Browsing never changes the deck. Only an explicit choice can move the destination into view. */
+/** Browsing can reveal another tile, but only an explicit choice changes the selected stock. */
 internal class FilmStoryOverlay(
     private val source: FilmStockCard,
     private val underneath: View,
@@ -30,9 +31,9 @@ internal class FilmStoryOverlay(
     private val density = resources.displayMetrics.density
     private fun dp(n: Int) = (density * n).roundToInt()
     private val originalVisibility = source.visibility
-    private var landingId: String? = null
+    private var applyingId: String? = null
     private var landing: FilmStockCard? = null
-    val isApplying get() = landingId != null
+    val isApplying get() = applyingId != null
     private val priorAccess = underneath.importantForAccessibility
     private var editorAccess: Int? = null
     private val returnFocus = underneath.findFocus()
@@ -208,7 +209,7 @@ internal class FilmStoryOverlay(
 
     private fun frame(p: Float) {
         progress = p
-        if (isApplying && landing?.isAttachedToWindow != true && !resolveLanding()) {
+        if ((isApplying || landing != null) && landing?.isAttachedToWindow != true && !resolveLanding()) {
             detach()
             return
         }
@@ -220,7 +221,9 @@ internal class FilmStoryOverlay(
         if (landing == null) motion.sample(p, bounds, dx, dy, tile.width, tile.height)
         else {
             motion.land(p, bounds, dx, dy, tile.width, tile.height)
-            // Hand the last pixels to the real strip before removing the overlay.
+            // A grid thumbnail can finish loading during the flip.
+            if (underneath is FilmPickerOverlay && !isApplying && !motion.back) front.invalidate()
+            // Hand the last pixels to the real button before removing the overlay.
             tile.visibility = if (motion.atTile) VISIBLE else INVISIBLE
         }
         card.visibility = if (motion.back) VISIBLE else INVISIBLE
@@ -356,7 +359,7 @@ internal class FilmStoryOverlay(
         // Resolve the final compact layout under full blur. In grid mode the picker
         // hands its real views back now, so it cannot start a second flight later.
         closing = true
-        landingId = tile.stockId
+        applyingId = tile.stockId
         source.visibility = originalVisibility
         front.setImageDrawable(null)
         if (underneath !== editor) blur.freeze(dp(23).toFloat())
@@ -372,7 +375,7 @@ internal class FilmStoryOverlay(
     }
 
     private fun resolveLanding(): Boolean {
-        val id = landingId ?: return false
+        val id = applyingId ?: return false
         val strip = editor.findViewWithTag<FilmPickerDragLayout>("film-selector")?.compactSource ?: return false
         val tile = strip.cards[id] as? FilmStockCard ?: return false
         if (!tile.isAttachedToWindow || tile.width <= 0 || tile.height <= 0) return false
@@ -383,14 +386,40 @@ internal class FilmStoryOverlay(
                 scroller.scrollTo(FilmPickerMotion.compactSelectionScroll(scroller.width, strip.strip.width,
                     tile.left, tile.width), 0)
             }
-            landing?.visibility = VISIBLE
-            landing = tile
-            front.invalidate()
-            tile.isPressed = false
-            tile.visibility = INVISIBLE
-            tile.jumpDrawablesToCurrentState()
+            useLanding(tile)
         }
         return true
+    }
+
+    private fun useLanding(tile: FilmStockCard) {
+        landing?.visibility = VISIBLE
+        landing = tile
+        front.setImageDrawable(null)
+        front.invalidate()
+        tile.isPressed = false
+        tile.visibility = INVISIBLE
+        tile.jumpDrawablesToCurrentState()
+    }
+
+    // Back and scrim taps keep both the selection and the current picker mode.
+    // Read the settled page, including when Back arrived halfway through a swipe.
+    private fun returnToPage(tile: FilmStockCard) {
+        if (!tile.isAttachedToWindow || tile.width <= 0 || tile.height <= 0) {
+            detach()
+            return
+        }
+        source.visibility = originalVisibility
+        if (underneath is FilmPickerOverlay) {
+            underneath.revealStoryCard(tile)
+        } else {
+            val scroller = tile.parent?.parent as? HorizontalScrollView
+            if (scroller != null) {
+                val x = maxOf(scroller.scrollX, tile.right - scroller.width).coerceAtMost(tile.left)
+                scroller.scrollTo(x, 0)
+            }
+        }
+        useLanding(tile)
+        animateValue(progress, 0f, FilmStoryMotion.PICK_MS, ::frame, ::detach)
     }
 
     private fun detach() {
@@ -411,8 +440,13 @@ internal class FilmStoryOverlay(
             return
         }
         closing = true
-        if (animated && progress > 0f) animateValue(progress, 0f, (FilmStoryMotion.CLOSE_MS * progress).toLong(), ::frame, ::detach)
-        else detach()
+        if (!animated || progress <= 0f) {
+            detach()
+            return
+        }
+        val current = pages[index].first
+        if (current !== source) returnToPage(current)
+        else animateValue(progress, 0f, (FilmStoryMotion.CLOSE_MS * progress).toLong(), ::frame, ::detach)
     }
 
     override fun onDetachedFromWindow() {

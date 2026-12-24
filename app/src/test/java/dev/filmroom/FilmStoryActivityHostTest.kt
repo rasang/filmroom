@@ -187,6 +187,28 @@ class FilmStoryActivityHostTest {
                 touch(MotionEvent.ACTION_UP, 180f + dx, 320f, time)
                 advance(settleMs); layout()
             }
+            fun checkBrowseReturn(from: FilmStockCard, to: FilmStockCard, byBack: Boolean) {
+                val prior = state.value.parameters
+                val picker = find("film-stock-expanded")
+                val viewport = to.parent.parent as View
+                if (byBack) a.onBackPressedDispatcher.onBackPressed()
+                else get("film-story-backdrop").performClick()
+                advance(80); layout()
+                assertNotNull(find(modal))
+                assertEquals(View.VISIBLE, from.visibility)
+                assertEquals("The flight must own the browsed tile", View.INVISIBLE, to.visibility)
+                val pos = IntArray(2).also { to.getLocationInWindow(it) }
+                val origin = IntArray(2).also { viewport.getLocationInWindow(it) }
+                assertTrue(pos[0] >= origin[0] && pos[0] + to.width <= origin[0] + viewport.width)
+                assertTrue(pos[1] >= origin[1] && pos[1] + to.height <= origin[1] + viewport.height)
+                advance(550); layout()
+                assertNull(find(modal))
+                assertSame(picker, find("film-stock-expanded"))
+                assertEquals(prior, state.value.parameters)
+                assertTrue(get(prior.filmStock).isSelected)
+                assertEquals(View.VISIBLE, to.visibility)
+                assertArrayEquals(pos, IntArray(2).also { to.getLocationInWindow(it) })
+            }
             fun confirmAndCheckLanding(id: String) {
                 get("film-story-apply").performClick()
                 layout(); advance(80); layout()
@@ -277,6 +299,18 @@ class FilmStoryActivityHostTest {
             assertEquals(scroll, grid.scrollY)
             assertEquals(1, rootBacks)
             assertEquals(original, state.value.parameters)
+            // Wrap from the first card to a different row outside the viewport.
+            grid.scrollTo(0, 0)
+            val first = get("none") as FilmStockCard
+            val last = (0 until deck.childCount).mapNotNull { deck.getChildAt(it) as? FilmStockCard }.last()
+            assertTrue(first.performLongClick())
+            await { find(modal) != null }
+            layout(); advance(850); layout()
+            swipe(130f)
+            checkBrowseReturn(first, last, byBack = true)
+            assertTrue(grid.scrollY > 0)
+            assertEquals(1, rootBacks)
+            grid.scrollTo(0, scroll)
             get("film-stock-group-by-style").performClick()
             layout(); advance(500); layout()
             val pos = deck.indexOfChild(cine)
@@ -305,6 +339,17 @@ class FilmStoryActivityHostTest {
             layout(); advance(850); layout()
             repeat(3) { swipe(-130f) }
             assertEquals("Kodak Portra 160", get(modal).accessibilityPaneTitle)
+            val ektar = get("kodak_ektar_100") as FilmStockCard
+            val portra = get("kodak_portra_160") as FilmStockCard
+            checkBrowseReturn(ektar, portra, byBack = false)
+            assertTrue(ektar.isSelected)
+            assertFalse(portra.isSelected)
+            // Explicit selection is a separate path and still commits Portra.
+            (ektar.parent.parent as android.widget.HorizontalScrollView).scrollTo(ektar.left, 0)
+            assertTrue(ektar.performLongClick())
+            await { find(modal) != null }
+            layout(); advance(850); layout()
+            repeat(3) { swipe(-130f) }
             confirmAndCheckLanding("kodak_portra_160")
             assertFalse(get("kodak_ektar_100").isSelected)
             vm.cancel()
