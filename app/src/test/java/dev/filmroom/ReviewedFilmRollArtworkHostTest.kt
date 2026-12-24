@@ -105,6 +105,25 @@ class ReviewedFilmRollArtworkHostTest {
         }
     }
 
+    @Test fun wrapped120StocksKeepTheirReviewedProportions() {
+        val app = RuntimeEnvironment.getApplication()
+        val sleeves = listOf(
+            "fujifilm_npl_160", "kodak_portra_100t", "kodak_ektachrome_400x",
+            "kodak_ultra_color_100uc", "kodak_pro_100"
+        )
+        // The 480 px HD images are cropped. Measure the whole wrapper including
+        // the flat seals. These are illustration bounds, not an ISO spool ratio.
+        for (id in sleeves) {
+            val image = app.assets.open("film-rolls-hd/$id.webp").use { BitmapFactory.decodeStream(it) }
+            try {
+                val aspect = image.height.toFloat() / image.width
+                assertTrue("$id wrapper looks too wide or narrow ($aspect)", aspect in 2.36f..2.65f)
+            } finally {
+                image.recycle()
+            }
+        }
+    }
+
     @Test fun pickerAndDetailKeepTheSameSilhouetteWhileTheSleeveLoads() {
         val app = RuntimeEnvironment.getApplication()
         val canvasSize = 240

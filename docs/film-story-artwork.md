@@ -15,7 +15,7 @@ thread. Evicting an entry from the 4 MiB LRU does not recycle pixels held by ano
 
 ## Studio v1 (December 2026)
 
-The offline scene pack is `Filmroom-Roll-Studio-v1.zip`. The source lists use stable
+The offline scene pack is `Filmroom-Roll-Studio-v1.1.zip`. The source lists use stable
 physical stock IDs. Its indices are internal, independent of story numbers or language.
 The Java 17 renderer uses analytic geometry, supersampled lighting and typeset or
 archived UV artwork. It runs offline. Only WebP files ship in the app. Rebuild both
@@ -39,6 +39,19 @@ expired. In particular the 100UC colors and wording come from the archived 120
 reference record. Its end folds use a period Kodak 120 sleeve as an analogy. The
 render is illustrative and does not authenticate a lot, an expiry or every side
 of the package. Check the source pack's stock notes before revising an edition.
+
+### Wrapped 120 stocks
+
+In Studio v1.1 the nominal 25 mm flange and the foil seals are separate. Do not
+use the full width across the flat seals as the diameter of the roll. The finished
+illustrations are front projections: 198 x 480 for NPL and 188–190 x 480 for the
+four Kodak wrappers. Those dimensions include both seams and do not specify a
+manufacturer's packaging standard. The [NPL reference](https://assets.catawiki.com/image/cw_normal/plain/assets/catawiki/assets/2023/8/28/a/e/6/ae6c2fa2-08ba-43aa-ab02-14dc2c279494.jpg)
+shows a folded end and FUJICOLOR over the silver field. The
+[Portra 100T reference](https://www.victorycamera.com/products/3x-portra-100t-medium-format-120-film-exp-05-2002-as-is)
+shows black laminate and a yellow label with short serrated edges. The 120 roll
+in the Gold 200 pair has a separate overlapping tear band. No user photographs
+are packaged. Compare the picker, story and reference image at the same height.
 
 ## Earlier sources and review
 
