@@ -1,6 +1,10 @@
 package dev.filmroom.ui
 
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import dev.filmroom.model.CropSettings
+import org.robolectric.annotation.GraphicsMode
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -28,7 +32,7 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[30])
 class FilmPickerOverlayHostTest {
-    private class Fixture(shared:Boolean=false,carouselWidth:Int=360,ids:List<String> = (0..20).map { "sample_$it" }) {
+    private class Fixture(shared:Boolean=false,carouselWidth:Int=360,ids:List<String> = (0..20).map { "sample_$it" },photo:Bitmap?=null) {
         val a=Robolectric.buildActivity(Activity::class.java).setup().get()
         val editor=FrameLayout(a)
         val host=FrameLayout(a).apply{addView(editor,FrameLayout.LayoutParams(-1,-1))}
@@ -41,13 +45,19 @@ class FilmPickerOverlayHostTest {
         val carousel=if(shared)FilmStockScrollView(a,112,56).apply{sharePickerCardSize=true;addView(strip)}
             else HorizontalScrollView(a).apply{addView(strip)}
         val cards=ids.withIndex().associate { (index, k) ->
-            k to TextView(a).apply{
+            k to (if(photo==null) TextView(a) else FilmStockCard(a,k)).apply{
                 tag=k;text=k;layoutParams=LinearLayout.LayoutParams(108,100)
                 if(shared){
                     text=if (k=="none") k else when(index){0->"Kodak\nHigh Definition 400";1->"Kodak\nPro Image 100";else->k}
                     gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
                     setPadding(8,4,8,4)
                     background=filmPickerCardBackground(a)
+                    if(photo!=null){
+                        isAllCaps=false
+                        text=FilmStockArtwork.cardLabel(k,k.replace('_',' '))
+                        val roll=FilmStockArtwork.drawable(a,k).apply{setBounds(0,0,56,56)}
+                        setCompoundDrawables(null,roll,null,null)
+                    }
                 }
             }
         }
@@ -70,7 +80,7 @@ class FilmPickerOverlayHostTest {
             layout()
         }
         val picker=FilmPickerOverlay(a,editor,source,{rows},{chosen},{true},
-            {chosen=it;applies++},{})
+            {chosen=it;applies++},{},photo?.let{FilmPickerPhoto(it,it.width,it.height,CropSettings())})
         fun attach(){host.addView(picker,FrameLayout.LayoutParams(-1,-1));layout()}
         fun layout(){
             host.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
@@ -86,6 +96,53 @@ class FilmPickerOverlayHostTest {
             if(v is ViewGroup)for(i in 0 until v.childCount)n+=countTag(v.getChildAt(i),tag)
             return n
         }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk=[35],qualifiers="w360dp-h720dp-mdpi")
+    fun photosOnlyLiveInTheExpandedViewportAndFollowTheStockThroughFiltering(){
+        val photo=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xffb84016.toInt())}
+        val ids=FilmPickerColors.read(java.io.File("src/main/assets/film-picker.lut").inputStream()).ids
+        assertEquals(FilmStockArtwork.physicalStockByProfile.keys+FilmStockArtwork.expansionPhysicalStockByProfile.keys,ids)
+        val first=listOf("kodak_portra_400","kodak_doublex","kodak_portra_800_push2")
+        val f=Fixture(shared=true,ids=first+(ids-first.toSet()),photo=photo)
+        val cards=f.cards.values.filterIsInstance<FilmStockCard>()
+        val color=cards.first()
+        val bw=cards[1]
+        val originalHeight=color.height
+        assertTrue(cards.all{it.thumbnail==null})
+        f.attach();f.picker.expand();f.settle()
+        fun waitFor(card:FilmStockCard){
+            val deadline=System.nanoTime()+10_000_000_000L
+            while(card.thumbnail==null && System.nanoTime()<deadline){
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+            }
+            assertNotNull(card.stockId,card.thumbnail)
+            f.settle()
+        }
+        waitFor(bw)
+        assertTrue(color.height>originalHeight)
+        assertEquals(color.top,cards[2].top)
+        assertTrue(cards[3].top>=color.bottom)
+        val neutral=bw.thumbnail!!.getPixel(96,96)
+        assertEquals(neutral and 255,neutral ushr 16 and 255)
+        assertNotEquals(neutral,color.thumbnail!!.getPixel(96,96))
+        assertNull(cards.last().thumbnail)
+        val surface=Bitmap.createBitmap(360,720,Bitmap.Config.ARGB_8888)
+        f.picker.draw(Canvas(surface))
+        val grid=f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        grid.scrollTo(0,grid.getChildAt(0).height)
+        waitFor(cards.last())
+        assertNull(color.thumbnail)
+        f.rows=listOf(FilmPickerChoice(bw.stockId,"Double-X"))
+        f.picker.refreshChoices();f.layout();waitFor(bw)
+        assertEquals(neutral,bw.thumbnail!!.getPixel(96,96))
+        assertNull(cards.last().thumbnail)
+        f.picker.pick(bw.stockId,bw);f.settle()
+        assertEquals(1,f.applies)
+        assertSame(f.strip,bw.parent)
+        assertTrue(cards.all{it.thumbnail==null})
+        assertFalse(photo.isRecycled)
     }
 
     @Test fun aSingleTabAndTheSameCardSurviveDragExpandedAndClose(){

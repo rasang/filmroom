@@ -47,6 +47,7 @@ internal class FilmPickerOverlay(
     private val editable:()->Boolean,
     private val choose:(String)->Unit,
     private val dismissed:()->Unit,
+    private val previewSource:FilmPickerPhoto?=null,
 ):FrameLayout(context) {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
     private fun clamp(x:Float)=x.coerceIn(0f,1f)
@@ -204,7 +205,9 @@ internal class FilmPickerOverlay(
     val isExpanded get()=committed&&!closing
     private val rowHeight get()=maxOf(sharedCardHeight,dp((118*resources.configuration.fontScale.coerceAtLeast(1f)).roundToInt()))
     private val gap get()=dp(7)
-    private val pitch get()=rowHeight+gap
+    private val footerHeight get()=dp(8)+(44*resources.displayMetrics.scaledDensity).roundToInt()
+    private val pitch get()=(if(previewSource!=null)cardHeight() else rowHeight)+gap
+    private var previews:FilmPickerPreviews?=null
     private val headerTop get()=editor.paddingTop
     private val endRowY get()=headerTop+dp(51)
     private val endDeckY get()=endRowY+(startRow.height().roundToInt().coerceAtLeast(dp(40)))+dp(9)
@@ -223,7 +226,7 @@ internal class FilmPickerOverlay(
         addView(top,LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{marginEnd=dp(13);bottomMargin=dp(14)})
         grid.alpha=0f;title.alpha=0f
         top.setOnClickListener{it.haptic();grid.smoothScrollTo(0,0)}
-        grid.setOnScrollChangeListener{_,_,_,_,_->updateTopVisibility()}
+        grid.setOnScrollChangeListener{_,_,_,_,_->updateTopVisibility();scheduleThumbnails()}
         title.setOnTouchListener{_,e->
             when(e.actionMasked){
                 MotionEvent.ACTION_DOWN->drag.begin(e.rawX,e.rawY,true)
@@ -247,6 +250,7 @@ internal class FilmPickerOverlay(
     private fun mount(){
         if(mounted||!isAttachedToWindow||compact.filterRow.width<=0)return
         mounted=true
+        previews=previewSource?.let{FilmPickerPreviews(context.assets,it)}
         startRow=bounds(compact.filterRow)
         startDeck=bounds(compact.carousel)
         (compact.carousel as? FilmStockScrollView)?.takeIf{it.sharePickerCardSize}?.let{
@@ -295,7 +299,29 @@ internal class FilmPickerOverlay(
 
     private fun cellWidth():Int=((if(width>0)width else editor.width)-editor.paddingLeft-editor.paddingRight-dp(24)-2*gap).coerceAtLeast(3)/3
     private fun cardWidth()=sharedCardWidth.takeIf{it>0}?.coerceAtMost(cellWidth()) ?: cellWidth()
-    private fun cardHeight()=sharedCardHeight.takeIf{it>0} ?: rowHeight
+    private fun compactHeight()=sharedCardHeight.takeIf{it>0} ?: rowHeight
+    private fun cardHeight()=if(previewSource==null)compactHeight()
+        else maxOf(compactHeight(),minOf(cardWidth(),dp(184))+footerHeight)
+
+    /** Keep the viewport ahead of a single prefetched row. No entire-catalog render on open. */
+    private fun scheduleThumbnails(){
+        val worker=previews ?: return
+        if(!mounted || closed || closing || grid.height<=0)return
+        val first=grid.scrollY
+        val end=first+grid.height
+        val height=cardHeight()
+        val extra=pitch
+        val visible=ArrayList<FilmStockCard>()
+        val adjacent=ArrayList<FilmStockCard>()
+        for((i,slot) in slots.withIndex()){
+            if(slot.heading || slot.y+height<=first-extra || slot.y>=end+extra)continue
+            val card=deck.getChildAt(i) as? FilmStockCard ?: continue
+            if(card===noFilm && noFilmInHeading)continue
+            if(slot.y+height>first && slot.y<end)visible.add(card) else adjacent.add(card)
+        }
+        visible.addAll(adjacent)
+        worker.show(visible)
+    }
     private fun cellX(i:Int)=editor.paddingLeft+dp(12)+(i%3)*(cellWidth()+gap)+(cellWidth()-cardWidth())/2
     private fun applyChoices(updated:List<FilmPickerChoice>){
         choicesNow = updated.filter { it.id in compact.cards }
@@ -507,6 +533,7 @@ internal class FilmPickerOverlay(
         }
         reflow.onLayout()
         updatePlacement()
+        scheduleThumbnails()
     }
 
     private fun compactCardWidth()=sharedCardWidth.takeIf{it>0} ?: start.values.firstOrNull()?.width()?.roundToInt()
@@ -524,7 +551,7 @@ internal class FilmPickerOverlay(
             val x=startDeck.left+compact.carousel.paddingLeft+compactLocalLeft(i)-scroll
             val right=x+compactCardWidth()
             if(x>=startDeck.right||right<=startDeck.left)return null
-            return RectF(x,startDeck.top,right,startDeck.top+cardHeight())
+            return RectF(x,startDeck.top,right,startDeck.top+compactHeight())
         }
         val original=start[id]
         if(original!=null)return original.takeIf{it.right>startDeck.left&&it.left<startDeck.right}
@@ -534,7 +561,7 @@ internal class FilmPickerOverlay(
         val step=compactSlotPitch.takeIf{it>0f} ?: w+dp(4)
         val x=startDeck.left+compact.carousel.paddingLeft+compact.strip.paddingLeft+(i*step).roundToInt()
         if(x>=startDeck.right)return null
-        return RectF(x,startDeck.top,x+w,startDeck.top+cardHeight())
+        return RectF(x,startDeck.top,x+w,startDeck.top+compactHeight())
     }
 
     private fun updatePlacement(){
@@ -576,11 +603,17 @@ internal class FilmPickerOverlay(
         empty.translationY=grid.translationY;empty.alpha=clamp((p-.32f)/.55f)
         val gridScroll=grid.scrollY
         val cw=cardWidth().toFloat()
+        val compactH=compactHeight()
+        val footer=footerHeight
+        val animatedHeight=mix(compactH.toFloat(),cardHeight().toFloat(),p).roundToInt()
         for ((position, slot) in slots.withIndex()) {
             val v = deck.getChildAt(position)
             if (slot.heading) {
                 v.alpha = title.alpha
                 continue
+            }
+            if(previewSource!=null && v is FilmStockCard){
+                if(v===noFilm && noFilmInHeading)v.fold() else v.placement(p,compactH,footer)
             }
             val i = slot.compactIndex
             val start = startFor(choicesNow[i].id, i)
@@ -600,7 +633,7 @@ internal class FilmPickerOverlay(
                 val compactX=start.centerX()-cw/2f
                 val left=(startDeck.left-compactX).coerceIn(0f,cw)
                 val right=(startDeck.right-compactX).coerceIn(left,cw)
-                Rect(mix(left,0f,p).roundToInt(),0,mix(right,cw,p).roundToInt(),cardHeight())
+                Rect(mix(left,0f,p).roundToInt(),0,mix(right,cw,p).roundToInt(),animatedHeight)
             }else null
         }
         reflow.applyFrame()
@@ -661,9 +694,17 @@ internal class FilmPickerOverlay(
         if(animated&&mounted)between(0f,245,::finishDismiss)else finishDismiss()
     }
 
+    override fun onDetachedFromWindow(){
+        previews?.close()
+        previews=null
+        super.onDetachedFromWindow()
+    }
+
     private fun finishDismiss(){
         if(closed)return
         closed=true;animator?.cancel();backdrop.clear()
+        previews?.close()
+        previews=null
         if(mounted){
             val lastTabs=compact.filters.scrollX
             removeView(compact.filterRow)
@@ -681,6 +722,7 @@ internal class FilmPickerOverlay(
             compact.cards.forEach{(key,v)->
                 v.translationX=0f;v.translationY=0f
                 v.clipBounds=null;v.alpha=1f
+                (v as? FilmStockCard)?.fold()
                 if(!selectionChanged){
                     originalColors[key]?.let{v.setTextColor(it)}
                     v.isSelected=originalSelected[key]==true

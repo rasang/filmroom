@@ -749,7 +749,7 @@ class MainActivity:ComponentActivity() {
         }
     }
     private fun bind(s:EditorUiState){
-        if(s.compositionEditing || s.exporting || s.photo==null)filmPicker?.dismiss(false)
+        if(s.compositionEditing || s.exporting || s.photo==null || shownPhoto!==s.photo)filmPicker?.dismiss(false)
         else filmPicker?.sync()
         if(restoringFilmPicker && s.editable && !s.compositionEditing && !s.exporting){
             restoringFilmPicker=false
@@ -1550,8 +1550,15 @@ class MainActivity:ComponentActivity() {
         val selector=anchor ?: root.findViewWithTag<dev.filmroom.ui.FilmPickerDragLayout>("film-selector")
         val source=selector?.compactSource ?: return null
         homeMotion?.showCover()
+        val state=model.state.value
+        val preview=state.original?.takeUnless{it.isRecycled}?.let { bitmap->
+            state.photo?.let { photo->
+                dev.filmroom.ui.FilmPickerPhoto(bitmap,photo.originalWidth,photo.originalHeight,state.parameters.crop)
+            }
+        }
         lateinit var picker:dev.filmroom.ui.FilmPickerOverlay
         picker=dev.filmroom.ui.FilmPickerOverlay(this,root,source,
+            previewSource=preview,
             choices={filteredFilms().map{dev.filmroom.ui.FilmPickerChoice(it.id,it.name)}},
             current={model.state.value.parameters.filmStock},
             editable={model.state.value.editable},
@@ -1621,10 +1628,13 @@ class MainActivity:ComponentActivity() {
                 val referenceCards=LinkedHashMap<String,TextView>()
                 for(film in films){
                     val chosen=p.filmStock==film.id
-                    val stock=button(dev.filmroom.ui.FilmStockArtwork.cardLabel(film.id,film.name)){
-                        val picker=filmPicker
-                        if(picker==null)selectFilmStock(film,this) else picker.pick(film.id,this)
-                    }.apply{
+                    val stock=dev.filmroom.ui.FilmStockCard(this,film.id).apply{
+                        text=dev.filmroom.ui.FilmStockArtwork.cardLabel(film.id,film.name)
+                        isAllCaps=false;ellipsize=null;minWidth=dp(48);minHeight=dp(48)
+                        setOnClickListener{
+                            val picker=filmPicker
+                            if(picker==null)selectFilmStock(film,this) else picker.pick(film.id,this)
+                        }
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
                         setPadding(dp(8),dp(4),dp(8),dp(4))
