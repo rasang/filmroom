@@ -18,18 +18,23 @@ import kotlin.math.roundToInt
 
 private const val STORY_CARD_SCALE = .92f
 
-/** A modal sibling of the editor and expanded picker. Neither the deck nor its scroll position moves. */
+/** Browsing never changes the deck. Only an explicit choice can move the destination into view. */
 internal class FilmStoryOverlay(
     private val source: FilmStockCard,
     private val underneath: View,
     private val editor: View,
     stories: Map<String, FilmStory>,
-    private val finished: (FilmStockCard?) -> Unit
+    private val select: (FilmStockCard) -> Boolean,
+    private val finished: () -> Unit
 ) : FrameLayout(source.context) {
     private val density = resources.displayMetrics.density
     private fun dp(n: Int) = (density * n).roundToInt()
     private val originalVisibility = source.visibility
+    private var landingId: String? = null
+    private var landing: FilmStockCard? = null
+    val isApplying get() = landingId != null
     private val priorAccess = underneath.importantForAccessibility
+    private var editorAccess: Int? = null
     private val returnFocus = underneath.findFocus()
     private val fallback = FilmPickerFallback(context)
     private val blur = FilmPickerBackdrop(underneath, fallback, uniform = true)
@@ -37,11 +42,12 @@ internal class FilmStoryOverlay(
     private val front = object : ImageView(context) {
         override fun onDraw(canvas: Canvas) {
             if (drawable != null) return super.onDraw(canvas)
-            // Allocation failed. Draw the same title, artwork and backing in place.
-            if (source.width <= 0 || source.height <= 0) return
+            // Use the destination's actual button. This also covers an unavailable opening snapshot.
+            val tile = landing ?: source
+            if (tile.width <= 0 || tile.height <= 0) return
             val save = canvas.save()
-            canvas.scale(width.toFloat() / source.width, height.toFloat() / source.height)
-            source.drawStoryFront(canvas)
+            canvas.scale(width.toFloat() / tile.width, height.toFloat() / tile.height)
+            tile.drawStoryFront(canvas)
             canvas.restoreToCount(save)
         }
     }.apply {
@@ -58,10 +64,7 @@ internal class FilmStoryOverlay(
     private var index = pages.indexOfFirst { it.first === source }
     private val motion = FilmStoryMotion(density)
     private val cards = List(if (pages.size > 1) 3 else 1) {
-        FilmStoryCard(context) {
-            val selected = pages[index].first
-            dismiss(pick = selected.takeUnless { it.isSelected })
-        }
+        FilmStoryCard(context) { choose(pages[index].first) }
     }
     private var slot = 0
     private val card get() = cards[slot]
@@ -176,6 +179,15 @@ internal class FilmStoryOverlay(
         if (!started) {
             started = true
             animateValue(0f, 1f, FilmStoryMotion.OPEN_MS, ::frame)
+        } else if (isApplying && !released) {
+            // The editor is laid out before this sibling, including any restored strip scroll.
+            if (!resolveLanding()) {
+                detach()
+            } else if (anim == null) {
+                animateValue(1f, 0f, FilmStoryMotion.PICK_MS, ::frame, ::detach)
+            } else {
+                frame(progress)
+            }
         } else if (offset != 0f) {
             positionCards(offset)
         } else if (progress < 1f) {
@@ -196,16 +208,26 @@ internal class FilmStoryOverlay(
 
     private fun frame(p: Float) {
         progress = p
-        source.getLocationInWindow(sourcePos)
+        if (isApplying && landing?.isAttachedToWindow != true && !resolveLanding()) {
+            detach()
+            return
+        }
+        val tile = landing ?: source
+        tile.getLocationInWindow(sourcePos)
         getLocationInWindow(hostPos)
-        val dx = sourcePos[0] - hostPos[0] + source.width * .5f - bounds.exactCenterX()
-        val dy = sourcePos[1] - hostPos[1] + source.height * .5f - bounds.exactCenterY()
-        motion.sample(p, bounds, dx, dy, source.width, source.height)
+        val dx = sourcePos[0] - hostPos[0] + tile.width * .5f - bounds.exactCenterX()
+        val dy = sourcePos[1] - hostPos[1] + tile.height * .5f - bounds.exactCenterY()
+        if (landing == null) motion.sample(p, bounds, dx, dy, tile.width, tile.height)
+        else {
+            motion.land(p, bounds, dx, dy, tile.width, tile.height)
+            // Hand the last pixels to the real strip before removing the overlay.
+            tile.visibility = if (motion.atTile) VISIBLE else INVISIBLE
+        }
         card.visibility = if (motion.back) VISIBLE else INVISIBLE
-        front.visibility = if (motion.back) INVISIBLE else VISIBLE
+        front.visibility = if (motion.back || motion.atTile) INVISIBLE else VISIBLE
         card.sheen = motion.sheen
         dim.alpha = motion.fog
-        blur.setProgress(motion.fog, dp(23).toFloat(), underneath.height.toFloat())
+        blur.setProgress(motion.fog, dp(23).toFloat(), height.toFloat())
         invalidate()
     }
 
@@ -325,7 +347,60 @@ internal class FilmStoryOverlay(
         return super.dispatchKeyEvent(event)
     }
 
-    fun dismiss(animated: Boolean = true, pick: FilmStockCard? = null) {
+    private fun choose(tile: FilmStockCard) {
+        if (closing || released || anim != null || dragging) return
+        if ((tile === source && tile.isSelected) || !tile.isEnabled || !tile.isAttachedToWindow) {
+            dismiss()
+            return
+        }
+        // Resolve the final compact layout under full blur. In grid mode the picker
+        // hands its real views back now, so it cannot start a second flight later.
+        closing = true
+        landingId = tile.stockId
+        source.visibility = originalVisibility
+        front.setImageDrawable(null)
+        if (underneath !== editor) blur.freeze(dp(23).toFloat())
+        if (!select(tile) || released) {
+            detach()
+            return
+        }
+        if (underneath !== editor) {
+            editorAccess = editor.importantForAccessibility
+            editor.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        requestLayout()
+    }
+
+    private fun resolveLanding(): Boolean {
+        val id = landingId ?: return false
+        val strip = editor.findViewWithTag<FilmPickerDragLayout>("film-selector")?.compactSource ?: return false
+        val tile = strip.cards[id] as? FilmStockCard ?: return false
+        if (!tile.isAttachedToWindow || tile.width <= 0 || tile.height <= 0) return false
+        if (landing !== tile) {
+            // Selecting the current roll after browsing need not rebuild the strip.
+            val scroller = strip.carousel
+            if (tile.left < scroller.scrollX || tile.right > scroller.scrollX + scroller.width) {
+                scroller.scrollTo(FilmPickerMotion.compactSelectionScroll(scroller.width, strip.strip.width,
+                    tile.left, tile.width), 0)
+            }
+            landing?.visibility = VISIBLE
+            landing = tile
+            front.invalidate()
+            tile.isPressed = false
+            tile.visibility = INVISIBLE
+            tile.jumpDrawablesToCurrentState()
+        }
+        return true
+    }
+
+    private fun detach() {
+        if (released) return
+        (parent as? ViewGroup)?.removeView(this)
+        release()
+        finished()
+    }
+
+    fun dismiss(animated: Boolean = true) {
         if (released || closing && animated) return
         if (animated && (paging || dragging)) {
             closeAfterPage = true
@@ -336,12 +411,6 @@ internal class FilmStoryOverlay(
             return
         }
         closing = true
-        fun detach() {
-            if (released) return
-            (parent as? ViewGroup)?.removeView(this)
-            release()
-            finished(pick)
-        }
         if (animated && progress > 0f) animateValue(progress, 0f, (FilmStoryMotion.CLOSE_MS * progress).toLong(), ::frame, ::detach)
         else detach()
     }
@@ -357,8 +426,10 @@ internal class FilmStoryOverlay(
         anim?.cancel()
         blur.clear()
         front.setImageDrawable(null)
+        landing?.visibility = VISIBLE
         source.visibility = originalVisibility
         underneath.importantForAccessibility = priorAccess
-        if (!underneath.isInTouchMode) returnFocus?.requestFocus()
+        editorAccess?.let { editor.importantForAccessibility = it }
+        if (!editor.isInTouchMode) (landing ?: returnFocus)?.requestFocus()
     }
 }

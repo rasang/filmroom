@@ -24,6 +24,30 @@ import java.time.Duration
 @Config(sdk = [30], qualifiers = "w360dp-h800dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryOverlayHostTest {
+    @Test @Config(sdk = [35])
+    fun descendersLeaveClearSpaceAboveTheSecondLine() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val sleeve = FilmStorySleeve(active.get())
+            val stories = FilmStory.load(active.get().assets, "zh")
+            for ((w, h) in listOf(779 to 477, 302 to 185, 387 to 615)) {
+                sleeve.layout(0, 0, w, h)
+                val image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                for (id in listOf("none", "fujifilm_superia_200", "kodak_royal_gold_100")) {
+                    sleeve.bind(stories.getValue(id))
+                    sleeve.draw(Canvas(image))
+                    // Scan only the printed area between the header rule and the stripe or roll.
+                    val paper = image.getPixel(0, w / 5)
+                    val rows = (w * 12 / 100 until minOf(w * 55 / 100, h - w * 13 / 100)).filter { y ->
+                        (w / 20 until w * 45 / 100).any { x -> image.getPixel(x, y) != paper }
+                    }
+                    val gaps = rows.zipWithNext { a, b -> b - a - 1 }.filter { it > 0 }
+                    assertTrue("$id at ${w}x$h has gaps $gaps", gaps.size == 2 && gaps.last() >= w / 100)
+                }
+                image.recycle()
+            }
+        }
+    }
+
     @Test fun liftedTileCarriesItsBackingWithoutChangingThePicker() {
         Robolectric.buildActivity(Activity::class.java).setup().use { active ->
             val tile = FilmStockCard(active.get(), "kodak_portra_400").apply {
@@ -149,9 +173,8 @@ class FilmStoryOverlayHostTest {
             layout()
             var finishes = 0
             fun show(): FilmStoryOverlay {
-                val layer = FilmStoryOverlay(origin, editor, editor, stories) {
+                val layer = FilmStoryOverlay(origin, editor, editor, stories, { error("Unexpected selection") }) {
                     finishes++
-                    assertNull(it)
                 }
                 host.addView(layer)
                 layout()

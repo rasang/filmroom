@@ -24,6 +24,34 @@ import java.time.Duration
 @Config(sdk = [35], qualifiers = "w360dp-h800dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryMotionHostTest {
+    @Test fun selectionFlipsOnceAndSettlesOnTheExactTileWithoutReversing() {
+        val rect = Rect(29, 163, 331, 637)
+        val motion = FilmStoryMotion(1f)
+        for (x in listOf(63f, 180f, 297f)) {
+            val dx = x - rect.exactCenterX()
+            val dy = 648f - rect.exactCenterY()
+            var lastY = rect.exactCenterY()
+            var flips = 0
+            for (i in 0..120) {
+                val oldSide = motion.back
+                motion.land(1f - i / 120f, rect, dx, dy, 98, 124)
+                if (i != 0 && motion.back != oldSide) flips++
+                if (i < 110) assertFalse(motion.atTile)
+                if (i >= 116) assertTrue(motion.atTile)
+                val center = floatArrayOf(rect.exactCenterX(), rect.exactCenterY())
+                motion.matrix.mapPoints(center)
+                assertTrue(center[1] in lastY - .01f..648.01f)
+                lastY = center[1]
+            }
+            assertEquals(1, flips)
+            assertFalse(motion.back)
+            assertEquals(0f, motion.fog, 0f)
+            val corners = floatArrayOf(29f, 163f, 331f, 637f)
+            motion.matrix.mapPoints(corners)
+            assertArrayEquals(floatArrayOf(x - 49, 586f, x + 49, 710f), corners, .001f)
+        }
+    }
+
     @Test fun matchesWebCornersAtDifferentPixelDensitiesAndOnTheWayBack() {
         // Independently projected CSS ticket corners (top left, top right, bottom right, bottom left).
         val keyframes = listOf(
@@ -76,7 +104,7 @@ class FilmStoryMotionHostTest {
                 layout()
             }
             layout()
-            val layer = FilmStoryOverlay(tiles[0], deck, deck, stories) { assertNull(it) }
+            val layer = FilmStoryOverlay(tiles[0], deck, deck, stories, { error("Unexpected selection") }) {}
             host.addView(layer)
             layout()
             advance(800)

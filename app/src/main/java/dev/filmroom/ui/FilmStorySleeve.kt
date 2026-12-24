@@ -108,16 +108,19 @@ internal class FilmStorySleeve(context: Context) : View(context) {
             "Fujifilm", "Ilford" -> s.brand.uppercase(Locale.ROOT)
             else -> s.brand
         }
+        // Lift the maker and name together for Latin descenders (Original, Superia).
+        // Keep the second line anchored to the stripe across the deck.
+        val lift = if (s.line1.any { it in "gjpqy" }) 2.2f else 0f
         if (portrait) {
-            print(brand, inset, 23f, 7.1f, colors[2], 88f)
-            print(s.line1, 5.6f, 39f, 16f, ink, 88f)
+            print(brand, inset, 23f - lift, 7.1f, colors[2], 88f)
+            print(s.line1, 5.6f, 39f - lift, 16f, ink, 88f)
             print(s.line2, 5.6f, 54f, 16f, colors[3], 88f)
         } else {
             // On short windows the sleeve loses height before it loses width. Keep the
             // descenders above the stripe even when the story text needs to scroll.
             val scale = ((bandY - 12.4f) / 38.5f).coerceIn(.1f, 1f)
-            print(brand, inset, 10.5f + 10f * scale, 5.8f * scale, colors[2], 45f)
-            print(s.line1, 5.6f, 10.5f + 22.7f * scale, 12.4f * scale, ink, 45f)
+            print(brand, inset, 10.5f + (10f - lift) * scale, 5.8f * scale, colors[2], 45f)
+            print(s.line1, 5.6f, 10.5f + (22.7f - lift) * scale, 12.4f * scale, ink, 45f)
             print(s.line2, 5.6f, 10.5f + 35f * scale, 13.5f * scale, colors[3], 45f)
         }
         canvas.restore()

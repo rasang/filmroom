@@ -30,6 +30,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import java.io.File
 import java.time.Duration
 
@@ -37,7 +38,14 @@ import java.time.Duration
 @Config(sdk = [35], application = Application::class, qualifiers = "w360dp-h800dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryActivityHostTest {
-    private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+    private fun advance(ms: Long) {
+        var remaining = ms
+        while (remaining > 0) {
+            val step = minOf(16L, remaining)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(step))
+            remaining -= step
+        }
+    }
 
     private fun await(done: () -> Boolean) {
         repeat(1000) {
@@ -80,6 +88,9 @@ class FilmStoryActivityHostTest {
 
     @Test fun holdReleaseBrowseBackAndExplicitSelection() {
         resetAndroidViewModelFactoryForHostTest()
+        // Observe frames during the hand-off, even when the host would finish all animations at once.
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
         val app = RuntimeEnvironment.getApplication()
         L10n.choose(app, "zh")
         app.getSharedPreferences("local-session", 0).edit().clear().commit()
@@ -176,6 +187,23 @@ class FilmStoryActivityHostTest {
                 touch(MotionEvent.ACTION_UP, 180f + dx, 320f, time)
                 advance(settleMs); layout()
             }
+            fun confirmAndCheckLanding(id: String) {
+                get("film-story-apply").performClick()
+                layout(); advance(80); layout()
+                assertEquals(id, state.value.parameters.filmStock)
+                assertNull(find("film-stock-expanded"))
+                assertNotNull(find(modal))
+                val target = get(id) as FilmStockCard
+                val pos = IntArray(2).also { target.getLocationInWindow(it) }
+                assertTrue(target.isSelected)
+                assertEquals("Only the flying face should be visible", View.INVISIBLE, target.visibility)
+                assertTrue(pos[0] >= 0 && pos[0] + target.width <= root.width)
+                advance(550); layout()
+                assertNull(find(modal))
+                assertSame(target, get(id))
+                assertEquals(View.VISIBLE, target.visibility)
+                assertArrayEquals(pos, IntArray(2).also { target.getLocationInWindow(it) })
+            }
             swipe(-30f)
             assertEquals("Kodak Portra 400", get(modal).accessibilityPaneTitle)
             swipe(-135f)
@@ -259,12 +287,7 @@ class FilmStoryActivityHostTest {
             layout(); advance(850); layout()
             swipe(-130f)
             assertEquals(original, state.value.parameters)
-            get("film-story-apply").performClick()
-            advance(1300); layout()
-            assertNull(find(modal))
-            assertNull(find("film-stock-expanded"))
-            assertEquals(next.stockId, state.value.parameters.filmStock)
-            assertTrue(get(next.stockId).isSelected)
+            confirmAndCheckLanding(next.stockId)
             get("film-stock-expand").performClick()
             layout(); advance(520); layout()
             assertTrue(get("none").performLongClick())
@@ -272,12 +295,18 @@ class FilmStoryActivityHostTest {
             layout(); advance(850); layout()
             assertEquals("Filmroom Original", get(modal).accessibilityPaneTitle)
             assertEquals(next.stockId, state.value.parameters.filmStock)
-            get("film-story-apply").performClick()
-            advance(1300); layout()
-            assertNull(find(modal))
-            assertNull(find("film-stock-expanded"))
-            assertEquals("none", state.value.parameters.filmStock)
-            assertTrue(get("none").isSelected)
+            confirmAndCheckLanding("none")
+
+            // Reproduce a destination three swipes beyond the opening tile.
+            get("kodak_ektar_100").performClick()
+            advance(500); layout()
+            assertTrue(get("kodak_ektar_100").performLongClick())
+            await { find(modal) != null }
+            layout(); advance(850); layout()
+            repeat(3) { swipe(-130f) }
+            assertEquals("Kodak Portra 160", get(modal).accessibilityPaneTitle)
+            confirmAndCheckLanding("kodak_portra_160")
+            assertFalse(get("kodak_ektar_100").isSelected)
             vm.cancel()
         }
     }

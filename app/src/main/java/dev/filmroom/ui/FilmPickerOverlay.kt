@@ -465,7 +465,7 @@ internal class FilmPickerOverlay(
         }
     }
 
-    fun pick(id:String,source:View){
+    fun pick(id:String,source:View,animated:Boolean=true){
         if(!isExpanded||fraction<1f||!editable())return
         val i=choicesNow.indexOfFirst{it.id==id}
         if(i<0)return
@@ -479,7 +479,7 @@ internal class FilmPickerOverlay(
             compact.strip.paddingLeft+compact.strip.paddingRight+compactSlotLeft(choicesNow.size)
         pickedCompactScroll=FilmPickerMotion.compactSelectionScroll(viewport,contentWidth,localStart,width)
         if(current()!=id){source.haptic();selectionChanged=true;choose(id)}
-        sync();dismiss()
+        sync();dismiss(animated)
     }
 
     override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){

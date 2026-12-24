@@ -1125,7 +1125,8 @@ class MainActivity:ComponentActivity() {
         else->p
     }
     private fun buildTools(){
-        clearFilmStory()
+        // A confirmed story needs this layout's actual selected button as its destination.
+        if (filmStory?.isApplying != true) clearFilmStory()
         if(!::tools.isInitialized)return
         if(landscapeEditor){buildLandscapeTools();return}
         visibleStrips.forEach{rememberStrip(it);it.view.setOnScrollChangeListener(null)};visibleStrips.clear()
@@ -1651,12 +1652,14 @@ class MainActivity:ComponentActivity() {
             val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
             try { editorHost.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
             homeMotion?.showCover()
-            val overlay = FilmStoryOverlay(card, picker ?: root, root, catalog) { pick ->
-                filmStory = null
-                // Reuse the actual stock button, including the existing compact scroll restoration.
-                if (pick != null && pick.isAttachedToWindow && pick.isEnabled &&
-                    picker === filmPicker && canOpenFilmPicker()) pick.performClick()
-            }
+            val overlay = FilmStoryOverlay(card, picker ?: root, root, catalog, select = { pick ->
+                if (picker !== filmPicker || !canOpenFilmPicker()) false
+                else {
+                    if (picker == null) pick.performClick()
+                    else picker.pick(pick.stockId, pick, animated = false)
+                    model.state.value.parameters.filmStock == pick.stockId
+                }
+            }) { filmStory = null }
             filmStory = overlay
             editorHost.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         }

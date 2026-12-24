@@ -58,6 +58,18 @@ internal class FilmPickerBackdrop(
         fallback.show(progress.coerceIn(0f, 1f), edge, uniform)
     }
 
+    /** Preserve the defocused grid while its buttons move back to the editor.
+     * The legacy path already holds this small capture. */
+    fun freeze(radius: Float) {
+        if (!captured) {
+            captured = true
+            capture(editor, radius)?.let { fallback.setImage(it) }
+        }
+        if (Build.VERSION.SDK_INT >= 31) live?.clear()
+        liveUnavailable = true
+        fallback.show(1f, editor.height.toFloat(), uniform)
+    }
+
     fun clear() {
         if (Build.VERSION.SDK_INT >= 31) live?.clear()
         fallback.setImage(null)
