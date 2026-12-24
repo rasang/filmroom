@@ -72,6 +72,17 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
     private val clip=Path()
     private val tick=Path()
 
+    /** Carry the panel color with a lifted transparent tile. The selected tile
+     * already paints its own raised fill and outline, as does the expanded grid. */
+    fun drawStoryFront(canvas: Canvas) {
+        if (progress < 0f && !isSelected) {
+            brush.style = Paint.Style.FILL
+            brush.color = FilmroomPalette.surface
+            canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), dp(12f), dp(12f), brush)
+        }
+        draw(canvas)
+    }
+
     override fun draw(canvas:Canvas){
         if(progress<0f || width<=0 || height<=footerHeight){super.draw(canvas);return}
         val p=progress

@@ -24,6 +24,84 @@ import java.time.Duration
 @Config(sdk = [30], qualifiers = "w360dp-h800dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryOverlayHostTest {
+    @Test fun liftedTileCarriesItsBackingWithoutChangingThePicker() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val tile = FilmStockCard(active.get(), "kodak_portra_400").apply {
+                layoutParams = LinearLayout.LayoutParams(112, 128)
+                background = filmPickerCardBackground(context)
+                setPadding(0, 0, 0, 0)
+                layout(0, 0, 112, 128)
+            }
+            fun draw(lifted: Boolean): Bitmap {
+                tile.jumpDrawablesToCurrentState()
+                val image = Bitmap.createBitmap(tile.width, tile.height, Bitmap.Config.ARGB_8888)
+                if (lifted) tile.drawStoryFront(Canvas(image)) else tile.draw(Canvas(image))
+                return image
+            }
+            val idle = draw(false)
+            assertEquals(0, idle.getPixel(56, 64))
+            val lifted = draw(true)
+            assertEquals(FilmroomPalette.surface, lifted.getPixel(56, 64))
+            assertEquals(0, lifted.getPixel(0, 0))
+            assertTrue(idle.sameAs(draw(false)))
+            tile.isSelected = true
+            val selected = draw(true)
+            assertEquals(FilmroomPalette.raised, selected.getPixel(56, 64))
+            assertEquals(FilmroomPalette.accent, selected.getPixel(56, 0))
+            assertTrue(selected.sameAs(draw(false)))
+            tile.isSelected = false
+            tile.text = "Kodak\nPortra 400"
+            tile.placement(1f, 112, 128, 44)
+            assertTrue(draw(false).sameAs(draw(true)))
+            tile.thumbnail = Bitmap.createBitmap(12, 9, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(0xff486284.toInt())
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+            assertTrue(draw(false).sameAs(draw(true)))
+        }
+    }
+
+    @Test fun storyArtworkCoversEveryPhysicalStockAndLeavesTheEmptyChamberVectorAlone() {
+        val assets = org.robolectric.RuntimeEnvironment.getApplication().assets
+        val ids = FilmStory.load(assets, "zh").keys - "none"
+        val files = ids.map { FilmStockArtwork.assetPath(it)!!.substringAfterLast('/') }.toSet()
+        assertEquals(files, assets.list("film-rolls-hd")!!.toSet())
+        for (file in files) {
+            val size = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            assets.open("film-rolls-hd/$file").use { android.graphics.BitmapFactory.decodeStream(it, null, size) }
+            assertTrue(file, minOf(size.outWidth, size.outHeight) > 0)
+            assertEquals(file, 480, maxOf(size.outWidth, size.outHeight))
+        }
+        assertNull(FilmStockArtwork.detailDrawable(assets, "none"))
+        assertNull(FilmStockArtwork.detailDrawable(assets, "missing"))
+        assertNotNull(FilmStockArtwork.detailDrawable(assets, "kodak_portra_800_push2"))
+    }
+
+    @Test fun recycledCardRestoresTheReferenceActionWhenLeavingTheEmptyChamber() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val a = active.get()
+            val stories = FilmStory.load(a.assets, "zh")
+            val card = FilmStoryCard(a) {}
+            a.setContentView(card)
+            val info = card.findViewWithTag<View>("film-story-info")
+            val link = card.findViewWithTag<View>("film-story-link")
+            val action = card.findViewWithTag<TextView>("film-story-apply")
+            card.bind(stories.getValue("kodak_portra_400"), false)
+            info.performClick()
+            assertEquals(View.VISIBLE, link.visibility)
+            card.bind(stories.getValue("none"), true)
+            assertEquals(View.GONE, info.visibility)
+            assertEquals(View.GONE, link.visibility)
+            assertEquals("✓  " + a.getString(dev.filmroom.R.string.film_story_no_film_active), action.text)
+            card.bind(stories.getValue("none"), false)
+            assertEquals(a.getString(dev.filmroom.R.string.film_story_no_film_select) + "  →", action.text)
+            card.bind(stories.getValue("cinestill_800t"), false)
+            assertEquals(View.VISIBLE, info.visibility)
+            info.performClick()
+            assertEquals(View.VISIBLE, link.visibility)
+        }
+    }
+
     @Test fun fullBackdropStaysUniformAcrossWindowResize() {
         Robolectric.buildActivity(Activity::class.java).setup().use { active ->
             val layer = FilmPickerFallback(active.get())

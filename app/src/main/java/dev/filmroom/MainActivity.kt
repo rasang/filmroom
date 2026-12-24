@@ -1255,11 +1255,7 @@ class MainActivity:ComponentActivity() {
         when(control.id){
             "filmStock"->stockChoices(p,s,target)
             "independentBorder"->target.addView(independentBorderPanel.create(),LinearLayout.LayoutParams(-1,-2))
-            "paper"->{
-                paperChoices(p,s,target)
-                if(p.outputRoute=="print" && p.isMonochromePrint)
-                    target.addView(text(getString(R.string.print_medium_bw_help),12f,muted))
-            }
+            "paper"->paperChoices(p,s,target)
             else->singleSlider(control,p,s.editable,target)
         }
     }
@@ -1716,13 +1712,11 @@ class MainActivity:ComponentActivity() {
                             val picker=filmPicker
                             if(picker==null)selectFilmStock(film,this) else picker.pick(film.id,this)
                         }
-                        if (film.id != "none") {
-                            setOnLongClickListener { showFilmStory(this) }
-                            androidx.core.view.ViewCompat.replaceAccessibilityAction(
-                                this, androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK,
-                                getString(R.string.film_story_read)
-                            ) { v, _ -> v.performLongClick() }
-                        }
+                        setOnLongClickListener { showFilmStory(this) }
+                        androidx.core.view.ViewCompat.replaceAccessibilityAction(
+                            this, androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK,
+                            getString(R.string.film_story_read)
+                        ) { v, _ -> v.performLongClick() }
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
                         setPadding(dp(8),dp(4),dp(8),dp(4))

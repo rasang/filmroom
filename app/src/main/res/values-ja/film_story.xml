@@ -31,4 +31,11 @@
     <string name="film_story_push">増感 +%1$d</string>
     <string name="film_story_reference">参考資料</string>
     <string name="film_story_mono_speed">昼光 EI %1$d · タングステン EI %2$d</string>
+    <string name="film_story_no_film_select">フィルムなしにする</string>
+    <string name="film_story_no_film_active">フィルムなし</string>
+    <string name="film_story_capture">記録方式</string>
+    <string name="film_story_digital">デジタル</string>
+    <string name="film_story_chamber">フィルム室</string>
+    <string name="film_story_empty">空</string>
+    <string name="film_story_as_shot">撮影時のまま</string>
 </resources>

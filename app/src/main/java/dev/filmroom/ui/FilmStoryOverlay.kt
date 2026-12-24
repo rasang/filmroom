@@ -34,7 +34,17 @@ internal class FilmStoryOverlay(
     private val fallback = FilmPickerFallback(context)
     private val blur = FilmPickerBackdrop(underneath, fallback, uniform = true)
     private val dim = View(context).apply { setBackgroundColor(0x8c090907.toInt()) }
-    private val front = ImageView(context).apply {
+    private val front = object : ImageView(context) {
+        override fun onDraw(canvas: Canvas) {
+            if (drawable != null) return super.onDraw(canvas)
+            // Allocation failed. Draw the same title, artwork and backing in place.
+            if (source.width <= 0 || source.height <= 0) return
+            val save = canvas.save()
+            canvas.scale(width.toFloat() / source.width, height.toFloat() / source.height)
+            source.drawStoryFront(canvas)
+            canvas.restoreToCount(save)
+        }
+    }.apply {
         scaleType = ImageView.ScaleType.FIT_XY
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
@@ -122,10 +132,10 @@ internal class FilmStoryOverlay(
         source.isPressed = false
         try {
             val image = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
-            source.draw(Canvas(image))
+            source.drawStoryFront(Canvas(image))
             front.setImageBitmap(image)
         } catch (_: OutOfMemoryError) {
-            front.setImageDrawable(FilmStockArtwork.drawable(context, source.stockId))
+            front.setImageDrawable(null)
         }
         source.visibility = INVISIBLE
     }

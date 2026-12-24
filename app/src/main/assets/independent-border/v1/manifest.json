@@ -52,7 +52,7 @@
             "family": "DejaVu Sans",
             "face": "Condensed Bold",
             "axes": null,
-            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sha256": "e953fd6985ef7789e11039cb87f6dadde063c97ac6bd23fb6c3e4fff10974e4c",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 20126,
@@ -93,7 +93,7 @@
               600,
               125
             ],
-            "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+            "sha256": "6fc4258c007937169f3afba246874fc255b7246103574248db80f1c9c3ffaafb",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght",
@@ -138,7 +138,7 @@
               600,
               125
             ],
-            "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+            "sha256": "6fc4258c007937169f3afba246874fc255b7246103574248db80f1c9c3ffaafb",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght",
@@ -183,7 +183,7 @@
               600,
               125
             ],
-            "sha256": "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053",
+            "sha256": "6fc4258c007937169f3afba246874fc255b7246103574248db80f1c9c3ffaafb",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght",
@@ -261,7 +261,7 @@
             "family": "Rajdhani",
             "face": "SemiBold",
             "axes": null,
-            "sha256": "94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da",
+            "sha256": "604da03673ccfe104788785404fdb46b62b6e9a24b09d52bdf0919815c572291",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 3943,
@@ -301,7 +301,7 @@
             "axes": [
               500
             ],
-            "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0",
+            "sha256": "18a6dbfbcf6f1b1e47f895c6ae025d6876dd38b0a7e8ee6f57799544bc4fe0cf",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght"
@@ -344,7 +344,7 @@
             "axes": [
               500
             ],
-            "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0",
+            "sha256": "18a6dbfbcf6f1b1e47f895c6ae025d6876dd38b0a7e8ee6f57799544bc4fe0cf",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght"
@@ -387,7 +387,7 @@
             "axes": [
               500
             ],
-            "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0",
+            "sha256": "18a6dbfbcf6f1b1e47f895c6ae025d6876dd38b0a7e8ee6f57799544bc4fe0cf",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght"
@@ -464,7 +464,7 @@
             "family": "Montserrat",
             "face": "Bold",
             "axes": null,
-            "sha256": "7fa93d7daa5c2f881a6727229c211782de6b76008fbd6346b3d7664e8fc83f43",
+            "sha256": "a3137e0af40c14013a5c7445b900f6360fc36fae55620b84a3911e1bbeca4bd4",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 8456,
@@ -502,7 +502,7 @@
             "family": "DejaVu Sans",
             "face": "Condensed Bold",
             "axes": null,
-            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sha256": "e953fd6985ef7789e11039cb87f6dadde063c97ac6bd23fb6c3e4fff10974e4c",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 991,
@@ -540,7 +540,7 @@
             "family": "DejaVu Sans",
             "face": "Condensed Bold",
             "axes": null,
-            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sha256": "e953fd6985ef7789e11039cb87f6dadde063c97ac6bd23fb6c3e4fff10974e4c",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 1108,
@@ -578,7 +578,7 @@
             "family": "DejaVu Sans",
             "face": "Condensed Bold",
             "axes": null,
-            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sha256": "e953fd6985ef7789e11039cb87f6dadde063c97ac6bd23fb6c3e4fff10974e4c",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 869,
@@ -656,7 +656,7 @@
             "family": "Roboto",
             "face": "Bold",
             "axes": null,
-            "sha256": "4aaf8c5b661a386998c2e70cf2b87e2440f5404e0b8fd81164f0413fb3435ec6",
+            "sha256": "1a5d45087de05ef752d6a018afd36cd903eade254af03c3f36eec44835761b82",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 15495,
@@ -694,7 +694,7 @@
             "family": "DejaVu Sans",
             "face": "Bold",
             "axes": null,
-            "sha256": "a4c5bc453ca281d90ea079e596da7ae0dfeb5777497c29ec254e76d97ff6f890",
+            "sha256": "dd3b7f246872439d01d7e2abbbc75a09c2f0e94af494ed3c91bf9cb80d6920bd",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 1883,
@@ -732,7 +732,7 @@
             "family": "DejaVu Sans",
             "face": "Bold",
             "axes": null,
-            "sha256": "a4c5bc453ca281d90ea079e596da7ae0dfeb5777497c29ec254e76d97ff6f890",
+            "sha256": "dd3b7f246872439d01d7e2abbbc75a09c2f0e94af494ed3c91bf9cb80d6920bd",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 2991,
@@ -770,7 +770,7 @@
             "family": "DejaVu Sans",
             "face": "Bold",
             "axes": null,
-            "sha256": "a4c5bc453ca281d90ea079e596da7ae0dfeb5777497c29ec254e76d97ff6f890",
+            "sha256": "dd3b7f246872439d01d7e2abbbc75a09c2f0e94af494ed3c91bf9cb80d6920bd",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 1880,
@@ -846,7 +846,7 @@
             "axes": [
               700
             ],
-            "sha256": "f42db2dd16e642258e35782916eceb1dcdbea06fb958d77ad71dc5963587e8fd",
+            "sha256": "66723a7cb1f41f6a247dd659c68abd5f3493970ef45837dc86144eaa8507f780",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wght"
@@ -887,7 +887,7 @@
             "family": "Days One",
             "face": "Regular",
             "axes": null,
-            "sha256": "7b5a0e6d88696e43e95f6320613908e53d36ad854b4a18e4a1b8d1c19fdbf1fe",
+            "sha256": "4955562b89d7202bc25ea2dcec8627d8e3eb5e8ffbeeb8431a442f6f0b5e3cc9",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 1671,
@@ -925,7 +925,7 @@
             "family": "Days One",
             "face": "Regular",
             "axes": null,
-            "sha256": "7b5a0e6d88696e43e95f6320613908e53d36ad854b4a18e4a1b8d1c19fdbf1fe",
+            "sha256": "4955562b89d7202bc25ea2dcec8627d8e3eb5e8ffbeeb8431a442f6f0b5e3cc9",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 1093,
@@ -963,7 +963,7 @@
             "family": "Days One",
             "face": "Regular",
             "axes": null,
-            "sha256": "7b5a0e6d88696e43e95f6320613908e53d36ad854b4a18e4a1b8d1c19fdbf1fe",
+            "sha256": "4955562b89d7202bc25ea2dcec8627d8e3eb5e8ffbeeb8431a442f6f0b5e3cc9",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 2345,
@@ -1037,7 +1037,7 @@
             "family": "Liberation Sans",
             "face": "Bold",
             "axes": null,
-            "sha256": "1b5f2da6f4cadce4c05b9ecebe3a6fcd374eb95ae443605e799f4c3287978939",
+            "sha256": "5064d889feeef9bc9804083380a049ce7b73b2c39fcc5ffd22563a2e203d9d56",
             "sameWidthVerticalScaleApprox": 0.38
           },
           "removedPixels": 8314,
@@ -1078,7 +1078,7 @@
               100,
               700
             ],
-            "sha256": "a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933",
+            "sha256": "c0bcc1dee2c63e4cefb1eeaae5b21279d12d1cb340ee87517c6c287aa0aae876",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wdth",
@@ -1123,7 +1123,7 @@
               100,
               700
             ],
-            "sha256": "a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933",
+            "sha256": "c0bcc1dee2c63e4cefb1eeaae5b21279d12d1cb340ee87517c6c287aa0aae876",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wdth",
@@ -1168,7 +1168,7 @@
               100,
               700
             ],
-            "sha256": "a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933",
+            "sha256": "c0bcc1dee2c63e4cefb1eeaae5b21279d12d1cb340ee87517c6c287aa0aae876",
             "sameWidthVerticalScaleApprox": 1.0,
             "axisTags": [
               "wdth",
@@ -1251,7 +1251,7 @@
             "family": "DejaVu Sans",
             "face": "Condensed Bold",
             "axes": null,
-            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sha256": "e953fd6985ef7789e11039cb87f6dadde063c97ac6bd23fb6c3e4fff10974e4c",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 1156,
@@ -1289,7 +1289,7 @@
             "family": "Roboto",
             "face": "Bold",
             "axes": null,
-            "sha256": "4aaf8c5b661a386998c2e70cf2b87e2440f5404e0b8fd81164f0413fb3435ec6",
+            "sha256": "1a5d45087de05ef752d6a018afd36cd903eade254af03c3f36eec44835761b82",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 129,
@@ -1365,7 +1365,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 581,
@@ -1403,7 +1403,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 581,
@@ -1441,7 +1441,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 142,
@@ -1479,7 +1479,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 112,
@@ -1555,7 +1555,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 720,
@@ -1593,7 +1593,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 720,
@@ -1631,7 +1631,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 435,
@@ -1669,7 +1669,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 142,
@@ -1707,7 +1707,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 441,
@@ -1745,7 +1745,7 @@
             "family": "DejaVu Sans Mono",
             "face": "Bold",
             "axes": null,
-            "sha256": "0d3c03d1b667192f91223660a3163325cf83132662fe4d9f7d6e596bf7a995c2",
+            "sha256": "e9bf8982e546f4d16abe79212022896416e5bf55327c40c2afd8cf5645be0159",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 112,
@@ -1821,7 +1821,7 @@
             "family": "Lato",
             "face": "Bold",
             "axes": null,
-            "sha256": "d7f0b7f2570f2f28b504da1181b4d71b1420b10be2c4fd690927f1c8ee3b19c3",
+            "sha256": "669de3243188a4bf0e5e050de6862fca0a601cf316eda6bb6ae675923f6c1fe9",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 648,
@@ -1859,7 +1859,7 @@
             "family": "Lato",
             "face": "Bold",
             "axes": null,
-            "sha256": "d7f0b7f2570f2f28b504da1181b4d71b1420b10be2c4fd690927f1c8ee3b19c3",
+            "sha256": "669de3243188a4bf0e5e050de6862fca0a601cf316eda6bb6ae675923f6c1fe9",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 638,
@@ -1897,7 +1897,7 @@
             "family": "Lato",
             "face": "Bold",
             "axes": null,
-            "sha256": "d7f0b7f2570f2f28b504da1181b4d71b1420b10be2c4fd690927f1c8ee3b19c3",
+            "sha256": "669de3243188a4bf0e5e050de6862fca0a601cf316eda6bb6ae675923f6c1fe9",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 426,
@@ -1935,7 +1935,7 @@
             "family": "DejaVu Sans",
             "face": "Condensed Bold",
             "axes": null,
-            "sha256": "21f02ebcea75529d3ed9d26e089cd1b9c59a4b784119ba3a96e9bc83cf755ec7",
+            "sha256": "e953fd6985ef7789e11039cb87f6dadde063c97ac6bd23fb6c3e4fff10974e4c",
             "sameWidthVerticalScaleApprox": 1.0
           },
           "removedPixels": 134,

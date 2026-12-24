@@ -31,4 +31,11 @@
     <string name="film_story_push">迫冲 +%1$d</string>
     <string name="film_story_reference">参考资料</string>
     <string name="film_story_mono_speed">日光 EI %1$d · 钨丝灯 EI %2$d</string>
+    <string name="film_story_no_film_select">不装胶卷</string>
+    <string name="film_story_no_film_active">片仓已空</string>
+    <string name="film_story_capture">记录方式</string>
+    <string name="film_story_digital">数码</string>
+    <string name="film_story_chamber">片仓</string>
+    <string name="film_story_empty">留空</string>
+    <string name="film_story_as_shot">随原片</string>
 </resources>

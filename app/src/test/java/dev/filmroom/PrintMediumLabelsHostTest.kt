@@ -56,7 +56,6 @@ class PrintMediumLabelsHostTest {
             L10n.choose(app,language)
             val cases=listOf("ilford_multigrade_iv_rc" to "paper","kodak_2302" to "cine_print","kodak_portra_endura" to "paper","kodak_2383" to "cine_print")
             for((index,pair) in cases.withIndex())assertEquals(language,"Fixture · ${labels[index]}",PrintMediumLabels.label(pair.first,"Fixture",pair.second))
-            assertTrue(L10n.text(R.string.print_medium_bw_help).isNotBlank())
         }} finally { L10n.choose(app,"zh") }
     }
     @Test fun colorFilmMayDeliberatelyUseSilverPaperAndManualSelectionSurvivesFilmChange() {

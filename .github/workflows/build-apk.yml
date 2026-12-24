@@ -69,11 +69,23 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.94.0"
         run: bash codecs/build-android.sh arm64-v8a
 
-      - name: Copy ARM64 JNI libraries into app/src/main/jniLibs
+      - name: Keep the unstripped native libraries for crash symbolication
+        uses: actions/upload-artifact@v4
+        with:
+          name: filmroom-arm64-symbols
+          path: |
+            native/artifacts/jniLibs/arm64-v8a/libfilm_engine.so
+            codecs/artifacts/jniLibs/arm64-v8a/libfilm_codecs.so
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Strip only the ARM64 copies packaged in the APK
         run: |
-          mkdir -p "app/src/main/jniLibs/arm64-v8a"
-          cp "native/artifacts/jniLibs/arm64-v8a/libfilm_engine.so" "app/src/main/jniLibs/arm64-v8a/"
-          cp "codecs/artifacts/jniLibs/arm64-v8a/libfilm_codecs.so" "app/src/main/jniLibs/arm64-v8a/"
+          out="app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$out"
+          strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$strip" --strip-unneeded -o "$out/libfilm_engine.so" native/artifacts/jniLibs/arm64-v8a/libfilm_engine.so
+          "$strip" --strip-unneeded -o "$out/libfilm_codecs.so" codecs/artifacts/jniLibs/arm64-v8a/libfilm_codecs.so
 
       - name: Restore verified effect audio from release APK
         run: |

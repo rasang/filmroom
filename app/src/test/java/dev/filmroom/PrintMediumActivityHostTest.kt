@@ -7,7 +7,6 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.TextView
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoSource
@@ -37,7 +36,7 @@ import java.time.Duration
 class PrintMediumActivityHostTest {
     private fun all(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList())
     private fun await(done:()->Boolean){repeat(2000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(done())return;Thread.sleep(5)};error("paper UI timeout")}
-    @Test fun allLocalesKeepCarouselHintAndSelectedIdsConsistent() {
+    @Test fun allLocalesKeepOnlyCarouselAndSelectedIdsConsistent() {
         resetAndroidViewModelFactoryForHostTest()
         val app=RuntimeEnvironment.getApplication()
         val catalog=JSONObject(app.assets.open("engine-data/profile_catalog.json").bufferedReader().use{it.readText()}).getJSONArray("profiles")
@@ -84,8 +83,10 @@ class PrintMediumActivityHostTest {
                         assertNotNull(card.compoundDrawables[1])
                     }
                     assertEquals("kodak_portra_400",flow.value.parameters.filmStock)
-                    val expectedHint=flow.value.parameters.isMonochromePrint
-                    assertEquals(expectedHint,all(root).filterIsInstance<TextView>().any{it.text.toString()==a.getString(R.string.print_medium_bw_help)})
+                    val strip = tagged("strip:papers")
+                    val panel = strip.parent as ViewGroup
+                    assertSame("No extra note below the paper carousel for $language/$id",
+                        strip, panel.getChildAt(panel.childCount - 1))
                     layout()
                     for(item in papers){
                         val card=tagged(item.getString("id")) as Button
@@ -104,7 +105,7 @@ class PrintMediumActivityHostTest {
                     if(id in listOf("fujifilm_crystal_archive_typeii","kodak_2393","ilford_multigrade_iv_rc"))System.getProperty("filmroom.paperReviewDir")?.let{dir->
                         File(dir).mkdirs();val screenshot=Bitmap.createBitmap(320,800,Bitmap.Config.ARGB_8888);root.draw(Canvas(screenshot));File(dir,if(id=="ilford_multigrade_iv_rc")"paper-$language.png" else "paper-$language-$id.png").outputStream().use{screenshot.compress(Bitmap.CompressFormat.PNG,100,it)};screenshot.recycle()
                     }
-                    println("PAPER UI PASS language=$language paper=$id film=kodak_portra_400 hint=$expectedHint")
+                    println("PAPER UI PASS language=$language paper=$id film=kodak_portra_400")
                 }
                 // Exercise actual none cards, not only model serialization.
                 (tagged("none") as Button).also{assertTrue(it.isEnabled);it.performClick()}

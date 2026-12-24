@@ -31,4 +31,11 @@
     <string name="film_story_push">Push +%1$d</string>
     <string name="film_story_reference">Reference</string>
     <string name="film_story_mono_speed">Daylight EI %1$d · Tungsten EI %2$d</string>
+    <string name="film_story_no_film_select">Use no film</string>
+    <string name="film_story_no_film_active">No film</string>
+    <string name="film_story_capture">Capture</string>
+    <string name="film_story_digital">Digital</string>
+    <string name="film_story_chamber">Chamber</string>
+    <string name="film_story_empty">Empty</string>
+    <string name="film_story_as_shot">As shot</string>
 </resources>

@@ -4,26 +4,59 @@ import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.view.View
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Printed half of the insert. The product itself is the picker's original roll artwork. */
+/** Printed half of the insert. Show the picker asset until the full label is ready. */
 internal class FilmStorySleeve(context: Context) : View(context) {
     private val brush = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG)
     private val heavy = Typeface.create("sans-serif-black", Typeface.NORMAL)
     private val mono = Typeface.create("monospace", Typeface.BOLD)
     private var story: FilmStory? = null
     private var roll: Drawable? = null
+    private var load: Job? = null
     private var colors = intArrayOf()
 
     fun bind(s: FilmStory) {
+        load?.cancel()
         story = s
         contentDescription = s.name + ", " + s.kind
         isAccessibilityHeading = true
         roll = FilmStockArtwork.drawable(context, s.id)
         colors = inks(s.ink)
+        if (isAttachedToWindow) loadDetail(s)
         invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        story?.let { loadDetail(it) }
+    }
+
+    override fun onDetachedFromWindow() {
+        load?.cancel()
+        load = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun loadDetail(s: FilmStory) {
+        if (s.isEmptyChamber) return // The dashed outline is vector artwork at every size.
+        val assets = context.assets
+        load = CoroutineScope(Dispatchers.Main.immediate).launch {
+            val hd = withContext(Dispatchers.IO) {
+                FilmStockArtwork.detailDrawable(assets, s.id)
+            } ?: return@launch
+            if (story === s && isAttachedToWindow) {
+                roll = hd
+                invalidate()
+            }
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -90,9 +123,10 @@ internal class FilmStorySleeve(context: Context) : View(context) {
         canvas.restore()
 
         val cx = if (portrait) w * .55f else w * .759f
-        val cy = if (portrait) h * .685f else h * .515f
+        val cy = if (portrait) h * .685f else if (s.isEmptyChamber) h * .492f else h * .515f
         val half = (if (portrait) min(w * .465f, h * .289f) else min(w * .224f, h * .37f))
-        val edge = (half / .75f).roundToInt()
+        // The dashed outline needs clear paper under it, unlike a solid cartridge.
+        val edge = (half * (if (s.isEmptyChamber) .84f else 1f) / .75f).roundToInt()
         canvas.save()
         canvas.translate(cx, cy)
         canvas.rotate(8f)
@@ -108,6 +142,7 @@ internal class FilmStorySleeve(context: Context) : View(context) {
         fun set(vararg rgb: Int) = IntArray(rgb.size) { rgb[it] or Color.BLACK }
         fun silver(accent: Int) = set(0xdfdfd8, 0x1a1a19, accent, 0x161615, accent, 0xffffff)
         return when (key) {
+            "original" -> set(0x252d33, 0xf4f3ee, 0xced7dc, 0x9dbbd1, 0xc2d4df, 0x23333f)
             "night" -> set(0x191b22, 0xfff5dd, 0xff583b, 0xfa4a31, 0xcd2e22, 0xfff4e6)
             "silver" -> silver(0xad2926)
             "grey" -> silver(0x186349)

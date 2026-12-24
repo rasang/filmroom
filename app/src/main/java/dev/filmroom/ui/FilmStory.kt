@@ -14,8 +14,14 @@ internal data class FilmStory(
     val doc: String, val url: String, val title: String, val body: String
 ) {
     val name get() = "$brand $model"
+    val isEmptyChamber get() = id == "none"
 
     fun facts(c: Context): List<Pair<Int, String>> {
+        if (isEmptyChamber) return listOf(
+            R.string.film_story_capture to c.getString(R.string.film_story_digital),
+            R.string.film_story_chamber to c.getString(R.string.film_story_empty),
+            R.string.film_story_light to c.getString(R.string.film_story_as_shot)
+        )
         val detail = when (type) {
             "pan" -> R.string.film_story_sensitivity to c.getString(R.string.film_story_pan)
             "orthopan" -> R.string.film_story_sensitivity to c.getString(R.string.film_story_orthopan)
@@ -53,14 +59,22 @@ internal data class FilmStory(
                 .bufferedReader().use { JSONObject(it.readText()) }
             val catalog = json("catalog")
             val strings = json(language)
+            fun serial(no: Int) = String.format(Locale.ROOT, "Nº %03d / %03d", no, catalog.length())
             return buildMap {
+                // A frontispiece outside the numbered film catalog. No fictitious stock or datasheet.
+                val empty = strings.getJSONArray("none")
+                put("none", FilmStory(
+                    id = "none", serial = serial(0), brand = "Filmroom", model = "Original",
+                    line1 = "Original", line2 = "000", ink = "original", kind = "DIGITAL ORIGINAL",
+                    speed = "", process = "", type = "digital", code = "", doc = "", url = "",
+                    title = empty.getString(0), body = empty.getString(1)
+                ))
                 for (key in catalog.keys()) {
                     val item = catalog.getJSONObject(key)
                     val text = strings.optJSONArray(key) ?: continue
                     val lines = item.getJSONArray("lines")
-                    val serial = String.format(Locale.ROOT, "Nº %03d / %03d", item.getInt("no"), catalog.length())
                     put(key, FilmStory(
-                        key, serial, item.getString("brand"), item.getString("model"),
+                        key, serial(item.getInt("no")), item.getString("brand"), item.getString("model"),
                         lines.getString(0), lines.getString(1), item.getString("ink"), item.getString("kind"),
                         item.getString("speed"), item.getString("process"), item.getString("type"),
                         item.optString("code"), item.getString("doc"), item.optString("url"),

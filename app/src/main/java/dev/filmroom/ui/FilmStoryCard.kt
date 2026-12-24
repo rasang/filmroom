@@ -175,8 +175,15 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
             captions[i].setText(caption)
             values[i].text = value
         }
-        use.text = if (current) "✓  " + context.getString(R.string.film_story_active)
-            else context.getString(R.string.film_story_select) + "  →"
+        val action = when {
+            s.isEmptyChamber && current -> R.string.film_story_no_film_active
+            s.isEmptyChamber -> R.string.film_story_no_film_select
+            current -> R.string.film_story_active
+            else -> R.string.film_story_select
+        }
+        (use.layoutParams as LayoutParams).marginStart = if (s.isEmptyChamber) dp(16) else 0
+        info.visibility = if (s.isEmptyChamber) GONE else VISIBLE
+        use.text = if (current) "✓  " + context.getString(action) else context.getString(action) + "  →"
         use.background = pill(if (current) 0xffe5dfd4.toInt() else ink)
         use.setTextColor(if (current) muted else cream)
         showText(false)

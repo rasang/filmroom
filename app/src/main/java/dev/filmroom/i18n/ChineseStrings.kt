@@ -20,7 +20,6 @@ internal object ChineseStrings {
         dev.filmroom.R.string.embedded_lens_distortion_not_applied to "检测到内嵌镜头畸变参数但未应用，可能保留畸变。",
         dev.filmroom.R.string.print_medium_bw_paper to " · 黑白相纸",
         dev.filmroom.R.string.print_medium_bw_film to " · 黑白电影拷贝片",
-        dev.filmroom.R.string.print_medium_bw_help to "所选印相材料是黑白材料，彩色胶片印到它上也会变为黑白。",
         dev.filmroom.R.string.diagnostics_read_rejections_detail to "读取拒绝次数：启动 %1\$d，容量轮替 %2\$d；包括版本不兼容、校验失败或未写完，不等于当前运行丢失的事件数。\\n",
         dev.filmroom.R.string.gpu_progress_last_completed to "刚完成：%1\$s（%2\$d ms）",
         dev.filmroom.R.string.gpu_progress_tile to "块 %1\$d/%2\$d",

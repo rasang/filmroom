@@ -31,4 +31,11 @@
     <string name="film_story_push">증감 +%1$d</string>
     <string name="film_story_reference">참고 자료</string>
     <string name="film_story_mono_speed">주광 EI %1$d · 텅스텐 EI %2$d</string>
+    <string name="film_story_no_film_select">필름 빼기</string>
+    <string name="film_story_no_film_active">필름 없음</string>
+    <string name="film_story_capture">기록 방식</string>
+    <string name="film_story_digital">디지털</string>
+    <string name="film_story_chamber">필름실</string>
+    <string name="film_story_empty">비어 있음</string>
+    <string name="film_story_as_shot">촬영 시 설정</string>
 </resources>
