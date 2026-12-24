@@ -23,7 +23,11 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Modern Android blurs the live editor; older devices use one bounded, progressively blended capture. */
-internal class FilmPickerBackdrop(private val editor: View, private val fallback: FilmPickerFallback) {
+internal class FilmPickerBackdrop(
+    private val editor: View,
+    private val fallback: FilmPickerFallback,
+    private val uniform: Boolean = false,
+) {
     private var captured = false
     private var live: Live? = null
     private var liveUnavailable = false
@@ -37,7 +41,7 @@ internal class FilmPickerBackdrop(private val editor: View, private val fallback
         }
         if (Build.VERSION.SDK_INT >= 31 && !liveUnavailable && editor.isHardwareAccelerated) {
             try {
-                val filter = live ?: Live(editor).also { live = it }
+                val filter = live ?: Live(editor, uniform).also { live = it }
                 filter.show(progress.coerceIn(0f,1f) * radius, edge)
                 return
             } catch (_: RuntimeException) {
@@ -51,7 +55,7 @@ internal class FilmPickerBackdrop(private val editor: View, private val fallback
                 fallback.setImage(it)
             }
         }
-        fallback.show(progress.coerceIn(0f, 1f), edge)
+        fallback.show(progress.coerceIn(0f, 1f), edge, uniform)
     }
 
     fun clear() {
@@ -60,7 +64,7 @@ internal class FilmPickerBackdrop(private val editor: View, private val fallback
     }
 
     @RequiresApi(31)
-    private class Live(private val editor:View) {
+    private class Live(private val editor:View, private val uniform: Boolean) {
         private var applied=false
         private var lastRadius=-1f
         private var lastEdge=-1f
@@ -69,6 +73,13 @@ internal class FilmPickerBackdrop(private val editor: View, private val fallback
         fun show(radius:Float,edge:Float){
             if(applied && lastRadius==radius && lastEdge==edge)return
             val r=radius.coerceAtLeast(.02f)
+            if (uniform) {
+                editor.setRenderEffect(RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
+                applied = true
+                lastRadius = radius
+                lastEdge = edge
+                return
+            }
             val medium=RenderEffect.createBlurEffect(r*.44f,r*.44f,Shader.TileMode.CLAMP)
             val strong=RenderEffect.createBlurEffect(r,r,Shader.TileMode.CLAMP)
             val midMasked=RenderEffect.createBlendModeEffect(medium,
@@ -153,7 +164,7 @@ internal class FilmPickerFallback(context: Context) : View(context) {
         show(progress,edge)
     }
 
-    fun show(amount:Float,sheetTop:Float){
+    fun show(amount:Float,sheetTop:Float,uniform:Boolean=false){
         progress=amount;edge=sheetTop
         val capture=imageShader
         if(amount<=0f||sheetTop<=0f||capture==null){
@@ -161,7 +172,7 @@ internal class FilmPickerFallback(context: Context) : View(context) {
             return
         }
         if(shaderEdge!=sheetTop){
-            paint.shader=ComposeShader(capture,mask(sheetTop,false),PorterDuff.Mode.DST_IN)
+            paint.shader=if (uniform) capture else ComposeShader(capture,mask(sheetTop,false),PorterDuff.Mode.DST_IN)
             shaderEdge=sheetTop
         }
         paint.alpha=(255*amount).roundToInt()

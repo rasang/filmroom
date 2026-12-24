@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_story_read">Read the film story</string>
+    <string name="film_story_prev">Previous film</string>
+    <string name="film_story_next">Next film</string>
+    <string name="film_story_close">Close story</string>
+    <string name="film_story_select">Use film</string>
+    <string name="film_story_active">In use</string>
+    <string name="film_story_info">Info</string>
+    <string name="film_story_story">Story</string>
+    <string name="film_story_source">View source</string>
+    <string name="film_story_source_unavailable">Cannot open the source</string>
+    <string name="film_story_missing">Film information is unavailable</string>
+    <string name="film_story_speed">Speed</string>
+    <string name="film_story_ei">Exposure index</string>
+    <string name="film_story_process">Process</string>
+    <string name="film_story_code">Stock code</string>
+    <string name="film_story_light">Balance</string>
+    <string name="film_story_sensitivity">Sensitivity</string>
+    <string name="film_story_format">Format</string>
+    <string name="film_story_rating">Rating</string>
+    <string name="film_story_pan">Panchromatic</string>
+    <string name="film_story_ortho">Ortho</string>
+    <string name="film_story_red">Extended red</string>
+    <string name="film_story_bw">B&amp;W</string>
+    <string name="film_story_daylight">Daylight</string>
+    <string name="film_story_tungsten">Tungsten</string>
+    <string name="film_story_push">Push +%1$d</string>
+    <string name="film_story_reference">Reference</string>
+    <string name="film_story_mono_speed">Daylight EI %1$d · Tungsten EI %2$d</string>
+</resources>

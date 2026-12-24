@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_story_read">フィルムの物語を読む</string>
+    <string name="film_story_prev">前のフィルム</string>
+    <string name="film_story_next">次のフィルム</string>
+    <string name="film_story_close">閉じる</string>
+    <string name="film_story_select">このフィルムを使う</string>
+    <string name="film_story_active">使用中</string>
+    <string name="film_story_info">資料</string>
+    <string name="film_story_story">物語</string>
+    <string name="film_story_source">出典を見る</string>
+    <string name="film_story_source_unavailable">出典を開けません</string>
+    <string name="film_story_missing">資料がありません</string>
+    <string name="film_story_speed">感度</string>
+    <string name="film_story_ei">露光指数</string>
+    <string name="film_story_process">現像処理</string>
+    <string name="film_story_code">フィルム番号</string>
+    <string name="film_story_light">光源</string>
+    <string name="film_story_sensitivity">感色性</string>
+    <string name="film_story_format">規格</string>
+    <string name="film_story_rating">撮影方式</string>
+    <string name="film_story_pan">全色</string>
+    <string name="film_story_ortho">オルソ</string>
+    <string name="film_story_red">赤感度拡張</string>
+    <string name="film_story_bw">白黒現像</string>
+    <string name="film_story_daylight">デイライト</string>
+    <string name="film_story_tungsten">タングステン</string>
+    <string name="film_story_push">増感 +%1$d</string>
+    <string name="film_story_reference">参考資料</string>
+    <string name="film_story_mono_speed">昼光 EI %1$d · タングステン EI %2$d</string>
+</resources>

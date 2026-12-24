@@ -1,0 +1,313 @@
+package dev.filmroom.ui
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Rect
+import android.view.*
+import android.view.animation.LinearInterpolator
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import androidx.core.view.ViewCompat
+import dev.filmroom.R
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/** A modal sibling of the editor and expanded picker. Neither the deck nor its scroll position moves. */
+internal class FilmStoryOverlay(
+    private val source: FilmStockCard,
+    private val underneath: View,
+    private val editor: View,
+    stories: Map<String, FilmStory>,
+    private val finished: (FilmStockCard?) -> Unit
+) : FrameLayout(source.context) {
+    private val density = resources.displayMetrics.density
+    private fun dp(n: Int) = (density * n).roundToInt()
+    private val originalVisibility = source.visibility
+    private val priorAccess = underneath.importantForAccessibility
+    private val returnFocus = underneath.findFocus()
+    private val fallback = FilmPickerFallback(context)
+    private val blur = FilmPickerBackdrop(underneath, fallback, uniform = true)
+    private val dim = View(context).apply { setBackgroundColor(0x8c090907.toInt()) }
+    private val front = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.FIT_XY
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    // Walk actual attached children so the archive follows brand filters and visual group order.
+    private val pages = (source.parent as ViewGroup).let { deck ->
+        (0 until deck.childCount).mapNotNull { i ->
+            val view = deck.getChildAt(i) as? FilmStockCard ?: return@mapNotNull null
+            stories[view.stockId]?.let { view to it }
+        }
+    }
+    private var index = pages.indexOfFirst { it.first === source }
+    private val card = FilmStoryCard(context) {
+        val selected = pages[index].first
+        dismiss(pick = selected.takeUnless { it.isSelected })
+    }
+    private val bounds = Rect()
+    private val sourcePos = IntArray(2)
+    private val hostPos = IntArray(2)
+    private var started = false
+    private var closing = false
+    private var released = false
+    private var progress = 0f
+    private var anim: ValueAnimator? = null
+    private val lift = PathInterpolator(.23f, .04f, .23f, 1f)
+    private val turn = PathInterpolator(.52f, .03f, .30f, 1f)
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var fromCard = false
+    private var dragging = false
+
+    init {
+        tag = "film-story-overlay"
+        isFocusable = true
+        isFocusableInTouchMode = true
+        dim.tag = "film-story-backdrop"
+        dim.contentDescription = context.getString(R.string.film_story_close)
+        dim.setOnClickListener { dismiss() }
+        if (pages.size > 1) {
+            ViewCompat.addAccessibilityAction(card.headingView, context.getString(R.string.film_story_prev)) { _, _ ->
+                page(-1); true
+            }
+            ViewCompat.addAccessibilityAction(card.headingView, context.getString(R.string.film_story_next)) { _, _ ->
+                page(1); true
+            }
+        }
+        addView(fallback, LayoutParams(-1, -1))
+        addView(dim, LayoutParams(-1, -1))
+        addView(front)
+        addView(card)
+        for (v in listOf(card, front)) v.cameraDistance = dp(1550).toFloat()
+        bind()
+    }
+
+    private fun bind() {
+        val (view, entry) = pages[index]
+        card.bind(entry, view.isSelected)
+        accessibilityPaneTitle = entry.name
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        underneath.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        requestFocus()
+        // Keep only a card-sized front. Never make a second full-resolution copy of the photograph.
+        source.isPressed = false
+        try {
+            val image = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+            source.draw(Canvas(image))
+            front.setImageBitmap(image)
+        } catch (_: OutOfMemoryError) {
+            front.setImageDrawable(FilmStockArtwork.drawable(context, source.stockId))
+        }
+        source.visibility = INVISIBLE
+    }
+
+    override fun onMeasure(w: Int, h: Int) {
+        setMeasuredDimension(MeasureSpec.getSize(w), MeasureSpec.getSize(h))
+        fallback.measure(w, h)
+        dim.measure(w, h)
+        val availableW = (measuredWidth - editor.paddingLeft - editor.paddingRight).coerceAtLeast(1)
+        val availableH = (measuredHeight - editor.paddingTop - editor.paddingBottom).coerceAtLeast(1)
+        val wide = availableH < dp(560) && availableW >= dp(500) && availableW > availableH
+        val cardW: Int
+        val cardH: Int
+        if (wide) {
+            cardW = minOf(dp(620), availableW - dp(32), ((availableH - dp(20)) * 1.5f).toInt()).coerceAtLeast(1)
+            cardH = (cardW / 1.5f).roundToInt()
+        } else {
+            cardW = minOf(dp(390), (availableW * .91f).roundToInt()).coerceAtLeast(1)
+            cardH = minOf((cardW * 1.57f).roundToInt(), availableH - dp(48)).coerceAtLeast(1)
+        }
+        val x = editor.paddingLeft + (availableW - cardW) / 2
+        val y = editor.paddingTop + (availableH - cardH) / 2
+        bounds.set(x, y, x + cardW, y + cardH)
+        val cw = MeasureSpec.makeMeasureSpec(cardW, MeasureSpec.EXACTLY)
+        val ch = MeasureSpec.makeMeasureSpec(cardH, MeasureSpec.EXACTLY)
+        card.measure(cw, ch)
+        front.measure(cw, ch)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        fallback.layout(0, 0, width, height)
+        dim.layout(0, 0, width, height)
+        card.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        front.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        if (!started) {
+            started = true
+            frame(0f)
+            animateValue(0f, 1f, 650, ::frame)
+        }
+    }
+
+    /** Two faces share one pivot. Change faces edge-on, so the lettering never reads backwards. */
+    private fun frame(p: Float) {
+        progress = p
+        val move = lift.getInterpolation((p / .81f).coerceAtMost(1f))
+        val spin = turn.getInterpolation((p / .89f).coerceAtMost(1f))
+        val back = spin >= .5f
+        card.visibility = if (back) VISIBLE else INVISIBLE
+        front.visibility = if (back) INVISIBLE else VISIBLE
+        val face = if (back) card else front
+        source.getLocationInWindow(sourcePos)
+        getLocationInWindow(hostPos)
+        val dx = sourcePos[0] - hostPos[0] + source.width * .5f - bounds.exactCenterX()
+        val dy = sourcePos[1] - hostPos[1] + source.height * .5f - bounds.exactCenterY()
+        val direction = if (dx > 0) -1f else 1f
+        val arc = if (p == 1f) 0f else sin(Math.PI * p).toFloat()
+        face.translationX = dx * (1 - move)
+        face.translationY = dy * (1 - move) - arc * dp(12)
+        face.scaleX = (1 - move) * source.width / bounds.width() + move + .02f * arc
+        face.scaleY = (1 - move) * source.height / bounds.height() + move + .02f * arc
+        face.rotationY = (spin - if (back) 1f else 0f) * 180 * direction
+        face.rotation = -3f * direction * arc
+        face.rotationX = 5f * arc
+        card.sheen = ((p - .38f) / .62f).coerceIn(0f, 1f)
+        val fog = (p * 1.6f).coerceAtMost(1f)
+        dim.alpha = fog
+        blur.setProgress(fog, dp(21).toFloat(), underneath.height.toFloat())
+    }
+
+    private fun animateValue(from: Float, to: Float, millis: Long, update: (Float) -> Unit, end: () -> Unit = {}) {
+        anim?.cancel()
+        if (from == to || !ValueAnimator.areAnimatorsEnabled()) {
+            update(to)
+            end()
+            return
+        }
+        val a = ValueAnimator.ofFloat(from, to)
+        anim = a
+        a.duration = millis
+        a.interpolator = LinearInterpolator()
+        a.addUpdateListener { update(it.animatedValue as Float) }
+        a.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) { if (anim === animation) anim = null }
+            override fun onAnimationEnd(animation: Animator) {
+                if (anim !== animation) return
+                anim = null
+                end()
+            }
+        })
+        a.start()
+    }
+
+    private fun drag(fraction: Float) {
+        card.translationX = fraction * card.width
+        card.rotationY = 14f * fraction
+        card.rotation = 5f * fraction
+    }
+
+    private fun page(step: Int) {
+        if (anim != null || closing || pages.size < 2) return
+        val start = card.translationX / card.width.coerceAtLeast(1)
+        var swapped = false
+        animateValue(0f, 1f, 335, { p ->
+            if (!swapped && p >= .4f) {
+                swapped = true
+                index = (index + step + pages.size) % pages.size
+                bind()
+            }
+            if (!swapped) {
+                val t = p / .4f
+                drag(start - step * .42f * t)
+                card.alpha = 1f - t
+            } else {
+                val t = (1f - p) / .6f
+                drag(step * .38f * t * t)
+                card.alpha = 1f - t * t
+            }
+        })
+    }
+
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        if (closing || anim != null) return true
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = e.x
+                downY = e.y
+                fromCard = bounds.contains(e.x.toInt(), e.y.toInt())
+                dragging = false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> fromCard = false
+            MotionEvent.ACTION_MOVE -> if (fromCard && pages.size > 1) {
+                val dx = e.x - downX
+                if (abs(dx) > slop && abs(dx) > abs(e.y - downY) * 1.25f) {
+                    dragging = true
+                    followFinger(dx)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun followFinger(dx: Float) {
+        drag((dx / card.width.coerceAtLeast(1) * .68f).coerceIn(-.6f, .6f))
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (closing || anim != null || !dragging) return true
+        val dx = e.x - downX
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> followFinger(dx)
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_DOWN -> {
+                dragging = false
+                if (e.actionMasked == MotionEvent.ACTION_UP && abs(dx) >= dp(42)) {
+                    page(if (dx < 0) 1 else -1)
+                } else {
+                    val start = card.translationX / card.width.coerceAtLeast(1)
+                    animateValue(0f, 1f, 165, { drag(start * (1f - it) * (1f - it)) })
+                }
+            }
+        }
+        return true
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_ESCAPE -> { dismiss(); return true }
+                KeyEvent.KEYCODE_DPAD_LEFT -> { page(-1); return true }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { page(1); return true }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    fun dismiss(animated: Boolean = true, pick: FilmStockCard? = null) {
+        if (released || closing && animated) return
+        closing = true
+        card.alpha = 1f
+        fun detach() {
+            if (released) return
+            (parent as? ViewGroup)?.removeView(this)
+            release()
+            finished(pick)
+        }
+        if (animated && progress > 0f) animateValue(progress, 0f, (450 * progress).toLong(), ::frame, ::detach)
+        else detach()
+    }
+
+    override fun onDetachedFromWindow() {
+        release()
+        super.onDetachedFromWindow()
+    }
+
+    private fun release() {
+        if (released) return
+        released = true
+        anim?.cancel()
+        blur.clear()
+        front.setImageDrawable(null)
+        source.visibility = originalVisibility
+        underneath.importantForAccessibility = priorAccess
+        if (!underneath.isInTouchMode) returnFocus?.requestFocus()
+    }
+}

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="film_story_read">翻看胶卷故事</string>
+    <string name="film_story_prev">上一卷</string>
+    <string name="film_story_next">下一卷</string>
+    <string name="film_story_close">收起故事</string>
+    <string name="film_story_select">选用这卷</string>
+    <string name="film_story_active">正在使用</string>
+    <string name="film_story_info">资料</string>
+    <string name="film_story_story">故事</string>
+    <string name="film_story_source">查阅原始资料</string>
+    <string name="film_story_source_unavailable">无法打开资料链接</string>
+    <string name="film_story_missing">暂无这卷胶片的资料</string>
+    <string name="film_story_speed">感光度</string>
+    <string name="film_story_ei">曝光指数</string>
+    <string name="film_story_process">冲洗工艺</string>
+    <string name="film_story_code">胶片编号</string>
+    <string name="film_story_light">光源平衡</string>
+    <string name="film_story_sensitivity">感色类型</string>
+    <string name="film_story_format">胶片系统</string>
+    <string name="film_story_rating">拍摄方式</string>
+    <string name="film_story_pan">全色</string>
+    <string name="film_story_ortho">正色</string>
+    <string name="film_story_red">扩展红敏</string>
+    <string name="film_story_bw">黑白显影</string>
+    <string name="film_story_daylight">日光型</string>
+    <string name="film_story_tungsten">灯光型</string>
+    <string name="film_story_push">迫冲 +%1$d</string>
+    <string name="film_story_reference">参考资料</string>
+    <string name="film_story_mono_speed">日光 EI %1$d · 钨丝灯 EI %2$d</string>
+</resources>

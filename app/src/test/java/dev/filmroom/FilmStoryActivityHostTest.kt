@@ -1,0 +1,219 @@
+package dev.filmroom
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import dev.filmroom.i18n.L10n
+import dev.filmroom.io.PhotoSource
+import dev.filmroom.model.EditorState
+import dev.filmroom.ui.FilmStockCard
+import dev.filmroom.ui.FilmStory
+import dev.filmroom.ui.PhotoView
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.time.Duration
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w360dp-h800dp-port-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class FilmStoryActivityHostTest {
+    private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+
+    private fun await(done: () -> Boolean) {
+        repeat(1000) {
+            advance(10)
+            if (done()) return
+            Thread.sleep(6)
+        }
+        fail("The editor did not reach the expected state")
+    }
+
+    @Test fun everyStockHasAnIndependentOfflineStory() {
+        val assets = RuntimeEnvironment.getApplication().assets
+        val catalog = assets.open("engine-data/profile_catalog.json").bufferedReader().use {
+            JSONObject(it.readText()).getJSONArray("profiles")
+        }
+        val ids = (0 until catalog.length()).map { catalog.getJSONObject(it) }
+            .filter { it.getString("kind") in listOf("negative", "reversal") }.map { it.getString("id") }.toSet()
+        for (language in L10n.supported) {
+            val records = FilmStory.load(assets, language)
+            assertEquals(ids, records.keys)
+            assertFalse("none" in records)
+            assertEquals(ids.size, records.values.map { it.serial }.distinct().size)
+            assertEquals(ids.size, records.values.map { it.body }.distinct().size)
+            assertTrue(records.values.all { it.title.isNotBlank() && it.body.isNotBlank() && it.doc.isNotBlank() })
+            assertTrue(records.values.all { it.url.isEmpty() || it.url.startsWith("https://") })
+            assertEquals("EI 1600", records.getValue("kodak_portra_800_push1").speed)
+            assertEquals("EI 3200", records.getValue("kodak_portra_800_push2").speed)
+        }
+    }
+
+    @Test fun holdReleaseBrowseBackAndExplicitSelection() {
+        resetAndroidViewModelFactoryForHostTest()
+        val app = RuntimeEnvironment.getApplication()
+        L10n.choose(app, "zh")
+        app.getSharedPreferences("local-session", 0).edit().clear().commit()
+        app.getSharedPreferences("film-picker-ui", 0).edit().clear().commit()
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val a = host.get()
+            val vm = MainActivity::class.java.getDeclaredMethod("getModel").apply { isAccessible = true }
+                .invoke(a) as EditorViewModel
+            @Suppress("UNCHECKED_CAST")
+            val state = EditorViewModel::class.java.getDeclaredField("mutable").apply { isAccessible = true }
+                .get(vm) as MutableStateFlow<EditorUiState>
+            val operation = EditorViewModel::class.java.getDeclaredField("operationJob").apply { isAccessible = true }
+            await { (operation.get(vm) as? Job)?.isCompleted == true }
+            vm.localDetailEnabled = false
+            (MainActivity::class.java.getDeclaredField("photo").apply { isAccessible = true }.get(a) as PhotoView)
+                .disableDetail()
+            vm.renderPreview = { src, _, _, _ -> src.copy(Bitmap.Config.ARGB_8888, false) }
+            vm.detailPreviewEdge = { 96 }
+            val original = EditorState(filmStock = "kodak_portra_400")
+            val photo = android.graphics.BitmapFactory.decodeFile("src/test/resources/queue/public-source.jpg")!!
+            state.value = EditorUiState(
+                photo = PhotoSource(File(app.cacheDir, "film-story"), "fixture.jpg", "image/jpeg", 638, 480, 0),
+                original = photo, rendered = photo.copy(Bitmap.Config.ARGB_8888, false),
+                parameters = original, renderedParameters = original
+            )
+            val root = a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+            fun find(tag: String) = root.findViewWithTag<View>(tag)
+            fun get(tag: String) = checkNotNull(find(tag)) { "Missing $tag" }
+            fun layout(w: Int = 360, h: Int = 800) {
+                root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                root.layout(0, 0, w, h)
+            }
+            fun capture(name: String) {
+                val out = System.getProperty("filmroom.filterReviewDir") ?: return
+                val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+                root.draw(Canvas(image))
+                File(out).mkdirs()
+                File(out, "story-$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                image.recycle()
+            }
+            fun touch(action: Int, x: Float, y: Float, start: Long) {
+                val e = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0)
+                try { root.dispatchTouchEvent(e) } finally { e.recycle() }
+            }
+            val modal = "film-story-overlay"
+            await { find("filmStock") != null }
+            get("filmStock").performClick()
+            await { find("film-selector") != null }
+            layout()
+            assertFalse(get("none").isLongClickable)
+            val card = get("kodak_portra_400") as FilmStockCard
+            val origin = IntArray(2)
+            val container = IntArray(2)
+            card.getLocationInWindow(origin)
+            root.getLocationInWindow(container)
+            val cx = (origin[0] - container[0] + card.width * .5f).coerceIn(10f, 332f)
+            val cy = origin[1] - container[1] + card.height * .5f
+            val start = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, cx, cy, start)
+            advance(ViewConfiguration.getLongPressTimeout() + 120L)
+            await { find(modal) != null }
+            layout()
+            touch(MotionEvent.ACTION_UP, cx, cy, start)
+            advance(850); layout()
+            assertEquals(original, state.value.parameters)
+            assertEquals("Kodak Portra 400", get(modal).accessibilityPaneTitle)
+            capture("portra")
+            get("film-story-info").performClick()
+            layout()
+            assertEquals(View.VISIBLE, get("film-story-link").visibility)
+            capture("source")
+            for (action in listOf("prev", "next", "close")) assertNull(find("film-story-$action"))
+            fun swipe(dx: Float) {
+                val time = SystemClock.uptimeMillis()
+                touch(MotionEvent.ACTION_DOWN, 180f, 320f, time)
+                touch(MotionEvent.ACTION_MOVE, 180f + dx * .45f, 320f, time)
+                touch(MotionEvent.ACTION_MOVE, 180f + dx * .9f, 320f, time)
+                touch(MotionEvent.ACTION_UP, 180f + dx, 320f, time)
+                advance(480); layout()
+            }
+            swipe(-30f)
+            assertEquals("Kodak Portra 400", get(modal).accessibilityPaneTitle)
+            swipe(-135f)
+            val afterLeft = get(modal).accessibilityPaneTitle
+            assertNotEquals("Kodak Portra 400", afterLeft)
+            swipe(135f)
+            assertEquals("Kodak Portra 400", get(modal).accessibilityPaneTitle)
+            swipe(-135f)
+            assertEquals(afterLeft, get(modal).accessibilityPaneTitle)
+            advance(480); layout()
+            assertNotEquals("Kodak Portra 400", get(modal).accessibilityPaneTitle)
+            assertEquals(original, state.value.parameters)
+            assertFalse((get("film-story-text") as TextView).text.isEmpty())
+            layout(800, 360)
+            capture("wide")
+            layout()
+            a.onBackPressedDispatcher.onBackPressed()
+            advance(640); layout()
+            assertNull(find(modal))
+            assertEquals(View.VISIBLE, card.visibility)
+            assertSame(card, get("kodak_portra_400"))
+            assertEquals(original, state.value.parameters)
+
+            get("film-stock-expand").performClick()
+            layout(); advance(520); layout()
+            val grid = get("film-stock-grid") as ScrollView
+            val deck = get("film-stock-deck") as ViewGroup
+            val cine = get("cinestill_800t") as FilmStockCard
+            grid.scrollTo(0, cine.top)
+            val scroll = grid.scrollY
+            assertTrue(cine.performLongClick())
+            await { find(modal) != null }
+            layout(); advance(800); layout()
+            capture("cine")
+            val tap = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, 180f, 220f, tap)
+            touch(MotionEvent.ACTION_UP, 180f, 220f, tap)
+            advance(600); layout()
+            assertEquals("CineStill 800T", get(modal).accessibilityPaneTitle)
+            val back = SystemClock.uptimeMillis()
+            touch(MotionEvent.ACTION_DOWN, 180f, 735f, back)
+            touch(MotionEvent.ACTION_UP, 180f, 735f, back)
+            advance(650); layout()
+            assertNull(find(modal))
+            assertSame(grid, get("film-stock-grid"))
+            assertEquals(scroll, grid.scrollY)
+            assertEquals(original, state.value.parameters)
+            get("film-stock-group-by-style").performClick()
+            layout(); advance(500); layout()
+            val pos = deck.indexOfChild(cine)
+            val next = (pos + 1 until deck.childCount).map { deck.getChildAt(it) }
+                .filterIsInstance<FilmStockCard>().first { it.stockId != "none" }
+            grid.scrollTo(0, cine.top)
+            assertTrue(cine.performLongClick())
+            layout(); advance(850); layout()
+            swipe(-130f)
+            assertEquals(original, state.value.parameters)
+            get("film-story-apply").performClick()
+            advance(1300); layout()
+            assertNull(find(modal))
+            assertNull(find("film-stock-expanded"))
+            assertEquals(next.stockId, state.value.parameters.filmStock)
+            assertTrue(get(next.stockId).isSelected)
+            vm.cancel()
+        }
+    }
+}
