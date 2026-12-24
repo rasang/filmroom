@@ -52,6 +52,34 @@ class PreviewRefinementHostTest {
             assertEquals(listOf(false,true,false),calls);vm.cancel()
         }finally{Dispatchers.resetMain()}
     }
+    @Test fun importedPortraitAndLandscapeCanSettleAt768BelowTheRefinedGpuGate()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm,s)=setup()
+            for (portrait in listOf(true,false)) {
+                val w=if(portrait)576 else 768
+                val h=if(portrait)768 else 576
+                val src=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
+                s.value=EditorUiState(photo=PhotoSource(File("unused"),"test","image/jpeg",
+                    if(portrait)3888 else 5184,if(portrait)5184 else 3888,0),original=src,startupReady=true)
+                val calls=mutableListOf<Boolean>()
+                vm.detailPreviewEdge={ dev.filmroom.engine.NativeMemoryPolicy.previewEdge(396,true,it.width,it.height) }
+                vm.renderPreview={source,_,_,detail->
+                    assertSame(src,source)
+                    calls+=detail
+                    Bitmap.createBitmap(if(detail)w else w*2/3,if(detail)h else h*2/3,Bitmap.Config.ARGB_8888)
+                }
+                vm.parameters(EditorState())
+                advanceUntilIdle()
+                assertEquals(listOf(false,true),calls)
+                assertEquals(w,s.value.rendered!!.width)
+                assertEquals(h,s.value.rendered!!.height)
+                assertFalse(s.value.previewRefining)
+            }
+            vm.cancel()
+        } finally { Dispatchers.resetMain() }
+    }
+
     @Test fun wholeRefinementCanPublish1536WhileImportAndQuickStayBounded()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

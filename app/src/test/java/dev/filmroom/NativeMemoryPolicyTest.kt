@@ -14,6 +14,19 @@ class NativeMemoryPolicyTest {
    assertTrue(P.previewEdge(budget,true) in setOf(512,768))
   }
  }
+ @Test fun settledTierChargesTheOrientedFrameAndRetainsSafety(){
+  for((w,h) in listOf(576 to 768,768 to 576)){
+   assertEquals(512,P.previewEdge(396,false,w,h))
+   assertEquals(768,P.previewEdge(396,true,w,h))
+   // 96 MiB + 540 B/pixel + 16 MiB safety = 339.8125 MiB.
+   assertEquals(512,P.previewEdge(339,true,w,h))
+   assertEquals(768,P.previewEdge(340,true,w,h))
+   assertEquals(768,P.previewEdge(416,true,w,h))
+  }
+  assertEquals(512,P.previewEdge(396,true,768,768))
+  assertEquals(768,P.previewEdge(416,true,768,768))
+  assertFalse(P.detailFits(768,768,396))
+ }
  @Test fun baselineAdmissionUsesActualSizeAndNeverInflatesBudget(){
   assertFalse(P.previewFitsBudget(512,512,128))
   assertFalse(P.previewFitsBudget(512,512,223))

@@ -448,7 +448,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     internal var renderPreview:suspend (Bitmap,EditorState,PhotoSource?,Boolean)->Bitmap = { source,params,photo,settled -> engine.render(source,params,"preview",photo,settled) }
     internal var borderProvider:dev.filmroom.border.BorderProvider=dev.filmroom.border.BorderCatalog
-    internal var detailPreviewEdge:()->Int = { engine.previewEdge(true) }
+    internal var detailPreviewEdge:(Bitmap)->Int = { engine.settledPreviewEdge(it) }
     private var processedPhoto:PhotoSource?=null
     private var processedScience:String?=null
     private var processedBitmap:Bitmap?=null
@@ -720,7 +720,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     delay(REFINEMENT_SETTLE_MS)
                     if(!previewForeground || exportRenderingActive || request!=generation || mutable.value.photo!==activePhoto)return@launch
                     try {
-                        val target=minOf(detailPreviewEdge(),maxOf(source.width,source.height))
+                        val target=minOf(detailPreviewEdge(source),maxOf(source.width,source.height))
                         if(target>responsivePhotoEdge)publish(true)
                         if(pendingRefinement?.let{it.photo===activePhoto && it.science==science}==true)pendingRefinement=null
                     } catch(c:CancellationException) {throw c}

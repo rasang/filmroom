@@ -179,7 +179,8 @@ class FilmEngine(private val context: Context) {
             dispatcher?.close();renderMutex.unlock()
         }
     }
-    internal fun previewEdge(settled:Boolean)=NativeMemoryPolicy.previewEdge(memoryBudgetMiB(),settled)
+    internal fun settledPreviewEdge(source:Bitmap)=
+        NativeMemoryPolicy.previewEdge(memoryBudgetMiB(),true,source.width,source.height)
     /** Independent, explicit zoom tier; never falls back to a cosmetically enlarged preview. */
     suspend fun renderZoom(source:Bitmap,photo:PhotoSource,parameters:EditorState,edge:Int):Bitmap {
         require(edge==2048 || edge==3072)
@@ -201,7 +202,7 @@ class FilmEngine(private val context: Context) {
         val job=currentCoroutineContext()
         val preparationStart=System.nanoTime()
         trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
-        val budget=memoryBudgetMiB()
+        var budget=memoryBudgetMiB()
         val preImaging=parameters.filmBorder && parameters.filmBorderStage==1
         val zoomRequested=mode=="zoom-preview"
         require(refinementEdge==NativeMemoryPolicy.REFINED_PREVIEW_EDGE || (zoomRequested && refinementEdge in setOf(2048,3072)))
@@ -211,11 +212,22 @@ class FilmEngine(private val context: Context) {
             trace.previewStage(PreviewFailureStage.CAPABILITIES)
             val capabilities=try{JSONObject(NativeFilmBridge.nativeCapabilities())}catch(_:UnsatisfiedLinkError){JSONObject()}
             if((if(zoomRequested)PreviewNativeContract.supportsZoomRefinedBitmap(capabilities,refinementEdge)else PreviewNativeContract.supportsRefinedBitmap(capabilities)) && (!preImaging || capabilities.optInt("preImagingAbi")==1)) {
-                return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge)
+                try {
+                    return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge)
+                } catch(e:EngineException) {
+                    // A large halo or other resident work can prevent the 1536 plan.
+                    // Its leases have unwound. Allow one genuine 768 render, never a zoom substitute.
+                    if(zoomRequested || e.failure!=EngineFailure.BUDGET)throw e
+                    job.ensureActive()
+                    trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
+                    budget=memoryBudgetMiB()
+                }
             }
         }
         if(zoomRequested)throw EngineException(EngineFailure.BUDGET)
-        val frameEdge=NativeMemoryPolicy.previewEdge(budget,settled)
+        val frameEdge=NativeMemoryPolicy.previewEdge(budget,settled,source.width,source.height)
+        // Memory may have changed since scheduling. Don't overwrite QUICK with another 512.
+        if(settled && frameEdge==NativeMemoryPolicy.QUICK_PREVIEW_EDGE)throw EngineException(EngineFailure.BUDGET)
         // Budget the complete frame, not merely the photograph. Use frozen geometry to
         // choose the source grid before decoding RAW or allocating the composite.
         val edge=if(preImaging){
@@ -244,6 +256,7 @@ class FilmEngine(private val context: Context) {
         // Admit the actual complete canvas (including rails), not only the aperture.
         // Refuse insufficient memory before engine/cache/result allocation.
         if(!NativeMemoryPolicy.previewFitsBudget(width,height,budget))throw EngineException(EngineFailure.BUDGET)
+        if(settled && !NativeMemoryPolicy.detailFits(width,height,budget))throw EngineException(EngineFailure.BUDGET)
         trace.previewStage(PreviewFailureStage.ASSET_PREPARATION)
         val data=copyData();job.ensureActive()
         timing?.handle(synchronized(handleLock){handle==0L})
@@ -364,7 +377,7 @@ class FilmEngine(private val context: Context) {
     } } } }
     /** Dedicated GPU-only refinement. Its bounded native planner includes source,
      * result and tile working memory inside the SAME budget used by ordinary work.
-     * Failure is propagated to the existing refinement handler, which keeps512. */
+     * Budget rejection may use the ordinary settled tier. Other failures keep QUICK. */
     private suspend fun renderRefined(photo:PhotoSource,parameters:EditorState,budget:Int,trace:OperationTrace,
         timing:PreviewTiming?,capture:(Bitmap)->Unit,frameEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Bitmap {
         val job=currentCoroutineContext()

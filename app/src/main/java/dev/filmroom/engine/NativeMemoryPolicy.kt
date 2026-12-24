@@ -21,14 +21,21 @@ object NativeMemoryPolicy {
         require(budgetMiB in 128..512)
         return 96L*MIB+width.toLong()*height*76L<budgetMiB.toLong()*MIB
     }
-    // Preserve the existing settled-work admission gate. Native planning then
-    // independently rejects any1536 geometry/effects that do not fit this budget.
+    // The GPU whole-photo route still needs its original working budget.
     const val REFINED_MIN_BUDGET_MIB=416
-    // 768² costs 384 MiB native + 15.75 MiB direct buffers/result. Keep margin.
-    fun previewEdge(budgetMiB:Int,settled:Boolean=false):Int {
+    // The ordinary 768 tier uses the actual oriented thumbnail, not a worst-case square.
+    // Source-free callers keep the conservative square estimate. The worker checks the
+    // complete pre-imaging canvas and obtains the real lease before entering JNI.
+    fun previewEdge(budgetMiB:Int,settled:Boolean=false,
+                    width:Int=DETAIL_PREVIEW_EDGE,height:Int=DETAIL_PREVIEW_EDGE):Int {
         require(budgetMiB in 128..512)
-        return if(settled && budgetMiB>=416)DETAIL_PREVIEW_EDGE else QUICK_PREVIEW_EDGE
+        if(!settled)return QUICK_PREVIEW_EDGE
+        require(width>0 && height>0)
+        return if(detailFits(width.coerceAtMost(DETAIL_PREVIEW_EDGE),
+                height.coerceAtMost(DETAIL_PREVIEW_EDGE),budgetMiB)) DETAIL_PREVIEW_EDGE else QUICK_PREVIEW_EDGE
     }
+    internal fun detailFits(width:Int,height:Int,budgetMiB:Int):Boolean =
+        NativeWorkReservations.previewEstimate(width,height)+NativeWorkReservations.SAFETY_BYTES<=budgetMiB*MIB
     /** Never lower the requested quality or raise the budget. The actual aspect ratio
      * may fit even when a square 512 preview would not. Cache candidates and direct
      * buffers remain separately charged by their existing admission owners. */

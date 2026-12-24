@@ -18,6 +18,7 @@ interface RetainedNativeWork:AutoCloseable {
 
 /** Shared by engine and codec callers. Only heavyweight JNI work holds a lease; planning never does. */
 object NativeWorkReservations {
+    internal const val SAFETY_BYTES=16L*NativeMemoryPolicy.MIB
     internal const val MAX_ESTIMATE_BYTES = 2L * 1024 * NativeMemoryPolicy.MIB
     private val limiter=NativeWorkLimiter { !ExportWorkAdmissions.prewarmBlocked }
     /** Read-only retry gate; does not raise capacity or alter reservation accounting. */
@@ -75,7 +76,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             // Read only atomics/StateFlow here. Queue activity is published before
             // preemptIdle takes this same lock, closing check/register races.
             if(!idleAllowed())return null
-            val charge=Math.addExact(estimate,16L*NativeMemoryPolicy.MIB)
+            val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
             val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)memory.availableBytes-memory.thresholdBytes else 0L
             val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
             if(memory.lowMemory || count!=0 || foregroundWaiters!=0 || idlePreempt!=null || evicting.isNotEmpty() || charge>capacity || reserved>capacity-charge)return null
@@ -98,7 +99,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     }
     /** Detail-only ownership. Normal export/codec admission and eviction stay unchanged. */
     fun retainForWork(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):RetainedNativeWork {
-        val reservation=retain(Math.addExact(estimate,16L*NativeMemoryPolicy.MIB),memory,onPressure)
+        val reservation=retain(Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES),memory,onPressure)
         return object:RetainedNativeWork {
             private var closed=false
             private var workers=0
@@ -128,7 +129,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     }
     private fun acquire(estimate:Long,memory:NativeMemorySnapshot):Attempt=synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
-        val charge=Math.addExact(estimate,16L*NativeMemoryPolicy.MIB)
+        val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
         val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)
             memory.availableBytes-memory.thresholdBytes else 0L
         // Keep Android's low-memory threshold plus 64 MiB untouched, then use
