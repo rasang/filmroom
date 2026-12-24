@@ -16,7 +16,7 @@ import dev.filmroom.R
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private const val STORY_CARD_SCALE = .95f
+private const val STORY_CARD_SCALE = .92f
 
 /** A modal sibling of the editor and expanded picker. Neither the deck nor its scroll position moves. */
 internal class FilmStoryOverlay(
