@@ -110,7 +110,10 @@ class FilmPickerOverlayHostTest {
         val bw=cards[1]
         val originalHeight=color.height
         assertTrue(cards.all{it.thumbnail==null})
-        f.attach();f.picker.expand();f.settle()
+        // MainActivity attaches and opens before the next layout pass. Measuring
+        // the empty overlay first would leave the manually laid-out deck at 0 px.
+        f.host.addView(f.picker,FrameLayout.LayoutParams(-1,-1))
+        f.picker.expand();f.layout();f.settle()
         fun waitFor(card:FilmStockCard){
             val deadline=System.nanoTime()+10_000_000_000L
             while(card.thumbnail==null && System.nanoTime()<deadline){
@@ -121,7 +124,8 @@ class FilmPickerOverlayHostTest {
             f.settle()
         }
         waitFor(bw)
-        assertTrue(color.height>originalHeight)
+        assertTrue("expanded=${color.height} compact=$originalHeight",color.height>originalHeight)
+        assertEquals(color.layoutParams.height,color.height)
         assertEquals(color.top,cards[2].top)
         assertTrue(cards[3].top>=color.bottom)
         val neutral=bw.thumbnail!!.getPixel(96,96)

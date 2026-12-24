@@ -298,10 +298,12 @@ internal class FilmPickerOverlay(
     }
 
     private fun cellWidth():Int=((if(width>0)width else editor.width)-editor.paddingLeft-editor.paddingRight-dp(24)-2*gap).coerceAtLeast(3)/3
-    private fun cardWidth()=sharedCardWidth.takeIf{it>0}?.coerceAtMost(cellWidth()) ?: cellWidth()
+    // Fill the cell in photo mode. The compact carousel has its own narrower viewport.
+    private fun cardWidth()=if(previewSource!=null)cellWidth()
+        else sharedCardWidth.takeIf{it>0}?.coerceAtMost(cellWidth()) ?: cellWidth()
     private fun compactHeight()=sharedCardHeight.takeIf{it>0} ?: rowHeight
     private fun cardHeight()=if(previewSource==null)compactHeight()
-        else maxOf(compactHeight(),minOf(cardWidth(),dp(184))+footerHeight)
+        else maxOf(compactHeight()+dp(12),minOf(cardWidth(),dp(184))+footerHeight)
 
     /** Keep the viewport ahead of a single prefetched row. No entire-catalog render on open. */
     private fun scheduleThumbnails(){
@@ -603,6 +605,7 @@ internal class FilmPickerOverlay(
         empty.translationY=grid.translationY;empty.alpha=clamp((p-.32f)/.55f)
         val gridScroll=grid.scrollY
         val cw=cardWidth().toFloat()
+        val compactW=compactCardWidth()
         val compactH=compactHeight()
         val footer=footerHeight
         val animatedHeight=mix(compactH.toFloat(),cardHeight().toFloat(),p).roundToInt()
@@ -613,7 +616,7 @@ internal class FilmPickerOverlay(
                 continue
             }
             if(previewSource!=null && v is FilmStockCard){
-                if(v===noFilm && noFilmInHeading)v.fold() else v.placement(p,compactH,footer)
+                if(v===noFilm && noFilmInHeading)v.fold() else v.placement(p,compactW,compactH,footer)
             }
             val i = slot.compactIndex
             val start = startFor(choicesNow[i].id, i)

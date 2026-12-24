@@ -15,6 +15,7 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
     private val density=resources.displayMetrics.density
     private fun dp(n:Float)=n*density
     private var progress=-1f
+    private var compactWidth=0
     private var compactHeight=0
     private var footerHeight=0
     private var loaded=0L
@@ -26,9 +27,10 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
             invalidate()
         }
 
-    fun placement(p:Float,compact:Int,footer:Int){
-        if(p==progress && compactHeight==compact && footerHeight==footer)return
-        compactHeight=compact
+    fun placement(p:Float,fromWidth:Int,fromHeight:Int,footer:Int){
+        if(p==progress && compactWidth==fromWidth && compactHeight==fromHeight && footerHeight==footer)return
+        compactWidth=fromWidth
+        compactHeight=fromHeight
         footerHeight=footer
         progress=p
         invalidate()
@@ -52,6 +54,10 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
                 textSize=sp*resources.displayMetrics.scaledDensity
                 typeface=Typeface.create(if(bold)"sans-serif-medium" else "sans-serif",Typeface.NORMAL)
             }
+            // Keep a nearly fitting word such as Kodachrome intact. Cap the adjustment
+            // so larger accessibility fonts can still wrap normally.
+            val longest=label.split(' ').maxOf{brush.measureText(it)}
+            if(longest>space)brush.textScaleX=((space-1)/longest).coerceAtLeast(.90f)
             return StaticLayout.Builder.obtain(label,0,label.length,brush,space)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL).setIncludePad(false)
                 .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).setMaxLines(limit)
@@ -75,7 +81,8 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
         val photoHeight=(height-footerHeight).toFloat()
         val reveal=((p-.15f)/.70f).coerceIn(0f,1f)
         val footer=((p-.48f)/.50f).coerceIn(0f,1f)
-        box.set(0f,0f,w,h)
+        val insetX=(w-compactWidth).coerceAtLeast(0f)*.5f*(1f-p)
+        box.set(insetX,0f,w-insetX,h)
         brush.style=Paint.Style.FILL
         brush.color=FilmroomPalette.raised
         brush.alpha=if(isSelected)255 else (255*reveal).roundToInt()
