@@ -1,6 +1,6 @@
 {
-  "form": "Reviewed 135, APS IX240, 35mm cine can and 16mm cine can models.",
-  "methods": "Original geometry, measured form, reproduced label layout and Filmroom studio camera. Finish is approximate. No packaging photo pixels or frame capability inferred from model.",
+  "form": "135, 120 foil, 120 spool, APS IX240, 35 mm and 16 mm cinema tins.",
+  "methods": "Studio v1 offline reconstruction. Entries document earlier sources and editions. Model and reference hashes describe inputs. Image hashes and bounds pin the current picker. No packaging photographs included.",
   "legacyPhysicalAliases": {
     "kodak_ektachrome_e100_2": "kodak_ektachrome_100",
     "kodak_double_x_5222": "kodak_doublex"
@@ -12,13 +12,13 @@
       "path": "kodak_pro_image_100.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "6c2c83d96b82269547d291992b57be133283f5897af013017263287cb19c7248",
-      "bytes": 12878,
+      "sha256": "6783a6f05e71ddba1c34ec907d7bceebcccdbf3276ae4786cc9aa8446f732ac1",
+      "bytes": 10472,
       "source_url": "https://eltilichecr.com/cdn/shop/files/Copia_de_Pro_Image.png?v=1753532088&width=1346",
       "format_reference_url": "https://kodakprofessional.com/sites/default/files/files/resources/Kodak%20Catalogue%20-%20Final%20-%20High%20Res%20%28Print%29.pdf#page=2",
       "model": "kodak_pro_image_100.blend",
@@ -32,13 +32,13 @@
       "path": "ilford_delta_100.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "c38ffe2bc2efc30600833cb9792f36424c4c4503ad20f9f1ecd88e37e97a4962",
-      "bytes": 12938,
+      "sha256": "513bf333452628a4b8c754cf832f5bf9d101385fd89e855d95bf5558bad3c89a",
+      "bytes": 10890,
       "source_url": "https://www.fotoimpex.com/shop/images/products/main/Delta_100.jpg",
       "format_reference_url": "https://www.ilfordphoto.com/amfile/file/download/file/3/product/681/",
       "model": "ilford_delta_100.blend",
@@ -52,13 +52,13 @@
       "path": "fujifilm_velvia_original_rvp.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "b2ad39eff15022bdb3acc0928b8cab913b20c186113debd4e365209856ab10bb",
-      "bytes": 13556,
+      "sha256": "e9988e10ef1e6f77bae1cb6937619341361c12fc893b5d3a12dd964214051d0a",
+      "bytes": 11228,
       "source_url": "https://i.etsystatic.com/58599768/r/il/46a3d8/7383203746/il_1080xN.7383203746_j9gy.jpg",
       "format_reference_url": "https://doczz.net/doc/4156872/fuji-professional-dataguide",
       "era": "Original RVP, pre-2006 generation; photograph directly shows RVP 135 and RVP-36; original-era box date not shown. Later RVP50 artwork is retained as reference only.",
@@ -72,13 +72,13 @@
       "path": "ilford_fp4_plus_125.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "2708c8e580078a3975447046ee29cc14ef7bafae91607174be94b8863113433d",
-      "bytes": 12726,
+      "sha256": "8df64d0b36814100e60ae6ce33cb2d08275d8ed76145a64289e12f80598b8d51",
+      "bytes": 10554,
       "source_url": "https://www.fotoimpex.de/shop/images/products/main/Ilford_FP4_Kleinbildfilm.jpg",
       "format_reference_url": "https://www.ilfordphoto.com/amfile/file/download/file/1919/product/690/product_datasheet_fp4plus.pdf#page=1",
       "era": "Current 135 / 36 EXP blue-and-white label edition, not a factory-era match to a dated emulsion lot.",
@@ -95,13 +95,13 @@
       "era": "Verified green-striped Ilford Delta 400 135-36 retail cassette; exact manufacturing lot unknown.",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "bytes": 13094,
-      "sha256": "68495573853b0ae94d0d9316011c45f7c490795ea037893442c8943cacc80e3e",
+      "bytes": 10878,
+      "sha256": "936750563490a93c6a6b3ca6c5629b7d527eda6403b74fdf58a2eeb0c170502f",
       "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
       "model": "ilford_delta_400.blend",
       "model_sha256": "8333f0a216ddf3cd6506b38fc1b4b277b32fa7942cef4dd8acd6c29bd096d6ea"
@@ -115,13 +115,13 @@
       "era": "Observed actual yellow-and-violet discontinued 160 NC 135 cassette; Kodak E-190 and 135-36 confirm format. Exact cartridge manufacture year/lot and emulsion revision not established.",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "bytes": 12068,
-      "sha256": "7aa453b60a77251a4334de920c2ca300d1ae6690094dd1296f71484bc097c9e1",
+      "bytes": 10730,
+      "sha256": "12a2baa9ac1ba527a590c79d61d8ceda0856a36f473e1d2d58e158855cd962d3",
       "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
       "model": "kodak_portra_160nc.blend",
       "model_sha256": "7b7584b4428273f4d5501cb6c795a6e009a088429afa9511da5073b648b7913a"
@@ -135,13 +135,13 @@
       "era": "Photograph clearly shows actual Fujicolor SUPERIA 200 cassette labeled 36 and CA135, with period-styled SUPERIA carton. This validates historical Superia CA-family packaging, not the exact CA-6 emulsion lot underlying the edge reference. Not C200, X-TRA, or modern Fujifilm 200.",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "bytes": 12512,
-      "sha256": "a4b3126b5c5dfa0da4ca20d0da249fad1950945443ed55aa7afff8f378db3d2f",
+      "bytes": 10870,
+      "sha256": "415b82f8297c6a328677c1c756686651f92844acd452877527235e285c78b056",
       "canvas_note": "Same optical width and lower baseline as Filmroom shipped single-135 C200; original aspect ratio preserved.",
       "model": "fujifilm_superia_200.blend",
       "model_sha256": "ae949bb44b93535d642cc10c50cc4f1e04afdf0982e565590f571ee9a21a15bb"
@@ -152,13 +152,13 @@
       "path": "kodak_ektachrome_e100g.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "b33bd891d7ac8c816416b14fa4e612a145f781d0ba9dbd1a20d935f1bc813758",
-      "bytes": 11520,
+      "sha256": "f7f65e85a3c40a3261794928a1f08afd5ef94d935c8d3ab8ed52030d3784db40",
+      "bytes": 10220,
       "source_url": "https://www.not-quite-north.co.uk/film",
       "format_reference_url": "https://filmcolors.org/wp-content/uploads/2025/11/2003KodakProfessionalCatalog_L9.pdf#page=91",
       "model": "kodak_ektachrome_e100g.blend",
@@ -172,13 +172,13 @@
       "path": "kodak_ektachrome_e100vs.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "8541f34df222a4616df94b8c9ad08bc90172ed1ca0faf47f7fc7188e729a2014",
-      "bytes": 11656,
+      "sha256": "2098defe890e5706d7dc47906c96d68422fa2fd470985967190767bff937d594",
+      "bytes": 10072,
       "source_url": "https://photoandculture-tokyo.com/contents.php?i=2783",
       "format_reference_url": "https://125px.com/docs/unsorted/kodak/e163.pdf#page=1",
       "model": "kodak_ektachrome_e100vs.blend",
@@ -192,13 +192,13 @@
       "path": "ilford_pan_f_plus_50.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "29c1817b7464b3e3185c4966b3b31f05310777a429687166f7a1e0d54e9eb51d",
-      "bytes": 12544,
+      "sha256": "0f57374f540f236102d6b5d2887447c472553b8d1e0eb62cc5e8714005c9dfd5",
+      "bytes": 10314,
       "source_url": "https://www.fotoimpex.de/shop/filme/ilford-pan-f-13536-kleinbildfilm.html",
       "model": "ilford_pan_f_plus_50.blend",
       "model_sha256": "fb1dc3ff12560fc33054fc5497b5d0c440fc080153b44b9dac2093a2488caf53",
@@ -210,13 +210,13 @@
       "path": "ilford_sfx_200.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "b3665dbaca968076f8badfe1118eea4bb372bdf825130f4d8047b2ddbb149593",
-      "bytes": 11498,
+      "sha256": "6023810381a9f4c64447e608e392873e4c494d3bb1f8a0ec3027c83bbd87a82d",
+      "bytes": 9940,
       "source_url": "https://www.bhphotovideo.com/c/product/118759-REG/Ilford_1829189_SFX_200_Infrared_135_36.html",
       "model": "ilford_sfx_200.blend",
       "model_sha256": "e4f14d5eaed386221ef3cda093859555ae1e1e5441ca9883cd3c783b469fa29d",
@@ -228,13 +228,13 @@
       "path": "ilford_xp2_super_400.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "214f2d5f4cc10e023f87ef80d4e5d63ceb45d5b1afcb59abfbf33a355d228c17",
-      "bytes": 12566,
+      "sha256": "8b70fe910026b1478ddf64c82a455ed12e5a6af63b7910a34a4c3e3d6db378de",
+      "bytes": 10736,
       "source_url": "https://www.bunnings.com.au/ilford-xp2s-135-24-b-w-roll-film_p0843495",
       "model": "ilford_xp2_super_400.blend",
       "model_sha256": "d877292de6eebafbbd824d4fdc09a114ba460052fcf0b5848d3e8fe530052f7b",
@@ -246,13 +246,13 @@
       "path": "ilford_ortho_plus_80.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "6d4eab7e4852a4b971d0ab5837388305a272fde1d955b40c39f85be5166de6ed",
-      "bytes": 12100,
+      "sha256": "20de967e9e63e56f3316cd4d462696e15d2bdfe0be0863e76ae91988c5ca92a2",
+      "bytes": 10286,
       "source_url": "https://bellowsfilmlab.com/products/ilford-ortho-80-35mm-chicago",
       "model": "ilford_ortho_plus_80.blend",
       "model_sha256": "9d85ff475db2f3be8008d558cd96e8116079c00cc2d69815c1763a7841d10ca1",
@@ -264,13 +264,13 @@
       "path": "ilford_delta_3200.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "52190355308113f29593c76a3bd1bd278cc2f9284209d4f51f709676f53d7cb5",
-      "bytes": 12376,
+      "sha256": "d0e8f19de466fa7b16cc58b7abea590973be3ed97d1e0624c03222837931504a",
+      "bytes": 10378,
       "source_url": "https://photographique.co.uk/shop",
       "model": "ilford_delta_3200.blend",
       "model_sha256": "4f42cea77489a02dd2b1ef6a96358ccf584cc63cddfd1278d28416cae54a5418",
@@ -282,13 +282,13 @@
       "path": "fujifilm_astia_100f.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "8572647b990d3b4cb0ccccd5109694db136b3b90cb966200672d642d11042605",
-      "bytes": 12884,
+      "sha256": "dcf90b2c7f0b9c981317f183a4811af5f834126ad017fee835b8ca67a87ca676",
+      "bytes": 10932,
       "source_url": "https://shopee.tw/-%E9%81%8E%E6%9C%9F%E5%BA%95%E7%89%87%EF%BC%BDFuji-Astia-100F-35mm-%28RAP-100%29-%E5%BD%A9%E8%89%B2%E6%AD%A3%E7%89%87-i.44360746.2912307579",
       "model": "fujifilm_astia_100f.blend",
       "model_sha256": "ada8a7285f7e96afda63809aab93a3109ca2aa340d1eec40986edf15ca79e583",
@@ -301,13 +301,13 @@
       "path": "fujifilm_superia_xtra_800.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "beb8d85ef9a41d4fb113550b4f4159ef1f894e9c67f5853d9f13f10ac3e57748",
-      "bytes": 11934,
+      "sha256": "8284686557dbc7d11c29513e11cd0825cef3480329c118f6c4abc5a0d576af1b",
+      "bytes": 11130,
       "source_url": "https://www.bhphotovideo.com/c/product/132042-USA/Fujifilm_15720021_CZ_135_24_Fujicolor_Superia.html",
       "model": "fujifilm_superia_xtra_800.blend",
       "model_sha256": "0a6f34db98a8b4c0e7341ca97c2e867f11bb500c9cea594f41a0465898b2b130",
@@ -320,13 +320,13 @@
       "path": "fujifilm_neopan_1600.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "622fc3ea654501106f22ec99d90297bfc043f5aaa88373afdb39a4ab7697750f",
-      "bytes": 13294,
+      "sha256": "2cae17cee09d8799a836408c9d1be57b6bc7ab47a90cfe21d973f5bc4bb1a810",
+      "bytes": 10894,
       "source_url": "https://www.ebay.com/itm/357700602187",
       "model": "fujifilm_neopan_1600.blend",
       "model_sha256": "4b76d18b9c3fbea2dad7c496ad99557c93fdf9041cf9761b07ff9da90b26e338",
@@ -339,13 +339,13 @@
       "path": "kodak_portra_160vc.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "40252941c188b7a62bd388177f6324bd5ce55ad9459c45ab566544113127fcd1",
-      "bytes": 11868,
+      "sha256": "6389c0e62a8a2ab12c9077a0ece9e2436a5d2cb6a3f35c53ea89c0c76b33c0b2",
+      "bytes": 10732,
       "source_url": "https://i.etsystatic.com/18738971/r/il/665a4e/5663754828/il_1080xN.5663754828_l0he.jpg",
       "model": "kodak_portra_160vc.blend",
       "model_sha256": "5f90db65494db1020c7d4be0e24ab577f18c144dedbd34681adc7bad5c66490f",
@@ -358,13 +358,13 @@
       "path": "kodak_portra_400vc.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        94,
-        193,
-        209
+        66,
+        62,
+        174,
+        177
       ],
-      "sha256": "97acd478eed2e39959c6f2b939314e5f0626658aaefbad7e40b7dffe5b3ad00f",
-      "bytes": 11836,
+      "sha256": "bd6da22bdbdabcdfea29e45bfdfe19daeb79e01f0cec066c701e256a2fbd03fd",
+      "bytes": 10756,
       "source_url": "https://images.squarespace-cdn.com/content/v1/54e3cdb3e4b0b56fcc45e9e2/1641060549939-PEIQ7PK5RAL8QRZ0LZX4/kodak%2Bportra%2B400%2Bvc%2Bfor%2Bsale-2.jpg",
       "model": "kodak_portra_400vc.blend",
       "model_sha256": "75bc79e863b347ad46c90f1c2f5e3580dfaceecd3fdb993980e9ec21f108ab90",
@@ -377,13 +377,13 @@
       "path": "kodak_supra_400.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "564de15306f5ac2fbdffc7aa7083e75cc037438e64970ef6d79f9eb52e8e37d8",
-      "bytes": 11622,
+      "sha256": "f2a374202237b15803944c32c73672f3393dc64c26e39499e921fbb810d50731",
+      "bytes": 10728,
       "source_url": "https://www.filmwholesale.com/cdn/shop/products/IMG_1295_126cf00e-deaa-412b-8e26-ebdb331801e1_1024x1024.jpg?v=1557871328",
       "model": "kodak_supra_400.blend",
       "model_sha256": "4ad84ddd13c552c78851da6e2b8d81fba8e081ecc13de593b3ad709e1469074a",
@@ -396,13 +396,13 @@
       "path": "kodak_royal_supra_400.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "b12a52f5d7ede78eb9c66ca0ffee698a3eb8b58983304fc83726865cf9610b1b",
-      "bytes": 11932,
+      "sha256": "4a7fca06451199dbcca8df8072c784e0d86413cd053554197f7bd7ece335cfa9",
+      "bytes": 10172,
       "source_url": "https://www.ateliers-marinette.fr/cdn/shop/files/perimee-kodak-supra-400-35mm-12.jpg?v=1777995539&width=2048",
       "model": "kodak_royal_supra_400.blend",
       "model_sha256": "94be9cd5636675e5ddf98256c286822de85561f9f4fc646e0855d8ce0976625a",
@@ -415,13 +415,13 @@
       "path": "kodak_ektapress_pj800.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "75d67e1c5b04e34548f02ed70691542443337358cd53cc089e2838f70828f35e",
-      "bytes": 11684,
+      "sha256": "b7f980ab08abb72ea86fb18f53984d1b34015f81e4e8670f8a13220ecb4af2a1",
+      "bytes": 9838,
       "source_url": "https://i.etsystatic.com/58599768/r/il/751bf0/7244219476/il_570xN.7244219476_oapj.jpg",
       "model": "kodak_ektapress_pj800.blend",
       "model_sha256": "c590c9b9100c263af756a427679f45faad5f280976b49b9f313b514ffc150e1c",
@@ -434,13 +434,13 @@
       "path": "kodak_royal_gold_100.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "e0c9da5e9dbb2d17b68e0e815a70c01fe1626d41d55258df4e721a7ce904c2b1",
-      "bytes": 11694,
+      "sha256": "e21b71c3d1da629339d9023f5a2ff9828f569b0dfc1ac54f40cfefb0dab3e830",
+      "bytes": 9974,
       "source_url": "https://s.turbifycdn.com/aah/yhst-2405092478071/kodak-ra-royal-gold-iso-100-24-exp-59.png",
       "model": "kodak_royal_gold_100.blend",
       "model_sha256": "924dc015c3eaae6555a30c2a16316be5be0df8a29362f4abdc22b4264d748533",
@@ -453,13 +453,13 @@
       "path": "kodak_ektachrome_160t.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "c94c3492a7fd6300402bfde49835828c7b230c66e5665fb1c1417039d00d01c5",
-      "bytes": 12164,
+      "sha256": "29366182e98cc35b4be243dbc1643dd5d6cdeded26468916b3e63625ae5cb48d",
+      "bytes": 10164,
       "source_url": "https://cardinalcameraused.com/cdn/shop/files/9BD55C1F-01C6-40A3-8204-99CF72F2E4EB.jpg?v=1736346099&width=1946",
       "model": "kodak_ektachrome_160t.blend",
       "model_sha256": "11be84f60d8bf73c7a626f313857a510fec24a2a47afa576447451cc433e036a",
@@ -473,13 +473,13 @@
       "form": "135",
       "source_url": "https://www.pacificrimcamera.com/rl/03708/03708.pdf#page=4",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "4435e12d0b09fb293d2d23539beac9a75d45cd467fe88855223443c728a90cae",
-      "bytes": 12538,
+      "sha256": "6eb67a117229f18c5598817b6c55b6536eea4a7bf468861f89b85be7f12e849d",
+      "bytes": 10284,
       "model": "kodak_kodachrome_25.blend",
       "model_sha256": "11fccddf4f12c1cd7b116d3e14b533a6d335e136f497f069919966e9c032f032",
       "era": "Kodak Professional Kodachrome 25 PKM / 5034, 135-36, CAT 158 8524. Kodak period press brochure shows the exposed black hollow spool, amber leader, warm all-gold cartridge with solid red 25, Film 5034, Daylight, Professional Color Reversal 35 mm Film and DX. p4 original camera evidence; p14 SKU. Not the consumer KM/5073, no source photo pixels, not exact colorimetry or a processed edge."
@@ -490,13 +490,13 @@
       "path": "fujifilm_superia_100.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "496eb6c4a54b47c8732950a42371d94696474d6e474c694f5d6461a88bc3562f",
-      "bytes": 11776,
+      "sha256": "cc9320351f62ad9b05e7e8ae24b7056ac3b0af6cb804b9b107279ec1cb7a8833",
+      "bytes": 10490,
       "source_url": "https://n.sinaimg.cn/sinacn20109/96/w2048h2048/20190514/b7e3-hwzkfpt9978505.jpg",
       "model": "fujifilm_superia_100.blend",
       "model_sha256": "610410e97601eade9e7bd7addcc83f453dbc4a9d18a6cbc20fdee6805858fb4b",
@@ -509,13 +509,13 @@
       "path": "fujifilm_sensia_100.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "3f70847e0bb3edb46c837496c0be3c279a758268dcd4f5643444846022f4c6bb",
-      "bytes": 12460,
+      "sha256": "a9b76f0b11470d0de087e91840c974f4902acf08703eec0edc7a777d39a7fe21",
+      "bytes": 10356,
       "source_url": "https://cdn.awsli.com.br/2500x2500/1977/1977639/produto/274278988/p10p1083-yo38axdyc5.jpg",
       "model": "fujifilm_sensia_100.blend",
       "model_sha256": "ae69dc97106ea3eb8d281a96fb221500d55e5743b1e964a9eadcc4dd2e5fd24c",
@@ -528,13 +528,13 @@
       "path": "fujifilm_velvia_100f.webp",
       "form": "135",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "d825ed9c3510c7a5b13f2c27f0a1766cf298b3808042c2656c391bc8b5ceb7af",
-      "bytes": 12624,
+      "sha256": "86161fa2084a433527e5427e75baac1bbdbe3bb4ce73caf9041cec43baa33581",
+      "bytes": 10592,
       "source_url": "https://s.turbifycdn.com/aah/yhst-2405092478071/fujifilm-rvp-135-36-fujichrome-velvia-100-f-professional-color-slide-transparency-film-iso-100-31.png",
       "model": "fujifilm_velvia_100f.blend",
       "model_sha256": "b1b7482b4408b26a59484b6d86f53d7316b3f34e4fc36578355a02cbd949ff6e",
@@ -547,13 +547,13 @@
       "path": "fujifilm_nexia_a200.webp",
       "form": "APS IX240",
       "alpha_bbox": [
-        103,
-        79,
-        177,
-        209
+        77,
+        55,
+        162,
+        185
       ],
-      "sha256": "d70280008f871f7f2b6d93dd9f2831758114410f314ac2f66a026818ffd207f9",
-      "bytes": 13546,
+      "sha256": "65b3798918f628fd3f6e832e94a0fc640567a9c114419e6c3f5d917a2905bd49",
+      "bytes": 13036,
       "source_url": "https://blende-und-zeit.sirutor-und-compur.de/thread.php?board=23&thread=66",
       "model": "fujifilm_nexia_a200.blend",
       "model_sha256": "642aeee265aa5fda0bdc992ef07d68d5a88e27aea69f71f61f106b74870aa902",
@@ -566,13 +566,13 @@
       "path": "fujifilm_nexia_400.webp",
       "form": "APS IX240",
       "alpha_bbox": [
-        103,
-        79,
-        176,
-        209
+        77,
+        55,
+        162,
+        185
       ],
-      "sha256": "9cfa458ae35e55d72d4a87ca74bd0af5fa18bd6706dcdcce7e4c05a48e2e870a",
-      "bytes": 13320,
+      "sha256": "8dc4b211949889a2210f6a0d66f2a986bee2a4987d919b4077535ebf2ac88d1f",
+      "bytes": 13066,
       "source_url": "https://s.turbifycdn.com/aah/yhst-2405092478071/fujicolor-nexia-aps-iso-400-25-exp-film-8.png",
       "model": "fujifilm_nexia_400.blend",
       "model_sha256": "db67cab691e588367aabcc4a8d99068ba7a519a1035eddcc09dfcc3595814567",
@@ -585,13 +585,13 @@
       "path": "fujifilm_nexia_800.webp",
       "form": "APS IX240",
       "alpha_bbox": [
-        103,
-        79,
-        176,
-        209
+        77,
+        55,
+        162,
+        185
       ],
-      "sha256": "bab4eb235bb23d2a975325bf579ecb65f8eab6470ce6ff056b7a0c3474d52acb",
-      "bytes": 13846,
+      "sha256": "25ffad0049759a57b3e8e28f2cdf23c71c1fd24d3066875823ae1185844f14df",
+      "bytes": 13182,
       "source_url": "https://www.filmwholesale.com/cdn/shop/products/Num-7_1024x1024.jpg?v=1540600040",
       "model": "fujifilm_nexia_800.blend",
       "model_sha256": "015d2154336bbdf516bfcb411ff30a3037bcd50bb8c6f49a6e8b09d6d38ce6a0",
@@ -604,13 +604,13 @@
       "path": "fujifilm_sensia_200.webp",
       "form": "135 physical cassette redrawn",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "03a7b945f7419cb9cba80fbac05c4b5a0dde7095f160b0f069ba19834a20e483",
-      "bytes": 14060,
+      "sha256": "ceb0c35e2e594e38e1e1bf0ea1857325734e34e1e07e51d8f359fdb1dc761f64",
+      "bytes": 11518,
       "source_url": "https://www.ebay.com/itm/167412359480",
       "model": "fujifilm_sensia_200.blend",
       "model_sha256": "9cf771ff53e540809da3336a575bca5b44cf7674a2ee5458221aa8530a302b7e",
@@ -623,13 +623,13 @@
       "path": "fujifilm_sensia_400.webp",
       "form": "135 physical cassette redrawn",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "93e3b226273ab9479e1b2534f8fd55ecb3f67626d8f49b09798ed9291032f966",
-      "bytes": 13330,
+      "sha256": "45a38136b5bf453b07066484e04f3c03f38fe9b29d2a7c365a09a848b607e528",
+      "bytes": 11484,
       "source_url": "https://shopee.vn/-Hanoi-Film-Phim-slide-Fuji-Sensia-400-i.104803736.17661993742",
       "model": "fujifilm_sensia_400.blend",
       "model_sha256": "4eca6031d95bf04bd3dae59ac2f3c9b691208c817c2cd4adf20904ec690b9b3c",
@@ -642,13 +642,13 @@
       "path": "fujifilm_pro_800z.webp",
       "form": "135 physical cassette redrawn",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "5ac6305db9f02f2e72cd4997804bf710af7e1d558b0c8f494d5304ed1eae6148",
-      "bytes": 12932,
+      "sha256": "0a80080659ca358e7ba2cb4073b904c5c9b88ebb7dd94e6c1608eda513099dce",
+      "bytes": 10582,
       "source_url": "https://www.tcs-collective.com/store/p/fujicolor-pro-neg-400h-captureone-styles",
       "model": "fujifilm_pro_800z.blend",
       "model_sha256": "1683bfa77bf08351d0d0a45237e67a9d11532fe3610c26ebbf32629d45089365",
@@ -661,13 +661,13 @@
       "path": "kodak_vision2_50d.webp",
       "form": "35mm-cinema-can",
       "alpha_bbox": [
-        22,
+        29,
         27,
-        207,
+        211,
         212
       ],
-      "sha256": "36f62dda46ce10388f3d5712f8c9fd9e10f44b99455e2165f218499dd54e80b3",
-      "bytes": 36644,
+      "sha256": "bc509c6c51e213933b502526b107008fd919add74ba0de23a32d5e45f845b428",
+      "bytes": 32326,
       "source_url": "https://www.kodak.com/content/products-brochures/Film/kodak-essential-reference-guide-for-filmmakers.pdf#page=100",
       "format_reference_url": "https://www.kodak.com/content/products-brochures/Film/kodak-essential-reference-guide-for-filmmakers.pdf#page=100",
       "model": "kodak_vision2_50d.blend",
@@ -682,13 +682,13 @@
       "path": "fujifilm_eterna_vivid_160.webp",
       "form": "35mm-cinema-can",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "1750a3be805be29d2362723cfd19bf0c9a58601b1ceed4b53824438729900c2b",
-      "bytes": 34862,
+      "sha256": "7413fa4c82e301936851097f3c834ded2f08523099c77259b602964a914ff0b9",
+      "bytes": 31172,
       "source_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "model": "fujifilm_eterna_vivid_160.blend",
@@ -703,13 +703,13 @@
       "path": "fujifilm_f_64d.webp",
       "form": "35mm-cinema-can",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "badc0a8306847f13b515a3eeb6c8022dccdfa79215892bab630d5f494199c5dd",
-      "bytes": 34494,
+      "sha256": "1b61db31323cb9bab8ac1a0592465f27dfa062f7dc1e61dd47eed1d5acfced17",
+      "bytes": 30220,
       "source_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "model": "fujifilm_f_64d.blend",
@@ -724,13 +724,13 @@
       "path": "fujifilm_reala_500d.webp",
       "form": "35mm-cinema-can",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "1e4fc0cbacfba771bae2c2d91db47612296b754477a7ec2e9cbca226772f750e",
-      "bytes": 35060,
+      "sha256": "2c2d8b7f753f34ef187a3e67a0572dbe3e90478ea4a3d6d2ac3c12f8ec2e9c8d",
+      "bytes": 30996,
       "source_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "model": "fujifilm_reala_500d.blend",
@@ -749,12 +749,12 @@
       "source_basis": "2004 label photograph",
       "process": "ECN-2",
       "path": "kodak_vision2_100t.webp",
-      "bytes": 39444,
-      "sha256": "7f3d0ac29a1ed68d3b57327071f21661b02ddc5773070d23485dfe7d07a6c874",
+      "bytes": 34898,
+      "sha256": "2285d94547d6732b1dd247a27131df6f859eecee977f59edf52b78b810bf6046",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision2_100t.blend",
@@ -772,12 +772,12 @@
       "source_basis": "2004 label photograph",
       "process": "ECN-2",
       "path": "kodak_vision2_200t.webp",
-      "bytes": 39446,
-      "sha256": "c9366d9ba2e0dfad6e9ea108675a9e7ab218d3daa182424cd7c57e199dd29a6a",
+      "bytes": 34926,
+      "sha256": "6961eeee07fe5eb89623811eed754dec0ec0a141522a432486e9297c95685a7c",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision2_200t.blend",
@@ -795,12 +795,12 @@
       "source_basis": "Kodak manufacturer datasheet exact in-color can photograph and 35 mm ordering table",
       "process": "ECN-2",
       "path": "kodak_vision2_250d.webp",
-      "bytes": 40338,
-      "sha256": "7fd434e6aaa94bf9203c998331a3f82d72d85852702a69ca0faa3f3496084aad",
+      "bytes": 34970,
+      "sha256": "d74f4eecece36742c1f2269c17710306cd6de1b34e46921b9154a19a5d292f08",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision2_250d.blend",
@@ -818,12 +818,12 @@
       "source_basis": "Kodak 35mm label reproduced in monochrome by The Camera Assistant’s Manual; color and housing use the documented VISION2 family",
       "process": "ECN-2",
       "path": "kodak_vision2_500t.webp",
-      "bytes": 39456,
-      "sha256": "cee5ce58c6e0a47a76e287233789ee8783b980efacb508844db64b1e035758b7",
+      "bytes": 34966,
+      "sha256": "b67fe469e94042c0ebb6384041d5aa4320dcadd357d1afa1c4109137342d4233",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision2_500t.blend",
@@ -841,12 +841,12 @@
       "source_basis": "Manufacturer datasheet photograph of exact can",
       "process": "ECN-2",
       "path": "kodak_vision2_expression_500t.webp",
-      "bytes": 38194,
-      "sha256": "2555285aad99ba5c7dace32726b2b2dcee1ea2d4ada19c8cbcebec2d482ee650",
+      "bytes": 35032,
+      "sha256": "15e3f5cc3e5873fd7117140cddb9942be9d1abc222095d1fe680661fcd4da22a",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision2_expression_500t.blend",
@@ -864,12 +864,12 @@
       "source_basis": "Kodak period advertisement depicts the exact stock family and lists both gauges; no physical label serial reproduced",
       "process": "ECN-2",
       "path": "kodak_vision_200t.webp",
-      "bytes": 39794,
-      "sha256": "f40f4f33655628e1d93cf80c746e83541460797ccac3445bbd60d50b02ad284d",
+      "bytes": 34834,
+      "sha256": "321013d053f96421ebab8e5186bc1f7054d56a7806a198d2a8e84ebf30c12a63",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision_200t.blend",
@@ -887,12 +887,12 @@
       "source_basis": "Kodak period advertisement depicts the exact stock family and lists both gauges; no physical label serial reproduced",
       "process": "ECN-2",
       "path": "kodak_vision_250d.webp",
-      "bytes": 39114,
-      "sha256": "f873ca8c4ca6d04881fea9fb3f13f03a9014c0e53e345ab9b6d8d4c4c4641004",
+      "bytes": 34856,
+      "sha256": "557f44a5242c779805c36bfb9318a8804def78b2cb247760098006e192d9ac26",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision_250d.blend",
@@ -910,12 +910,12 @@
       "source_basis": "Kodak period advertisement depicts the exact stock family and lists both gauges; no physical label serial reproduced",
       "process": "ECN-2",
       "path": "kodak_vision_320t.webp",
-      "bytes": 39072,
-      "sha256": "4ae15d947f004ccc55abac1b4a483f6e967f19e83ad8528616020284e1c677d8",
+      "bytes": 34946,
+      "sha256": "ba5dc45c64a3937ad5b94b6e6f21699fb2c18f1d2ebe826fac38322e7a786084",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision_320t.blend",
@@ -933,12 +933,12 @@
       "source_basis": "Kodak period advertisement depicts the exact stock family and lists both gauges; 35mm exact label corroborated in The Filmmaker’s Handbook p.424",
       "process": "ECN-2",
       "path": "kodak_vision_500t.webp",
-      "bytes": 39516,
-      "sha256": "b7cf66c28640babc51f2b628a9ddc00bef2ef909db93b45132d3ca22f6a8df0f",
+      "bytes": 34890,
+      "sha256": "5545768545f7a8d4aaa54b8081293b4d31fe04fb62458b7b2151672fcdfe995d",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision_500t.blend",
@@ -957,12 +957,12 @@
       "source_basis": "Kodak H-1 Figure 45 exact label; 5289 Kodak brochure confirms original gold can, VISION first-generation styling and 35mm VCN718 400 ft",
       "process": "ECN-2",
       "path": "kodak_vision_800t.webp",
-      "bytes": 39556,
-      "sha256": "1108ca81d8b7d76147ead1277adbfff05ac07efa7f366378ca72d3523d7dee11",
+      "bytes": 34930,
+      "sha256": "43063d5e61c6b3f308d491033bc83710f9beff426111f15f26d9bb78f086f285",
       "alpha_bbox": [
-        19,
         25,
-        209,
+        25,
+        214,
         215
       ],
       "model": "kodak_vision_800t.blend",
@@ -981,12 +981,12 @@
       "source_basis": "Photographed 16 mm 400-ft tin; label says EKTACHROME 100 and code 7294; 100D is marketing display name, not extra physical label text",
       "process": "E-6",
       "path": "kodak_ektachrome_100d_7294.webp",
-      "bytes": 38504,
-      "sha256": "6c4d50b081f0091c49d77377f6b2b78af26490f52f54608d0774ecd0ea3a0c86",
+      "bytes": 34102,
+      "sha256": "3b47cd97a3ac481809f98a0d60fa8ec0ea9195fe987a8bded68b165f6c38599f",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
       "model": "kodak_ektachrome_100d_7294.blend",
@@ -1002,13 +1002,13 @@
       "form": "135",
       "source_url": "https://djslifestyle.com/product/kodak-professional-t-max-400-35mm-36-exp-poses/",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "191ccaab065ce1745026ce4f261ab93bb8135928b9382107cdd5ffdb2d0293f4",
-      "bytes": 10640,
+      "sha256": "80bde33353fb7d3b2409df69a0aed7f617ce35b3e60048efcbeed8c92d9efbab",
+      "bytes": 10002,
       "model": "kodak_tmax_400.blend",
       "model_sha256": "c51a1d36ad23dd4ac441c1878ec4d6223e8a05fe8c46bacd6d5d3e3c9cb52bcb",
       "era": "Visible cassette: TMAX 400 / TMY 36. Independent make; no photograph pixels or exact dye claim."
@@ -1020,13 +1020,13 @@
       "form": "135",
       "source_url": "https://www.adencamera.com/collections/film-scanning-printing?page=6",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "2994098c2fd598a2d78d7e33ad1d2cb07d55e29774924376a1b44633fb3ba987",
-      "bytes": 10808,
+      "sha256": "a601d12f17137e27321ff9bb0dcdafd3e5cee371c774df509f1894c3a12ddcce",
+      "bytes": 10030,
       "model": "kodak_tmax_p3200.blend",
       "model_sha256": "7c3cb70abce2004e6d5aa545f043ed248915fdb25934e04bbbb5f2fceabfae15",
       "era": "Visible cassette: TMAX P3200 / TMZ-36. Independent make; no photograph pixels or exact dye claim."
@@ -1038,13 +1038,13 @@
       "form": "135",
       "source_url": "https://www.bhphotovideo.com/c/product/28700-USA/Kodak_1515428_PX_135_24_Plus_X_Pan.html",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "6948b2c2175ee0e4cd81f8b6974e5bb6df937356c169808ef07c177242f09a3b",
-      "bytes": 11692,
+      "sha256": "bff8c6367b44e2bc81bdaf960f39ac6c3ad96ec5f15cf3fd77fc70b83f4e2be5",
+      "bytes": 9624,
       "model": "kodak_plus_x_125.blend",
       "model_sha256": "cb6b7c3cd2e185071e159fb765fd3ef04407662af0a18b43cce6aff952eb4646",
       "era": "Visible cassette: PLUS-X PAN 125 / 125PX. Independent make; no photograph pixels or exact dye claim."
@@ -1056,13 +1056,13 @@
       "form": "135",
       "source_url": "https://www.camera-traders.com/products/fujichrome-64t-type-ii-expired-09-2001",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "c66e9688b63b88ff8ff521e3f716e558c3a4b567bb8c6d6076d18c7d6390592b",
-      "bytes": 11382,
+      "sha256": "fce3f088da81a316df6bc40e50f0d7c22167d7f0b57cedde1030def5c3d31cea",
+      "bytes": 10120,
       "model": "fujifilm_64t_type_ii.blend",
       "model_sha256": "282718cce9fa5154fcb256aa5ef5a826ab2c4c45bc2241b21722ff83bb39ab3d",
       "era": "Visible cassette: FUJICHROME 64T / TYPE II. Independent make; no photograph pixels or exact dye claim."
@@ -1074,13 +1074,13 @@
       "form": "135",
       "source_url": "https://i.ebayimg.com/images/g/k9kAAeSwkuFp6~q6/s-l1200.webp",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "1974a650df77116f701752a369c038ba3b4e44627112907e5085c414eee787e4",
-      "bytes": 12040,
+      "sha256": "8d4491c66bd1c99830400cd0e28b78b8fc4c4d19cc46dcccb2fb8c3c174d39a9",
+      "bytes": 9730,
       "model": "fujifilm_provia_400f.blend",
       "model_sha256": "6c1dc53c5b2e87a15ef87ec92f4fde637130aee2d2443a074dc20b89bb546f4c",
       "era": "Visible cassette: PROVIA 400F / RHP III. Independent make; no photograph pixels or exact dye claim."
@@ -1092,13 +1092,13 @@
       "form": "135",
       "source_url": "https://www.ultrafineonline.com/koserbrogois.html",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "e014948c1011d13ff367509f70059bf367e0dcda657ba73b3d03a37b7c6b187b",
-      "bytes": 11170,
+      "sha256": "a74646c8622e3a16f586b6c8e51f71aabb600a9d7e23b851bbfd3131203601da",
+      "bytes": 9436,
       "model": "kodak_royal_gold_200.blend",
       "model_sha256": "de119e37761d5c2474b7d6831d568bcbeae56e91dd947c213014069587c05340",
       "era": "Visible cassette: ROYAL GOLD 200 / RB 36. Independent make; no photograph pixels or exact dye claim."
@@ -1110,13 +1110,13 @@
       "form": "135",
       "source_url": "https://houseofphotography-th.fujifilm.com/products/negative-film",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "8c242428c28aa56cf0f43d7aeb0d2294670da0e6f35109d63af1767873fa4045",
-      "bytes": 11824,
+      "sha256": "029afd9d6ec266060cce20c1721e84f7a2a7ecd5cef5893c09cf324feb7d77f6",
+      "bytes": 9656,
       "model": "fujifilm_200.blend",
       "model_sha256": "f2f7b3fbb1914071b63d601a16a1dccaa3caf0aa608a40b9a2ad995b0eb40172",
       "era": "Visible cassette: FUJIFILM 200 / 36 EXP. Independent make; no photograph pixels or exact dye claim."
@@ -1128,13 +1128,13 @@
       "form": "135",
       "source_url": "https://icmphotography.com.sg/products/fujifilm-fujicolor-400-iso-35mm-color-negative-film-36-exposures",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "702791cbe171b24a6bd656278a9b5497fc031e6525c1f764b5576c85fb6d4bcd",
-      "bytes": 11828,
+      "sha256": "b0eaac03be7c0c34c74d5eb629036756d9af086d8c53cc555f170e27014c2f52",
+      "bytes": 9690,
       "model": "fujifilm_400.blend",
       "model_sha256": "acd1ba342ca4a8b62e5255475e92dc0ec8a3ce36ef5a1085d6209027aff533d6",
       "era": "Visible cassette: FUJIFILM 400 / 36 EXP. Independent make; no photograph pixels or exact dye claim."
@@ -1146,13 +1146,13 @@
       "form": "135",
       "source_url": "https://www.ebay.com.au/itm/920075102202",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "0230c5d3f0029ff66521377b547b6b3988f481f903f871b11557354bb124c133",
-      "bytes": 11094,
+      "sha256": "13f9938d50f29da6ec18a97aae6f824a41eada9ed7a34419c73390161fd6e4e9",
+      "bytes": 9476,
       "model": "kodak_ektapress_pj100.blend",
       "model_sha256": "5dab09b4f5d46e3a61ecf37f28a0b59ce9b7cd73338bf42b44ba58142025c43d",
       "era": "Visible cassette: EKTAPRESS PJ100 / C-41. Independent make; no photograph pixels or exact dye claim."
@@ -1164,13 +1164,13 @@
       "form": "135",
       "source_url": "https://www.fotografiaaluche.es/cache/b/8/4/7/c/b847cd55a562d7213eccef58063e3e42b490c5eb.png",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "805ae2e0b14c0d38279be3233ed9e50dc4277463f62249f3110b2718209bf89c",
-      "bytes": 11494,
+      "sha256": "8a1c6bd8e59389e366228d199ce8e5aa7c1c357a0f20873b661a83480455163a",
+      "bytes": 9480,
       "model": "fujifilm_superia_reala.blend",
       "model_sha256": "f709ba7699ab47f225018333d768f9fa7f118135c754a99b96f75d832888b19a",
       "era": "Visible cassette: REALA 100 / 135-36. Independent make; no photograph pixels or exact dye claim."
@@ -1182,13 +1182,13 @@
       "form": "135",
       "source_url": "https://i.ebayimg.com/00/s/MTI3OVgxNjAw/z/Vf0AAOSwVhdh6grG/%24_57.JPG?set_id=8800005007",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "d59f11a42737f4bfed3bac763b1608ba072e1b0705971ba479d238c1e0253414",
-      "bytes": 10738,
+      "sha256": "f1b2e42f91a738d8003a23f307421605eb29a4279ba71883d99a0c0d8ca3b791",
+      "bytes": 11232,
       "model": "fujifilm_pro_160c.blend",
       "model_sha256": "5286332d8402d251c3f841d4c1368129e6f90e204957de432aaeada468f4150c",
       "era": "Visible cassette: PRO 160C / 135-36. Independent make; no photograph pixels or exact dye claim."
@@ -1200,13 +1200,13 @@
       "form": "135",
       "source_url": "https://www.viejitavintage.com/collections/film/products/kodak-ultra-color-400uc-35mm-film-expired",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "c9f08b3326794637a91db19b026137f3c74de42a60dc3dfd52fa7103202cad2e",
-      "bytes": 10730,
+      "sha256": "591a88cfa4a2f949c6b585d109835b2555e5ee8172857ea9a5074b802060e07c",
+      "bytes": 10710,
       "model": "kodak_ultra_color_400uc.blend",
       "model_sha256": "b1acb661defb9491f8928b48425a6c61afb8d1d002dd30194bb23a8de8d2b62b",
       "era": "Visible cassette: Ultra Color 400UC / C-41. Independent make; no photograph pixels or exact dye claim."
@@ -1218,13 +1218,13 @@
       "form": "135",
       "source_url": "https://www.bhphotovideo.com/c/product/646998-REG/Fujifilm_15942289_Neopan_400_135_36_Professional.html",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "5cbe3443aad7da96256fe6ac4c4ded359161c94983244223953cf35fac36864d",
-      "bytes": 11634,
+      "sha256": "be9f1836c387f757b8bb548e1ce8aab44d632d27df8dfca56fa59c8e26d1be04",
+      "bytes": 9484,
       "model": "fujifilm_neopan_400.blend",
       "model_sha256": "2d28a874853d216ca33a828a1ca2739d26ed88aa88b4a84fb2b03edc334d7b48",
       "era": "Visible cassette: NEOPAN 400 / 36 EXP. Independent make; no photograph pixels or exact dye claim."
@@ -1236,13 +1236,13 @@
       "form": "135",
       "source_url": "https://s.turbifycdn.com/aah/yhst-2405092478071/fujicolor-true-definition-400-color-print-film-35mm-x-24-exp-31.png",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "2688665801034d2ab98056b725a4bb529fac49955f4e13603c81d491b886c70e",
-      "bytes": 11520,
+      "sha256": "d19bbe863aa195618f68e9ebfde0a7720d158897dacf508b739c02f31a62d224",
+      "bytes": 9306,
       "model": "fujifilm_true_definition_400.blend",
       "model_sha256": "01a10b556ed5c8da05cb7ffd3b6dbe3ef474c5c54d2ebd32609e7027afaeb318",
       "era": "Visible cassette: TRUE DEFINITION 400 / 24 EXP. Independent make; no photograph pixels or exact dye claim."
@@ -1254,13 +1254,13 @@
       "form": "135",
       "source_url": "https://down-tw.img.susercontent.com/file/66c0813b20b70a5b3c8821a265b3ab06",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "f69def4722e139b6fdd74a914cefec372e425889654e6546b44a42d78c4a95fd",
-      "bytes": 11178,
+      "sha256": "9348552db78abc20147bf8e4e21f357b7b373fc9435fa09f67adf1d4d3ccbf2e",
+      "bytes": 9454,
       "model": "kodak_profoto_100.blend",
       "model_sha256": "dc7c4f94cf7810a049786351a16487ac7e3cab26fffd33e262249d1d35406406",
       "era": "Visible cassette: ProFoto 100 / 135 / 36. Independent make; no photograph pixels or exact dye claim."
@@ -1272,13 +1272,13 @@
       "form": "135",
       "source_url": "https://www.teds.com.au/products/kodak-portra-400nc-135-36-foil-pack",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "aa073c76ef892c3c1a7db0fa6d0aa60e57cb58e34dc6fce8dbee09f2f05e389c",
-      "bytes": 12050,
+      "sha256": "122b64f6c811c7993e3b3b64f8bb7543a1099f5bd118bbc30b8c24c88284c22c",
+      "bytes": 10400,
       "model": "kodak_portra_400nc.blend",
       "model_sha256": "bfb1ab57d988b0e495a7d630c0cb289531838787f1fa0d8d2292a011767746ae",
       "era": "Visible cassette: PORTRA 400 NC / 135-36. Independent make; no photograph pixels or exact dye claim."
@@ -1290,13 +1290,13 @@
       "form": "135",
       "source_url": "https://www.ebay.fr/itm/225424998882",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "92d9db46f8a51954d1f5424166af3ce01ef5806ce2cc4632ed0365fac2f826a6",
-      "bytes": 11944,
+      "sha256": "271f8a6f4347dada19d1fc582a6f0910ca69df72a9fde86c9744785fa668d171",
+      "bytes": 9508,
       "model": "kodak_high_definition_200.blend",
       "model_sha256": "08bfb2b812ac4e6e564bf1d3443992719164797147d440f45e3031b83965610b",
       "era": "Visible cassette: High Definition 200 / HD2. Independent make; no photograph pixels or exact dye claim."
@@ -1308,13 +1308,13 @@
       "form": "135",
       "source_url": "https://www.ebay.com/itm/115524625149",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "518ac54fd22be29bcd04408455d791053bc69cc41732559d2b077c5085d7df73",
-      "bytes": 11968,
+      "sha256": "35e42d660f23709e45766ddaf4b7f5058575c25c7ca825738bc6eb3936b09356",
+      "bytes": 9532,
       "model": "kodak_high_definition_400.blend",
       "model_sha256": "5fb55ad0d8bc67e8b98de4a7bf52a37a1ea44c0dbfabecd0accb5cd0f65d06ea",
       "era": "Visible cassette: High Definition 400 / HD4. Independent make; no photograph pixels or exact dye claim."
@@ -1326,13 +1326,13 @@
       "form": "135",
       "source_url": "https://www.depop.com/products/35mmvtg-kodak-ektachrome-64-professional-35mm-5819/",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "afae8c5d1d2bb79dfc0210dfebbf17dcaa4273269a724e3dc3af0a0a1acbcce4",
-      "bytes": 11886,
+      "sha256": "763770cbc46868b7075c4c16e38ea18f11847bb122a3c1269e6bf3729f71e2d2",
+      "bytes": 9424,
       "model": "kodak_ektachrome_64.blend",
       "model_sha256": "0819cdec21470652cca8f74d291eeb44d8678a6bacabe266c9eb794527790cb2",
       "era": "Visible cassette: Ektachrome 64 / EPR-36. Independent make; no photograph pixels or exact dye claim."
@@ -1344,13 +1344,13 @@
       "form": "135",
       "source_url": "https://www.labeauratoire.com/film/EK64T/index.html",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "54a417b20424fe897865e99f01ae1c79325be123a5d4b81881ba4a377acc81e6",
-      "bytes": 12078,
+      "sha256": "12a4e40057d4c075c0b74184ea7601c8bda15abbd0b8169146086d247577c659",
+      "bytes": 9608,
       "model": "kodak_ektachrome_64t.blend",
       "model_sha256": "b418659a39b7639f332d31d0250832e2a9be7e7014752a5d51cbd6a1a0e2d59d",
       "era": "Visible cassette: EKTACHROME 64T / EPY 36. Independent make; no photograph pixels or exact dye claim."
@@ -1362,13 +1362,13 @@
       "form": "135",
       "source_url": "https://www.fotocomfilme.com.br/kodak-ektachrome-100p",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "97995b56dc0ba6faf54690a8fe5e901a707f71e41c0dfd4c169431a3feb10c8d",
-      "bytes": 12128,
+      "sha256": "15531fed9021f919a82cfbf7002fdd59f35aba06740aa8118846ea43328d794b",
+      "bytes": 9696,
       "model": "kodak_ektachrome_100_plus.blend",
       "model_sha256": "ee1489a5b21244f488ff5a2be5905b507d118cdbe71530243473d0188ec5eff1",
       "era": "Visible cassette: Ektachrome 100 PLUS / EPP-36. Independent make; no photograph pixels or exact dye claim."
@@ -1380,13 +1380,13 @@
       "form": "135",
       "source_url": "https://i.ebayimg.com/images/g/llUAAeSwrclp3Ypk/s-l1200.webp",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "e81fbb23ec6c160ed1a32d22a902a136326ce443006eedf30bcbcde7ddcea205",
-      "bytes": 12094,
+      "sha256": "2c7e0af3e9bd7cefd5c60ba45ba2904ef17f94652993dd89cb9d40953a291658",
+      "bytes": 9476,
       "model": "kodak_ektachrome_e200.blend",
       "model_sha256": "b99cfc51678774cfdcc7aaee785f77ad78aca89e0e2fea483d8a8e4aada80820",
       "era": "Visible cassette: EKTACHROME E200 / 135-36. Independent make; no photograph pixels or exact dye claim."
@@ -1398,13 +1398,13 @@
       "form": "135",
       "source_url": "https://www.lomography.com/magazine/234869-kodak-ektachrome-320t-a-survivor",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "6230faa28523cce6385644ec0768319de3555d6a04b413b2aa0bb3c2456cb4dc",
-      "bytes": 11996,
+      "sha256": "80564ad5cbab98b8493ff71a4f26eea07d4dd5afaa86d4eeedb6a0b4659fee1b",
+      "bytes": 9524,
       "model": "kodak_ektachrome_320t.blend",
       "model_sha256": "14806a804a81d27eb73bc888e74337eb80f384fc4909b8ebbb9add4a5db12f81",
       "era": "Visible cassette: Ektachrome 320T / EPJ 36. Independent make; no photograph pixels or exact dye claim."
@@ -1416,13 +1416,13 @@
       "form": "135",
       "source_url": "https://www.viejitavintage.com/products/kodak-elitechrome-200-35mm-slide-film",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "90ddddaff4f3267c70120bcb95a09d44595af80eba74bb7dfd7fe2e778580edf",
-      "bytes": 11926,
+      "sha256": "50fcb2f3e20ed7e00df55c365da61968290940ff73abe0aa8e9a05726ef0dcb8",
+      "bytes": 9642,
       "model": "kodak_elite_chrome_200.blend",
       "model_sha256": "462a1872498b8941dd20a4861503fe2087da7bbbbd80a12e5cb50b573c70cf6e",
       "era": "Visible cassette: ELITE CHROME 200 / 24 EXP. Independent make; no photograph pixels or exact dye claim."
@@ -1436,13 +1436,13 @@
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=5",
       "catalog_code": "8553",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "2fc7ef74de6b43e681e6de938da6ea028e57d524fdeaeaf61cfa8126af420f33",
-      "bytes": 35142,
+      "sha256": "75772ea3980320eb065147cd78a8ce34be55cd9675665c80860b6b7b7abf2f51",
+      "bytes": 31138,
       "model": "fujifilm_eterna_250.blend",
       "model_sha256": "d07006707972c5e1a523da2df45e3c59eddd6cf42c341479d3f01c82be59df43",
       "era": "Fuji original 35mm can color and steel geometry reference; 250D says daylight via sun symbol, not a numeric CCT. Rebuilt independently, details and finish approximate. No reference pixels.",
@@ -1457,13 +1457,13 @@
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=6",
       "catalog_code": "8563",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "b5361bc0a89ea6a2c30c970a4b3adb4f09dfc3416c44b2f2c071fb9afc5de299",
-      "bytes": 34984,
+      "sha256": "021ae58b8142233a5232500ea3d52c5a8751ecaf0a8a468f9c41f441196bc367",
+      "bytes": 31176,
       "model": "fujifilm_eterna_250d.blend",
       "model_sha256": "6fb8be62b421aafc193a092b0d319bc9c9dc9297679d4687f5acb4bbfa0c95bd",
       "era": "Fuji original 35mm can color and steel geometry reference; 250D says daylight via sun symbol, not a numeric CCT. Rebuilt independently, details and finish approximate. No reference pixels.",
@@ -1478,13 +1478,13 @@
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=5",
       "catalog_code": "8583",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "5eb17dcc38edf7084844d8b3a1387fd6924fe2599c7b58f8639829ba209c5e97",
-      "bytes": 35532,
+      "sha256": "5d7f45807bc2f56190740eee3a1fed152e8720761eb1aac5f70d7e75489991e1",
+      "bytes": 31094,
       "model": "fujifilm_eterna_400.blend",
       "model_sha256": "97294681ef9af2bb4b70ba7df4932155136eca2b13bcbdbe05b159a9549b55ce",
       "era": "Fuji original 35mm can color and steel geometry reference; 250D says daylight via sun symbol, not a numeric CCT. Rebuilt independently, details and finish approximate. No reference pixels.",
@@ -1499,13 +1499,13 @@
       "format_reference_url": "https://vfxcamdb.com/wp-content/uploads/2015/06/fujifilm_motion_picture_film_manual.pdf#page=5",
       "catalog_code": "8573",
       "alpha_bbox": [
-        22,
+        28,
         27,
-        207,
+        212,
         212
       ],
-      "sha256": "ccfd8be7f31585131ad55135744d3787842d2dfd73547ea206d463059cd80a2e",
-      "bytes": 34456,
+      "sha256": "eaf79ff60e5f590fe349a01822a993c3aa6b5b3d6cc35fc9358f92e2afa2c832",
+      "bytes": 31254,
       "model": "fujifilm_eterna_500.blend",
       "model_sha256": "0396f5b4cdf2dc968971896254fdd2ea6cd2ca4e2a3937de22b8e60181b366ec",
       "era": "Fuji original 35mm can color and steel geometry reference; 250D says daylight via sun symbol, not a numeric CCT. Rebuilt independently, details and finish approximate. No reference pixels.",
@@ -1518,13 +1518,13 @@
       "form": "135",
       "source_url": "https://down-vn.img.susercontent.com/file/vn-11134207-7r98o-lygnz2upbi3116",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "66609878fbed5c89482409afc838a9343376d14016dcd9276388c9df40a037a9",
-      "bytes": 12280,
+      "sha256": "4cd2129a77c61eea1c592b2883b8e04899aad1e450e85c1d7beef76749303d31",
+      "bytes": 9802,
       "model": "kodak_pro_400mc.blend",
       "model_sha256": "51948e30bf575a48dbe8cdb233ba481390bb2eb62c05594dcb5dcee824b7feea",
       "era": "Visible cassette: PRO 400MC / PMC-36. Independent make; no photograph pixels or exact dye claim."
@@ -1536,13 +1536,13 @@
       "form": "135",
       "source_url": "https://www.etsy.com/listing/4393914518/kodak-elite-chrome-extra-color-100-ebx",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "a1fe1c5fdce4d454be2af92ca945a1bc5c7ffd9491561f56706340ed25a3ff4d",
-      "bytes": 12108,
+      "sha256": "c40e871bdea7c87673fd443edcc5c0477da4d51caf8c433e2edcb4af6c5138a4",
+      "bytes": 9706,
       "model": "kodak_elite_chrome_extra_color_100.blend",
       "model_sha256": "550cc13e5f44e03fddf49bd029bcbb000782b675684d594ec5da763b0df94138",
       "era": "Visible cassette: ELITE CHROME 100 / EBX. Independent make; no photograph pixels or exact dye claim."
@@ -1554,13 +1554,13 @@
       "form": "135",
       "source_url": "https://buymorefilm.com/products/kodak-ektachrome-p1600-pro-eph-35mm-film",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "559a49c7ba24a04d41652fea6a79e15b592ce0e11f9691516ac665b7baaf80fb",
-      "bytes": 12550,
+      "sha256": "db49ab31805176e89cf252d9e4481d5ed26959e40b9e6ccb560cdd02f4a34296",
+      "bytes": 10180,
       "model": "kodak_ektachrome_p1600.blend",
       "model_sha256": "c1bc7823e29f94639af50cf575f517d2de57de15a1de7a7de1ea0004458098f0",
       "era": "Visible cassette: EKTACHROME P1600 / EPH-36. Independent make; no photograph pixels or exact dye claim."
@@ -1572,13 +1572,13 @@
       "form": "135",
       "source_url": "https://filmphotography.eu/en/fujifilm-fujicolor-pro-160s/",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "52bce7c817327bf8981f5f30eae4de4dc301fdca2d0ed2ea35d4ab8fbbae256c",
-      "bytes": 11368,
+      "sha256": "a9a4774bc99d9f0b80dbc57db51c596c0201771541d3b18406b31852dafd8943",
+      "bytes": 11344,
       "model": "fujifilm_pro_160s.blend",
       "model_sha256": "45d049fca859cf18af4aac9bffb39881a5c37b69be7d73c43cb0e29cffe1da7d",
       "era": "Visible cassette: PRO 160S / 135-36. Independent make; no photograph pixels or exact dye claim."
@@ -1590,13 +1590,13 @@
       "form": "135",
       "source_url": "https://www.lomography.com/magazine/139337-the-fine-grained-fuji-superia-1600-35mm",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "4a3405a521c8062831662d14231b8edda9b44631d04c927303ed16bc78cf01f3",
-      "bytes": 12330,
+      "sha256": "18b0fb20ba6dfe9df31179b8b11cf26e5da1c8dd48a3824cac591a228bdcad46",
+      "bytes": 9996,
       "model": "fujifilm_superia_1600.blend",
       "model_sha256": "040e0d41344b5ea24fde36a77e5d2500561f1c9d685a4b4d058d6409591068b7",
       "era": "Visible cassette: FUJICOLOR SUPERIA 1600 / 135. Independent make; no photograph pixels or exact dye claim."
@@ -1608,13 +1608,13 @@
       "form": "135",
       "source_url": "https://www.ebay.com/itm/286836556165",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "94d0b5708645d5a96f7f5c8af1ecafc764be8b0de61235b204238d367c6c566b",
-      "bytes": 12016,
+      "sha256": "bece82dfeaab0d6889eefdab444075deb64da74da655bf385428ce33da143fc3",
+      "bytes": 9988,
       "model": "kodak_royal_gold_400.blend",
       "model_sha256": "a883330b73decf03f698bc85d2bfc940a4facd28d98633c2d1c6f08b90cb0906",
       "era": "Visible cassette: ROYAL GOLD 400 / RC. Independent make; no photograph pixels or exact dye claim."
@@ -1626,13 +1626,13 @@
       "form": "120",
       "source_url": "https://www.catawiki.com/nl/l/73944331-fuji-nps-npl-120",
       "alpha_bbox": [
-        112,
-        79,
-        167,
-        209
+        90,
+        55,
+        149,
+        185
       ],
-      "sha256": "3c2c9f6276c7205a809e996f7115e4de80088c83bf58e85f091f39e954ee4fc5",
-      "bytes": 7890,
+      "sha256": "8e8847dac06a5e3592271ce623632275a71f70fac013428f0d15834a1ce3e713",
+      "bytes": 9702,
       "model": "fujifilm_npl_160.blend",
       "model_sha256": "1cc48f106c2fe1fafc15fd8ea22e56747e7994e7ac09679f8992e9d8c83c3314",
       "era": "Physical unopened Fuji NPL160 120 wrappers, distinctive burgundy ends and pale silver center with NPL 160/120. The mixed lot also includes NPS cartons, which are not used. Independent colored label and foil geometry, secondary microtype indicative, no original photo pixels and no fabricated 135 shell."
@@ -1644,13 +1644,13 @@
       "form": "120",
       "source_url": "https://analoge-fotografie.net/woerterbuch/tungsten-film/",
       "alpha_bbox": [
-        112,
-        79,
-        167,
-        209
+        89,
+        55,
+        150,
+        185
       ],
-      "sha256": "a7f9c6c4265243c8e80d06ce3c57f1e2e036a25356849f2deb9d69203a57e2cf",
-      "bytes": 8216,
+      "sha256": "0f563701dd9d0feda7527ea64f152ca938005471b610dfe4994c02ebf2f4c677",
+      "bytes": 9760,
       "model": "kodak_portra_100t.blend",
       "model_sha256": "925a9a63685502076d14b8dd298dece4b014ca3af7d58d28615b31eae3cf4e63",
       "era": "Photographed genuine 120 Portra 100T wrapper: black glossy crimped ends, yellow center, stacked PORTRA/100T, 120 and ISO 100; no fictitious 135 shell. Independent artwork; no original photo pixels."
@@ -1662,13 +1662,13 @@
       "form": "120",
       "source_url": "https://collections.museumsvictoria.com.au/items/2090769",
       "alpha_bbox": [
-        115,
-        79,
-        165,
-        209
+        96,
+        55,
+        143,
+        185
       ],
-      "sha256": "7bca733d12055bbbca69752ae3e4afb23025c015b5a5481b52ffea133d223413",
-      "bytes": 8252,
+      "sha256": "c7e33c7db48eaa3818251704fca75bfa60d9f5799aa55f48aa9b2d635a48b6f2",
+      "bytes": 7062,
       "model": "kodak_vericolor_iii.blend",
       "model_sha256": "2e8f419b0b0fbc8d49620f358ae644d3a0515be6b4c77a9ff9f3d414b3919f3e",
       "era": "Museums Victoria Kodak Heritage VPS 120, independently redrawn. 25/63 spool profile with black plastic flanges, blue-green comb stripes, upside-down separate tan warning band and lower VPS 120 branding. No 135 casing or source image pixels."
@@ -1680,13 +1680,13 @@
       "form": "120",
       "source_url": "https://filmlabstore.com/en/film/kodak-ektachrome-400x-epl-120-06-2004",
       "alpha_bbox": [
-        111,
-        79,
-        168,
-        209
+        89,
+        55,
+        150,
+        185
       ],
-      "sha256": "4b8fd505e9f27f33e9c170cfe829d699598224750bb7a5aecf665ce7d0b2f7b0",
-      "bytes": 10436,
+      "sha256": "12fa7735bcf786867421910097b1baf8c2316505864e1cafd80f407f82ed41d8",
+      "bytes": 10860,
       "model": "kodak_ektachrome_400x.blend",
       "model_sha256": "1a42500e9b67e3171a4f980b167711da870713acd0e9db923a8a05bec202ec09",
       "era": "Exact unboxed 120 light-tight foil EPL Ektachrome 400X EI 400, marked 06/2004 and 1333 031. Blue sealed ends, yellow center panel, black lettering, longitudinal serrated crimp. Independently redrawn without source photo pixels. Model does not certify the processed-film edge or a 135 casing."
@@ -1698,13 +1698,13 @@
       "form": "120",
       "source_url": "https://jp.mercari.com/item/m66738673934",
       "alpha_bbox": [
-        111,
-        79,
-        168,
-        209
+        89,
+        55,
+        150,
+        185
       ],
-      "sha256": "329955ca27911dca0c4c9f3c817fbb0d02983ecd990e364814a2d1e224f380bc",
-      "bytes": 10174,
+      "sha256": "4f508416e6871b1c86113d5ba301053c7b93ae70b8c5a4331703059d2483e9de",
+      "bytes": 11110,
       "model": "kodak_ultra_color_100uc.blend",
       "model_sha256": "7f290d086d405c7c12448c83562f33751469315f00c728c594bf7d1732cb1c12",
       "era": "Actual 120 Ultra Color 100UC: five individual wine-red folded pouches and yellow label, black 100 ULTRA COLOR / 100UC / ISO 100, pro-pack lot 2031 011 expiry 01/2008. Date applies to photographed carton, not printed on the model; recreated without reference photo pixels. No 135 casing or developed edge asserted."
@@ -1716,13 +1716,13 @@
       "form": "120",
       "source_url": "https://www.ebay.com/itm/147598617393",
       "alpha_bbox": [
-        111,
-        79,
-        168,
-        209
+        91,
+        55,
+        149,
+        185
       ],
-      "sha256": "04e42eb9e81cbe4f943d20d87e54e0c2b6ddf8005e96415dabcf772ceb76e3b6",
-      "bytes": 9392,
+      "sha256": "1aa4b3a47ea8218af429de2f9140a57975ea145c503239b5cbc9b6c498cb1fdf",
+      "bytes": 9684,
       "model": "kodak_pro_100.blend",
       "model_sha256": "49e975ed32fff32b0e8b7921fd98ca3ed79560aa7423e023b56f21bf2ef8254c",
       "era": "Actual unboxed Kodak PRN Pro 100 120, marked ISO 100, batch 0711 015, 08/1998. White ends, warm yellow center stripe, dark printing, white reverse with Kodak gold lettering from second direct view, longitudinal serrated crimp. No source pixels, 135 casing or processed edge asserted. Not current Pro Image 100."
@@ -1734,13 +1734,13 @@
       "form": "135",
       "source_url": "https://www.ebay.com/itm/165924180367",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "85bf9e8067a7a1806b0f7c42ae1960bee7eeec738ab0d07b059c5f39985043ed",
-      "bytes": 12910,
+      "sha256": "12508615330512dae7f9565c0a1cc3571148425a1acaf45efda32782aacf9c8a",
+      "bytes": 10522,
       "model": "kodak_elite_chrome_400.blend",
       "model_sha256": "9756a6155ef139dc874ceceb5ef4837fa3ab85ecedd4154b314020fe2ed48371",
       "era": "Kodak Elite Chrome 400 EL 135-24 Select Series. Original cobalt-white and Kodak yellow cassette reconstructed from verified bare-cassette front, label reverse and DX-side photos. The other boxes in this auction are Elite Chrome 100 and not used. No photographic pixels, film-edge or calibrated-palette claim."
@@ -1752,13 +1752,13 @@
       "form": "135",
       "source_url": "https://www.pacificrimcamera.com/rl/03708/03708.pdf#page=10",
       "alpha_bbox": [
-        87,
-        95,
-        193,
-        209
+        66,
+        63,
+        173,
+        177
       ],
-      "sha256": "ccb453cb8c9f3f81b2cc5cad0d23db55364642f786fd7c90d913cbdffa6ffd2d",
-      "bytes": 12610,
+      "sha256": "0a23dfdd654304ded16549fce7364b2f7e945a3cddddd0cd7041f4d293f73e51",
+      "bytes": 10404,
       "model": "kodak_kodachrome_200.blend",
       "model_sha256": "b533ca3b6e5e83cca00e13a123eeb68f3016dad5e3b894ca30b63d218f79a134",
       "era": "Kodak Professional Kodachrome 200 PKL / 5002, 135-36, CAT 171 5036. Kodak period press brochure shows the exposed black hollow spool, amber leader, warm all-gold cartridge with red outlined 200, Film 5002, Daylight, Professional Color Reversal 35 mm Film and DX. p10 original camera evidence; p14 SKU. Not the consumer KL/5001, no source photo pixels, not exact colorimetry or a processed edge."
@@ -1773,13 +1773,13 @@
       "source_basis": "Exact Kodak H-1-5263tx 35mm SP718 122 m / 400 ft BH-4740 (BH-1866), ECN-2. Filmroom original front-facing 5213 tin geometry/material/camera reconstructed with a VISION 500T 5263 label; style explicitly accepted by the owner on 2026-12-20.",
       "process": "ECN-2",
       "path": "kodak_vision_500t_5263.webp",
-      "bytes": 35752,
-      "sha256": "7c2cca64d8a9e541ba3c45aff360bd0a0497110620015c095d3e3e45ba263f0e",
+      "bytes": 34916,
+      "sha256": "062acee666151b1c8a79076ac4153cb95460ac94ede4227f5b8e44e91f9772ba",
       "alpha_bbox": [
-        19,
-        24,
-        208,
-        214
+        25,
+        25,
+        214,
+        215
       ],
       "model": "Kodak-Vision-500T-5263.blend",
       "model_sha256": "56e1afb4d87ee90c4e8c7d4d4559fd17117ed3d1c9361dd9dde03c08bc969b92",
@@ -1790,13 +1790,13 @@
       "physical_stock_id": "kodak_supra_200",
       "form": "135-cassette",
       "path": "kodak_supra_200.webp",
-      "bytes": 12594,
-      "sha256": "c981d025c500390e072dda3dc3069cef0ef2ec70547f1a8ea7ba89e123143fab",
+      "bytes": 11762,
+      "sha256": "e97cf19f31a2dd55cedc7d2e8096f8e08cde1d20fa2d0483140c8fc699142478",
       "alpha_bbox": [
-        85,
-        92,
-        195,
-        211
+        64,
+        60,
+        176,
+        179
       ],
       "model": "kodak_supra_200.blend",
       "model_sha256": "4c9378d7902e5b92483273db0cade7e44998eab482c91aab4bc2ff5a127232bf",
@@ -1810,13 +1810,13 @@
       "physical_stock_id": "kodak_royal_supra_200",
       "form": "135-cassette",
       "path": "kodak_royal_supra_200.webp",
-      "bytes": 12472,
-      "sha256": "01362af3e6d2a42a6b5f6b6b53b82c214b6548097b5ea5241249d36cea2fe243",
+      "bytes": 11068,
+      "sha256": "bf8a3dc6edce00083e88fc73502be32eb83df2b91810d9fe365db169f2e3413a",
       "alpha_bbox": [
-        85,
-        92,
-        195,
-        211
+        64,
+        60,
+        176,
+        179
       ],
       "model": "kodak_royal_supra_200.blend",
       "model_sha256": "0a06b38bc392ed8d4fa6e568ed48f6d6d4037c3ae131ca21656c8bc838058957",

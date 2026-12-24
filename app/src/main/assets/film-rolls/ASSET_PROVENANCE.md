@@ -1,5 +1,14 @@
 # Asset provenance / attribution boundary
 
+## Studio v1
+
+The 119 current picker and detail pairs were rendered offline from matched
+procedural scenes. The new artwork uses the earlier Filmroom label archive
+and new original typesetting. The records below describe prior revisions.
+Historical model names, camera notes and reference digests identify sources.
+The current WebP digests and bounds are in the adjacent picker manifests.
+See docs/film-story-artwork.md for the scope and evidence limits.
+
 - Original deliverables: procedural Blender mesh geometry, lights, camera, UV layout, materials, simplified retypeset labels, renders, metadata and build scripts were authored in this task for the user's Darkroom project. No third-party model, icon bitmap or reference photograph is embedded in them.
 - Art direction reference only: Rudy Pratama Agnel, “Roll Film Icon Set”, https://dribbble.com/shots/27435568-Roll-Film-Icon-Set . Its bitmap/mesh was not reused. No reuse license was obtained or assumed.
 - Product appearance evidence: exact per-stock URLs are retained in the separately delivered model-source pack (`references.json` / `catalog.json`); this APK also retains per-stock URLs in `manifest.json`. These are provenance references, not a grant to redistribute the source photographs. The source photos are deliberately excluded from the asset deliverable.

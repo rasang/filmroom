@@ -41,11 +41,11 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ReviewedFilmRollArtworkHostTest {
     private val reviewed=linkedMapOf(
-        "kodak_tri_x_400" to "40c888bcad47459a8d1f7158fd3924fb84c69b25f7070f12e00c11bce7ed7914",
-        "kodak_tmax_100" to "f88d04f961b119f7514bbcff8e2c10dce4006e1b1ebd0bf56f15a1303ddab1de",
-        "fujifilm_neopan_acros_100_ii" to "bf3f8a2378c9940500b5a1d4bb4ee397e221e9bfe187beb5b5c81e6b84447b79",
-        "ilford_hp5_plus_400" to "2425dc1190deb1b0ce8091d86d5326fff08de93e54465e0878334586a5fd2103",
-        "cinestill_800t" to "1c0ae26f4bc61c63daf320fc33e639923966f4e845f53901096d9d8df67de690")
+        "kodak_tri_x_400" to "a7a4a79bc31bb6767c5d0f453abfe2b10cea7d2bfe6f5e3602d9239fbcb5cddb",
+        "kodak_tmax_100" to "09e34a5b2bb02f426a04a260e4890fb0cf729f1f9be8eb6afbd73e4f8a4a1909",
+        "fujifilm_neopan_acros_100_ii" to "03ee90af67d6deed0aee32ea2bc116214ca30df806c7b115e2821d86df5f372e",
+        "ilford_hp5_plus_400" to "0e2d0f9c43f8a94d508c09229016db1b10d6e18ada9c0c7b470c9e1be75da23d",
+        "cinestill_800t" to "a619af994f7233453e5fef9e290587383b14f64276d8e300c28f1f73f559d0c8")
     private val reviewed120=reviewed.keys
     private fun all(v:View):List<View> = listOf(v)+if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList()
     private fun await(done:()->Boolean){repeat(2000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(done())return;Thread.sleep(5)};error("Reviewed film artwork activity timeout")}
@@ -76,7 +76,7 @@ class ReviewedFilmRollArtworkHostTest {
                 assertEquals(240,bitmap.width);assertEquals(240,bitmap.height);assertTrue(bitmap.hasAlpha())
                 var minX=240;var minY=240;var maxX=-1;var maxY=-1
                 for(y in 0 until 240)for(x in 0 until 240)if(bitmap.getPixel(x,y) ushr 24>0){minX=minOf(minX,x);minY=minOf(minY,y);maxX=maxOf(maxX,x);maxY=maxOf(maxY,y)}
-                assertEquals(listOf(47,39,197,208),listOf(minX,minY,maxX+1,maxY+1))
+                assertEquals(listOf(55,35,184,204),listOf(minX,minY,maxX+1,maxY+1))
                 assertFilmArtwork(app,stock,FilmStockArtwork.drawable(app,stock))
             } finally {bitmap.recycle()}
             val row=rows.single{it.getString("profile_id")==stock}
