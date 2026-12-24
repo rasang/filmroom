@@ -10,7 +10,7 @@ import kotlin.math.roundToInt
 
 /** Printed half of the insert. The product itself is the picker's original roll artwork. */
 internal class FilmStorySleeve(context: Context) : View(context) {
-    private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val brush = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG)
     private val heavy = Typeface.create("sans-serif-black", Typeface.NORMAL)
     private val mono = Typeface.create("monospace", Typeface.BOLD)
     private var story: FilmStory? = null
@@ -75,11 +75,18 @@ internal class FilmStorySleeve(context: Context) : View(context) {
             "Fujifilm", "Ilford" -> s.brand.uppercase(Locale.ROOT)
             else -> s.brand
         }
-        val space = if (portrait) 88f else 45f
-        val y = if (portrait) 23f else 20.5f
-        print(brand, inset, y, if (portrait) 7.1f else 5.8f, colors[2], space)
-        print(s.line1, 5.6f, y + if (portrait) 16f else 12.7f, if (portrait) 16f else 12.4f, ink, space)
-        print(s.line2, 5.6f, y + if (portrait) 31f else 25f, if (portrait) 16f else 13.5f, colors[3], space)
+        if (portrait) {
+            print(brand, inset, 23f, 7.1f, colors[2], 88f)
+            print(s.line1, 5.6f, 39f, 16f, ink, 88f)
+            print(s.line2, 5.6f, 54f, 16f, colors[3], 88f)
+        } else {
+            // On short windows the sleeve loses height before it loses width. Keep the
+            // descenders above the stripe even when the story text needs to scroll.
+            val scale = ((bandY - 12.4f) / 38.5f).coerceIn(.1f, 1f)
+            print(brand, inset, 10.5f + 10f * scale, 5.8f * scale, colors[2], 45f)
+            print(s.line1, 5.6f, 10.5f + 22.7f * scale, 12.4f * scale, ink, 45f)
+            print(s.line2, 5.6f, 10.5f + 35f * scale, 13.5f * scale, colors[3], 45f)
+        }
         canvas.restore()
 
         val cx = if (portrait) w * .55f else w * .759f

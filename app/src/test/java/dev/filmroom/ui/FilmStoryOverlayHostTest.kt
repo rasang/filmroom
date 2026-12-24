@@ -24,6 +24,25 @@ import java.time.Duration
 @Config(sdk = [30], qualifiers = "w360dp-h800dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryOverlayHostTest {
+    @Test fun fullBackdropStaysUniformAcrossWindowResize() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val layer = FilmPickerFallback(active.get())
+            val source = Bitmap.createBitmap(12, 16, Bitmap.Config.ARGB_8888)
+            source.eraseColor(0xff315577.toInt())
+            layer.layout(0, 0, 120, 160)
+            layer.setImage(source)
+            layer.show(1f, 160f, uniform = true)
+            layer.layout(0, 0, 160, 120)
+            val frame = Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888)
+            layer.draw(Canvas(frame))
+            assertEquals(source.getPixel(0, 0), frame.getPixel(80, 1))
+            assertEquals(source.getPixel(0, 0), frame.getPixel(80, 118))
+            layer.setImage(null)
+            source.recycle()
+            frame.recycle()
+        }
+    }
+
     @Test fun filteredListRestoresVisibilityAndNeverAppliesOnCancel() {
         Robolectric.buildActivity(Activity::class.java).setup().use { active ->
             val a = active.get()

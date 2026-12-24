@@ -75,6 +75,7 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
             Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
     private val foil = Paint()
+    private val softwareClip = Path()
     var sheen = 0f
         set(value) {
             if (field != value) { field = value; invalidate() }
@@ -210,6 +211,14 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
     }
 
     override fun dispatchDraw(canvas: Canvas) {
+        // clipToOutline only clips child drawing on accelerated canvases.
+        val checkpoint = canvas.save()
+        if (!canvas.isHardwareAccelerated) {
+            softwareClip.rewind()
+            val radius = dp(17).toFloat()
+            softwareClip.addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, Path.Direction.CW)
+            canvas.clipPath(softwareClip)
+        }
         super.dispatchDraw(canvas)
         canvas.drawPaint(texture)
         if (sheen > 0f && sheen < 1f) {
@@ -219,5 +228,6 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
             canvas.drawRect(-dx, 0f, width - dx, height.toFloat(), foil)
             canvas.restore()
         }
+        canvas.restoreToCount(checkpoint)
     }
 }

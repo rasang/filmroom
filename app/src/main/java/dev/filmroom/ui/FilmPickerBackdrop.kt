@@ -36,7 +36,7 @@ internal class FilmPickerBackdrop(
         val edge = sheetTop.coerceIn(0f, editor.height.toFloat())
         if (progress <= 0f || edge <= 0f) {
             if (Build.VERSION.SDK_INT >= 31) live?.clear()
-            fallback.show(0f, 0f)
+            fallback.show(0f, 0f, uniform)
             return
         }
         if (Build.VERSION.SDK_INT >= 31 && !liveUnavailable && editor.isHardwareAccelerated) {
@@ -153,6 +153,7 @@ internal class FilmPickerFallback(context: Context) : View(context) {
     private var edge=0f
     private var progress=0f
     private var shaderEdge=-1f
+    private var uniform=false
 
     init{visibility=GONE;importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO}
 
@@ -161,10 +162,12 @@ internal class FilmPickerFallback(context: Context) : View(context) {
         imageShader=bitmap?.let{BitmapShader(it,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP)}
         updateScale()
         shaderEdge=-1f
-        show(progress,edge)
+        show(progress,edge,uniform)
     }
 
-    fun show(amount:Float,sheetTop:Float,uniform:Boolean=false){
+    fun show(amount:Float,sheetTop:Float,uniform:Boolean){
+        if (this.uniform != uniform) shaderEdge = -1f
+        this.uniform = uniform
         progress=amount;edge=sheetTop
         val capture=imageShader
         if(amount<=0f||sheetTop<=0f||capture==null){
@@ -191,7 +194,7 @@ internal class FilmPickerFallback(context: Context) : View(context) {
         super.onSizeChanged(w,h,oldw,oldh)
         updateScale()
         shaderEdge=-1f
-        show(progress,edge)
+        show(progress,edge,uniform)
     }
 
     override fun onDraw(canvas:Canvas){
