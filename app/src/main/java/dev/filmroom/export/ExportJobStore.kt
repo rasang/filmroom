@@ -104,12 +104,20 @@ data class ExportJob(
         require(!parameters.filmBorder || border!=null) { dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_02d5c30befc6) }
         }
     }
+    // Independent templates carry their own selection. Older stock-linked
+    // frames require exact pixels and cannot be substituted by a new template.
+    internal val needsStockAtlas get() = border != null && border.independentSelection == null
+    internal fun retiredBorderFailure() = copy(
+        state = ExportJobState.FAILED, failure = ExportJobFailure.RECOVERY_INVALID,
+        message = L10n.text(R.string.queue_retired_border), messageUi = UiMessage.of(R.string.queue_retired_border)
+    )
+
     val canRetry get()=!archivedHistory && inputReady && failure!=ExportJobFailure.RECOVERY_INVALID
     val terminal get()=state in setOf(ExportJobState.COMPLETED,ExportJobState.CANCELLED)
 }
 
 /** 每个任务独立原子日志。中断任务只暂停；重新打开应用不擅自恢复计算。 */
-class ExportJobStore(val root:File) {
+class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Boolean = false) {
     private val mutable=MutableStateFlow<List<ExportJob>>(emptyList())
     val jobs=mutable.asStateFlow()
     private val archive=ArchivedExportHistory(File(root,".backup-history.json"))
@@ -161,6 +169,12 @@ class ExportJobStore(val root:File) {
         check(root.mkdirs()||root.isDirectory)
         val loaded=root.listFiles()?.filter{it.isDirectory && validId(it.name)}?.mapNotNull { dir ->
             runCatching { decode(AtomicFile(File(dir,"manifest.json")).openRead().bufferedReader().use{it.readText()}).also{require(it.id==dir.name)} }.getOrElse { ExportJob(dir.name,dir.lastModified(),EditorState(),1,1,ExportFormat.PNG,95,ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_31d5184a31ac),messageUi=UiMessage.of(R.string.text_31d5184a31ac),inputReady=false) }
+        }?.map { job ->
+            // Keep the original manifest and inputs intact. A recorded MediaStore
+            // URI must first be checked for an already-published image or Live pair.
+            if (!hasStockAtlases && job.needsStockAtlas && !job.terminal && job.inputReady &&
+                job.mediaUri == null && job.failure == ExportJobFailure.NONE) job.retiredBorderFailure()
+            else job
         } ?: error(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b4351becfe47))
         archived=try{archive.read().filter{row->loaded.none{it.id==row.id}}}catch(error:Exception){archiveReadFailure=error;emptyList()}
         mutable.value=(loaded+archived).sortedWith(compareBy<ExportJob>{it.createdAt}.thenBy{it.id})

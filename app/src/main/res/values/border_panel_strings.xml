@@ -32,4 +32,5 @@
     <string name="border_panel_portrait_short">Tall</string>
     <string name="border_panel_mark_short">Label</string>
     <string name="border_panel_frame_short">No.</string>
+    <string name="queue_retired_border">This export uses a retired film border. Reopen the original photo and select a new border to export it.</string>
 </resources>

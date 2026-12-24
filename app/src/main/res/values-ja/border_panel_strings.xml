@@ -32,4 +32,5 @@
     <string name="border_panel_portrait_short">縦</string>
     <string name="border_panel_mark_short">印字</string>
     <string name="border_panel_frame_short">番号</string>
+    <string name="queue_retired_border">この書き出しには廃止されたフィルム枠が使われています。元の写真を開き直し、新しい枠を選んで書き出してください。</string>
 </resources>

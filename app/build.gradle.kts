@@ -85,6 +85,11 @@ val packedAssets = layout.buildDirectory.dir("generated/packedAssets")
 val preparePackedEngineAssets by tasks.registering(Sync::class) {
     dependsOn(verifyEffectAudioAssets)
     from("src/main/assets")
+    // Stock-linked atlas pixels are retired. Keep the manifests, attribution
+    // and source fixtures, including the notices opened by Settings.
+    for (folder in listOf("fixed135", "medium120", "cinema35", "cinema8")) {
+        exclude("$folder/**/*.webp", "$folder/**/*.png")
+    }
     exclude("engine-data/luts/spectral_upsampling/irradiance_xy_tc.npy")
     into(packedAssets)
     inputs.file("src/main/assets/engine-data/luts/spectral_upsampling/irradiance_xy_tc.npy")

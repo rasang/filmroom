@@ -2,6 +2,7 @@ package dev.filmroom.export
 
 import android.app.Application
 import dev.filmroom.border.BorderSnapshot
+import dev.filmroom.border.MediumFormat
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.imprint.ImprintSettings
@@ -47,6 +48,51 @@ class IndependentBorderQueueHostTest {
         assertEquals(1,JSONObject(data).getInt("version"))
         assertNull(decode(data).parameters.independentBorder)
     }
+    @Test fun retiredFramesStopBeforeRenderingAndLeaveHistoryAndUnframedJobsAlone() {
+        val dir = java.nio.file.Files.createTempDirectory("retired-frames").toFile()
+        try {
+            val store = ExportJobStore(dir)
+            val legacy = listOf(
+                EditorState(filmStock="kodak_portra_400", filmBorder=true),
+                EditorState(filmStock="kodak_portra_400", filmBorder=true, mediumFormat=MediumFormat.MF67),
+                EditorState(filmStock="kodak_vision2_500t", filmBorder=true, filmBorderStage=1, outputRoute="direct"),
+                EditorState(filmStock="kodak_ektachrome_100d_7294", filmBorder=true, outputRoute="direct")
+            ).mapIndexed { i, params ->
+                val frozen = requireNotNull(ExportGeometry.freeze(params,1440,960,1440,960).border)
+                val job = ExportJob(ExportJobStore.newId(),1,params,1440,960,ExportFormat.JPEG,95,
+                    state=listOf(ExportJobState.PENDING,ExportJobState.PAUSED,ExportJobState.RETRY,ExportJobState.FAILED)[i],
+                    border=frozen,liveEffect=if (i==2) "LIGHT_TABLE" else null)
+                store.update(job)
+                job
+            }
+            assertEquals(5,legacy[1].border?.geometryVersion)
+            val published = legacy.first().copy(id=ExportJobStore.newId(),state=ExportJobState.COMPLETED,
+                mediaUri="content://media/external/images/media/42")
+            val interrupted = published.copy(id=ExportJobStore.newId(),state=ExportJobState.RUNNING)
+            val plain = ExportJob(ExportJobStore.newId(),1,EditorState(),1440,960,ExportFormat.JPEG,95,state=ExportJobState.PAUSED)
+            val selection = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120)
+            val current = EditorState().selectIndependentBorder(selection)
+            val framed = plain.copy(id=ExportJobStore.newId(),parameters=current,
+                border=ExportGeometry.freeze(current,1440,960,1440,960).border)
+            listOf(published,interrupted,plain,framed).forEach(store::update)
+            val restored = ExportJobStore(dir)
+            for (before in legacy) {
+                val job = requireNotNull(restored.get(before.id))
+                assertEquals(before.border,job.border)
+                assertEquals(ExportJobState.FAILED,job.state)
+                assertEquals("queue_retired_border",job.messageUi?.key)
+                assertFalse(job.localizedMessage.isNullOrBlank())
+                assertFalse(job.canRetry)
+                assertFalse(job.terminal)
+            }
+            assertEquals(ExportJobState.COMPLETED,restored.get(published.id)?.state)
+            assertEquals(published.mediaUri,restored.get(published.id)?.mediaUri)
+            for (before in listOf(plain,framed,interrupted)) assertTrue(requireNotNull(restored.get(before.id)).canRetry)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun edited120DateUsesOnlyTheExistingSafeLowerRail() {
         val s=IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,frame=27)
         val border=BorderSnapshot.independent(s,1400,1120,1400,1120,dev.filmroom.model.CompositionTransform())

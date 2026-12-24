@@ -62,7 +62,8 @@ private class NativeExportProcessing(context:Context):ExportProcessing {
 }
 enum class ExportRunOutcome { DRAINED, BLOCKED_STARTUP_RECOVERY }
 class ExportQueue internal constructor(private val context:Context,private val processing:ExportProcessing=NativeExportProcessing(context),private val startupGate:StartupRecoveryGate?=(context.applicationContext as? FilmroomApplication)?.recoveryGate,private val beforeCapture:suspend (ExportJob)->Unit={},private val borderProvider:BorderProvider=BorderCatalog,private val repository:PhotoRepository=PhotoRepository(context),private val sourceHashNanoTime:()->Long=System::nanoTime,private val liveProcessing:DirectLiveProcessing=DirectLiveExport,private val finalThumbnailWriter:((String,File)->Unit)?=null) {
-    val store=ExportJobStore(File(context.filesDir,"export-jobs"))
+    private val hasStockAtlases = borderProvider !== BorderCatalog
+    val store=ExportJobStore(File(context.filesDir,"export-jobs"), hasStockAtlases)
     val jobs=store.jobs
     val startupRecoveryReady get()=startupGate==null || startupGate.state.value is StartupRecoveryGate.State.Ready
     val hasPendingWorkOrIntakes get()=intakes.get()>0 || jobs.value.any{it.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY)}
@@ -84,6 +85,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
         val size=if(maxEdge==null)PhotoLimits.Dimensions(source.originalWidth,source.originalHeight)else source.outputSize(maxEdge)
         val geometry=ExportGeometry.freeze(parameters,size.width,size.height,source.originalWidth,source.originalHeight,borderProvider)
         val border=geometry.border
+        if (!hasStockAtlases && border != null && border.independentSelection == null) {
+            throw PhotoException(PhotoException.Reason.UNSUPPORTED, UiMessage.of(R.string.queue_retired_border))
+        }
         border?.let{BorderExportPolicy.validate(it,format)}
         val crop=geometry.crop
         val id=ExportJobStore.newId()
@@ -268,6 +272,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
             }
             val existing=committedOutput(initial)
             if(existing==null) {
+                // A stored URI was pending or has disappeared. Do not start the
+                // engine or publish a replacement with a different frame.
+                if (!hasStockAtlases && initial.needsStockAtlas) {
+                    update { if (it.state == ExportJobState.RUNNING) it.retiredBorderFailure() else it }
+                    return
+                }
                 if(initial.liveEffect!=null)update{it.copy(mediaUri=null,livePublishedUris=emptyList(),livePublishedNames=emptyList(),liveOutputSize=null)}
                 val input=File(dir,"input.rgb")
                 var companionInput:File?=null

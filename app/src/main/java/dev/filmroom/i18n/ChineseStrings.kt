@@ -807,6 +807,7 @@ internal object ChineseStrings {
         dev.filmroom.R.string.text_ed42cfc64f18 to "彩色反转片",
         dev.filmroom.R.string.text_d60c820b2be8 to "彩色负片",
         dev.filmroom.R.string.queue_original_details to "原始诊断详情",
+        dev.filmroom.R.string.queue_retired_border to "此任务使用的旧版片边已停用。请重新打开原图，选择新版片边后导出。",
         dev.filmroom.R.string.queue_metadata_warning to "部分照片元信息未能完整保留，详情见原始诊断。",
         dev.filmroom.R.string.export_progress_preview to "导出进度预览",
         dev.filmroom.R.string.toast_file_limit to "文件太大：上限512 MiB",

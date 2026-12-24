@@ -49,10 +49,10 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
     private val captions = List(3) { fitted(12, muted) }
     private val values = List(3) { fitted(14, bold = true) }
     private val scroll = ScrollView(context).apply { tag = "film-story-scroll"; overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS }
+    private val content = LinearLayout(context)
     private val heading = label(18, bold = true).apply { isAccessibilityHeading = true; tag = "film-story-title" }
     private val storyText = label(14, 0xff494338.toInt()).apply {
         tag = "film-story-text"
-        setLineSpacing(dp(1).toFloat(), 1.12f)
     }
     private val link = label(14, 0xff784221.toInt(), true).apply {
         tag = "film-story-link"
@@ -108,9 +108,8 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         paper.addView(facts, LayoutParams(-1, dp(59)).apply { marginStart = dp(8); marginEnd = dp(8) })
         paper.addView(divider, LayoutParams(-1, dp(1)).apply { marginStart = dp(20); marginEnd = dp(20) })
 
-        val content = LinearLayout(context).apply {
+        content.apply {
             orientation = VERTICAL
-            setPadding(dp(20), dp(13), dp(20), dp(13))
             addView(heading, LayoutParams(-1, -2))
             addView(storyText, LayoutParams(-1, -2).apply { topMargin = dp(7) })
             addView(link, LayoutParams(-1, -2))
@@ -170,6 +169,14 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
     }
 
     fun bind(s: FilmStory, current: Boolean) {
+        // Fit a sixth line of print copy at the normal portrait size. Keep
+        // the same type size and the scrollable area for larger text.
+        if (!::story.isInitialized || story.isPrint != s.isPrint) {
+            val inset = dp(if (s.isPrint) 8 else 13)
+            content.setPadding(dp(20), inset, dp(20), inset)
+            if (s.isPrint) storyText.setLineSpacing(0f, 1.03f)
+            else storyText.setLineSpacing(dp(1).toFloat(), 1.12f)
+        }
         story = s
         sleeve.bind(s)
         val fields = s.facts(context)
@@ -202,6 +209,10 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         readingInfo = details
         heading.text = if (details) context.getString(R.string.film_story_reference) else story.title
         storyText.text = if (details) story.reference(context) else story.body
+        // Reused cards can have equal text heights at the current width but
+        // different line counts after a resize. Invalidate those measurements.
+        heading.requestLayout()
+        storyText.requestLayout()
         link.visibility = if (details && story.url.isNotEmpty()) VISIBLE else GONE
         info.setText(if (details) R.string.film_story_story else R.string.film_story_info)
         scroll.scrollTo(0, 0)

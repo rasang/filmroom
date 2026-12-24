@@ -13,6 +13,10 @@ import zipfile
 
 DEFAULT_ASSETS = Path(__file__).resolve().parents[2] / "app/src/main/assets"
 
+def retired_artwork(name):
+    return (name.startswith(("assets/fixed135/", "assets/medium120/", "assets/cinema35/", "assets/cinema8/"))
+            and name.lower().endswith((".png", ".webp")))
+
 def local_assets(root):
     required = {}
 
@@ -24,7 +28,9 @@ def local_assets(root):
             raise ValueError(f"Source manifest hash mismatch: {relative}")
         if expected_size is not None and len(data) != expected_size:
             raise ValueError(f"Source manifest size mismatch: {relative}")
-        required[f"assets/{relative}"] = (len(data), digest)
+        # Source evidence is still checked even for atlases excluded from the APK.
+        if not retired_artwork(f"assets/{relative}"):
+            required[f"assets/{relative}"] = (len(data), digest)
         return data
 
     def read(path):
@@ -53,12 +59,16 @@ def local_assets(root):
             if not row.get("registered", False):
                 raise ValueError(f"Unregistered cinema candidate bundled: {path.name}")
             add(path.parent / row["asset"], row["sha256"], row.get("encoded_bytes"))
+    for path in sorted((root / "independent-border").rglob("*")):
+        if path.is_file():
+            add(path)
+    add(root / "fixed135/PROVENANCE-AND-NOTICES.md")
     return required
 
 def verify_apk(apk, expected):
     with zipfile.ZipFile(apk) as archive:
         names = Counter(archive.namelist())
-        failures = []
+        failures = [f"retired border in APK: {name}" for name in names if retired_artwork(name)]
         for name, (size, expected_digest) in expected.items():
             if names[name] != 1:
                 failures.append(f"{'missing' if not names[name] else 'duplicate'}: {name}")
@@ -81,7 +91,7 @@ def main():
         count = verify_apk(args.apk, local_assets(args.assets_root))
     except (ValueError, OSError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"{exc}\n")
-    print(f"Verified {count} packaged expansion artwork and provenance entries against source.")
+    print(f"Verified {count} packaged stock, border and provenance entries against source.")
 
 if __name__ == "__main__":
     main()
