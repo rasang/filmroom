@@ -12,11 +12,15 @@ import android.widget.Button
 import android.widget.HorizontalScrollView
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.MediumFormat
+import dev.filmroom.border.IndependentBorderTemplate
+import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import dev.filmroom.model.EditHistory
 import dev.filmroom.model.FilmProfileCapabilities
+import dev.filmroom.ui.CenteredChoiceRail
+import dev.filmroom.ui.FilmStory
 import dev.filmroom.ui.FilmStockArtwork
 import dev.filmroom.ui.PhotoView
 import kotlinx.coroutines.Job
@@ -101,6 +105,41 @@ class ReviewedFilmRollArtworkHostTest {
         }
     }
 
+    @Test fun pickerAndDetailKeepTheSameSilhouetteWhileTheSleeveLoads() {
+        val app = RuntimeEnvironment.getApplication()
+        val canvasSize = 240
+        val bitmap = Bitmap.createBitmap(canvasSize, canvasSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val before = IntArray(canvasSize * canvasSize)
+        val after = IntArray(before.size)
+        fun capture(drawable: Drawable, buffer: IntArray) {
+            bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+            drawable.setBounds(0, 0, canvasSize, canvasSize)
+            drawable.draw(canvas)
+            bitmap.getPixels(buffer, 0, canvasSize, 0, 0, canvasSize, canvasSize)
+        }
+        try {
+            val films = FilmStory.load(app.assets, "zh").keys - "none"
+            for (id in films) {
+                capture(FilmStockArtwork.drawable(app, id), before)
+                capture(checkNotNull(FilmStockArtwork.detailDrawable(app.assets, id)) { id }, after)
+                var overlap = 0
+                var union = 0
+                for (i in before.indices) {
+                    val a = before[i] ushr 24
+                    val b = after[i] ushr 24
+                    overlap += minOf(a, b)
+                    union += maxOf(a, b)
+                }
+                // Allow for antialiasing at the picker resolution and subpixel crop offsets.
+                assertTrue("Empty or mismatched silhouette for $id ($overlap/$union)",
+                    union > 0 && overlap.toDouble() / union >= .96)
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     @Test fun actualFiveFilmClicksKeepDistinctArtworkUndoAndFrameCapabilities() {
         resetAndroidViewModelFactoryForHostTest()
         val app=RuntimeEnvironment.getApplication();dev.filmroom.i18n.L10n.choose(app,"zh")
@@ -127,8 +166,10 @@ class ReviewedFilmRollArtworkHostTest {
             }
             for(stock in reviewed.keys) {
                 val original=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
+                // Exercise the current 120 control. The archived per-stock PNGs no longer ship.
+                val frame = IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120, portrait=true)
                 val baseline=EditorState(filmStock="kodak_portra_400",paperStock="kodak_2383",filmFormatMm=60f,brightness=.43f,grain=.4f)
-                    .selectOutputRoute("direct").selectMediumFormat(MediumFormat.MF67,true).selectFilmBorder(true)
+                    .selectOutputRoute("direct").selectMediumFormat(MediumFormat.MF67,true).selectIndependentBorder(frame)
                 EditorViewModel::class.java.getDeclaredField("history").apply{isAccessible=true}.set(vm,EditHistory(baseline))
                 flow.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"reviewed-$stock"),"fixture.jpg","image/jpeg",6000,4000,0),original=original,
                     rendered=original.copy(Bitmap.Config.ARGB_8888,false),parameters=baseline,renderedParameters=baseline)
@@ -142,18 +183,18 @@ class ReviewedFilmRollArtworkHostTest {
                 assertEquals(.43f,p.brightness,0f);assertEquals(.4f,p.grain,0f);assertEquals(60f,p.filmFormatMm,0f);assertEquals("direct",p.outputRoute)
                 vm.undo();await{flow.value.parameters==baseline && flow.value.canExport};layout();selected(baseline.filmStock)
                 vm.redo();await{flow.value.parameters==p && flow.value.canExport};layout();selected(stock)
-                // Legacy presentation stays readable for historical frames while the stock browser no longer exposes it.
-                assertEquals(stock in reviewed120,p.frameFormats.available)
-                assertEquals(stock in reviewed120,p.filmBorder)
-                if(stock in reviewed120) {
-                    assertEquals(MediumFormat.MF67,p.effectiveMediumFormat)
-                    all(root).single{it.tag=="composition"}.performClick()
-                    await{flow.value.compositionEditing && all(root).any{it.tag=="composition-format:MF67"}};layout()
-                    assertEquals(6,all(root).count{(it.tag as? String)?.startsWith("composition-format:")==true})
-                    assertTrue(all(root).any{it.tag=="composition-format:135"})
-                    all(root).single{it.tag=="crop-confirm"}.performClick();await{flow.value.canExport};layout()
-                } else {assertFalse(flow.value.parameters.filmBorder);assertNull(p.effectiveMediumFormat)}
-                assertFalse(p.filmBorder && p.negativeWhiteHolesSupported)
+                assertTrue(p.frameFormats.has135)
+                assertEquals(stock in reviewed120,p.frameFormats.has120)
+                assertFalse(p.filmBorder)
+                assertEquals(frame,p.independentBorder)
+                assertEquals(MediumFormat.MF67,p.activeIndependentBorder?.mediumFormat)
+                all(root).single{it.tag=="composition"}.performClick()
+                await{flow.value.compositionEditing && all(root).any{it.tag=="composition-frame-format"}};layout()
+                val formats=all(all(root).single{it.tag=="composition-frame-format"}).filterIsInstance<CenteredChoiceRail>().single()
+                assertEquals(MediumFormat.entries.size,formats.items.childCount)
+                assertEquals(MediumFormat.MF67.ordinal,formats.selectedIndex)
+                all(root).single{it.tag=="crop-confirm"}.performClick();await{flow.value.canExport};layout()
+                assertEquals(frame,flow.value.parameters.independentBorder)
                 val beforeRepeat=flow.value.parameters
                 all(strip()).filterIsInstance<Button>().single{it.tag==stock}.performClick();layout();assertEquals(beforeRepeat,flow.value.parameters)
                 all(root).filterIsInstance<Button>().first{it.text.toString()=="调整"}.performClick();layout()
