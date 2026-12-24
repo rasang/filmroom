@@ -93,6 +93,11 @@ class FilmStoryOverlayHostTest {
             assertEquals(View.GONE, info.visibility)
             assertEquals(View.GONE, link.visibility)
             assertEquals("✓  " + a.getString(dev.filmroom.R.string.film_story_no_film_active), action.text)
+            card.measure(View.MeasureSpec.makeMeasureSpec(302, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(474, View.MeasureSpec.EXACTLY))
+            card.layout(0, 0, 302, 474)
+            val barcode = (action.parent as ViewGroup).getChildAt(0)
+            assertTrue("Keep the barcode clear of the button", action.left - barcode.right >= 10)
             card.bind(stories.getValue("none"), false)
             assertEquals(a.getString(dev.filmroom.R.string.film_story_no_film_select) + "  →", action.text)
             card.bind(stories.getValue("cinestill_800t"), false)

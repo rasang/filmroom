@@ -141,7 +141,8 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
                 }
             }
         }
-        footer.addView(barcode, LayoutParams(0, dp(23), 1f))
+        // The gap stays with the barcode when the empty chamber hides the reference action.
+        footer.addView(barcode, LayoutParams(0, dp(23), 1f).apply { marginEnd = dp(10) })
         info.setCompoundDrawablesWithIntrinsicBounds(context.getDrawable(R.drawable.ic_info)?.mutate()?.apply {
             setTint(muted)
         }, null, null, null)
@@ -151,7 +152,7 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
             showText(!readingInfo)
             heading.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
         }
-        footer.addView(info, LayoutParams(0, dp(48), 1.14f).apply { marginStart = dp(10); marginEnd = dp(12) })
+        footer.addView(info, LayoutParams(0, dp(48), 1.14f).apply { marginEnd = dp(12) })
         use.setPadding(dp(7), 0, dp(7), 0)
         use.setOnClickListener { applyFilm() }
         footer.addView(use, LayoutParams(0, dp(46), 1.75f))
@@ -181,7 +182,6 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
             current -> R.string.film_story_active
             else -> R.string.film_story_select
         }
-        (use.layoutParams as LayoutParams).marginStart = if (s.isEmptyChamber) dp(16) else 0
         info.visibility = if (s.isEmptyChamber) GONE else VISIBLE
         use.text = if (current) "✓  " + context.getString(action) else context.getString(action) + "  →"
         use.background = pill(if (current) 0xffe5dfd4.toInt() else ink)
