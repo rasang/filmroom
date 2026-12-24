@@ -61,9 +61,16 @@ class FilmStoryActivityHostTest {
             assertEquals(ids.size, records.values.map { it.serial }.distinct().size)
             assertEquals(ids.size, records.values.map { it.body }.distinct().size)
             assertTrue(records.values.all { it.title.isNotBlank() && it.body.isNotBlank() && it.doc.isNotBlank() })
-            assertTrue(records.values.all { it.url.isEmpty() || it.url.startsWith("https://") })
+            assertTrue(records.values.all { it.url.startsWith("https://") })
             assertEquals("EI 1600", records.getValue("kodak_portra_800_push1").speed)
             assertEquals("EI 3200", records.getValue("kodak_portra_800_push2").speed)
+            assertEquals("EI 1600", records.getValue("fujifilm_neopan_1600").speed)
+            assertEquals("orthopan", records.getValue("fujifilm_neopan_acros_100_ii").type)
+            val eph = records.getValue("kodak_ektachrome_p1600")
+            assertEquals("EI 1600", eph.speed)
+            assertEquals("E-6P +2", eph.process)
+            assertEquals("D-94A", records.getValue("kodak_trix").process)
+            assertEquals("D-96", records.getValue("kodak_double_x_5222").process)
         }
     }
 

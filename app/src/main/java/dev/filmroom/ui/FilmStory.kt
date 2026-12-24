@@ -18,6 +18,7 @@ internal data class FilmStory(
     fun facts(c: Context): List<Pair<Int, String>> {
         val detail = when (type) {
             "pan" -> R.string.film_story_sensitivity to c.getString(R.string.film_story_pan)
+            "orthopan" -> R.string.film_story_sensitivity to c.getString(R.string.film_story_orthopan)
             "ortho" -> R.string.film_story_sensitivity to c.getString(R.string.film_story_ortho)
             "red" -> R.string.film_story_sensitivity to c.getString(R.string.film_story_red)
             "plus1", "plus2" -> R.string.film_story_rating to c.getString(R.string.film_story_push, type.last().digitToInt())
@@ -25,9 +26,14 @@ internal data class FilmStory(
             "tungsten" -> R.string.film_story_light to c.getString(R.string.film_story_tungsten)
             else -> R.string.film_story_light to c.getString(R.string.film_story_daylight)
         }
+        val processLabel = when (process) {
+            "D-94A" -> R.string.film_story_first_developer
+            "D-96" -> R.string.film_story_developer
+            else -> R.string.film_story_process
+        }
         return listOf(
             (if (speed.startsWith("EI")) R.string.film_story_ei else R.string.film_story_speed) to speed,
-            R.string.film_story_process to if (process == "B&W") c.getString(R.string.film_story_bw) else process,
+            processLabel to if (process == "B&W") c.getString(R.string.film_story_bw) else process,
             if (code.isEmpty()) detail else R.string.film_story_code to code
         )
     }

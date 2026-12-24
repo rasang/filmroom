@@ -20,6 +20,9 @@
     <string name="film_story_format">規格</string>
     <string name="film_story_rating">撮影方式</string>
     <string name="film_story_pan">全色</string>
+    <string name="film_story_orthopan">オルソパンクロ</string>
+    <string name="film_story_developer">現像液</string>
+    <string name="film_story_first_developer">第一現像液</string>
     <string name="film_story_ortho">オルソ</string>
     <string name="film_story_red">赤感度拡張</string>
     <string name="film_story_bw">白黒現像</string>

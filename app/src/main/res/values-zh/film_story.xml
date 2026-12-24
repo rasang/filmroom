@@ -20,6 +20,9 @@
     <string name="film_story_format">胶片系统</string>
     <string name="film_story_rating">拍摄方式</string>
     <string name="film_story_pan">全色</string>
+    <string name="film_story_orthopan">正全色</string>
+    <string name="film_story_developer">显影液</string>
+    <string name="film_story_first_developer">首显液</string>
     <string name="film_story_ortho">正色</string>
     <string name="film_story_red">扩展红敏</string>
     <string name="film_story_bw">黑白显影</string>

@@ -20,6 +20,9 @@
     <string name="film_story_format">규격</string>
     <string name="film_story_rating">촬영 방식</string>
     <string name="film_story_pan">전정색</string>
+    <string name="film_story_orthopan">오르토팬크로매틱</string>
+    <string name="film_story_developer">현상액</string>
+    <string name="film_story_first_developer">제1 현상액</string>
     <string name="film_story_ortho">정색</string>
     <string name="film_story_red">적색 확장</string>
     <string name="film_story_bw">흑백 현상</string>

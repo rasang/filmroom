@@ -15,7 +15,6 @@ import androidx.core.view.ViewCompat
 import dev.filmroom.R
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /** A modal sibling of the editor and expanded picker. Neither the deck nor its scroll position moves. */
 internal class FilmStoryOverlay(
@@ -45,10 +44,17 @@ internal class FilmStoryOverlay(
         }
     }
     private var index = pages.indexOfFirst { it.first === source }
-    private val card = FilmStoryCard(context) {
-        val selected = pages[index].first
-        dismiss(pick = selected.takeUnless { it.isSelected })
+    private val motion = FilmStoryMotion(density)
+    private val cards = List(if (pages.size > 1) 3 else 1) {
+        FilmStoryCard(context) {
+            val selected = pages[index].first
+            dismiss(pick = selected.takeUnless { it.isSelected })
+        }
     }
+    private var slot = 0
+    private val card get() = cards[slot]
+    private fun neighbor(step: Int) = cards[(slot + step + cards.size) % cards.size]
+    private fun pageIndex(step: Int) = (index + step + pages.size) % pages.size
     private val bounds = Rect()
     private val sourcePos = IntArray(2)
     private val hostPos = IntArray(2)
@@ -57,8 +63,10 @@ internal class FilmStoryOverlay(
     private var released = false
     private var progress = 0f
     private var anim: ValueAnimator? = null
-    private val lift = PathInterpolator(.23f, .04f, .23f, 1f)
-    private val turn = PathInterpolator(.52f, .03f, .30f, 1f)
+    private val slide = PathInterpolator(.26f, .06f, .26f, 1f)
+    private var offset = 0f
+    private var paging = false
+    private var closeAfterPage = false
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
     private var downY = 0f
@@ -72,26 +80,36 @@ internal class FilmStoryOverlay(
         dim.tag = "film-story-backdrop"
         dim.contentDescription = context.getString(R.string.film_story_close)
         dim.setOnClickListener { dismiss() }
-        if (pages.size > 1) {
-            ViewCompat.addAccessibilityAction(card.headingView, context.getString(R.string.film_story_prev)) { _, _ ->
-                page(-1); true
-            }
-            ViewCompat.addAccessibilityAction(card.headingView, context.getString(R.string.film_story_next)) { _, _ ->
-                page(1); true
-            }
-        }
         addView(fallback, LayoutParams(-1, -1))
         addView(dim, LayoutParams(-1, -1))
         addView(front)
-        addView(card)
-        for (v in listOf(card, front)) v.cameraDistance = dp(1550).toFloat()
-        bind()
+        for (item in cards) {
+            item.visibility = INVISIBLE
+            if (pages.size > 1) {
+                ViewCompat.addAccessibilityAction(item.headingView, context.getString(R.string.film_story_prev)) { _, _ ->
+                    page(-1); true
+                }
+                ViewCompat.addAccessibilityAction(item.headingView, context.getString(R.string.film_story_next)) { _, _ ->
+                    page(1); true
+                }
+            }
+            addView(item)
+        }
+        bind(0)
+        if (pages.size > 1) {
+            bind(-1)
+            bind(1)
+        }
+        accessibilityPaneTitle = pages[index].second.name
     }
 
-    private fun bind() {
-        val (view, entry) = pages[index]
-        card.bind(entry, view.isSelected)
-        accessibilityPaneTitle = entry.name
+    private fun bind(step: Int) {
+        val (view, entry) = pages[pageIndex(step)]
+        neighbor(step).apply {
+            bind(entry, view.isSelected)
+            importantForAccessibility = if (step == 0) IMPORTANT_FOR_ACCESSIBILITY_NO
+                else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
     }
 
     override fun onAttachedToWindow() {
@@ -131,48 +149,49 @@ internal class FilmStoryOverlay(
         bounds.set(x, y, x + cardW, y + cardH)
         val cw = MeasureSpec.makeMeasureSpec(cardW, MeasureSpec.EXACTLY)
         val ch = MeasureSpec.makeMeasureSpec(cardH, MeasureSpec.EXACTLY)
-        card.measure(cw, ch)
+        for (item in cards) item.measure(cw, ch)
         front.measure(cw, ch)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         fallback.layout(0, 0, width, height)
         dim.layout(0, 0, width, height)
-        card.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        for (item in cards) item.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
         front.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
         if (!started) {
             started = true
-            frame(0f)
-            animateValue(0f, 1f, 650, ::frame)
+            animateValue(0f, 1f, FilmStoryMotion.OPEN_MS, ::frame)
+        } else if (offset != 0f) {
+            positionCards(offset)
+        } else if (progress < 1f) {
+            frame(progress)
         }
     }
 
-    /** Two faces share one pivot. Change faces edge-on, so the lettering never reads backwards. */
+    override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+        if ((child !== card && child !== front) || motion.matrix.isIdentity) {
+            return super.drawChild(canvas, child, drawingTime)
+        }
+        val saved = canvas.save()
+        canvas.concat(motion.matrix)
+        val drawn = super.drawChild(canvas, child, drawingTime)
+        canvas.restoreToCount(saved)
+        return drawn
+    }
+
     private fun frame(p: Float) {
         progress = p
-        val move = lift.getInterpolation((p / .81f).coerceAtMost(1f))
-        val spin = turn.getInterpolation((p / .89f).coerceAtMost(1f))
-        val back = spin >= .5f
-        card.visibility = if (back) VISIBLE else INVISIBLE
-        front.visibility = if (back) INVISIBLE else VISIBLE
-        val face = if (back) card else front
         source.getLocationInWindow(sourcePos)
         getLocationInWindow(hostPos)
         val dx = sourcePos[0] - hostPos[0] + source.width * .5f - bounds.exactCenterX()
         val dy = sourcePos[1] - hostPos[1] + source.height * .5f - bounds.exactCenterY()
-        val direction = if (dx > 0) -1f else 1f
-        val arc = if (p == 1f) 0f else sin(Math.PI * p).toFloat()
-        face.translationX = dx * (1 - move)
-        face.translationY = dy * (1 - move) - arc * dp(12)
-        face.scaleX = (1 - move) * source.width / bounds.width() + move + .02f * arc
-        face.scaleY = (1 - move) * source.height / bounds.height() + move + .02f * arc
-        face.rotationY = (spin - if (back) 1f else 0f) * 180 * direction
-        face.rotation = -3f * direction * arc
-        face.rotationX = 5f * arc
-        card.sheen = ((p - .38f) / .62f).coerceIn(0f, 1f)
-        val fog = (p * 1.6f).coerceAtMost(1f)
-        dim.alpha = fog
-        blur.setProgress(fog, dp(21).toFloat(), underneath.height.toFloat())
+        motion.sample(p, bounds, dx, dy, source.width, source.height)
+        card.visibility = if (motion.back) VISIBLE else INVISIBLE
+        front.visibility = if (motion.back) INVISIBLE else VISIBLE
+        card.sheen = motion.sheen
+        dim.alpha = motion.fog
+        blur.setProgress(motion.fog, dp(23).toFloat(), underneath.height.toFloat())
+        invalidate()
     }
 
     private fun animateValue(from: Float, to: Float, millis: Long, update: (Float) -> Unit, end: () -> Unit = {}) {
@@ -198,32 +217,45 @@ internal class FilmStoryOverlay(
         a.start()
     }
 
-    private fun drag(fraction: Float) {
-        card.translationX = fraction * card.width
-        card.rotationY = 14f * fraction
-        card.rotation = 5f * fraction
+    // Start both neighbours just outside the window, even with asymmetric insets.
+    private val travel get() = maxOf(bounds.right, width - bounds.left, 1).toFloat()
+
+    private fun positionCards(fraction: Float) {
+        offset = fraction
+        card.translationX = fraction * travel
+        for (step in -1..1 step 2) {
+            val item = neighbor(step)
+            item.translationX = (fraction + step) * travel
+            item.visibility = if (fraction * step < 0f) VISIBLE else INVISIBLE
+        }
     }
 
     private fun page(step: Int) {
-        if (anim != null || closing || pages.size < 2) return
-        val start = card.translationX / card.width.coerceAtLeast(1)
-        var swapped = false
-        animateValue(0f, 1f, 335, { p ->
-            if (!swapped && p >= .4f) {
-                swapped = true
-                index = (index + step + pages.size) % pages.size
-                bind()
+        if (anim != null || closing || dragging || pages.size < 2) return
+        val start = offset
+        val duration = if (step == 0) 210L else (360 * (1f - abs(start))).toLong().coerceAtLeast(140)
+        paging = true
+        animateValue(0f, 1f, duration, { p ->
+            positionCards(FilmPickerMotion.lerp(start, -step.toFloat(), slide.getInterpolation(p)))
+        }) {
+            if (step != 0) {
+                val old = card
+                old.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                index = pageIndex(step)
+                slot = (slot + step + cards.size) % cards.size
+                card.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                accessibilityPaneTitle = pages[index].second.name
+                // Rotate the three views. The incoming card, including text layout, stays intact.
+                positionCards(0f)
+                old.resetStory()
+                bind(step)
+                // Keep the visible controls first in the view hierarchy for tag lookup and focus.
+                neighbor(-1).bringToFront()
+                neighbor(1).bringToFront()
             }
-            if (!swapped) {
-                val t = p / .4f
-                drag(start - step * .42f * t)
-                card.alpha = 1f - t
-            } else {
-                val t = (1f - p) / .6f
-                drag(step * .38f * t * t)
-                card.alpha = 1f - t * t
-            }
-        })
+            paging = false
+            if (closeAfterPage) dismiss()
+        }
     }
 
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
@@ -249,7 +281,7 @@ internal class FilmStoryOverlay(
     }
 
     private fun followFinger(dx: Float) {
-        drag((dx / card.width.coerceAtLeast(1) * .68f).coerceIn(-.6f, .6f))
+        positionCards((dx / travel).coerceIn(-1f, 1f))
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -259,12 +291,9 @@ internal class FilmStoryOverlay(
             MotionEvent.ACTION_MOVE -> followFinger(dx)
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_DOWN -> {
                 dragging = false
-                if (e.actionMasked == MotionEvent.ACTION_UP && abs(dx) >= dp(42)) {
-                    page(if (dx < 0) 1 else -1)
-                } else {
-                    val start = card.translationX / card.width.coerceAtLeast(1)
-                    animateValue(0f, 1f, 165, { drag(start * (1f - it) * (1f - it)) })
-                }
+                val commit = e.actionMasked == MotionEvent.ACTION_UP && abs(dx) >= dp(42) &&
+                    abs(dx) > abs(e.y - downY) * 1.25f
+                page(if (!commit) 0 else if (dx < 0) 1 else -1)
             }
         }
         return true
@@ -283,15 +312,22 @@ internal class FilmStoryOverlay(
 
     fun dismiss(animated: Boolean = true, pick: FilmStockCard? = null) {
         if (released || closing && animated) return
+        if (animated && (paging || dragging)) {
+            closeAfterPage = true
+            if (dragging) {
+                dragging = false
+                page(0)
+            }
+            return
+        }
         closing = true
-        card.alpha = 1f
         fun detach() {
             if (released) return
             (parent as? ViewGroup)?.removeView(this)
             release()
             finished(pick)
         }
-        if (animated && progress > 0f) animateValue(progress, 0f, (450 * progress).toLong(), ::frame, ::detach)
+        if (animated && progress > 0f) animateValue(progress, 0f, (FilmStoryMotion.CLOSE_MS * progress).toLong(), ::frame, ::detach)
         else detach()
     }
 

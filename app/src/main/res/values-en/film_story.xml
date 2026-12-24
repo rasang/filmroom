@@ -20,6 +20,9 @@
     <string name="film_story_format">Format</string>
     <string name="film_story_rating">Rating</string>
     <string name="film_story_pan">Panchromatic</string>
+    <string name="film_story_orthopan">Orthopanchromatic</string>
+    <string name="film_story_developer">Developer</string>
+    <string name="film_story_first_developer">First developer</string>
     <string name="film_story_ortho">Ortho</string>
     <string name="film_story_red">Extended red</string>
     <string name="film_story_bw">B&amp;W</string>

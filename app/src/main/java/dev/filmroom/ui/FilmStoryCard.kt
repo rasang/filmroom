@@ -183,6 +183,10 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         barcode.invalidate()
     }
 
+    fun resetStory() {
+        if (readingInfo) showText(false) else scroll.scrollTo(0, 0)
+    }
+
     private fun showText(details: Boolean) {
         readingInfo = details
         heading.text = if (details) context.getString(R.string.film_story_reference) else story.title
