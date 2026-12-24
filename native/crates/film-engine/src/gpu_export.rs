@@ -937,6 +937,86 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
  }
 
  #[test]
+ fn portra_negative_fits_18_tiles_in_both_orientations() {
+    // 35 mm Portra 400, scatter on, halation off, scanner glare 0.8%.
+    let (budget, binding, halo) = (512, 128 * 1024 * 1024, 210);
+    for (w,h) in [(4096,3072), (3072,4096)] {
+        let base = tile_plan(w,h,halo,budget,binding,0).unwrap();
+        assert_eq!(tile_count(w,h,base),18);
+        let capture = crate::negative_preview::GpuDensityAssembly::new(w,h).unwrap();
+        let reserve = capture.peak_reservation(base.width,base.rows).unwrap();
+        let plan = tile_plan(w,h,halo,budget,binding,reserve).unwrap();
+        assert!(optional_plan_admitted(w,h,halo,base,plan));
+        assert_eq!(tile_count(w,h,plan),18);
+        assert_eq!((plan.width,plan.rows),if w>h {(683,1024)} else {(1024,683)});
+        assert!(capture.peak_reservation(plan.width,plan.rows).unwrap() <= reserve);
+        assert!(plan.estimated_bytes<=512*1024*1024);
+        let capture = capture.upgrade_for_plans(
+            &[(plan.width,plan.rows,plan.estimated_bytes)],512*1024*1024).unwrap();
+        assert_eq!(capture.edge(),256);
+    }
+    // Black Pro-Mist retains a 683x512 RGB field in the main pass.
+    let retained = 683*512*36+152;
+    let base = tile_plan(4096,3072,halo,budget,binding,retained).unwrap();
+    let capture = crate::negative_preview::GpuDensityAssembly::new(4096,3072).unwrap();
+    let reserve = capture.peak_reservation(base.width,base.rows).unwrap();
+    let plan = tile_plan(4096,3072,halo,budget,binding,retained+reserve).unwrap();
+    assert!(capture.peak_reservation(plan.width,plan.rows).unwrap() <= reserve);
+    assert!(optional_plan_admitted(4096,3072,halo,base,plan));
+    assert_eq!(tile_count(4096,3072,plan),20);
+ }
+ #[test]
+ #[ignore="Two full 12 MP renders on a serial Vulkan device and 600 MiB of scratch space"]
+ fn portra_negative_does_not_change_export_pixels() {
+    let (w,h)=(4096u32,3072u32);
+    let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let root=std::env::temp_dir().join(format!("gpu-negative-portra-{}",std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(root.clone());
+    let attempt="12345678-1234-1234-1234-123456789abc";
+    fs::write(root.join("scan-preview-attempt"),attempt).unwrap();
+    let input=root.join("input.rgb");
+    let mut source=File::create(&input).unwrap();
+    for y in 0..h {
+        let row:Vec<u8>=(0..w*3).flat_map(|i|(0.01f32+((i*13+y*17)%251)as f32/180.).to_le_bytes()).collect();
+        source.write_all(&row).unwrap();
+    }
+    drop(source);
+    let mut m=crate::mobile::MobileParams::default();
+    m.mode="export".into();m.memory_budget_mi_b=512;m.halation_amount=0.;m.scatter_amount=1.;
+    m.scan_glare_percent=0.8;m.scan_glare_blur=2.;
+    let film=spektrafilm_core::profile::load_profile_by_name(&data,&m.film_stock).unwrap();
+    let paper=spektrafilm_core::profile::load_profile_by_name(&data,&m.paper_stock).unwrap();
+    let params=m.runtime_for_film(&film);
+    let run=|name:&str,checkpoint:Option<&Path>|{
+        let output=root.join(name);
+        let mut reporter=crate::streamed_progress::Reporter::new(|_|{});
+        let metrics=export(&params,&m.film_stock,&m.paper_stock,&film,&paper,&data,&input,&output,
+            checkpoint,w,h,512,0.,&mut||false,&mut reporter,&mut None).unwrap();
+        assert!(metrics.gpu.active && metrics.gpu.cpu_fallbacks==0);
+        assert!(metrics.spatial_peak_explicit_buffer_bytes<=512*1024*1024);
+        let tile=metrics.gpu_tiles.unwrap();
+        assert_eq!((tile.core_width,tile.core_height),(683,1024));
+        assert_eq!(fs::metadata(&output).unwrap().len(),u64::from(w)*u64::from(h)*12);
+        (File::open(output).unwrap(),metrics.gpu.gpu_batches)
+    };
+    let (mut captured,submits)=run("with.rgb",Some(&root.join("checkpoint")));
+    assert_eq!(fs::read_to_string(root.join(format!("negative-preview-{attempt}.status"))).unwrap(),"ready");
+    let png=fs::read(root.join(format!("negative-preview-{attempt}.png"))).unwrap();
+    assert_eq!(&png[..8],b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png[16..20],&256u32.to_be_bytes());
+    assert_eq!(&png[20..24],&192u32.to_be_bytes());
+    let (mut plain,plain_submits)=run("without.rgb",None);
+    assert_eq!(submits,plain_submits);
+    let mut a=vec![0u8;w as usize*12];let mut b=a.clone();
+    for row in 0..h {
+        captured.read_exact(&mut a).unwrap();plain.read_exact(&mut b).unwrap();
+        assert!(a==b,"Negative capture changed output row {row}");
+    }
+ }
+ #[test]
  fn optional_reservations_never_amplify_authoritative_work() {
   for (w,h,halo) in [(2000,3000,297),(3072,4096,405),(4000,6000,591),(6000,8000,787)] {
    let base=tile_plan(w,h,halo,512,128*1024*1024,13_500_136+70_896);
