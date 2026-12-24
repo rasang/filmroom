@@ -43,7 +43,7 @@ internal object DetailNativeContract {
 /** Fail closed: upload format and requested GPU are not execution evidence. */
 internal object DetailBackendContract {
     const val CPU_ALGORITHM="owned-detail-v1-f64-fixed256-gutter1"
-    const val GPU_ALGORITHM="owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1"
+    const val GPU_ALGORITHM="owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1"
     fun validate(response:org.json.JSONObject,requestedGpu:Boolean) {
         val b=response.getJSONObject("backend")
         val algorithm=response.getJSONObject("identity").getString("algorithm")

@@ -1,5 +1,5 @@
 /// Explicit algorithm identity for diagnostics/checkpoints; not CPU-bit-exact.
-pub const RESIDENT_APPROXIMATION_VERSION: &str = "resident-f32-psf6-cap64-fir256-grain-rms-v1";
+pub const RESIDENT_APPROXIMATION_VERSION: &str = "resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1";
 
 pub mod cpu_backend;
 #[cfg(feature = "resource-audit")]
@@ -308,11 +308,21 @@ impl NeutralMediaGpuParams {
     }
 }
 
+/// Common optical-density domain shared by CPU and GPU interpolation.
+#[derive(Clone, Copy, Debug)]
+pub struct SpectralGrid {
+    pub size: u32,
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+}
+
 /// All inputs to the GPU-resident film chain. Bundled into a struct so the
 /// trait method stays object-safe and adding more optional stages (halation,
 /// DIR couplers, …) doesn't churn every callsite.
 #[derive(Clone)]
 pub struct FilmChainParams<'a> {
+    pub print_grid: Option<SpectralGrid>,
+    pub scan_grid: Option<SpectralGrid>,
     pub neutral_media: Option<NeutralMediaGpuParams>,
     pub start_at: ChainStart,
     /// Large export and bounded preview tiles: fence spatial batches, preserving GPU intermediates.

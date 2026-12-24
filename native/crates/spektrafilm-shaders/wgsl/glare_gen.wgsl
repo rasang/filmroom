@@ -5,8 +5,7 @@
 // uses per-pixel PCG-hashed Box-Muller so the noise is independent of
 // thread/workgroup ordering.
 //
-// Writes the same value into all 3 channels (broadcast) so the existing
-// 3-channel separable Gaussian blur can post-process the field directly.
+// Store one scalar per pixel through both separable blur passes.
 
 struct Params {
     n_pixels: u32,
@@ -58,8 +57,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u2 = unit_f32(rng);
     let z = sqrt(-2.0 * log(max(u1, 1e-7))) * cos(6.28318530717958647 * u2);
     let value = exp(params.mu + params.sigma * z);
-    let base = idx * 3u;
-    glare_buf[base] = value;
-    glare_buf[base + 1u] = value;
-    glare_buf[base + 2u] = value;
+    glare_buf[idx] = value;
 }

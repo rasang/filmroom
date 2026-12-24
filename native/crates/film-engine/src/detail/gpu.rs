@@ -7,7 +7,7 @@ use spektrafilm_gpu::wgpu_backend::WgpuBackend;
 use std::{collections::BTreeMap, fs::File, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf},
     sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Instant};
 
-pub(super) const ALGORITHM: &str = "owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1";
+pub(super) const ALGORITHM: &str = "owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1";
 
 pub(super) enum BuildFailure { Fallback(&'static str), Fatal(DetailError) }
 impl From<DetailError> for BuildFailure {fn from(e: DetailError) -> Self {Self::Fatal(e)}}

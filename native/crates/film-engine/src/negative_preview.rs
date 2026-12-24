@@ -248,8 +248,8 @@ impl GpuDensityAssembly {
         drop(self);
         candidate.allocate()
     }
-    /// Conservative extra live bytes: full density samples; per-tile request,
-    /// result, GPU index/gather/readback; and space for optional image encoding.
+    /// Extra bytes above the GPU tile plan. The assembled samples remain live
+    /// through publication, but tile readback and PNG encoding are sequential.
     pub(crate) fn peak_reservation(&self, core_w:u32, core_h:u32) -> Option<u64> {
         if core_w==0 || core_h==0 {return None;}
         let mut maximum=0usize;
@@ -268,7 +268,14 @@ impl GpuDensityAssembly {
         }
         let sample_bytes=u64::from(self.thumb_w).checked_mul(u64::from(self.thumb_h))?.checked_mul(48)?;
         let tile_bytes=(maximum as u64).checked_mul(56)?.checked_add(16)?;
-        sample_bytes.checked_add(tile_bytes)?.checked_add(2*1024*1024)
+        // render_tiles drops the linear RGB input before the next tile and
+        // returns before publish_sampled_negative starts. Credit only the
+        // core's host f32 RGB, already charged in the expanded tile budget.
+        // Keep all halo, driver, retained field and early-preview charges.
+        let core_pixels = u64::from(core_w.min(self.width)) * u64::from(core_h.min(self.height));
+        let released_input = core_pixels.checked_mul(std::mem::size_of::<[f32; 3]>() as u64)?;
+        let encode_extra = (2 * 1024 * 1024u64).saturating_sub(released_input);
+        sample_bytes.checked_add(tile_bytes.max(encode_extra))
     }
     /// Coordinates are local to the expanded image; ownership uses core only.
     pub(crate) fn samples_for_core(&self, left:u32, top:u32, x:u32, y:u32, right:u32, bottom:u32)
@@ -630,6 +637,18 @@ mod tests {
         let mut reversal = profile(); reversal.info.film_type = "positive".into();
         assert!(render_sampled_negative(&reversal, 3, 2, &samples, &mut || false).unwrap().is_none());
         assert_eq!(render_sampled_negative(&profile(), 3, 2, &samples, &mut || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+    #[test]
+    fn capture_budget_covers_both_phases_even_for_small_input_tiles() {
+        let assembly = GpuDensityAssembly::new(4096, 3072).unwrap();
+        let samples = 256 * 192 * 4 * 12u64;
+        // With very small cores most of the PNG allowance is still needed.
+        let small = assembly.peak_reservation(128, 128).unwrap();
+        assert_eq!(small + 128 * 128 * 12, samples + 2 * 1024 * 1024);
+        // A full-image capture must still cover every GPU request and result.
+        let whole = assembly.peak_reservation(4096, 3072).unwrap();
+        assert_eq!(whole, samples + 256 * 192 * 4 * 56 + 16);
+        assert!(assembly.peak_reservation(0, 128).is_none());
     }
     #[test]
     fn sharper_capture_uses_only_spare_memory_and_retains_low_budget_fallback() {

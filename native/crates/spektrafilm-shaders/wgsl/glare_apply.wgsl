@@ -2,9 +2,7 @@
 //
 // `offset.xyz` is the per-channel illuminant offset (CPU pre-multiplies
 // the XYZ→RGB matrix through `illuminant_xyz` and bundles the / 100 into
-// this vector before upload). All three channels of `glare_amount` hold
-// the same scalar (broadcast from `glare_gen.wgsl`); reading channel 0
-// is sufficient.
+// this vector before upload). The field holds one scalar per pixel.
 
 struct Params {
     n_pixels: u32,
@@ -23,7 +21,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
     let base = idx * 3u;
-    let g = glare_amount[base];
+    let g = glare_amount[idx];
     image[base] = image[base] + g * params.offset.x;
     image[base + 1u] = image[base + 1u] + g * params.offset.y;
     image[base + 2u] = image[base + 2u] + g * params.offset.z;

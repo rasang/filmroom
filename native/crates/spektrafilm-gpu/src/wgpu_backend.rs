@@ -315,6 +315,7 @@ fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
 
 #[cfg(feature = "wgpu-backend")]
 pub struct WgpuBackend {
+    tables: spectral_tables::DeviceTables,
     #[cfg(feature = "resource-audit")]
     audit_device_id: Option<u64>,
     #[cfg(feature = "resource-audit")]
@@ -457,6 +458,7 @@ impl WgpuBackend {
             device,
             queue,
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            tables: spectral_tables::DeviceTables::default(),
             adapter_name: adapter_info.name.clone(),
             submits: std::sync::atomic::AtomicU64::new(0),
             healthy: std::sync::atomic::AtomicBool::new(true),
@@ -1562,14 +1564,17 @@ impl WgpuBackend {
             })
         };
 
-        // Static (LUT) buffers — uploaded once.
-        let mk_storage = |label: &str, bytes: &[u8]| {
+        // Only immutable profile/curve data belongs here. Never retain pixels.
+        let upload = |label: &str, bytes: &[u8]| {
             self.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
                     contents: bytes,
                     usage: wgpu::BufferUsages::STORAGE,
                 })
+        };
+        let mk_storage = |label: &'static str, bytes: &[u8]| {
+            self.tables.upload(label, bytes, || upload(label, bytes))
         };
         let mk_uniform = |label: &str, bytes: &[u8]| {
             self.device
@@ -1597,17 +1602,11 @@ impl WgpuBackend {
             film_channel_density.len(),
         );
         film_bd_f32.resize(film_channel_density.len(), 0.0);
-        let film_cd_buf = mk_storage("film_cd", bytemuck::cast_slice(&film_cd_f32));
-        let film_bd_buf = mk_storage("film_bd", bytemuck::cast_slice(&film_bd_f32));
-
         let print_illu_f32: Vec<f32> = print_illuminant.iter().map(|&v| v as f32).collect();
         let print_sens_f32: Vec<f32> = print_sensitivity
             .iter()
             .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
             .collect();
-        let print_illu_buf = mk_storage("print_illu", bytemuck::cast_slice(&print_illu_f32));
-        let print_sens_buf = mk_storage("print_sens", bytemuck::cast_slice(&print_sens_f32));
-
         // Print density curves (RAW, no normalization for print path).
         let print_log_exp_f32: Vec<f32> = print_log_exposure.iter().map(|&v| v as f32).collect();
         let print_curves_f32: Vec<f32> = print_density_curves
@@ -1630,24 +1629,7 @@ impl WgpuBackend {
         let (scan_cd_f32, mut scan_bd_f32) =
             sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
         scan_bd_f32.resize(scan_cd_src.len(), 0.0);
-        let scan_cd_buf = mk_storage("scan_cd", bytemuck::cast_slice(&scan_cd_f32));
-        let scan_bd_buf = mk_storage("scan_bd", bytemuck::cast_slice(&scan_bd_f32));
-
         let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
-        let view_illu_buf = mk_storage("view_illu", bytemuck::cast_slice(&view_illu_f32));
-        let cmf_x_buf = mk_storage(
-            "cmf_x",
-            bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_X),
-        );
-        let cmf_y_buf = mk_storage(
-            "cmf_y",
-            bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_Y),
-        );
-        let cmf_z_buf = mk_storage(
-            "cmf_z",
-            bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_Z),
-        );
-
         // ── Param structs ────────────────────────────────────────────────
         // Front pass (hanatos LUT lookup or mallett matmul). Both shaders
         // share this uniform layout; `lut_size` is hanatos-only (0 for
@@ -1740,8 +1722,6 @@ impl WgpuBackend {
             media: p.neutral_media.as_ref().filter(|m|m.film_omitted).map_or([0.;4],|m|[1.,m.paper_gray_log as f32,m.paper_log_min as f32,m.paper_log_max as f32]),
             paper_gain: p.neutral_media.as_ref().map_or([1.,1.,1.,0.],|m|[m.paper_gain[0] as f32,m.paper_gain[1] as f32,m.paper_gain[2] as f32,0.]),
         };
-        let print_params_buf = mk_uniform("print_params", bytemuck::bytes_of(&print_params));
-
         let print_density_params = DensityParams {
             width: image.width,
             height: image.height,
@@ -1797,8 +1777,6 @@ impl WgpuBackend {
             negative_range: p.neutral_media.as_ref().map_or([1.;4],|m|[m.negative_range[0] as f32,m.negative_range[1] as f32,m.negative_range[2] as f32,1.]),
             negative_gamma: p.neutral_media.as_ref().map_or([1.;4],|m|[m.negative_gamma[0] as f32,m.negative_gamma[1] as f32,m.negative_gamma[2] as f32,1.]),
         };
-        let scan_params_buf = mk_uniform("scan_params", bytemuck::bytes_of(&scan_params));
-
         // ── Pre-compile pipelines (cached after first call) ──────────────
         // Each shader's bindings layout is fixed and known here.
         let density_pipe = self.cached_pipeline(
@@ -1811,33 +1789,6 @@ impl WgpuBackend {
                 wgpu::BufferBindingType::Storage { read_only: false },
             ],
         );
-        let print_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/print_spectral.wgsl"),
-            &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: false },
-            ],
-        );
-        let scan_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/scan_spectral.wgsl"),
-            &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: false },
-            ],
-        );
-
         // ── Build bind groups (per dispatch, but no buffer creation) ─────
         let workgroup_size = POINT_WORKGROUP_SIZE;
 
@@ -1846,8 +1797,10 @@ impl WgpuBackend {
         // tuple to outlive the encoder on the hanatos arm.
         let front_state = if runs_front { Some(match &p.front {
             crate::FrontPass::Hanatos2025 { tc_lut, .. } => {
-                let tc_lut_f32: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
-                let tc_lut_buf = mk_storage("tc_lut", bytemuck::cast_slice(&tc_lut_f32));
+                let tc_lut_buf = self.tables.upload("tc_lut", bytemuck::cast_slice(&tc_lut.data), || {
+                    let values: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
+                    upload("tc_lut", bytemuck::cast_slice(&values))
+                });
                 let pipe = self.cached_pipeline(
                     include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
                     &[
@@ -1983,40 +1936,6 @@ impl WgpuBackend {
                 }, // density_cmy
             ],
         });
-        let bg_print = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
-            label: Some("bg_print"),
-            layout: &print_pipe.layout,
-            entries: &[
-                AuditBindGroupEntry {
-                    binding: 0,
-                    resource: print_params_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_a.as_entire_binding(),
-                }, // density_cmy
-                AuditBindGroupEntry {
-                    binding: 2,
-                    resource: film_cd_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 3,
-                    resource: film_bd_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 4,
-                    resource: print_illu_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 5,
-                    resource: print_sens_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 6,
-                    resource: buf_b.as_entire_binding(),
-                }, // log_raw_print
-            ],
-        });
         let bg_density_print = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
             label: Some("bg_density_print"),
             layout: &density_pipe.layout,
@@ -2043,49 +1962,6 @@ impl WgpuBackend {
                 },
             ],
         });
-        let bg_scan = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
-            label: Some("bg_scan"),
-            layout: &scan_pipe.layout,
-            entries: &[
-                AuditBindGroupEntry {
-                    binding: 0,
-                    resource: scan_params_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_a.as_entire_binding(),
-                }, // density_print
-                AuditBindGroupEntry {
-                    binding: 2,
-                    resource: scan_cd_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 3,
-                    resource: scan_bd_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 4,
-                    resource: view_illu_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 5,
-                    resource: cmf_x_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 6,
-                    resource: cmf_y_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 7,
-                    resource: cmf_z_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 8,
-                    resource: buf_b.as_entire_binding(),
-                }, // final rgb
-            ],
-        });
-
         // Readback buffer (for the final image only) — only needed when we
         // can't map buf_b directly. Skipping it on the mappable path also
         // avoids allocating a second full-image buffer per frame.
@@ -2365,6 +2241,7 @@ impl WgpuBackend {
             mapped_at_creation: false,
         }));
         let mut encoder = self.device.audit_create_command_encoder(&Default::default());
+        let mut pending_grids = Vec::new();
         let mut batch_wait_ms = 0.0f32;
         let mut completed_batches = 0u32;
         let mut finish_batch = |encoder: &mut AuditCommandEncoder, stage: ResidentStage| -> bool {
@@ -2539,7 +2416,69 @@ impl WgpuBackend {
         //     scan pass consumes the film density already in buf_a.
         if !p.scan_film {
             // 4. Print spectral: buf_a → buf_b (log_raw_print)
-            dispatch(&mut encoder, &print_pipe.pipeline, &bg_print, n_pixels);
+            let used_grid = p.print_grid.is_some_and(|grid| !omitted_film &&
+                self.encode_spectral_lut(&mut encoder, &mut pending_grids, SpectralPass {
+                    grid, dyes: &film_cd_f32, base: &film_bd_f32, light: &print_illu_f32,
+                    norm: print_norm_for_shader,
+                    projection: Projection::Print { sensitivity: &print_sens_f32, preflash: print_params.preflash },
+                }, &buf_a, &buf_b, n_pixels));
+            if !used_grid {
+                let film_cd_buf = mk_storage("film_cd", bytemuck::cast_slice(&film_cd_f32));
+                let film_bd_buf = mk_storage("film_bd", bytemuck::cast_slice(&film_bd_f32));
+
+                let print_illu_buf = mk_storage("print_illu", bytemuck::cast_slice(&print_illu_f32));
+                let print_sens_buf = mk_storage("print_sens", bytemuck::cast_slice(&print_sens_f32));
+
+                let print_params_buf = mk_uniform("print_params", bytemuck::bytes_of(&print_params));
+
+                let print_pipe = self.cached_pipeline(
+                    include_str!("../../spektrafilm-shaders/wgsl/print_spectral.wgsl"),
+                    &[
+                        wgpu::BufferBindingType::Uniform,
+                        wgpu::BufferBindingType::Storage { read_only: true },
+                        wgpu::BufferBindingType::Storage { read_only: true },
+                        wgpu::BufferBindingType::Storage { read_only: true },
+                        wgpu::BufferBindingType::Storage { read_only: true },
+                        wgpu::BufferBindingType::Storage { read_only: true },
+                        wgpu::BufferBindingType::Storage { read_only: false },
+                    ],
+                );
+                let bg_print = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                    label: Some("bg_print"),
+                    layout: &print_pipe.layout,
+                    entries: &[
+                        AuditBindGroupEntry {
+                            binding: 0,
+                            resource: print_params_buf.as_entire_binding(),
+                        },
+                        AuditBindGroupEntry {
+                            binding: 1,
+                            resource: buf_a.as_entire_binding(),
+                        }, // density_cmy
+                        AuditBindGroupEntry {
+                            binding: 2,
+                            resource: film_cd_buf.as_entire_binding(),
+                        },
+                        AuditBindGroupEntry {
+                            binding: 3,
+                            resource: film_bd_buf.as_entire_binding(),
+                        },
+                        AuditBindGroupEntry {
+                            binding: 4,
+                            resource: print_illu_buf.as_entire_binding(),
+                        },
+                        AuditBindGroupEntry {
+                            binding: 5,
+                            resource: print_sens_buf.as_entire_binding(),
+                        },
+                        AuditBindGroupEntry {
+                            binding: 6,
+                            resource: buf_b.as_entire_binding(),
+                        }, // log_raw_print
+                    ],
+                });
+                dispatch(&mut encoder, &print_pipe.pipeline, &bg_print, n_pixels);
+            }
             // Enlarger diffusion filter on linear print raw, between
             // print_spectral and the print density curves. The log→linear
             // conversion runs whenever the chain reaches this point —
@@ -2577,8 +2516,94 @@ impl WgpuBackend {
         // ChainStop::Front / PrintLinear end here — the stages below are
         // only encoded for a full chain run.
         if past_print {
-        // 6. Scan spectral: buf_a → buf_b (final rgb, clamped, NOT sRGB-encoded)
-        dispatch(&mut encoder, &scan_pipe.pipeline, &bg_scan, n_pixels);
+        // 6. Scan spectral: buf_a → buf_b (unclipped linear RGB).
+        let used_grid = p.scan_grid.is_some_and(|grid| scan_params.media[0] == 0.0 &&
+            self.encode_spectral_lut(&mut encoder, &mut pending_grids, SpectralPass {
+                grid, dyes: &scan_cd_f32, base: &scan_bd_f32, light: &view_illu_f32,
+                norm: scan_params.normalization,
+                projection: Projection::Scan {
+                    matrix: [scan_params.col0, scan_params.col1, scan_params.col2], bw,
+                },
+            }, &buf_a, &buf_b, n_pixels));
+        if !used_grid {
+            let scan_cd_buf = mk_storage("scan_cd", bytemuck::cast_slice(&scan_cd_f32));
+            let scan_bd_buf = mk_storage("scan_bd", bytemuck::cast_slice(&scan_bd_f32));
+
+            let view_illu_buf = mk_storage("view_illu", bytemuck::cast_slice(&view_illu_f32));
+            let cmf_x_buf = mk_storage(
+                "cmf_x",
+                bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_X),
+            );
+            let cmf_y_buf = mk_storage(
+                "cmf_y",
+                bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_Y),
+            );
+            let cmf_z_buf = mk_storage(
+                "cmf_z",
+                bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_Z),
+            );
+
+            let scan_params_buf = mk_uniform("scan_params", bytemuck::bytes_of(&scan_params));
+
+            let scan_pipe = self.cached_pipeline(
+                include_str!("../../spektrafilm-shaders/wgsl/scan_spectral.wgsl"),
+                &[
+                    wgpu::BufferBindingType::Uniform,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ],
+            );
+
+            let bg_scan = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label: Some("bg_scan"),
+                layout: &scan_pipe.layout,
+                entries: &[
+                    AuditBindGroupEntry {
+                        binding: 0,
+                        resource: scan_params_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 1,
+                        resource: buf_a.as_entire_binding(),
+                    }, // density_print
+                    AuditBindGroupEntry {
+                        binding: 2,
+                        resource: scan_cd_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 3,
+                        resource: scan_bd_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 4,
+                        resource: view_illu_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 5,
+                        resource: cmf_x_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 6,
+                        resource: cmf_y_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 7,
+                        resource: cmf_z_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 8,
+                        resource: buf_b.as_entire_binding(),
+                    }, // final rgb
+                ],
+            });
+            dispatch(&mut encoder, &scan_pipe.pipeline, &bg_scan, n_pixels);
+        }
         if !finish_batch(&mut encoder, ResidentStage::Scan) { return None; }
         // Print's outer fence is BEFORE enlarger work. Scan is the first
         // existing outer boundary covering its final mix/log/density passes.
@@ -2688,6 +2713,9 @@ impl WgpuBackend {
         }
         drop(data);
         map_target.unmap();
+        // Publish only after the final GPU fence. A cancelled render cannot
+        // leave uninitialized tables for a later preview or tile.
+        self.tables.complete(pending_grids);
         drop(density_capture);
 
         // Release remaining effect owners before f64 conversion. Image bind
@@ -3380,11 +3408,11 @@ struct HalationState {
     buf_c: AuditBuffer,
     buf_d: AuditBuffer,
     scatter_blurs: Vec<BlurJob>, // [core, tail]
-    scatter_mix: DispatchJob,
+    scatter_mix: Option<DispatchJob>,
     physical_contexts: Vec<BlurWaitContext>,
     halation_blurs: Vec<BlurJob>,          // one per bounce
     halation_accumulate: Vec<DispatchJob>, // one add_scaled per bounce
-    halation_final_add: DispatchJob,
+    halation_final_add: Option<DispatchJob>,
     halation_renormalize: Option<DispatchJob>,
     blur_pipe_h: CachedPipelineRef,
     blur_pipe_v: CachedPipelineRef,
@@ -3397,6 +3425,10 @@ struct HalationState {
 mod optical_resample;
 #[cfg(feature = "wgpu-backend")]
 use optical_resample::OpticalResampling;
+
+#[path = "wgpu_spectral.rs"]
+mod spectral_tables;
+use spectral_tables::{Projection, SpectralPass};
 
 #[cfg(feature = "wgpu-backend")]
 struct BlurJob {
@@ -3638,77 +3670,83 @@ fn build_halation_state(
         };
 
     // ── Scatter blurs (core → buf_c, tail → buf_d) ─────────────────────
-    let scatter_blurs = vec![
-        make_blur_job(hp.scatter_core_px, buf_b, &buf_c, "scatter_core", false, 0),
-        make_blur_job(hp.scatter_tail_px, buf_b, &buf_d, "scatter_tail", false, 0),
-    ];
-
-    // ── Scatter mix: result = (1-sa)*result + sa*((1-atw)*core + atw*tail)
-    let scatter_mix_pipe = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/scatter_mix.wgsl"),
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: true },
-            wgpu::BufferBindingType::Storage { read_only: true },
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
-    );
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct ScatterMixParams {
-        n_pixels: u32,
-        scatter_amount: f32,
-        _pad0: u32,
-        _pad1: u32,
-        // vec4<f32>: per-channel tail weights, .w padding for 16-byte alignment
-        tail_weight: [f32; 4],
-    }
-    let scatter_mix_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("halation_scatter_mix_params"),
-        contents: bytemuck::bytes_of(&ScatterMixParams {
-            n_pixels: n_pixels as u32,
-            scatter_amount: hp.scatter_amount,
-            _pad0: 0,
-            _pad1: 0,
-            tail_weight: [
-                hp.scatter_tail_weight[0],
-                hp.scatter_tail_weight[1],
-                hp.scatter_tail_weight[2],
-                0.0,
-            ],
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let scatter_mix_bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
-        label: Some("halation_scatter_mix_bg"),
-        layout: &scatter_mix_pipe.layout,
-        entries: &[
-            AuditBindGroupEntry {
-                binding: 0,
-                resource: scatter_mix_params.as_entire_binding(),
-            },
-            AuditBindGroupEntry {
-                binding: 1,
-                resource: buf_c.as_entire_binding(),
-            },
-            AuditBindGroupEntry {
-                binding: 2,
-                resource: buf_d.as_entire_binding(),
-            },
-            AuditBindGroupEntry {
-                binding: 3,
-                resource: buf_b.as_entire_binding(),
-            },
-        ],
-    });
-    let scatter_mix_job = DispatchJob {
-        _params_buf: scatter_mix_params,
-        pipeline: scatter_mix_pipe,
-        bg: scatter_mix_bg,
+    let scatter_blurs = if hp.scatter_amount > 0.0 {
+        vec![
+            make_blur_job(hp.scatter_core_px, buf_b, &buf_c, "scatter_core", false, 0),
+            make_blur_job(hp.scatter_tail_px, buf_b, &buf_d, "scatter_tail", false, 0),
+        ]
+    } else {
+        Vec::new()
     };
 
+    // ── Scatter mix: result = (1-sa)*result + sa*((1-atw)*core + atw*tail)
+    let scatter_mix = (!scatter_blurs.is_empty()).then(|| {
+        let scatter_mix_pipe = backend.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/scatter_mix.wgsl"),
+            &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ],
+        );
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct ScatterMixParams {
+            n_pixels: u32,
+            scatter_amount: f32,
+            _pad0: u32,
+            _pad1: u32,
+            // vec4<f32>: per-channel tail weights, .w padding for 16-byte alignment
+            tail_weight: [f32; 4],
+        }
+        let scatter_mix_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("halation_scatter_mix_params"),
+            contents: bytemuck::bytes_of(&ScatterMixParams {
+                n_pixels: n_pixels as u32,
+                scatter_amount: hp.scatter_amount,
+                _pad0: 0,
+                _pad1: 0,
+                tail_weight: [
+                    hp.scatter_tail_weight[0],
+                    hp.scatter_tail_weight[1],
+                    hp.scatter_tail_weight[2],
+                    0.0,
+                ],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let scatter_mix_bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
+            label: Some("halation_scatter_mix_bg"),
+            layout: &scatter_mix_pipe.layout,
+            entries: &[
+                AuditBindGroupEntry {
+                    binding: 0,
+                    resource: scatter_mix_params.as_entire_binding(),
+                },
+                AuditBindGroupEntry {
+                    binding: 1,
+                    resource: buf_c.as_entire_binding(),
+                },
+                AuditBindGroupEntry {
+                    binding: 2,
+                    resource: buf_d.as_entire_binding(),
+                },
+                AuditBindGroupEntry {
+                    binding: 3,
+                    resource: buf_b.as_entire_binding(),
+                },
+            ],
+        });
+        DispatchJob {
+            _params_buf: scatter_mix_params,
+            pipeline: scatter_mix_pipe,
+            bg: scatter_mix_bg,
+        }
+    });
+
     // ── Halation bounces ──────────────────────────────────────────────
-    let n = if hp.back_reflection.is_some() { 0 } else { hp.halation_n_bounces as usize };
+    let n = if hp.back_reflection.is_some() || hp.halation_amount <= 0.0 { 0 } else { hp.halation_n_bounces as usize };
     // Pre-compute normalized decay weights.
     let mut decay = vec![0.0f32; n];
     for k in 0..n {
@@ -3724,7 +3762,7 @@ fn build_halation_state(
     let mut physical_contexts = Vec::new();
     let mut halation_blurs = Vec::new();
     let mut halation_accumulate = Vec::new();
-    if let Some(components) = &hp.back_reflection {
+    if let Some(components) = hp.back_reflection.as_ref().filter(|_| hp.halation_amount > 0.0) {
         let pipe = backend.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/halation_accumulate.wgsl"),
             &[
@@ -3760,7 +3798,7 @@ fn build_halation_state(
                 halation_accumulate.push(DispatchJob { _params_buf: params, pipeline: pipe.clone(), bg });
             }
         }
-    } else {
+    } else if n > 0 {
     // Each bounce blurs buf_b → buf_c at sigma_k, then accumulates into
     // buf_d. First bounce sets `clear_first` so we don't need a separate
     // zero pass.
@@ -3831,67 +3869,69 @@ fn build_halation_state(
     // because halation_strength varies dramatically across channels
     // (Portra zeros out blue entirely). Uses the per-channel variant
     // of add_scaled.
-    let final_add_pipe = backend.cached_pipeline(
-        if hp.back_reflection.is_some() { include_str!("../../spektrafilm-shaders/wgsl/halation_final_add.wgsl") }
-        else { include_str!("../../spektrafilm-shaders/wgsl/add_scaled_per_channel.wgsl") },
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: true },
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
-    );
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct AddScaledPerChannelParams {
-        n_pixels: u32,
-        _pad0: u32,
-        _pad1: u32,
-        _pad2: u32,
-        scale: [f32; 4],
-    }
-    let final_add_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("halation_final_add_params"),
-        contents: bytemuck::bytes_of(&AddScaledPerChannelParams {
-            n_pixels: n_pixels as u32,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-            scale: [
-                hp.halation_a_tot[0],
-                hp.halation_a_tot[1],
-                hp.halation_a_tot[2],
-                0.0,
+    let halation_final_add = (!halation_blurs.is_empty()).then(|| {
+        let final_add_pipe = backend.cached_pipeline(
+            if hp.back_reflection.is_some() { include_str!("../../spektrafilm-shaders/wgsl/halation_final_add.wgsl") }
+            else { include_str!("../../spektrafilm-shaders/wgsl/add_scaled_per_channel.wgsl") },
+            &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
             ],
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
+        );
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct AddScaledPerChannelParams {
+            n_pixels: u32,
+            _pad0: u32,
+            _pad1: u32,
+            _pad2: u32,
+            scale: [f32; 4],
+        }
+        let final_add_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("halation_final_add_params"),
+            contents: bytemuck::bytes_of(&AddScaledPerChannelParams {
+                n_pixels: n_pixels as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+                scale: [
+                    hp.halation_a_tot[0],
+                    hp.halation_a_tot[1],
+                    hp.halation_a_tot[2],
+                    0.0,
+                ],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let final_add_bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
+            label: Some("halation_final_add_bg"),
+            layout: &final_add_pipe.layout,
+            entries: &[
+                AuditBindGroupEntry {
+                    binding: 0,
+                    resource: final_add_params.as_entire_binding(),
+                },
+                AuditBindGroupEntry {
+                    binding: 1,
+                    resource: buf_d.as_entire_binding(),
+                },
+                AuditBindGroupEntry {
+                    binding: 2,
+                    resource: buf_b.as_entire_binding(),
+                },
+            ],
+        });
+        DispatchJob {
+            _params_buf: final_add_params,
+            pipeline: final_add_pipe,
+            bg: final_add_bg,
+        }
     });
-    let final_add_bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
-        label: Some("halation_final_add_bg"),
-        layout: &final_add_pipe.layout,
-        entries: &[
-            AuditBindGroupEntry {
-                binding: 0,
-                resource: final_add_params.as_entire_binding(),
-            },
-            AuditBindGroupEntry {
-                binding: 1,
-                resource: buf_d.as_entire_binding(),
-            },
-            AuditBindGroupEntry {
-                binding: 2,
-                resource: buf_b.as_entire_binding(),
-            },
-        ],
-    });
-    let halation_final_add = DispatchJob {
-        _params_buf: final_add_params,
-        pipeline: final_add_pipe,
-        bg: final_add_bg,
-    };
 
     // Per-channel renormalize: `result[c] /= 1 + a_tot[c]`. Uses the
     // pre-computed inverse factor passed in `inv_factor.xyz`.
-    let halation_renormalize = if hp.halation_renormalize {
+    let halation_renormalize = if halation_final_add.is_some() && hp.halation_renormalize {
         let renorm_pipe = backend.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/halation_renormalize.wgsl"),
             &[
@@ -3953,7 +3993,7 @@ fn build_halation_state(
         buf_c,
         buf_d,
         scatter_blurs,
-        scatter_mix: scatter_mix_job,
+        scatter_mix,
         physical_contexts,
         halation_blurs,
         halation_accumulate,
@@ -4014,12 +4054,12 @@ impl HalationState {
         };
 
         // Scatter
-        if !self.scatter_blurs.is_empty() {
+        if let Some(mix) = &self.scatter_mix {
             for j in &self.scatter_blurs {
                 dispatch_blur(encoder, j, false);
                 if !finish_batch(encoder) { return false; }
             }
-            dispatch_linear(encoder, &self.scatter_mix);
+            dispatch_linear(encoder, mix);
         }
 
         if scatter_only { return true; }
@@ -4037,8 +4077,8 @@ impl HalationState {
             THREAD_BLUR_CONTEXT.with(|v| v.set(None));
             if !completed { return false; }
         }
-        if !self.halation_blurs.is_empty() {
-            dispatch_linear(encoder, &self.halation_final_add);
+        if let Some(add) = &self.halation_final_add {
+            dispatch_linear(encoder, add);
             if let Some(rn) = &self.halation_renormalize {
                 dispatch_linear(encoder, rn);
             }
@@ -6037,6 +6077,7 @@ impl UnsharpState {
 #[cfg(feature = "wgpu-backend")]
 struct GlareState {
     _scratch: AuditBuffer,
+    scalar: bool,
     gen_dispatch: DispatchJob,
     blur: Option<BlurJob>,
     apply_dispatch: DispatchJob,
@@ -6064,7 +6105,9 @@ fn build_noise_state(
     grain_microstructure: bool, monochrome: bool,
 ) -> GlareState {
     let n_pixels = (width as usize) * (height as usize);
-    let img_bytes = (n_pixels * 3 * 4) as u64;
+    // The grain path shares this machinery but may carry independent RGB noise.
+    let scalar = !grain_microstructure;
+    let img_bytes = (n_pixels * if scalar { 4 } else { 12 }) as u64;
 
     let scratch = device.census_create_buffer(&wgpu::BufferDescriptor {
         label: Some("glare_scratch"),
@@ -6140,11 +6183,13 @@ fn build_noise_state(
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+        if scalar { include_str!("../../spektrafilm-shaders/wgsl/halation_axis.wgsl") }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
         blur_layout,
     );
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+        if scalar { include_str!("../../spektrafilm-shaders/wgsl/halation_axis.wgsl") }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
         blur_layout,
     );
     let blur = if gp.blur_px > 0.0 {
@@ -6167,25 +6212,18 @@ fn build_noise_state(
             contents: bytemuck::cast_slice(&kernel_f32),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        #[repr(C)]
-        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-        struct BlurParams {
-            width: u32,
-            height: u32,
-            radius: u32,
-            _pad: u32,
-        }
-        let params = BlurParams {
-            width,
-            height,
-            radius,
-            _pad: 0,
+        // halation_axis supports clamp edges, identical to the RGB FIR. Its
+        // fourth parameter selects direction. RGB uses the first 4 words only.
+        let make_params = |horizontal: bool| {
+            let words = [width, height, radius, u32::from(scalar && horizontal), 0, 0, 0, 0];
+            device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("glare_blur_params"),
+                contents: bytemuck::cast_slice(if scalar { &words[..] } else { &words[..4] }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
         };
-        let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("glare_blur_params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let params_buf = make_params(true);
+        let vertical = scalar.then(|| make_params(false));
         let bg_h = device.audit_create_bind_group(&AuditBindGroupDescriptor {
             label: Some("glare_blur_h_bg"),
             layout: &blur_pipe_h.layout,
@@ -6214,7 +6252,7 @@ fn build_noise_state(
             entries: &[
                 AuditBindGroupEntry {
                     binding: 0,
-                    resource: params_buf.as_entire_binding(),
+                    resource: vertical.as_ref().unwrap_or(&params_buf).as_entire_binding(),
                 },
                 AuditBindGroupEntry {
                     binding: 1,
@@ -6297,6 +6335,7 @@ fn build_noise_state(
 
     GlareState {
         _scratch: scratch,
+        scalar,
         gen_dispatch,
         blur,
         apply_dispatch,
@@ -6326,6 +6365,7 @@ impl GlareState {
         }
         // 2. Optional blur.
         if let Some(b) = &self.blur {
+            let wg_xy = if self.scalar { (n_pixels.div_ceil(POINT_WORKGROUP_SIZE), 1) } else { wg_xy };
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("glare_blur_h"),
@@ -6988,6 +7028,7 @@ mod resident_dispatch_tests {
         const BASE:[f64;81]=[0.;81];const LIGHT:[f64;81]=[1.;81];
         const MATRIX:[[f64;3];3]=[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
         crate::FilmChainParams {
+            print_grid:None,scan_grid:None,
             neutral_media:None,
             start_at:crate::ChainStart::Rgb,multiscale_origin: None,
             stage_batched:true,image:crate::ChainImage::F32(data,w,h),
@@ -7014,6 +7055,80 @@ mod resident_dispatch_tests {
             enlarger_scattered:None,stop_after:crate::ChainStop::Full,print_exposure_scale:1.,
             output_cctf_encoding:false,defer_gamut_to_cpu:true,
         }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
+    fn optical_grids_reuse_invalidate_and_cancel_without_stale_pixels() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let (w, h) = (31, 19);
+        let input: Vec<_> = (0..w*h*3).map(|i| 0.01 + (i%211) as f32 / 200.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        let run = |p: &crate::FilmChainParams<'_>| gpu.run_film_chain(p).data;
+        let expected = run(&p);
+        let grid = crate::SpectralGrid { size: 33, low: [-0.1; 3], high: [2.5; 3] };
+        p.print_grid = Some(grid);
+        p.scan_grid = Some(grid);
+        // A cancelled batch must not publish any partially generated grid.
+        let stopped = gpu.run_film_chain_controlled(&p, &mut || {
+            !gpu.thread_resident_progress().is_some_and(|v| v.stage == ResidentStage::Print)
+        });
+        assert!(stopped.is_none());
+        assert!(gpu.tables.test_buffer("print_pchip").is_none());
+        let actual = run(&p);
+        let error = actual.iter().zip(&expected)
+            .map(|(x,y)| (*x as f64 - *y as f64).abs()).fold(0.0, f64::max);
+        assert!(error < 0.0001 && actual.iter().all(|x| x.is_finite()), "{error}");
+        let get = |slot| gpu.tables.test_buffer(slot).unwrap();
+        let print = get("print_pchip");
+        let scan = get("scan_pchip");
+        let curve = get("film_curves");
+        assert_eq!(run(&p), actual);
+        assert_eq!(get("print_pchip"), print);
+        assert_eq!(get("scan_pchip"), scan);
+        assert_eq!(get("film_curves"), curve);
+        p.preflash[0] += 0.4;
+        assert_ne!(run(&p), actual);
+        assert_ne!(get("print_pchip"), print);
+        assert_eq!(get("scan_pchip"), scan);
+        p.preflash[0] = 0.01;
+        assert_eq!(run(&p), actual);
+        p.scan_normalization *= 1.1;
+        assert_ne!(run(&p), actual);
+        assert_ne!(get("scan_pchip"), scan);
+        // Unsupported sizes retain the original, fully spectral result.
+        p.scan_normalization = 10.;
+        p.print_grid = Some(crate::SpectralGrid { size: 129, ..grid });
+        p.scan_grid = None;
+        assert_eq!(run(&p), expected);
+    }
+
+    #[test]
+    fn disabled_optical_passes_do_not_submit_blurs() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let data = [0.3f32; 3*17*9];
+        let mut p = glare_fence_fixture(&data, 17, 9);
+        // The batched path fences once per H+V pair. Scatter has two
+        // Gaussian jobs and the conventional three-bounce stack has three.
+        let mut batches = Vec::new();
+        for (scatter, halo) in [(0.,0.),(0.25,0.),(0.,0.3),(0.25,0.3)] {
+            let hp = p.halation.as_mut().unwrap();
+            hp.halation_amount = halo;
+            hp.halation_a_tot = [halo*0.1; 3];
+            hp.scatter_amount = scatter;
+            let before = gpu.thread_submits();
+            let out = gpu.run_film_chain(&p);
+            assert!(out.data.iter().all(|v| v.is_finite()));
+            batches.push(gpu.thread_submits() - before);
+        }
+        let base = batches[0];
+        assert_eq!(batches, [base, base+2, base+3, base+5]);
     }
 
     #[test]
@@ -7179,8 +7294,8 @@ mod resident_dispatch_tests {
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(),wgpu::naga::valid::Capabilities::all())
                 .validate(&module).unwrap_or_else(|e|panic!("{}: {}",path.display(),e.emit_to_string(&source)));
         }
-        // Includes physical H/V, physical accumulator and packed axis PSF.
-        assert_eq!((points,spatial,reductions,gathers),(34,7,1,1));
+        // Optical resampling is spatial. Both spectral table kernels are point passes.
+        assert_eq!((points,spatial,reductions,gathers),(36,8,1,1));
     }
 }
 
