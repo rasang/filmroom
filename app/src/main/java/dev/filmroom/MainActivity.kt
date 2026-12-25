@@ -2,6 +2,9 @@ package dev.filmroom
 
 import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.FilmStockCard
+import dev.filmroom.ui.FilmGuideBar
+import dev.filmroom.ui.FilmPickerDragLayout
+import dev.filmroom.model.FilmGuide
 import dev.filmroom.ui.FilmStory
 import dev.filmroom.ui.FilmStoryOverlay
 import dev.filmroom.ui.StoryDeck
@@ -514,7 +517,7 @@ class MainActivity:ComponentActivity() {
         frame.avoidControls(photo,infoButton,recipeButton,homeMotionButton,compare)
         val toolColumn=object : LinearLayout(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                if (wideLayout || selected != "independentBorder" || MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.AT_MOST) {
+                if (wideLayout || !inlineScrollableTools || MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.AT_MOST) {
                     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                     return
                 }
@@ -896,6 +899,7 @@ class MainActivity:ComponentActivity() {
         val toolValues=builtParameters?.let{it.copy(composition=s.parameters.composition,crop=it.crop.copy(transform=s.parameters.crop.transform))}
         if(!dragging && filmPicker==null && (photoChanged || toolValues!=s.parameters || builtCompositionEditing!=s.compositionEditing ||
             (s.compositionEditing && builtCompositionAspect!=s.parameters.composition.targetAspect) || tools.tag!=s.editable || builtRawSource!=rawSource)){buildTools()}
+        if (model.filmGuide.step != null && filmPicker == null && filmStory == null) syncFilmGuide()
         val straighten=if(s.parameters.filmBorder)s.parameters.composition.straightenDegrees else s.parameters.crop.transform.straightenDegrees
         straightenDial?.angle=straighten
         straightenReset?.let{enabled(it,s.editable && s.compositionEditing && straighten!=0.0)}
@@ -1442,17 +1446,21 @@ class MainActivity:ComponentActivity() {
         }
     }
 
+    // The guide needs the same window as the full-screen picker, even at large font sizes.
+    private val inlineScrollableTools get() = selected == "independentBorder" ||
+        (selected == "filmStock" && model.filmGuide.step != null && resources.configuration.fontScale > 1.35f)
+
     private fun mountTools(){
         if(landscapeEditor)return
         if(expandedTools?.isShowing==true){
             // The preceding tool's large-text dialog must not capture this inline panel.
-            if(selected=="independentBorder"){expandedTools?.dismiss();return}
+            if(inlineScrollableTools){expandedTools?.dismiss();return}
             if(expandedToolId!=selected)(tools.parent as? ScrollView)?.scrollTo(0,0)
             expandedToolId=selected
             return
         }
         (tools.parent as? ViewGroup)?.removeView(tools);toolHost.removeAllViews()
-        val largeText=resources.configuration.fontScale>1.35f && selected!="independentBorder" && !model.state.value.compositionEditing
+        val largeText=resources.configuration.fontScale>1.35f && !inlineScrollableTools && !model.state.value.compositionEditing
         if(largeText){
             val label=if(model.state.value.compositionEditing)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08) else (controls()+extraControls()).firstOrNull{it.id==selected}?.label ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9634fb0832be)
             toolHost.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_06ea736a7066, label),R.drawable.ic_adjust){
@@ -1463,9 +1471,9 @@ class MainActivity:ComponentActivity() {
                     setOnDismissListener{scroll.removeView(tools);expandedTools=null;mountTools()};showReadable()
                 }
             },FrameLayout.LayoutParams(-1,-2))
-        } else if (selected == "independentBorder") {
+        } else if (inlineScrollableTools) {
             toolHost.addView(ScrollView(this).apply {
-                tag = "border-tools-scroll"
+                tag = if (selected == "filmStock") "film-tools-scroll" else "border-tools-scroll"
                 addView(tools, FrameLayout.LayoutParams(-1, -2))
             }, FrameLayout.LayoutParams(-1, -2))
         } else toolHost.addView(tools,FrameLayout.LayoutParams(-1,-2))
@@ -1587,10 +1595,37 @@ class MainActivity:ComponentActivity() {
     private fun canOpenFilmPicker()=::editorHost.isInitialized && model.state.value.editable &&
         !model.state.value.compositionEditing && !model.state.value.exporting
 
-    private fun buildFilmPicker(anchor:dev.filmroom.ui.FilmPickerDragLayout?):dev.filmroom.ui.FilmPickerOverlay? {
+    private fun syncFilmGuide() {
+        val selector = tools.findViewWithTag<FilmPickerDragLayout>("film-selector") ?: return
+        val source = selector.compactSource ?: return
+        val guide = model.filmGuide
+        val state = model.state.value
+        val step = guide.step?.takeIf {
+            canOpenFilmPicker() && state.rendered != null && source.empty.parent == null
+        }
+        val current = selector.guideBar
+        if (current?.step == step) {
+            current?.visibility = View.VISIBLE
+            return
+        }
+        if (current != null) selector.removeView(current)
+        selector.guideBar = step?.let {
+            FilmGuideBar(this, it) {
+                guide.dismiss()
+                syncFilmGuide()
+            }.apply {
+                if (step == FilmGuide.Step.EXPAND) setOnClickListener { source.toggle.performClick() }
+                selector.addView(this, selector.indexOfChild(source.carousel), LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(4)
+                })
+            }
+        }
+    }
+
+    private fun buildFilmPicker(anchor:FilmPickerDragLayout?):dev.filmroom.ui.FilmPickerOverlay? {
         if(!canOpenFilmPicker())return null
         filmPicker?.let{return it}
-        val selector=anchor ?: root.findViewWithTag<dev.filmroom.ui.FilmPickerDragLayout>("film-selector")
+        val selector=anchor ?: root.findViewWithTag<FilmPickerDragLayout>("film-selector")
         val source=selector?.compactSource ?: return null
         homeMotion?.showCover()
         val state=model.state.value
@@ -1601,6 +1636,7 @@ class MainActivity:ComponentActivity() {
         }
         lateinit var picker:dev.filmroom.ui.FilmPickerOverlay
         picker=dev.filmroom.ui.FilmPickerOverlay(this,root,source,
+            guide=model.filmGuide.takeIf { it.step != null },
             previewSource=preview,
             choices={filteredFilms().map{dev.filmroom.ui.FilmPickerChoice(it.id,it.name)}},
             current={model.state.value.parameters.filmStock},
@@ -1615,6 +1651,7 @@ class MainActivity:ComponentActivity() {
                             filmPickerReturnScroll=picker.pickedCompactScroll
                             try{buildTools()}finally{filmPickerReturnScroll=null}
                         }
+                        syncFilmGuide()
                         root.findViewWithTag<View>("film-stock-expand")?.let{
                             if(!it.isInTouchMode)it.requestFocus()
                             it.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
@@ -1628,7 +1665,7 @@ class MainActivity:ComponentActivity() {
         return picker
     }
 
-    private fun openFilmPicker(anchor:dev.filmroom.ui.FilmPickerDragLayout?){buildFilmPicker(anchor)?.expand()}
+    private fun openFilmPicker(anchor:FilmPickerDragLayout?){buildFilmPicker(anchor)?.expand()}
 
     private fun clearFilmStory() {
         storyRequest?.cancel()
@@ -1673,9 +1710,20 @@ class MainActivity:ComponentActivity() {
                     val params = model.state.value.parameters
                     (if (print) params.paperStock else params.filmStock) == pick.stockId
                 }
-            }) { filmStory = null }
+            }) {
+                filmStory = null
+                if (!print && !isDestroyed) {
+                    if (picker == null) syncFilmGuide() else picker.syncGuide()
+                }
+            }
             filmStory = overlay
             editorHost.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+            if (!print && model.filmGuide.step != null) {
+                model.filmGuide.openedDetails()
+                // Keep the card at its touch location for the whole flip animation.
+                if (picker != null) picker.hideGuideForStory()
+                else tools.findViewWithTag<FilmPickerDragLayout>("film-selector")?.guideBar?.visibility = View.INVISIBLE
+            }
         }
         return true
     }
@@ -1683,7 +1731,7 @@ class MainActivity:ComponentActivity() {
     private fun stockChoices(p:EditorState,s:EditorUiState,target:LinearLayout=tools){
             if (s.editable) filmStories.start()
             // Keep the existing tool tabs intact; only compact the stock cards to make room for filters.
-            val selector=dev.filmroom.ui.FilmPickerDragLayout(this).apply{
+            val selector=FilmPickerDragLayout(this).apply{
                 orientation=LinearLayout.VERTICAL;tag="film-selector"
                 allowed={canOpenFilmPicker()}
                 progress={distance->if(distance>0f || filmPicker!=null)buildFilmPicker(this)?.preview(distance)}
@@ -1692,6 +1740,7 @@ class MainActivity:ComponentActivity() {
             target.addView(selector,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
             fun drawSelector(){
                 forgetSectionStrips(selector);selector.removeAllViews()
+                selector.guideBar = null
                 val filterRow=row()
                 val filter=filmFilterStrip{
                     val picker=filmPicker
@@ -1752,6 +1801,7 @@ class MainActivity:ComponentActivity() {
                 retainStrip(carousel,cards,if(filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.ALL && filmFilterBrand==null)"films" else "films:${filmFilterCategory.name}:${filmFilterBrand ?: "all"}",p.filmStock,filmPickerReturnScroll)
                 selector.addView(carousel,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)})
                 selector.compactSource=dev.filmroom.ui.FilmPickerCompactSource(selector,filterRow,filter,toggle,carousel,cards,referenceCards,empty)
+                if (model.filmGuide.step != null) syncFilmGuide()
             }
             drawSelector()
     }
