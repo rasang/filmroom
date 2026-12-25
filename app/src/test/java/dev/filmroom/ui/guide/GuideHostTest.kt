@@ -2,6 +2,7 @@ package dev.filmroom.ui.guide
 
 import android.app.Activity
 import android.app.Application
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
@@ -13,6 +14,9 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowChoreographer
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
@@ -34,6 +38,7 @@ class GuideHostTest {
         val a = GuideSequence(prefs, "a", listOf("tap", "hold"))
         val b = GuideSequence(prefs, "b", listOf("swipe"))
         a.startOnce()
+        a.markShown()
         a.complete("tap")
         a.complete("tap")
         assertEquals("hold", a.step)
@@ -45,6 +50,16 @@ class GuideHostTest {
         val again = GuideSequence(prefs, "a", listOf("tap", "hold"))
         again.startOnce()
         assertNull(again.step)
+    }
+
+    @Test fun aTriggerWithoutAPresentableTargetDoesNotConsumeTheGuide() {
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("lessons", 0)
+        val first = GuideSequence(prefs, "waiting", listOf("tap"))
+        first.startOnce()
+        first.dismiss()
+        val retry = GuideSequence(prefs, "waiting", listOf("tap"))
+        retry.startOnce()
+        assertEquals("tap", retry.step)
     }
 
     @Test fun tapLessonOnlyActivatesTheHighlightedWidgetOnce() {
@@ -81,7 +96,18 @@ class GuideHostTest {
             send(MotionEvent.ACTION_DOWN, 40f)
             send(MotionEvent.ACTION_UP, 40f)
             assertEquals(1, count)
+            ShadowChoreographer.setPaused(true)
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            val overlay = area.getChildAt(1)
             assertTrue(presenter.skip())
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(90))
+            assertTrue(overlay.alpha > 0f && overlay.alpha < 1f)
+            // The real button can be tapped while the last frame fades.
+            send(MotionEvent.ACTION_DOWN, 40f)
+            send(MotionEvent.ACTION_UP, 40f)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(2, count)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(160))
             assertEquals(1, area.childCount)
             assertNull(steps.step)
         }

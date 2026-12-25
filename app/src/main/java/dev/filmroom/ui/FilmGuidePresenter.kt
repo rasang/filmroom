@@ -63,6 +63,6 @@ internal class FilmGuidePresenter(
 
     fun pageChanged() {
         guide.complete(Step.BROWSE)
-        hide()
+        hide(animated = true)
     }
 }

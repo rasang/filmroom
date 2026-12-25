@@ -2,7 +2,7 @@ package dev.filmroom.ui.guide
 
 import android.content.SharedPreferences
 
-/** Keep in a ViewModel. Only the first trigger is persistent, never views or an unfinished step. */
+/** Keep in a ViewModel. Only a presented guide is persistent, never views or an unfinished step. */
 internal open class GuideSequence<T : Any>(
     private val preferences: SharedPreferences,
     private val key: String,
@@ -14,15 +14,11 @@ internal open class GuideSequence<T : Any>(
     val count get() = steps.size
 
     fun startOnce() {
-        if (preferences.getBoolean(key, false)) {
-            dismiss()
-            return
-        }
-        markSeen()
-        step = steps.firstOrNull()
+        step = if (preferences.getBoolean(key, false)) null else steps.firstOrNull()
     }
 
-    protected fun markSeen() {
+    /** A photo can load before the editor has rendered a preview or mounted a gesture target. */
+    fun markShown() {
         if (!preferences.getBoolean(key, false)) preferences.edit().putBoolean(key, true).apply()
     }
 

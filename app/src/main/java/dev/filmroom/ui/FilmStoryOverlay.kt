@@ -87,6 +87,8 @@ internal class FilmStoryOverlay(
     private val slide = PathInterpolator(.26f, .06f, .26f, 1f)
     private var offset = 0f
     private var previewing = false
+    private var previewExit: ValueAnimator? = null
+    private var exitAfterPage = false
     private var paging = false
     private var closeAfterPage = false
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -278,15 +280,55 @@ internal class FilmStoryOverlay(
     /** Keep the preview under the finger until a real drag takes over. Null removes the guide. */
     fun previewPaging(offsetPx: Float?) {
         if (offsetPx == null) {
-            if (!previewing) return
-            previewing = false
-            dragging = false
-            fromCard = false
-            positionCards(if (paging && !released) offset else 0f)
-        } else if (canPage && !released && !closing && progress == 1f && anim == null && !paging && !dragging) {
+            if (paging) exitAfterPage = previewing else finishPreview()
+        } else if (canPage && !released && !closing && progress == 1f && anim == null &&
+            previewExit == null && !paging && !dragging) {
             previewing = true
             positionCards(offsetPx / travel)
         }
+    }
+
+    // Keep the fade independent of the flip/page animator: the user can immediately swipe again.
+    private fun finishPreview(animate: Boolean = true) {
+        if (!animate) previewExit?.end()
+        if (!previewing) return
+        previewing = false
+        dragging = false
+        fromCard = false
+        exitAfterPage = false
+        offset = 0f
+        if (!animate || !ValueAnimator.areAnimatorsEnabled()) {
+            positionCards(0f)
+            return
+        }
+        val shift = card.translationX
+        val fade = ValueAnimator.ofFloat(1f, 0f)
+        previewExit = fade
+        fade.duration = 180L
+        for (item in cards) {
+            val x = item.translationX - shift
+            val alpha = item.alpha
+            val target = if (item === card) 1f else 0f
+            fade.addUpdateListener {
+                val remaining = it.animatedValue as Float
+                item.translationX = x + shift * remaining
+                item.alpha = target + (alpha - target) * remaining
+            }
+        }
+        fade.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                previewExit = null
+                positionCards(0f)
+            }
+        })
+        fade.start()
+    }
+
+    private fun takeOverFade() {
+        val fade = previewExit ?: return
+        val shift = card.translationX
+        fade.end()
+        positionCards(shift / travel)
     }
 
     private fun positionCards(fraction: Float) {
@@ -303,6 +345,7 @@ internal class FilmStoryOverlay(
 
     private fun page(step: Int) {
         if (anim != null || closing || dragging || pages.size < 2) return
+        takeOverFade()
         val start = offset
         val duration = if (step == 0) 210L else (360 * (1f - abs(start))).toLong().coerceAtLeast(140)
         paging = true
@@ -317,16 +360,19 @@ internal class FilmStoryOverlay(
                 card.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
                 accessibilityPaneTitle = pages[index].second.name
                 // Rotate the three views. The incoming card, including text layout, stays intact.
-                previewing = false
                 positionCards(0f)
                 old.resetStory()
                 bind(step)
+                // The recycled far page was off screen. Do not flash its new edge during the fade.
+                neighbor(step).visibility = INVISIBLE
+                finishPreview()
                 // Keep the visible controls first in the view hierarchy for tag lookup and focus.
                 neighbor(-1).bringToFront()
                 neighbor(1).bringToFront()
                 onPageChanged?.invoke()
             }
             paging = false
+            if (exitAfterPage) finishPreview()
             if (closeAfterPage) dismiss()
         }
     }
@@ -337,15 +383,20 @@ internal class FilmStoryOverlay(
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x
                 downY = e.y
-                downOffset = offset
                 fromCard = e.x >= card.x && e.x < card.x + card.width &&
                     e.y >= card.y && e.y < card.y + card.height
                 dragging = false
+                // The fading edges are decorative and must not receive clicks on their own buttons.
+                if (previewExit != null && !fromCard && cards.any {
+                    it.isShown && e.x >= it.x && e.x < it.x + it.width && e.y >= it.y && e.y < it.y + it.height
+                }) return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> fromCard = false
             MotionEvent.ACTION_MOVE -> if (fromCard && pages.size > 1) {
                 val dx = e.x - downX
                 if (abs(dx) > slop && abs(dx) > abs(e.y - downY) * 1.25f) {
+                    takeOverFade()
+                    downOffset = offset
                     dragging = true
                     followFinger(dx)
                     return true
@@ -394,7 +445,7 @@ internal class FilmStoryOverlay(
         }
         // Resolve the final compact layout under full blur. In grid mode the picker
         // hands its real views back now, so it cannot start a second flight later.
-        previewPaging(null)
+        finishPreview(animate = false)
         closing = true
         applyingId = tile.stockId
         source.visibility = originalVisibility
@@ -480,7 +531,7 @@ internal class FilmStoryOverlay(
             }
             return
         }
-        previewPaging(null)
+        finishPreview(animate = false)
         closing = true
         if (!animated || progress <= 0f) {
             detach()
@@ -500,7 +551,7 @@ internal class FilmStoryOverlay(
         if (released) return
         released = true
         anim?.cancel()
-        previewPaging(null)
+        finishPreview(animate = false)
         blur.clear()
         front.setImageDrawable(null)
         landing?.visibility = VISIBLE

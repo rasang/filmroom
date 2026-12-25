@@ -1705,7 +1705,7 @@ class MainActivity:ComponentActivity() {
                 if (!print && !isChangingConfigurations) filmGuide.dismiss()
             }
             if (!print && picker != null && model.filmGuide.step != null) {
-                filmGuide.hide()
+                filmGuide.hide(animated = true)
                 overlay.onOpened = { if (filmStory === overlay) filmGuide.storyReady(overlay, card.stockId) }
                 overlay.onPageChanged = filmGuide::pageChanged
             }

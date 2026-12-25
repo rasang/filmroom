@@ -50,7 +50,8 @@ internal class GuideArtwork(context: Context, private val marker: GuideMarker) {
 
     fun draw(
         canvas: Canvas, safe: RectF, focus: RectF, target: RectF, alternate: RectF?, gesture: GuideGesture,
-        label: String, index: Int, count: Int, motion: GuideMotion, lift: Float, touch: PointF?, holdProgress: Float
+        label: String, index: Int, count: Int, motion: GuideMotion, lift: Float, touch: PointF?,
+        holdProgress: Float, cue: Float
     ) {
         if (focus.isEmpty || safe.isEmpty) return
         val browse = gesture == GuideGesture.SWIPE_HORIZONTAL
@@ -58,10 +59,7 @@ internal class GuideArtwork(context: Context, private val marker: GuideMarker) {
         hole.set(focus)
         if (!up) hole.inset(-4 * d, -4 * d)
         shade(canvas, alternate, up, browse, lift)
-        if (touch != null) {
-            if (gesture == GuideGesture.LONG_PRESS) ring(canvas, touch.x, touch.y, 26 * d, holdProgress, 1f, 3f)
-            return
-        }
+        if (touch != null) ring(canvas, touch.x, touch.y, 26 * d, holdProgress, 1f - cue, 3f)
 
         // Keep the caption still while the strip rises or the card shifts sideways.
         hole.offset(0f, -lift)
@@ -97,6 +95,8 @@ internal class GuideArtwork(context: Context, private val marker: GuideMarker) {
             canvas.restoreToCount(save)
         }
 
+        if (cue <= 0f) return
+        val handAlpha = motion.handAlpha * cue
         val cx = target.left + target.width() * marker.x.coerceIn(.1f, .9f)
         val cy = target.top + target.height() * marker.y.coerceIn(.1f, .9f)
         when (gesture) {
@@ -107,17 +107,17 @@ internal class GuideArtwork(context: Context, private val marker: GuideMarker) {
                     arrow(canvas, cx + half, cy, 90f, 1f)
                 }
                 val scale = min(.89f, target.height() / (360 * d))
-                drawHand(canvas, cx - 1.35f*d*scale, cy - 16.4f*d*scale, scale, motion.handAlpha)
+                drawHand(canvas, cx - 1.35f*d*scale, cy - 16.4f*d*scale, scale, handAlpha)
             }
             GuideGesture.SWIPE_UP -> {
                 val start = target.bottom - lift - 38*d
                 val end = maxOf(target.top + 8*d, start - 76*d)
-                arrow(canvas, cx, target.top + 10*d, 0f, motion.arrowAlpha)
-                drawHand(canvas, cx, start + (end - start) * motion.swipe, .96f, motion.handAlpha)
+                arrow(canvas, cx, target.top + 10*d, 0f, motion.arrowAlpha * cue)
+                drawHand(canvas, cx, start + (end - start) * motion.swipe, .96f, handAlpha)
             }
             GuideGesture.LONG_PRESS, GuideGesture.TAP -> {
-                if (gesture == GuideGesture.LONG_PRESS) ring(canvas, cx, cy, 12*d, motion.ring, motion.handAlpha, 2.2f)
-                drawHand(canvas, cx, cy, 1.06f - .14f * motion.progress, motion.handAlpha)
+                if (gesture == GuideGesture.LONG_PRESS) ring(canvas, cx, cy, 12*d, motion.ring, handAlpha, 2.2f)
+                drawHand(canvas, cx, cy, 1.06f - .14f * motion.progress, handAlpha)
             }
         }
     }

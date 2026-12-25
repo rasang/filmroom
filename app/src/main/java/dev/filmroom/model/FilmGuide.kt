@@ -5,18 +5,12 @@ import dev.filmroom.ui.guide.GuideSequence
 
 internal class FilmGuide(context: Context) : GuideSequence<FilmGuide.Step>(
     context.getSharedPreferences("film-picker-ui", Context.MODE_PRIVATE),
-    "first-photo-imported",
+    // Older builds also set "first-photo-imported" for existing sessions that never saw a guide.
+    "film-gestures-shown",
     Step.entries
 ) {
     enum class Step { EXPAND, DETAILS, BROWSE }
 
-    init {
-        // Check before session recovery can discard a missing file on upgrade.
-        if (context.getSharedPreferences("local-session", Context.MODE_PRIVATE).contains("source")) markSeen()
-    }
-
     var storyId: String? = null
         internal set
-
-    fun imported() = startOnce()
 }

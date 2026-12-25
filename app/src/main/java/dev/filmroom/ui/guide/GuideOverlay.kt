@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.TextView
 import dev.filmroom.R
@@ -58,10 +59,23 @@ internal class GuideOverlay(
     private var down: MotionEvent? = null
     private var forwarding = false
     private var started = 0L
+    private var amount = 0f
+    private var pressFrom = 0f
+    private var releaseFrom = 0f
+    private var retiring = false
+    private var waitingForResult = false
+    private val ease = DecelerateInterpolator()
+    private val resume = Runnable {
+        waitingForResult = false
+        started = SystemClock.uptimeMillis()
+        skip.isEnabled = true
+        fadeTo(1f, 150L)
+        invalidate()
+    }
     private val hold = Runnable {
         val target = pressedTarget
         pressedTarget = null
-        resetPreview()
+        releasePreview()
         if (target?.isShown == true) target.performLongClick()
         invalidate()
     }
@@ -85,23 +99,71 @@ internal class GuideOverlay(
     private fun resetPreview() {
         previewTarget?.let { preview?.render(it, null) }
         previewTarget = null
+        amount = 0f
+        releaseFrom = 0f
         started = SystemClock.uptimeMillis()
     }
 
+    private fun releasePreview() {
+        releaseFrom = amount
+        started = SystemClock.uptimeMillis()
+        // Don't flash the frozen demo hand again as the real press ends.
+        if (!retiring) motion.sample(0L, motion.animated)
+    }
+
+    private fun part(elapsed: Long, duration: Long): Float =
+        if (!motion.animated) 1f else ease.getInterpolation((elapsed.toFloat() / duration).coerceIn(0f, 1f))
+
+    private fun fadeTo(value: Float, duration: Long) {
+        animate().cancel()
+        if (!ValueAnimator.areAnimatorsEnabled()) alpha = value
+        else animate().alpha(value).setDuration(duration).setInterpolator(ease).start()
+    }
+
+    /** Release input immediately. Only the drawing survives for the short exit transition. */
+    fun retire() {
+        if (retiring) return
+        retiring = true
+        tag = null
+        skip.tag = null
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        removeCallbacks(hold)
+        removeCallbacks(resume)
+        animate().cancel()
+        if (gesture == GuideGesture.SWIPE_HORIZONTAL) resetPreview() else releasePreview()
+        val container = parent as? ViewGroup ?: return
+        if (!isShown || !ValueAnimator.areAnimatorsEnabled() || alpha <= .01f) {
+            container.removeView(this)
+            return
+        }
+        animate().alpha(0f).setDuration(180L).setInterpolator(ease)
+            .withEndAction { if (parent === container) container.removeView(this) }.start()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        !retiring && super.dispatchTouchEvent(event)
+
     // Apply transforms before the editor is drawn, so both the cutout and hit test see this frame.
     private val beforeDraw = ViewTreeObserver.OnPreDrawListener {
-        if (!forwarding && isShown && windowVisibility == VISIBLE) {
+        if (!forwarding && !waitingForResult && isShown && windowVisibility == VISIBLE) {
+            val now = SystemClock.uptimeMillis()
             val held = pressedTarget
-            if (held == null || gesture == GuideGesture.LONG_PRESS) {
-                motion.sample(SystemClock.uptimeMillis() - started, ValueAnimator.areAnimatorsEnabled())
-                if (preview != null) {
-                    val target = held ?: targets[targets.size / 2]
-                    if (previewTarget !== target) {
-                        previewTarget?.let { preview.render(it, null) }
-                        previewTarget = target
-                    }
-                    preview.render(target, if (held == null) motion.progress else 1f)
+            val elapsed = now - started
+            if (retiring || (releaseFrom > 0f && elapsed < 140 && held == null)) {
+                amount = releaseFrom * (1f - part(elapsed, 140))
+                previewTarget?.let { preview?.render(it, amount) }
+            } else if (held == null || gesture == GuideGesture.LONG_PRESS) {
+                if (held == null) motion.sample(elapsed, ValueAnimator.areAnimatorsEnabled())
+                val target = held ?: targets[targets.size / 2]
+                if (previewTarget !== target) {
+                    previewTarget?.let { preview?.render(it, null) }
+                    previewTarget = target
                 }
+                amount = if (held == null) motion.progress else {
+                    val press = pressFrom + (1f - pressFrom) * part(now - began, 100)
+                    press * part(holdTime - (now - began), 80)
+                }
+                preview?.render(target, amount)
             }
         }
         true
@@ -114,6 +176,8 @@ internal class GuideOverlay(
 
     init {
         setWillNotDraw(false)
+        // Avoid a full-screen intermediate layer on the first frame of a fade.
+        forceHasOverlappingRendering(false)
         isMotionEventSplittingEnabled = false
         accessibilityPaneTitle = label
         addView(skip, LayoutParams(-2, dp(42), Gravity.END or Gravity.TOP))
@@ -135,7 +199,7 @@ internal class GuideOverlay(
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (forwarding) return
+        if (alpha == 0f && (forwarding || waitingForResult)) return
         getLocationInWindow(origin)
         focus.setEmpty()
         for (target in targets) if (bounds(target)) {
@@ -154,8 +218,9 @@ internal class GuideOverlay(
         val holding = gesture == GuideGesture.LONG_PRESS && pressedTarget != null
         val lift = if (gesture == GuideGesture.SWIPE_UP) swipeHost?.translationY ?: 0f else 0f
         art.draw(canvas, safe, focus, example, alt, gesture, label, index, count, motion, lift,
-            if (pressedTarget != null) start else null, ((now - began) / holdTime.toFloat()).coerceIn(0f, 1f))
-        if ((motion.animated || holding) && isShown && windowVisibility == VISIBLE) postInvalidateOnAnimation()
+            if (holding) start else null, ((now - began) / holdTime.toFloat()).coerceIn(0f, 1f),
+            if (pressedTarget != null || waitingForResult) 1f - part(now - began, 100) else 1f)
+        if (!retiring && (motion.animated || holding) && isShown && windowVisibility == VISIBLE) postInvalidateOnAnimation()
     }
 
     // Wait for a directional drag before handing the stream to the real widget. A short tap
@@ -179,6 +244,7 @@ internal class GuideOverlay(
             began = SystemClock.uptimeMillis()
             fun hit(v: View) = bounds(v) && visible.contains(event.x.toInt(), event.y.toInt())
             pressedTarget = alternate?.takeIf(::hit) ?: targets.firstOrNull(::hit)
+            pressFrom = if (pressedTarget === previewTarget) amount else 0f
             if (pressedTarget != null && gesture == GuideGesture.LONG_PRESS) {
                 postDelayed(hold, holdTime)
             }
@@ -198,14 +264,16 @@ internal class GuideOverlay(
             }
             if (matches && swipeHost != null) {
                 forwarding = true
-                skip.visibility = INVISIBLE
+                removeCallbacks(resume)
+                waitingForResult = false
+                skip.isEnabled = false
+                fadeTo(0f, 180L)
                 // Preserve raw screen coordinates, including the window offset in split-screen mode.
                 down?.let { send(swipeHost, it, MotionEvent.ACTION_DOWN) }
-                if (gesture == GuideGesture.SWIPE_UP) resetPreview()
             } else {
                 pressedTarget = null
                 removeCallbacks(hold)
-                resetPreview()
+                releasePreview()
             }
             invalidate()
         }
@@ -216,9 +284,15 @@ internal class GuideOverlay(
             val click = !cancelled && !forwarding && !moved && (target === alternate || gesture == GuideGesture.TAP)
             pressedTarget = null
             removeCallbacks(hold)
-            if (!forwarding) resetPreview() else started = SystemClock.uptimeMillis()
+            if (!retiring && (forwarding || click && target === alternate)) {
+                // A completed gesture removes this layer via its feature callback. A cancelled
+                // gesture returns to the same lesson after the real control has settled.
+                waitingForResult = true
+                releaseFrom = 0f
+                if (click) fadeTo(0f, 180L)
+                postDelayed(resume, if (cancelled) 240L else 380L)
+            } else if (!retiring) releasePreview()
             forwarding = false
-            skip.visibility = VISIBLE
             invalidate()
             if (click) target.performClick()
         }
@@ -227,6 +301,8 @@ internal class GuideOverlay(
 
     override fun onDetachedFromWindow() {
         viewTreeObserver.removeOnPreDrawListener(beforeDraw)
+        animate().cancel()
+        removeCallbacks(resume)
         resetPreview()
         removeCallbacks(hold)
         down?.recycle()

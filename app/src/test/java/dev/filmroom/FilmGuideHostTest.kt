@@ -12,6 +12,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.i18n.L10n
+import dev.filmroom.model.EditorPreferences
 import dev.filmroom.model.FilmGuide
 import dev.filmroom.ui.FilmPickerOverlay
 import dev.filmroom.ui.FilmStockCard
@@ -50,14 +51,55 @@ class FilmGuideHostTest {
             .claim(System.currentTimeMillis(), SystemClock.elapsedRealtime(), -1)
     }
 
-    @Test fun previousSessionAndSubsequentImportsNeverStartTheGuide() {
-        val session = app.getSharedPreferences("local-session", 0)
-        session.edit().putString("source", "old.jpg").commit()
-        val guide = FilmGuide(app)
-        session.edit().clear().commit()
-        guide.imported()
-        assertNull(guide.step)
-        assertNull(FilmGuide(app).apply { imported() }.step)
+    @Test fun upgradeWithoutRestoreWaitsForTheNextSuccessfulImport() {
+        app.getSharedPreferences("local-session", 0).edit().putString("source", "old.jpg").commit()
+        app.getSharedPreferences("film-picker-ui", 0).edit().putBoolean("first-photo-imported", true).commit()
+        val prefs = EditorPreferences(app)
+        val oldRestore = prefs.restoreLastPhoto
+        prefs.restoreLastPhoto = false
+        try {
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+                val vm = host.get().importFirstPhoto()
+                val root = host.get().root()
+                root.overlay("film-guide-expand")
+                root.tap(root.required("guide-dismiss"))
+                assertNull(vm.filmGuide.step)
+            }
+            assertNull(FilmGuide(app).apply { startOnce() }.step)
+        } finally {
+            prefs.restoreLastPhoto = oldRestore
+        }
+    }
+
+    @Test fun upgradeShowsGuideOnRestoredPhotoOnceEvenWithLegacyImportFlag() {
+        val key = Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            host.get().importFirstPhoto().state.value.photo!!.cacheKey
+        }
+        // Previous builds wrote this flag for any saved session, even without displaying the guide.
+        app.getSharedPreferences("film-picker-ui", 0).edit().clear().putBoolean("first-photo-imported", true).commit()
+        val prefs = EditorPreferences(app)
+        val oldRestore = prefs.restoreLastPhoto
+        prefs.restoreLastPhoto = true
+        try {
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+                val vm = ViewModelProvider(host.get())[EditorViewModel::class.java]
+                vm.localDetailEnabled = false
+                val root = host.get().root()
+                await { vm.state.value.photo != null && vm.state.value.busy == null }
+                assertEquals(key, vm.state.value.photo!!.cacheKey)
+                assertNull(root.findViewWithTag<View>("film-guide-expand"))
+                vm.supplyPreview()
+                await { root.findViewWithTag<View>("film-guide-expand") != null }
+                root.layoutEditor()
+                root.overlay("film-guide-expand")
+                root.tap(root.required("guide-dismiss"))
+                assertNull(vm.filmGuide.step)
+                assertNull(root.findViewWithTag<View>("film-guide-expand"))
+            }
+            assertNull(FilmGuide(app).apply { startOnce() }.step)
+        } finally {
+            prefs.restoreLastPhoto = oldRestore
+        }
     }
 
     private fun advance(ms: Long = 20) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
@@ -111,15 +153,19 @@ class FilmGuideHostTest {
         await { idle() }
         assertNotNull(vm.state.value.message, vm.state.value.photo)
         assertNull(root().findViewWithTag<View>("film-guide-expand"))
-        // The host has no ARM engine. Supply the first processed frame after the real import.
-        @Suppress("UNCHECKED_CAST")
-        val flow = EditorViewModel::class.java.getDeclaredField("mutable").apply { isAccessible = true }
-            .get(vm) as MutableStateFlow<EditorUiState>
-        val s = flow.value
-        flow.value = s.copy(engineUnavailable = null, rendered = s.original, renderedParameters = s.parameters)
+        vm.supplyPreview()
         await { root().findViewWithTag<View>("film-guide-expand") != null }
         root().layoutEditor()
         return vm
+    }
+
+    // The host has no ARM engine. Supply a frame only after a real import or session restore.
+    private fun EditorViewModel.supplyPreview() {
+        @Suppress("UNCHECKED_CAST")
+        val flow = EditorViewModel::class.java.getDeclaredField("mutable").apply { isAccessible = true }
+            .get(this) as MutableStateFlow<EditorUiState>
+        val s = flow.value
+        flow.value = s.copy(engineUnavailable = null, rendered = s.original, renderedParameters = s.parameters)
     }
 
     private fun ViewGroup.required(tag: String) = checkNotNull(findViewWithTag<View>(tag)) { "Missing $tag" }
@@ -249,12 +295,19 @@ class FilmGuideHostTest {
             val r = root.visiblePart(card)
             val start = SystemClock.uptimeMillis()
             root.touch(start, MotionEvent.ACTION_DOWN, r.exactCenterX(), r.exactCenterY())
-            advance(ViewConfiguration.getLongPressTimeout() / 2L)
+            advance(35)
+            root.viewTreeObserver.dispatchOnPreDraw()
+            assertTrue(card.scaleX > .95f && card.scaleX < 1f)
+            advance(ViewConfiguration.getLongPressTimeout() / 2L - 35)
             root.viewTreeObserver.dispatchOnPreDraw()
             assertEquals(.95f, card.scaleX, .01f)
             assertEquals(card.scaleX, card.scaleY, .001f)
             assertTrue(row.drop(1).all { it.scaleX == 1f && it.scaleY == 1f })
             root.touch(start, MotionEvent.ACTION_CANCEL, r.exactCenterX(), r.exactCenterY())
+            advance(50)
+            root.viewTreeObserver.dispatchOnPreDraw()
+            assertTrue(card.scaleX > .95f && card.scaleX < 1f)
+            advance(100)
             root.viewTreeObserver.dispatchOnPreDraw()
             assertEquals(1f, card.scaleX, 0f)
             assertEquals(1f, card.scaleY, 0f)
@@ -313,7 +366,7 @@ class FilmGuideHostTest {
             assertNull(root.findViewWithTag<View>("film-story-overlay"))
             assertNull(root.findViewWithTag<View>("film-guide-details"))
             assertEquals(before, vm.state.value.parameters)
-            assertNull(FilmGuide(app).apply { imported() }.step)
+            assertNull(FilmGuide(app).apply { startOnce() }.step)
         }
     }
 
@@ -333,13 +386,14 @@ class FilmGuideHostTest {
                     selector.translationY < -17f
                 }
                 root.tap(root.required("guide-dismiss"))
+                advance(240)
                 assertEquals(0f, selector.translationY, 0f)
                 assertNull(vm.filmGuide.step)
                 assertNull(root.findViewWithTag<View>("film-guide-expand"))
                 root.required("film-stock-expand").performClick()
                 advance(550)
                 assertNull(root.findViewWithTag<View>("film-guide-details"))
-                assertNull(FilmGuide(app).apply { imported() }.step)
+                assertNull(FilmGuide(app).apply { startOnce() }.step)
             }
         } finally {
             RuntimeEnvironment.setFontScale(1f)
@@ -425,10 +479,11 @@ class FilmGuideHostTest {
             assertNull(root.findViewWithTag<View>("film-guide-browse"))
             assertSame(story, root.required("film-story-overlay"))
             assertEquals(title, story.accessibilityPaneTitle)
+            advance(240)
             assertEquals(listOf(story.visibleCard), story.shownCards())
             assertEquals(0f, story.visibleCard.translationX, 0f)
             assertEquals(before, vm.state.value.parameters)
-            assertNull(FilmGuide(app).apply { imported() }.step)
+            assertNull(FilmGuide(app).apply { startOnce() }.step)
         }
     }
 }

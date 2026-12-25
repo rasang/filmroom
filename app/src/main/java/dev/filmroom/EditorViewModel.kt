@@ -160,6 +160,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     inactive135 = Format135.entries.firstOrNull { it.name == session["inactive135"] },
                     inactive120 = MediumFormat.entries.firstOrNull { it.name == session["inactive120"] })
                 history=EditHistory(restoredParameters,drafts)
+                filmGuide.startOnce()
                 mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,borderDrafts=drafts,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
                 // A changed RAW development policy may have produced a new owned spool.
                 saveSession()
@@ -224,7 +225,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 adopted=true;trace.commitState()
                 saveSession();old?.let { repository.discard(it) }
                 }
-                filmGuide.imported()
+                filmGuide.startOnce()
                 mutable.value=mutable.value.copy(busyUi=null,busy=null)
                 scheduleRender()
             } catch(c: CancellationException) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(if(adopted)dev.filmroom.R.string.text_2416623f6d39 else dev.filmroom.R.string.text_d630bd89f6dd),message=if(adopted)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2416623f6d39)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d630bd89f6dd));throw c }
