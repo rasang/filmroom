@@ -17,7 +17,7 @@ struct Node { r: vec4<f32>, g: vec4<f32>, b: vec4<f32> }
 @group(0) @binding(3) var<storage, read> nodes: array<Node>;
 @group(0) @binding(4) var<storage, read_write> result: array<f32>;
 
-fn integrate(cmy: vec3<f32>) -> vec3<f32> {
+fn spectral(cmy: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < p.wavelengths; i++) {
         let band = bands[i];
@@ -25,11 +25,6 @@ fn integrate(cmy: vec3<f32>) -> vec3<f32> {
         let light = pow(10.0, -d) * band.response.w;
         sum += light * band.response.xyz;
     }
-    return sum;
-}
-
-fn spectral(cmy: vec3<f32>) -> vec3<f32> {
-    let sum = integrate(cmy);
     if p.scan != 0u { return sum / p.norm; }
     return sum * p.norm + p.preflash.xyz;
 }
@@ -77,21 +72,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if i >= p.count { return; }
     let j = i * 3u;
     var v: vec3<f32>;
-    if p.bake == 3u {
-        // Re-expose the linear print integral BEFORE taking logs. Preserve
-        // preflash, the log floor and the nonlinear PCHIP slope calculation.
-        let raw = vec3<f32>(source[j], source[j+1u], source[j+2u]);
-        let value = raw * p.norm + p.preflash.xyz;
-        v = log(max(value, vec3<f32>(0.0)) + vec3<f32>(1e-10)) / log(10.0);
-    } else if p.bake != 0u {
+    if p.bake != 0u {
         let ijk = vec3<u32>(i / (p.n * p.n), (i / p.n) % p.n, i % p.n);
         let f = vec3<f32>(ijk) / f32(p.n - 1u);
-        let cmy = mix(p.low, p.high, f);
-        if p.bake == 2u {
-            v = integrate(cmy);
-        } else {
-            v = log_sample(cmy);
-        }
+        v = log_sample(mix(p.low, p.high, f));
     } else {
         let cmy = vec3<f32>(source[j], source[j+1u], source[j+2u]);
         if all(cmy >= p.low) && all(cmy <= p.high) {

@@ -943,29 +943,6 @@ impl Pipeline {
     }
 
     pub fn process(&self, image: ImageBuf, backend: &dyn ComputeBackend) -> ImageBuf {
-        self.process_with_grids(image, backend, Default::default())
-    }
-
-    /// Preview only. Both supported CPU backends use the same spectral kernels.
-    /// Other backends keep their own grid ownership and numerical behavior.
-    pub fn process_with_cpu_lut_cache(
-        &self,
-        image: ImageBuf,
-        backend: &dyn ComputeBackend,
-        cache: &crate::cpu_lut_cache::CpuLutCache,
-    ) -> ImageBuf {
-        if backend.is_gpu() || !matches!(backend.name(), "CPU (rayon)" | "cpu+optional-adreno-density") {
-            return self.process(image, backend);
-        }
-        self.process_with_grids(image, backend, cache.frame())
-    }
-
-    fn process_with_grids(
-        &self,
-        image: ImageBuf,
-        backend: &dyn ComputeBackend,
-        frame: crate::cpu_lut_cache::Frame<'_>,
-    ) -> ImageBuf {
         if self.film.is_omitted() || self.print.is_omitted() {
             return self.process_omitted(image, backend);
         }
@@ -1040,21 +1017,20 @@ impl Pipeline {
 
         if self.params.io.scan_film {
             let t = Instant::now();
-            let result = stages::scanning::process_with_grids(
+            let result = stages::scanning::process(
                 &filmed,
                 &self.film,
                 &self.params,
                 backend,
                 &color_ref,
                 &self.output_gamut,
-                frame,
             );
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete (film scan)");
             result
         } else {
             let t = Instant::now();
-            let printed = stages::printing::process_with_grids(
+            let printed = stages::printing::process_with_calibration(
                 &filmed,
                 &self.film,
                 &self.print,
@@ -1064,21 +1040,19 @@ impl Pipeline {
                 self.print_exposure_factor,
                 self.preflash_raw,
                 color_ref.printing_exposure_correction,
-                frame,
             );
             drop(filmed);
             print_stage_timing(stage_timings, "printing", t);
             tracing::info!("pipeline: printing complete");
             dump_if_env("SPEKTRAFILM_DUMP_PRINT_DENSITY", &printed);
             let t = Instant::now();
-            let result = stages::scanning::process_with_grids(
+            let result = stages::scanning::process(
                 &printed,
                 &self.print,
                 &self.params,
                 backend,
                 &color_ref,
                 &self.output_gamut,
-                frame,
             );
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete");

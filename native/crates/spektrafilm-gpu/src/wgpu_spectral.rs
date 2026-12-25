@@ -292,43 +292,17 @@ impl WgpuBackend {
         } else {
             let samples = storage("spectral_log_samples", u64::from(nodes) * 12);
             let buffer = storage(slot, bytes);
-            // Reuse the expensive wavelength integral across film exposure,
-            // print exposure and preflash changes. One device-local slot,
-            // at most 33³ × 3 × 4 = 431244 bytes. Never cache input pixels.
-            // The audit backend exercises this cold path without retaining it.
-            if params.scan == 0 {
-                let mut raw = params;
-                raw.bake = 2;
-                raw.norm = 1.;
-                raw.preflash = [0.; 4];
-                let raw_key = [bytes_of(&raw), band_data].concat();
-                let raw_slot = "print_integral";
-                let cached = self.tables.find(raw_slot, &raw_key);
-                let integral = if let Some(ref hit) = cached {
-                    hit
-                } else {
-                    let linear = storage(raw_slot, u64::from(nodes) * 12);
-                    dispatch(
-                        encoder, raw_slot, LUT, bytes_of(&raw),
-                        &[&packed, &packed, &packed], &linear, nodes,
-                    );
-                    pending.push(PendingGrid {
-                        slot: raw_slot, key: raw_key, buffer: linear,
-                    });
-                    &pending.last().unwrap().buffer
-                };
-                let mut expose = params;
-                expose.bake = 3;
-                dispatch(
-                    encoder, "spectral_expose", LUT, bytes_of(&expose),
-                    &[integral, &packed, &packed], &samples, nodes,
-                );
-            } else {
-                dispatch(
-                    encoder, "spectral_bake", LUT, bytes_of(&params),
-                    &[&packed, &packed, &packed], &samples, nodes,
-                );
-            }
+            // Bake ignores the image and table bindings. Reuse the read-only
+            // band buffer for them to avoid allocating dummy image storage.
+            dispatch(
+                encoder,
+                "spectral_bake",
+                LUT,
+                bytes_of(&params),
+                &[&packed, &packed, &packed],
+                &samples,
+                nodes,
+            );
             dispatch(
                 encoder,
                 "spectral_slopes",

@@ -135,7 +135,7 @@ mod tests {
         let dir=Temp::new();let files=dir.0.join("files");let data=files.join("engine-data");
         let job=files.join("export-jobs/12345678-1234-1234-1234-123456789abc");
         std::fs::create_dir_all(&job).unwrap();std::fs::create_dir_all(&data).unwrap();
-        let engine=Engine {data_dir:data,cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),cpu_luts:Default::default(),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let engine=Engine {data_dir:data,cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         let scene=job.join("input.rgb");let composite=job.join("pre-imaging-input.rgb");let output=job.join("result.rgb");let checkpoint=job.join("checkpoint");
         std::fs::write(&scene,[]).unwrap();std::fs::write(&composite,[]).unwrap();
         let requested=checkpoint.to_str().unwrap();let mut frame=contract();frame.metering_path=Some(scene.to_str().unwrap().into());

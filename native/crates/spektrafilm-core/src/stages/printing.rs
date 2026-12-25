@@ -57,33 +57,22 @@ fn print_spectral_via_lut(
     data_min: [f64; 3],
     data_max: [f64; 3],
     steps: usize,
-    frame: crate::cpu_lut_cache::Frame<'_>,
 ) -> ImageBuf {
-    let prepared = frame.prepare(
-        crate::cpu_lut_cache::Stage::Print,
-        steps,
-        &[
-            &data_min, &data_max, channel_density.as_flattened(), base_density,
-            print_illuminant, print_sensitivity.as_flattened(), &[exposure_factor], &preflash,
-        ],
-        || {
-            let grid = build_lut_grid(steps, data_min, data_max);
-            let lut_image = backend.print_spectral(
-                &grid,
-                channel_density,
-                base_density,
-                print_illuminant,
-                print_sensitivity,
-                exposure_factor,
-                preflash,
-            );
-            // Convert Scalar storage to f64 — no-op cast in precision-f64 mode,
-            // a widening in f32 mode. The PCHIP slopes are computed in f64
-            // regardless to match Python's f64 LUT type.
-            let lut_f64: Vec<f64> = lut_image.data.iter().map(|&v| v as f64).collect();
-            prepare_pchip_3d(lut_f64, steps)
-        },
+    let grid = build_lut_grid(steps, data_min, data_max);
+    let lut_image = backend.print_spectral(
+        &grid,
+        channel_density,
+        base_density,
+        print_illuminant,
+        print_sensitivity,
+        exposure_factor,
+        preflash,
     );
+    // Convert Scalar storage to f64 — no-op cast in precision-f64 mode,
+    // a widening in f32 mode. The PCHIP slopes are computed in f64
+    // regardless to match Python's f64 LUT type.
+    let lut_f64: Vec<f64> = lut_image.data.iter().map(|&v| v as f64).collect();
+    let prepared = prepare_pchip_3d(lut_f64, steps);
     apply_pchip_lut(cmy_film, &prepared, data_min, data_max)
 }
 
@@ -172,26 +161,6 @@ pub fn expose_calibrated(
     preflash: [f64; 3],
     bw_print_correction: f64,
 ) -> ImageBuf {
-    expose_with_grids(
-        cmy_film, film, print, params, backend, print_illuminant, exposure_factor,
-        preflash, bw_print_correction,
-        Default::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expose_with_grids(
-    cmy_film: &ImageBuf,
-    film: &Profile,
-    print: &Profile,
-    params: &RuntimeParams,
-    backend: &dyn ComputeBackend,
-    print_illuminant: &[f64],
-    exposure_factor: f64,
-    preflash: [f64; 3],
-    bw_print_correction: f64,
-    frame: crate::cpu_lut_cache::Frame<'_>,
-) -> ImageBuf {
     // Python parity — `channel_density` and `base_density` are f64 in the profile JSON.
     let channel_density: Vec<[f64; 3]> = film
         .data
@@ -242,7 +211,6 @@ fn expose_with_grids(
             data_min,
             data_max,
             params.settings.lut_resolution as usize,
-            frame,
         )
     } else {
         backend.print_spectral(
@@ -457,27 +425,7 @@ pub fn process_with_calibration(
     preflash: [f64; 3],
     bw_print_correction: f64,
 ) -> ImageBuf {
-    process_with_grids(
-        cmy_film, film, print, params, backend, print_illuminant, exposure_factor,
-        preflash, bw_print_correction,
-        Default::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn process_with_grids(
-    cmy_film: &ImageBuf,
-    film: &Profile,
-    print: &Profile,
-    params: &RuntimeParams,
-    backend: &dyn ComputeBackend,
-    print_illuminant: &[f64],
-    exposure_factor: f64,
-    preflash: [f64; 3],
-    bw_print_correction: f64,
-    frame: crate::cpu_lut_cache::Frame<'_>,
-) -> ImageBuf {
-    let log_raw = expose_with_grids(
+    let log_raw = expose_calibrated(
         cmy_film,
         film,
         print,
@@ -487,7 +435,6 @@ pub(crate) fn process_with_grids(
         exposure_factor,
         preflash,
         bw_print_correction,
-        frame,
     );
     develop(&log_raw, print, params, backend)
 }
