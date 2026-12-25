@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="film_guide_expand">위로 밀어 모든 필름 보기</string>
+    <string name="film_guide_details">필름을 길게 눌러 상세 정보 보기</string>
+    <string name="film_guide_browse">카드를 좌우로 밀어 다른 필름 보기</string>
+    <string name="guide_skip">건너뛰기</string>
     <string name="film_picker_title">필름</string>
     <string name="film_picker_count">%1$d종</string>
     <string name="film_picker_expand">필름 펼치기</string>

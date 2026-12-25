@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="film_guide_expand">Swipe up to see all films</string>
+    <string name="film_guide_details">Touch and hold a film for details</string>
+    <string name="film_guide_browse">Swipe the card left or right to browse films</string>
+    <string name="guide_skip">Skip</string>
     <string name="film_picker_title">Film stocks</string>
     <string name="film_picker_count">%1$d</string>
     <string name="film_picker_expand">Expand film stocks</string>

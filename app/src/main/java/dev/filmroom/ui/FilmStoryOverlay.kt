@@ -75,6 +75,10 @@ internal class FilmStoryOverlay(
     private val bounds = Rect()
     private val sourcePos = IntArray(2)
     private val hostPos = IntArray(2)
+    val visibleCard: View get() = card
+    val canPage get() = pages.size > 1
+    var onOpened: (() -> Unit)? = null
+    var onPageChanged: (() -> Unit)? = null
     private var started = false
     private var closing = false
     private var released = false
@@ -82,11 +86,13 @@ internal class FilmStoryOverlay(
     private var anim: ValueAnimator? = null
     private val slide = PathInterpolator(.26f, .06f, .26f, 1f)
     private var offset = 0f
+    private var previewing = false
     private var paging = false
     private var closeAfterPage = false
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
     private var downY = 0f
+    private var downOffset = 0f
     private var fromCard = false
     private var dragging = false
 
@@ -182,7 +188,9 @@ internal class FilmStoryOverlay(
         front.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
         if (!started) {
             started = true
-            animateValue(0f, 1f, FilmStoryMotion.OPEN_MS, ::frame)
+            animateValue(0f, 1f, FilmStoryMotion.OPEN_MS, ::frame) {
+                if (onOpened != null) post { if (!closing && !released) onOpened?.invoke() }
+            }
         } else if (isApplying && !released) {
             // The editor is laid out before this sibling, including any restored strip scroll.
             if (!resolveLanding()) {
@@ -192,7 +200,7 @@ internal class FilmStoryOverlay(
             } else {
                 frame(progress)
             }
-        } else if (offset != 0f) {
+        } else if (previewing || offset != 0f) {
             positionCards(offset)
         } else if (progress < 1f) {
             frame(progress)
@@ -260,16 +268,36 @@ internal class FilmStoryOverlay(
         a.start()
     }
 
-    // Start both neighbours just outside the window, even with asymmetric insets.
-    private val travel get() = maxOf(bounds.right, width - bounds.left, 1).toFloat()
+    // Use the existing adjacent pages for the guide. Outside the guide both start off screen.
+    private val travel: Float get() {
+        val outside = maxOf(bounds.right, width - bounds.left, 1).toFloat()
+        // Avoid covering the side caption in landscape or showing an entire extra card on tablets.
+        return if (previewing) maxOf(bounds.width() + 14f * density, outside - 16f * density) else outside
+    }
+
+    /** Keep the preview under the finger until a real drag takes over. Null removes the guide. */
+    fun previewPaging(offsetPx: Float?) {
+        if (offsetPx == null) {
+            if (!previewing) return
+            previewing = false
+            dragging = false
+            fromCard = false
+            positionCards(if (paging && !released) offset else 0f)
+        } else if (canPage && !released && !closing && progress == 1f && anim == null && !paging && !dragging) {
+            previewing = true
+            positionCards(offsetPx / travel)
+        }
+    }
 
     private fun positionCards(fraction: Float) {
         offset = fraction
-        card.translationX = fraction * travel
-        for (step in -1..1 step 2) {
+        val distance = travel
+        for (step in -1..1) {
             val item = neighbor(step)
-            item.translationX = (fraction + step) * travel
-            item.visibility = if (fraction * step < 0f) VISIBLE else INVISIBLE
+            val page = fraction + step
+            item.translationX = page * distance
+            item.alpha = if (previewing) 1f - .32f * ((abs(page) - .25f) * 2f).coerceIn(0f, 1f) else 1f
+            item.visibility = if (previewing || step == 0 || fraction * step < 0f) VISIBLE else INVISIBLE
         }
     }
 
@@ -289,12 +317,14 @@ internal class FilmStoryOverlay(
                 card.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
                 accessibilityPaneTitle = pages[index].second.name
                 // Rotate the three views. The incoming card, including text layout, stays intact.
+                previewing = false
                 positionCards(0f)
                 old.resetStory()
                 bind(step)
                 // Keep the visible controls first in the view hierarchy for tag lookup and focus.
                 neighbor(-1).bringToFront()
                 neighbor(1).bringToFront()
+                onPageChanged?.invoke()
             }
             paging = false
             if (closeAfterPage) dismiss()
@@ -307,7 +337,9 @@ internal class FilmStoryOverlay(
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x
                 downY = e.y
-                fromCard = bounds.contains(e.x.toInt(), e.y.toInt())
+                downOffset = offset
+                fromCard = e.x >= card.x && e.x < card.x + card.width &&
+                    e.y >= card.y && e.y < card.y + card.height
                 dragging = false
             }
             MotionEvent.ACTION_POINTER_DOWN -> fromCard = false
@@ -324,7 +356,8 @@ internal class FilmStoryOverlay(
     }
 
     private fun followFinger(dx: Float) {
-        positionCards((dx / travel).coerceIn(-1f, 1f))
+        // Only the distance the user moved counts towards the page threshold.
+        positionCards((downOffset + dx / travel).coerceIn(-1f, 1f))
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -361,6 +394,7 @@ internal class FilmStoryOverlay(
         }
         // Resolve the final compact layout under full blur. In grid mode the picker
         // hands its real views back now, so it cannot start a second flight later.
+        previewPaging(null)
         closing = true
         applyingId = tile.stockId
         source.visibility = originalVisibility
@@ -446,6 +480,7 @@ internal class FilmStoryOverlay(
             }
             return
         }
+        previewPaging(null)
         closing = true
         if (!animated || progress <= 0f) {
             detach()
@@ -465,6 +500,7 @@ internal class FilmStoryOverlay(
         if (released) return
         released = true
         anim?.cancel()
+        previewPaging(null)
         blur.clear()
         front.setImageDrawable(null)
         landing?.visibility = VISIBLE

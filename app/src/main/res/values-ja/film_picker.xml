@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="film_guide_expand">上にスワイプして一覧を開く</string>
+    <string name="film_guide_details">フィルムを長押しして詳細を見る</string>
+    <string name="film_guide_browse">カードを左右にスワイプしてフィルムを切り替える</string>
+    <string name="guide_skip">スキップ</string>
     <string name="film_picker_title">フィルム</string>
     <string name="film_picker_count">%1$d 種類</string>
     <string name="film_picker_expand">フィルムを展開</string>

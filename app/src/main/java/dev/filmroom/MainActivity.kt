@@ -2,6 +2,9 @@ package dev.filmroom
 
 import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.FilmStockCard
+import dev.filmroom.ui.FilmGuidePresenter
+import dev.filmroom.ui.FilmPickerDragLayout
+import dev.filmroom.model.FilmGuide
 import dev.filmroom.ui.FilmStory
 import dev.filmroom.ui.FilmStoryOverlay
 import dev.filmroom.ui.StoryDeck
@@ -143,6 +146,7 @@ class MainActivity:ComponentActivity() {
     private var filmFilterBrand:String?=null
     private var filmFilterScrollX=0
     private lateinit var editorHost:FrameLayout
+    private lateinit var filmGuide: FilmGuidePresenter
     private var filmPicker:dev.filmroom.ui.FilmPickerOverlay?=null
     private var filmStory: FilmStoryOverlay? = null
     private var storyRequest: Job? = null
@@ -247,6 +251,7 @@ class MainActivity:ComponentActivity() {
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (filmGuide.skip()) return
                 filmStory?.let { it.dismiss(); return }
                 if (storyRequest?.isActive == true) { storyRequest?.cancel(); return }
                 filmPicker?.let { it.dismiss(); return }
@@ -295,6 +300,7 @@ class MainActivity:ComponentActivity() {
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
     override fun onPause(){if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
     override fun onDestroy(){
+        if (::filmGuide.isInitialized) filmGuide.hide()
         clearFilmStory()
         independentBorderPanel.dismiss();val picker=filmPicker;filmPicker=null;picker?.dismiss(false);stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
     override fun onStop(){
@@ -354,6 +360,7 @@ class MainActivity:ComponentActivity() {
         root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(FilmroomPalette.background)}
         dev.filmroom.ui.EditorSystemBars.attach(this,root)
         editorHost=FrameLayout(this).apply{addView(root,FrameLayout.LayoutParams(-1,-1))}
+        filmGuide = FilmGuidePresenter(editorHost, root, model.filmGuide)
         setContentView(editorHost)
         // Keep seven semantic touch targets; use compact visual glyphs and spend spare
         // space at group boundaries, rather than squeezing seven painted tiles together.
@@ -514,7 +521,7 @@ class MainActivity:ComponentActivity() {
         frame.avoidControls(photo,infoButton,recipeButton,homeMotionButton,compare)
         val toolColumn=object : LinearLayout(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                if (wideLayout || selected != "independentBorder" || MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.AT_MOST) {
+                if (wideLayout || !inlineScrollableTools || MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.AT_MOST) {
                     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                     return
                 }
@@ -896,6 +903,7 @@ class MainActivity:ComponentActivity() {
         val toolValues=builtParameters?.let{it.copy(composition=s.parameters.composition,crop=it.crop.copy(transform=s.parameters.crop.transform))}
         if(!dragging && filmPicker==null && (photoChanged || toolValues!=s.parameters || builtCompositionEditing!=s.compositionEditing ||
             (s.compositionEditing && builtCompositionAspect!=s.parameters.composition.targetAspect) || tools.tag!=s.editable || builtRawSource!=rawSource)){buildTools()}
+        else syncFilmGuide()
         val straighten=if(s.parameters.filmBorder)s.parameters.composition.straightenDegrees else s.parameters.crop.transform.straightenDegrees
         straightenDial?.angle=straighten
         straightenReset?.let{enabled(it,s.editable && s.compositionEditing && straighten!=0.0)}
@@ -1127,11 +1135,21 @@ class MainActivity:ComponentActivity() {
         "profileCorrections"->p.copy(profileCorrections=value.toBoolean())
         else->p
     }
+    // Either the first render or a return to the film tab can make the strip available.
+    private fun syncFilmGuide() {
+        if (filmPicker != null || filmStory != null) return
+        val source = if (model.filmGuide.step == FilmGuide.Step.EXPAND && canOpenFilmPicker() &&
+            model.state.value.rendered != null) {
+            tools.findViewWithTag<FilmPickerDragLayout>("film-selector")?.compactSource
+        } else null
+        filmGuide.editorReady(source)
+    }
+
     private fun buildTools(){
         // A confirmed story needs this layout's actual selected button as its destination.
         if (filmStory?.isApplying != true) clearFilmStory()
         if(!::tools.isInitialized)return
-        if(landscapeEditor){buildLandscapeTools();return}
+        if(landscapeEditor){buildLandscapeTools();syncFilmGuide();return}
         visibleStrips.forEach{rememberStrip(it);it.view.setOnScrollChangeListener(null)};visibleStrips.clear()
         val s=model.state.value
         // VM restoration/external entry must have the same single selected tool as a tap.
@@ -1162,7 +1180,7 @@ class MainActivity:ComponentActivity() {
         if(s.compositionEditing){buildCompositionTools(p,s.editable);return}
         val control=choices.first{it.id==selected}
         renderControl(control,p,s,tools)
-        } finally { mountTools() }
+        } finally { mountTools(); syncFilmGuide() }
     }
     private fun forgetSectionStrips(parent:View){
         fun contains(view:View):Boolean {var node:View?=view;while(node!=null){if(node===parent)return true;node=node.parent as? View};return false}
@@ -1442,17 +1460,20 @@ class MainActivity:ComponentActivity() {
         }
     }
 
+    private val inlineScrollableTools get() = selected == "independentBorder" ||
+        (selected == "filmStock" && model.filmGuide.step != null && resources.configuration.fontScale > 1.35f)
+
     private fun mountTools(){
         if(landscapeEditor)return
         if(expandedTools?.isShowing==true){
             // The preceding tool's large-text dialog must not capture this inline panel.
-            if(selected=="independentBorder"){expandedTools?.dismiss();return}
+            if(inlineScrollableTools){expandedTools?.dismiss();return}
             if(expandedToolId!=selected)(tools.parent as? ScrollView)?.scrollTo(0,0)
             expandedToolId=selected
             return
         }
         (tools.parent as? ViewGroup)?.removeView(tools);toolHost.removeAllViews()
-        val largeText=resources.configuration.fontScale>1.35f && selected!="independentBorder" && !model.state.value.compositionEditing
+        val largeText=resources.configuration.fontScale>1.35f && !inlineScrollableTools && !model.state.value.compositionEditing
         if(largeText){
             val label=if(model.state.value.compositionEditing)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08) else (controls()+extraControls()).firstOrNull{it.id==selected}?.label ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9634fb0832be)
             toolHost.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_06ea736a7066, label),R.drawable.ic_adjust){
@@ -1463,9 +1484,9 @@ class MainActivity:ComponentActivity() {
                     setOnDismissListener{scroll.removeView(tools);expandedTools=null;mountTools()};showReadable()
                 }
             },FrameLayout.LayoutParams(-1,-2))
-        } else if (selected == "independentBorder") {
+        } else if (inlineScrollableTools) {
             toolHost.addView(ScrollView(this).apply {
-                tag = "border-tools-scroll"
+                tag = if (selected == "filmStock") "film-tools-scroll" else "border-tools-scroll"
                 addView(tools, FrameLayout.LayoutParams(-1, -2))
             }, FrameLayout.LayoutParams(-1, -2))
         } else toolHost.addView(tools,FrameLayout.LayoutParams(-1,-2))
@@ -1609,6 +1630,7 @@ class MainActivity:ComponentActivity() {
             dismissed={
                 if(filmPicker===picker){
                     filmPicker=null
+                    if (model.filmGuide.step == FilmGuide.Step.DETAILS) filmGuide.skip()
                     if(!isDestroyed && !isFinishing){
                         if(picker.needsToolsRefresh || builtParameters!=model.state.value.parameters){
                             // The rebuilt controls must use the closing animation's destination on their first layout.
@@ -1623,6 +1645,11 @@ class MainActivity:ComponentActivity() {
                 }
             }
         )
+        if (model.filmGuide.step != null) {
+            picker.onExpanded = {
+                if (filmPicker === picker) filmGuide.expanded(picker)
+            }
+        }
         filmPicker=picker
         editorHost.addView(picker,FrameLayout.LayoutParams(-1,-1))
         return picker
@@ -1673,7 +1700,15 @@ class MainActivity:ComponentActivity() {
                     val params = model.state.value.parameters
                     (if (print) params.paperStock else params.filmStock) == pick.stockId
                 }
-            }) { filmStory = null }
+            }) {
+                filmStory = null
+                if (!print && !isChangingConfigurations) filmGuide.dismiss()
+            }
+            if (!print && picker != null && model.filmGuide.step != null) {
+                filmGuide.hide()
+                overlay.onOpened = { if (filmStory === overlay) filmGuide.storyReady(overlay, card.stockId) }
+                overlay.onPageChanged = filmGuide::pageChanged
+            }
             filmStory = overlay
             editorHost.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         }

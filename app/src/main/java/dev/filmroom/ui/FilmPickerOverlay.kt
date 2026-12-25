@@ -29,6 +29,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.doOnPreDraw
 import dev.filmroom.R
 import kotlin.math.roundToInt
 
@@ -690,13 +691,34 @@ internal class FilmPickerOverlay(
         mount();animator?.cancel()
         render(FilmPickerMotion.dragProgress(distance,travel))
     }
-    fun completeDrag(open:Boolean){if(open&&fraction>=.17f)expand()else dismiss()}
+    fun completeDrag(open:Boolean){
+        // A swipe within the compact strip should be enough even on a tall display.
+        val threshold = minOf(.17f, dp(64) / travel)
+        if(open && fraction >= threshold) expand() else dismiss()
+    }
+    var onExpanded: (() -> Unit)? = null
+
+    /** The first visible row may be offset by restored scroll, a group heading or "None". */
+    fun firstVisibleRow(): List<FilmStockCard> {
+        val row = ArrayList<FilmStockCard>(3)
+        for (i in 0 until deck.childCount) {
+            val tile = deck.getChildAt(i) as? FilmStockCard ?: continue
+            if (tile.stockId == "none" || tile.top < grid.scrollY || tile.top >= grid.scrollY + grid.height) continue
+            if (row.isNotEmpty() && tile.top != row.first().top) break
+            row += tile
+        }
+        return row
+    }
+
     fun expand(){
         if(committed||closing)return
         committed=true;render(fraction)
         between(1f,280){
             if(!isInTouchMode)compact.toggle.requestFocus()
             compact.toggle.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            if (onExpanded != null) {
+                doOnPreDraw { if (isExpanded && !closed) onExpanded?.invoke() }
+            }
         }
     }
     private fun showPull(distance:Float){
