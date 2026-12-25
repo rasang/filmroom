@@ -231,6 +231,78 @@ fn fir_blur_radius(sigma: f32) -> u32 {
     ((3.0_f32 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS)
 }
 
+/// DIR and the optional negative thumbnail consume the whole input tile.
+/// The remaining local blur is the grain FIR. Keep its complete support and
+/// the same two-pixel rounding margin as the tile planner.
+#[derive(Clone, Copy, Debug)]
+struct FinishRegion {
+    window: [u32; 4],
+    core: [u32; 4],
+}
+
+impl FinishRegion {
+    fn plan(p: &crate::FilmChainParams<'_>, core: [u32; 4]) -> Option<Self> {
+        if !p.stage_batched || !p.defer_gamut_to_cpu || p.image.f32_data().is_none()
+            || !matches!(p.start_at, crate::ChainStart::Rgb | crate::ChainStart::FilmLog)
+            || p.stop_after != crate::ChainStop::Full || p.neutral_media.is_some()
+            || p.enlarger_diffusion.is_some() || p.enlarger_scattered.is_some()
+            || p.glare.is_some() || p.scanner_lens_blur_px.is_some() || p.unsharp.is_some()
+        {
+            return None;
+        }
+        let pad = match p.grain.as_ref() {
+            Some(g) if g.microstructure.is_some() || !g.grain_blur.is_finite() => return None,
+            Some(g) if g.grain_blur > 0.0 => fir_blur_radius(g.grain_blur.max(0.01)) + 2,
+            _ => 0,
+        };
+        let [x, y, w, h] = core;
+        let (width, height) = (p.image.width(), p.image.height());
+        let (right, bottom) = (x.checked_add(w)?, y.checked_add(h)?);
+        if w == 0 || h == 0 || right > width || bottom > height {
+            return None;
+        }
+        let (ox, oy) = (x.saturating_sub(pad), y.saturating_sub(pad));
+        let cw = right.saturating_add(pad).min(width) - ox;
+        let ch = bottom.saturating_add(pad).min(height) - oy;
+        // Skip the gather and ping-pong copy for modest overlaps.
+        let expanded = u64::from(width) * u64::from(height);
+        let packed = u64::from(cw) * u64::from(ch);
+        if expanded - packed < expanded.div_ceil(4) {
+            return None;
+        }
+        Some(Self { window: [ox, oy, cw, ch], core: [x - ox, y - oy, w, h] })
+    }
+
+    fn trim(self, rgb: &mut Vec<f32>) -> (u32, u32) {
+        let [x, y, w, h] = self.core;
+        let stride = self.window[2] as usize * 3;
+        let row_len = w as usize * 3;
+        for row in 0..h as usize {
+            let from = (row + y as usize) * stride + x as usize * 3;
+            rgb.copy_within(from..from + row_len, row * row_len);
+        }
+        rgb.truncate(h as usize * row_len);
+        (w, h)
+    }
+}
+
+// A word copy preserves the corrected-density bits, including signed zero.
+// Parameters: first pixel, source stride, destination stride, pixel count.
+const PACK_DENSITY: &str = r#"
+    @group(0) @binding(0) var<uniform> par: vec4<u32>;
+    @group(0) @binding(1) var<storage, read> src: array<u32>;
+    @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+    @compute @workgroup_size(256)
+    fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+        let i = id.x;
+        if (i >= par.w) { return; }
+        let j = par.x + (i / par.z) * par.y + i % par.z;
+        dst[i * 3u] = src[j * 3u];
+        dst[i * 3u + 1u] = src[j * 3u + 1u];
+        dst[i * 3u + 2u] = src[j * 3u + 2u];
+    }
+"#;
+
 #[cfg(all(feature = "wgpu-backend", feature = "precision-f64"))]
 #[inline]
 fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> std::borrow::Cow<'static, [f32]> {
@@ -1329,13 +1401,14 @@ impl WgpuBackend {
     fn run_film_chain_capture_controlled(&self, p: &crate::FilmChainParams<'_>,
         capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
-        self.run_film_chain_capture_controlled_impl::<false>(p, capture, checkpoint)
+        self.run_film_chain_capture_controlled_impl::<false>(p, None, capture, checkpoint)
     }
 
     // The true specialization is a private test oracle for the old empty-fence
     // schedule. Production always skips it; shader work and arithmetic are identical.
     fn run_film_chain_capture_controlled_impl<const RETAIN_EMPTY_GLARE_FENCE: bool>(
         &self, p: &crate::FilmChainParams<'_>,
+        compact: Option<FinishRegion>,
         mut capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
         if let Some(capture) = capture.as_deref_mut() { capture.result = None; }
@@ -1498,6 +1571,9 @@ impl WgpuBackend {
         let past_print = stop == crate::ChainStop::Full;
         let neutral_grain_reference = p.neutral_media.as_ref().and_then(|m| m.grain_reference);
         if runs_finish && neutral_grain_reference.is_some() && p.grain.is_none() { return None; }
+
+        let [ox, oy, cw, ch] = compact.map_or([0, 0, image.width, image.height], |r| r.window);
+        let final_bytes = cw as usize * ch as usize * 12;
 
         // Ping-pong image buffers (each holds H*W*3 f32 values).
         let make_img_buf = |label: &str| {
@@ -1713,8 +1789,8 @@ impl WgpuBackend {
             print_normalization_factor as f32
         };
         let print_params = PrintParams {
-            width: image.width,
-            height: image.height,
+            width: cw,
+            height: ch,
             n_wavelengths: film_channel_density.len() as u32,
             normalization_factor: print_norm_for_shader,
             preflash: [preflash[0] as f32, preflash[1] as f32, preflash[2] as f32],
@@ -1723,8 +1799,8 @@ impl WgpuBackend {
             paper_gain: p.neutral_media.as_ref().map_or([1.,1.,1.,0.],|m|[m.paper_gain[0] as f32,m.paper_gain[1] as f32,m.paper_gain[2] as f32,0.]),
         };
         let print_density_params = DensityParams {
-            width: image.width,
-            height: image.height,
+            width: cw,
+            height: ch,
             k: print_log_exposure.len() as u32,
             uniform_grid: if is_uniform(print_log_exposure) { 1 } else { 0 },
             gamma_inv: [(1.0 / print_gamma) as f32; 3],
@@ -1764,8 +1840,8 @@ impl WgpuBackend {
             None => [1.0, 0.0, 0.0, skip_clamp],
         };
         let scan_params = ScanParams {
-            width: image.width,
-            height: image.height,
+            width: cw,
+            height: ch,
             n_wavelengths: scan_cd_src.len() as u32,
             normalization: scan_normalization as f32,
             col0: [s[0][0] as f32, s[1][0] as f32, s[2][0] as f32, 0.0],
@@ -1968,7 +2044,7 @@ impl WgpuBackend {
         let make_phase_readback = || (!mappable).then(|| {
             self.device.census_create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
-                size: img_bytes as u64 + capture_bytes,
+                size: final_bytes as u64 + capture_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -2135,8 +2211,7 @@ impl WgpuBackend {
                 build_grain_state(
                     &self.device,
                     gp,
-                    image.width,
-                    image.height,
+                    [ox, oy, cw, ch],
                     &buf_a,
                     &buf_b,
                     self,
@@ -2395,6 +2470,32 @@ impl WgpuBackend {
             drop(dir_state.take());
         }
         }
+        if compact.is_some() {
+            // The tap has finished reading the full tile. Reuse the idle
+            // ping-pong buffer, then restore the usual grain input in A.
+            // These commands share the next submission and need no CPU fence.
+            let packed = self.cached_pipeline(PACK_DENSITY, &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ]);
+            let region = [oy * image.width + ox, image.width, cw, cw * ch];
+            let param = mk_uniform("pack_density_region", bytemuck::bytes_of(&region));
+            let bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label: Some("pack_density"),
+                layout: &packed.layout,
+                entries: &[
+                    AuditBindGroupEntry { binding: 0, resource: param.as_entire_binding() },
+                    AuditBindGroupEntry { binding: 1, resource: buf_a.as_entire_binding() },
+                    AuditBindGroupEntry { binding: 2, resource: buf_b.as_entire_binding() },
+                ],
+            });
+            dispatch(&mut encoder, &packed.pipeline, &bg, cw * ch);
+            encoder.copy_buffer_to_buffer(&buf_b, 0, &buf_a, 0, final_bytes as u64);
+        }
+        let image = ChainDims { width: cw, height: ch };
+        let n_pixels = cw * ch;
+        let img_bytes = final_bytes;
         // Corrected-density input already resides in buf_a. No density or DIR
         // operation is repeated, and grain keeps the original f32 boundary.
         if runs_finish {
@@ -2684,7 +2785,7 @@ impl WgpuBackend {
         // Final full image sync after any completed intermediate fences. Map buf_b directly on the zero-copy
         // path, or the staging buffer otherwise.
         let map_target = readback.as_ref().unwrap_or(&buf_b);
-        let slice = map_target.slice(..);
+        let slice = map_target.slice(..(img_bytes as u64 + capture_bytes));
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -2697,7 +2798,7 @@ impl WgpuBackend {
             completed_batches: completed_batches + 1, batch_elapsed_ms: attempt.start.elapsed().as_secs_f64() * 1000.0,
             chain_gpu_wait_ms: gpu_wait_ms as f64 })));
         let data = slice.get_mapped_range();
-        let out_f32: Vec<f32> = bytemuck::cast_slice(&data[..img_bytes]).to_vec();
+        let mut out_f32: Vec<f32> = bytemuck::cast_slice(&data[..img_bytes]).to_vec();
         if let (Some(request), Some(_tap)) = (capture.as_deref_mut(), density_capture.as_ref()) {
             request.result = decode_density_samples(&request.samples, &data[img_bytes..]);
             // RESOURCE_AUDIT_BEGIN
@@ -2742,7 +2843,13 @@ impl WgpuBackend {
         drop(dir_state);
         drop(post_scan_state);
 
-        let out = ImageBuf::from_data(image.width, image.height, f32_to_scalars(out_f32));
+        let (out_width, out_height) = if let Some(region) = compact {
+            if !out_f32.iter().all(|v| v.is_finite()) { return None; }
+            region.trim(&mut out_f32)
+        } else {
+            (image.width, image.height)
+        };
+        let out = ImageBuf::from_data(out_width, out_height, f32_to_scalars(out_f32));
         // RESOURCE_AUDIT_BEGIN
         #[cfg(feature = "resource-audit")]
         {
@@ -3379,6 +3486,20 @@ impl ComputeBackend for WgpuBackend {
         capture.result = None;
         if !self.is_healthy() { return None; }
         self.run_film_chain_capture_controlled(params, Some(capture), checkpoint)
+    }
+
+    fn try_run_export_tile_controlled(
+        &self,
+        params: &crate::FilmChainParams<'_>,
+        core: [u32; 4],
+        mut capture: Option<&mut crate::FilmDensityCapture>,
+        checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ImageBuf> {
+        if let Some(tap) = capture.as_deref_mut() { tap.result = None; }
+        if !self.is_healthy() { return None; }
+        self.run_film_chain_capture_controlled_impl::<false>(
+            params, FinishRegion::plan(params, core), capture, checkpoint,
+        )
     }
 
     fn resident_chain_applies_post_scan(&self) -> bool {
@@ -6603,12 +6724,15 @@ struct GrainState {
 fn build_grain_state(
     device: &wgpu::Device,
     gp: &crate::GrainGpuParams,
-    width: u32,
-    height: u32,
+    region: [u32; 4],
     buf_a: &AuditBuffer,
     buf_b: &AuditBuffer,
     backend: &WgpuBackend,
 ) -> GrainState {
+    let [ox, oy, width, height] = region;
+    // Global coordinates keep both grain models stable across tile boundaries.
+    // The caller validated even the last pixel of the original tile fits u32.
+    let pixel_offset = gp.pixel_offset + oy * gp.full_width + ox;
     let n_pixels = (width as usize) * (height as usize);
 
     // Grain pass: exact CPU sublayer model when `gp.sublayers` is set,
@@ -6660,7 +6784,7 @@ fn build_grain_state(
                 gp.grain_uniformity[2],
                 0.0,
             ],
-            pixel_offset: gp.pixel_offset,
+            pixel_offset,
             tile_width: width,
             full_width: gp.full_width,
             _pad3: 0,
@@ -6764,7 +6888,7 @@ fn build_grain_state(
                 gp.grain_uniformity[2],
                 0.0,
             ],
-            pixel_offset: gp.pixel_offset,
+            pixel_offset,
             tile_width: width,
             full_width: gp.full_width,
             _pad: 0,
@@ -6914,7 +7038,7 @@ fn build_grain_state(
             mu: -0.5 * sigma_log * sigma_log, sigma: sigma_log,
             blur_px: if spread > 0.4 { spread } else { 0.0 },
             base_seed: gp.base_seed.wrapping_add(0x51f15e),
-            rgb_offset: gp.density_min, pixel_offset: gp.pixel_offset, full_width: gp.full_width,
+            rgb_offset: gp.density_min, pixel_offset, full_width: gp.full_width,
         };
         // Density is buf_a; buf_b is free scratch at this stage.
         build_noise_state(device, &noise, width, height, buf_b, buf_a, backend, true, gp.monochrome)
@@ -7057,6 +7181,83 @@ mod resident_dispatch_tests {
         }
     }
 
+    #[test]
+    fn export_finish_region_accounts_for_grain_support_and_falls_back() {
+        let input = vec![0.25; 80 * 60 * 3];
+        let mut p = glare_fence_fixture(&input, 80, 60);
+        let core = [11, 15, 29, 21];
+        // sigma 0.65 has a two-pixel FIR radius plus the two-pixel guard.
+        let plan = FinishRegion::plan(&p, core).unwrap();
+        assert_eq!(plan.window, [7, 11, 37, 29]);
+        assert_eq!(plan.core, [4, 4, 29, 21]);
+        let edge = FinishRegion::plan(&p, [0, 52, 9, 8]).unwrap();
+        assert_eq!(edge.window, [0, 48, 13, 12]);
+        assert!(FinishRegion::plan(&p, [1, 1, 78, 58]).is_none());
+        assert!(FinishRegion::plan(&p, [u32::MAX, 0, 9, 8]).is_none());
+        p.grain.as_mut().unwrap().grain_blur = 2.5;
+        assert_eq!(FinishRegion::plan(&p, core).unwrap().window, [1, 5, 49, 41]);
+        p.grain.as_mut().unwrap().microstructure = Some([0.1, 1.0]);
+        assert!(FinishRegion::plan(&p, core).is_none());
+        p.grain = None;
+        assert_eq!(FinishRegion::plan(&p, core).unwrap().window, core);
+        p.scanner_lens_blur_px = Some(1.0);
+        assert!(FinishRegion::plan(&p, core).is_none());
+        p.scanner_lens_blur_px = None;
+        p.defer_gamut_to_cpu = false;
+        assert!(FinishRegion::plan(&p, core).is_none());
+        p.defer_gamut_to_cpu = true;
+        p.stop_after = crate::ChainStop::FilmLog;
+        assert!(FinishRegion::plan(&p, core).is_none());
+    }
+
+    #[test]
+    fn export_finish_region_keeps_grain_coordinates_and_full_density_tap() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let (w, h) = (47, 37);
+        let input: Vec<_> = (0..w*h*3).map(|i| 0.01 + (i % 97) as f32 / 113.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        let grain = p.grain.as_mut().unwrap();
+        grain.pixel_offset = 23 * 99 + 19;
+        grain.full_width = 99;
+        let mut tap = crate::FilmDensityCapture {
+            samples: vec![
+                crate::FilmDensitySample { index: 0, x: 0, y: 0 },
+                crate::FilmDensitySample { index: 1, x: 17, y: 12 },
+                crate::FilmDensitySample { index: 2, x: w - 1, y: h - 1 },
+            ],
+            result: None,
+        };
+        for start in [crate::ChainStart::Rgb, crate::ChainStart::FilmLog] {
+            p.start_at = start;
+            let before = gpu.thread_submits();
+            let full = gpu.run_film_chain_capture_controlled(&p, Some(&mut tap), &mut || true).unwrap();
+            let batches = gpu.thread_submits() - before;
+            let expected = tap.result.take().unwrap();
+            for core in [[9, 8, 17, 13], [0, 0, 17, 13], [40, 31, 7, 6]] {
+                let [x, y, width, height] = core;
+                let before = gpu.thread_submits();
+                let packed = gpu.try_run_export_tile_controlled(
+                    &p, core, Some(&mut tap), &mut || true,
+                ).unwrap();
+                assert_eq!(gpu.thread_submits() - before, batches);
+                assert_eq!(tap.result.as_ref(), Some(&expected));
+                assert_eq!((packed.width, packed.height), (width, height));
+                for row in 0..height {
+                    for col in 0..width {
+                        assert_eq!(packed.get(col, row), full.get(x + col, y + row));
+                    }
+                }
+            }
+            assert!(gpu.try_run_export_tile_controlled(
+                &p, [9, 8, 17, 13], Some(&mut tap), &mut || false,
+            ).is_none());
+            assert!(tap.result.is_none());
+        }
+    }
+
     #[cfg(not(feature = "resource-audit"))]
     #[test]
     fn optical_grids_reuse_invalidate_and_cancel_without_stale_pixels() {
@@ -7139,7 +7340,7 @@ mod resident_dispatch_tests {
         // Explicit stage batching on a tiny fixture tests the actual schedule cheaply.
         let mut p=glare_fence_fixture(&input,w,h);
         let before=gpu.thread_submits();let mut old_checkpoints=0;
-        let expected=gpu.run_film_chain_capture_controlled_impl::<true>(&p,None,&mut || {
+        let expected=gpu.run_film_chain_capture_controlled_impl::<true>(&p,None,None,&mut || {
             assert!(gpu.execution.try_lock().is_ok(),"checkpoint must be outside device lock");
             old_checkpoints+=1;true
         }).unwrap();
@@ -7176,7 +7377,7 @@ mod resident_dispatch_tests {
         p.glare=Some(crate::GlareGpuParams{mu:-3.,sigma:0.2,blur_px:0.6,base_seed:19,
             rgb_offset:[0.02,0.03,0.01],pixel_offset:0,full_width:w});
         let before=gpu.thread_submits();
-        let expected_glare=gpu.run_film_chain_capture_controlled_impl::<true>(&p,None,&mut ||true).unwrap();
+        let expected_glare=gpu.run_film_chain_capture_controlled_impl::<true>(&p,None,None,&mut ||true).unwrap();
         assert_eq!(gpu.thread_submits()-before,21);
         let before=gpu.thread_submits();
         assert_eq!(gpu.run_film_chain_capture_controlled(&p,None,&mut ||true).unwrap().data,expected_glare.data);

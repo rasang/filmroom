@@ -40,6 +40,8 @@ mod test_baseline_streamed16;
 #[cfg(feature="adreno-gpu")]
 mod gpu_export;
 #[cfg(feature="adreno-gpu")]
+mod gpu_edge;
+#[cfg(feature="adreno-gpu")]
 mod export_reuse;
 #[cfg(feature="adreno-gpu")]
 mod film_log_reuse;

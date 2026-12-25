@@ -195,6 +195,22 @@ pub trait ComputeBackend: Send + Sync {
         self.try_run_film_chain_controlled(params, checkpoint)
     }
 
+    /// A tiled export may discard its halo once every spatial stage consuming
+    /// it has finished. Return either the full image or exactly the requested
+    /// [x, y, width, height] core. Density samples always use the full tile.
+    fn try_run_export_tile_controlled(
+        &self,
+        params: &FilmChainParams<'_>,
+        _core: [u32; 4],
+        capture: Option<&mut FilmDensityCapture>,
+        checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ImageBuf> {
+        match capture {
+            Some(tap) => self.try_run_film_chain_capture_controlled(params, tap, checkpoint),
+            None => self.try_run_film_chain_controlled(params, checkpoint),
+        }
+    }
+
     /// True when `try_run_film_chain` returns the same post-scan output that
     /// `Pipeline::apply_post_scan` would produce (final clamp and optional
     /// sRGB encoding). Backends default to returning linear RGB and letting

@@ -1239,6 +1239,13 @@ impl Pipeline {
             self.print_exposure_factor,
         );
         if !checkpoint() { return None; }
+        let scan_blur = self.params.scanner.lens_blur;
+        let [radius, amount] = self.params.scanner.unsharp_mask;
+        let sharpen = radius > 0.0 && amount > 0.0;
+        let spatial_scan = scan_blur > 0.0 || sharpen;
+        // CPU scanner optics still consume the surrounding pixels after gamut.
+        // Only offer the core to a backend when all remaining work is pointwise.
+        let export_core = core.filter(|_| !spatial_scan && !self.params.gpu_render_mode.is_reference());
         // Unclamped linear RGB — gamut + encode deferred to the CPU below.
         let mut rgb = self.try_gpu_resident_range_controlled(
             input,
@@ -1249,21 +1256,19 @@ impl Pipeline {
             spektrafilm_gpu::ChainStop::Full,
             chain_start,
             diffusion_fields,
+            export_core,
             capture,
             checkpoint,
         )?;
         // The resident mutex is released before any callback can yield.
         if !checkpoint() { return None; }
-        if rgb.width != input.width() || rgb.height != input.height()
-            || rgb.data.len() != (input.width() as usize).checked_mul(input.height() as usize)?.checked_mul(3)?
+        let expanded = rgb.width == input.width() && rgb.height == input.height();
+        if !expanded && !export_core.is_some_and(|c| (c.width, c.height) == (rgb.width, rgb.height)) {
+            return None;
+        }
+        if rgb.data.len() != (rgb.width as usize).checked_mul(rgb.height as usize)?.checked_mul(3)?
             || rgb.data.iter().any(|v| !v.is_finite()) { return None; }
-        let scan_blur = self.params.scanner.lens_blur;
-        let [radius, amount] = self.params.scanner.unsharp_mask;
-        let sharpen = radius > 0.0 && amount > 0.0;
-        let spatial_scan = scan_blur > 0.0 || sharpen;
-        // Pointwise color processing only needs the core. Keep the halo through
-        // scanner optics when they consume neighbors after gamut compression.
-        if let Some(core) = core.filter(|_| !spatial_scan) {
+        if let Some(core) = core.filter(|_| !spatial_scan && expanded) {
             core.retain(&mut rgb)?;
         }
         // Exact f64 output gamut compression (mirrors the CPU scanning stage).
@@ -1846,7 +1851,7 @@ impl Pipeline {
         };
         let out = self.try_gpu_resident_range_controlled(
             spektrafilm_gpu::ChainImage::F32(data, width, height), backend, &color_ref,
-            false, None, stop, start, None, None, &mut checkpoint)?;
+            false, None, stop, start, None, None, None, &mut checkpoint)?;
         if !checkpoint() || out.width != width || out.height != height
             || out.data.len() != data.len() || out.data.iter().any(|v| !v.is_finite()) { return None; }
         let out = if finish && !backend.resident_chain_applies_post_scan() { self.apply_post_scan(out) } else { out };
@@ -1869,7 +1874,7 @@ impl Pipeline {
         let out = self.try_gpu_resident_range_controlled(
             spektrafilm_gpu::ChainImage::F64(image), backend, &color_ref, false, None,
             spektrafilm_gpu::ChainStop::FilmLog, spektrafilm_gpu::ChainStart::Rgb,
-            None, None, &mut checkpoint)?;
+            None, None, None, &mut checkpoint)?;
         if !checkpoint() || out.width != image.width || out.height != image.height
             || out.data.len() != image.data.len() || out.data.iter().any(|v| !v.is_finite()) { return None; }
         Some(out)
@@ -1891,7 +1896,7 @@ impl Pipeline {
         let out = self.try_gpu_resident_range_controlled(
             spektrafilm_gpu::ChainImage::F32(data, width, height), backend, &color_ref, false, None,
             spektrafilm_gpu::ChainStop::Full, spektrafilm_gpu::ChainStart::FilmLog,
-            None, None, &mut checkpoint)?;
+            None, None, None, &mut checkpoint)?;
         if !checkpoint() || out.width != width || out.height != height
             || out.data.len() != data.len() || out.data.iter().any(|v| !v.is_finite()) { return None; }
         let out = if backend.resident_chain_applies_post_scan() { out } else { self.apply_post_scan(out) };
@@ -1996,7 +2001,7 @@ impl Pipeline {
         let color_ref = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
             &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
         let out = pipe.try_gpu_resident_range_controlled(image, backend, &color_ref, true,
-            band, stop, start, fields, capture, checkpoint)?;
+            band, stop, start, fields, None, capture, checkpoint)?;
         if !checkpoint() || out.width != width || out.height != height
             || out.data.len() != data.len() || out.data.iter().any(|v| !v.is_finite()) { return None; }
         Some(out)
@@ -2023,7 +2028,7 @@ impl Pipeline {
         let out=pipe.try_gpu_resident_range_controlled(spektrafilm_gpu::ChainImage::F32(data,width,height),
             backend,&color_ref,true,Some(BandContext{full_width:tile.full_width,
                 pixel_offset:tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?,ae_ev:None}),
-            stop,start,fields,None,&mut checkpoint)?;
+            stop,start,fields,None,None,&mut checkpoint)?;
         if !checkpoint()||out.width!=width||out.height!=height||out.data.len()!=data.len()
             ||out.data.iter().any(|v|!v.is_finite()){return None;}
         Some(out)
@@ -2440,7 +2445,7 @@ impl Pipeline {
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
         self.try_gpu_resident_range_controlled(image, backend, color_ref, defer_gamut_to_cpu,
-            band, chain_stop, spektrafilm_gpu::ChainStart::Rgb, diffusion_fields, None, checkpoint)
+            band, chain_stop, spektrafilm_gpu::ChainStart::Rgb, diffusion_fields, None, None, checkpoint)
     }
 
     fn try_gpu_resident_range_controlled(
@@ -2453,6 +2458,7 @@ impl Pipeline {
         chain_stop: spektrafilm_gpu::ChainStop,
         chain_start: spektrafilm_gpu::ChainStart,
         diffusion_fields: Option<&DiffusionScatteredFields>,
+        export_core: Option<TileCore>,
         capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
@@ -3184,6 +3190,11 @@ impl Pipeline {
             params.glare = None;
             params.enlarger_diffusion = None;
             params.enlarger_scattered = None;
+        }
+        if let Some(c) = export_core {
+            return backend.try_run_export_tile_controlled(
+                &params, [c.x, c.y, c.width, c.height], capture, checkpoint,
+            );
         }
         if let Some(capture) = capture {
             backend.try_run_film_chain_capture_controlled(&params, capture, checkpoint)

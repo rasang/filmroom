@@ -38,7 +38,7 @@ fn retire(state:&mut State)->io::Result<()> {
     Ok(())
 }
 #[cfg(unix)]
-fn free_bytes(root:&Path)->Option<u64> {
+pub(crate) fn free_bytes(root:&Path)->Option<u64> {
     let path=std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
     let mut result=std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // Correct platform layout comes from the already-vendored libc crate.
@@ -46,7 +46,7 @@ fn free_bytes(root:&Path)->Option<u64> {
     let result=unsafe{result.assume_init()};
     (result.f_bavail as u64).checked_mul(result.f_frsize as u64)
 }
-#[cfg(not(unix))] fn free_bytes(_: &Path)->Option<u64>{None}
+#[cfg(not(unix))] pub(crate) fn free_bytes(_: &Path)->Option<u64>{None}
 fn admitted(available:Option<u64>,reserve:u64,bytes:u64)->bool {reserve>0 && bytes<=MAX_DISK_BYTES && reserve.checked_add(bytes).zip(available).is_some_and(|(need,free)|free>=need)}
 fn process_lock(root:&Path)->io::Result<File>{OWNER.open(root,false)}
 /// Queue invokes before its existing disk-space rejection. Never removes a leased
