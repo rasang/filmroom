@@ -4,6 +4,7 @@ import dev.filmroom.ui.Haptic
 import dev.filmroom.ui.haptic
 
 import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.ui.DuskEmptyState
 
 import dev.filmroom.ui.ExportHistoryRemovalController
 import dev.filmroom.ui.HistoryText
@@ -15,6 +16,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.widget.*
 import androidx.activity.ComponentActivity
@@ -63,7 +65,7 @@ class ExportQueueActivity : ComponentActivity() {
             {dev.filmroom.engine.NativeWorkReservations.snapshot(this)}) {ExportFinalPreview.decode(this,uri)}
     }
     private lateinit var rows:LinearLayout
-    private lateinit var empty:TextView
+    private lateinit var placeholder:FrameLayout
     private lateinit var clearHistory:Button
     private lateinit var summary:TextView
     private lateinit var scroll:ScrollView
@@ -204,8 +206,10 @@ class ExportQueueActivity : ComponentActivity() {
             }
         }.apply {id=R.id.export_queue_scroll;isSaveEnabled=false;isFillViewport=true}
         rows=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(0,dp(12),0,dp(24))}
-        empty=label(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f361f0328380))
-        rows.addView(empty);scroll.addView(rows)
+        placeholder = FrameLayout(this)
+        placeholder.addView(label(dev.filmroom.i18n.L10n.text(R.string.text_f361f0328380)))
+        rows.addView(placeholder, LinearLayout.LayoutParams(-1, -2))
+        scroll.addView(rows)
         scroll.setOnScrollChangeListener { _,_,_,_,_->cards.values.forEach{it.updateThumbnailVisibility()} }
         rows.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->cards.values.forEach{it.updateThumbnailVisibility()}}
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f));setContentView(root)
@@ -226,7 +230,12 @@ class ExportQueueActivity : ComponentActivity() {
                     }
                 }
             } catch(c:CancellationException){throw c}
-            catch(e:Exception){empty.text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3cd263a38563);toast(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.toast_queue_read))}
+            catch (e: Exception) {
+                placeholder.removeAllViews()
+                placeholder.addView(label(dev.filmroom.i18n.L10n.text(R.string.text_3cd263a38563)))
+                placeholder.visibility = View.VISIBLE
+                toast(dev.filmroom.i18n.L10n.text(R.string.toast_queue_read))
+            }
         }
     }
     override fun onDestroy(){
@@ -248,6 +257,20 @@ class ExportQueueActivity : ComponentActivity() {
         out.putString("focus",focusId);out.putStringArrayList("expanded",ArrayList(expandedIds));super.onSaveInstanceState(out)
     }
     private var renderedJobs:List<ExportJob> = emptyList()
+    private fun showEmptyQueue(show: Boolean) {
+        // Keep slot zero stable for card ordering. Rebinding the same queue must not replay the animation.
+        if (show) {
+            if (placeholder.getChildAt(0) is DuskEmptyState) return
+            placeholder.removeAllViews()
+            placeholder.addView(DuskEmptyState(this, DuskEmptyState.Scene.EXPORTS), FrameLayout.LayoutParams(-1, -2))
+            placeholder.visibility = View.VISIBLE
+            rows.gravity = Gravity.CENTER_VERTICAL
+        } else if (placeholder.visibility != View.GONE) {
+            placeholder.visibility = View.GONE
+            placeholder.removeAllViews()
+            rows.gravity = Gravity.TOP
+        }
+    }
     private fun render(jobs:List<ExportJob>) {
         val readOnlyChange=jobs!=renderedJobs && jobs.map{it.copy(completionViewed=false)}==renderedJobs.map{it.copy(completionViewed=false)}
         val previousJobs=renderedJobs
@@ -262,11 +285,9 @@ class ExportQueueActivity : ComponentActivity() {
         val paused=jobs.count{it.state==ExportJobState.PAUSED}
         summary.text=listOfNotNull(if(processing>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f44ac2035ae, processing)else null,if(waiting>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_24d163f0f56e, waiting)else null,if(paused>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e982159d21f2, paused)else null).joinToString(" · ")
         summary.visibility=if(summary.text.isEmpty())View.GONE else View.VISIBLE
-        empty.visibility=if(jobs.isEmpty() && leavingCards.isEmpty())View.VISIBLE else View.GONE
-        empty.text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b331b1884a29)
         val ids=jobs.map{it.id}.toSet()
         cards.keys.filter{it !in ids}.toList().forEach{id->cards.remove(id)?.let{card->ExportPresentationStore.clear(this,id);ExportContourCache.removeJob(id);if(!animateRemovedCard(id,card,previousJobs.firstOrNull{it.id==id}?.createdAt ?: 0L)){card.pauseVisuals();rows.removeView(card.container)}}}
-        empty.visibility=if(jobs.isEmpty() && leavingCards.isEmpty())View.VISIBLE else View.GONE
+        showEmptyQueue(jobs.isEmpty() && leavingCards.isEmpty())
         jobs.forEachIndexed{index,job->cards.getOrPut(job.id){JobCard(job.id,index+1).also{rows.addView(it.container)}}.bind(job)}
         // Display newest additions first without changing the store's FIFO processing order.
         // Stable sort retains the store's deterministic order for equal creation timestamps.

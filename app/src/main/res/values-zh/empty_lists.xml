@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="empty_recipes_title">还没有配方</string>
+    <string name="empty_recipes_hint">调好照片后，点下方的「保存当前配方」</string>
+    <string name="empty_exports_title">还没有导出任务</string>
+    <string name="empty_exports_hint">在编辑页选择导出，就能在这里查看进度</string>
+</resources>

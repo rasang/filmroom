@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="empty_recipes_title">レシピはまだありません</string>
+    <string name="empty_recipes_hint">写真を調整したら、下の「現在のレシピを保存」をタップしてください。</string>
+    <string name="empty_exports_title">書き出しはまだありません</string>
+    <string name="empty_exports_hint">編集画面で書き出しを始めると、ここで進み具合を確認できます。</string>
+</resources>

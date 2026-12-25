@@ -27,6 +27,23 @@ class ExportQueueActivityHostTest {
     private fun render(a:ExportQueueActivity,jobs:List<ExportJob>){ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(a,jobs)}
     private fun job(state:ExportJobState)=ExportJob(UUID.randomUUID().toString(),0,EditorState(),4000,3000,ExportFormat.JPEG,95,state,ExportDisplayProgress(5,65,100))
     private fun cards(a:ExportQueueActivity)=views(a.window.decorView).filter{it.tag?.toString()?.startsWith("export-job:")==true}
+    @Test fun emptyIllustrationSurvivesRebindingButLeavesWhenAJobArrives() {
+        Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            fun illustrations() = views(activity.window.decorView).filterIsInstance<dev.filmroom.ui.DuskEmptyState>()
+            render(activity, emptyList())
+            val first = illustrations().single()
+            assertTrue(first.isShown)
+            render(activity, emptyList())
+            assertSame(first, illustrations().single())
+            render(activity, listOf(job(ExportJobState.PENDING)))
+            assertTrue(illustrations().isEmpty())
+            assertEquals(1, cards(activity).size)
+            render(activity, emptyList())
+            assertNotSame(first, illustrations().single())
+            assertTrue(cards(activity).isEmpty())
+        }
+    }
     @Test fun newestAddedFirstWithStableTiesAndNoMovementOnRetryProgressOrRead(){
         Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
             val jobs=listOf(job(ExportJobState.FAILED).copy(createdAt=1),job(ExportJobState.RUNNING).copy(createdAt=2),job(ExportJobState.COMPLETED).copy(createdAt=2))

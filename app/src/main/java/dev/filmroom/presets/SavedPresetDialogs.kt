@@ -1,6 +1,7 @@
 package dev.filmroom.presets
 
 import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.DuskEmptyState
 import dev.filmroom.ui.haptic
 
 import dev.filmroom.diagnostics.*
@@ -127,12 +128,14 @@ internal class SavedPresetDialogs(
         mode = "import"
         returnToList = false
         selection = selectedId
+        val shortScreen = activity.resources.configuration.screenHeightDp < 480
         val status = TextView(activity).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(dp(24), dp(12), dp(24), dp(8))
             tag = "recipe-list-instructions"
             text = text(R.string.saved_preset_choose)
-            visibility = if (activity.resources.configuration.screenHeightDp < 480) View.GONE else View.VISIBLE
+            // Reserve the instructions' height during loading without inviting selection yet.
+            visibility = if (shortScreen) View.GONE else View.INVISIBLE
         }
         val emptyStatus = TextView(activity).apply {
             tag = "recipe-list-empty"
@@ -141,7 +144,20 @@ internal class SavedPresetDialogs(
             setPadding(dp(24), dp(12), dp(24), dp(12))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        val list = ListView(activity).apply { tag = "saved-preset-list"; choiceMode = ListView.CHOICE_MODE_SINGLE; emptyView = emptyStatus }
+        val placeholder = FrameLayout(activity).apply {
+            addView(emptyStatus, FrameLayout.LayoutParams(-1, -1))
+        }
+        fun showMessage(message: String) {
+            placeholder.removeAllViews()
+            emptyStatus.text = message
+            placeholder.addView(emptyStatus, FrameLayout.LayoutParams(-1, -1))
+            status.visibility = if (shortScreen) View.GONE else View.INVISIBLE
+        }
+        val list = ListView(activity).apply {
+            tag = "saved-preset-list"
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            emptyView = placeholder
+        }
         val qrMenu = ImageButton(activity).apply {
             setImageResource(R.drawable.ic_recipe_scan)
             imageTintList = android.content.res.ColorStateList.valueOf(dev.filmroom.ui.FilmroomPalette.ink)
@@ -157,15 +173,23 @@ internal class SavedPresetDialogs(
             addView(TextView(activity).apply { text = text(R.string.saved_preset_import); textSize = 20f }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(qrMenu, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
-        val body = LinearLayout(activity).apply {
+        val listContent = LinearLayout(activity).apply {
+            id = View.generateViewId()
             orientation = LinearLayout.VERTICAL
             addView(status, LinearLayout.LayoutParams(-1, -2))
             // Reserve list space while reading, so arrival of the rows does not move the actions.
             val minimumRowDp = (48 * activity.resources.configuration.fontScale + 24).toInt()
             addView(FrameLayout(activity).apply {
                 addView(list, FrameLayout.LayoutParams(-1, -1))
-                addView(emptyStatus, FrameLayout.LayoutParams(-1, -1))
             }, LinearLayout.LayoutParams(-1, dp((activity.resources.configuration.screenHeightDp / 3).coerceAtLeast(minimumRowDp).coerceIn(96, 280))))
+        }
+        // Fit the empty state to the reserved viewport. Long hints scroll inside it.
+        val body = RelativeLayout(activity).apply {
+            addView(listContent, RelativeLayout.LayoutParams(-1, -2))
+            addView(placeholder, RelativeLayout.LayoutParams(-1, -1).apply {
+                addRule(RelativeLayout.ALIGN_TOP, listContent.id)
+                addRule(RelativeLayout.ALIGN_BOTTOM, listContent.id)
+            })
         }
         val target = AlertDialog.Builder(activity).setCustomTitle(title).setView(body)
             .setNegativeButton(text(R.string.saved_preset_cancel), null)
@@ -275,16 +299,23 @@ internal class SavedPresetDialogs(
                                 }
                         }
                         if (selection != null) list.setItemChecked(items.indexOfFirst { it.id == selection }, true)
-                        // The header's final instructions are present from the first frame.
-                        // Loading and empty-state text stay inside the reserved list viewport,
-                        // preventing a second dialog resize when one loading line becomes two.
                         status.text = text(R.string.saved_preset_choose)
-                        status.visibility = if (activity.resources.configuration.screenHeightDp < 480) View.GONE else View.VISIBLE
-                        emptyStatus.text = text(R.string.saved_preset_empty)
+                        status.visibility = when {
+                            shortScreen -> View.GONE
+                            items.isEmpty() -> View.INVISIBLE
+                            else -> View.VISIBLE
+                        }
+                        if (items.isEmpty()) {
+                            placeholder.removeAllViews()
+                            placeholder.addView(ScrollView(activity).apply {
+                                isFillViewport = true
+                                addView(DuskEmptyState(activity, DuskEmptyState.Scene.RECIPES))
+                            }, FrameLayout.LayoutParams(-1, -1))
+                        }
                     }
                     restoreShare?.let { id -> restoreShare = null; items.firstOrNull { it.id == id }?.let(::share) }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: Exception) { if (active(target)) { items = emptyList(); emptyStatus.text = problem(error); list.adapter = null } }
+                catch (error: Exception) { if (active(target)) { items = emptyList(); list.adapter = null; showMessage(problem(error)) } }
                 finally { if (dialog === target) {
                     working = false; buttons()
                     target.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
@@ -310,7 +341,11 @@ internal class SavedPresetDialogs(
         }
         target.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             if (working || !active(target)) return@setOnClickListener
-            if (!unchanged()) { status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale); return@setOnClickListener }
+            if (!unchanged()) {
+                if (items.isEmpty()) showMessage(text(R.string.saved_preset_stale))
+                else { status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale) }
+                return@setOnClickListener
+            }
             nextDialog = { save(returnToRecipes = true) }
             target.dismiss()
         }

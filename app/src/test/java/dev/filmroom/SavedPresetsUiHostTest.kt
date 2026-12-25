@@ -165,6 +165,11 @@ class SavedPresetsUiHostTest {
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));assertEquals(1,store.list().size)
             action(deleting,R.id.recipe_action_delete);latest().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
             await{list(deleting).adapter?.count==0};assertEquals(after,flow.value.parameters)
+            val emptyViews = all(deleting.window!!.decorView)
+            assertTrue(emptyViews.filterIsInstance<dev.filmroom.ui.DuskEmptyState>().single().isShown)
+            assertFalse(emptyViews.single { it.tag == "recipe-list-instructions" }.isShown)
+            assertTrue(deleting.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled)
+            assertTrue(emptyViews.single { it.tag == "recipe-qr-scan" }.isEnabled)
             assertFalse(deleting.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled);assertTrue(store.list().isEmpty())
             deleting.cancel();vm.cancel()
         }

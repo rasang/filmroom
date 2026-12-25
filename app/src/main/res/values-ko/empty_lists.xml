@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="empty_recipes_title">아직 레시피가 없어요</string>
+    <string name="empty_recipes_hint">사진을 보정한 후 아래의 ‘현재 레시피 저장’을 누르세요.</string>
+    <string name="empty_exports_title">아직 내보내기 작업이 없어요</string>
+    <string name="empty_exports_hint">편집 화면에서 내보내기를 시작하면 여기에서 진행 상황을 볼 수 있어요.</string>
+</resources>

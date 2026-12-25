@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="empty_recipes_title">No recipes yet</string>
+    <string name="empty_recipes_hint">Edit a photo, then tap “Save current recipe” below.</string>
+    <string name="empty_exports_title">No exports yet</string>
+    <string name="empty_exports_hint">Tap Export in the editor to track progress here.</string>
+</resources>
