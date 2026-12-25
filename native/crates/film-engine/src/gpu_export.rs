@@ -1033,29 +1033,38 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     let params=m.runtime_for_film(&film);
     let run=|name:&str,checkpoint:Option<&Path>|{
         let output=root.join(name);
-        let mut reporter=crate::streamed_progress::Reporter::new(|_|{});
+        let mut tiles=0;
+        let mut reporter=crate::streamed_progress::Reporter::new(|event| {
+            if let Some(gpu)=event.gpu {
+                if gpu.tile_phase==Some("full") { tiles=tiles.max(gpu.tile_index); }
+            }
+        });
         let metrics=export(&params,&m.film_stock,&m.paper_stock,&film,&paper,&data,&input,&output,
             checkpoint,w,h,512,0.,&mut||false,&mut reporter,&mut None).unwrap();
         assert!(metrics.gpu.active && metrics.gpu.cpu_fallbacks==0);
         assert!(metrics.spatial_peak_explicit_buffer_bytes<=512*1024*1024);
         let tile=metrics.gpu_tiles.unwrap();
-        assert_eq!((tile.core_width,tile.core_height),(683,1024));
+        let geometry=(tile.core_width,tile.core_height,tiles);
         assert_eq!(fs::metadata(&output).unwrap().len(),u64::from(w)*u64::from(h)*12);
-        (File::open(output).unwrap(),metrics.gpu.gpu_batches)
+        (File::open(output).unwrap(),metrics.gpu.gpu_batches,geometry)
     };
-    let (mut captured,submits)=run("with.rgb",Some(&root.join("checkpoint")));
+    let (mut captured,submits,captured_grid)=run("with.rgb",Some(&root.join("checkpoint")));
     assert_eq!(fs::read_to_string(root.join(format!("negative-preview-{attempt}.status"))).unwrap(),"ready");
     let png=fs::read(root.join(format!("negative-preview-{attempt}.png"))).unwrap();
     assert_eq!(&png[..8],b"\x89PNG\r\n\x1a\n");
     assert_eq!(&png[16..20],&256u32.to_be_bytes());
     assert_eq!(&png[20..24],&192u32.to_be_bytes());
-    let (mut plain,plain_submits)=run("without.rgb",None);
+    let (mut plain,plain_submits,plain_grid)=run("without.rgb",None);
     assert_eq!(submits,plain_submits);
     let mut a=vec![0u8;w as usize*12];let mut b=a.clone();
     for row in 0..h {
         captured.read_exact(&mut a).unwrap();plain.read_exact(&mut b).unwrap();
         assert!(a==b,"Negative capture changed output row {row}");
     }
+    // The uniform planner uses 6 x 3 cores. The export balances the short
+    // edges into 4 x 4, with a maximum core of 1024 x 873 on this fixture.
+    assert_eq!(captured_grid,plain_grid);
+    assert_eq!(captured_grid,(1024,873,16));
  }
  #[test]
  fn optional_reservations_never_amplify_authoritative_work() {
