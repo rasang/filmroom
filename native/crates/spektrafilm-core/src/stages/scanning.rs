@@ -99,17 +99,28 @@ fn scan_spectral_via_lut(
     data_max: [f64; 3],
     steps: usize,
     color_ref: &crate::color_reference::ColorReference,
+    frame: crate::cpu_lut_cache::Frame<'_>,
 ) -> ImageBuf {
-    let grid = build_lut_grid(steps, data_min, data_max);
-    // log_xyz LUT — same function Python LUTs.
-    let lut_log_xyz = spektrafilm_gpu::cpu_backend::scan_log_xyz_cpu(
-        &grid,
-        channel_density,
-        base_density,
-        illuminant,
-        normalization,
+    // CAT, output matrix and color reference operate on interpolated XYZ.
+    let prepared = frame.prepare(
+        crate::cpu_lut_cache::Stage::Scan,
+        steps,
+        &[
+            &data_min, &data_max, channel_density.as_flattened(), base_density,
+            illuminant, &[normalization],
+        ],
+        || {
+            let grid = build_lut_grid(steps, data_min, data_max);
+            let lut_log_xyz = spektrafilm_gpu::cpu_backend::scan_log_xyz_cpu(
+                &grid,
+                channel_density,
+                base_density,
+                illuminant,
+                normalization,
+            );
+            prepare_pchip_3d(lut_log_xyz, steps)
+        },
     );
-    let prepared = prepare_pchip_3d(lut_log_xyz, steps);
     apply_prepared_scan(density_cmy,&prepared,data_min,data_max,cat,xyz_to_rgb,color_ref)
 }
 
@@ -332,6 +343,21 @@ pub fn scan(
     color_ref: &crate::color_reference::ColorReference,
     gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
+    process_with_grids(
+        density_cmy, profile, params, backend, color_ref, gamut,
+        Default::default(),
+    )
+}
+
+pub(crate) fn process_with_grids(
+    density_cmy: &ImageBuf,
+    profile: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    color_ref: &crate::color_reference::ColorReference,
+    gamut: &crate::gamut_compression::OutputGamutCompress,
+    frame: crate::cpu_lut_cache::Frame<'_>,
+) -> ImageBuf {
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
         .data
@@ -424,6 +450,7 @@ pub fn scan(
             data_max,
             params.settings.lut_resolution as usize,
             color_ref,
+            frame,
         )
     } else {
         backend.scan_spectral(

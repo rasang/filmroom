@@ -7,6 +7,29 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class PreparedAssetsOwnerTest {
+    @Test fun cpuLutLeaseIsIndependentOfSpectralFrontOnTheSameHandle() {
+        val calls=mutableListOf<Pair<Long,Long>>()
+        val pressure=mutableListOf<()->Unit>()
+        var reserved=0L
+        val reserve:(Long,()->Unit)->AutoCloseable={bytes,callback->
+            reserved+=bytes
+            pressure+=callback
+            AutoCloseable{reserved-=bytes}
+        }
+        val fronts=PreparedAssetsOwner({_,_->},reserve)
+        val lut=PreparedAssetsOwner({handle,bytes->calls+=handle to bytes},reserve,CPU_LUT_CACHE_BYTES)
+        assertTrue(fronts.prepare(5))
+        repeat(2){assertTrue(lut.prepare(5))}
+        assertEquals(18L*1024*1024,reserved)
+        pressure[1]()
+        assertEquals(8L*1024*1024,reserved)
+        assertEquals(listOf(5L to 10L*1024*1024,5L to 0L),calls)
+        assertTrue(lut.prepare(5))
+        fronts.close()
+        assertEquals(10L*1024*1024,reserved)
+        lut.close()
+        assertEquals(0L,reserved)
+    }
     @Test fun oneLeasePerHandleAcrossAllParameterAndSizeChanges() {
         val calls=mutableListOf<Pair<Long,Long>>();var reserved=0L;var closes=0
         val owner=PreparedAssetsOwner({h,b->calls+=h to b},{b,_->reserved+=b;AutoCloseable{reserved-=b;closes++}})

@@ -41,6 +41,7 @@ object NativeFilmBridge {
     external fun nativeExportFile(handle: Long, inputPath: String, outputPath: String, width: Int, height: Int, paramsJson: String): String
     external fun nativePlanExport(handle: Long, width: Int, height: Int, paramsJson: String): String
     external fun nativeSetPreparedAssetsBudget(handle:Long,bytes:Long):String
+    external fun nativeSetCpuLutBudget(handle:Long,bytes:Long):String
     external fun nativeGetProgress(handle: Long): String
     external fun nativeTrimExportReuse(handle:Long,reserveBytes:Long)
     external fun nativeCancel(handle: Long)
@@ -97,6 +98,16 @@ class FilmEngine(private val context: Context) {
         configureNative={ owner,bytes -> checkNativeResult(JSONObject(NativeFilmBridge.nativeSetPreparedAssetsBudget(owner,bytes))) },
         reserve={ bytes,onPressure -> NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},onPressure) },
     )
+    private val cpuLutCache=PreparedAssetsOwner(
+        configureNative={ owner,bytes ->
+            // A failed eviction must keep this charge. Calling checkNativeResult
+            // here would recursively reset the handle while retiring its cache.
+            val result=JSONObject(NativeFilmBridge.nativeSetCpuLutBudget(owner,bytes))
+            if(!result.optBoolean("ok"))throw EngineException(EngineFailure.INTERNAL)
+        },
+        reserve={ bytes,onPressure -> NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},onPressure) },
+        budgetBytes=CPU_LUT_CACHE_BYTES,
+    )
     private val refinedSources=dev.filmroom.io.RefinedPreviewSourceOwner(
         reserve={bytes,onPressure->NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},onPressure)},
     )
@@ -128,6 +139,7 @@ class FilmEngine(private val context: Context) {
     }
     private fun resetHandle()=synchronized(handleLock) {
         previewStageCache.retire()
+        cpuLutCache.retire()
         // Native zero-budget acknowledgement waits for render_lock and all front
         // leases to drain. Never destroy the registry entry before retirement.
         preparedAssets.retire()
@@ -138,7 +150,7 @@ class FilmEngine(private val context: Context) {
     fun close() {
         cancelPrewarm()
         synchronized(handleLock){if(closed)return;closed=true;if(handle!=0L)NativeFilmBridge.nativeCancel(handle)}
-        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();preparedAssets.close();refinedSources.close() } }
+        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();cpuLutCache.close();preparedAssets.close();refinedSources.close() } }
     }
     private suspend fun copyData():File=VersionedEngineAssets.prepare(context)
     /** Only verified local assets and source-independent front data. Holding
@@ -202,6 +214,9 @@ class FilmEngine(private val context: Context) {
         val job=currentCoroutineContext()
         val preparationStart=System.nanoTime()
         trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
+        // Retire before the refined GPU path can return early or request memory.
+        val cpuPreview=mode=="preview" && !parameters.useGpu
+        if(!cpuPreview)cpuLutCache.retire()
         var budget=memoryBudgetMiB()
         val preImaging=parameters.filmBorder && parameters.filmBorderStage==1
         val zoomRequested=mode=="zoom-preview"
@@ -323,6 +338,10 @@ class FilmEngine(private val context: Context) {
             previewStageCache.retire()
             false
         }
+        // Lowest priority. A denied lease leaves the ordinary CPU path enabled.
+        if(cpuPreview && caps.optLong("cpuLutCacheBudgetBytes")==CPU_LUT_CACHE_BYTES) {
+            cpuLutCache.prepare(created)
+        }else cpuLutCache.retire()
         trace.previewStage(PreviewFailureStage.PARAMETERS)
         val previewParams=JSONObject(nativeParameters(parameters,mode,budget)).apply {
             metering?.let { put("previewMetering",it.json()) }

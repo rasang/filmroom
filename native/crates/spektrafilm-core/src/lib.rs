@@ -1,4 +1,5 @@
 pub mod color_reference;
+pub mod cpu_lut_cache;
 pub mod data;
 pub mod enlarger;
 pub mod gamut_compression;

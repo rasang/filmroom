@@ -7078,12 +7078,14 @@ mod resident_dispatch_tests {
         });
         assert!(stopped.is_none());
         assert!(gpu.tables.test_buffer("print_pchip").is_none());
+        assert!(gpu.tables.test_buffer("print_integral").is_none());
         let actual = run(&p);
         let error = actual.iter().zip(&expected)
             .map(|(x,y)| (*x as f64 - *y as f64).abs()).fold(0.0, f64::max);
         assert!(error < 0.0001 && actual.iter().all(|x| x.is_finite()), "{error}");
         let get = |slot| gpu.tables.test_buffer(slot).unwrap();
         let print = get("print_pchip");
+        let integral = get("print_integral");
         let scan = get("scan_pchip");
         let curve = get("film_curves");
         assert_eq!(run(&p), actual);
@@ -7094,7 +7096,27 @@ mod resident_dispatch_tests {
         assert_ne!(run(&p), actual);
         assert_ne!(get("print_pchip"), print);
         assert_eq!(get("scan_pchip"), scan);
+        assert_eq!(get("print_integral"), integral);
         p.preflash[0] = 0.01;
+        assert_eq!(run(&p), actual);
+        p.print_normalization_factor *= 2.;
+        let brighter = run(&p);
+        assert_ne!(brighter, actual);
+        assert_eq!(get("print_integral"), integral);
+        assert_eq!(get("scan_pchip"), scan);
+        // Compare a warm re-exposure against the direct spectral route.
+        p.print_grid = None;
+        let reference = run(&p);
+        assert!(brighter.iter().zip(reference).all(|(a,b)| (a-b).abs() < 0.0001));
+        p.print_grid = Some(grid);
+        p.print_normalization_factor *= 0.5;
+        let mut changed_light = p.print_illuminant.to_vec();
+        changed_light[0] *= 3.;
+        let old_light = p.print_illuminant;
+        p.print_illuminant = &changed_light;
+        assert_ne!(run(&p), actual);
+        assert_ne!(get("print_integral"), integral);
+        p.print_illuminant = old_light;
         assert_eq!(run(&p), actual);
         p.scan_normalization *= 1.1;
         assert_ne!(run(&p), actual);

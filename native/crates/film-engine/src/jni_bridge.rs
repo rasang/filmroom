@@ -77,6 +77,28 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativePrewarmFr
     env.new_string(json).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeSetCpuLutBudget(
+    env: JNIEnv<'_>, _this: JObject<'_>, handle: jlong, bytes: jlong,
+) -> jstring {
+    let started = Instant::now();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        let engine = mobile::get(handle)?;
+        mobile::set_cpu_lut_budget(&engine, bytes as u64)
+    }));
+    let json = match result {
+        Ok(Ok(())) => serde_json::json!({"ok": true, "schemaVersion": 1}).to_string(),
+        other => {
+            let error = match other {
+                Ok(Err(e)) => e,
+                _ => EngineError::new("ENGINE_PANIC", "CPU LUT admission failed"),
+            };
+            mobile::error_json(error, "cpuLuts", "retire_or_admit", started.elapsed().as_secs_f64()*1000.)
+        }
+    };
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 /// Only the shared passive owner calls this, never from a native render callback.
 /// Disabling waits for render_lock and retires every front Arc before success.
 #[unsafe(no_mangle)]
@@ -462,7 +484,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeGetProgre
 }
 
 fn native_capabilities_json()->String {
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"cpuLutCacheBudgetBytes":mobile::CPU_LUT_BUDGET_BYTES,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
 }
 #[cfg(test)]
 #[test]

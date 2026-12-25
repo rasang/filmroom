@@ -1,8 +1,10 @@
 package dev.filmroom.engine
 
-/** Passive memory owner for one handle's immutable spectral fronts. The native
- * zero-budget call waits for active native work and releases the whole-pipeline
- * root plus cached fronts before returning success. A failed acknowledgement
+internal const val CPU_LUT_CACHE_BYTES=10L*1024*1024
+
+/** Passive memory owner for one native cache on one handle. The native
+ * zero-budget call waits for active native work and releases the cache
+ * before returning success. A failed acknowledgement
  * keeps the ledger charge; clearing an index alone is never enough.
  *
  * No call is made from inside native work or with a limiter lock held. The owner
@@ -11,7 +13,9 @@ package dev.filmroom.engine
 internal class PreparedAssetsOwner(
     private val configureNative:(Long,Long)->Unit,
     private val reserve:(Long,()->Unit)->AutoCloseable,
+    private val budgetBytes:Long=BYTES,
 ) : AutoCloseable {
+    init { require(budgetBytes>0L) }
     private val lock=Any()
     private data class Owned(val handle:Long,val serial:Long,val lease:AutoCloseable)
     private var current:Owned?=null
@@ -24,9 +28,9 @@ internal class PreparedAssetsOwner(
         if(current?.handle==handle)return true
         retireLocked()
         val token=++serial
-        val lease=try {reserve(BYTES){retire(token)}} catch(_:NativeWorkUnavailable){return false}
+        val lease=try {reserve(budgetBytes){retire(token)}} catch(_:NativeWorkUnavailable){return false}
         current=Owned(handle,token,lease)
-        try {configureNative(handle,BYTES)} catch(t:Throwable) {
+        try {configureNative(handle,budgetBytes)} catch(t:Throwable) {
             try {retireLocked()} catch(retirement:Throwable) {t.addSuppressed(retirement)}
             throw t
         }
