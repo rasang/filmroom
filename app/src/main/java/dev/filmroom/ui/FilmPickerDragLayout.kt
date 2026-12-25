@@ -10,7 +10,6 @@ internal class FilmPickerDragLayout(context:Context):LinearLayout(context) {
     private val recognizer=FilmPickerGestures(ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
         44f*resources.displayMetrics.density)
     var compactSource:FilmPickerCompactSource?=null
-    var guideBar: FilmGuideBar? = null
     var allowed:()->Boolean={true}
     var progress:(Float)->Unit={}
     var finish:(Boolean)->Unit={}

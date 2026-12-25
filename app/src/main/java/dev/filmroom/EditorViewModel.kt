@@ -69,7 +69,6 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     val availableExportFormats get()=repository.availableExportFormats
     private val engine=FilmEngine(application)
     private val preferences=application.getSharedPreferences("local-session",0)
-    internal val filmGuide = FilmGuide(application)
     private var history=EditHistory()
     private val recoveryGate=(application as? FilmroomApplication)?.recoveryGate
     private val mutable=MutableStateFlow(EditorUiState(engineUnavailable=engine.unavailable,startupReady=recoveryGate==null,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3d05fc7cf7e4),busy=if(recoveryGate!=null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3d05fc7cf7e4)else null))
@@ -224,7 +223,6 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 adopted=true;trace.commitState()
                 saveSession();old?.let { repository.discard(it) }
                 }
-                filmGuide.imported()
                 mutable.value=mutable.value.copy(busyUi=null,busy=null)
                 scheduleRender()
             } catch(c: CancellationException) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(if(adopted)dev.filmroom.R.string.text_2416623f6d39 else dev.filmroom.R.string.text_d630bd89f6dd),message=if(adopted)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2416623f6d39)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d630bd89f6dd));throw c }

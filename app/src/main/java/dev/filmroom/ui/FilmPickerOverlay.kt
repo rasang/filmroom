@@ -30,7 +30,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.filmroom.R
-import dev.filmroom.model.FilmGuide
 import kotlin.math.roundToInt
 
 internal data class FilmPickerChoice(val id:String,val name:String)
@@ -49,7 +48,6 @@ internal class FilmPickerOverlay(
     private val choose:(String)->Unit,
     private val dismissed:()->Unit,
     private val previewSource:FilmPickerPhoto?=null,
-    private val guide: FilmGuide? = null,
 ):FrameLayout(context) {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
     private fun clamp(x:Float)=x.coerceIn(0f,1f)
@@ -212,14 +210,7 @@ internal class FilmPickerOverlay(
     private var previews:FilmPickerPreviews?=null
     private val headerTop get()=editor.paddingTop
     private val endRowY get()=headerTop+dp(51)
-    private val guideBar = guide?.let {
-        FilmGuideBar(context, FilmGuide.Step.DETAILS) {
-            it.dismiss()
-            syncGuide()
-        }.apply { visibility = INVISIBLE }
-    }
-    private val guideHeight get() = guideBar?.takeUnless { it.visibility == GONE }?.let { it.measuredHeight + dp(4) } ?: 0
-    private val endDeckY get()=endRowY+(startRow.height().roundToInt().coerceAtLeast(dp(40)))+dp(9)+guideHeight
+    private val endDeckY get()=endRowY+(startRow.height().roundToInt().coerceAtLeast(dp(40)))+dp(9)
     private val travel get()=(startRow.top-endRowY).coerceAtLeast(dp(170).toFloat())
 
     init{
@@ -232,10 +223,6 @@ internal class FilmPickerOverlay(
         addView(headerSurface,LayoutParams(-1,0))
         addView(title,LayoutParams(-1,dp(48)))
         addView(groupSwitch,LayoutParams(-2,dp(48)))
-        guideBar?.let { addView(it, LayoutParams(-1,-2).apply {
-            leftMargin = editor.paddingLeft + dp(12)
-            rightMargin = editor.paddingRight + dp(12)
-        }) }
         addView(top,LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{marginEnd=dp(13);bottomMargin=dp(14)})
         grid.alpha=0f;title.alpha=0f
         top.setOnClickListener{it.haptic();grid.smoothScrollTo(0,0)}
@@ -266,7 +253,6 @@ internal class FilmPickerOverlay(
         previews=previewSource?.let{FilmPickerPreviews(context.assets,it)}
         startRow=bounds(compact.filterRow)
         startDeck=bounds(compact.carousel)
-        (compact.selector as? FilmPickerDragLayout)?.guideBar?.visibility = INVISIBLE
         (compact.carousel as? FilmStockScrollView)?.takeIf{it.sharePickerCardSize}?.let{
             sharedCardWidth=it.pickerCardWidth
             sharedCardHeight=it.pickerCardHeight
@@ -345,7 +331,6 @@ internal class FilmPickerOverlay(
         val count = choicesNow.count { it.id != "none" }
         title.text = context.getString(R.string.film_picker_title) + "   " + context.getString(R.string.film_picker_count, count)
         empty.visibility = if (choicesNow.isEmpty()) VISIBLE else GONE
-        syncGuide()
         selectedId = ""
         sync()
     }
@@ -480,20 +465,6 @@ internal class FilmPickerOverlay(
         }
     }
 
-    fun hideGuideForStory() { guideBar?.visibility = INVISIBLE }
-
-    fun syncGuide() {
-        val bar = guideBar ?: return
-        // A drag can reach the top before the user lets go. Wait for a committed expansion.
-        val open = isExpanded && fraction == 1f
-        if (open) guide?.expanded()
-        bar.visibility = when {
-            guide?.step == null || choicesNow.isEmpty() -> GONE
-            open -> VISIBLE
-            else -> INVISIBLE
-        }
-    }
-
     fun pick(id:String,source:View,animated:Boolean=true){
         if(!isExpanded||fraction<1f||!editable())return
         val i=choicesNow.indexOfFirst{it.id==id}
@@ -532,7 +503,6 @@ internal class FilmPickerOverlay(
         super.onLayout(changed,l,t,r,b)
         if(!mounted)mount()
         grid.layout(0,endDeckY,width,height.coerceAtLeast(endDeckY))
-        guideBar?.translationY = (endDeckY - guideHeight - dp(5)).toFloat()
         top.translationY=-editor.paddingBottom.toFloat()
         val titleLeft = editor.paddingLeft + dp(13)
         val end = width - editor.paddingRight - dp(13)
@@ -699,7 +669,7 @@ internal class FilmPickerOverlay(
         grid.scrollTo(0, y)
     }
 
-    private fun render(p:Float){fraction=clamp(p);mount();syncGuide();updatePlacement()}
+    private fun render(p:Float){fraction=clamp(p);mount();updatePlacement()}
     private fun between(to:Float,duration:Long,after:()->Unit={}){
         animator?.cancel()
         if(fraction==to){after();return}
@@ -790,7 +760,6 @@ internal class FilmPickerOverlay(
             compact.carousel.scrollTo(x,0)
             (compact.carousel as? FilmStockScrollView)?.restoreAfterPicker(x)
             editor.importantForAccessibility=priorAccessibility
-            (compact.selector as? FilmPickerDragLayout)?.guideBar?.visibility = VISIBLE
         }
         (parent as? ViewGroup)?.removeView(this);dismissed()
     }
