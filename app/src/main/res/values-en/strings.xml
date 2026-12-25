@@ -142,8 +142,8 @@
     <string name="text_cff8983d8e70" formatted="false">Controls the sharpening radius in pixels. Unavailable when strength is 0.</string>
     <string name="text_c4d38d9c07cc" formatted="false">Film stock</string>
     <string name="text_5f86d5d545f8" formatted="false">Selects a bundled film profile. Reversal film defaults to direct scanning; negative film defaults to printing.</string>
-    <string name="text_9b7a0bf8b525" formatted="false">Film format</string>
-    <string name="text_13d6c864eb05" formatted="false">The simulated format\'s long-edge length in millimeters, not the film strip width. Affects grain and optical effect scale. 35 mm does not mean the long edge of a standard 135 frame.</string>
+    <string name="text_9b7a0bf8b525" formatted="false">Frame long edge</string>
+    <string name="text_13d6c864eb05" formatted="false">Length of the longer side of a simulated film frame in millimeters. Larger values make grain look finer and halos narrower. Cropping and film borders stay the same.</string>
     <string name="text_3c14663c1cfa" formatted="false">Auto exposure</string>
     <string name="text_eeb4cdfe3959" formatted="false">Select a metering mode to enable auto exposure. Turning it off retains the last metering mode. Estimates film exposure from the imported photo, not the camera exposure at capture. Average and Median use brightness across the whole image; Center-weighted emphasizes the center; Partial meters only the central circle; Matrix weights a 5×5 grid; Multi-zone weights three concentric regions; Highlight-weighted emphasizes brighter pixels. These are simulated metering modes, not recreations of camera manufacturers\' scene recognition.</string>
     <string name="text_be94f251df06" formatted="false">Highlight boost strength</string>

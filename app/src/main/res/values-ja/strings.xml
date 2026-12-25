@@ -142,8 +142,8 @@
     <string name="text_cff8983d8e70" formatted="false">シャープ処理の半径をピクセル単位で調整します。強さが0の場合は調整できません。</string>
     <string name="text_c4d38d9c07cc" formatted="false">フィルム銘柄</string>
     <string name="text_5f86d5d545f8" formatted="false">同梱のフィルムプロファイルを選択します。リバーサルフィルムはダイレクトスキャン、ネガフィルムはプリントが標準です。</string>
-    <string name="text_9b7a0bf8b525" formatted="false">フォーマット</string>
-    <string name="text_13d6c864eb05" formatted="false">再現する画面の長辺サイズ（mm）です。フィルムの幅ではありません。粒子と光学効果のスケールに影響します。35 mmは標準的な135判の長辺を示すものではありません。</string>
+    <string name="text_9b7a0bf8b525" formatted="false">コマの長辺</string>
+    <string name="text_13d6c864eb05" formatted="false">フィルム1コマの長辺の長さをミリ単位で設定します。値を大きくすると、粒子が細かく見え、光のにじみが狭くなります。構図やフィルムの縁は変わりません。</string>
     <string name="text_3c14663c1cfa" formatted="false">自動露出</string>
     <string name="text_eeb4cdfe3959" formatted="false">測光方式を選択すると自動露出が有効になります。オフにしても前回の測光方式は保持されます。読み込んだ写真からフィルム露光量を推定するもので、撮影時のカメラ露出ではありません。平均・中央値は画像全体の輝度、中央部重点は中央を重視、部分測光は中央の円形領域のみを測定します。マトリクスは5×5の区画、多領域は3つの同心領域に重みを付け、ハイライト重点は明るい画素を重視します。測光のシミュレーションであり、カメラメーカーのシーン認識を再現するものではありません。</string>
     <string name="text_be94f251df06" formatted="false">ハイライト増強の強度</string>

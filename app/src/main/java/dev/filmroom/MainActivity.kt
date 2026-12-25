@@ -1016,7 +1016,7 @@ class MainActivity:ComponentActivity() {
         "film"->listOf(
             Control("filmStock",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c4d38d9c07cc),R.drawable.ic_film,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f86d5d545f8)),
             Control("independentBorder",getString(R.string.border_panel_tool),R.drawable.ic_border,getString(R.string.independent_border_title)),
-            Control("filmFormatMm",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9b7a0bf8b525),R.drawable.ic_tool_radius,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_13d6c864eb05),8f,120f,35f,{it.filmFormatMm},{p,v->p.copy(filmFormatMm=v)},exactValue=true),
+            Control("filmFormatMm",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9b7a0bf8b525),R.drawable.ic_tool_film_long_edge,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_13d6c864eb05),8f,120f,35f,{it.filmFormatMm},{p,v->p.copy(filmFormatMm=v)},exactValue=true),
             Control("filmDevelopmentTime",getString(R.string.bw_film_development),R.drawable.ic_tool_curve,getString(R.string.bw_development_help)),
             Control("autoExposure",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3c14663c1cfa),R.drawable.ic_tool_auto_exposure,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_eeb4cdfe3959),exactValue=true,parameterIds=setOf("autoExposure","metering")),
             Control("highlightBoostEv",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_be94f251df06),R.drawable.ic_tool_highlights,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b779407bf2a),0f,3f,0f,{it.highlightBoostEv},{p,v->p.copy(highlightBoostEv=v)},exactValue=true),

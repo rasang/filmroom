@@ -142,8 +142,8 @@
     <string name="text_cff8983d8e70" formatted="false">샤프닝 반경을 픽셀 단위로 제어합니다. 강도가 0이면 조절할 수 없습니다.</string>
     <string name="text_c4d38d9c07cc" formatted="false">필름 종류</string>
     <string name="text_5f86d5d545f8" formatted="false">앱에 포함된 필름 프로파일을 선택합니다. 리버설 필름은 기본적으로 직접 스캔, 네거티브 필름은 인화를 사용합니다.</string>
-    <string name="text_9b7a0bf8b525" formatted="false">필름 포맷</string>
-    <string name="text_13d6c864eb05" formatted="false">시뮬레이션하는 화면의 긴 변 길이(밀리미터)이며 필름 롤의 폭이 아닙니다. 입자와 광학 효과의 크기에 영향을 줍니다. 35 mm는 표준 135 화면의 긴 변을 의미하지 않습니다.</string>
+    <string name="text_9b7a0bf8b525" formatted="false">프레임 긴 변</string>
+    <string name="text_13d6c864eb05" formatted="false">필름 한 프레임의 긴 변 길이를 mm 단위로 설정합니다. 값이 클수록 입자가 더 곱게 보이고 빛 번짐의 범위가 좁아집니다. 구도와 필름 테두리는 그대로 유지됩니다.</string>
     <string name="text_3c14663c1cfa" formatted="false">자동 노출</string>
     <string name="text_eeb4cdfe3959" formatted="false">측광 방식을 선택하면 자동 노출이 켜집니다. 끄면 마지막 측광 방식은 유지됩니다. 가져온 사진으로 필름 노출을 추정하며 촬영 당시 카메라 노출을 설정하는 기능은 아닙니다. 평균과 중앙값은 전체 이미지의 밝기를 사용합니다. 중앙 중점은 중앙에 가중치를 두고, 부분 측광은 중앙 원형 영역만 측정합니다. 매트릭스는 5×5 구역에, 다중 영역은 동심원 형태의 세 영역에 가중치를 적용합니다. 하이라이트 중점은 밝은 픽셀을 중시합니다. 카메라 제조사의 장면 인식을 재현하는 것이 아닌 시뮬레이션 측광입니다.</string>
     <string name="text_be94f251df06" formatted="false">하이라이트 강화 강도</string>

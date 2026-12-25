@@ -7,6 +7,7 @@ import dev.filmroom.effects.PhotoEffectActivity
 import dev.filmroom.export.*
 import dev.filmroom.io.ExportFormat
 import dev.filmroom.model.EditorState
+import dev.filmroom.ui.HistoryText
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,8 +31,10 @@ class EffectHistoryEntryHostTest {
             ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(activity,listOf(job))
             val action=all(activity.window.decorView).single{it.tag=="history-effects:${job.id}"}
             assertEquals(View.VISIBLE,action.visibility);assertTrue(action.isEnabled)
-            assertTrue(action.foreground is dev.filmroom.ui.BetaBadgeDrawable)
-            assertTrue(action.contentDescription.toString().contains("Beta"))
+            assertNull(action.foreground)
+            assertNotNull((action as android.widget.Button).compoundDrawablesRelative[0])
+            assertEquals(HistoryText.PHOTO_EFFECTS.text(activity),action.contentDescription.toString())
+            assertFalse(action.contentDescription.toString().contains("Beta",ignoreCase=true))
             for((index,kind) in listOf("LIGHT_TABLE","OPTICAL_LEAK").withIndex()) {
                 action.performClick()
                 val dialog=ShadowAlertDialog.getLatestAlertDialog()

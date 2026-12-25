@@ -7,12 +7,31 @@ expected={p['id'] for p in cat if p['kind'] in ['paper','cine_print']}
 models=json.loads((R/'tools/paper-artwork/models.json').read_text())
 assert len(expected)==10 and {x['id'] for x in models}==expected
 assert len({x['id'] for x in models})==len(models)
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
+
+# Match PrintMediumArtwork.visibleBounds. A story draws the whole HD bitmap.
+def visible(image):
+    return image.getchannel('A').point(lambda alpha: 255 if alpha > 8 else 0).getbbox()
+
+def preview(image):
+    # Compare premultiplied colors so invisible RGB data cannot affect the result.
+    return image.convert('RGBa').resize((32, 32))
+
 for x in models:
- im=Image.open(R/'app/src/main/assets/print-media'/f"{x['id']}.webp");assert im.size==(240,240) and im.mode=='RGBA'
- with Image.open(R/'app/src/main/assets/print-media-hd'/f"{x['id']}.webp") as detail:
-  assert max(detail.size)==480 and detail.mode=='RGBA'
-  detail.load()
+    name = x['id'] + '.webp'
+    assets = R / 'app/src/main/assets'
+    with Image.open(assets/'print-media'/name) as tile, Image.open(assets/'print-media-hd'/name) as detail:
+        assert tile.size == (240, 240) and tile.mode == 'RGBA', name
+        assert max(detail.size) == 480 and detail.mode == 'RGBA', name
+        bounds = visible(tile)
+        assert bounds and visible(detail) == (0, 0, *detail.size), name
+        left, top, right, bottom = bounds
+        assert abs(left + right - 240) <= 2 and abs(top + bottom - 240) <= 2, name
+        product = tile.crop(bounds)
+        scale = max(product.size) / 480
+        assert all(abs(s - d * scale) <= 1 for s, d in zip(product.size, detail.size)), name
+        diff = ImageChops.difference(preview(product), preview(detail))
+        assert max(ImageStat.Stat(diff).mean) < 2, name
 for x in models:assert (R/'tools/paper-artwork/labels'/f"{x['id']}.png").exists()
 source=(R/'app/src/main/java/dev/filmroom/ui/PrintMediumArtwork.kt').read_text()
 for id in expected:assert '"'+id+'"' in source

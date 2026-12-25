@@ -55,8 +55,8 @@ class GlyphAlignedSectionTitleHostTest {
         }finally{image.recycle()}
     }
     @Test fun actualFourLanguageGlyphsAndDifferentIconsAlignAtNormalAndLargeText(){
-        val labels=listOf("构图","画幅","胶片曝光","亮度","Composition","Film format","Exposure","Brightness","構図","フォーマット","露出","明るさ","구도","필름 포맷","노출","밝기")
-        val icons=listOf(R.drawable.ic_composition,R.drawable.ic_tool_radius,R.drawable.ic_tool_exposure,R.drawable.ic_brightness)
+        val labels=listOf("构图","底片长边","胶片曝光","亮度","Composition","Frame long edge","Exposure","Brightness","構図","コマの長辺","露出","明るさ","구도","프레임 긴 변","노출","밝기")
+        val icons=listOf(R.drawable.ic_composition,R.drawable.ic_tool_film_long_edge,R.drawable.ic_tool_exposure,R.drawable.ic_brightness)
         for(font in listOf(14f,28f,42f))for((index,label)in labels.withIndex())verify(label,icons[index%icons.size],font,600)
     }
     @Test fun wrappingAlignsWithFirstVisibleLineRatherThanWholeHeadingBox(){

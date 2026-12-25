@@ -143,8 +143,8 @@
     <string name="text_cff8983d8e70" formatted="false">控制锐化的像素半径，强度为 0 时暂不可调整。</string>
     <string name="text_c4d38d9c07cc" formatted="false">胶片型号</string>
     <string name="text_5f86d5d545f8" formatted="false">选择已打包的胶片档案。反转片默认直接扫描，负片默认印相。</string>
-    <string name="text_9b7a0bf8b525" formatted="false">画幅</string>
-    <string name="text_13d6c864eb05" formatted="false">模拟画幅的长边尺寸（毫米），不是胶卷宽度。影响颗粒与光学效果的尺度；35 mm 不表示标准135画幅的长边。</string>
+    <string name="text_9b7a0bf8b525" formatted="false">底片长边</string>
+    <string name="text_13d6c864eb05" formatted="false">模拟单张底片的长边长度（毫米）。数值越大，颗粒看起来越细，光晕范围越小。构图和片边不变。</string>
     <string name="text_3c14663c1cfa" formatted="false">自动曝光</string>
     <string name="text_eeb4cdfe3959" formatted="false">选择测光方式即开启自动曝光；关闭后保留上次测光方式。根据已导入照片估算胶片曝光，不是拍摄时的相机曝光。平均、中位数按全图亮度计算；中央重点偏重中央；局部只测中央圆形区域；矩阵为5×5分区加权；多区域为三个同心区域加权；亮部重点偏重较亮像素。这些是模拟测光，不复刻相机厂商的场景识别。</string>
     <string name="text_be94f251df06" formatted="false">高光提升强度</string>
