@@ -18,14 +18,14 @@ class OfficialReleaseIdentityHostTest {
     @Test fun applicationAndGeneratedMetadataUseOfficialUpgradeIdentity() {
         assertEquals("dev.filmroom",app.packageName)
         assertEquals("dev.filmroom",BuildConfig.APPLICATION_ID)
-        assertEquals(120,BuildConfig.VERSION_CODE)
-        assertEquals("0.1.23",BuildConfig.VERSION_NAME)
+        assertEquals(121,BuildConfig.VERSION_CODE)
+        assertEquals("0.1.24",BuildConfig.VERSION_NAME)
     }
 
     @Test fun manifestVersionAndApplicationLabelMatchOfficialRelease() {
         val info=app.packageManager.getPackageInfo(app.packageName,0)
-        assertEquals(120L,info.longVersionCode)
-        assertEquals("0.1.23",info.versionName)
+        assertEquals(121L,info.longVersionCode)
+        assertEquals("0.1.24",info.versionName)
         assertEquals("Filmroom",app.getString(R.string.app_name))
         assertEquals("Filmroom",app.applicationInfo.loadLabel(app.packageManager).toString())
     }
