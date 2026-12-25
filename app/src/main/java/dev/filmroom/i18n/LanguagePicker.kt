@@ -2,11 +2,24 @@ package dev.filmroom.i18n
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.res.Resources
 
 /** Choices use their native names so users can recover from choosing an unfamiliar language. */
 object LanguagePicker {
+    private fun defaultIndex(context: Context, required: Boolean): Int {
+        val tag = if (required && !L10n.hasChosen(context)) {
+            // Activity resources already use Filmroom's locale. Only the first system language counts.
+            Resources.getSystem().configuration.locales[0]?.language.orEmpty()
+        } else {
+            L10n.language(context)
+        }
+        val index = L10n.supported.indexOf(tag)
+        return if (index >= 0) index else L10n.supported.indexOf("en")
+    }
+
     fun show(context:Context,required:Boolean,initialSelection:Int?=null,onApplied:()->Unit):AlertDialog {
-        var selected=initialSelection?.coerceIn(L10n.supported.indices) ?: L10n.supported.indexOf(L10n.language(context)).coerceAtLeast(0)
+        var selected = initialSelection?.takeIf { it in L10n.supported.indices }
+            ?: defaultIndex(context, required)
         val dialog=AlertDialog.Builder(context)
             .setTitle("语言 / Language\n言語 / 언어")
             .setSingleChoiceItems(L10n.nativeNames.toTypedArray(),selected){d,which->

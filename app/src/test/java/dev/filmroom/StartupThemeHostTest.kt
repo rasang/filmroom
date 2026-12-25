@@ -59,10 +59,14 @@ class StartupThemeHostTest {
             assertEquals(dark,(first.window.decorView.background as ColorDrawable).color)
             assertEquals(0,first.window.decorView.systemUiVisibility and (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR))
             val dialog=ShadowAlertDialog.getLatestAlertDialog();assertTrue(dialog.isShowing)
-            assertEquals(0,dialog.listView.checkedItemPosition);assertFalse(L10n.hasChosen(app))
+            assertEquals(L10n.supported.indexOf("en"),dialog.listView.checkedItemPosition);assertFalse(L10n.hasChosen(app))
             assertEquals(listOf("中文","English","日本語","한국어"),(0 until dialog.listView.adapter.count).map{dialog.listView.adapter.getItem(it).toString()})
             val floating=value(dialog.context,android.R.attr.colorBackgroundFloating)
             assertEquals("Language chooser must match the neutral panel",Color.rgb(34,34,34),floating)
+            // Keep the editor in Chinese so the recreation below is the one under test.
+            idle()
+            dialog.listView.performItemClick(dialog.listView.getChildAt(0), 0, 0L)
+            assertFalse(L10n.hasChosen(app))
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();idle()
             assertEquals("zh",L10n.language(app));assertTrue(L10n.hasChosen(app))
             val vm=ViewModelProvider(first)[EditorViewModel::class.java]

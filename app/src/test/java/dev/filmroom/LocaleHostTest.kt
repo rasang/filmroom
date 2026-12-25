@@ -31,30 +31,52 @@ class LocaleHostTest {
         L10n.initialize(app)
         android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale",Float::class.javaPrimitiveType).apply{isAccessible=true}.invoke(null,0f)
     }
-    private fun verifyFreshChinesePicker(){
-        assertFalse(L10n.hasChosen(app));assertEquals("zh",L10n.language(app))
+    private fun verifyFirstChoice(tag: String, confirm: String) {
+        val preferences = app.getSharedPreferences("filmroom-language", 0)
         Robolectric.buildActivity(MainActivity::class.java).setup().use {
-            assertEquals("取消",L10n.text(R.string.text_2cd0f3be8738))
-            val dialog=ShadowAlertDialog.getLatestAlertDialog()
-            assertTrue(dialog.isShowing);assertEquals(0,dialog.listView.checkedItemPosition)
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(dialog.isShowing)
+            assertEquals(L10n.supported.indexOf(tag), dialog.listView.checkedItemPosition)
+            val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            assertEquals(confirm, button.text.toString())
+            assertFalse(L10n.hasChosen(app))
+            assertFalse(preferences.contains("language"))
+
+            button.performClick()
+            assertTrue(L10n.hasChosen(app))
+            assertEquals(tag, L10n.language(app))
         }
     }
-    @Test @Config(qualifiers="ja-rJP-w360dp-h780dp-mdpi") fun japaneseSystemFirstEntryStillDefaultsChinese(){verifyFreshChinesePicker()}
-    @Test @Config(qualifiers="ko-rKR-w360dp-h780dp-mdpi") fun koreanSystemFirstEntryStillDefaultsChinese(){verifyFreshChinesePicker()}
-    @Test fun defaultIsChineseIndependentOfSystemAndUpgradeDoesNotSkipChoice(){
-        RuntimeEnvironment.setQualifiers("en-rUS-w360dp-h780dp-mdpi")
-        app.getSharedPreferences("local-session",0).edit().putString("source","existing-photo").commit()
-        assertEquals("zh",L10n.language(app));assertFalse(L10n.hasChosen(app))
-        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
-            val dialog=ShadowAlertDialog.getLatestAlertDialog()
-            assertTrue(dialog.isShowing);assertEquals(0,dialog.listView.checkedItemPosition)
-            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_BACK))
-            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_BACK))
-            assertTrue(dialog.isShowing);assertFalse(L10n.hasChosen(app))
+
+    @Test @Config(qualifiers="zh-rTW-w360dp-h780dp-mdpi")
+    fun chineseSystemPreselectsChinese() = verifyFirstChoice("zh", "继续")
+
+    @Test @Config(qualifiers="ja-rJP-w360dp-h780dp-mdpi")
+    fun japaneseSystemPreselectsJapanese() = verifyFirstChoice("ja", "続ける")
+
+    @Test @Config(qualifiers="ko-rKR-w360dp-h780dp-mdpi")
+    fun koreanSystemPreselectsKorean() = verifyFirstChoice("ko", "계속")
+
+    @Test @Config(sdk=[35], qualifiers="fr-rFR-w360dp-h780dp-mdpi")
+    fun unsupportedSystemLanguagePreselectsEnglish() = verifyFirstChoice("en", "Continue")
+
+    @Test fun englishSystemPreselectsEnglishAndUpgradeStillRequiresConfirmation() {
+        app.getSharedPreferences("local-session", 0).edit().putString("source", "existing-photo").commit()
+        Robolectric.buildActivity(MainActivity::class.java).setup().use {
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(dialog.isShowing)
+            assertEquals(L10n.supported.indexOf("en"), dialog.listView.checkedItemPosition)
+            assertEquals("Continue", dialog.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK))
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK))
+            assertTrue(dialog.isShowing)
+            assertFalse(L10n.hasChosen(app))
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            assertTrue(L10n.hasChosen(app));assertEquals("zh",L10n.language(app))
+            assertTrue(L10n.hasChosen(app))
+            assertEquals("en", L10n.language(app))
         }
     }
+
     @Test fun firstChoiceRotationKeepsDraftAndConfirmedRestartDoesNotAskAgain(){
         Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
             val first=ShadowAlertDialog.getLatestAlertDialog()
@@ -65,6 +87,8 @@ class LocaleHostTest {
             val rotated=ShadowAlertDialog.getLatestAlertDialog()
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(3,rotated.listView.checkedItemPosition)
+            assertEquals("계속", rotated.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+            assertFalse(L10n.hasChosen(app))
             rotated.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals("ko",L10n.language(app));assertTrue(L10n.hasChosen(app))
@@ -185,6 +209,7 @@ class LocaleHostTest {
         Robolectric.buildActivity(SettingsActivity::class.java).setup().use { controller ->
             val a=controller.get()
             val canceled=LanguagePicker.show(a,false){}
+            assertEquals(L10n.supported.indexOf("zh"), canceled.listView.checkedItemPosition)
             shadowOf(Looper.getMainLooper()).idle()
             canceled.listView.performItemClick(canceled.listView.getChildAt(1),1,1)
             canceled.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
