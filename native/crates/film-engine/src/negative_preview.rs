@@ -277,6 +277,17 @@ impl GpuDensityAssembly {
         let encode_extra = (2 * 1024 * 1024u64).saturating_sub(released_input);
         sample_bytes.checked_add(tile_bytes.max(encode_extra))
     }
+    /// Bound the sample count for *any* alignment of a 1024x1024 core.
+    /// sample_coordinate() floors equally spaced sample centers. A half-open
+    /// integer interval of length L therefore owns at most ceil(2*thumb*L/N)
+    /// centers. Do not credit any released input bytes for variable cores.
+    #[cfg(feature="adreno-gpu")]
+    pub(crate) fn edge_reservation(&self) -> u64 {
+        let bound = |n:u32,t:u32| (2 * u64::from(t) * u64::from(n.min(1024))).div_ceil(u64::from(n));
+        let max_samples = bound(self.width,self.thumb_w) * bound(self.height,self.thumb_h);
+        u64::from(self.thumb_w) * u64::from(self.thumb_h) * 48
+            + (max_samples * 56 + 16).max(2 * 1024 * 1024)
+    }
     /// Coordinates are local to the expanded image; ownership uses core only.
     pub(crate) fn samples_for_core(&self, left:u32, top:u32, x:u32, y:u32, right:u32, bottom:u32)
         -> Vec<spektrafilm_gpu::FilmDensitySample> {
