@@ -216,14 +216,15 @@ Output that actually uses the full-library fallback has a format-specific policy
 
 | Development route | Policy |
 | --- | --- |
-| Camera CFA | `camera-matrix-linear-srgb-lensfun-v3` |
-| Fuji X-Trans | `raf-xtrans-linear-srgb-lensfun-v3` |
-| Original CFA DNG | `dng-cfa-linear-srgb-lensfun-v3` |
+| Camera CFA | `camera-matrix-linear-srgb-lensfun-v4` |
+| Fuji X-Trans | `raf-xtrans-linear-srgb-lensfun-v4` |
+| Original CFA DNG (Adobe SDK) | `dng_sdk::DEVELOPMENT_POLICY_LENSFUN` |
+| Legacy CFA DNG | `dng-cfa-linear-srgb-lensfun-v3` |
 
-Prior Lensfun v1/v2 spools must be
-redeveloped from the retained original source before reuse as v3. Ordinary
-routes that did not apply an external operation keep their corresponding policy.
-The manufacturer-only optical policies remain their existing embedded-v2 values.
+Changing the camera RGB highlight transition invalidates cached camera and
+X-Trans output, including Lensfun v3, embedded v2, plain v1 and uncorrected v1.
+Restore redevelops these spools from the retained original. DNG uses a
+separate color pipeline and retains its own policy.
 
 The bounded `.development.json` sidecar binds policy, source and output identity.
 A valid same-policy spool can be reused; stale, missing or corrupt cache metadata

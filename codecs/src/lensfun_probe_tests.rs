@@ -17,11 +17,14 @@ fn camera() -> CameraRaw {
 #[test]
 fn profile_has_a_distinct_warning_and_invalidates_older_linear_cache_policy() {
     let mut c = camera();
+    c.profile_corrections = false;
+    assert_eq!(c.probe().development_policy,"camera-matrix-linear-srgb-uncorrected-v2");
+    c.profile_corrections = true;
     let plain = c.probe();
-    assert_eq!(plain.development_policy,"camera-matrix-linear-srgb-v1");
+    assert_eq!(plain.development_policy,"camera-matrix-linear-srgb-v2");
     c.development.lens = crate::embedded_lens::LensStatus::Profile(crate::lensfun::rf16_for_test(150,100));
     let profile = c.probe();
-    assert_eq!(profile.development_policy,"camera-matrix-linear-srgb-lensfun-v3");
+    assert_eq!(profile.development_policy,"camera-matrix-linear-srgb-lensfun-v4");
     assert_eq!(profile.width,plain.width);
     assert_eq!(profile.height,plain.height);
     assert!(profile.warnings.iter().any(|w|w.code=="LENSFUN_DISTORTION_APPLIED"));
@@ -45,7 +48,7 @@ fn optics_warnings_and_policy_describe_each_selected_operation_without_double_cl
     assert!(codes.contains(&"LENSFUN_DISTORTION_APPLIED"));
     assert!(codes.contains(&"LENSFUN_TCA_APPLIED"));
     assert!(codes.contains(&"LENSFUN_VIGNETTING_APPLIED"));
-    assert_eq!(p.development_policy,"camera-matrix-linear-srgb-lensfun-v3");
+    assert_eq!(p.development_policy,"camera-matrix-linear-srgb-lensfun-v4");
     c.development.lens_extras=embedded_optics::from_metadata(&EmbeddedLensCorrections {
         tca:EmbeddedOpticsState::Ready(EmbeddedTca::Sony{red:vec![0;11],blue:vec![0;11],distortion:None}),
         vignette:EmbeddedOpticsState::Ready(EmbeddedVignette::Sony{samples:vec![0;11]}),
@@ -56,10 +59,10 @@ fn optics_warnings_and_policy_describe_each_selected_operation_without_double_cl
     assert!(codes.contains(&"EMBEDDED_LENS_VIGNETTING_NOT_APPLIED"));
     assert!(!codes.iter().any(|s|s.starts_with("LENSFUN_TCA")||s.starts_with("LENSFUN_VIGNETTING")));
     c.development.lens=crate::embedded_lens::LensStatus::Missing;
-    assert_eq!(c.probe().development_policy,"camera-matrix-linear-srgb-embedded-v2");
+    assert_eq!(c.probe().development_policy,"camera-matrix-linear-srgb-embedded-v3");
     c.development.lens_extras.tca=State::Unsupported;
     let p=c.probe();let codes:Vec<_>=p.warnings.iter().map(|w|w.code).collect();
-    assert_eq!(p.development_policy,"camera-matrix-linear-srgb-v1");
+    assert_eq!(p.development_policy,"camera-matrix-linear-srgb-v2");
     assert!(codes.contains(&"EMBEDDED_LENS_TCA_NOT_APPLIED"));
     assert!(!codes.iter().any(|s|s.ends_with("_APPLIED")&&!s.ends_with("_NOT_APPLIED")));
 }

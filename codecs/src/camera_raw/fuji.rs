@@ -170,12 +170,12 @@ impl FujiRaw {
         };
         if self.plan.xtrans {
             p.development_policy=if !self.camera.profile_corrections {
-                "raf-xtrans-linear-srgb-uncorrected-v1"
+                "raf-xtrans-linear-srgb-uncorrected-v2"
             } else if self.camera.development.lens_profile.as_ref().is_some_and(|p|p.has_applied()) {
-                "raf-xtrans-linear-srgb-lensfun-v3"
+                "raf-xtrans-linear-srgb-lensfun-v4"
             } else if self.camera.development.lens_extras.has_ready() {
-                "raf-xtrans-linear-srgb-embedded-v2"
-            } else { "raf-xtrans-linear-srgb-v1" };
+                "raf-xtrans-linear-srgb-embedded-v3"
+            } else { "raf-xtrans-linear-srgb-v2" };
         }
         p
     }

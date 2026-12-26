@@ -106,15 +106,18 @@ Data、Adobe 转换私有标记以及非单位或非法 DefaultScale 同样排�
 
 | 显影策略 | 使用位置 |
 | --- | --- |
-| `camera-matrix-linear-srgb-embedded-v2` | 已准入厂商内嵌项目的普通 CFA 路径 |
-| `raf-xtrans-linear-srgb-embedded-v2` | 已准入厂商内嵌项目的 X-Trans 路径 |
-| `camera-matrix-linear-srgb-lensfun-v3` | 相机 CFA 路径实际采用完整 Lensfun 库中至少一项操作 |
-| `raf-xtrans-linear-srgb-lensfun-v3` | Fuji X-Trans 实际采用外部配置 |
-| `dng-cfa-linear-srgb-lensfun-v3` | 通过原机来源检查的 CFA DNG 实际采用外部配置 |
+| `camera-matrix-linear-srgb-v2` / `raf-xtrans-linear-srgb-v2` | 相机矩阵 / X-Trans，未应用镜头校正 |
+| `camera-matrix-linear-srgb-uncorrected-v2` / `raf-xtrans-linear-srgb-uncorrected-v2` | 用户关闭镜头校正 |
+| `camera-matrix-linear-srgb-embedded-v3` | 已准入厂商内嵌项目的普通 CFA 路径 |
+| `raf-xtrans-linear-srgb-embedded-v3` | 已准入厂商内嵌项目的 X-Trans 路径 |
+| `camera-matrix-linear-srgb-lensfun-v4` | 相机 CFA 路径实际采用完整 Lensfun 库中至少一项操作 |
+| `raf-xtrans-linear-srgb-lensfun-v4` | Fuji X-Trans 实际采用外部配置 |
+| `dng_sdk::DEVELOPMENT_POLICY_LENSFUN` | 应用内通过原机来源检查并采用外部配置的 CFA DNG |
+| `dng-cfa-linear-srgb-lensfun-v3` | 旧版 CFA DNG 测试路径 |
 
-策略版本参与缓存身份。此前 Lensfun v1 / v2 工作副本不能当作 v3 输出复用；
-从保留的原始文件重新显影并完成新副本后，才更新缓存身份。未采用外部操作的
-路径保留对应策略。重建失败或取消时保留原始文件、会话和旧副本，仅清理新建
+策略版本参与缓存身份。相机矩阵和 X-Trans 的高光褪色过渡已更新，包括关闭校正
+和没有匹配镜头的路径。旧副本从保留的原始文件重新显影，完成后才更新缓存身份。
+DNG 保留原策略。重建失败或取消时保留原始文件、会话和旧副本，仅清理新建
 输出，沿用手动重试，不自动循环。重开会执行最新 metadata probe；仅提示有
 变化而像素策略未变时，照片信息仍可更新。
 

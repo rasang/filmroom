@@ -157,9 +157,17 @@ DefaultScale 与空间 ProfileGainTableMap 的组合、其他必需 opcode，以
 
 验证范围与剩余项见 [标准兼容验证](docs/DNG-STANDARD-COMPAT.md)。
 
+## 相机 RAW 高光褪色
+
+相机矩阵和 X-Trans 路径沿用 rawler 的去马赛克或现有 X-Trans 插值、白平衡和
+D65 矩阵运算。镜头校正完成后，`camera_color.rs` 在同一块内存中校色。以线性
+RGB 最大分量为准，1 以内保留原值和负值归零规则。1 到 5 之间逐步混入中性光，
+保留三通道色差的比例，平滑接回原有的高光褪色。中性灰和 5 以上的响应不变。
+这一步只影响使用相机矩阵的 RAW，DNG 和 Nikon sNEF 的颜色处理独立。
+
 ## Lensfun 缺失参数回退
 
 本轮的最终构建、真实 RAW 对照、应用/JNI 回归和主机库体积测量见
 [完整库验证记录](docs/LENSFUN-FULL-VALIDATION.md)。
 
-固定 Lensfun 快照的完整 56 个 XML、1,580 条镜头记录、1,059 条相机记录已编译为离线配置和索引，生产选择不再限于 RF16。原始 CFA 的 CR3、CR2、NEF、ARW、RAF、ORF、PEF、RW2 路径可在严格身份 / 卡口 / 画幅匹配后逐项补齐缺失参数；有正向原机 firmware/source 证据且无任何 opcode、转换标记等排斥条件的 CFA DNG 也可进入回退，并保留 DNG 专用色彩 / 曝光处理。内嵌 `Ready`（含单位模型）或 `Unsupported` 阻止同项回退，只有 `Missing` 且来源合同允许时才尝试外部标定。共用算法支持多焦距畸变 / TCA、PA 三维插值和镜头原投影；暗角要求实际光圈与有效对焦距离，缺失或不安全时单独跳过。组合坐标只重采样一次，完整矩形连续认证先收紧边界再增加裁切，源窗口保留 8 MiB 上限。实际采用外部操作时，相机 CFA、X-Trans、原机 CFA DNG 分别使用 `camera-matrix-linear-srgb-lensfun-v3`、`raf-xtrans-linear-srgb-lensfun-v3`、`dng-cfa-linear-srgb-lensfun-v3` 缓存策略。记录全量可匹配不等于每张 RAW 三项可用、全库实拍通过或已测得 APK 增量；范围、许可、缓存及原生 oracle 见 [LENSFUN-FALLBACK](docs/LENSFUN-FALLBACK.md)。
+固定 Lensfun 快照的完整 56 个 XML、1,580 条镜头记录、1,059 条相机记录已编译为离线配置和索引，生产选择不再限于 RF16。原始 CFA 的 CR3、CR2、NEF、ARW、RAF、ORF、PEF、RW2 路径可在严格身份 / 卡口 / 画幅匹配后逐项补齐缺失参数；有正向原机 firmware/source 证据且无任何 opcode、转换标记等排斥条件的 CFA DNG 也可进入回退，并保留 DNG 专用色彩 / 曝光处理。内嵌 `Ready`（含单位模型）或 `Unsupported` 阻止同项回退，只有 `Missing` 且来源合同允许时才尝试外部标定。共用算法支持多焦距畸变 / TCA、PA 三维插值和镜头原投影；暗角要求实际光圈与有效对焦距离，缺失或不安全时单独跳过。组合坐标只重采样一次，完整矩形连续认证先收紧边界再增加裁切，源窗口保留 8 MiB 上限。实际采用外部操作时，相机 CFA 和 X-Trans 分别使用 `camera-matrix-linear-srgb-lensfun-v4` 和 `raf-xtrans-linear-srgb-lensfun-v4` 缓存策略。应用内 DNG 沿用 `dng_sdk::DEVELOPMENT_POLICY_LENSFUN`。记录全量可匹配不等于每张 RAW 三项可用、全库实拍通过或已测得 APK 增量；范围、许可、缓存及原生 oracle 见 [LENSFUN-FALLBACK](docs/LENSFUN-FALLBACK.md)。

@@ -788,13 +788,13 @@ impl CameraRaw {
             warnings,
             has_alternate_forward_matrix: false,
             development_policy: if !self.profile_corrections {
-                "camera-matrix-linear-srgb-uncorrected-v1"
+                "camera-matrix-linear-srgb-uncorrected-v2"
             } else if matches!(&d.lens, crate::embedded_lens::LensStatus::Profile(_))
                 || d.lens_profile.as_ref().is_some_and(|p|p.has_applied()) {
                 crate::lensfun::DEVELOPMENT_POLICY
             } else if d.lens_extras.has_ready() {
-                "camera-matrix-linear-srgb-embedded-v2"
-            } else { "camera-matrix-linear-srgb-v1" },
+                "camera-matrix-linear-srgb-embedded-v3"
+            } else { "camera-matrix-linear-srgb-v2" },
             baseline_exposure_applied_ev: 0.,
         }
     }
@@ -1395,9 +1395,19 @@ mod tests {
                 ProcessingStep::SRgb | ProcessingStep::CropActiveArea | ProcessingStep::CropDefault
             )
         });
-        let Intermediate::ThreeColor(reference) = dev.develop_intermediate(&raw).unwrap() else {
+        // Recover the pre-fade reference using an exact power-of-two WB scale.
+        // RawDevelop would otherwise bake its discontinuity into the oracle.
+        let mut dim = raw.clone();
+        for v in &mut dim.wb_coeffs[..3] {
+            *v /= 64.;
+        }
+        let Intermediate::ThreeColor(mut reference) = dev.develop_intermediate(&dim).unwrap() else {
             panic!()
         };
+        for rgb in &mut reference.data {
+            assert!(rgb.iter().all(|&v| v < 1.));
+            *rgb = crate::develop::fade_highlights(rgb.map(|v| 64. * v));
+        }
         for orientation in 1..=8 {
             let d = descriptor(&raw, orientation).unwrap();
             assert_eq!(d.cpp, 3);

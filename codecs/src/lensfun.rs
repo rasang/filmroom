@@ -24,7 +24,7 @@ use optics::{TcaCorrection, VignettingCorrection};
 /// Bump this policy whenever the selected coefficients, reference domain,
 /// interpolation or resampling policy changes. Android persists it with the
 /// linear spool and rebuilds caches from an older development policy.
-pub(crate) const DEVELOPMENT_POLICY: &str = "camera-matrix-linear-srgb-lensfun-v3";
+pub(crate) const DEVELOPMENT_POLICY: &str = "camera-matrix-linear-srgb-lensfun-v4";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LensfunCorrection {

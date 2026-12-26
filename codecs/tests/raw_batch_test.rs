@@ -10,7 +10,7 @@ fn descriptor(w:usize,h:usize,cpp:usize)->Dng {
 #[test] fn large_dimensions_and_linear_default_use_existing_budget_accounting() {
  for (w,h) in [(4080,3072),(10000,5000),(10000,5200),(12000,4000),(32768,1586)] {
   for cpp in [1,3] { for memory in [32,33,64,128] {
-   let d=descriptor(w,h,cpp);let mut b=Budget{memory_budget_mi_b:memory,disk_budget_bytes:1024*MIB,raw_batch:RawBatch::Standard};
+   let d=descriptor(w,h,cpp);let mut b=Budget{profile_corrections:true,memory_budget_mi_b:memory,disk_budget_bytes:1024*MIB,raw_batch:RawBatch::Standard};
    let classic=admit(&d,&b);
    for mode in [RawBatch::Auto,RawBatch::Small,RawBatch::Standard,RawBatch::Large] {
     b.raw_batch=mode;let got=admit(&d,&b);
@@ -35,7 +35,7 @@ fn descriptor(w:usize,h:usize,cpp:usize)->Dng {
 #[test] fn invalid_memory_cannot_be_laundered_by_a_small_preference() {
  let d=descriptor(4096,3072,1);
  for mode in [RawBatch::Auto,RawBatch::Small,RawBatch::Standard,RawBatch::Large] {
-  let b=Budget{memory_budget_mi_b:u64::MAX,disk_budget_bytes:1024*MIB,raw_batch:mode};
+  let b=Budget{profile_corrections:true,memory_budget_mi_b:u64::MAX,disk_budget_bytes:1024*MIB,raw_batch:mode};
   assert_eq!(admit(&d,&b).unwrap_err().code,"MEMORY_BUDGET");
  }
 }

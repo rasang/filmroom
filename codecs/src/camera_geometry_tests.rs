@@ -260,6 +260,28 @@ fn identity_and_unavailable_metadata_keep_the_existing_pixels_and_skip_backing()
 }
 
 #[test]
+fn camera_wb_crossing_white_does_not_make_a_pink_edge() {
+    let mut d = development();
+    d.disable_profile_corrections();
+    d.matrix = rawler::imgop::xyz::XYZ_TO_SRGB_D65.as_flattened().to_vec();
+    d.wb = [2., 1., 1., f32::NAN];
+    d.baseline_exposure_ev = 0.;
+    let scratch = Scratch::new();
+    let (path, _file) = scratch.output();
+    let sink = CameraRgbSink::new(&d, &path).unwrap();
+    // The camera samples are below white. Only the calibrated red crosses 1.
+    let data = (0..d.active.w).flat_map(|i| {
+        [if i % 2 == 0 { 0.4999 } else { 0.5001 }, 0.112, 0.217]
+    }).collect();
+    let rgb = sink.develop(&d, d.active.y, 1, data, &AtomicBool::new(false)).unwrap();
+    let [a, b] = [rgb.data[0], rgb.data[1]];
+    assert!(a[0] < 1. && a[0] > 0.999 && b[0] > 1., "{a:?} {b:?}");
+    for c in 0..3 {
+        assert!((b[c] - a[c]).abs() < 0.001, "{a:?} {b:?}");
+    }
+}
+
+#[test]
 fn camera_values_reach_geometry_before_color_and_exposure_is_applied_once() {
     let d = development();
     let scratch = Scratch::new(); let (path, out) = scratch.output();

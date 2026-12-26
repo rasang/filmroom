@@ -28,6 +28,11 @@ const HALO: usize = 8;
 mod geometry;
 #[path="dng_scale_develop.rs"]
 mod scale;
+#[path = "camera_color.rs"]
+mod camera_color;
+#[cfg(test)]
+pub(crate) use camera_color::fade_highlights;
+use camera_color::calibrate as calibrate_camera_tile;
 #[path="camera_geometry.rs"]
 mod camera_geometry;
 pub(crate) use camera_geometry::{CameraRgbSink, admit_geometry, optics_source_position, qualify_optics};
@@ -240,7 +245,7 @@ fn develop_dng_tile_cancel(
     if let Some(profile) = &d.profile {
         profile.develop(d.active, y, h, data, d.baseline_exposure_ev, cancel)
     } else {
-        develop_tile_cancel(development, y, h, data, cancel)
+        develop_dng_matrix_tile(development, y, h, data, cancel)
     }
 }
 
@@ -254,7 +259,7 @@ fn camera_tile(d:&Development,y:usize,h:usize,data:Vec<f32>)->Result<rawler::pix
 }
 /// Calibrate an already demosaiced camera RGB tile without repeating geometry,
 /// black/white normalization, cropping, or the exposure baseline.
-fn calibrate_camera_tile(d:&Development,camera:rawler::pixarray::Color2D<f32,3>,cancel:&AtomicBool)->Result<rawler::pixarray::Color2D<f32,3>> {
+fn calibrate_dng_matrix_tile(d:&Development,camera:rawler::pixarray::Color2D<f32,3>,cancel:&AtomicBool)->Result<rawler::pixarray::Color2D<f32,3>> {
     let mut linear=d.clone();
     linear.cpp=3;linear.width=camera.width;linear.height=camera.height;
     linear.active=Rect{x:0,y:0,w:camera.width,h:camera.height};
@@ -263,7 +268,7 @@ fn calibrate_camera_tile(d:&Development,camera:rawler::pixarray::Color2D<f32,3>,
     linear.lens_extras=Default::default();
     linear.lens_profile=None;
     linear.lens_reference=linear.active;
-    develop_tile_cancel(&linear,0,camera.height,camera.data.into_iter().flatten().collect(),cancel)
+    develop_dng_matrix_tile(&linear,0,camera.height,camera.data.into_iter().flatten().collect(),cancel)
 }
 fn calibrate_camera(d:&Dng,mut camera:rawler::pixarray::Color2D<f32,3>,cancel:&AtomicBool)->Result<rawler::pixarray::Color2D<f32,3>> {
     if let Some(color)=&d.cfa_color {
@@ -277,11 +282,27 @@ fn calibrate_camera(d:&Dng,mut camera:rawler::pixarray::Color2D<f32,3>,cancel:&A
         }
         pix_finite(camera)
     } else {
-        calibrate_camera_tile(&Development::from(d),camera,cancel)
+        calibrate_dng_matrix_tile(&Development::from(d),camera,cancel)
     }
 }
 
+/// Non-DNG camera strips without optical resampling. The geometry path
+/// runs the same calibration on already interpolated camera RGB.
 pub(crate) fn develop_tile_cancel(
+    d: &Development,
+    y: usize,
+    h: usize,
+    data: Vec<f32>,
+    cancel: &AtomicBool,
+) -> Result<rawler::pixarray::RgbF32> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(err("CANCELLED", "develop"));
+    }
+    calibrate_camera_tile(d, camera_tile(d, y, h, data)?, cancel)
+}
+
+// Keep the legacy DNG matrix and gain map fallback on its original transform.
+fn develop_dng_matrix_tile(
     d: &Development,
     y: usize,
     h: usize,
