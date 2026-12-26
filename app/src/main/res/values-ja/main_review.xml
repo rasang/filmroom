@@ -1,0 +1,19 @@
+<resources>
+    <string name="review_close">閉じる</string>
+    <string name="review_language">言語 / Language</string>
+    <string name="review_reframe">写真ごとに構図はリセットされます。</string>
+    <string name="review_confirm_each">削除するたびに確認します。</string>
+    <string name="review_log_period">ログの対象期間</string>
+    <string name="review_minutes">%1$d 分</string>
+    <string name="review_custom">指定</string>
+    <string name="review_backup_out">ZIP ファイルを保存</string>
+    <string name="review_backup_in">復元内容を確認</string>
+    <string name="review_backup_note">暗号化されません。写真ファイルは含まれません。</string>
+    <string name="review_restore_settings">設定を %1$d 件上書き</string>
+    <string name="review_restore_recipes">レシピを %1$d 件統合</string>
+    <string name="review_restore_history">履歴を %1$d 件統合</string>
+    <string name="review_restore_warn">写真の削除設定を含む</string>
+    <string name="review_restore_same">同名なら別名で保存</string>
+    <string name="review_restore_skip">重複はスキップ</string>
+    <string name="review_restore_grant">写真は含まれません。復元後に写真へのアクセスを再度許可してください。</string>
+</resources>

@@ -14,6 +14,10 @@ android {
     compileSdk = 35
     buildToolsVersion = "35.0.0"
     defaultConfig { applicationId = "dev.filmroom"; minSdk = 29; targetSdk = 35; versionCode = 121; versionName = "0.1.24"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    // Opt-in side-by-side installation for UI QA. Regular builds keep the release identity.
+    val previewInstall = providers.gradleProperty("filmroomUiReview").orNull == "true"
+    if (previewInstall) defaultConfig.applicationId = "dev.filmroom.review2"
+    defaultConfig.manifestPlaceholders["launcherName"] = if (previewInstall) "Filmroom UI 2" else "@string/app_name"
     // Optional distribution ABI filter; default source build retains both tested ABIs.
     providers.gradleProperty("filmroomAbi").orNull?.let { abi ->
         require(abi in setOf("arm64-v8a", "x86_64")) { "Unsupported filmroomAbi" }

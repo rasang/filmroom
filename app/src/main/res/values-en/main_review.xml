@@ -1,0 +1,19 @@
+<resources>
+    <string name="review_close">Close</string>
+    <string name="review_language">Language</string>
+    <string name="review_reframe">Framing resets for each new photo.</string>
+    <string name="review_confirm_each">You will still confirm each deletion.</string>
+    <string name="review_log_period">Log time range</string>
+    <string name="review_minutes">%1$d min</string>
+    <string name="review_custom">Custom</string>
+    <string name="review_backup_out">Save as a ZIP file</string>
+    <string name="review_backup_in">Review before restoring</string>
+    <string name="review_backup_note">Unencrypted. Photo files are excluded.</string>
+    <string name="review_restore_settings">Replace %1$d settings</string>
+    <string name="review_restore_recipes">Merge %1$d recipes</string>
+    <string name="review_restore_history">Merge %1$d records</string>
+    <string name="review_restore_warn">Includes deletion preferences</string>
+    <string name="review_restore_same">Keep both if names match</string>
+    <string name="review_restore_skip">Skip duplicates</string>
+    <string name="review_restore_grant">Photos are not included. Grant access to them again after restoring.</string>
+</resources>

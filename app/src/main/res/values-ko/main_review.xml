@@ -1,0 +1,19 @@
+<resources>
+    <string name="review_close">닫기</string>
+    <string name="review_language">언어 / Language</string>
+    <string name="review_reframe">새 사진의 구도는 항상 초기화됩니다.</string>
+    <string name="review_confirm_each">삭제할 때마다 확인합니다.</string>
+    <string name="review_log_period">로그 시간 범위</string>
+    <string name="review_minutes">%1$d분</string>
+    <string name="review_custom">직접 입력</string>
+    <string name="review_backup_out">ZIP 파일로 저장</string>
+    <string name="review_backup_in">복원할 내용 미리 보기</string>
+    <string name="review_backup_note">암호화되지 않으며 사진 파일은 포함되지 않습니다.</string>
+    <string name="review_restore_settings">설정 %1$d개 덮어쓰기</string>
+    <string name="review_restore_recipes">레시피 %1$d개 병합</string>
+    <string name="review_restore_history">기록 %1$d개 병합</string>
+    <string name="review_restore_warn">사진 삭제 설정 포함</string>
+    <string name="review_restore_same">같은 이름은 별도 저장</string>
+    <string name="review_restore_skip">중복 건너뛰기</string>
+    <string name="review_restore_grant">사진은 포함되지 않습니다. 복원 후 사진 접근을 다시 허용해 주세요.</string>
+</resources>

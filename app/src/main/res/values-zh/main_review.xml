@@ -1,0 +1,19 @@
+<resources>
+    <string name="review_close">关闭</string>
+    <string name="review_language">语言 / Language</string>
+    <string name="review_reframe">新照片始终重新构图。</string>
+    <string name="review_confirm_each">每次删除仍需确认。</string>
+    <string name="review_log_period">日志时间范围</string>
+    <string name="review_minutes">%1$d 分钟</string>
+    <string name="review_custom">自定义</string>
+    <string name="review_backup_out">保存 ZIP 文件</string>
+    <string name="review_backup_in">先查看将恢复的内容</string>
+    <string name="review_backup_note">备份未加密，不含照片文件。</string>
+    <string name="review_restore_settings">覆盖 %1$d 项设置</string>
+    <string name="review_restore_recipes">合并 %1$d 个配方</string>
+    <string name="review_restore_history">合并 %1$d 条记录</string>
+    <string name="review_restore_warn">含照片删除选项</string>
+    <string name="review_restore_same">同名另存</string>
+    <string name="review_restore_skip">重复跳过</string>
+    <string name="review_restore_grant">不含照片文件。恢复后需要重新授权访问图片。</string>
+</resources>
