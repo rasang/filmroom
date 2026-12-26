@@ -1,0 +1,19 @@
+name: Check picker CPU parity
+on:
+  push:
+    branches: [ "test/film-picker-cpu-faccb46" ]
+permissions:
+  contents: read
+jobs:
+  picker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare picker and editor using the real CPU engine
+        working-directory: native
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 test --locked -p film-engine --lib --features precision-f64,adreno-gpu picker_matches_cpu_recipe_and_never_meters_the_card -- --nocapture
