@@ -3,7 +3,7 @@ package dev.filmroom.ui
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import dev.filmroom.model.CropSettings
+import dev.filmroom.model.EditorState
 import org.robolectric.annotation.GraphicsMode
 import android.os.Looper
 import android.os.SystemClock
@@ -64,6 +64,7 @@ class FilmPickerOverlayHostTest {
         var rows=cards.keys.map{FilmPickerChoice(it,it)}
         var chosen=rows[0].id
         var applies=0
+        var onChoose: (String) -> Unit = {}
         val source=FilmPickerCompactSource(compact,filterRow,filters,toggle,carousel,strip,cards,TextView(a))
         private val hostLayout=FrameLayout.LayoutParams(360,160,Gravity.BOTTOM)
         init{
@@ -80,7 +81,7 @@ class FilmPickerOverlayHostTest {
             layout()
         }
         val picker=FilmPickerOverlay(a,editor,source,{rows},{chosen},{true},
-            {chosen=it;applies++},{},photo?.let{FilmPickerPhoto(it,it.width,it.height,CropSettings())})
+            {chosen=it;applies++;onChoose(it)},{},photo?.let{FilmPickerPhoto(it,it.width,it.height,EditorState()) { id -> EditorState(filmStock=id) }})
         fun attach(){host.addView(picker,FrameLayout.LayoutParams(-1,-1));layout()}
         fun layout(){
             host.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
@@ -177,11 +178,86 @@ class FilmPickerOverlayHostTest {
         f.picker.refreshChoices();f.layout();waitFor(bw)
         assertEquals(neutral,bw.thumbnail!!.getPixel(96,96))
         assertNull(cards.last().thumbnail)
+        val beforeFold = bw.thumbnail
+        f.onChoose = { id ->
+            f.picker.syncPreview(photo, EditorState(filmStock = id)) { null }
+            assertSame("keep the visible tile until the fold ends", beforeFold, bw.thumbnail)
+        }
         f.picker.pick(bw.stockId,bw);f.settle()
         assertEquals(1,f.applies)
         assertSame(f.strip,bw.parent)
         assertTrue(cards.all{it.thumbnail==null})
         assertFalse(photo.isRecycled)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk=[35],qualifiers="w360dp-h720dp-mdpi")
+    fun openingAndContinuousScrollKeepNativeWorkIdleAndChangingOnlyBrightnessRefreshesTheSameCards() {
+        val bitmap = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888).apply { eraseColor(-1) }
+        val ids = FilmPickerColors.read(java.io.File("src/main/assets/film-picker.lut").inputStream()).ids.toList()
+        val f = Fixture(shared = true, ids = ids, photo = bitmap)
+        val calls = java.util.concurrent.CopyOnWriteArrayList<EditorState>()
+        val engine = object : dev.filmroom.engine.FilmPickerRefiner {
+            override fun meter(method: String) = null
+            override fun interrupt() = Unit
+            override suspend fun render(params: EditorState): Bitmap {
+                calls.add(params)
+                return Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(if (params.brightness > 0f) 0xff223344.toInt() else 0xff556677.toInt())
+                }
+            }
+        }
+        fun change(ev: Float) {
+            val p = EditorState(filmStock = ids.first(), brightness = ev)
+            f.picker.syncPreview(bitmap, p) {
+                FilmPickerPhoto(bitmap, 64, 48, p, refiner = engine) { id -> p.copy(filmStock = id) }
+            }
+        }
+        fun idle(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+        fun awaitColor(card: FilmStockCard, color: Int) {
+            val deadline = System.nanoTime() + 8_000_000_000L
+            while (card.thumbnail?.getPixel(60, 60) != color && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+                idle(20)
+            }
+            assertEquals(color, card.thumbnail?.getPixel(60, 60))
+        }
+        f.host.addView(f.picker, FrameLayout.LayoutParams(-1, -1))
+        f.picker.preview(150f)
+        f.layout()
+        change(1f)
+        try {
+            idle(400)
+            assertTrue(calls.isEmpty())
+            f.picker.expand()
+            f.layout()
+            f.picker.onWindowFocusChanged(true)
+            idle(320)
+            val grid = f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+            repeat(12) {
+                grid.scrollTo(0, (it + 1) * 180)
+                idle(60)
+                assertTrue("must not refine while scrolling", calls.isEmpty())
+            }
+            assertEquals("expected the viewport to move across twelve rows", 12 * 180, grid.scrollY)
+            val cards = f.cards.values.filterIsInstance<FilmStockCard>()
+            val visible = cards.filter { it.bottom > grid.scrollY && it.top < grid.scrollY + grid.height }
+            val target = visible.first()
+            assertNotEquals("expected the initial stock to have scrolled out", ids.first(), target.stockId)
+            f.picker.setStoryVisible(true)
+            idle(400)
+            assertTrue("the story covers the grid", calls.isEmpty())
+            f.picker.setStoryVisible(false)
+            awaitColor(target, 0xff223344.toInt())
+            assertTrue(calls.isNotEmpty())
+            assertTrue(calls.all { p -> p.brightness == 1f && visible.any { it.stockId == p.filmStock } })
+            change(-1f)
+            awaitColor(target, 0xff556677.toInt())
+            assertEquals(-1f, calls.last().brightness)
+            assertEquals(0, f.applies)
+        } finally {
+            f.picker.dismiss(false)
+        }
+        assertTrue(f.cards.values.filterIsInstance<FilmStockCard>().all { it.thumbnail == null })
     }
 
     @Test fun aSingleTabAndTheSameCardSurviveDragExpandedAndClose(){

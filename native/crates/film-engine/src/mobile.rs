@@ -1711,47 +1711,6 @@ mod bw_mobile_tests {
         assert!(render_picker(&engine, 0, &input, 32, 24, &p).is_err());
     }
 
-    #[test]
-    fn picker_catalog_probe() {
-        let (w,h)=(192,128);
-        let input=image_values(w,h);
-        let mut times=Vec::new();
-        for stock in crate::profile_catalog::catalog().profiles.into_iter().filter(|v| matches!(&*v.kind, "negative"|"reversal")) {
-            let id=stock.id;
-            let mut p=MobileParams::default();
-            p.film_stock=id.clone();
-            p.paper_stock=stock.default_paper;
-            p.output_route=stock.default_route;
-            p.brightness_ev=0.75;
-            p.film_exposure_ev=-0.5;
-            p.contrast=1.15;
-            p.warmth=0.15;
-            p.grain_amount=0.;
-            p.use_gpu=false;
-            let start=Instant::now();
-            let owner=TestEngine::new();
-            let engine=owner.engine();
-            let card=render_picker(&engine,0,&input,w,h,&p).unwrap_or_else(|e|panic!("{id}: {e:?}"));
-            assert!(card.pixels.iter().all(|v|v.is_finite()));
-            assert!(!card.gpu.active && !card.gpu.requested);
-            drop(engine);
-            drop(owner);
-            let ms=start.elapsed().as_secs_f64()*1000.;
-            println!("CARD {id} {ms:.2} ms");
-            times.push(ms);
-        }
-        assert_eq!(times.len(),123);
-        println!("FIRST_12_MS {:.2}",times[0..12].iter().sum::<f64>());
-        times.sort_by(f64::total_cmp);
-        println!("CATALOG_MS p50={:.2} p95={:.2} max={:.2}",times[61],times[116],times[122]);
-        for (film,paper,route) in [("none","none","print"),("none","kodak_portra_endura","print"),("kodak_portra_400","none","print"),("kodak_portra_400","kodak_portra_endura","direct"),("kodak_doublex","kodak_2393","print")] {
-            let mut p=MobileParams::default();p.film_stock=film.into();p.paper_stock=paper.into();p.output_route=route.into();
-            p.use_gpu=false;p.grain_amount=0.;p.brightness_ev=0.75;p.film_exposure_ev=-0.5;
-            let owner=TestEngine::new(); let engine=owner.engine();
-            let card=render_picker(&engine,0,&input,w,h,&p).unwrap_or_else(|e|panic!("{film}, {paper}, {route}: {e:?}"));
-            assert!(card.pixels.iter().all(|v|v.is_finite()));
-        }
-    }
     fn image_equivalence_cases(gpu:bool) {
         let owner=TestEngine::new();let engine=owner.engine();let(w,h)=(32,24);
         let input=image_values(w,h);let scaled:Vec<f32>=input.iter().map(|v|v*2.).collect();

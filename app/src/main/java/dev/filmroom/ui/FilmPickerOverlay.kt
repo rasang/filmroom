@@ -48,7 +48,7 @@ internal class FilmPickerOverlay(
     private val editable:()->Boolean,
     private val choose:(String)->Unit,
     private val dismissed:()->Unit,
-    private val previewSource:FilmPickerPhoto?=null,
+    private var previewSource:FilmPickerPhoto?=null,
 ):FrameLayout(context) {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
     private fun clamp(x:Float)=x.coerceIn(0f,1f)
@@ -314,6 +314,72 @@ internal class FilmPickerOverlay(
     private fun cardHeight()=if(previewSource==null)compactHeight()
         else maxOf(compactHeight()+dp(12),minOf(cardWidth(),dp(184))+footerHeight)
 
+    private var touching = false
+    private var focused = true
+    private var storyVisible = false
+    private var regroupUntil = 0L
+    private val refine = Runnable {
+        if (canRefine()) previews?.refineVisible()
+    }
+
+    private fun canRefine() = committed && fraction == 1f && !closing && !closed &&
+        focused && !touching && !storyVisible && isAttachedToWindow && windowVisibility == VISIBLE
+
+    // The full-screen stock story shares this window, so the grid never loses window focus.
+    fun setStoryVisible(visible: Boolean) {
+        if (storyVisible == visible) return
+        storyVisible = visible
+        afterMotion()
+    }
+
+    private fun interruptRefinement() {
+        removeCallbacks(refine)
+        previews?.pause()
+    }
+
+    private fun afterMotion() {
+        interruptRefinement()
+        if (previews != null && canRefine()) {
+            postDelayed(refine, maxOf(150L, regroupUntil - android.os.SystemClock.uptimeMillis()))
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            touching = true
+            interruptRefinement()
+        }
+        val handled = super.dispatchTouchEvent(event)
+        if (!handled || event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            touching = false
+            afterMotion()
+        }
+        return handled
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        focused = hasWindowFocus
+        afterMotion()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (mounted) afterMotion()
+    }
+
+    /** An async restore or edit can change the recipe without changing the selected stock. */
+    fun syncPreview(original: android.graphics.Bitmap?, params: dev.filmroom.model.EditorState, make: () -> FilmPickerPhoto?) {
+        // choose() can synchronously publish the new stock just before dismiss() starts the fold.
+        if (selectionChanged || closing || closed) return
+        if (previewSource?.original === original && previewSource?.parameters == params) return
+        interruptRefinement()
+        previews?.close()
+        previewSource = make()
+        previews = if (mounted) previewSource?.let { FilmPickerPreviews(context.assets, it) } else null
+        scheduleThumbnails()
+    }
+
     /** Keep the viewport ahead of a single prefetched row. No entire-catalog render on open. */
     private fun scheduleThumbnails(){
         val worker=previews ?: return
@@ -325,13 +391,16 @@ internal class FilmPickerOverlay(
         val visible=ArrayList<FilmStockCard>()
         val adjacent=ArrayList<FilmStockCard>()
         for((i,slot) in slots.withIndex()){
-            if(slot.heading || slot.y+height<=first-extra || slot.y>=end+extra)continue
+            if(slot.y>=end+extra)break
+            if(slot.heading || slot.y+height<=first-extra)continue
             val card=deck.getChildAt(i) as? FilmStockCard ?: continue
             if(card===noFilm && noFilmInHeading)continue
             if(slot.y+height>first && slot.y<end)visible.add(card) else adjacent.add(card)
         }
+        val visibleCount = visible.size
         visible.addAll(adjacent)
-        worker.show(visible)
+        worker.show(visible, visibleCount)
+        afterMotion()
     }
     private fun applyChoices(updated:List<FilmPickerChoice>){
         choicesNow = updated.filter { it.id in compact.cards }
@@ -354,6 +423,8 @@ internal class FilmPickerOverlay(
         val selected = choicesNow.indexOfFirst { it.id == current() }
         pendingAnchor = if (grid.scrollY == 0) null else
             (visible.firstOrNull { it.compactIndex == selected } ?: visible.firstOrNull())?.compactIndex
+        interruptRefinement()
+        regroupUntil = android.os.SystemClock.uptimeMillis() + 310L
         reflow.capture()
         buildDeck()
         requestLayout()
@@ -467,6 +538,7 @@ internal class FilmPickerOverlay(
         if(!mounted||closing)return
         reflow.cancel()
         pendingAnchor = null
+        interruptRefinement()
         filterChanged=true;start.clear();filmScroll=0
         grid.scrollTo(0,0);top.visibility=GONE
         applyChoices(choices())
@@ -740,6 +812,7 @@ internal class FilmPickerOverlay(
         mount()
         committed=true;render(maxOf(fraction, FilmPickerMotion.dragProgress(guideLift, travel)))
         between(1f,280){
+            afterMotion()
             if(!isInTouchMode)compact.toggle.requestFocus()
             compact.toggle.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
             if (onExpanded != null) {
@@ -755,16 +828,18 @@ internal class FilmPickerOverlay(
     }
     private fun stopPull(closeNow:Boolean){
         if(closing||!committed)return
-        if(closeNow){haptic();dismiss()}else between(1f,190)
+        if(closeNow){haptic();dismiss()}else between(1f,190) { afterMotion() }
     }
     fun dismiss(animated:Boolean=true){
         if(closed||closing&&animated)return
         reflow.cancel()
         closing=true
+        interruptRefinement()
         if(animated&&mounted)between(0f,245,::finishDismiss)else finishDismiss()
     }
 
     override fun onDetachedFromWindow(){
+        interruptRefinement()
         previews?.close()
         previews=null
         super.onDetachedFromWindow()

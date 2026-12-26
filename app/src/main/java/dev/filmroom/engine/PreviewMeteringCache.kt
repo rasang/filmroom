@@ -15,6 +15,8 @@ internal class PreviewMeteringCache<T> {
     private val owner=UUID.randomUUID().toString()
     private var revision:String?=null
     private val entries=mutableMapOf<String,T>()
+    /** Read-only for speculative previews. Callers must match the source revision. */
+    fun peek(method:String):T?=synchronized(publicationLock){entries[method]}
     fun close()=synchronized(publicationLock){closed=true;entries.clear()}
     suspend fun get(key:String,method:String,build:suspend (String)->T):T=mutex.withLock {
         currentCoroutineContext().ensureActive()

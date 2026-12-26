@@ -910,7 +910,10 @@ class MainActivity:ComponentActivity() {
     private fun bind(s:EditorUiState){
         if (!s.editable || s.compositionEditing || s.exporting || s.photo == null || shownPhoto !== s.photo) clearFilmStory()
         if(s.compositionEditing || s.exporting || s.photo==null || shownPhoto!==s.photo)filmPicker?.dismiss(false)
-        else filmPicker?.sync()
+        else filmPicker?.let { picker ->
+            picker.sync()
+            picker.syncPreview(s.original, s.parameters) { filmPickerPhoto(s) }
+        }
         if(restoringFilmPicker && s.editable && !s.compositionEditing && !s.exporting){
             restoringFilmPicker=false
             editorHost.post{openFilmPicker(null)}
@@ -1832,18 +1835,33 @@ class MainActivity:ComponentActivity() {
     private fun canOpenFilmPicker()=::editorHost.isInitialized && model.state.value.editable &&
         !model.state.value.compositionEditing && !model.state.value.exporting
 
+    private fun filmPickerPhoto(state: EditorUiState): dev.filmroom.ui.FilmPickerPhoto? {
+        val photo = state.photo ?: return null
+        val original = state.original?.takeUnless { it.isRecycled } ?: return null
+        val params = state.parameters
+        val stocks = films
+        val previousDefault = stocks.firstOrNull { it.id == params.filmStock }?.paper
+        // Adopt only an exact, unframed frame. It may already contain a crop or a RAW correction.
+        val current = state.rendered?.takeIf {
+            state.renderedParameters == params && !params.filmBorder &&
+                params.activeIndependentBorder == null && !params.imprint.enabled
+        }
+        return dev.filmroom.ui.FilmPickerPhoto(
+            original, photo.originalWidth, photo.originalHeight, params, current,
+            dev.filmroom.engine.FilmPickerEngine(applicationContext, photo, original)
+        ) { id ->
+            val stock = stocks.first { it.id == id }
+            params.selectFilm(id, stock.paper, stock.route, previousDefault)
+        }
+    }
+
     private fun buildFilmPicker(anchor:dev.filmroom.ui.FilmPickerDragLayout?):dev.filmroom.ui.FilmPickerOverlay? {
         if(!canOpenFilmPicker())return null
         filmPicker?.let{return it}
         val selector=anchor ?: root.findViewWithTag<dev.filmroom.ui.FilmPickerDragLayout>("film-selector")
         val source=selector?.compactSource ?: return null
         homeMotion?.showCover()
-        val state=model.state.value
-        val preview=state.original?.takeUnless{it.isRecycled}?.let { bitmap->
-            state.photo?.let { photo->
-                dev.filmroom.ui.FilmPickerPhoto(bitmap,photo.originalWidth,photo.originalHeight,state.parameters.crop)
-            }
-        }
+        val preview = filmPickerPhoto(model.state.value)
         lateinit var picker:dev.filmroom.ui.FilmPickerOverlay
         picker=dev.filmroom.ui.FilmPickerOverlay(this,root,source,
             previewSource=preview,
@@ -1926,6 +1944,7 @@ class MainActivity:ComponentActivity() {
             }
         }) {
             filmStory = null
+            picker?.setStoryVisible(false)
             if (!print && !isChangingConfigurations) filmGuide.dismiss()
         }
 
@@ -1961,6 +1980,7 @@ class MainActivity:ComponentActivity() {
                 overlay.onPageChanged = filmGuide::pageChanged
             }
             filmStory = overlay
+            picker?.setStoryVisible(true)
             editorHost.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         }
         return true

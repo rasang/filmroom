@@ -1,0 +1,201 @@
+package dev.filmroom.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.os.Looper
+import dev.filmroom.engine.FilmPickerEngine
+import dev.filmroom.engine.FilmPickerRefiner
+import dev.filmroom.engine.PreviewMeteringResult
+import dev.filmroom.engine.pickerParameters
+import dev.filmroom.io.PhotoSource
+import dev.filmroom.model.CropSettings
+import dev.filmroom.model.CompositionTransform
+import dev.filmroom.model.EditorState
+import java.io.File
+import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class FilmPickerPreviewHostTest {
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val portra = "kodak_portra_400"
+    private val gold = "kodak_gold_200"
+    private val bw = "kodak_doublex"
+    private val slide = "fujifilm_provia_100f"
+    private val editor = EditorState()
+    private fun image(c: Int) = Bitmap.createBitmap(48, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(c) }
+    private fun waitFor(done: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!done() && System.nanoTime() < deadline) {
+            Thread.sleep(5)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10))
+        }
+        assertTrue("picker result timed out", done())
+    }
+
+    private fun snapshot(
+        params: EditorState = editor,
+        original: Bitmap = image(0xff61503a.toInt()),
+        current: Bitmap? = null,
+        renderer: FilmPickerRefiner? = null,
+    ) = FilmPickerPhoto(original, original.width, original.height, params, current, renderer) { id ->
+        params.selectFilm(id, if (id == bw) "kodak_2302" else "kodak_portra_endura",
+            if (id == slide) "direct" else "print", "kodak_portra_endura")
+    }
+
+    private fun meter(ev: Double) = PreviewMeteringResult(
+        "revision", "mapping", "data", "owner", "matrix", 256, 128, ev
+    )
+
+    @Test fun cameraAndOutputEvAreAppliedOnOppositeSidesOfTheLut() {
+        fun sample(p: EditorState, renderer: FilmPickerRefiner? = null): Int {
+            val card = FilmStockCard(app, gold)
+            val grid = FilmPickerPreviews(app.assets, snapshot(p, renderer = renderer))
+            try {
+                grid.show(listOf(card), 1)
+                waitFor { card.thumbnail != null }
+                return card.thumbnail!!.getPixel(60, 60)
+            } finally { grid.close() }
+        }
+        val base = sample(editor)
+        val exposed = sample(editor.copy(filmExposure = 1f))
+        val brighter = sample(editor.copy(brightness = 1f))
+        val expected = intArrayOf(base)
+        PickerExposure(1.0).applyTo(expected)
+        assertEquals(expected[0], brighter)
+        assertTrue((brighter and 255) > (base and 255))
+        assertNotEquals(base, exposed)
+        assertNotEquals(brighter, exposed)
+        val fake = object : FilmPickerRefiner {
+            override fun meter(method: String) = if (method == "matrix") meter(-1.0) else null
+            override suspend fun render(params: EditorState): Bitmap? = error("No idle admission")
+            override fun interrupt() = Unit
+        }
+        assertEquals(base, sample(editor.copy(autoExposure = true, metering = "matrix", filmExposure = 1f), fake))
+    }
+
+    @Test fun nativeUsesTheSelectedRecipeAndFullPhotoMeterWithoutPresentationOrGrain() {
+        val params = editor.copy(brightness = .5f, filmExposure = -1f, contrast = 1.25f, warmth = .5f,
+            saturation = .75f, autoExposure = true, metering = "matrix", printExposureEv = .25f,
+            paperStock = "kodak_2393", grain = 1.8f, scanSharpenAmount = .5f, scanBlur = 1f,
+            printYellow = 6f, paperGamma = 1.1f, halation = .4f, highlightBoostEv = 1f,
+            diffusionFilter = "glimmerglass", scanBlackCorrection = true)
+        val pick = snapshot(params)
+        assertSame(params, pick.candidate(portra))
+        assertEquals("kodak_2302", snapshot().candidate(bw).paperStock)
+        assertEquals("direct", pick.candidate(slide).outputRoute)
+        assertEquals("kodak_2393", pick.candidate(bw).paperStock)
+        assertEquals("kodak_2393", pick.candidate("none").paperStock)
+        val candidate = pick.candidate(gold)
+        val fields = JSONObject(pickerParameters(candidate, meter(1.25), 192))
+        val actual = JSONObject(candidate.json(includePresentation = false))
+        for (key in actual.keys()) {
+            if (key !in setOf("grainAmount", "scanSharpenAmount", "scanBlur", "useGpu"))
+                assertEquals(key, actual.get(key), fields.get(key))
+        }
+        assertFalse(fields.getBoolean("useGpu"))
+        assertEquals(0, fields.getInt("grainAmount"))
+        assertEquals(0, fields.getInt("scanSharpenAmount"))
+        assertEquals(0, fields.getInt("scanBlur"))
+        assertFalse(fields.has("imprint") || fields.has("crop") || fields.has("filmBorder"))
+        assertEquals(1.25, fields.getJSONObject("previewMetering").getDouble("ev"), 0.0)
+        assertThrows(IllegalArgumentException::class.java) { pickerParameters(candidate, null, 192) }
+        val direct = editor.copy(scanWhiteCorrection = true).selectOutputRoute("direct")
+        val d = JSONObject(pickerParameters(snapshot(direct).candidate(gold), null, 192))
+        assertFalse(d.getBoolean("scanWhiteCorrection"))
+        assertFalse(d.has("previewMetering"))
+    }
+
+    @Test fun cacheReadRequiresTheSamePhotoRevisionAndMethod() = runBlocking {
+        val file = File.createTempFile("test-meter", ".jpg", app.cacheDir)
+        val photo = PhotoSource(file, "test.jpg", "image/jpeg", 48, 32, 0)
+        val engine = FilmPickerEngine(app, photo, image(-1))
+        assertNull(engine.meter("matrix"))
+        val reading = meter(-1.0).copy(sourceRevision = photo.previewSourceRevision())
+        photo.previewMetering.get("key", "matrix") { reading }
+        assertSame(reading, engine.meter("matrix"))
+        assertNull(engine.meter("average"))
+        file.appendText("new input")
+        assertNull(engine.meter("matrix"))
+        photo.previewMetering.close()
+        assertNull(engine.meter("matrix"))
+    }
+
+    @Test fun originalCropAppliesOnceAndDisplayedSelectionIsNeverGradedAgain() {
+        val photo = image(0xff112233.toInt())
+        val selected = image(0xffabc123.toInt())
+        val params = editor.copy(brightness = -1f, filmExposure = 1f,
+            crop = CropSettings.fromRect(CompositionTransform.Rect(.5, .0, .5, 1.0), 48, 32))
+        val card = FilmStockCard(app, portra)
+        val input = snapshot(params, photo, selected)
+        val grid = FilmPickerPreviews(app.assets, input)
+        try {
+            grid.show(listOf(card), 1)
+            waitFor { card.thumbnail != null }
+            assertEquals(0xffabc123.toInt(), card.thumbnail!!.getPixel(96, 96))
+            for (x in 24 until 48) for (y in 0 until 32) photo.setPixel(x, y, -1)
+            val cropped = runBlocking { input.tile(photo, 32) }
+            assertEquals(-1, cropped.getPixel(8, 16))
+        } finally { grid.close() }
+        assertNull(card.thumbnail)
+        assertFalse(selected.isRecycled || photo.isRecycled)
+    }
+
+    @Test fun idleRendersVisibleOnlyAndLateNativeResultCannotOverwriteANewerViewport() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = CopyOnWriteArrayList<String>()
+        val cancelled = CountDownLatch(1)
+        val result = 0xff22aa88.toInt()
+        val fake = object : FilmPickerRefiner {
+            override fun meter(method: String): PreviewMeteringResult? = null
+            override suspend fun render(params: EditorState): Bitmap {
+                check(Looper.myLooper() != Looper.getMainLooper())
+                calls.add(params.filmStock)
+                if (calls.size == 1) {
+                    started.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                return image(result)
+            }
+            override fun interrupt() { cancelled.countDown() }
+        }
+        val cards = listOf(portra, gold, bw, slide).map { FilmStockCard(app, it) }
+        val grid = FilmPickerPreviews(app.assets, snapshot(renderer = fake))
+        try {
+            grid.show(cards, 2)
+            waitFor { cards.all { it.thumbnail != null } }
+            assertTrue(calls.isEmpty())
+            val draft = cards.first().thumbnail
+            grid.refineVisible()
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            grid.show(cards.drop(2), 1)
+            assertTrue(cancelled.await(1, TimeUnit.SECONDS))
+            release.countDown()
+            grid.refineVisible()
+            waitFor { cards[2].thumbnail?.getPixel(30, 30) == result }
+            assertNull(cards.first().thumbnail)
+            assertEquals(listOf(portra, bw), calls)
+            grid.show(cards, 1)
+            assertSame(draft, cards.first().thumbnail)
+            grid.show(cards.drop(2), 1)
+            grid.refineVisible()
+            assertEquals(listOf(portra, bw), calls)
+        } finally { release.countDown(); grid.close() }
+        assertTrue(cards.all { it.thumbnail == null })
+    }
+}

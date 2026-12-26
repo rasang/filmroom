@@ -22,9 +22,11 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
     private var compactHeight=0
     private var footerHeight=0
     private var loaded=0L
+    private var previousThumbnail:Bitmap?=null
     internal var thumbnail:Bitmap?=null
         set(value){
             if(field===value)return
+            previousThumbnail = if (value == null) null else field
             field=value
             loaded=if(value==null)0 else SystemClock.uptimeMillis()
             invalidate()
@@ -174,9 +176,14 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
             thumbnail?.let { bitmap ->
                 val fade=((SystemClock.uptimeMillis()-loaded)/110f).coerceIn(0f,1f)
                 if(fade<1f)postInvalidateOnAnimation()
-                brush.alpha=(255*fade*reveal).roundToInt()
                 val size=maxOf(w,photoHeight)*(1f+.045f*(1f-p))
                 image.set((w-size)/2f,(bottom-size)/2f,(w+size)/2f,(bottom+size)/2f)
+                if (fade >= 1f) previousThumbnail = null
+                previousThumbnail?.let { draft ->
+                    brush.alpha = (255 * reveal).roundToInt()
+                    canvas.drawBitmap(draft, null, image, brush)
+                }
+                brush.alpha=(255*fade*reveal).roundToInt()
                 canvas.drawBitmap(bitmap,null,image,brush)
             }
             canvas.restoreToCount(checkpoint)
