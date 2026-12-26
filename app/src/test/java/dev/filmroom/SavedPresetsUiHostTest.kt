@@ -16,7 +16,6 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.ImageButton
-import android.widget.ImageView
 import android.content.Intent
 import dev.filmroom.presets.PresetQrCodec
 import dev.filmroom.presets.PresetQrImage
@@ -344,11 +343,8 @@ class SavedPresetsUiHostTest {
             Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
                 val activity=host.get();setup(activity,EditorState())
                 SavedPresetStore(activity).save("Long named preset with complete current settings",EditorState())
-                for(mode in listOf("saveCurrentRecipe","recipeButton","shareRecipe")) {
-                    if(mode=="saveCurrentRecipe")openSave(activity)else {
-                        button(activity,"recipeButton").performClick()
-                        if(mode=="shareRecipe") { choose(latest());action(latest(),R.id.recipe_action_share);await{latest().getButton(AlertDialog.BUTTON_POSITIVE).isEnabled} }
-                    }
+                for(mode in listOf("saveCurrentRecipe","recipeButton")) {
+                    if(mode=="saveCurrentRecipe") openSave(activity) else button(activity,"recipeButton").performClick()
                     val dialog=latest()
                     if(mode=="recipeButton")choose(dialog)
                     shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
@@ -370,7 +366,6 @@ class SavedPresetsUiHostTest {
                     }
                     val footer = when (mode) {
                         "recipeButton" -> listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEUTRAL)
-                        "shareRecipe" -> listOf(AlertDialog.BUTTON_POSITIVE)
                         else -> listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE)
                     }
                     for(which in footer) {
@@ -535,7 +530,7 @@ class SavedPresetsUiHostTest {
         }
     }
 
-    @Test(timeout=60000) fun longPressSharesInModalAndOnlyShareImageOpensChooser() {
+    @Test(timeout=60000) fun inlineShareOpensOneChooserAndKeepsTheListWhenCancelled() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             val activity=host.get();val parameters=EditorState(brightness=.7f);val(_,flow)=setup(activity,parameters)
             val store=SavedPresetStore(activity);val item=store.save("暖调日光",parameters)
@@ -563,15 +558,13 @@ class SavedPresetsUiHostTest {
             val node=rows.getChildAt(0).createAccessibilityNodeInfo()
             assertTrue(node.actionList.any{it.id==R.id.recipe_action_share});assertTrue(node.actionList.any{it.id==R.id.recipe_action_delete})
             action(recipes,R.id.recipe_action_share)
-            val modal=latest();assertSame(recipes,modal);assertTrue(recipes.isShowing)
-            await{modal.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled}
-            assertNull(shadowOf(activity).nextStartedActivity)
-            val qr=all(modal.window!!.decorView).filterIsInstance<ImageView>().single{it.tag=="recipe-share-qr"}
-            val image=(qr.drawable as android.graphics.drawable.BitmapDrawable).bitmap
-            assertEquals(item.parameters(),PresetQrCodec.decode(PresetQrImage.decode(image)).parameters)
-            assertFalse((qr.drawable as android.graphics.drawable.BitmapDrawable).paint.isFilterBitmap)
-            render(modal,"recipe-share-modal-zh")
-            modal.getButton(AlertDialog.BUTTON_POSITIVE).performClick();modal.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            assertSame(recipes,latest())
+            assertSame(rows,list(recipes))
+            assertTrue(recipes.isShowing)
+            assertNull(recipes.window!!.decorView.findViewWithTag<View>("recipe-share-qr"))
+            // A second tap and a TalkBack action while rendering must not enqueue another chooser.
+            recipes.findViewById<Button>(R.id.recipe_action_share)!!.performClick()
+            rows.getChildAt(0).performAccessibilityAction(R.id.recipe_action_share, null)
             var chooser:Intent?=null;await{chooser=shadowOf(activity).nextStartedActivity;chooser!=null}
             assertEquals(Intent.ACTION_CHOOSER,chooser!!.action)
             val send=chooser!!.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
@@ -581,8 +574,11 @@ class SavedPresetsUiHostTest {
             assertEquals(item.parameters(),PresetQrCodec.decode(PresetQrImage.read(activity,uri)).parameters)
             assertNull(shadowOf(activity).nextStartedActivity)
             assertEquals(parameters,flow.value.parameters);assertEquals(listOf(item),store.list())
-            modal.window!!.decorView.findViewWithTag<View>("recipe-back").performClick()
-            await{all(recipes.window!!.decorView).any{it is ListView}}
+            host.pause().resume() // Cancelling a translucent chooser returns to the same list.
+            assertSame(recipes, latest())
+            assertSame(rows, list(recipes))
+            assertTrue(recipes.findViewById<Button>(R.id.recipe_action_share)!!.isShown)
+            assertNull(shadowOf(activity).nextStartedActivity)
             assertEquals(0,list(recipes).checkedItemPosition)
             assertTrue(recipes.isShowing)
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
@@ -592,24 +588,46 @@ class SavedPresetsUiHostTest {
             assertFalse(intent.hasExtra(PresetQrActivity.EXTRA_PRESET_ID));assertFalse(recipes.isShowing)
         }
     }
-    @Test(timeout=60000) fun sharingModalRestoresOnRotationAndDismissedGenerationDoesNotNavigate() {
+    @Test(timeout=60000) fun sharingRestoresListOnRotationAndDismissedGenerationDoesNotNavigate() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             var activity=host.get();val(_,flow)=setup(activity,EditorState())
             SavedPresetStore(activity).save("旋转测试",EditorState())
             button(activity,"recipeButton").performClick();val recipes=latest();choose(recipes)
-            action(recipes,R.id.recipe_action_share);val first=latest();assertTrue(first.isShowing)
+            action(recipes,R.id.recipe_action_share)
             host.recreate();activity=host.get()
-            await{latest()!==first && latest().isShowing && all(latest().window!!.decorView).any{it.tag=="recipe-share-qr"}}
-            val modal=latest();await{modal.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled}
+            await { latest() !== recipes && latest().isShowing &&
+                latest().findViewById<Button>(R.id.recipe_action_share)?.isShown == true }
+            val restored=latest()
+            assertEquals(0,list(restored).checkedItemPosition)
             assertNull(shadowOf(activity).nextStartedActivity);assertFalse(flow.value.canUndo)
-            modal.onBackPressed()
-            await{modal.isShowing && all(modal.window!!.decorView).any{it is ListView}}
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
-            val list=org.robolectric.shadows.ShadowDialog.getShownDialogs().filterIsInstance<AlertDialog>().single{it.isShowing && all(it.window!!.decorView).any{view->view is ListView}}
-            choose(list)
-            action(list,R.id.recipe_action_share);latest().cancel()
+            restored.findViewById<Button>(R.id.recipe_action_share)!!.performClick()
+            restored.cancel()
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300))
             assertNull(shadowOf(activity).nextStartedActivity);assertEquals(1,SavedPresetStore(activity).list().size)
+        }
+    }
+
+    @Test(timeout=60000) fun fullScreenChooserReturnsToTheSelectedRecipeWithoutReplayingShare() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            setup(activity, EditorState())
+            SavedPresetStore(activity).save("另一份", EditorState(brightness = .6f))
+            SavedPresetStore(activity).save("返回测试", EditorState())
+            button(activity, "recipeButton").performClick()
+            val recipes = latest()
+            choose(recipes)
+            action(recipes, R.id.recipe_action_share)
+            val rows = list(recipes)
+            assertFalse(rows.performItemClick(rows.getChildAt(1), 1, 1L))
+            assertEquals(0, rows.checkedItemPosition)
+            await { shadowOf(activity).nextStartedActivity?.action == Intent.ACTION_CHOOSER }
+            host.pause().stop().start().resume()
+            await { latest() !== recipes && latest().isShowing &&
+                latest().findViewById<Button>(R.id.recipe_action_share)?.isShown == true }
+            assertEquals(0, list(latest()).checkedItemPosition)
+            assertNull(shadowOf(activity).nextStartedActivity)
+            latest().findViewById<Button>(R.id.recipe_action_share)!!.performClick()
+            await { shadowOf(activity).nextStartedActivity?.action == Intent.ACTION_CHOOSER }
         }
     }
 

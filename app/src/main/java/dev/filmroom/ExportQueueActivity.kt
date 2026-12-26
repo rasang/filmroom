@@ -18,9 +18,15 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.transition.ChangeScroll
+import android.transition.TransitionSet
+import android.transition.Transition
+import android.transition.TransitionListenerAdapter
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
+import androidx.core.view.doOnNextLayout
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -78,17 +84,57 @@ class ExportQueueActivity : ComponentActivity() {
     private data class LeavingCard(val createdAt:Long,val view:View,val animator:android.animation.Animator)
     private val leavingCards=linkedMapOf<String,LeavingCard>()
     private fun finishCompletionAnimations(){if(::rows.isInitialized)android.transition.TransitionManager.endTransitions(rows)}
-    private fun animateCompletionBounds(card:View) {
+    private var detailTransition:Transition?=null
+    private fun animateCardBounds(card:View,details:Boolean=false) {
         if(!android.animation.ValueAnimator.areAnimatorsEnabled() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
             !card.isAttachedToWindow || !card.isLaidOut || card.width<=0 || card.height<=0 || leavingCards.isNotEmpty())return
         val visible=android.graphics.Rect()
         if(!card.getGlobalVisibleRect(visible) || visible.height()<=0)return
         // One scene-root transition batches simultaneous completions, including following rows.
         // The completed status/actions bind now; only bounds interpolate on the next frame.
-        android.transition.TransitionManager.beginDelayedTransition(rows,android.transition.ChangeBounds().apply {
+        val bounds=android.transition.ChangeBounds().apply {
             duration=320L
             interpolator=android.view.animation.PathInterpolator(.2f,0f,0f,1f)
-        })
+            if(details) {
+                // Only the tapped subtree changes shape. Following rows just move as
+                // units, including the ones that will enter the viewport on collapse.
+                fun include(v:View) {
+                    addTarget(v)
+                    if(v is ViewGroup)for(i in 0 until v.childCount)include(v.getChildAt(i))
+                }
+                include(card)
+                for(i in rows.indexOfChild(card)+1 until rows.childCount) {
+                    val next=rows.getChildAt(i)
+                    if(next.top>card.bottom+scroll.height)break
+                    addTarget(next)
+                }
+            }
+        }
+        val motion=if(!details)bounds else TransitionSet().apply {
+            // The ScrollView clamps its offset before pre-draw when the final card
+            // shrinks. Animate that offset and the content extent with the card.
+            val followBottom=rows.height>scroll.height && !scroll.canScrollVertically(1) &&
+                rows.getChildAt(rows.childCount-1)===card
+            if(followBottom)rows.doOnNextLayout { scroll.scrollTo(0,it.height-scroll.height) }
+            bounds.addTarget(rows)
+            bounds.targets.forEach { addTarget(it) }
+            addTarget(scroll)
+            addTransition(bounds)
+            addTransition(ChangeScroll().addTarget(scroll))
+            duration=bounds.duration
+            interpolator=bounds.interpolator
+            addListener(object:TransitionListenerAdapter(){
+                override fun onTransitionStart(transition:Transition){detailTransition=transition}
+                override fun onTransitionEnd(transition:Transition){
+                    if(detailTransition===transition) {
+                        // endTransitions may end the scroll animator before content bounds.
+                        if(followBottom)scroll.scrollTo(0,rows.height-scroll.height)
+                        detailTransition=null
+                    }
+                }
+            })
+        }
+        android.transition.TransitionManager.beginDelayedTransition(rows,motion)
     }
     private fun finishRemovalAnimations(){leavingCards.values.toList().forEach{it.animator.end()}}
     private fun animateRemovedCard(id:String,card:JobCard,createdAt:Long):Boolean {
@@ -206,9 +252,15 @@ class ExportQueueActivity : ComponentActivity() {
         root.addView(header)
         scroll=object:ScrollView(this) {
             override fun dispatchTouchEvent(event:android.view.MotionEvent):Boolean {
-                // Finish geometry before a new gesture so scrolling and hit targets stay under the finger.
-                if(event.actionMasked==android.view.MotionEvent.ACTION_DOWN)finishCompletionAnimations()
+                // Automatic completion settles on touch. A second tap during a user
+                // toggle must capture the live bounds, not jump to the previous end.
+                if(event.actionMasked==android.view.MotionEvent.ACTION_DOWN && detailTransition==null)finishCompletionAnimations()
                 return super.dispatchTouchEvent(event)
+            }
+            override fun onInterceptTouchEvent(event:android.view.MotionEvent):Boolean {
+                val intercept=super.onInterceptTouchEvent(event)
+                if(intercept && detailTransition!=null)finishCompletionAnimations()
+                return intercept
             }
         }.apply {id=R.id.export_queue_scroll;isSaveEnabled=false;isFillViewport=true}
         rows=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(0,dp(12),0,dp(24))}
@@ -424,7 +476,13 @@ class ExportQueueActivity : ComponentActivity() {
         private val retry=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b),true){action(id,true)}
         private val cancel=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738)){android.app.AlertDialog.Builder(this@ExportQueueActivity).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4c777c000d4a)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a008667aeb14)).setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_670ec25af841),null).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_537d17f1c531)){_,_->action(id,false)}.show()}
         private val open=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9c1ea2e60a71),true){}
-        private val detail=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_979a332955c8)){if(!expandedIds.add(id))expandedIds.remove(id);latest?.let{bind(it)}}.apply{
+        private val detail=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_979a332955c8)){
+            latest?.let { job ->
+                animateCardBounds(container,details=true)
+                if(!expandedIds.add(id))expandedIds.remove(id)
+                bind(job)
+            }
+        }.apply{
             setCompoundDrawablesRelative(HistoryDetailIcon(muted).apply{setBounds(0,0,dp(18),dp(18))},null,null,null);compoundDrawablePadding=dp(6)
         }
         private val delete=button(HistoryText.DELETE.text(this@ExportQueueActivity)) { latest?.takeIf{historyRemovable(it)}?.let{historyDialog(it)} }.apply {
@@ -577,8 +635,8 @@ class ExportQueueActivity : ComponentActivity() {
             if(compact!=concise) {
                 val anchor=if(compact!=null && scroll.scrollY>0 && container.bottom<=scroll.scrollY)
                     cards.entries.firstOrNull{it.value.container.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.container.top)} else null
-                if(compact==false && concise && job.state==ExportJobState.COMPLETED)
-                    animateCompletionBounds(container)
+                if(compact==false && concise && job.state==ExportJobState.COMPLETED && facts.visibility!=View.VISIBLE)
+                    animateCardBounds(container)
                 compact=concise
                 val inset=dp(if(concise)24 else 66);previewPlaceholder.setPadding(inset,inset,inset,inset)
                 val horizontal=wide || (concise && resources.configuration.fontScale<1.5f)

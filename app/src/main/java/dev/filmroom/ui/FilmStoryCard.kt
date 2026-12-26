@@ -82,11 +82,7 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         shader = BitmapShader(grain, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
     private val foil = Paint()
-    private val softwareClip = Path()
-    var sheen = 0f
-        set(value) {
-            if (field != value) { field = value; invalidate() }
-        }
+    private val faceClip = Path()
 
     init {
         tag = "film-story-card"
@@ -243,6 +239,9 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        val radius = dp(17).toFloat()
+        faceClip.rewind()
+        faceClip.addRoundRect(0f, 0f, w.toFloat(), h.toFloat(), radius, radius, Path.Direction.CW)
         if (w > 0) foil.shader = LinearGradient(0f, 0f, w * .7f, w * .24f,
             intArrayOf(0x00ffffff, 0x4affffff, 0x00ffffff), null, Shader.TileMode.CLAMP)
     }
@@ -250,21 +249,16 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
     override fun dispatchDraw(canvas: Canvas) {
         // clipToOutline only clips child drawing on accelerated canvases.
         val checkpoint = canvas.save()
-        if (!canvas.isHardwareAccelerated) {
-            softwareClip.rewind()
-            val radius = dp(17).toFloat()
-            softwareClip.addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, Path.Direction.CW)
-            canvas.clipPath(softwareClip)
-        }
+        if (!canvas.isHardwareAccelerated) canvas.clipPath(faceClip)
         super.dispatchDraw(canvas)
         canvas.drawPaint(texture)
-        if (sheen > 0f && sheen < 1f) {
-            val dx = width * (2.6f * sheen - 1.1f)
-            canvas.save()
-            canvas.translate(dx, 0f)
-            canvas.drawRect(-dx, 0f, width - dx, height.toFloat(), foil)
-            canvas.restore()
-        }
         canvas.restoreToCount(checkpoint)
+    }
+
+    fun drawSheen(canvas: Canvas, sheen: Float) {
+        val dx = width * (2.6f * sheen - 1.1f)
+        canvas.clipPath(faceClip)
+        canvas.translate(dx, 0f)
+        canvas.drawRect(-dx, 0f, width - dx, height.toFloat(), foil)
     }
 }

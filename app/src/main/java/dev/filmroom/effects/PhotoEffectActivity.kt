@@ -828,7 +828,8 @@ class PhotoEffectActivity : ComponentActivity() {
         liveOriginalAudioSwitch?.isEnabled = false
         pairVideoButton?.isEnabled = false
         controls.alpha = .42f
-        val panel = MotionExportPanel(this, result, live) { cancelled.set(true) }
+        // reset() leaves the rendered cover on screen. The still in result lacks the Live frame.
+        val panel = MotionExportPanel(this, preview, live) { cancelled.set(true) }
         exportPanel = panel
         stage.addView(panel, FrameLayout.LayoutParams(-1, -1))
         return panel

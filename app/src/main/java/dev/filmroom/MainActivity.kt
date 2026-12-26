@@ -95,7 +95,7 @@ class MainActivity:ComponentActivity() {
     private var lastEngineNotice:String?=null
     private var recoveryDialog:AlertDialog?=null
     private var presetDialog:AlertDialog?=null
-    private val savedPresetDialogs: dev.filmroom.presets.SavedPresetDialogs by lazy { dev.filmroom.presets.SavedPresetDialogs(this,{model.state.value},model::applySavedPreset,{it.showReadable()},{recipeScanner.launch(Intent(this,dev.filmroom.presets.RecipeScannerActivity::class.java))}) }
+    private val savedPresetDialogs: dev.filmroom.presets.SavedPresetDialogs by lazy { dev.filmroom.presets.SavedPresetDialogs(this,{model.state.value},model::applySavedPreset,{recipeScanner.launch(Intent(this,dev.filmroom.presets.RecipeScannerActivity::class.java))}) }
     private var pendingSavedPreset:Bundle?=null
     private lateinit var homeMotionButton:Button
     private lateinit var homeMotionFrame:FrameLayout
@@ -319,7 +319,7 @@ class MainActivity:ComponentActivity() {
         if(::histogram.isInitialized)histogram.setForeground(false)
         recoveryDialog?.dismiss();recoveryDialog=null
         presetDialog?.dismiss();presetDialog=null
-        if(isChangingConfigurations)pendingSavedPreset=savedPresetDialogs.capture() ?: pendingSavedPreset
+        if(isChangingConfigurations || savedPresetDialogs.chooserPending)pendingSavedPreset=savedPresetDialogs.capture() ?: pendingSavedPreset
         savedPresetDialogs.close()
         expandedTools?.dismiss()
         dismissExportProgress()
@@ -370,7 +370,8 @@ class MainActivity:ComponentActivity() {
     }
     private fun row()=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
     private fun buildScreen(){
-        root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(FilmroomPalette.background)}
+        val editorRoot = dev.filmroom.ui.EditorRoot(this)
+        root=editorRoot
         dev.filmroom.ui.EditorSystemBars.attach(this,root)
         editorHost=FrameLayout(this).apply{addView(root,FrameLayout.LayoutParams(-1,-1))}
         filmGuide = FilmGuidePresenter(editorHost, root, model.filmGuide, ::prepareGuidedStory)
@@ -575,6 +576,7 @@ class MainActivity:ComponentActivity() {
                 super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available - preview, MeasureSpec.AT_MOST))
             }
         }.apply { orientation=LinearLayout.VERTICAL;setBackgroundColor(surface);setPadding(dp(12),dp(8),dp(12),dp(8)) }
+        editorRoot.toolColumn = toolColumn
         body.addView(toolColumn,if(wideLayout)LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.45f).roundToInt().coerceAtLeast(240)),-1)else LinearLayout.LayoutParams(-1,-2))
         // Measure the category strip at its natural height. Only the weighted editor
         // above it can shrink in the second pass, including after an inline error appears.

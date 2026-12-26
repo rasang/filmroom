@@ -19,47 +19,34 @@ import dev.filmroom.ui.haptic
 import dev.filmroom.ui.sheetSurface
 import kotlin.math.roundToInt
 
-/** Only borrows the already decoded still. Progress never outruns the encoder or MediaStore. */
+/** Scan over the settled GL scene, including its frame, without decoding or rendering a second image. */
 internal class MotionExportPanel(
-    context:Context, image:Bitmap?, live:Boolean, onCancel:()->Unit
+    context:Context, private val preview:View?, live:Boolean, onCancel:()->Unit
 ): FrameLayout(context) {
     private fun dp(n:Int)=(resources.displayMetrics.density*n).roundToInt()
     private val progress=object:View(context){
         val frame=RectF()
-        val clip=Path()
-        val dark=Paint(Paint.FILTER_BITMAP_FLAG).apply {
-            colorFilter=ColorMatrixColorFilter(ColorMatrix().apply{
-                setSaturation(.55f);postConcat(ColorMatrix().apply{setScale(.45f,.45f,.45f,1f)})
-            })
-        }
-        val clear=Paint(Paint.FILTER_BITMAP_FLAG)
+        val dark=Paint().apply { color=0x8c000000.toInt() }
         val pen=Paint(Paint.ANTI_ALIAS_FLAG).apply{ strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND }
         val tick=Path()
-        val dst=RectF()
         override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int) {
-            // Keep the existing 4:5 scan. Widen its crop only in a very shallow preview.
-            val fw=minOf(w.toFloat(),maxOf(h*.8f,minOf(dp(208).toFloat(),h*1.9f)))
-            val fh=minOf(h.toFloat(),fw*1.25f)
-            frame.set((w-fw)/2,(h-fh)/2,(w+fw)/2,(h+fh)/2)
-            clip.reset();clip.addRoundRect(frame,dp(5).toFloat(),dp(5).toFloat(),Path.Direction.CW)
             val cx=w/2f;val cy=h/2f
-            val sx=image?.width?.toFloat()?:1f;val sy=image?.height?.toFloat()?:1f
-            val scale=maxOf(fw/sx,frame.height()/sy)
-            dst.set(cx-sx*scale/2,cy-sy*scale/2,cx+sx*scale/2,cy+sy*scale/2)
             tick.reset();tick.moveTo(cx-dp(12),cy);tick.lineTo(cx-dp(4),cy+dp(8));tick.lineTo(cx+dp(12),cy-dp(9))
         }
         override fun onDraw(canvas:Canvas) {
+            // The page and this panel are siblings. Use the actual page bounds after resize
+            // so the scan never crops the light table or paints the letterbox.
+            val panel=this@MotionExportPanel
+            val page=preview?.takeIf { it.parent===panel.parent && it.width>0 && it.height>0 }
+            if(page==null)frame.set(0f,0f,width.toFloat(),height.toFloat())
+            else {
+                val x=page.x-panel.x;val y=page.y-panel.y
+                frame.set(x,y,x+page.width,y+page.height)
+            }
             val cx=width/2f;val cy=height/2f
             val edge=frame.left+frame.width()*percent/100f
-            canvas.save();canvas.clipPath(clip)
-            canvas.drawColor(Palette.raised)
-            if (image!=null && !image.isRecycled) {
-                canvas.drawBitmap(image,null,dst,dark)
-                if(!stopped){
-                    canvas.save();canvas.clipRect(frame.left,frame.top,edge,frame.bottom)
-                    canvas.drawBitmap(image,null,dst,clear);canvas.restore()
-                }
-            }
+            canvas.save();canvas.clipRect(frame)
+            canvas.drawRect(if(stopped)frame.left else edge,frame.top,frame.right,frame.bottom,dark)
             pen.clearShadowLayer()
             if (completed && !stopped) {
                 pen.color=0x99191919.toInt();pen.style=Paint.Style.FILL
@@ -143,7 +130,6 @@ internal class MotionExportPanel(
     init {
         tag="motion-export-panel"
         isClickable=true
-        setBackgroundColor(Palette.background)
         accessibilityPaneTitle=L10n.text(if(live) R.string.review_live_exporting else R.string.review_video_exporting)
         addView(progress,LayoutParams(-1,-1))
         addView(controls,LayoutParams(-1,-2,Gravity.CENTER))

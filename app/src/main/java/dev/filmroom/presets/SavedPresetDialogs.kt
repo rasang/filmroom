@@ -20,13 +20,16 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import dev.filmroom.EditorUiState
 import dev.filmroom.R
 import dev.filmroom.i18n.L10n
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -37,7 +40,6 @@ internal class SavedPresetDialogs(
     private val activity: ComponentActivity,
     private val state: () -> EditorUiState,
     private val apply: (String, EditorState, EditorState) -> Boolean,
-    private val showReadable: (AlertDialog) -> Unit,
     private val scanRecipe: () -> Unit = {},
 ) {
     private val store = SavedPresetStore(activity)
@@ -49,7 +51,17 @@ internal class SavedPresetDialogs(
     private var selection: String? = null
     private var working = false
     private var listJob: Job? = null
-    private var shareDialog: PresetQrShareDialog? = null
+    private var shareJob: Job? = null
+    private var expanded: String? = null
+    var chooserPending = false
+        private set
+
+    init {
+        activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) { chooserPending = false }
+        })
+    }
+
     internal var timingObserver: ((String, Long, Boolean) -> Unit)? = null
     private inline fun <T> measured(stage: String, block: () -> T): T {
         val start = System.nanoTime()
@@ -146,7 +158,7 @@ internal class SavedPresetDialogs(
         }
     }
 
-    fun open(selectedId: String? = null, sharedId: String? = null, host: RecipeSheet? = null,
+    fun open(selectedId: String? = null, expandedId: String? = null, host: RecipeSheet? = null,
              saveDraft: String? = null) = measured("dialog create") {
         if (!canOpen()) { host?.dismiss(); return@measured }
         val current = state()
@@ -177,7 +189,14 @@ internal class SavedPresetDialogs(
             placeholder.addView(emptyStatus, FrameLayout.LayoutParams(-1, -1))
             status.visibility = View.GONE
         }
-        val list = ListView(activity).apply {
+        val list = object : ListView(activity) {
+            override fun performItemClick(view: View?, position: Int, id: Long): Boolean {
+                // Single-choice lists change their check mark *before* invoking
+                // the listener, including queued keyboard and accessibility taps.
+                if (!isEnabled || chooserPending) return false
+                return super.performItemClick(view, position, id)
+            }
+        }.apply {
             tag = "saved-preset-list"
             choiceMode = ListView.CHOICE_MODE_SINGLE
             divider = ColorDrawable(0x10ffffff)
@@ -249,30 +268,50 @@ internal class SavedPresetDialogs(
             }
         }
         var summaries = emptyMap<String, RecipeSummary?>()
-        var expanded: String? = null
+        expanded = expandedId
         var pendingDelete: String? = null
         var keyboardActions = false
         var items = emptyList<SavedPresetStore.Preset>()
-        var restoreShare = sharedId
         fun selected() = items.firstOrNull { it.id == selection }
         fun buttons() {
             if (mode != "import") return
-            qrMenu.isEnabled = !working
-            target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !working && pendingDelete == null && selected() != null
-            target.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = !working
+            val ready = !working && shareJob == null
+            list.isEnabled = ready
+            qrMenu.isEnabled = ready
+            target.findViewById<Button>(R.id.recipe_action_share)?.isEnabled = ready
+            target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = ready && pendingDelete == null && selected() != null
+            target.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = ready
         }
         var retryingRead = false
         lateinit var reload: () -> Unit
         lateinit var displayList: (Boolean) -> Unit
-        fun canAct() = !working && mode == "import" && active(target)
+        fun canAct() = !working && shareJob == null && !chooserPending && mode == "import" && active(target)
         fun share(item: SavedPresetStore.Preset) {
             if (!canAct()) return
-            mode = "share"
-            expanded = null
-            pendingDelete = null
-            val presenter = PresetQrShareDialog(activity, showReadable) {}
-            shareDialog = presenter
-            presenter.show(item, target, summaries[item.id])
+            status.visibility = View.GONE
+            shareJob = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    chooserPending = PresetQrShareDialog(activity).show(item) { active(target) }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) {
+                    if (active(target)) {
+                        status.text = text(when {
+                            error is PresetQrCodec.Failure && error.problem == PresetQrCodec.Problem.TOO_LARGE -> R.string.preset_qr_too_large
+                            error is PresetQrCodec.Failure && error.problem == PresetQrCodec.Problem.INCOMPATIBLE ||
+                                error is SavedPresetStore.Failure && error.problem == SavedPresetStore.Problem.INCOMPATIBLE -> R.string.preset_qr_incompatible
+                            else -> R.string.preset_qr_share_failed
+                        })
+                        status.visibility = View.VISIBLE
+                    }
+                } finally {
+                    if (shareJob === coroutineContext[Job]) {
+                        shareJob = null
+                        buttons()
+                    }
+                }
+            }
+            buttons()
+            shareJob?.start()
         }
         fun expand(id: String?, confirm: Boolean = false, keyboard: Boolean = keyboardActions): Boolean {
             if (!canAct()) return false
@@ -406,7 +445,10 @@ internal class SavedPresetDialogs(
                             }, FrameLayout.LayoutParams(-1, -1))
                         }
                     }
-                    restoreShare?.let { id -> restoreShare = null; items.firstOrNull { it.id == id }?.let(::share) }
+                    expanded?.let { id ->
+                        val index = items.indexOfFirst { it.id == id }
+                        if (index >= 0) list.setSelection(index) else expanded = null
+                    }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { if (active(target)) {
                     items = emptyList(); summaries = emptyMap(); list.adapter = null
@@ -453,7 +495,7 @@ internal class SavedPresetDialogs(
             }
         }
         list.setOnItemClickListener { _, _, position, _ ->
-            if (!working) {
+            if (canAct()) {
                 val id = items.getOrNull(position)?.id
                 if (id != null && id != selection) list.haptic()
                 selection = id
@@ -483,12 +525,7 @@ internal class SavedPresetDialogs(
         target.navigateUp = {
             when {
                 working -> true
-                mode == "share" -> {
-                    shareDialog?.close()
-                    shareDialog = null
-                    displayList(false)
-                    true
-                }
+                shareJob != null -> { shareJob?.cancel(); true }
                 mode == "save" -> { finishSave(false); true }
                 pendingDelete != null -> expand(expanded)
                 expanded != null -> expand(null)
@@ -567,8 +604,10 @@ internal class SavedPresetDialogs(
         dialog = null
         listJob?.cancel()
         listJob = null
-        shareDialog?.close()
-        shareDialog = null
+        shareJob?.cancel()
+        shareJob = null
+        expanded = null
+        chooserPending = false
         mode = null
         nameField = null
         working = false
@@ -579,13 +618,14 @@ internal class SavedPresetDialogs(
         return Bundle().apply {
             putString("mode", mode); putString("source", source); putString("baseline", baseline?.let { SavedPresetStore.snapshot(it) })
             putString("name", nameField?.text?.toString()); putString("selection", selection)
-            putString("shareId", shareDialog?.presetId)
+            // Restoring a list must never replay a share, even after a configuration change.
+            putString("expanded", expanded)
         }
     }
     fun restore(saved: Bundle) {
         val expected = runCatching { EditorState.fromJson(saved.getString("baseline") ?: return) }.getOrNull() ?: return
         if (state().photo?.cacheKey != saved.getString("source") || state().parameters != expected) return
-        open(saved.getString("selection"), saved.getString("shareId"),
+        open(saved.getString("selection"), saved.getString("expanded"),
             saveDraft = if (saved.getString("mode") == "save") saved.getString("name").orEmpty() else null)
     }
     fun close() {

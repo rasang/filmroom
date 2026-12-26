@@ -48,6 +48,13 @@ internal class FilmStorySleeve(context: Context) : View(context) {
 
     private fun loadDetail(s: FilmStory) {
         if (s.isNone) return // Both empty slots have vector artwork.
+        // A sustained hold already decoded the chosen roll. Put it in the first
+        // display list rather than replacing the thumbnail during the flip.
+        if (!s.isPrint) FilmStockArtwork.cachedDetail(s.id)?.let {
+            roll = it
+            invalidate()
+            return
+        }
         val assets = context.assets
         load = CoroutineScope(Dispatchers.Main.immediate).launch {
             val hd = withContext(Dispatchers.IO) {

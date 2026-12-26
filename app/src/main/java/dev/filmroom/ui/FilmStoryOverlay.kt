@@ -162,6 +162,7 @@ internal class FilmStoryOverlay(
         try {
             val image = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
             source.drawStoryFront(Canvas(image))
+            image.prepareToDraw()
             front.setImageBitmap(image)
         } catch (_: OutOfMemoryError) {
             front.setImageDrawable(null)
@@ -204,7 +205,17 @@ internal class FilmStoryOverlay(
         front.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
         if (!started) {
             started = true
+            // Layout alone doesn't record a display list for an invisible child.
+            // Include only the landing face in the first hardware traversal.
+            // Let HWUI populate its layer with the frame instead of synchronously
+            // asking buildLayer() for a texture that can be discarded as unused.
+            if (isAttachedToWindow && isHardwareAccelerated && ValueAnimator.areAnimatorsEnabled()) {
+                card.visibility = VISIBLE
+                card.setLayerType(LAYER_TYPE_HARDWARE, null)
+            }
             animateValue(0f, 1f, FilmStoryMotion.OPEN_MS, ::frame) {
+                card.setLayerType(LAYER_TYPE_NONE, null)
+                pressHandoff?.finish()
                 if (onOpened != null) post { if (!closing && !released) onOpened?.invoke() }
             }
         } else if (isApplying && !released) {
@@ -224,7 +235,7 @@ internal class FilmStoryOverlay(
     }
 
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-        if ((child !== card && child !== front) || motion.matrix.isIdentity) {
+        if ((child !== card && child !== front) || motion.matrix.isIdentity || (child === card && !motion.back)) {
             return super.drawChild(canvas, child, drawingTime)
         }
         val saved = canvas.save()
@@ -232,6 +243,18 @@ internal class FilmStoryOverlay(
         val drawn = super.drawChild(canvas, child, drawingTime)
         canvas.restoreToCount(saved)
         return drawn
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        // Draw after the elevated face, outside its layer: moving the reflection
+        // should never invalidate the label, text, paper grain or artwork.
+        if (!motion.back || motion.sheen <= 0f || motion.sheen >= 1f) return
+        val saved = canvas.save()
+        canvas.concat(motion.matrix)
+        canvas.translate(card.left.toFloat(), card.top.toFloat())
+        card.drawSheen(canvas, motion.sheen)
+        canvas.restoreToCount(saved)
     }
 
     /** Only the long-press lesson supplies this layer. Ordinary stories use the original flip. */
@@ -257,7 +280,8 @@ internal class FilmStoryOverlay(
             }
             if (shrink != 0f) motion.matrix.preScale(1f - shrink, 1f - shrink,
                 bounds.exactCenterX(), bounds.exactCenterY())
-            if (guide.alpha <= 0f) finish()
+            // The retired guide is inert. Removing it at zero alpha would request
+            // another layout halfway through the turn. Detach at rest or on exit.
         }
 
         fun finish() {
@@ -291,9 +315,16 @@ internal class FilmStoryOverlay(
             tile.visibility = if (motion.atTile) VISIBLE else INVISIBLE
         }
         pressHandoff?.frame(p, previous)
-        card.visibility = if (motion.back) VISIBLE else INVISIBLE
+        if (card.layerType == LAYER_TYPE_HARDWARE) {
+            // Keep the layer in the render tree, clear of the clipped viewport.
+            // Alpha zero would let HWUI discard it before we reach 90 degrees.
+            card.translationX = if (motion.back) 0f else width + dp(64).toFloat()
+            card.importantForAccessibility = if (motion.back) IMPORTANT_FOR_ACCESSIBILITY_NO
+                else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            card.visibility = if (motion.back) VISIBLE else INVISIBLE
+        }
         front.visibility = if (motion.back || motion.atTile) INVISIBLE else VISIBLE
-        card.sheen = motion.sheen
         dim.alpha = motion.fog
         blur.setProgress(motion.fog, dp(23).toFloat(), height.toFloat())
         invalidate()
@@ -605,6 +636,7 @@ internal class FilmStoryOverlay(
         if (released) return
         released = true
         anim?.cancel()
+        card.setLayerType(LAYER_TYPE_NONE, null)
         pressHandoff?.finish()
         finishPreview(animate = false)
         blur.clear()

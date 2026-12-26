@@ -106,8 +106,8 @@ internal fun EditText.recipeField() {
     minimumHeight = recipeDp(48)
 }
 
-/** Shared cover and type hierarchy for saved entries, QR confirmation and QR sharing. */
-internal class RecipeLead(private val activity: ComponentActivity, private val compact: Boolean = false, private val sharing: Boolean = false) :
+/** Shared cover and type hierarchy for saved entries and QR confirmation. */
+internal class RecipeLead(private val activity: ComponentActivity, private val compact: Boolean = false) :
     LinearLayout(activity) {
     private val artwork = ImageView(activity).apply {
         tag = "recipe-stock-art"
@@ -137,15 +137,15 @@ internal class RecipeLead(private val activity: ComponentActivity, private val c
             details.ellipsize = android.text.TextUtils.TruncateAt.END
         }
         orientation = HORIZONTAL
-        gravity = if (sharing) Gravity.CENTER else Gravity.CENTER_VERTICAL
+        gravity = Gravity.CENTER_VERTICAL
         setPadding(0, recipeDp(8), 0, recipeDp(if (compact) 8 else 15))
-        val size = recipeDp(when { sharing -> 56; !compact -> 62; resources.configuration.screenWidthDp <= 370 -> 44; else -> 53 })
-        addView(artwork, LayoutParams(size, if (compact) size else recipeDp(if (sharing) 66 else 76)))
+        val size = recipeDp(when { !compact -> 62; resources.configuration.screenWidthDp <= 370 -> 44; else -> 53 })
+        addView(artwork, LayoutParams(size, if (compact) size else recipeDp(76)))
         addView(LinearLayout(activity).apply {
             orientation = VERTICAL
             addView(title, LayoutParams(-1, -2))
             addView(details, LayoutParams(-1, -2))
-        }, (if (sharing) LayoutParams(-2, -2) else LayoutParams(0, -2, 1f)).apply { marginStart = recipeDp(if (compact) 9 else 14) })
+        }, LayoutParams(0, -2, 1f).apply { marginStart = recipeDp(if (compact) 9 else 14) })
     }
 
     fun bind(name: String?, summary: RecipeSummary?) {
@@ -153,7 +153,6 @@ internal class RecipeLead(private val activity: ComponentActivity, private val c
         details.text = when {
             summary == null -> ""
             name == null -> summary.paper + " · " + summary.framing
-            sharing -> summary.film + "\n" + summary.paper
             else -> summary.subtitle
         }
         details.visibility = if (summary == null) GONE else VISIBLE
@@ -217,7 +216,19 @@ internal class RecipeRow(activity: ComponentActivity) : LinearLayout(activity), 
             orientation = VERTICAL
             background = sheetSurface(context, 0xff2e2e2e.toInt(), 10)
         }
-        fun button(label: Int, color: Int, icon: Int?, act: () -> Unit) = Button(context).apply {
+        fun button(label: Int, color: Int, icon: Int?, act: () -> Unit) = object : Button(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // A weighted row supplies the final width here. Changing padding after
+                // layout would discard the label's layout just before the first draw.
+                if (icon != null && MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) {
+                    val available = MeasureSpec.getSize(widthMeasureSpec) - recipeDp(22)
+                    val inset = ((available - paint.measureText(text.toString())) / 2).toInt()
+                        .coerceAtLeast(recipeDp(8))
+                    if (paddingLeft != inset) setPadding(inset, paddingTop, inset, paddingBottom)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             text = L10n.text(label)
             textSize = 13f
             isAllCaps = false
@@ -233,12 +244,6 @@ internal class RecipeRow(activity: ComponentActivity) : LinearLayout(activity), 
                 image?.setTint(color)
                 setCompoundDrawablesRelative(image, null, null, null)
                 compoundDrawablePadding = recipeDp(6)
-                // Center the icon and label together, including after a width change.
-                addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-                    val inset = ((r - l - recipeDp(22) - paint.measureText(text.toString())) / 2)
-                        .toInt().coerceAtLeast(recipeDp(8))
-                    if (paddingLeft != inset) setPadding(inset, paddingTop, inset, paddingBottom)
-                }
             }
             setOnClickListener { it.haptic(); act() }
             isFocusable = keyboardActions

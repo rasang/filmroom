@@ -89,7 +89,7 @@ class SavedPresetIntegratedProfilesHostTest {
             val dialogs=SavedPresetDialogs(activity,{current},{key,before,next ->
                 assertEquals(photo.cacheKey,key);assertEquals(current.parameters,before)
                 current=current.copy(parameters=next);applications++;true
-            },{it.show()})
+            })
             for(stock in FilmProfileCapabilities.spektraLabFilms) {
                 val expected=if(MediumFormatStocks.available(stock))settings(stock).selectMediumFormat(MediumFormat.MF617,true).selectFilmBorder(true)else settings(stock)
                 val saved=store.save(stock,expected)

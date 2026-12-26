@@ -14,7 +14,7 @@ import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.haptic
 import dev.filmroom.ui.presentSheet
 
-/** One window, even while moving between a recipe and its editor or QR code. */
+/** One window for the recipe list, editor and import confirmation. */
 internal class RecipeSheet(context: Context) : AlertDialog(context) {
     var navigateUp: (() -> Boolean)? = null
 

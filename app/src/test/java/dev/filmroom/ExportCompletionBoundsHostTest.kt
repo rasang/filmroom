@@ -61,7 +61,9 @@ class ExportCompletionBoundsHostTest {
             // Drive its real child properties at the same fraction for deterministic inspection.
             is android.animation.AnimatorSet -> animator.childAnimations.forEach { seek(it) }
         } }
-        animators.forEach { seek(it) }
+        // Apply the new child height before seeking the scroll offset. The framework
+        // registry is a map, while the transition plays bounds before ChangeScroll.
+        animators.sortedBy { (it as? android.animation.ObjectAnimator)?.target is ScrollView }.forEach { seek(it) }
     }
     private fun finish(a:ExportQueueActivity)=android.transition.TransitionManager.endTransitions(field(a,"rows") as ViewGroup)
     private fun job(state:ExportJobState=ExportJobState.RUNNING,created:Long=10)=ExportJob(UUID.randomUUID().toString(),created,EditorState(),4000,3000,ExportFormat.JPEG,95,state,ExportDisplayProgress(7,1,10))
@@ -122,6 +124,105 @@ class ExportCompletionBoundsHostTest {
             assertTrue(card(a,third).top<midTop && midTop<oldTop)
             assertEquals(0f,card(a,third).translationY,0f)
         }} finally {runCurrent();Dispatchers.resetMain()}
+    }
+    @Test fun detailsAnimateBothWaysAndReverseFromDisplayedBounds()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { c ->
+            val a=c.get();ready(a)
+            val jobs=List(16){done(job(created=100L-it))}
+            render(a,jobs);layout(a);tick(20)
+            val j=jobs[5];val row=card(a,j);val next=card(a,jobs[6])
+            val scroll=field(a,"scroll") as ScrollView
+            scroll.scrollTo(0,row.top-8)
+            val anchor=scroll.scrollY
+            val label=dev.filmroom.i18n.L10n.text(R.string.text_979a332955c8)
+            val button=views(row).filterIsInstance<android.widget.Button>().single{it.text==label}
+            val live=row.findViewWithTag<View>("history-effects:${j.id}")
+            fun toggle() { assertTrue(button.performClick());layout(a) }
+            val small=rect(row);val compactTop=next.top
+            toggle()
+            assertEquals(small,rect(row))
+            seekBounds(.25f)
+            val mid=rect(row)
+            assertTrue(mid.height()>small.height())
+            assertTrue(next.top>compactTop)
+            assertEquals(live.top,button.top)
+            val down=MotionEvent.obtain(0,0,MotionEvent.ACTION_DOWN,20f,20f,0)
+            try {
+                scroll.dispatchTouchEvent(down)
+                down.action=MotionEvent.ACTION_CANCEL
+                scroll.dispatchTouchEvent(down)
+            } finally {down.recycle()}
+            assertEquals("A new touch must not force the expanded size",mid,rect(row))
+            toggle()
+            assertEquals("No jump on reversal",mid,rect(row))
+            seekBounds(.35f)
+            assertTrue(row.height in (small.height()+1) until mid.height())
+            finish(a)
+            assertEquals(small,rect(row));assertEquals(compactTop,next.top)
+            toggle();finish(a)
+            val large=rect(row)
+            assertTrue(large.height()>mid.height())
+            assertEquals(176,frame(a,j).height)
+            toggle()
+            assertEquals(large,rect(row))
+            seekBounds(.35f)
+            assertTrue(row.height in (small.height()+1) until large.height())
+            finish(a)
+            assertEquals(small,rect(row));assertEquals(anchor,scroll.scrollY)
+            assertEquals(label,button.text.toString())
+        }} finally {runCurrent();Dispatchers.resetMain()}
+    }
+    @Test fun finalCardKeepsItsButtonsInViewAtTheScrollLimit()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { c ->
+            val a=c.get();ready(a)
+            val jobs=List(12){done(job(created=100L-it))}
+            render(a,jobs);layout(a);tick(20)
+            val row=card(a,jobs.last())
+            val scroll=field(a,"scroll") as ScrollView
+            scroll.scrollTo(0,scroll.getChildAt(0).height-scroll.height)
+            val button=views(row).filterIsInstance<android.widget.Button>().single{
+                it.text==dev.filmroom.i18n.L10n.text(R.string.text_979a332955c8)
+            }
+            fun y()=IntArray(2).also{button.getLocationOnScreen(it)}[1]
+            val anchor=y()
+            val offset=scroll.scrollY
+            repeat(2) {
+                val before=scroll.scrollY
+                button.performClick();layout(a)
+                assertEquals("first frame",before,scroll.scrollY)
+                fun assertVisible(){
+                    assertTrue("button at ${y()}, anchor=$anchor, scroll=${scroll.scrollY}",kotlin.math.abs(y()-anchor)<=6)
+                    assertTrue(button.getGlobalVisibleRect(Rect()))
+                }
+                assertVisible()
+                seekBounds(.35f);assertVisible()
+                val middle=scroll.scrollY
+                finish(a);assertVisible()
+                assertTrue("before=$before mid=$middle final=${scroll.scrollY}",middle in
+                    (minOf(before,scroll.scrollY)+1) until maxOf(before,scroll.scrollY))
+            }
+            assertEquals(offset,scroll.scrollY)
+        }} finally {runCurrent();Dispatchers.resetMain()}
+    }
+    @Test fun detailsRespectDisabledAnimationEvenForNonCompactJobs()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val scale=android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale",Float::class.javaPrimitiveType).apply{isAccessible=true}
+        try {Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { c ->
+            val a=c.get();ready(a)
+            scale.invoke(null,0f)
+            for(j in listOf(done(job()),job(ExportJobState.FAILED))) {
+                render(a,listOf(j));layout(a)
+                val row=card(a,j)
+                val button=views(row).filterIsInstance<android.widget.Button>().single{it.text==dev.filmroom.i18n.L10n.text(R.string.text_979a332955c8)}
+                val small=rect(row)
+                button.performClick();layout(a)
+                assertTrue(row.height>small.height())
+                button.performClick();layout(a)
+                assertEquals(small,rect(row))
+            }
+        }} finally {scale.invoke(null,1f);runCurrent();Dispatchers.resetMain()}
     }
     @Test fun historyFailureCancellationAndReducedMotionUseDirectFinalLayout()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))

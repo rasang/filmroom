@@ -143,10 +143,15 @@ object FilmStockArtwork {
     private fun physicalStock(id: String) = expansionPhysicalStockByProfile[id] ?: physicalStockByProfile[id]
     fun assetPath(profileId: String): String? = physicalStock(profileId)?.let { "film-rolls/$it.webp" }
 
+    internal fun cachedDetail(profileId: String) = detail(profileId, StoryArtworkCache::cached)
+
     /** Worker thread only. The offline detail renders are already trimmed to the artwork. */
-    internal fun detailDrawable(assets: AssetManager, profileId: String): Drawable? {
+    internal fun detailDrawable(assets: AssetManager, profileId: String): Drawable? =
+        detail(profileId) { StoryArtworkCache.load(assets, it) }
+
+    private inline fun detail(profileId: String, image: (String) -> Bitmap?): Drawable? {
         val key = physicalStock(profileId) ?: return null
-        val bitmap = StoryArtworkCache.load(assets, "film-rolls-hd/$key.webp") ?: return null
+        val bitmap = image("film-rolls-hd/$key.webp") ?: return null
         return CenteredFilmDrawable(Artwork(bitmap, Rect(0, 0, bitmap.width, bitmap.height)))
     }
 

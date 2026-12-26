@@ -18,6 +18,9 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnPreDraw
 import dev.filmroom.R
 import kotlin.math.min
@@ -36,7 +39,24 @@ internal fun sheetSurface(context: Context, color: Int, radius: Int = 13) =
  * animations disabled. Only change the upper edge inside this fixed, transparent host.
  */
 private class SheetHost(private val dialog: AlertDialog) : FrameLayout(dialog.context) {
-    init { tag = "film-sheet-host" }
+    private var bars = Insets.NONE
+    init {
+        tag = "film-sheet-host"
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val edges = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            // The sheet paints through navigation. Only the extra height of an open
+            // keyboard belongs outside it, so the two bottom insets never stack.
+            val keyboard = (insets.getInsets(WindowInsetsCompat.Type.ime()).bottom - edges.bottom).coerceAtLeast(0)
+            if (edges != bars || paddingBottom != keyboard) {
+                resize?.cancel()
+                extent = 0
+                bars = edges
+                setPadding(0, edges.top, 0, keyboard)
+                (getChildAt(0) as? SheetColumn)?.applyEdges(edges)
+            }
+            insets
+        }
+    }
 
     fun fitWindow() {
         val width = if (resources.configuration.screenWidthDp > 580) context.px(560) else full
@@ -53,11 +73,13 @@ private class SheetHost(private val dialog: AlertDialog) : FrameLayout(dialog.co
 
     fun replace(sheet: SheetColumn) {
         removeAllViews()
+        sheet.applyEdges(bars)
         addView(sheet, LayoutParams(full, wrap, Gravity.BOTTOM))
     }
 
     private fun placeSheet() {
-        getChildAt(0)?.layout(0, height - extent, width, height)
+        val edge = height - paddingBottom
+        getChildAt(0)?.layout(0, edge - extent, width, edge)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -111,6 +133,12 @@ private class SheetColumn(ctx: Context, private val fraction: Float, private val
     lateinit var viewport: View
     var actions: View? = null
     private val visibleArea = Rect()
+    private var navigationHeight = 0
+
+    fun applyEdges(edges: Insets) {
+        navigationHeight = edges.bottom
+        setPadding(context.px(20) + edges.left, 0, context.px(20) + edges.right, context.px(16) + edges.bottom)
+    }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
@@ -135,7 +163,8 @@ private class SheetColumn(ctx: Context, private val fraction: Float, private val
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val screen = resources.configuration.screenHeightDp.let { if (it > 0) context.px(it) else resources.displayMetrics.heightPixels }
-        val limit = (screen * fraction).roundToInt()
+        // Extra background under the gesture indicator must not shrink the list.
+        val limit = (screen * fraction).roundToInt() + navigationHeight
         val available = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) limit
             else min(limit, MeasureSpec.getSize(heightMeasureSpec))
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available,
@@ -163,7 +192,15 @@ internal fun AlertDialog.presentSheet(
         win.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
         win.setDimAmount(.60f)
         win.setWindowAnimations(0)
-        if (Build.VERSION.SDK_INT >= 34) win.attributes = win.attributes.apply { setCanPlayMoveAnimation(false) }
+        // A floating AlertDialog normally stops above the navigation area. These
+        // sheets own a fixed full-height window and fit their controls themselves.
+        @Suppress("DEPRECATION")
+        win.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR)
+        win.attributes = win.attributes.apply {
+            if (Build.VERSION.SDK_INT >= 30) setFitInsetsTypes(0)
+            if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
+        }
+        win.drawBehindDarkNavigation()
         win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         win.decorView.setPadding(0,0,0,0)
@@ -178,7 +215,6 @@ internal fun AlertDialog.presentSheet(
             cornerRadii = floatArrayOf(r,r,r,r,0f,0f,0f,0f)
         }
         clipToOutline = true
-        setPadding(dp(20), 0, dp(20), dp(16))
     }
     val grip = FrameLayout(c).apply {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO

@@ -30,6 +30,61 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryOverlayHostTest {
     @Test @Config(sdk = [35])
+    fun openingKeepsOneBackLayerThroughTheTurnAndReleasesItOnRestOrBack() {
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val a = active.get()
+            val host = FrameLayout(a)
+            val deck = LinearLayout(a)
+            val tile = FilmStockCard(a, "kodak_portra_160")
+            deck.addView(tile, LinearLayout.LayoutParams(104, 152))
+            deck.addView(FilmStockCard(a, "kodak_portra_400"), LinearLayout.LayoutParams(104, 152))
+            host.addView(deck)
+            a.setContentView(host)
+            val catalog = FilmStory.load(a.assets, "zh")
+            fun advance(ms: Int) {
+                repeat(ms / 16) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+            }
+            advance(48)
+            repeat(2) { index ->
+                val story = FilmStoryOverlay(tile, deck, deck, catalog, { false }) {}
+                story.prepare(360, 800)
+                val back = story.visibleCard
+                assertEquals(View.LAYER_TYPE_NONE, back.layerType)
+                var recorded = false
+                back.overlay.add(object : android.graphics.drawable.ColorDrawable(Color.TRANSPARENT) {
+                    override fun draw(canvas: Canvas) { recorded = recorded || canvas.isHardwareAccelerated }
+                }.apply { setBounds(0, 0, 1, 1) })
+                host.addView(story)
+                story.layout(0, 0, 360, 800)
+                val node = android.graphics.RenderNode("story-frame")
+                val frame = node.beginRecording(360, 800)
+                try { story.draw(frame) } finally { node.endRecording() }
+                assertTrue("The detail face must be recorded before the turn", recorded)
+                advance(80)
+                assertEquals(View.LAYER_TYPE_HARDWARE, back.layerType)
+                assertTrue(back.x >= story.width)
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, back.importantForAccessibility)
+                if (index == 0) {
+                    advance(240)
+                    assertSame(back, story.visibleCard)
+                    assertEquals(View.LAYER_TYPE_HARDWARE, back.layerType)
+                    assertEquals(0f, back.translationX, 0f)
+                    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, back.importantForAccessibility)
+                    advance(480)
+                    assertEquals(View.LAYER_TYPE_NONE, back.layerType)
+                }
+                story.dismiss()
+                advance(600)
+                assertNull(story.parent)
+                assertEquals(View.LAYER_TYPE_NONE, back.layerType)
+                assertTrue(tile.isShown)
+            }
+        }
+    }
+
+    @Test @Config(sdk = [35])
     fun lastHighlightedTileDoesNotFlashTheBackgroundDuringTheFlip() {
         ShadowChoreographer.setPaused(true)
         ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
@@ -144,6 +199,7 @@ class FilmStoryOverlayHostTest {
         assertNull(FilmStockArtwork.detailDrawable(assets, "none"))
         assertNull(FilmStockArtwork.detailDrawable(assets, "missing"))
         assertNotNull(FilmStockArtwork.detailDrawable(assets, "kodak_portra_800_push2"))
+        assertNotNull(FilmStockArtwork.cachedDetail("kodak_portra_800_push2"))
     }
 
     @Test fun recycledCardRestoresTheReferenceActionWhenLeavingTheEmptyChamber() {

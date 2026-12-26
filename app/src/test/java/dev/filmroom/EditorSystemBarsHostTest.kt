@@ -42,7 +42,9 @@ class EditorSystemBarsHostTest {
         android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale",Float::class.javaPrimitiveType).apply{isAccessible=true}.invoke(null,0f)
     }
     @org.junit.After fun cleanup(){android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale",Float::class.javaPrimitiveType).apply{isAccessible=true}.invoke(null,1f)}
-    private fun root(a:Activity)=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+    // The full-bleed host also contains the guide. Insets belong to the editor inside it.
+    private fun root(a:Activity)=(a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup)
+        .getChildAt(0) as dev.filmroom.ui.EditorRoot
     private fun idle(){Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))}
     private fun assertRequest(a:Activity,hidden:Boolean){
         assertEquals(hidden,EditorSystemBars.hidesStatusBar(a))

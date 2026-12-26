@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import dev.filmroom.R
@@ -62,11 +64,15 @@ class MotionExportPanelHostTest {
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
             val a=host.get();a.setTheme(R.style.AppTheme)
             val source=Bitmap.createBitmap(400,320,Bitmap.Config.ARGB_8888).apply{eraseColor(Color.rgb(201,152,98))}
-            val v=MotionExportPanel(a,source,false){fail("Late cancellation")}
+            val stage=EffectPreviewStage(a)
+            val preview=ImageView(a).apply { setImageBitmap(source);scaleType=ImageView.ScaleType.FIT_XY }
+            stage.addView(preview,EffectPreviewStage.PageParams(EffectGeometry.sceneAspect(EffectKind.LIGHT_TABLE,400f/320f)))
+            val v=MotionExportPanel(a,preview,false){fail("Late cancellation")}
+            stage.addView(v,FrameLayout.LayoutParams(-1,-1))
             v.update(.48f)
             v.update(.30f)
             v.update(Float.NaN)
-            val progress=render(v,"working",328,460)
+            val progress=render(stage,"working",328,460)
             val cancel=checkLayout(v,"48%")
             assertEquals(L10n.text(R.string.review_cancel_video),cancel.text.toString())
             assertTrue(all(v).any{it.contentDescription=="48%"})
@@ -81,10 +87,40 @@ class MotionExportPanelHostTest {
             cancel.performClick()
             assertTrue(v.completed)
             assertTrue(all(v).any{it.contentDescription=="100%"})
-            val saved=render(v,"saved",328,460)
+            val saved=render(stage,"saved",328,460)
             assertTrue(all(v).none{it is Button})
             assertEquals(Color.red(saved.getPixel(65,130)),Color.red(saved.getPixel(260,130)))
             assertFalse(source.isRecycled)
+        }
+    }
+
+    @Test fun videoAndLiveScanTheVisibleSceneIncludingItsOuterFrameAfterResize() {
+        L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
+            val a=host.get();a.setTheme(R.style.AppTheme)
+            val letterboxColor=Color.rgb(24,24,24)
+            for(kind in EffectKind.values())for(live in listOf(false,true)) {
+                val stage=EffectPreviewStage(a).apply { setBackgroundColor(letterboxColor) }
+                // A contrasting frame stands in for the separate GL surface in this host test.
+                val page=View(a).apply { setBackgroundColor(Color.WHITE) }
+                stage.addView(page,EffectPreviewStage.PageParams(EffectGeometry.sceneAspect(kind,.75f)))
+                val panel=MotionExportPanel(a,page,live){}
+                stage.addView(panel,FrameLayout.LayoutParams(-1,-1))
+                panel.update(.35f)
+                for((w,h) in listOf(328 to 460,640 to 180)) {
+                    val screen=render(stage,"scene-$kind-$live-$w",w,h)
+                    assertEquals(letterboxColor,screen.getPixel(0,0))
+                    val left=Color.red(screen.getPixel(page.left+4,page.top+4))
+                    val right=Color.red(screen.getPixel(page.right-4,page.top+4))
+                    assertTrue(left>200 && right in 60..150)
+                }
+                // A fresh frame from the same surface remains visible on completion.
+                page.setBackgroundColor(Color.CYAN)
+                panel.finish(true)
+                val saved=render(stage,"scene-$kind-$live-saved",640,180)
+                assertEquals(Color.CYAN,saved.getPixel(page.left+4,page.top+4))
+                assertEquals(Color.CYAN,saved.getPixel(page.right-4,page.bottom-4))
+            }
         }
     }
 

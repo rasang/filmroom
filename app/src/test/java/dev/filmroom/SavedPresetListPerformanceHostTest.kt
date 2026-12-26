@@ -54,7 +54,7 @@ class SavedPresetListPerformanceHostTest {
             activity.setTheme(R.style.AppTheme)
             val state = EditorUiState(photo = PhotoSource(File(activity.cacheDir, "test.png"), "fixture",
                 "image/png", 96, 64, 1), parameters = EditorState())
-            val dialogs = SavedPresetDialogs(activity, { state }, { _, _, _ -> error("No apply") }, { it.show() })
+            val dialogs = SavedPresetDialogs(activity, { state }, { _, _, _ -> error("No apply") })
             dialogs.open()
             val dialog = ShadowAlertDialog.getLatestAlertDialog()
             val decor = dialog.window!!.decorView
@@ -109,7 +109,7 @@ class SavedPresetListPerformanceHostTest {
             val activity=host.get();activity.setTheme(R.style.AppTheme)
             val state=EditorUiState(photo=PhotoSource(File(activity.cacheDir,"recipe-timing.png"),"fixture","image/png",96,64,1),parameters=EditorState())
             var applies=0
-            val dialogs=SavedPresetDialogs(activity,{state},{_,_,_->applies++;true},{it.show()})
+            val dialogs=SavedPresetDialogs(activity,{state},{_,_,_->applies++;true})
             val releaseFirstRead=java.util.concurrent.CountDownLatch(1)
             var blockFirstRead=true
             dialogs.timingObserver={stage,nanos,main->
