@@ -693,6 +693,7 @@ internal object ChineseStrings {
         dev.filmroom.R.string.text_5c2432fd4e78 to "当前内存不足，无法生成预览。请稍后重试。",
         dev.filmroom.R.string.text_a064cfbab736 to "读取权限已失效，请重新选择照片。",
         dev.filmroom.R.string.text_a428b047ad8e to "无法读取这张照片：文件可能已损坏、不可用或本机存储不足。",
+        dev.filmroom.R.string.import_source_unavailable to "暂时无法打开这张照片。请重新选择，或从文件导入。",
         dev.filmroom.R.string.text_b769fd8412bb to "本机工作照片已不可用，请重新导入。",
         dev.filmroom.R.string.text_660bbeffe8d6 to "当前内存不足，无法更新预览。请稍后重试。",
         dev.filmroom.R.string.text_9c508b3acf89 to "无法重新读取照片，请重新导入。",

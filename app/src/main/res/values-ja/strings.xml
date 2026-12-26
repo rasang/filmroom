@@ -608,6 +608,7 @@
     <string name="text_5c2432fd4e78" formatted="false">メモリ不足のためプレビューを生成できません。後でもう一度お試しください。</string>
     <string name="text_a064cfbab736" formatted="false">読み取り権限が無効になりました。写真を選択し直してください。</string>
     <string name="text_a428b047ad8e" formatted="false">この写真を読み込めません。ファイルの破損、利用不可、端末の空き容量不足の可能性があります。</string>
+    <string name="import_source_unavailable" formatted="false">この写真を開けません。選び直すか、ファイルから読み込んでください。</string>
     <string name="text_b769fd8412bb" formatted="false">端末内の作業用写真は利用できません。もう一度読み込んでください。</string>
     <string name="text_660bbeffe8d6" formatted="false">メモリ不足のためプレビューを更新できません。後でもう一度お試しください。</string>
     <string name="text_9c508b3acf89" formatted="false">写真を再読み込みできません。もう一度読み込んでください。</string>

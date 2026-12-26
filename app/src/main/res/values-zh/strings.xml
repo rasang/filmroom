@@ -608,6 +608,7 @@
     <string name="text_5c2432fd4e78" formatted="false">当前内存不足，无法生成预览。请稍后重试。</string>
     <string name="text_a064cfbab736" formatted="false">读取权限已失效，请重新选择照片。</string>
     <string name="text_a428b047ad8e" formatted="false">无法读取这张照片：文件可能已损坏、不可用或本机存储不足。</string>
+    <string name="import_source_unavailable" formatted="false">暂时无法打开这张照片。请重新选择，或从文件导入。</string>
     <string name="text_b769fd8412bb" formatted="false">本机工作照片已不可用，请重新导入。</string>
     <string name="text_660bbeffe8d6" formatted="false">当前内存不足，无法更新预览。请稍后重试。</string>
     <string name="text_9c508b3acf89" formatted="false">无法重新读取照片，请重新导入。</string>

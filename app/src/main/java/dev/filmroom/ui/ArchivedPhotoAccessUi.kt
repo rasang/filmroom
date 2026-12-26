@@ -37,7 +37,7 @@ internal class ArchivedPhotoAccessUi(
     private val onPermissionResult: (jobId: String, access: Access) -> Unit,
     private val onRelink: suspend (jobId: String, uri: Uri) -> Boolean,
     private val isLinked: (jobId: String, uri: Uri) -> Boolean = { _, _ -> false },
-    private val destination: (jobId: String) -> String? = { null },
+    private val destination: suspend (jobId: String) -> String?,
 ) : DefaultLifecycleObserver {
     enum class Access { GRANTED, PARTIAL, DENIED }
     private enum class Stage { IDLE, OFFER, PERMISSION, PICKER, CONFIRM, SAVING }
@@ -130,8 +130,9 @@ internal class ArchivedPhotoAccessUi(
                 .setNegativeButton(android.R.string.cancel) { _, _ -> reset() }, Stage.OFFER)
             Stage.CONFIRM -> show(AlertDialog.Builder(activity)
                 .setTitle(ArchivedPhotoAccessText.LINK_TITLE.text(activity))
-                .setPositiveButton(ArchivedPhotoAccessText.LINK.text(activity)) { _, _ ->
-                    if (stage != Stage.CONFIRM) return@setPositiveButton
+                .setPositiveButton(ArchivedPhotoAccessText.LINK.text(activity)) { target, _ ->
+                    if (stage != Stage.CONFIRM || target !== dialog ||
+                        dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled != true) return@setPositiveButton
                     val id = jobId
                     val uri = selected
                     // Enter a separate state before callback so repeated button clicks cannot relink twice.
@@ -183,21 +184,23 @@ internal class ArchivedPhotoAccessUi(
                 ui.label(ArchivedPhotoAccessText.EXPLANATION.text(activity)))
             return
         }
+        val id=jobId ?: run { reset();dialog=null;return }
         val uri=selected ?: run { reset();dialog=null;return }
         val lead=ui.lead()
         lead.title.text=L10n.text(R.string.flow_picked)
         val body=ui.column()
         body.addView(lead.root)
-        jobId?.let(destination)?.let { label ->
-            body.addView(LinearLayout(activity).apply {
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                minimumHeight = ui.dp(44)
-                addView(ui.label(L10n.text(R.string.flow_relink_to),13f,ui.muted),
-                    LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=ui.dp(8) })
-                addView(ui.label(label,14f).apply { gravity=android.view.Gravity.END },
-                    LinearLayout.LayoutParams(0,-2,2.5f))
-            })
+        val summary=ui.label(activity.getString(R.string.text_f361f0328380),14f).apply {
+            tag="archive-destination"
+            gravity=android.view.Gravity.END
         }
+        body.addView(LinearLayout(activity).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            minimumHeight = ui.dp(44)
+            addView(ui.label(L10n.text(R.string.flow_relink_to),13f,ui.muted),
+                LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=ui.dp(8) })
+            addView(summary,LinearLayout.LayoutParams(0,-2,2.5f))
+        })
         body.addView(ui.action(L10n.text(R.string.flow_choose_again)).apply {
             tag="archive-pick-again"
             setOnClickListener {
@@ -215,6 +218,18 @@ internal class ArchivedPhotoAccessUi(
         value.presentSheet(ArchivedPhotoAccessText.LINK_TITLE.text(activity),body)
         val confirm=value.getButton(AlertDialog.BUTTON_POSITIVE)
         confirm.isEnabled=false
+        fun current() = dialog===value && stage==Stage.CONFIRM && jobId==id && selected==uri && value.isShowing
+        var destinationReady=false
+        var selectionReady=false
+        activity.lifecycleScope.launch {
+            val label=try { destination(id)?.takeIf { it.isNotBlank() } }
+                catch(c:CancellationException){ throw c }
+                catch(_:Exception){ null }
+            if(!current())return@launch
+            summary.text=label ?: activity.getString(R.string.flow_load_error)
+            destinationReady=label!=null
+            confirm.isEnabled=destinationReady && selectionReady
+        }
         activity.lifecycleScope.launch {
             // Inspect the temporary picker grant only. Persistent access is still taken on confirmation.
             val (name,date,preview)=withContext(Dispatchers.IO) {
@@ -232,7 +247,7 @@ internal class ArchivedPhotoAccessUi(
                     catch(_:OutOfMemoryError){ null }
                 Triple(selectedName,modified,thumbnail)
             }
-            if(dialog!==value || stage!=Stage.CONFIRM || selected!=uri || !value.isShowing)return@launch
+            if(!current())return@launch
             lead.show(preview)
             if(name!=null)lead.title.text=name
             lead.description.text=when {
@@ -242,7 +257,8 @@ internal class ArchivedPhotoAccessUi(
                 else -> ""
             }
             // The store requires a name even if no previous output name was backed up.
-            confirm.isEnabled=name!=null
+            selectionReady=name!=null
+            confirm.isEnabled=destinationReady && selectionReady
         }
     }
     private fun reset() { stage = Stage.IDLE; jobId = null; selected = null }

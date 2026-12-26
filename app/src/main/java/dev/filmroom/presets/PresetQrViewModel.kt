@@ -32,7 +32,13 @@ internal class PresetQrViewModel(app: Application) : AndroidViewModel(app) {
         mutable.value = before.copy(phase = "working", error = null)
         viewModelScope.launch {
             val log = RecipeLog(action, input, operationCorrelation)
-            try { mutable.value = withContext(Dispatchers.IO) { next(log) }; log.end(Outcome.SUCCESS) }
+            try {
+                val result = withContext(Dispatchers.IO) { next(log) }
+                // Publish a decoded name with its draft on Main, after summary lookup succeeds.
+                if (result.phase == "confirm") nameDraft = checkNotNull(result.draft).name
+                mutable.value = result
+                log.end(Outcome.SUCCESS)
+            }
             catch (cancelled: CancellationException) { log.failed(cancelled); throw cancelled }
             catch (error: Exception) { log.failed(error); mutable.value = before.copy(error = error) }
             catch (error: OutOfMemoryError) { log.failed(error); throw error }
@@ -68,7 +74,6 @@ internal class PresetQrViewModel(app: Application) : AndroidViewModel(app) {
         log.at(RecipeStep.VALIDATE)
         validateStocks(draft.parameters)
         log.at(RecipeStep.CONFIRM)
-        nameDraft = draft.name
         return Screen("confirm", draft = draft, payload = text, summary = RecipeSummary.read(getApplication(), draft.parameters))
     }
     fun save(name: String) {

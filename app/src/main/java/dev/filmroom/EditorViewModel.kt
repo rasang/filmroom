@@ -38,6 +38,7 @@ data class EditorUiState(
     val legacyBorderRetiredNotice:Boolean=false,
     val engineUnavailable: String?=null, val compare: Boolean=false,
     val importFailure:dev.filmroom.i18n.UiMessage?=null,
+    val importAttempt:Long=0,
     val canUndo: Boolean=false, val canRedo: Boolean=false,
     val exporting:Boolean=false, val cancelling:Boolean=false, val exportSpaceNote:String?=null,
     val exportProgress:ExportDisplayProgress?=null,
@@ -207,17 +208,16 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             imprint = startingParameters.imprint.forNewPhoto(), composition = CompositionTransform(), crop = CropSettings()
         )
         operationJob=viewModelScope.launch {
-            mutable.value=mutable.value.copy(importFailure=null,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
+            mutable.value=mutable.value.copy(importFailure=null,importAttempt=mutable.value.importAttempt+1,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
             var loaded: LoadedPhoto?=null
             var adopted=false
             idlePrewarmer.begin(importParameters)
             try {
                 OperationTrace.run(Operation.IMPORT,SafeInfo(importDiagnostic=dev.filmroom.diagnostics.ImportDiagnosticInfo(origin))) { trace ->
-                // The stored original URI needs a durable system grant, not just a private import copy.
-                // Unsupported/denied persistence is diagnostic only: current readable imports still proceed.
-                val originalGrant=withContext(Dispatchers.IO){dev.filmroom.io.OriginalPhotoAccess.retain(getApplication(),uri,origin)}
-                trace.mark(Stage.IMPORT_INPUT,SafeInfo(importDiagnostic=dev.filmroom.diagnostics.ImportDiagnosticInfo(origin=origin,originalPhotoGrant=originalGrant)))
-                val newPhoto=repository.import(uri,ENGINE_EDGE,origin,profileCorrections=importParameters.profileCorrections) { info -> trace.mark(Stage.IMPORT_INPUT,SafeInfo(importDiagnostic=info.copy(originalPhotoGrant=originalGrant))) };loaded=newPhoto
+                val newPhoto=repository.import(uri,ENGINE_EDGE,origin,profileCorrections=importParameters.profileCorrections) { info ->
+                    trace.mark(Stage.IMPORT_INPUT,SafeInfo(importDiagnostic=info))
+                }
+                loaded=newPhoto
                 idlePrewarmer.end()
                 trace.mark(Stage.DECODE_HEADER,SafeInfo(width=newPhoto.source.originalWidth,height=newPhoto.source.originalHeight,metadataIssues=newPhoto.source.photoMetadata.issues,metadataPhase=dev.filmroom.diagnostics.MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=newPhoto.source.photoMetadata.diagnosticDateBasis))
                 pendingScientificRender=null;pendingRefinement=null;scientificGestureAwaitingCommit=false
@@ -227,6 +227,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,borderDrafts=drafts,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
                 adopted=true;trace.commitState()
                 saveSession();old?.let { repository.discard(it) }
+                // The picker's temporary grant covers the copy. Only retain the
+                // adopted original, never revoke a grant shared by earlier exports.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val grant = OriginalPhotoAccess.retain(getApplication(),uri,origin)
+                    trace.mark(Stage.IMPORT_INPUT,SafeInfo(importDiagnostic=ImportDiagnosticInfo(
+                        originalPhotoGrant=grant)))
+                }
                 }
                 filmGuide.startOnce()
                 mutable.value=mutable.value.copy(busyUi=null,busy=null)

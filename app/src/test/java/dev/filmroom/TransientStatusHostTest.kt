@@ -65,7 +65,7 @@ class TransientStatusHostTest {
             val panel=c.get().window.decorView.findViewWithTag<View>("import-failure")
             assertNotNull(panel)
             val queued=dev.filmroom.i18n.UiMessage("text_bb8990972dce")
-            val next=state.copy(messageUi=queued,message=queued.render())
+            val next=state.copy(messageUi=queued,message=queued.render(),messageAttempt=state.messageAttempt+1)
             repeat(2){call(c.get(),"showStatus",next)}
             assertSame(panel,c.get().window.decorView.findViewWithTag<View>("import-failure"))
             assertEquals(1,ShadowToast.shownToastCount())
@@ -192,9 +192,10 @@ class TransientStatusHostTest {
             state.value=EditorUiState(photo=dev.filmroom.io.PhotoSource(java.io.File(activity.cacheDir,"missing-source"),"fixture.jpg","image/jpeg",4,4,100),original=bitmap,rendered=bitmap,parameters=parameters,renderedParameters=parameters)
             val looper=org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
             looper.idle();ShadowToast.reset()
+            val missing = android.net.Uri.parse("content://missing-provider/photo")
             fun attempt(){
                 val before=vm.state.value.messageAttempt
-                if(export)vm.exportOriginalPng()else vm.importPhoto(android.net.Uri.parse("content://missing-provider/photo"))
+                if(export)vm.exportOriginalPng()else vm.importPhoto(missing,dev.filmroom.diagnostics.ImportOrigin.PHOTO_PICKER)
                 assertTrue(vm.state.value.messageAttempt>before)
                 // Asset installation / IO dispatch can exceed three seconds under concurrent host compilation.
                 val deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
@@ -202,6 +203,7 @@ class TransientStatusHostTest {
                 looper.idle()
                 assertTrue("Timed out: busy=${vm.state.value.busy}, exporting=${vm.state.value.exporting}, progress=${vm.state.value.exportProgress}",vm.state.value.busy==null&&!vm.state.value.exporting)
                 assertNull(vm.state.value.busy);assertFalse(vm.state.value.exporting);assertNotNull(vm.state.value.message)
+                assertFalse(activity.contentResolver.persistedUriPermissions.any { it.uri==missing })
             }
             fun assertFeedback(attempts:Int):View? {
                 val notices=all(activity.window.decorView).filter { it.tag=="import-failure" }

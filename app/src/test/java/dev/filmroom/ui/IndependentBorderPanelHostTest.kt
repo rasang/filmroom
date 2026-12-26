@@ -1,21 +1,28 @@
 package dev.filmroom.ui
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import org.robolectric.shadows.ShadowAlertDialog
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.Switch
 import dev.filmroom.EditorUiState
 import dev.filmroom.border.Format135
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.border.MediumFormat
+import dev.filmroom.io.PhotoSource
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -23,6 +30,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],application=Application::class)
@@ -38,6 +46,72 @@ class IndependentBorderPanelHostTest {
     private fun dialog() = (ShadowAlertDialog.getLatestAlertDialog() as AlertDialog).also { assertTrue(it.isShowing) }
     private fun field(tag: String) = dialog().window!!.decorView.findViewWithTag<View>(tag)
     private fun confirm() { dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk=[35])
+    fun styleTrialFollowsFinishedRenderAndRefinementWithoutReopening() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.getSharedPreferences("independent-border-editor-ui", 0).edit().clear().commit()
+            for (context in listOf(activity, activity.application)) {
+                shadowOf(context.getSystemService(ActivityManager::class.java)).setMemoryInfo(
+                    ActivityManager.MemoryInfo().apply {
+                        availMem = 4096L * 1024 * 1024
+                        totalMem = 8192L * 1024 * 1024
+                        threshold = 128L * 1024 * 1024
+                        lowMemory = false
+                    })
+            }
+            fun pixels(color: Int) = Bitmap.createBitmap(200, 160, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
+            val old = pixels(Color.RED)
+            val flow = MutableStateFlow(EditorUiState(
+                photo = PhotoSource(java.io.File(activity.cacheDir, "panel"), "panel", "image/jpeg", 200, 160, 22),
+                original = old))
+            val panel = IndependentBorderPanel(activity, { flow.value }, { flow.value = flow.value.edit(it) }, {},
+                previewStates = flow)
+            fun click(tag: String) = panel.create().findViewWithTag<View>(tag).performClick()
+            click("border-master-switch")
+            val previous = flow.value.parameters
+            val current = previous.copy(brightness = .45f)
+            flow.value = flow.value.copy(updating = true, previewRefining = true, rendered = old,
+                renderedParameters = previous, parameters = current, compositionSource = old)
+            click("border-style-preview")
+            val main = shadowOf(Looper.getMainLooper())
+            val preview = field("border-trial") as ImageView
+            fun center(): Int? {
+                val image = (preview.drawable as? BitmapDrawable)?.bitmap ?: return null
+                return image.getPixel(image.width / 2, image.height / 2)
+            }
+            fun expectColor(color: Int) {
+                repeat(400) {
+                    main.idleFor(java.time.Duration.ofMillis(10))
+                    assertNotEquals(Color.RED, center())
+                    if (center() == color) return
+                    Thread.sleep(10)
+                }
+                assertEquals(color, center())
+            }
+            fun publish(color: Int, refining: Boolean) {
+                val frame = pixels(color)
+                flow.value = flow.value.copy(updating = false, previewRefining = refining,
+                    rendered = frame, renderedParameters = current, compositionSource = frame)
+            }
+            main.idleFor(java.time.Duration.ofMillis(150))
+            assertEquals(1, flow.subscriptionCount.value)
+            assertNull(center()) // Only the 135 artwork strip is shown while the editor recalculates.
+            publish(Color.BLUE, refining = true)
+            expectColor(Color.BLUE)
+            field("border-template:02-line").performClick()
+            expectColor(Color.BLUE)
+            publish(Color.GREEN, refining = false)
+            expectColor(Color.GREEN)
+            assertEquals(current, flow.value.parameters)
+            dialog().dismiss()
+            main.idle()
+            assertEquals(0, flow.subscriptionCount.value)
+        }
+    }
 
     private fun touchCapsule(view: View, xFraction: Float, cancel: Boolean = false) {
         val density = view.resources.displayMetrics.density

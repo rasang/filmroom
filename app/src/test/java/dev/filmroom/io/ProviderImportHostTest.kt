@@ -153,6 +153,8 @@ class ProviderImportHostTest {
             assertEquals(PhotoException.Reason.UNREADABLE,error.reason)
             assertEquals(ImportPhase.SOURCE_OPEN,error.importDiagnostic!!.phase)
             assertEquals(category,error.importDiagnostic!!.failure)
+            assertEquals(if (mode == Provider.Mode.MISSING) "import_source_unavailable" else "text_a064cfbab736",
+                error.uiMessage?.key)
             assertEquals(0L,error.importDiagnostic!!.copiedBytes)
             assertNull(error.codecCode)
             val fields=OperationTrace.failureInfo(error,1).fields()

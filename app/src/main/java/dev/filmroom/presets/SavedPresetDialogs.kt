@@ -28,12 +28,14 @@ import androidx.core.view.doOnDetach
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import dev.filmroom.EditorUiState
 import dev.filmroom.R
 import dev.filmroom.i18n.L10n
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,8 +48,10 @@ internal class SavedPresetDialogs(
     private val state: () -> EditorUiState,
     private val apply: (String, EditorState, EditorState) -> Boolean,
     private val scanRecipe: () -> Unit = {},
+    private val listReadDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val store = SavedPresetStore(activity)
+    private val qrState by lazy { ViewModelProvider(activity)[PresetQrViewModel::class.java].state }
     private var dialog: RecipeSheet? = null
     private var mode: String? = null
     private var source: String? = null
@@ -80,7 +84,9 @@ internal class SavedPresetDialogs(
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density + .5f).toInt()
     private fun active(target: AlertDialog) = dialog === target && target.isShowing &&
         !activity.isFinishing && !activity.isDestroyed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-    private fun canOpen(): Boolean = dialog == null && state().let { it.editable && !it.compositionEditing }
+    // A picker result can still be decoding while the editor is already visible.
+    private fun canOpen(): Boolean = dialog == null && qrState.value.phase == "home" &&
+        state().let { it.editable && !it.compositionEditing }
 
     private fun beginTyping(target: RecipeSheet, input: EditText) {
         // The list already owns the window when switching pages. A restored draft
@@ -418,10 +424,12 @@ internal class SavedPresetDialogs(
             scanRecipe()
         }
         reload = {
-            listJob?.cancel()
-            listJob = activity.lifecycleScope.launch {
+            // An empty read may complete before launch returns. Register ownership before
+            // starting it, so only the current reload can unlock the sheet.
+            val previous = listJob
+            val readTask = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val loaded = withContext(Dispatchers.IO) { measured("store read and names") {
+                    val loaded = withContext(listReadDispatcher) { measured("store read and names") {
                         val presets = store.list()
                         presets to presets.associate { item ->
                             // Unknown future snapshots remain listable and deletable.
@@ -429,7 +437,7 @@ internal class SavedPresetDialogs(
                             catch (_: SavedPresetStore.Failure) { null }
                         }
                     } }
-                    if (!active(target) || mode != "import") return@launch
+                    if (!active(target) || mode != "import" || listJob !== coroutineContext[Job]) return@launch
                     measured("list bind") {
                         retryingRead = false
                         items = loaded.first
@@ -485,7 +493,7 @@ internal class SavedPresetDialogs(
                         if (index >= 0) list.setSelection(index) else expanded = null
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: Exception) { if (active(target)) {
+                catch (error: Exception) { if (active(target) && mode == "import" && listJob === coroutineContext[Job]) {
                     items = emptyList(); summaries = emptyMap(); list.adapter = null
                     placeholder.removeAllViews()
                     val errorBody = LinearLayout(activity).apply {
@@ -528,6 +536,9 @@ internal class SavedPresetDialogs(
                     target.setCancelable(true); target.setCanceledOnTouchOutside(true)
                 } }
             }
+            listJob = readTask
+            previous?.cancel()
+            readTask.start()
         }
         list.setOnItemClickListener { _, _, position, _ ->
             if (canAct()) {

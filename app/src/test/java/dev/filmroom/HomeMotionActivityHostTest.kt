@@ -175,6 +175,47 @@ class HomeMotionActivityHostTest {
         }
     }}
 
+    @Test fun sameRawRedevelopmentRetainsTheTimerAndWaitButNotAStalePlayer(){withReady{a->
+        val p=Press(a)
+        val file=File(a.cacheDir,"raw-import")
+        fun raw(corrected:Boolean)=PhotoSource(file,"image.dng","image/x-adobe-dng",
+            160,120,12345,rawProfileCorrections=corrected)
+        val correction=p.pending.parameters.profileCorrections
+        val before=raw(!correction)
+        val after=raw(correction)
+        val previous=p.ready.copy(photo=before,parameters=p.ready.parameters.copy(profileCorrections=!correction),
+            renderedParameters=p.ready.parameters.copy(profileCorrections=!correction))
+        val quick=p.quick.copy(photo=after)
+        for(elapsed in listOf(120L,360L)){
+            p.publish(p.pending.copy(photo=before))
+            set(a,"homeMotionState",previous)
+            p.send(MotionEvent.ACTION_DOWN)
+            p.advance(elapsed)
+            p.publish(p.pending.copy(photo=after))
+            assertNull(field(a,"homeMotionState"))
+            if(elapsed<350) {
+                assertFalse(p.waiting)
+                p.advance(350-elapsed)
+            }
+            assertTrue(p.waiting)
+            val player=HomeMotionPreview(a,EffectKind.LIGHT_TABLE,HomeMotionSnapshot.capture(quick,EffectKind.LIGHT_TABLE,held=true),false){}
+            try {
+                set(a,"homeMotion",player)
+                set(a,"homeMotionState",quick)
+                set(a,"homeMotionPhotoKey",after.cacheKey)
+                p.publish(quick)
+                assertTrue(p.held && player.isPlaying)
+                p.publish(quick.copy(previewRefining=false))
+                assertTrue(p.held && player.isPlaying)
+                p.send(MotionEvent.ACTION_UP)
+                assertFalse(p.held || player.isPlaying)
+            } finally {
+                set(a,"homeMotion",null)
+                set(a,"homeMotionState",null)
+                player.close()
+            }
+        }
+    }}
     @Test fun cancelledWaitDoesNotReplayWhenTheFirstFrameArrives(){withReady{a->
         val p=Press(a)
         val other=PhotoSource(File(a.cacheDir,"other-frame"),"other.jpg","image/jpeg",160,120,1)

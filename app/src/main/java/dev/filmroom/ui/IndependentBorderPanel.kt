@@ -50,6 +50,11 @@ import dev.filmroom.border.BorderPreview
 import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.imprint.ImprintPlan
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 /** Four always-present rows. Only committed changes enter the recipe and undo history. */
 internal class IndependentBorderPanel(
@@ -58,6 +63,7 @@ internal class IndependentBorderPanel(
     private val update: (EditorState) -> Unit,
     private val openDate: () -> Unit,
     private val beforeEdit: () -> Unit = {},
+    private val previewStates: StateFlow<EditorUiState>? = null,
 ) {
     private val prefs=activity.getSharedPreferences("independent-border-editor-ui",Context.MODE_PRIVATE)
     private var dialog: AlertDialog? = null
@@ -453,16 +459,21 @@ internal class IndependentBorderPanel(
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         var rendering: Job? = null
+        // A parameter change retains the previous frame until its replacement is ready.
+        // Use only the matching processed pixels, including a later detailed refinement.
+        fun trialFrame(s: EditorUiState): Pair<Bitmap, EditorState>? {
+            if (s.photo !== now.photo || !s.canExport || s.parameters.activeIndependentBorder != before) return null
+            val pixels = s.compositionSource?.takeUnless { it.isRecycled } ?: return null
+            return pixels to s.parameters
+        }
         fun sample(selection: Template) {
             rendering?.cancel()
             preview.showThumbnail(selection)
             val photo = now.photo ?: return
-            val source = now.compositionSource?.takeUnless { now.renderedParameters?.preImagingBorder == true }
-                ?: now.original ?: return
-            val params = now.parameters.selectIndependentBorder(selection)
-            rendering = scope.launch {
-                delay(80)
-                val job = coroutineContext
+            suspend fun render(frame: Pair<Bitmap, EditorState>) {
+                val (source, parameters) = frame
+                val params = parameters.selectIndependentBorder(selection)
+                val job = currentCoroutineContext()
                 try {
                     val bitmap = BorderPreview.owned {
                         val ratio = minOf(1.0, 448.0 / maxOf(source.width, source.height))
@@ -484,6 +495,10 @@ internal class IndependentBorderPanel(
                             if (tile !== source) tile.recycle()
                         }
                     }
+                    if (!picker.isShowing || trialFrame(state()) != frame) {
+                        bitmap.recycle()
+                        return
+                    }
                     preview.colorFilter = null
                     preview.setImageBitmap(bitmap)
                 } catch (cancelled: CancellationException) {
@@ -492,6 +507,14 @@ internal class IndependentBorderPanel(
                     // The real artwork detail remains visible if the full sample cannot be composed.
                 } catch (_: OutOfMemoryError) {
                     // Same low-memory fallback. The editor state is never changed by a trial.
+                }
+            }
+            rendering = scope.launch {
+                delay(80)
+                val frames = previewStates?.map { trialFrame(it) }?.distinctUntilChanged()
+                    ?: flowOf(trialFrame(state()))
+                frames.collectLatest { frame ->
+                    if (frame == null) preview.showThumbnail(selection) else render(frame)
                 }
             }
         }

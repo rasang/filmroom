@@ -21,12 +21,17 @@ import android.content.Intent
 import dev.filmroom.presets.PresetQrCodec
 import dev.filmroom.presets.PresetQrImage
 import dev.filmroom.presets.PresetQrActivity
+import dev.filmroom.presets.PresetQrViewModel
+import dev.filmroom.presets.RecipeImportDialog
+import dev.filmroom.presets.RecipeScannerActivity
 import dev.filmroom.presets.SavedPresetDialogs
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditHistory
 import dev.filmroom.model.EditorState
 import dev.filmroom.presets.SavedPresetStore
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
@@ -43,6 +48,9 @@ import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.shadows.ShadowViewRootImpl
 import org.robolectric.shadow.api.Shadow
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],application=Application::class,qualifiers="w360dp-h780dp-mdpi")
@@ -303,6 +311,40 @@ class SavedPresetsUiHostTest {
             deleting.cancel();vm.cancel()
         }
     }
+    @Test(timeout=30000) fun deletingLastRecipeUnlocksSheetEvenWhenReadFinishesBeforeDispatchReturns() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            val (_, flow) = setup(activity, EditorState())
+            val store = SavedPresetStore(activity)
+            store.save("Last", EditorState())
+            // Keep the actual disk read on IO, but force the completion-before-suspension path.
+            val fastRead = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    val done = CountDownLatch(1)
+                    Dispatchers.IO.dispatch(context, Runnable {
+                        try { block.run() } finally { done.countDown() }
+                    })
+                    check(done.await(5, TimeUnit.SECONDS))
+                }
+            }
+            val dialogs = SavedPresetDialogs(activity, { flow.value }, { _, _, _ -> error("Unexpected apply") },
+                listReadDispatcher = fastRead)
+            dialogs.open()
+            val sheet = latest()
+            choose(sheet)
+            action(sheet, R.id.recipe_action_delete)
+            val root = sheet.window!!.decorView
+            root.findViewWithTag<Button>("recipe-delete-confirm").performClick()
+            await { list(sheet).adapter?.count == 0 }
+            assertTrue(store.list().isEmpty())
+            assertTrue(sheet.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled)
+            assertTrue(root.findViewWithTag<View>("recipe-qr-scan").isEnabled)
+            assertTrue(root.findViewWithTag<View>("recipe-close").isEnabled)
+            assertFalse(sheet.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled)
+            sheet.onBackPressed()
+            assertFalse(sheet.isShowing)
+        }
+    }
     @Test(timeout=30000) fun recipeReadFailureRetriesInPlaceWithoutWritingOrApplying() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             val activity=host.get()
@@ -519,6 +561,57 @@ class SavedPresetsUiHostTest {
             assertEquals(correlation, dev.filmroom.presets.RecipeCorrelation.forApply(SavedPresetStore(activity).list().single().id))
             assertEquals(original,flow.value.parameters)
             assertNull(shadowOf(activity).nextStartedActivity)
+        }
+    }
+    @Test(timeout=30000) fun secondScanRebindsSummaryNameAndParametersTogetherAndRejectsStaleControls() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            val original = EditorState(brightness = .2f)
+            val (_, flow) = setup(activity, original)
+            val importer = MainActivity::class.java.getDeclaredMethod("getRecipeImport")
+                .apply { isAccessible = true }.invoke(activity) as RecipeImportDialog
+            val model = ViewModelProvider(activity)[PresetQrViewModel::class.java]
+            val store = SavedPresetStore(activity)
+            fun scan(name: String, parameters: EditorState) {
+                val payload = PresetQrCodec.encode(name, parameters)
+                importer.accept(android.app.Activity.RESULT_OK, Intent().putExtra(RecipeScannerActivity.EXTRA_QR_TEXT, payload))
+                await { model.state.value.phase == "confirm" && model.state.value.payload == payload }
+            }
+            scan("First", EditorState(brightness = .8f))
+            val sheet = latest()
+            val firstField = input(sheet)
+            val firstFilm = sheet.window!!.decorView.findViewWithTag<TextView>("recipe-title").text.toString()
+            firstField.setText("Edited first")
+            button(activity, "recipeButton").performClick()
+            assertSame(sheet, latest())
+            importer.accept(android.app.Activity.RESULT_OK,
+                Intent().putExtra(RecipeScannerActivity.EXTRA_QR_TEXT, "invalid"))
+            await { model.state.value.phase == "confirm" && model.state.value.error != null }
+            assertEquals("Edited first", input(sheet).text.toString())
+            // A result from an already-launched scanner can still arrive over the first confirmation.
+            val second = EditorState(filmStock = "kodak_gold_200", brightness = .45f)
+            scan("Second", second)
+            assertSame(sheet, latest())
+            val film = sheet.window!!.decorView.findViewWithTag<TextView>("recipe-title").text.toString()
+            assertNotEquals(firstFilm, film)
+            assertEquals(model.state.value.summary!!.film, film)
+            assertEquals("Second", input(sheet).text.toString())
+            input(sheet).setText("Edited second")
+            firstField.setText("Stale input")
+            host.pause().stop().start().resume()
+            await { latest() !== sheet && latest().isShowing }
+            val resumed = latest()
+            assertEquals("Edited second", input(resumed).text.toString())
+            sheet.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            assertEquals("confirm", model.state.value.phase)
+            resumed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            await { store.list().size == 1 && model.state.value.phase == "home" }
+            val saved = store.list().single()
+            assertEquals("Edited second", saved.name)
+            assertEquals(second.filmStock, saved.parameters().filmStock)
+            assertEquals(second.brightness, saved.parameters().brightness)
+            assertEquals(original, flow.value.parameters)
+            resumed.cancel()
         }
     }
     @Test(timeout=60000) fun scannedNamingCancelDoesNotSaveOrApply() {

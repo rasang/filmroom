@@ -40,6 +40,7 @@ object ToastText {
         "text_d5113f613aad" -> R.string.toast_size
         "text_f6e0e231129a","text_3bf690c56856","text_dac02f5d66dd","text_d3826ba783c7","text_0f079bb732f5","text_0105eb1c06a7","text_46ac8768982e","text_c946e8a02212","text_e92a0c3cbaef","text_56858cdae70f" -> R.string.toast_format
         "text_c976e3b99689","text_a428b047ad8e","text_e9d5f1386eb5","text_cab3449611ff","text_f515de6af876","text_0e98e94d0aff","text_5f37317ec18e","text_199d9706e7a1" -> R.string.toast_read
+        "import_source_unavailable" -> R.string.toast_read
         "text_bc37a5375a5d" -> R.string.toast_preview
         "text_aeb3f82f0b35","text_11ee5fdc4a0b" -> R.string.toast_add_failed
         "text_0a9765e80ef5","text_a4ca69371996","text_2c28d802618b","text_41db58446aa4" -> R.string.toast_engine

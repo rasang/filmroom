@@ -608,6 +608,7 @@
     <string name="text_5c2432fd4e78" formatted="false">Not enough memory to create a preview. Please try again later.</string>
     <string name="text_a064cfbab736" formatted="false">Read permission has expired. Select the photo again.</string>
     <string name="text_a428b047ad8e" formatted="false">Unable to read this photo. The file may be damaged or unavailable, or device storage may be insufficient.</string>
+    <string name="import_source_unavailable" formatted="false">This photo is unavailable. Choose it again or import it from Files.</string>
     <string name="text_b769fd8412bb" formatted="false">The on-device working photo is no longer available. Please import it again.</string>
     <string name="text_660bbeffe8d6" formatted="false">Not enough memory to update the preview. Please try again later.</string>
     <string name="text_9c508b3acf89" formatted="false">Unable to read the photo again. Please import it again.</string>

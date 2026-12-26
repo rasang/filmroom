@@ -201,7 +201,7 @@ class MainActivity:ComponentActivity() {
                 model.parameters(next, true)
             }
         }, openDate = { openImprintDialog(Bundle().apply { putBoolean("imprint-date-only", true) }) },
-            beforeEdit = ::commitComposition)
+            beforeEdit = ::commitComposition, previewStates = model.state)
     }
     private var expandedTools:AlertDialog?=null
     private var expandedToolId:String?=null
@@ -643,7 +643,15 @@ class MainActivity:ComponentActivity() {
         !s.compare && !s.exporting && !s.compositionEditing
     private fun currentHold(s: EditorUiState): Boolean {
         val target = homeHoldTarget ?: return false
-        return mayHoldMotion(s) && target.photo === s.photo && target.kind == homeMotionKind && target.parameters == s.parameters
+        val source = s.photo ?: return false
+        if (!mayHoldMotion(s) || target.kind != homeMotionKind || target.parameters != s.parameters) return false
+        if (target.photo === source) return true
+        // RAW redevelopment replaces the spool and PhotoSource, but keeps this
+        // import's unique private file. Never transfer a press to a new import.
+        return !homeMotionHeld && target.photo.isRawSource && source.isRawSource &&
+            target.photo.localFile == source.localFile &&
+            target.photo.rawProfileCorrections != source.rawProfileCorrections &&
+            source.rawProfileCorrections == s.parameters.profileCorrections
     }
     private fun startWaitingMotion() {
         if (!homeMotionWaiting) return
@@ -651,6 +659,7 @@ class MainActivity:ComponentActivity() {
         if (!currentHold(s)) { cancelHomeMotionHold(); return }
         if (!HomeMotionSnapshot.ready(s, held = true)) return
         val kind = homeHoldTarget!!.kind
+        homeHoldTarget = HoldTarget(checkNotNull(s.photo), s.parameters, kind)
         homeMotionWaiting = false
         homeMotionHeld = true
         HomeMotionLog.record(HomeMotionEvent.HOLD_TRIGGER, kind)
@@ -828,9 +837,13 @@ class MainActivity:ComponentActivity() {
         pausedMotionViewport=saved
     }
     private fun stopHomeMotion(){
+        cancelHomeMotionHold()
+        disposeHomeMotionPlayer()
+    }
+    private fun disposeHomeMotionPlayer(){
         pausedMotionViewport=null
         if(homeMotion!=null || homeMotionPrepare?.isActive==true)HomeMotionLog.record(HomeMotionEvent.STOP,homeMotionKind)
-        cancelHomeMotionHold();homeMotionHeld=false;homeMotionRequestedAutoplay=false
+        homeMotionHeld=false;homeMotionRequestedAutoplay=false
         cancelHomeMotionPreparation();homeMotionState=null;homeMotionPhotoKey=null
         val old=homeMotion;homeMotion=null;homeMotionViewportMoving=false;old?.close()
         homeMotionStage?.let{(it.parent as? ViewGroup)?.removeView(it)};homeMotionStage=null
@@ -912,7 +925,11 @@ class MainActivity:ComponentActivity() {
         // visibility changes would destroy its surface and flash on the return transition.
         homeMotionStage?.translationZ=if(s.compare)-1f else 0f
         homeMotionState?.let{old->
-            if(!HomeMotionSnapshot.canRetain(old,s))stopHomeMotion()
+            if(!HomeMotionSnapshot.canRetain(old,s)) {
+                // The old player's pixels are stale. A pending hold validated above
+                // still owns the new RAW frame, including its original hold timer.
+                if (currentHold(s) && !homeMotionHeld) disposeHomeMotionPlayer() else stopHomeMotion()
+            }
             else if(!HomeMotionSnapshot.matches(old,s,homeMotionHeld))homeMotion?.showCover()
         }
         homeMotionPreparingState?.let{if(!HomeMotionSnapshot.matches(it,s,homeMotionHeld))cancelHomeMotionPreparation()}
@@ -1024,7 +1041,7 @@ class MainActivity:ComponentActivity() {
     private fun showImportError(s:EditorUiState){
         val failure=s.importFailure
         val engine=failure==null && s.engineUnavailableDisplay!=null && lastEngineNotice==null
-        val key=if(engine)"engine" else failure?.let { "${s.messageAttempt}:${it.key}" }
+        val key=if(engine)"engine" else failure?.let { "${s.importAttempt}:${it.key}" }
         if(importErrorView!=null && importErrorKey==key && s.busy==null)return
         importErrorView?.let { homeMotionFrame.removeView(it) }
         importErrorView=null

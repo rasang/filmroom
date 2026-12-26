@@ -215,11 +215,16 @@ class ExportQueueActivity : ComponentActivity() {
                 if(success)refreshArchivedPhotos()
                 success
             },isLinked={id,uri->archiveRelinkStore?.get(id)?.let{it.archivedHistory && it.mediaUri==uri.toString()}==true},
-            destination={ id -> renderedJobs.firstOrNull { it.id==id }?.let { record ->
-                val date=java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM,
-                    java.util.Locale.forLanguageTag(dev.filmroom.i18n.L10n.language(this))).format(java.util.Date(record.exportMillis ?: record.createdAt))
-                "$date · "+(stockNames[record.parameters.filmStock] ?: record.parameters.filmStock)
-            } })
+            destination={ id ->
+                // Restoring a confirmation can precede the first list render after rotation.
+                withContext(Dispatchers.IO) {
+                    ExportQueue.get(applicationContext).store.get(id)?.takeIf { it.archivedHistory }?.let { record ->
+                        val date=java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM,
+                            java.util.Locale.forLanguageTag(dev.filmroom.i18n.L10n.language(this@ExportQueueActivity))).format(java.util.Date(record.exportMillis ?: record.createdAt))
+                        "$date · "+(stockNames[record.parameters.filmStock] ?: record.parameters.filmStock)
+                    }
+                }
+            })
         historyFlow.restore(savedInstanceState)
         renderedLanguage=dev.filmroom.i18n.L10n.language(this)
         savedInstanceState?.getStringArrayList("previewIntros")?.forEach{seenIntro.put(it,true)}

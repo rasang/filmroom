@@ -387,7 +387,9 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         } catch (e: SecurityException) {
             throw enrich(PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_a064cfbab736), e))
         } catch (e: Exception) {
-            throw enrich(PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_a428b047ad8e), e))
+            val message = if (phase == ImportPhase.SOURCE_OPEN && e is FileNotFoundException)
+                dev.filmroom.R.string.import_source_unavailable else dev.filmroom.R.string.text_a428b047ad8e
+            throw enrich(PhotoException(PhotoException.Reason.UNREADABLE, dev.filmroom.i18n.UiMessage.of(message), e))
         } finally {
             // withContext can be cancelled after the worker produced a result but
             // before the main dispatcher delivers it. Do not leak that result.
