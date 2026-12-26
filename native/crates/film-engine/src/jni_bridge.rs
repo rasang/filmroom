@@ -333,15 +333,26 @@ fn render_bitmap(mut env:JNIEnv<'_>,handle:jlong,src:JObject<'_>,dst:JObject<'_>
 #[cfg(target_os="android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRenderLinearBitmap(env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong,input:JByteBuffer<'_>,dst:JObject<'_>,width:jint,height:jint,params:JString<'_>)->jstring {
-    render_linearbitmap(env,handle,input,dst,width,height,params,false)
+    render_linearbitmap(env,handle,input,dst,width,height,params,LinearPreview::Editor)
 }
 #[cfg(target_os="android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRenderRefinedLinearBitmap(env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong,input:JByteBuffer<'_>,dst:JObject<'_>,width:jint,height:jint,params:JString<'_>)->jstring {
-    render_linearbitmap(env,handle,input,dst,width,height,params,true)
+    render_linearbitmap(env,handle,input,dst,width,height,params,LinearPreview::Refined)
 }
 #[cfg(target_os="android")]
-fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst:JObject<'_>,width:jint,height:jint,params:JString<'_>,refined:bool)->jstring {
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRenderPickerLinearBitmap(env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong,input:JByteBuffer<'_>,dst:JObject<'_>,width:jint,height:jint,params:JString<'_>)->jstring {
+    render_linearbitmap(env,handle,input,dst,width,height,params,LinearPreview::Picker)
+}
+
+#[cfg(target_os="android")]
+#[derive(Clone, Copy)]
+enum LinearPreview { Editor, Refined, Picker }
+
+#[cfg(target_os="android")]
+fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst:JObject<'_>,width:jint,height:jint,params:JString<'_>,tier:LinearPreview)->jstring {
+    let refined = matches!(tier, LinearPreview::Refined);
     // RESOURCE_PROBE_BEGIN
     #[cfg(feature="resource-audit")]
     let resource_probe = crate::resource_probe::NativeProbe::begin(false);
@@ -372,7 +383,12 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
         #[cfg(feature="resource-audit")]
         crate::resource_probe::observe_vec("jni_preview_input_f32", &pixels);
         // RESOURCE_PROBE_END
-        stage="render_pipeline";let rendered=if refined {mobile::refined::render(&engine,generation,&pixels,width as u32,height as u32,&params,external)?} else {mobile::render(&engine,generation,&pixels,width as u32,height as u32,&params)?};
+        stage="render_pipeline";
+        let rendered = match tier {
+            LinearPreview::Refined => mobile::refined::render(&engine,generation,&pixels,width as u32,height as u32,&params,external)?,
+            LinearPreview::Editor => mobile::render(&engine,generation,&pixels,width as u32,height as u32,&params)?,
+            LinearPreview::Picker => mobile::render_picker(&engine,generation,&pixels,width as u32,height as u32,&params)?,
+        };
         mobile::check_cancellation(&engine,generation)?;
         stage="commit_output";
         let (dst_ptr,dst_guard)=bitmap_lock(&mut env,&dst)?;

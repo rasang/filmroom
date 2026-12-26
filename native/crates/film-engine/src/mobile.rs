@@ -790,6 +790,29 @@ fn preview_corrected_density_key(params:&MobileParams,pipe:&Pipeline,width:u32,h
     (key.capacity() as u64<=crate::preview_stage_cache::KEY_ALLOWANCE/4).then_some(key)
 }
 fn preview_warnings()->Vec<&'static str> {vec!["Preview size is explicitly bounded by the native memory budget. Use nativeExportFile for original-size export; never silently reduce the original.","GPU path uses v41 f32 spatial/grain and cap64 six-Gaussian diffusion approximations; CPU fallback is not pixel-identical.","The same seed is deterministic within each path, but preview and full-size export use different grain sampling layouts and need not match pixel-for-pixel.","Cancellation is cooperative before/after the pipeline, not immediate."]}
+/// Only expanded cards use this bounded pool. Lowering the JNI caller's priority alone
+/// would still let the spectral and spatial stages use every global Rayon worker.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn render_picker(
+    engine: &Engine, generation: u64, input: &[f32], width: u32, height: u32, params: &MobileParams,
+) -> Result<RenderOutput> {
+    if width > 192 || height > 192 || params.mode != "preview" || params.use_gpu
+        || params.pre_imaging.is_some() || params.preview_source.is_some()
+        || params.auto_exposure != params.preview_metering.is_some()
+    {
+        return Err(EngineError::new("INVALID_PARAMS", "Invalid film picker preview"));
+    }
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("film-picker-{i}"))
+            .start_handler(|_| crate::export_execution::lower_export_thread_priority())
+            .build().ok()
+    }).as_ref().ok_or_else(|| EngineError::new("UNAVAILABLE", "Picker workers unavailable"))?;
+    pool.install(|| render(engine, generation, input, width, height, params))
+}
+
 pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,params:&MobileParams)->Result<RenderOutput> {
     let bytes=required_bytes(width as i32,height as i32)?;
     params.validate()?;
@@ -1663,6 +1686,31 @@ mod bw_mobile_tests {
         assert_eq!(a.len(),b.len());assert!(a.iter().chain(b).all(|v|v.is_finite()));
         a.iter().zip(b).map(|(a,b)|(a-b).abs()).fold(0.,f32::max)
     }
+    #[test]
+    fn picker_matches_cpu_recipe_and_never_meters_the_card() {
+        let owner = TestEngine::new();
+        let engine = owner.engine();
+        let input = image_values(32, 24);
+        let mut p = params();
+        p.use_gpu = false;
+        p.grain_amount = 0.0;
+        p.brightness_ev = 0.75;
+        p.warmth = 0.25;
+        p.print_exposure_ev = -0.5;
+        p.contrast = 1.2;
+        let card = render_picker(&engine, 0, &input, 32, 24, &p).unwrap();
+        let editor = render(&engine, 0, &input, 32, 24, &p).unwrap();
+        assert_eq!(card.metered_ev, Some(-2.5));
+        assert!(!card.gpu.requested && !card.gpu.active);
+        assert!(max_image_error(&card.pixels, &editor.pixels) < 5e-6);
+        assert!(render_picker(&engine, 0, &input, 193, 24, &p).is_err());
+        p.use_gpu = true;
+        assert!(render_picker(&engine, 0, &input, 32, 24, &p).is_err());
+        p.use_gpu = false;
+        p.preview_metering = None;
+        assert!(render_picker(&engine, 0, &input, 32, 24, &p).is_err());
+    }
+
     fn image_equivalence_cases(gpu:bool) {
         let owner=TestEngine::new();let engine=owner.engine();let(w,h)=(32,24);
         let input=image_values(w,h);let scaled:Vec<f32>=input.iter().map(|v|v*2.).collect();
