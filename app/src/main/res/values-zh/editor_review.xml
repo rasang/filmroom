@@ -1,0 +1,36 @@
+<resources>
+    <string name="ed_view_group">查看全部%1$s卷</string>
+    <string name="ed_clear_all">清除所有筛选</string>
+    <string name="ed_retry">重试</string>
+    <string name="ed_failed">预览失败</string>
+    <string name="ed_follow">跟随胶卷</string>
+    <string name="ed_custom">自定义</string>
+    <string name="ed_hide">隐藏</string>
+    <string name="ed_help">最多 32 个字符，换卷后保留。</string>
+    <string name="ed_required">请输入印字或选择「隐藏」</string>
+    <string name="ed_type">选类型</string>
+    <string name="ed_location">保留拍摄位置，建议选原图</string>
+    <string name="ed_original">原图</string>
+    <string name="ed_zoom">放大预览</string>
+    <string name="ed_color">预览色彩</string>
+    <string name="ed_stop_import">停止读取？</string>
+    <string name="ed_stop_restore">停止恢复？</string>
+    <string name="ed_stop">停止读取</string>
+    <string name="ed_continue">继续</string>
+    <string name="ed_again">重新选择</string>
+    <string name="ed_reason">查看原因</string>
+    <string name="ed_read_only">直扫 · 仅查看</string>
+    <string name="ed_meter">按全图亮度取平均值。</string>
+    <string name="ed_median">按全图亮度取中位数。</string>
+    <string name="ed_center">画面中央的权重更高。</string>
+    <string name="ed_partial">只测量中央圆形区域。</string>
+    <string name="ed_matrix">分为 5 × 5 个区域加权测光。</string>
+    <string name="ed_zones">按三个同心区域加权测光。</string>
+    <string name="ed_high">较亮的像素权重更高。</string>
+    <string name="ed_demo">测光示意 · %1$s</string>
+    <string name="ed_exposure">根据已导入照片估算胶片曝光。选择测光方式即开启，关闭后记住上次选择。</string>
+    <string name="ed_following">更换胶卷时同步更新。没有原生参考时留空。</string>
+    <string name="ed_hidden">更换胶卷后也不显示印字。</string>
+    <string name="ed_trial">试选</string>
+    <string name="ed_cancel_update">取消更新预览</string>
+</resources>

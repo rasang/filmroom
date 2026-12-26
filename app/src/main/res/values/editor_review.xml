@@ -1,0 +1,38 @@
+<resources>
+    <item type="id" name="ed_retry_action"/>
+    <item type="id" name="ed_filter_action"/>
+    <string name="ed_view_group">View all %1$s films</string>
+    <string name="ed_clear_all">Reset filters</string>
+    <string name="ed_retry">Retry</string>
+    <string name="ed_failed">Preview failed</string>
+    <string name="ed_follow">Use film</string>
+    <string name="ed_custom">Custom</string>
+    <string name="ed_hide">Hide</string>
+    <string name="ed_help">Up to 32 characters. Kept when changing film.</string>
+    <string name="ed_required">Enter text or select Hide</string>
+    <string name="ed_type">Choose type</string>
+    <string name="ed_location">Choose the original to keep the location.</string>
+    <string name="ed_original">Original</string>
+    <string name="ed_zoom">Zoom preview</string>
+    <string name="ed_color">Preview color</string>
+    <string name="ed_stop_import">Stop reading?</string>
+    <string name="ed_stop_restore">Stop restoring?</string>
+    <string name="ed_stop">Stop reading</string>
+    <string name="ed_continue">Continue</string>
+    <string name="ed_again">Choose again</string>
+    <string name="ed_reason">Details</string>
+    <string name="ed_read_only">Direct scan · View only</string>
+    <string name="ed_meter">Uses the average brightness of the frame.</string>
+    <string name="ed_median">Uses the median brightness of the frame.</string>
+    <string name="ed_center">Gives more weight to the center.</string>
+    <string name="ed_partial">Measures only the central circle.</string>
+    <string name="ed_matrix">Weights a 5 × 5 grid.</string>
+    <string name="ed_zones">Weights three concentric zones.</string>
+    <string name="ed_high">Gives brighter pixels more weight.</string>
+    <string name="ed_demo">Metering example · %1$s</string>
+    <string name="ed_exposure">Estimates exposure from your photo. Choosing a mode enables it. Turning it off remembers the last mode.</string>
+    <string name="ed_following">Updates with the film. Blank if no reference exists.</string>
+    <string name="ed_hidden">Stays hidden when changing films.</string>
+    <string name="ed_trial">Preview</string>
+    <string name="ed_cancel_update">Cancel preview update</string>
+</resources>

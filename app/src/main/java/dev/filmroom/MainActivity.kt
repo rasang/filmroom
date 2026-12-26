@@ -47,6 +47,8 @@ import dev.filmroom.ui.HapticDetents
 import dev.filmroom.ui.HapticRadioButton
 import dev.filmroom.ui.haptic
 import dev.filmroom.ui.showReadable
+import dev.filmroom.ui.showPhotoExportPanel
+import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.ProcessingVisualStage
 import dev.filmroom.ui.ProcessingAnimationView
 import dev.filmroom.ui.RulerSeekBar
@@ -79,11 +81,11 @@ class MainActivity:ComponentActivity() {
     override fun attachBaseContext(base:android.content.Context){super.attachBaseContext(dev.filmroom.i18n.L10n.wrap(base))}
 
     private val model:EditorViewModel by viewModels()
-    private val exportBackgroundGuidance=dev.filmroom.ui.ExportBackgroundGuidance(this,
-        proceed={if(model.state.value.canExport)exportNotifications.offer{exportOptionsDialog()} else exportBackgroundGuidanceFinished()},
-        verifiedProceed={exportOptionsDialog()})
-    private fun exportBackgroundGuidanceFinished(){exportBackgroundGuidance.finish()}
     private val exportNotifications=dev.filmroom.ui.ExportNotificationPermission(this)
+    private val exportBackgroundGuidance=dev.filmroom.ui.ExportBackgroundGuidance(this,
+        proceed={if(model.state.value.canExport)exportOptionsDialog() else exportBackgroundGuidanceFinished()},
+        verifiedProceed={exportOptionsDialog()}).apply { optionalNotifications = exportNotifications }
+    private fun exportBackgroundGuidanceFinished(){exportBackgroundGuidance.finish()}
     private val ink=FilmroomPalette.ink; private val muted=FilmroomPalette.muted
     private val accent=FilmroomPalette.accent;private val surface=FilmroomPalette.surface;private val raised=FilmroomPalette.raised
     private lateinit var root:LinearLayout;private lateinit var photo:PhotoView;private lateinit var tools:LinearLayout
@@ -134,6 +136,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var resetPresetButton:Button
     private lateinit var queueEntry:ExportQueueEntry
     private lateinit var importButton:Button;private lateinit var exportButton:Button;private lateinit var undo:Button;private lateinit var redo:Button;private lateinit var compare:Button
+    private lateinit var refreshCancel: FrameLayout
     private lateinit var compositionButton:Button;private lateinit var infoButton:Button;private lateinit var welcomeScroll:ScrollView;private lateinit var welcome:LinearLayout;private lateinit var loading:LinearLayout;private lateinit var loadingText:TextView
     private data class Stock(val id:String,val name:String,val paper:String,val kind:String="negative",val route:String="print")
     private val catalog:List<Stock> by lazy{
@@ -165,6 +168,8 @@ class MainActivity:ComponentActivity() {
     }
     private var filmPickerReturnScroll:Int?=null
     private var restoringFilmPicker=false
+    private val lastTool=mutableMapOf<String,String>()
+    private var toolPhoto:String?=null
     private var group="film";private var selected="brightness";private var dragging=false
     private val landscapeEditor get()=dev.filmroom.ui.EditorLayoutPolicy.usesTwoPanes(resources.configuration.screenWidthDp,resources.configuration.screenHeightDp,isInMultiWindowMode)
     private var renderedTwoPane=false
@@ -227,6 +232,10 @@ class MainActivity:ComponentActivity() {
         recipeImport // Register restoration before STARTED; scanner results return to this editor.
         renderedLanguage=dev.filmroom.i18n.L10n.language(this)
         compositionReturnTool=savedInstanceState?.getString("compositionReturnTool");compositionReturnGroup=savedInstanceState?.getString("compositionReturnGroup")
+        toolPhoto=savedInstanceState?.getString("toolPhoto")
+        savedInstanceState?.getBundle("lastTools")?.let { saved ->
+            saved.keySet().forEach { key -> saved.getString(key)?.let { lastTool[key]=it } }
+        }
         group=savedInstanceState?.getString("group") ?: "film";selected=savedInstanceState?.getString("selected") ?: "brightness"
         filmFilterCategory=dev.filmroom.ui.FilmCatalogFilter.restoreCategory(savedInstanceState?.getString("filmFilterCategory"))
         filmFilterBrand=dev.filmroom.ui.FilmCatalogFilter.restoreBrand(savedInstanceState?.getString("filmFilterBrand"))
@@ -259,6 +268,7 @@ class MainActivity:ComponentActivity() {
                 when {
                     !state.startupReady -> delegateBack()
                     state.compositionEditing -> { photo.discardCompositionGesture(); model.cancelComposition() }
+                    state.busy != null && !state.exporting -> confirmReadCancel(state)
                     state.busy != null -> AlertDialog.Builder(this@MainActivity)
                         .setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_dde174726d3f))
                         .setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_aa7d5766b326))
@@ -317,6 +327,8 @@ class MainActivity:ComponentActivity() {
         super.onStop()
     }
     override fun onSaveInstanceState(outState:Bundle){
+        outState.putString("toolPhoto",toolPhoto)
+        outState.putBundle("lastTools",Bundle().apply { lastTool.forEach { (key,value)->putString(key,value) } })
         photoLocationPermission.save(outState)
         homePairAccess.save(outState)
         savePausedMotionViewport(outState)
@@ -492,8 +504,38 @@ class MainActivity:ComponentActivity() {
         loading=row().apply{background=shape(surface);setPadding(dp(12),dp(8),dp(8),dp(8))}
         loading.addView(ProgressBar(this),LinearLayout.LayoutParams(dp(24),dp(24)))
         loadingText=text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),14f).apply{setPadding(dp(10),0,dp(10),0)};loading.addView(loadingText,LinearLayout.LayoutParams(0,-2,1f))
-        loading.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738)){model.cancel()},LinearLayout.LayoutParams(-2,-2))
+        loading.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738)){
+            val current=model.state.value
+            if(current.startupReady && current.busy!=null && !current.exporting)confirmReadCancel(current)
+            else if(current.updating && current.busy==null)model.cancel()
+        },LinearLayout.LayoutParams(-2,-2))
         frame.addView(loading,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply{leftMargin=dp(12);rightMargin=dp(12);bottomMargin=dp(12)})
+        refreshCancel = FrameLayout(this).apply {
+            tag="cancel-preview-update"
+            visibility=View.GONE
+            contentDescription=getString(R.string.ed_cancel_update)
+            isFocusable=true
+            addView(ProgressBar(context).apply {
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                indeterminateTintList=ColorStateList.valueOf(accent)
+            },FrameLayout.LayoutParams(dp(34),dp(34),Gravity.CENTER))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_close)
+                imageTintList=ColorStateList.valueOf(ink)
+            },FrameLayout.LayoutParams(dp(16),dp(16),Gravity.CENTER))
+            setOnClickListener {
+                val current=model.state.value
+                if(current.updating && !current.exporting && current.busy==null){haptic();model.cancel()}
+            }
+        }
+        frame.addView(refreshCancel,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin=dp(8)
+        })
+        frame.addOnLayoutChangeListener { _,l,_,r,_,_,_,_,_ ->
+            val narrow=r-l<dp(280)
+            refreshCancel.translationX=if(narrow)0f else -dp(56).toFloat()
+            refreshCancel.translationY=if(narrow)-dp(52).toFloat() else 0f
+        }
         compare=iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_36c69988127e),R.drawable.ic_compare){haptic();photo.finishCompositionGesture();model.compare()}
         frame.addView(compare,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{rightMargin=dp(12);bottomMargin=dp(8)})
         recipeButton=iconButton(dev.filmroom.i18n.L10n.text(R.string.saved_preset_import),R.drawable.ic_recipe_bottle){haptic();settleHomeMotion();photo.finishCompositionGesture();savedPresetDialogs.open()}.apply{tag="saved-recipes"}
@@ -826,6 +868,16 @@ class MainActivity:ComponentActivity() {
         val sourceChanged=hasPhoto && shownSource!=s.photo?.cacheKey
         // A redeveloped RAW may retain its file key. Rebind photo-owned listeners
         // to the new source object without resetting zoom for the same file.
+        s.photo?.cacheKey?.let { key ->
+            if(key!=toolPhoto){
+                if(toolPhoto!=null && selected!="composition"){
+                    selected=""
+                    landscapePositions.clear()
+                }
+                lastTool.clear()
+                toolPhoto=key
+            }
+        }
         val photoChanged = shownPhoto !== s.photo
         if (photoChanged) {
             imprintDraftPreview = null
@@ -880,11 +932,15 @@ class MainActivity:ComponentActivity() {
             compare.contentDescription=if(s.compare)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a21efd19b7df)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_36c69988127e);compare.isSelected=s.compare;compare.background=shape(if(s.compare)accent else raised)
             compare.compoundDrawables.filterNotNull().forEach{it.setTint(if(s.compare)FilmroomPalette.onAccent else ink)}
         }
-        loading.visibility=if(!s.exporting&&(s.busy!=null||s.updating))View.VISIBLE else View.GONE;loadingText.text=s.busyDisplay ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c3c12cabaae9)
-        compare.visibility=if(s.photo==null || loading.visibility==View.VISIBLE)View.GONE else View.VISIBLE
+        loading.visibility=if(!s.exporting&&s.busy!=null)View.VISIBLE else View.GONE;loadingText.text=s.busyDisplay ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c3c12cabaae9)
+        val refreshing=s.updating && s.busy==null && !s.exporting
+        refreshCancel.visibility=if(refreshing)View.VISIBLE else View.GONE
+        compare.visibility=if(s.photo==null || s.busy!=null)View.GONE else View.VISIBLE
+        enabled(infoButton,!refreshing)
+        if(refreshing){enabled(recipeButton,false);enabled(compare,false)}
         infoButton.visibility=if(s.photo!=null)compare.visibility else View.GONE
         recipeButton.visibility=compare.visibility
-        homeMotionButton.visibility=compare.visibility;enabled(homeMotionButton,HomeMotionSnapshot.ready(s))
+        homeMotionButton.visibility=compare.visibility;enabled(homeMotionButton,!refreshing && HomeMotionSnapshot.ready(s))
         enabled(compositionButton,s.editable && s.rendered!=null && presentationReady && !s.compare)
         if(landscapeEditor)tools.findViewWithTag<View>("crop-adjust")?.let{enabled(it,compositionButton.isEnabled)}
         if(!s.compositionEditing && selected=="composition")restoreCompositionTool()
@@ -908,7 +964,37 @@ class MainActivity:ComponentActivity() {
         straightenDial?.angle=straighten
         straightenReset?.let{enabled(it,s.editable && s.compositionEditing && straighten!=0.0)}
     }
+    private var importErrorView:View?=null
+    private fun showImportError(s:EditorUiState){
+        val failure=s.importFailure
+        if(failure==null || s.busy!=null){
+            importErrorView?.let { homeMotionFrame.removeView(it) }
+            importErrorView=null
+            return
+        }
+        if(importErrorView!=null)return
+        val reason=dev.filmroom.i18n.ToastText.forMessage(failure)
+        val panel=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            tag="import-failure";background=shape(surface)
+            setPadding(dp(12),dp(6),dp(12),dp(4))
+            addView(row().apply {
+                addView(text(reason,14f).apply { accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE },LinearLayout.LayoutParams(0,-2,1f))
+                addView(iconButton(getString(android.R.string.cancel),android.R.drawable.ic_menu_close_clear_cancel){model.dismissImportFailure()})
+            })
+            addView(row().apply {
+                addView(button(getString(R.string.ed_reason)){
+                    val safe=failure.takeIf{it.args.isEmpty()}?.render() ?: getString(R.string.text_c976e3b99689)
+                    AlertDialog.Builder(this@MainActivity).create().presentSheet(reason,text(safe),.7f)
+                },LinearLayout.LayoutParams(0,-2,1f))
+                addView(button(getString(R.string.ed_again),primary=true){importDialog()},LinearLayout.LayoutParams(0,-2,1f))
+            })
+        }
+        importErrorView=panel
+        homeMotionFrame.addView(panel,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM).apply{setMargins(dp(12),0,dp(12),dp(if(s.photo==null)8 else 64))})
+    }
     private fun showStatus(s:EditorUiState){
+        showImportError(s)
         if(s.recoveryFailed||s.restoreRetryAvailable){
             if(recoveryDialog==null)recoveryDialog=if(s.recoveryFailed) {
                 AlertDialog.Builder(this).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_168ac579f2fb))
@@ -926,7 +1012,7 @@ class MainActivity:ComponentActivity() {
             toast(getString(R.string.independent_border_legacy_retired_toast))
         }
         val message=s.messageDisplay?.takeUnless{it==s.photo?.developmentWarning||s.recoveryFailed||s.restoreRetryAvailable}
-        if(message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
+        if(s.importFailure==null&&message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
         lastToastMessage=message;lastToastAttempt=s.messageAttempt
         if(s.engineUnavailableDisplay!=null&&s.engineUnavailableDisplay!=lastEngineNotice)Toast.makeText(this,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.toast_engine),Toast.LENGTH_LONG).show()
         lastEngineNotice=s.engineUnavailableDisplay
@@ -1244,7 +1330,7 @@ class MainActivity:ComponentActivity() {
         (categoryBar.parent as HorizontalScrollView).background=shape(raised)
         val groups=listOf(Triple("film",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a97cb6107f92),R.drawable.ic_film),Triple("adjust",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f65c42a2540b),R.drawable.ic_adjust),Triple("light",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_83219449b5eb),R.drawable.ic_halation),Triple("grain",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b82bd426d236),R.drawable.ic_grain),Triple("develop",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1b5d3d55ef48),R.drawable.ic_adjust),Triple("print",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_499e8c373806),R.drawable.ic_film),Triple("scan",dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c2a291b64f6b),R.drawable.ic_gallery))
         if(groups.none{it.first==group})group="film"
-        for((key,label,_) in groups)categoryBar.addView(button(label){if(group!=key || model.state.value.compositionEditing)haptic();rememberLandscapeScroll();commitComposition();group=key;selected="";buildTools()}.apply{
+        for((key,label,_) in groups)categoryBar.addView(button(label){if(group!=key || model.state.value.compositionEditing)haptic();rememberLandscapeScroll();commitComposition();if(selected!="composition" && selected.isNotBlank())lastTool[group]=selected;group=key;selected=lastTool[key].orEmpty();buildTools()}.apply{
             tag=key;setTextColor(if(group==key)accent else muted);background=shape(if(group==key)surface else Color.TRANSPARENT);isSelected=group==key
         })
         retainStrip(categoryBar.parent as HorizontalScrollView,categoryBar,"categories",group)
@@ -1553,6 +1639,9 @@ class MainActivity:ComponentActivity() {
             }
             changed()
         }
+        tagScroll.setTag(R.id.ed_filter_action,Runnable {
+            if(filmFilterBrand!=null){tagScroll.haptic();filmFilterBrand=null;refreshChips()}
+        })
         fun addTag(key:String,title:String,chosen:Boolean,action:Button.()->Unit):Button {
             val chip=button(title,action=action).apply{
                 tag="film-filter:$key";isSelected=chosen;textSize=12f
@@ -1693,7 +1782,7 @@ class MainActivity:ComponentActivity() {
             try { editorHost.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
             homeMotion?.showCover()
             val overlay = FilmStoryOverlay(card, picker ?: root, root, catalog, select = { pick ->
-                if (picker !== filmPicker || !canOpenFilmPicker()) false
+                if (card.readOnlyStory || picker !== filmPicker || !canOpenFilmPicker()) false
                 else {
                     if (picker == null) pick.performClick()
                     else picker.pick(pick.stockId, pick, animated = false)
@@ -1775,14 +1864,14 @@ class MainActivity:ComponentActivity() {
                         maxLines=Int.MAX_VALUE;setHorizontallyScrolling(false)
                         background=dev.filmroom.ui.filmPickerCardBackground(this@MainActivity)
                     }
-                    stock.contentDescription="${film.name}，${if(film.kind=="none")"" else if(film.kind=="reversal")dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ed42cfc64f18)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d60c820b2be8)}"+if(chosen)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_657a8c2de63c)else ""
+                    stock.contentDescription="${film.name}，${if(film.kind=="none")"" else if(film.id in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms)label("BW") else if(film.kind=="reversal")dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ed42cfc64f18)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d60c820b2be8)}"+if(chosen)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_657a8c2de63c)else ""
                     enabled(stock,s.editable)
                     stock.layoutParams=LinearLayout.LayoutParams(cardWidth,-2).apply{marginEnd=dp(4)}
                     referenceCards[film.id]=stock
                     if(film in shown)cards.addView(stock)
                 }
                 carousel.heightReferenceCards=referenceCards.values.toList()
-                val empty=TextView(this).apply{tag="film-filter-empty";text=label("empty");setTextColor(ink);textSize=13f;gravity=Gravity.CENTER;setPadding(dp(12),dp(24),dp(12),dp(24))}
+                val empty=dev.filmroom.ui.FilmCatalogFilter.emptyView(filter,false)
                 if(shown.isEmpty())cards.addView(empty)
                 retainStrip(carousel,cards,if(filmFilterCategory==dev.filmroom.ui.FilmCatalogFilter.Category.ALL && filmFilterBrand==null)"films" else "films:${filmFilterCategory.name}:${filmFilterBrand ?: "all"}",p.filmStock,filmPickerReturnScroll)
                 selector.addView(carousel,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)})
@@ -1834,7 +1923,14 @@ class MainActivity:ComponentActivity() {
                 maxLines=Int.MAX_VALUE;setHorizontallyScrolling(false)
                 contentDescription=label+if(chosen)getString(R.string.text_657a8c2de63c)else ""
                 background=shape(if(chosen)raised else Color.TRANSPARENT,if(chosen)accent else null)
-                enabled(this,s.editable && (p.outputRoute=="print" || !p.hasFilm || !p.hasPaper))
+                readOnlyStory=p.outputRoute!="print" && p.hasFilm && p.hasPaper
+                enabled(this,s.editable)
+                if(readOnlyStory){
+                    alpha=.46f
+                    setOnClickListener(null)
+                    isClickable=false
+                    contentDescription="$label · "+getString(R.string.ed_read_only)
+                }
             }
             cards.addView(stock,LinearLayout.LayoutParams(cardWidth,-2).apply{marginEnd=dp(4)})
         }
@@ -1867,7 +1963,7 @@ class MainActivity:ComponentActivity() {
             imprintDraftPreview=if(model.state.value.photo===source)settings else null
             bindImprintPreview(model.state.value)
         }
-        imprintDialog=dev.filmroom.imprint.ImprintDialog.show(this,current.parameters,source.photoMetadata,draft,onPreview=publishPreview){settings->
+        imprintDialog=dev.filmroom.imprint.ImprintDialog.show(this,current.parameters,source.photoMetadata,draft,onPreview=publishPreview,previewSource=photo){settings->
             val latest=model.state.value
             if (latest.editable && latest.photo === source) {
                 val next = if (draft.getBoolean("imprint-date-only"))
@@ -1894,10 +1990,30 @@ class MainActivity:ComponentActivity() {
     private fun controlHeading(control:Control,value:String?,target:LinearLayout=tools):TextView{
         val heading=dev.filmroom.ui.ResponsiveSectionHeading(this)
         heading.addView(sectionTitle(control.label,control.icon),LinearLayout.LayoutParams(0,-2,1f))
-        val values=if(landscapeEditor)row().also{heading.addView(it,LinearLayout.LayoutParams(-2,-2))}else heading
+        val values=row().also{heading.addView(it,LinearLayout.LayoutParams(-2,-2))}
+        val params=model.state.value.parameters
+        val type=when(control.id){
+            "diffusionSize","diffusionStrength" -> if(params.diffusionFilter=="off")"diffusionFilter" else null
+            "printDiffusionSize","printDiffusionStrength" -> if(params.printDiffusionFilter=="off" && params.outputRoute=="print")"printDiffusionFilter" else null
+            else->null
+        }
+        if(type!=null)values.addView(text(getString(R.string.ed_type),13f,accent).apply{
+            tag="select-diffusion-type"
+            minimumHeight=dp(48);setPadding(dp(8),0,dp(10),0)
+            isFocusable=true
+            setOnClickListener {
+                haptic()
+                if(landscapeEditor)landscapeSections[type]?.view?.let{landscapeScroll?.smoothScrollTo(0,it.top)}
+                else{selected=type;buildTools()}
+            }
+        })
         val label=text(value ?: "",14f,accent)
         values.addView(label,LinearLayout.LayoutParams(-2,-2))
-        values.addView(iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4e3db4596715, control.label),R.drawable.ic_info){AlertDialog.Builder(this@MainActivity).setTitle(control.label).setMessage(control.help).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_de32e20193ad),null).showReadable()})
+        values.addView(iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4e3db4596715, control.label),R.drawable.ic_info){
+            val content=if(control.id=="autoExposure") dev.filmroom.ui.MeteringHelp(this@MainActivity,
+                model.state.value.rendered ?: model.state.value.original,params.metering) else text(control.help,15f)
+            AlertDialog.Builder(this@MainActivity).create().presentSheet(control.label,content,.7f)
+        })
         target.addView(heading,LinearLayout.LayoutParams(-1,-2));return label
     }
     private fun singleSlider(control:Control,p:EditorState,editable:Boolean,target:LinearLayout=tools){
@@ -1960,11 +2076,45 @@ class MainActivity:ComponentActivity() {
         settingsOpening=true
         startActivity(Intent(this,SettingsActivity::class.java))
     }
-    private fun photoInfo(){val s=model.state.value;val p=s.photo ?: return
-        val raw=p.developmentWarning?.let{"\n\n$it"} ?: ""
-        val alpha=if(p.alphaCompositedOnWhite)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d1c4835b23ed)else ""
-        AlertDialog.Builder(this).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c3154414c11)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c96f06693217, p.name, p.originalWidth, p.originalHeight, p.mimeType, p.encodedBytes/1024, alpha, raw, photo.detailStatus.label(), photo.detailStatus.let{if(it.width>0 && it.height>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_557e29365b35, it.width, it.height) else ""}))
-            .setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_de32e20193ad),null).setNeutralButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8824021eb6d7)){_,_->photo.resetZoom()}.showReadable()
+    private fun photoInfo(){
+        val p=model.state.value.photo ?: return
+        val detail=photo.detailStatus
+        val content=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val lead = row()
+        lead.addView(ImageView(this).apply {
+            scaleType=ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(model.state.value.rendered ?: model.state.value.original)
+            background=shape(raised)
+            clipToOutline=true
+        },LinearLayout.LayoutParams(dp(56),dp(56)).apply { marginEnd=dp(12) })
+        val format=p.mimeType.substringAfter('/').uppercase(java.util.Locale.ROOT)
+        val bytes=android.text.format.Formatter.formatFileSize(this,p.encodedBytes)
+        lead.addView(LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            addView(text(p.name,16f))
+            addView(text("$format · $bytes",13f,muted))
+        },LinearLayout.LayoutParams(0,-2,1f))
+        content.addView(lead)
+        val facts=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            background=shape(raised)
+            setPadding(dp(14),dp(10),dp(14),dp(10))
+        }
+        fun fact(title:Int,value:String){
+            facts.addView(row().apply {
+                setPadding(0,dp(8),0,dp(8))
+                addView(text(getString(title),13f,muted),LinearLayout.LayoutParams(0,-2,1f))
+                addView(text(value,14f).apply { gravity=Gravity.END },LinearLayout.LayoutParams(0,-2,1.6f))
+            })
+        }
+        fact(R.string.ed_original,"${p.originalWidth} × ${p.originalHeight}")
+        val zoom=if(detail.width>0 && detail.height>0)"${detail.width} × ${detail.height}" else null
+        fact(R.string.ed_zoom,if(detail.failure!=null || zoom==null)detail.label() else zoom)
+        fact(R.string.ed_color,"sRGB · SDR")
+        content.addView(facts,LinearLayout.LayoutParams(-1,-2).apply { setMargins(0,dp(14),0,dp(6)) })
+        AlertDialog.Builder(this).setPositiveButton(R.string.text_de32e20193ad,null)
+            .setNegativeButton(R.string.text_8824021eb6d7){_,_->photo.resetZoom()}
+            .create().presentSheet(getString(R.string.text_7c3154414c11),content,.7f)
     }
     private fun filmInfo(){AlertDialog.Builder(this).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_685f5b4ebdf4)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_70e86d94f885, films.size, papers.size)) .setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_de32e20193ad),null).setNeutralButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_038ad816c53f)){_,_->showLicenses()}.showReadable()}
     private fun showLicenses(){
@@ -2006,13 +2156,51 @@ class MainActivity:ComponentActivity() {
     }
     private fun importDialog(){
         if(!model.state.value.startupReady||model.state.value.busy!=null)return
-        AlertDialog.Builder(this).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d6d466c03f8e))
-            .setCustomTitle(TextView(this).apply { text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d6d466c03f8e)+"\n\n"+dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.photo_location_import_help); textSize=14f; setPadding(dp(24),dp(20),dp(24),dp(8)) })
-            .setAdapter(choiceAdapter(listOf(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_543b8fb9aa67), dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_85534f27f5d9)))){popup,which->
-                (popup as AlertDialog).listView.haptic()
-                if(which==0)picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                else photoLocationPermission.pickFiles()
-            }.setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738),null).showReadable()
+        val dialog=AlertDialog.Builder(this).setNegativeButton(R.string.text_7eefaaff791f,null).create()
+        val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val details=text(getString(R.string.photo_location_import_help),13f,muted).apply {
+            tag="import-location-details";visibility=View.GONE
+            setPadding(dp(12),dp(8),dp(12),dp(12))
+        }
+        fun source(title:Int, file:Boolean) {
+            val line=row()
+            val label=text(getString(title),15f).apply {
+                tag=if(file)"import-file" else "import-album"
+                minimumHeight=dp(56);isFocusable=true;setTextColor(accent)
+                setPadding(dp(12),dp(6),dp(4),dp(6))
+                if(file){
+                    val note=getString(R.string.ed_location)
+                    val caption=android.text.SpannableString("$text\n$note")
+                    caption.setSpan(android.text.style.RelativeSizeSpan(.84f),caption.length-note.length,caption.length,0)
+                    caption.setSpan(android.text.style.ForegroundColorSpan(muted),caption.length-note.length,caption.length,0)
+                    text=caption
+                }
+                setOnClickListener {
+                    haptic();dialog.dismiss()
+                    if(file)photoLocationPermission.pickFiles()
+                    else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }
+            }
+            line.addView(label,LinearLayout.LayoutParams(0,-2,1f))
+            if(file)line.addView(iconButton(getString(R.string.ed_location),R.drawable.ic_info){
+                details.visibility=if(details.visibility==View.VISIBLE)View.GONE else View.VISIBLE
+            }.apply {tag="import-location-info"})
+            body.addView(line,LinearLayout.LayoutParams(-1,-2).apply { bottomMargin=dp(8) })
+        }
+        source(R.string.text_543b8fb9aa67,false)
+        body.addView(View(this).apply { setBackgroundColor(raised) },-1,dp(1))
+        source(R.string.text_85534f27f5d9,true)
+        body.addView(details)
+        dialog.presentSheet(getString(R.string.text_d6d466c03f8e),body,.7f)
+    }
+    private fun confirmReadCancel(state:EditorUiState){
+        val task=state.busyUi?.key
+        val action=if(task=="text_b3622bcacaaf")R.string.ed_stop_restore else R.string.ed_stop_import
+        AlertDialog.Builder(this).setPositiveButton(R.string.ed_stop){_,_->
+            val current=model.state.value
+            if(current.busy!=null && current.busyUi?.key==task && current.messageAttempt==state.messageAttempt)model.cancel()
+        }.setNegativeButton(R.string.ed_continue,null).create()
+            .presentSheet(getString(action),View(this).apply { visibility=View.GONE },.7f)
     }
     private fun exportDialog(){if(!homeLiveChecking && model.state.value.canExport)exportBackgroundGuidance.offer()}
     private fun exportOptionsDialog(){
@@ -2046,91 +2234,12 @@ class MainActivity:ComponentActivity() {
         }
         val s=model.state.value;val p=s.photo
         if(p==null || !s.canExport){exportBackgroundGuidance.finish();return}
-        var edge=2560
-        var originalSize=true
-        var format=model.availableExportFormats.firstOrNull() ?: run{exportBackgroundGuidance.finish();return}
-        var quality=95
-        var outputColorSpace=s.parameters.outputColorSpace
-        val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(8),dp(24),0)}
-        content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c69504e36552, p.originalWidth, p.originalHeight),14f,muted))
-        content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_42a85b8d8038),16f).apply{setPadding(0,dp(16),0,dp(4))})
         val formats=model.availableExportFormats
-        fun formatLabel(value:ExportFormat)=when(value){
-            ExportFormat.JPEG->getString(R.string.text_b4a83add8f8c)
-            ExportFormat.PNG->getString(R.string.text_82aa50547f13)
-            ExportFormat.TIFF16->getString(R.string.text_ba4b003cfd7c)
-            ExportFormat.ULTRA_HDR->getString(R.string.export_ultra_hdr)
+        if(formats.isEmpty()){exportBackgroundGuidance.finish();return}
+        showPhotoExportPanel(p,s.parameters,s.rendered,formats,exportBackgroundGuidance.optionsNotification(),
+            onDismiss = { exportBackgroundGuidance.finish() }) { format, edge, quality, space ->
+            if(edge==null)model.exportOriginal(format,quality,space)
+            else model.export(format,edge,quality,space)
         }
-        val formatChoices=RadioGroup(this)
-        val formatIds=formats.mapIndexed{index,_->HapticRadioButton(this).apply{
-            id=View.generateViewId();text=formatLabel(formats[index]);minHeight=dp(48);setTextColor(ink);textSize=14f
-        }.also{formatChoices.addView(it)}.id}
-        formatChoices.check(formatIds[0]);content.addView(formatChoices)
-        val formatHelp=text(if(format==ExportFormat.JPEG)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7a6dd5919b20)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8d15e79b0441),13f,muted);content.addView(formatHelp)
-        val qualityBox=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
-        val qualityLabel=text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_128a704b1837),14f)
-        val qualitySeek=SeekBar(this).apply{max=99;progress=94;minimumHeight=dp(48);contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8cfce0f46112);progressTintList=ColorStateList.valueOf(accent);thumbTintList=ColorStateList.valueOf(accent)}
-        val qualityDetents=HapticDetents(1,100,5,quality)
-        qualitySeek.setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
-            private var touching=false
-            override fun onStartTrackingTouch(seek:SeekBar){touching=true}
-            override fun onStopTrackingTouch(seek:SeekBar){touching=false}
-            override fun onProgressChanged(seek:SeekBar,value:Int,user:Boolean){
-                val next=value+1
-                if(user)qualityDetents.move(seek,quality,next,discrete=!touching)
-                quality=next
-                qualityLabel.text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7190cce2fd40, quality)
-                seek.contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_59df7ac272da, quality)
-            }
-        })
-        qualityBox.addView(qualityLabel);qualityBox.addView(qualitySeek);qualityBox.visibility=if(format.usesJpegQuality)View.VISIBLE else View.GONE;content.addView(qualityBox)
-        formatChoices.setOnCheckedChangeListener{_,checked->
-            val index=formatIds.indexOf(checked);if(index>=0)format=formats[index]
-            qualityBox.visibility=if(format.usesJpegQuality)View.VISIBLE else View.GONE
-            formatHelp.text=when(format){
-                ExportFormat.JPEG->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7a6dd5919b20)
-                ExportFormat.PNG->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8d15e79b0441)
-                ExportFormat.TIFF16->dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6e539699fdb0)
-                ExportFormat.ULTRA_HDR->getString(R.string.export_ultra_hdr_help)
-            }
-        }
-        content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_20f14d321daa),16f).apply{setPadding(0,dp(12),0,dp(4))})
-        val colorChoices=RadioGroup(this)
-        val colorSpaces=listOf("sRGB","Display P3","Adobe RGB (1998)")
-        val colorIds=colorSpaces.map{space->HapticRadioButton(this).apply{id=View.generateViewId();text=space;minHeight=dp(48);setTextColor(ink)}.also{colorChoices.addView(it)}.id}
-        colorChoices.check(colorIds[colorSpaces.indexOf(outputColorSpace).coerceAtLeast(0)])
-        colorChoices.setOnCheckedChangeListener{_,id->colorIds.indexOf(id).takeIf{it>=0}?.let{outputColorSpace=colorSpaces[it]}}
-        content.addView(colorChoices)
-        content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_df0877ff9634),13f,muted))
-        content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4a7b0d4654d7),16f).apply{setPadding(0,dp(16),0,dp(4))})
-        val choices=RadioGroup(this)
-        val largest=maxOf(p.originalWidth,p.originalHeight)
-        fun outputOption(w:Int,h:Int)=dev.filmroom.border.BorderExportPolicy.option(s.parameters.frameStock,w,h,s.parameters.filmBorder,canonicalWidth=p.originalWidth,canonicalHeight=p.originalHeight,composition=if(s.parameters.independentBorder is dev.filmroom.border.IndependentBorderSelection.Template)s.parameters.crop.transform else s.parameters.composition,negativeWhiteHoles=s.parameters.negativeWhiteHoles,outputRoute=s.parameters.outputRoute,mediumFormat=s.parameters.effectiveMediumFormat,mediumPortrait=s.parameters.effectiveMediumPortrait,independent=s.parameters.resolvedIndependentBorder)
-        val standard=p.outputSize(2560)
-        val standardOption=outputOption(standard.width,standard.height)
-        val small=HapticRadioButton(this).apply{isEnabled=standardOption.available;id=View.generateViewId();text=(if(largest<=2560)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f60066ec4bbf)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6bea77acefb3))+" · ${standardOption.label}";minHeight=dp(48);setTextColor(ink);textSize=14f}
-        choices.addView(small)
-        val edgeById=mutableMapOf(small.id to 2560)
-        if(largest>4096){val large=p.outputSize(4096)
-            val largeOption=outputOption(large.width,large.height)
-            val bigger=HapticRadioButton(this).apply{isEnabled=largeOption.available;id=View.generateViewId();text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d1ee60a322e5, largeOption.label);minHeight=dp(48);setTextColor(ink);textSize=14f}
-            choices.addView(bigger);edgeById[bigger.id]=4096
-        }
-        val fullOption=outputOption(p.originalWidth,p.originalHeight)
-        val full=if(largest>2560)HapticRadioButton(this).apply{isEnabled=fullOption.available;id=View.generateViewId();text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1018b7d83c8b, fullOption.label);minHeight=dp(48);setTextColor(ink);textSize=14f}.also{choices.addView(it)}else null
-        choices.setOnCheckedChangeListener{_,checked->
-            originalSize=full?.id==checked || (full==null && checked==small.id)
-            edge=edgeById[checked] ?: 2560
-        }
-        // Original-size is the default. If unavailable, require an explicit smaller choice;
-        // never silently downsample to make an export fit admission.
-        choices.check(if(full!=null){if(full.isEnabled)full.id else -1}else if(small.isEnabled)small.id else -1)
-        content.addView(choices)
-        content.addView(text((if(s.parameters.filmBorder || s.parameters.activeIndependentBorder!=null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6d821f237f2f)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_aabd69bfed16))+dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_597fecd88b25),13f,muted))
-        content.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c767b0ebc50a),13f,muted).apply{setPadding(0,dp(12),0,dp(12))})
-        AlertDialog.Builder(this).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_cef4e28b1774)).setView(ScrollView(this).apply{addView(content)})
-            .setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d14f6e1f0a6f)){_,_->if(choices.checkedRadioButtonId!=-1){if(originalSize)model.exportOriginal(format,quality,outputColorSpace)else model.export(format,edge,quality,outputColorSpace)}}
-            .setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738),null)
-            .setOnDismissListener{exportBackgroundGuidance.finish()}.showReadable()
     }
 }

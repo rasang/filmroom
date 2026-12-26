@@ -37,6 +37,7 @@ data class EditorUiState(
     val messageAttempt:Long=0,
     val legacyBorderRetiredNotice:Boolean=false,
     val engineUnavailable: String?=null, val compare: Boolean=false,
+    val importFailure:dev.filmroom.i18n.UiMessage?=null,
     val canUndo: Boolean=false, val canRedo: Boolean=false,
     val exporting:Boolean=false, val cancelling:Boolean=false, val exportSpaceNote:String?=null,
     val exportProgress:ExportDisplayProgress?=null,
@@ -170,6 +171,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 val retryable=RawRestoreSession.retainAfterFailure(preferences,e)
                 val message=if(retryable)dev.filmroom.R.string.raw_restore_retry_message else dev.filmroom.R.string.text_063189730acc
                 mutable.value=mutable.value.copy(restoreRetryAvailable=retryable,busyUi=null,busy=null,
+                    importFailure=if(retryable)null else dev.filmroom.i18n.UiMessage.of(message),
                     messageUi=dev.filmroom.i18n.UiMessage.of(message),message=dev.filmroom.i18n.L10n.text(message))
             }
             finally { idlePrewarmer.end();if(mutable.value.busy==restoreLabel) mutable.value=mutable.value.copy(busyUi=null,busy=null) }
@@ -185,6 +187,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         mutable.value=mutable.value.copy(restoreRetryAvailable=false,messageUi=null,message=null)
     }
     fun retryRecovery(){if(mutable.value.recoveryFailed)recoveryGate?.retry()}
+    fun dismissImportFailure(){mutable.value=mutable.value.copy(importFailure=null)}
     fun importPhoto(uri: Uri, origin: dev.filmroom.diagnostics.ImportOrigin = dev.filmroom.diagnostics.ImportOrigin.UNKNOWN) {
         compositionGestureActive=false
         if(!mutable.value.startupReady||mutable.value.busy!=null) return
@@ -204,7 +207,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             imprint = startingParameters.imprint.forNewPhoto(), composition = CompositionTransform(), crop = CropSettings()
         )
         operationJob=viewModelScope.launch {
-            mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
+            mutable.value=mutable.value.copy(importFailure=null,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
             var loaded: LoadedPhoto?=null
             var adopted=false
             idlePrewarmer.begin(importParameters)
@@ -229,8 +232,18 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 mutable.value=mutable.value.copy(busyUi=null,busy=null)
                 scheduleRender()
             } catch(c: CancellationException) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(if(adopted)dev.filmroom.R.string.text_2416623f6d39 else dev.filmroom.R.string.text_d630bd89f6dd),message=if(adopted)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2416623f6d39)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d630bd89f6dd));throw c }
-            catch(e: OutOfMemoryError) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3052d04d78c2),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3052d04d78c2)) }
-            catch(e: Exception) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=(e as? PhotoException)?.uiMessage ?: if(e !is PhotoException)dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_c976e3b99689)else null,messageIsDiagnostic=e is PhotoException && e.uiMessage==null,message=(e as? PhotoException)?.message ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c976e3b99689)) }
+            catch(e: OutOfMemoryError) {
+                val reason=dev.filmroom.i18n.UiMessage.of(R.string.text_3052d04d78c2)
+                mutable.value=mutable.value.copy(busyUi=null,busy=null,importFailure=if(adopted)null else reason,
+                    messageUi=reason,message=reason.render())
+            }
+            catch(e: Exception) {
+                val fallback=dev.filmroom.i18n.UiMessage.of(R.string.text_c976e3b99689)
+                val reason=if(e is PhotoException)e.uiMessage else fallback
+                mutable.value=mutable.value.copy(busyUi=null,busy=null,
+                    importFailure=if(adopted)null else reason ?: fallback,
+                    messageUi=reason,messageIsDiagnostic=reason==null,message=(e as? PhotoException)?.message ?: fallback.render())
+            }
             finally { idlePrewarmer.end();if(!adopted) loaded?.let { it.preview.recycle(); repository.discard(it.source) };resumeDeferredRefinement() }
         }
     }

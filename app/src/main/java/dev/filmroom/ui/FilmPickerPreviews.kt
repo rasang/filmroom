@@ -42,42 +42,59 @@ internal class FilmPickerPreviews(assets:AssetManager,photo:FilmPickerPhoto) {
     private val cache=LruCache<String,Bitmap>(36)
     private var wanted=emptyList<FilmStockCard>()
 
+    private val failed = mutableSetOf<String>()
+
     init {
         scope.launch {
-            try {
-                val worker=withContext(Dispatchers.Default){
-                    val original=photo.pixels(EDGE)
-                    ensureActive()
-                    Worker(original,colors(assets))
-                }
-                for(signal in changes) {
-                    while(isActive){
-                        val card=wanted.firstOrNull { it.thumbnail==null && worker.knows(it.stockId) } ?: break
-                        val id=card.stockId
-                        val image=cache.get(id) ?: withContext(Dispatchers.Default){worker.make(id)}
+            var worker: Worker? = null
+            for(signal in changes) {
+                while(isActive) {
+                    val card=wanted.firstOrNull { it.thumbnail==null && it.stockId !in failed } ?: break
+                    val id=card.stockId
+                    try {
+                        val source=worker ?: withContext(Dispatchers.Default) {
+                            Worker(photo.pixels(EDGE),colors(assets))
+                        }.also { worker=it }
+                        check(source.knows(id))
+                        val image=cache.get(id) ?: withContext(Dispatchers.Default){source.make(id)}
                         ensureActive()
                         cache.put(id,image)
-                        if(card in wanted)card.thumbnail=image
-                    }
+                        if(card in wanted) card.thumbnail=image
+                    } catch(cancelled:CancellationException) {throw cancelled}
+                      catch(_:Exception) { failure(id,worker==null) }
+                      catch(_:OutOfMemoryError) { cache.evictAll();failure(id,true) }
                 }
-            } catch(cancelled:CancellationException) { throw cancelled }
-            catch(_:Exception) { /* Artwork and stock selection remain usable if the asset is unavailable. */ }
-            catch(_:OutOfMemoryError) { cache.evictAll() }
+            }
         }
     }
-
+    private fun failure(id:String,shared:Boolean) {
+        failed.add(id)
+        for(card in wanted) if(card.thumbnail==null && (shared || card.stockId==id)){
+            failed.add(card.stockId)
+            bind(card)
+        }
+    }
+    private fun bind(card:FilmStockCard) {
+        if(card.stockId !in failed){card.retry=null;return}
+        card.retry={
+            failed.remove(card.stockId)
+            card.retry=null
+            changes.trySend(Unit)
+            Unit
+        }
+    }
     fun show(cards:List<FilmStockCard>){
         if(wanted==cards)return
-        for(card in wanted)if(card !in cards)card.thumbnail=null
+        for(card in wanted)if(card !in cards){card.thumbnail=null;card.retry=null}
         wanted=cards
-        for(card in cards)if(card.thumbnail==null)card.thumbnail=cache.get(card.stockId)
+        for(card in cards)if(card.thumbnail==null){card.thumbnail=cache.get(card.stockId);bind(card)}
         changes.trySend(Unit)
     }
 
     fun close(){
         scope.cancel()
         changes.close()
-        for(card in wanted)card.thumbnail=null
+        for(card in wanted){card.thumbnail=null;card.retry=null}
         wanted=emptyList()
         cache.evictAll()
     }

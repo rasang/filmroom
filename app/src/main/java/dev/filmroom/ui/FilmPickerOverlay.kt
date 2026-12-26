@@ -161,10 +161,7 @@ internal class FilmPickerOverlay(
     private val noFilmText = noFilm?.text
     private val noFilmBackground = noFilm?.background
     private var noFilmInHeading = false
-    private val empty=TextView(context).apply{
-        tag="film-stock-empty-expanded";gravity=Gravity.CENTER;textSize=14f;setTextColor(FilmroomPalette.muted)
-        text=FilmCatalogFilter.label("empty",dev.filmroom.i18n.L10n.language(context));visibility=GONE
-    }
+    private val empty=FilmCatalogFilter.emptyView(compact.filters,true).apply { visibility=GONE }
     private val rowStub=View(context)
     private val stripStub=View(context).apply{tag="film-picker-placeholder"}
     private var rowIndex=0
@@ -220,7 +217,7 @@ internal class FilmPickerOverlay(
         // crops the content itself when drawing to a software Canvas.
         clipChildren = true
         addView(frozen,LayoutParams(-1,-1));addView(scrim,LayoutParams(-1,-1));addView(sheet,LayoutParams(-1,-1))
-        addView(grid,LayoutParams(-1,-1));addView(empty,LayoutParams(-1,dp(56)))
+        addView(grid,LayoutParams(-1,-1));addView(empty,LayoutParams(-1,-2));empty.minimumHeight=dp(96)
         addView(headerSurface,LayoutParams(-1,0))
         addView(title,LayoutParams(-1,dp(48)))
         addView(groupSwitch,LayoutParams(-2,dp(48)))
@@ -338,6 +335,10 @@ internal class FilmPickerOverlay(
         val count = choicesNow.count { it.id != "none" }
         title.text = context.getString(R.string.film_picker_title) + "   " + context.getString(R.string.film_picker_count, count)
         empty.visibility = if (choicesNow.isEmpty()) VISIBLE else GONE
+        if (choicesNow.isEmpty()) {
+            FilmCatalogFilter.refreshEmptyView(empty,compact.filters)
+            if (compact.empty is LinearLayout) FilmCatalogFilter.refreshEmptyView(compact.empty,compact.filters)
+        }
         selectedId = ""
         sync()
     }
@@ -522,7 +523,7 @@ internal class FilmPickerOverlay(
         val end = width - editor.paddingRight - dp(13)
         title.layout(titleLeft, headerTop, titleLeft + title.measuredWidth, headerTop + dp(48))
         groupSwitch.layout(end - groupSwitch.measuredWidth, headerTop, end, headerTop + dp(48))
-        empty.layout(0,endDeckY,width,endDeckY+dp(56))
+        empty.layout(0,endDeckY,width,endDeckY+empty.measuredHeight)
         if(initialFilterScrollPending){
             initialFilterScrollPending=false
             compact.filters.scrollTo(filterScroll,0)

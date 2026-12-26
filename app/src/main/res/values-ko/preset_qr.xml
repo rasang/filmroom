@@ -18,6 +18,6 @@
     <string name="preset_qr_details">이름: %1$s\n필름: %2$s\n인화지: %3$s</string>
     <string name="preset_qr_invalid">유효한 Filmroom 레시피 QR 코드를 읽을 수 없습니다. 기존 데이터는 변경되지 않았습니다. 코드 전체가 선명하게 보이는 이미지로 다시 시도하세요.</string>
     <string name="preset_qr_incompatible">이 코드에는 현재 버전에서 지원하지 않는 형식, 설정 또는 필름이 있습니다. Filmroom을 업데이트한 후 다시 시도하세요. 가져오거나 기존 데이터를 변경하지 않았습니다.</string>
-    <string name="preset_qr_too_large">이 레시피은 단일 QR 코드의 지원 용량을 초과합니다. 어떤 설정도 생략하지 않았습니다. 원본 레시피을 보관하세요. 현재 버전에서는 단일 코드로 공유하거나 가져올 수 없습니다.</string>
-    <string name="preset_qr_share_failed">QR 이미지를 공유하지 못했습니다. 저장 공간을 확인하고 다시 시도하세요.</string>
+    <string name="preset_qr_too_large">QR 코드 하나에 담기에는 너무 큽니다. 원본 레시피는 유지됩니다.</string>
+    <string name="preset_qr_share_failed">공유할 수 없습니다. 여유 공간을 확인하고 다시 시도하세요.</string>
 </resources>

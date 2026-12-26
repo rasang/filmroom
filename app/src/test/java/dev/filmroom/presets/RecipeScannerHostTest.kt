@@ -38,7 +38,10 @@ class RecipeScannerHostTest {
     @Test fun deniedCameraStillOffersAlbumAndCancelResumesWithNoSecondPermissionPrompt() {
         L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         Robolectric.buildActivity(RecipeScannerActivity::class.java).setup().use { host ->
-            val a=host.get();denyCamera(a); val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            val a=host.get()
+            val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            assertFalse(all(root).any { it.tag=="recipe-camera-status" || it.tag=="recipe-camera-album" })
+            denyCamera(a)
             root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
             val album=all(root).single{it.tag=="recipe-camera-album"} as Button
             val close = all(root).single { it.tag == "recipe-camera-close" }

@@ -11,6 +11,7 @@ import android.widget.*
 import dev.filmroom.io.PhotoMetadata
 import dev.filmroom.model.EditorState
 import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.HapticDetents
 import dev.filmroom.ui.HapticRadioButton
 import dev.filmroom.ui.haptic
@@ -93,7 +94,7 @@ internal object ImprintDialog {
         val onEdge = if (placement is RadioGroup) placement.checkedRadioButtonId == placement.getChildAt(1).id
             else (placement as Switch).isChecked
         putInt("imprint-placement", if (onEdge) 1 else 0)
-        putInt("imprint-corner", root.findViewWithTag<Spinner>("imprint-corner").selectedItemPosition)
+        putInt("imprint-corner", root.findViewWithTag<ImprintCorners>("imprint-corner").selectedItemPosition)
         for (tag in listOf("imprint-size", "imprint-glow")) putInt(tag, root.findViewWithTag<SeekBar>(tag).progress)
         val form = root.findViewWithTag<Form>("imprint-form")
         val values = form.dateDraft
@@ -110,37 +111,71 @@ internal object ImprintDialog {
         }
     }
 
-    fun show(context: Context, state: EditorState, metadata: PhotoMetadata, draft: Bundle? = null, onPreview: (ImprintSettings?) -> Unit = {}, onApply: (ImprintSettings) -> Unit): AlertDialog {
+    fun show(context: Context, state: EditorState, metadata: PhotoMetadata, draft: Bundle? = null, onPreview: (ImprintSettings?) -> Unit = {}, previewSource: View? = null, onApply: (ImprintSettings) -> Unit): AlertDialog {
         val scroll = ScrollView(context).apply { tag = "imprint-scroll" }
         val title = if (draft?.getBoolean("imprint-date-only") == true) ImprintText.DATE_DIALOG else ImprintText.SETTINGS
-        val dialog = AlertDialog.Builder(context).setTitle(title.text(context)).setView(scroll)
+        val dialog = AlertDialog.Builder(context).setTitle(title.text(context))
             .setNegativeButton(ImprintText.CANCEL.text(context), null)
             .setPositiveButton(ImprintText.APPLY.text(context), null).create()
-        scroll.addView(build(context, state, metadata, draft, dialog, onPreview, onApply))
-        dialog.show()
+        // Mirror the actual draft compositor (including the current crop and any 120 rail).
+        // Drawing into a scaled canvas avoids allocating a second full-resolution photo.
+        val mirror = previewSource?.takeIf { draft?.getBoolean("imprint-date-only") == true }?.let { source ->
+            object : View(context) {
+                override fun onDraw(canvas: android.graphics.Canvas) {
+                    if (source.width < 1 || source.height < 1) return
+                    val scale = minOf(width.toFloat()/source.width, height.toFloat()/source.height)
+                    val save = canvas.save()
+                    canvas.translate((width-source.width*scale)/2, (height-source.height*scale)/2)
+                    canvas.scale(scale,scale)
+                    source.draw(canvas)
+                    canvas.restoreToCount(save)
+                }
+            }.apply {
+                tag = "imprint-live-sample"
+                setBackgroundColor(dev.filmroom.ui.FilmroomPalette.inset)
+            }
+        }
+        val form = build(context, state, metadata, draft, dialog, {
+            onPreview(it)
+            mirror?.invalidate()
+        }, onApply)
+        scroll.addView(form)
+        val header = mirror?.let {
+            val toggle = form.findViewWithTag<Switch>("imprint-date-switch")
+            form.removeView(toggle)
+            toggle.text = ""
+            toggle.contentDescription = title.text(context)
+            val configuration = context.resources.configuration
+            val height = (configuration.screenHeightDp * .20f).coerceIn(88f,170f)
+            form.addView(it,0,LinearLayout.LayoutParams(-1,(height*context.resources.displayMetrics.density).toInt()))
+            LinearLayout(context).apply { addView(toggle) }
+        }
+        dialog.presentSheet(title.text(context), scroll, .7f, headerAction = header)
         return dialog
     }
 
     /** A radio group keeps accessibility, mutual exclusion and state restoration intact. */
     private class StyleGrid(context: Context) : RadioGroup(context) {
+        private var columns = 2
         private var cellHeight = 0
         private val gap = (6 * resources.displayMetrics.density).roundToInt()
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
             val width = MeasureSpec.getSize(widthSpec)
-            val cell = MeasureSpec.makeMeasureSpec(((width - gap) / 2).coerceAtLeast(1), MeasureSpec.EXACTLY)
+            columns = if (width >= 276*resources.displayMetrics.density && resources.configuration.fontScale <= 1.15f) 4 else 2
+            val cell = MeasureSpec.makeMeasureSpec(((width - (columns-1)*gap) / columns).coerceAtLeast(1), MeasureSpec.EXACTLY)
             cellHeight = 0
             for (i in 0 until childCount) {
                 val v = getChildAt(i)
                 v.measure(cell, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
                 cellHeight = maxOf(cellHeight, v.measuredHeight)
             }
-            setMeasuredDimension(width, 2 * cellHeight + gap)
+            setMeasuredDimension(width, if (columns == 4) cellHeight else 2 * cellHeight + gap)
         }
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             for (i in 0 until childCount) {
                 val v = getChildAt(i)
-                val x = (i % 2) * (v.measuredWidth + gap)
-                val y = (i / 2) * (cellHeight + gap)
+                val x = (i % columns) * (v.measuredWidth + gap)
+                val y = (i / columns) * (cellHeight + gap)
                 v.layout(x, y, x + v.measuredWidth, y + cellHeight)
             }
         }
@@ -176,7 +211,7 @@ internal object ImprintDialog {
         val form = Form(context, values).apply {
             tag = "imprint-form"
             orientation = LinearLayout.VERTICAL
-            val side = dp(if (dateOnly) 12 else 20)
+            val side = 0
             setPadding(side, if (dateOnly) 0 else dp(8), side, dp(12))
         }
         fun mounted() = dialog.isShowing
@@ -263,6 +298,11 @@ internal object ImprintDialog {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             // The adjacent icon keeps a full touch target; the date wraps on narrow screens.
             minWidth = 0; minimumWidth = 0
+            if (dateOnly) {
+                setPadding(0,0,0,0)
+                background = null
+                textSize = 13f
+            }
         }
         column.removeView(dateValue)
         dateRow.addView(dateValue, LinearLayout.LayoutParams(0, -2, 1f))
@@ -288,15 +328,6 @@ internal object ImprintDialog {
         }
         var showDateError = draft?.getBoolean("imprint-date-error", false) ?: false
 
-        fun choice(key: ImprintText, labels: List<String>, index: Int, tagName: String): Spinner {
-            label(t(key)).tag = "$tagName-label"
-            return Spinner(context).apply {
-                tag = tagName; contentDescription = t(key)
-                adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, labels)
-                setSelection((draft?.getInt(tagName, index) ?: index).coerceIn(0, labels.lastIndex))
-                minimumHeight = dp(48)
-            }.also { column.addView(it, LinearLayout.LayoutParams(-1, -2)) }
-        }
         // Placement is a 120-only option, separate from the date imprint master switch.
         // Retain the saved preference while hidden so changing format does not erase it.
         var onEdge = (draft?.getInt("imprint-placement", ImprintSettings.PLACEMENTS.indexOf(old.datePlacement))
@@ -310,8 +341,20 @@ internal object ImprintDialog {
                     id = View.generateViewId()
                     tag = "imprint-placement:" + ImprintSettings.PLACEMENTS[index]
                     text = context.getString(labelId)
-                    textSize = 14f
-                    minimumHeight = dp(48)
+                    textSize = 12f
+                    buttonDrawable = null
+                    gravity = Gravity.CENTER
+                    setPadding(0,0,0,0)
+                    val active = intArrayOf(android.R.attr.state_checked)
+                    setTextColor(android.content.res.ColorStateList(arrayOf(active, intArrayOf()),
+                        intArrayOf(dev.filmroom.ui.FilmroomPalette.accent,dev.filmroom.ui.FilmroomPalette.muted)))
+                    background = android.graphics.drawable.StateListDrawable().apply {
+                        addState(active,android.graphics.drawable.GradientDrawable().apply {
+                            cornerRadius = dp(16).toFloat()
+                            setColor(dev.filmroom.ui.FilmroomPalette.raised)
+                        })
+                    }
+                    minimumHeight = dp(42)
                 }, RadioGroup.LayoutParams(0, -2, 1f))
             }
             check(getChildAt(if (onEdge) 1 else 0).id)
@@ -325,14 +368,33 @@ internal object ImprintDialog {
         }
         placement.tag = "imprint-placement"
         placement.visibility = if (edgeDateSupported) View.VISIBLE else View.GONE
-        column.addView(placement, LinearLayout.LayoutParams(-1, -2))
-        val corner = choice(ImprintText.POSITION, listOf(ImprintText.BR, ImprintText.BL, ImprintText.TR, ImprintText.TL).map(::t), ImprintSettings.CORNERS.indexOf(old.corner), "imprint-corner")
+        if (dateOnly && configuration.screenWidthDp >= 360 && configuration.fontScale <= 1.15f) {
+            dateRow.addView(placement, LinearLayout.LayoutParams(0, -2, 1.1f))
+        } else column.addView(placement, if (dateOnly) 1 else -1, LinearLayout.LayoutParams(-1,-2))
+        val corner = ImprintCorners(context, listOf(ImprintText.BR, ImprintText.BL, ImprintText.TR, ImprintText.TL).map(::t),
+            draft?.getInt("imprint-corner", ImprintSettings.CORNERS.indexOf(old.corner)) ?: ImprintSettings.CORNERS.indexOf(old.corner))
+        column.addView(corner, -1, -2)
         fun slider(key: ImprintText, start: Int, tagName: String): SeekBar {
-            label(t(key)).tag = "$tagName-label"
-            return SeekBar(context).apply {
+            val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+            column.addView(row,-1,-2)
+            row.addView(TextView(context).apply {
+                tag = "$tagName-label"
+                text = t(key)
+                setTextColor(dev.filmroom.ui.FilmroomPalette.muted)
+                textSize = 13f
+            }, LinearLayout.LayoutParams(0,-2,1.6f))
+            val seek = SeekBar(context).apply {
                 tag = tagName; contentDescription = t(key); max = 100
                 progress = (draft?.getInt(tagName, start) ?: start).coerceIn(0, 100); minimumHeight = dp(48)
-            }.also { column.addView(it, LinearLayout.LayoutParams(-1, -2)) }
+            }
+            row.addView(seek,LinearLayout.LayoutParams(0,-2,4f))
+            row.addView(TextView(context).apply {
+                tag = "$tagName-number"
+                textSize = 12f
+                gravity = Gravity.END
+                setTextColor(dev.filmroom.ui.FilmroomPalette.accent)
+            }, dp(46), -2)
+            return seek
         }
         val size = slider(ImprintText.SIZE, ((old.size - .6) * 100).roundToInt(), "imprint-size")
         val sizeTip = label(t(ImprintText.EDGE_SIZE_FIXED)).apply {
@@ -367,7 +429,11 @@ internal object ImprintDialog {
                     isEnabled = photoPositionEnabled
                     alpha = if (photoPositionEnabled) 1f else .4f
                 }
-                sizeTip.visibility = if (photoPositionEnabled) View.GONE else View.VISIBLE
+                if (dateOnly) {
+                    corner.visibility = if (photoPositionEnabled) View.VISIBLE else View.GONE
+                    (size.parent as View).visibility = corner.visibility
+                }
+                sizeTip.visibility = if (photoPositionEnabled || dateOnly) View.GONE else View.VISIBLE
                 corner.isEnabled = photoPositionEnabled
                 corner.alpha = if (photoPositionEnabled) 1f else .4f
                 column.findViewWithTag<TextView>("imprint-corner-label").apply {
@@ -375,8 +441,10 @@ internal object ImprintDialog {
                     alpha = if (photoPositionEnabled) 1f else .4f
                 }
             }
+            column.findViewWithTag<TextView>("imprint-size-number").text = "${size.progress + 60}%"
+            column.findViewWithTag<TextView>("imprint-glow-number").text = "${glow.progress}%"
             val dateTime = values.dateTime()
-            dateValue.text = t(ImprintText.DATE) + " · " + (values.date?.toString() ?: t(ImprintText.CHOOSE_DATE))
+            dateValue.text = (if (dateOnly) "" else t(ImprintText.DATE) + " · ") + (values.date?.toString() ?: t(ImprintText.CHOOSE_DATE))
             dateValue.contentDescription = dateValue.text
             error.visibility = if (showDateError && values.manual && dateTime == null) View.VISIBLE else View.GONE
             // Preview and output share the same date-only lettering.
@@ -402,7 +470,7 @@ internal object ImprintDialog {
                         bitmap.setPixels(row, 0, raster.width, 0, y, raster.width, 1)
                     }
                     android.graphics.drawable.BitmapDrawable(context.resources, bitmap).apply {
-                        val maxDp = if (dateOnly) ((configuration.screenWidthDp - 110) / 2).coerceIn(75, 116) else (context.resources.configuration.screenWidthDp - 100).coerceIn(80, 210)
+                        val maxDp = if (dateOnly) ((configuration.screenWidthDp - 90) / 4).coerceIn(40, 104) else (context.resources.configuration.screenWidthDp - 100).coerceIn(80, 210)
                         val width = dp(minOf(maxDp, raster.width))
                         setBounds(0, 0, width, (width.toDouble() * raster.height / raster.width).roundToInt())
                     }
@@ -508,18 +576,9 @@ internal object ImprintDialog {
         }
         bindSlider(size, 40)
         bindSlider(glow, 100)
-        // This Spinner has no framework state ID. Its only programmatic selection is
-        // the draft set above, which Android first reports after layout.
-        var previousCorner = corner.selectedItemPosition
-        corner.onItemSelectedListener = object: AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (position == previousCorner) return
-                corner.haptic()
-                if (dateOnly) dateEnabled.isChecked = true
-                previousCorner = position
-                refresh()
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        corner.onChange = {
+            if (dateOnly) dateEnabled.isChecked = true
+            refresh()
         }
         refresh()
         dialog.setOnDismissListener { fade.finishImmediately(); form.dismissPicker(); onPreview(null) }

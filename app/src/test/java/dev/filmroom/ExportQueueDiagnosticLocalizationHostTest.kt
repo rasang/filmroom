@@ -37,10 +37,15 @@ class ExportQueueDiagnosticLocalizationHostTest {
                 val texts=views(card).filterIsInstance<TextView>()
                 assertTrue(texts.any{it.text.toString()==L10n.text(R.string.text_6e4445df6957) && it.visibility==View.VISIBLE})
                 val diagnostic=texts.single{it.text.contains(raw)}
-                assertTrue(diagnostic.text.contains(L10n.text(R.string.queue_original_details)))
+                val toggle=texts.single{it.tag=="history-diagnostics:${job.id}"}
+                assertEquals(L10n.text(R.string.queue_original_details),toggle.text)
+                assertEquals(View.GONE,toggle.visibility)
                 assertEquals(View.GONE,diagnostic.visibility)
                 // Details is the existing card action; no locale-specific text matching.
                 views(card).filterIsInstance<Button>().single{it.contentDescription==L10n.text(R.string.text_a9e8a732c910,1)}.performClick()
+                assertEquals(View.GONE,diagnostic.visibility)
+                assertEquals(View.VISIBLE,toggle.visibility)
+                toggle.performClick()
                 assertEquals(View.VISIBLE,diagnostic.visibility)
                 assertTrue(diagnostic.text.toString().endsWith(raw))
             }

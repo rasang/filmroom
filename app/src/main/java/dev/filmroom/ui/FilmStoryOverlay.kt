@@ -133,7 +133,7 @@ internal class FilmStoryOverlay(
     private fun bind(step: Int) {
         val (view, entry) = pages[pageIndex(step)]
         neighbor(step).apply {
-            bind(entry, view.isSelected)
+            bind(entry, view.isSelected, source.readOnlyStory)
             importantForAccessibility = if (step == 0) IMPORTANT_FOR_ACCESSIBILITY_NO
                 else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }

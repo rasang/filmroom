@@ -57,11 +57,16 @@ class ExportHistoryUiHostTest {
  }}}
  @Test fun clearAndSingleUseDistinctTitlesCopyAndConfirmationInAllLanguages(){for(lang in listOf("zh","en","ja","ko")){language(lang);Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
   val single=showHistoryChoice(c.get(),ExportHistoryAction.SINGLE,false){_,_->};val singleTitle=shadowOf(single).title.toString();val singleConfirm=single.getButton(AlertDialog.BUTTON_POSITIVE).text.toString();single.dismiss()
-  val clear=showHistoryChoice(c.get(),ExportHistoryAction.CLEAR,false,3){_,_->};assertNotEquals(singleTitle,shadowOf(clear).title.toString());assertNotEquals(singleConfirm,clear.getButton(AlertDialog.BUTTON_POSITIVE).text.toString());assertTrue(all(clear.window!!.decorView).filterIsInstance<TextView>().any{it.text.toString()==HistoryText.PHOTO_MANY.text(c.get())});clear.dismiss()
+  val clear=showHistoryChoice(c.get(),ExportHistoryAction.CLEAR,false,3){_,_->};assertNotEquals(singleTitle,shadowOf(clear).title.toString());assertNotEquals(singleConfirm,clear.getButton(AlertDialog.BUTTON_POSITIVE).text.toString());assertTrue(all(clear.window!!.decorView).filterIsInstance<TextView>().any{it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.flow_records_count,3)});clear.dismiss()
  }}}
  @Test fun explicitPhotoChoiceAndRememberAreReturnedOnlyOnConfirm(){language();Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
   var result:Pair<ExportHistoryMode,Boolean>?=null;val d=showHistoryChoice(c.get(),ExportHistoryAction.CLEAR,true){mode,remember->result=mode to remember};val views=all(d.window!!.decorView)
-  views.filterIsInstance<RadioButton>()[1].performClick();views.filterIsInstance<CheckBox>().single().isChecked=true;assertNull(result);d.getButton(AlertDialog.BUTTON_POSITIVE).performClick();shadowOf(android.os.Looper.getMainLooper()).idle();assertEquals(ExportHistoryMode.RECORDS_AND_PHOTOS to true,result)
+  val confirm=d.getButton(AlertDialog.BUTTON_POSITIVE)
+  assertEquals("仅清空记录",confirm.text)
+  views.filterIsInstance<RadioButton>()[1].performClick()
+  assertEquals("清空记录并删除照片",confirm.text)
+  assertTrue(views.filterIsInstance<TextView>().any{it.text.toString().contains("原图不变")})
+  views.filterIsInstance<CheckBox>().single().isChecked=true;assertNull(result);d.getButton(AlertDialog.BUTTON_POSITIVE).performClick();shadowOf(android.os.Looper.getMainLooper()).idle();assertEquals(ExportHistoryMode.RECORDS_AND_PHOTOS to true,result)
  }}
  @Test fun settingsExposeTwoIndependentKeysAndCancelDoesNotSave(){language();val context=RuntimeEnvironment.getApplication();context.getSharedPreferences("export-history-preferences",0).edit().clear().commit();Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
   val views=all(c.get().window.decorView);val single=views.single{it.tag=="history-setting:single-delete-mode"};val clear=views.single{it.tag=="history-setting:clear-history-mode"};assertNotSame(single,clear)

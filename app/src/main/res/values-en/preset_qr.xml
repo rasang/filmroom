@@ -18,6 +18,6 @@
     <string name="preset_qr_details">Name: %1$s\nFilm: %2$s\nPaper: %3$s</string>
     <string name="preset_qr_invalid">No valid Filmroom recipe QR was found. Existing data is unchanged. Try a clear image showing the complete code.</string>
     <string name="preset_qr_incompatible">This code contains a format, setting, or film this version does not support. Update Filmroom and retry. Nothing was imported or changed.</string>
-    <string name="preset_qr_too_large">This recipe exceeds the supported single-QR capacity. No settings have been removed. Keep the original recipe; this version cannot share or import it as one code.</string>
-    <string name="preset_qr_share_failed">Could not share the QR image. Check available storage and try again.</string>
+    <string name="preset_qr_too_large">This recipe is too large for one QR code. It was not changed.</string>
+    <string name="preset_qr_share_failed">Could not share. Check available space and try again.</string>
 </resources>

@@ -18,6 +18,6 @@
     <string name="preset_qr_details">名前：%1$s\nフィルム：%2$s\n印画紙：%3$s</string>
     <string name="preset_qr_invalid">有効な Filmroom レシピの QR コードを読み取れませんでした。既存データは変更されていません。コード全体が鮮明に写った画像で再試行してください。</string>
     <string name="preset_qr_incompatible">このコードには未対応の形式、設定、またはフィルムが含まれています。Filmroom を更新して再試行してください。読み込みや既存データの変更は行われていません。</string>
-    <string name="preset_qr_too_large">このレシピは 1 枚の QR コードの対応容量を超えています。設定の省略は行っていません。元のレシピを保管してください。このバージョンでは単一コードで共有・読み込みできません。</string>
-    <string name="preset_qr_share_failed">QR 画像を共有できませんでした。空き容量を確認して再試行してください。</string>
+    <string name="preset_qr_too_large">1つのQRコードに収まりません。元のレシピはそのままです。</string>
+    <string name="preset_qr_share_failed">共有できません。空き容量を確認してお試しください。</string>
 </resources>

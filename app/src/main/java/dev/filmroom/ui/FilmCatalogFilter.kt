@@ -1,5 +1,8 @@
 package dev.filmroom.ui
 
+import android.view.View
+import android.widget.*
+import dev.filmroom.R
 import dev.filmroom.model.FilmProfileCapabilities
 
 /** Browsing state only: filtering must never mutate the editor's chosen stock. Categories overlap. */
@@ -21,6 +24,54 @@ object FilmCatalogFilter {
     }
     fun restoreCategory(value: String?) = Category.values().firstOrNull { it.name == value } ?: Category.ALL
     fun restoreBrand(value: String?) = value?.takeIf { it in brands }
+    internal fun emptyView(filters: View, expanded: Boolean) = LinearLayout(filters.context).apply {
+        tag=if(expanded)"film-stock-empty-expanded" else "film-filter-empty"
+        orientation=LinearLayout.VERTICAL
+        gravity=android.view.Gravity.CENTER
+        val d = resources.displayMetrics.density
+        if(expanded){
+            setPadding(0,(24*d).toInt(),0,0)
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_film)
+                imageTintList=android.content.res.ColorStateList.valueOf(FilmroomPalette.muted)
+            },(36*d).toInt(),(36*d).toInt())
+        }
+        addView(TextView(context).apply {
+            if(expanded)setPadding(0,(14*d).toInt(),0,(16*d).toInt())
+            text=label("empty",dev.filmroom.i18n.L10n.language(context))
+            setTextColor(FilmroomPalette.muted)
+        })
+        val actions=LinearLayout(context).apply {
+            gravity=android.view.Gravity.CENTER
+            orientation=if(expanded) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        }
+        fun action(title:Int,primary:Boolean,click:()->Unit){
+            actions.addView(TextView(context).apply {
+                tag=title
+                if(!primary)setText(title)
+                setTextColor(if(primary)FilmroomPalette.onAccent else FilmroomPalette.muted)
+                if(primary) background=android.graphics.drawable.GradientDrawable().apply {
+                    setColor(FilmroomPalette.accent)
+                    cornerRadius=12*d
+                }
+                if(expanded)setPadding((18*d).toInt(),0,(18*d).toInt(),0)
+                textSize=13f;minimumHeight=(48*resources.displayMetrics.density).toInt()
+                gravity=android.view.Gravity.CENTER;isFocusable=true
+                setOnClickListener { click() }
+            },if(expanded) LinearLayout.LayoutParams(-2,-2) else LinearLayout.LayoutParams(0,-2,1f))
+        }
+        action(R.string.ed_view_group,true) { (filters.getTag(R.id.ed_filter_action) as? Runnable)?.run() }
+        action(R.string.ed_clear_all,false) { filters.findViewWithTag<View>("film-filter:ALL")?.performClick() }
+        addView(actions,LinearLayout.LayoutParams(-1,-2))
+        refreshEmptyView(this,filters)
+    }
+    internal fun refreshEmptyView(empty: View,filters: View) {
+        val category=Category.values().firstOrNull { filters.findViewWithTag<View>("film-filter:"+it.name)?.isSelected==true }
+        val action=empty.findViewWithTag<TextView>(R.string.ed_view_group)
+        action.visibility=if(category!=null && category!=Category.ALL) View.VISIBLE else View.GONE
+        if(category!=null)action.text=empty.context.getString(R.string.ed_view_group,
+            label(category.name,dev.filmroom.i18n.L10n.language(empty.context)))
+    }
     fun label(key: String, language: String): String {
         val labels = when (language) {
             "en" -> listOf("All", "Color", "B&W", "Slide", "Brand", "Cinema", "All brands", "No matching films")

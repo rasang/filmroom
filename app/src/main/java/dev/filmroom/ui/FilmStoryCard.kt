@@ -168,7 +168,7 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         }
     }
 
-    fun bind(s: FilmStory, current: Boolean) {
+    fun bind(s: FilmStory, current: Boolean, readOnly: Boolean = false) {
         // Fit a sixth line of print copy at the normal portrait size. Keep
         // the same type size and the scrollable area for larger text.
         if (!::story.isInitialized || story.isPrint != s.isPrint) {
@@ -197,6 +197,12 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         use.text = if (current) "✓  " + context.getString(action) else context.getString(action) + "  →"
         use.background = pill(if (current) 0xffe5dfd4.toInt() else ink)
         use.setTextColor(if (current) muted else cream)
+        use.isEnabled = !readOnly
+        if (readOnly) {
+            use.setText(R.string.ed_read_only)
+            use.setTextColor(muted)
+            use.background = pill(0xffe5dfd4.toInt())
+        }
         showText(false)
         barcode.invalidate()
     }

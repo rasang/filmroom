@@ -73,6 +73,9 @@ class ExportBackgroundGuidanceHostTest {
     }
     @Test fun alwaysIgnorePersistsAcrossControllerAndStatusChanges() {
         guidance.offer();press(R.string.export_background_always_ignore)
+        assertEquals(0,continuations)
+        assertTrue(dialog().isShowing)
+        press(R.string.export_background_ignore)
         assertEquals(1,continuations)
         state=ExportBackgroundStatus.RESTRICTED
         guidance=newGuidance();guidance.offer()
@@ -202,14 +205,17 @@ class ExportBackgroundGuidanceHostTest {
         for(name in listOf("Xiaomi","Redmi","POCO"))assertEquals(R.string.export_background_help_xiaomi,ExportBackgroundPolicy.helpResource(name,"generic"))
         assertEquals(R.string.export_background_help_generic,ExportBackgroundPolicy.helpResource("fake OEM","unknown"))
     }
-    @Test fun fourLanguageActionsAreStackedAndPrimaryUsesBrandOrange() {
+    @Test fun fourLanguageBackgroundActionsAndSinglePrimaryContinue() {
         for(language in listOf("zh","en","ja","ko")) {
             L10n.choose(activity,language);guidance=newGuidance();guidance.offer()
             val open=dialog().window!!.decorView.findViewWithTag<Button>(R.string.export_background_open)
             val ignore=dialog().window!!.decorView.findViewWithTag<Button>(R.string.export_background_ignore)
             val always=dialog().window!!.decorView.findViewWithTag<Button>(R.string.export_background_always_ignore)
             assertTrue(open.text.isNotBlank());assertTrue(ignore.text.isNotBlank());assertTrue(always.text.isNotBlank())
-            assertEquals(android.graphics.Color.rgb(229,163,93),(open.background as android.graphics.drawable.GradientDrawable).color!!.defaultColor)
+            assertEquals(L10n.text(R.string.flow_bg_next),ignore.text)
+            assertSame(dialog().getButton(android.app.AlertDialog.BUTTON_POSITIVE),ignore)
+            assertEquals(FilmroomPalette.onAccent,ignore.currentTextColor)
+            assertEquals(FilmroomPalette.accent,always.currentTextColor)
             assertEquals(android.widget.LinearLayout.VERTICAL,(open.parent as android.widget.LinearLayout).orientation)
             assertEquals(android.view.ViewGroup.LayoutParams.MATCH_PARENT,open.layoutParams.width)
             guidance.close()

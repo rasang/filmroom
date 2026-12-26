@@ -1,0 +1,277 @@
+package dev.filmroom.ui
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import dev.filmroom.R
+import dev.filmroom.border.BorderExportPolicy
+import dev.filmroom.export.ExportGeometry
+import dev.filmroom.i18n.L10n
+import dev.filmroom.io.ExportFormat
+import dev.filmroom.io.PhotoException
+import dev.filmroom.io.PhotoSource
+import dev.filmroom.model.EditorState
+
+/** Offers distinct source sizes only. The visible dimensions, however, include crop and border. */
+internal data class ExportSizeChoice(val label: String, val edge: Int?, val dimensions: String, val available: Boolean)
+
+internal fun exportSizeChoices(photo: PhotoSource, parameters: EditorState, format: ExportFormat): List<ExportSizeChoice> {
+    val largest = maxOf(photo.originalWidth,photo.originalHeight)
+    val options = buildList<Pair<Int?,Int>> {
+        if (largest > 2560) add(2560 to R.string.text_6bea77acefb3)
+        if (largest > 4096) add(4096 to R.string.flow_larger)
+        add(null to R.string.text_f60066ec4bbf)
+    }
+    return options.map { (edge, label) ->
+        val size = edge?.let { photo.outputSize(it) }
+        val width = size?.width ?: photo.originalWidth
+        val height = size?.height ?: photo.originalHeight
+        val name = L10n.text(label)
+        val geometry = try {
+            ExportGeometry.freeze(parameters,width,height,photo.originalWidth,photo.originalHeight)
+        } catch (_: IllegalArgumentException) { null }
+        catch (_: PhotoException) { null }
+        catch (_: IllegalStateException) { null }
+        if (geometry == null) {
+            ExportSizeChoice(name,edge,"—",false)
+        } else {
+            val allowed = try {
+                geometry.border?.let { BorderExportPolicy.validate(it,format) }
+                true
+            } catch (_: PhotoException) { false }
+            ExportSizeChoice(name,edge,"${geometry.outputWidth} × ${geometry.outputHeight}",allowed)
+        }
+    }
+}
+
+internal fun Activity.showPhotoExportPanel(
+    photo: PhotoSource,
+    parameters: EditorState,
+    rendered: Bitmap?,
+    formats: List<ExportFormat>,
+    notificationRow: View?,
+    onDismiss: () -> Unit,
+    onExport: (ExportFormat, Int?, Int, String) -> Unit,
+): AlertDialog {
+    val host = this
+    val ui = ExportPanelViews(host)
+    fun dp(n: Int) = ui.dp(n)
+    fun copy(id: Int) = L10n.text(id)
+    fun formatName(f: ExportFormat) = when (f) {
+        ExportFormat.JPEG -> "JPEG"
+        ExportFormat.PNG -> "PNG"
+        ExportFormat.TIFF16 -> "TIFF"
+        ExportFormat.ULTRA_HDR -> "Ultra HDR"
+    }
+    var format = formats.first()
+    var quality = 95
+    val spaces = listOf("sRGB","Display P3","Adobe RGB (1998)")
+    var space = parameters.outputColorSpace.takeIf { it in spaces } ?: spaces.first()
+    val body = ui.column()
+    val lead = ui.lead()
+    // An independent small copy avoids retaining or recycling the editor-owned preview.
+    rendered?.takeUnless { it.isRecycled }?.let { source ->
+        val factor = minOf(1.0, dp(96).toDouble()/maxOf(source.width,source.height))
+        val small = try {
+            Bitmap.createScaledBitmap(source,maxOf(1,(factor*source.width).toInt()),maxOf(1,(factor*source.height).toInt()),true)
+        } catch (_: OutOfMemoryError) { null }
+        lead.show(small)
+    }
+    lead.title.tag = "export-summary"
+    body.addView(lead.root)
+    body.addView(ui.label(copy(R.string.text_42a85b8d8038),13f,ui.muted).apply { setPadding(0,dp(6),0,dp(8)) })
+    val segments = RadioGroup(host).apply {
+        orientation = RadioGroup.HORIZONTAL
+        background = ui.shape(0xff161616.toInt(),12)
+        setPadding(dp(4),dp(4),dp(4),dp(4))
+    }
+    // Give the long Ultra HDR label more room. Large fonts can wrap without shrinking text.
+    val formatButtons = formats.map { value ->
+        HapticRadioButton(host).apply {
+            id = View.generateViewId()
+            text = formatName(value)
+            textSize = 13f
+            setButtonDrawable(null)
+            setSingleLine(false)
+            gravity = Gravity.CENTER
+            setPadding(dp(2),dp(6),dp(2),dp(6))
+            minHeight = dp(42)
+            setOnCheckedChangeListener { button, selected ->
+                button.background = if (selected) ui.shape(0xff3d352c.toInt(),9) else null
+                button.setTextColor(if (selected) ui.accent else ui.muted)
+            }
+            setTextColor(ui.muted)
+        }.also {
+            segments.addView(it,RadioGroup.LayoutParams(0,-1,if(value==ExportFormat.ULTRA_HDR)1.55f else 1f))
+        }
+    }
+    segments.check(formatButtons.first().id)
+    body.addView(segments, LinearLayout.LayoutParams(-1,-2))
+    val formatNote = ui.hint("")
+    body.addView(formatNote)
+    val qualityValue = ui.label("95",14f,ui.accent)
+    val qualityBox = ui.column().apply {
+        setPadding(0,dp(15),0,dp(5))
+        addView(LinearLayout(host).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ui.label(copy(R.string.flow_quality)),LinearLayout.LayoutParams(0,-2,1f))
+            addView(qualityValue)
+        })
+    }
+    val detents = HapticDetents(1,100,5,quality)
+    val seek = SeekBar(host).apply {
+        max = 99
+        progress = 94
+        minimumHeight = dp(48)
+        contentDescription = copy(R.string.text_8cfce0f46112)
+        progressTintList = ColorStateList.valueOf(ui.accent)
+        thumbTintList = ColorStateList.valueOf(ui.accent)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            private var touching = false
+            override fun onStartTrackingTouch(seek: SeekBar) { touching = true }
+            override fun onStopTrackingTouch(seek: SeekBar) { touching = false }
+            override fun onProgressChanged(seek: SeekBar, value: Int, user: Boolean) {
+                val next = value + 1
+                if (user) detents.move(seek,quality,next,discrete = !touching)
+                quality = next
+                qualityValue.text = next.toString()
+                seek.contentDescription = L10n.text(R.string.text_59df7ac272da,next)
+            }
+        })
+    }
+    qualityBox.addView(seek)
+    body.addView(qualityBox)
+    val colorHeader = ui.disclosure(copy(R.string.flow_space))
+    val sizeHeader = ui.disclosure(copy(R.string.text_4a7b0d4654d7))
+    colorHeader.root.tag = "export-space-toggle"
+    sizeHeader.root.tag = "export-size-toggle"
+    val colors = RadioGroup(host).apply { visibility = View.GONE }
+    val sizes = RadioGroup(host).apply { visibility = View.GONE }
+    val colorButtons = spaces.map { value -> ui.choice(value).also { colors.addView(it) } }
+    colors.check(colorButtons[spaces.indexOf(space)].id)
+    val card = ui.card().apply {
+        addView(colorHeader.root)
+        addView(colors)
+        addView(ui.line())
+        addView(sizeHeader.root)
+        addView(sizes)
+    }
+    body.addView(card, LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(7);bottomMargin=dp(4) })
+    val sizeNote = ui.hint("")
+    body.addView(sizeNote)
+    val about = ui.action(copy(R.string.flow_about)).apply {
+        setCompoundDrawablesRelative(host.getDrawable(R.drawable.ic_info)?.mutate()?.apply {
+            setTint(ui.accent)
+            setBounds(0,0,dp(17),dp(17))
+        },null,null,null)
+        compoundDrawablePadding = dp(7)
+    }
+    val help = ui.hint("").apply { visibility=View.GONE }
+    about.setOnClickListener { it.haptic(); help.visibility = if (help.visibility==View.VISIBLE) View.GONE else View.VISIBLE }
+    body.addView(about)
+    body.addView(help)
+    notificationRow?.let { body.addView(ui.line());body.addView(it) }
+
+    fun expand(target: RadioGroup?) {
+        colors.visibility = if (target===colors) View.VISIBLE else View.GONE
+        sizes.visibility = if (target===sizes) View.VISIBLE else View.GONE
+        sizeHeader.expand(target===sizes)
+        colorHeader.expand(target===colors)
+    }
+    fun toggle(target: RadioGroup) {
+        target.haptic()
+        expand(if (target.visibility==View.VISIBLE) null else target)
+    }
+    sizeHeader.root.setOnClickListener { toggle(sizes) }
+    colorHeader.root.setOnClickListener { toggle(colors) }
+
+    var choices = exportSizeChoices(photo,parameters,format)
+    val sizeButtons = choices.map { option -> ui.choice(option.label).also { sizes.addView(it) } }
+    var selected: Int? = choices.indexOfLast { it.edge == null && it.available }.takeIf { it >= 0 }
+    val title = copy(R.string.text_cef4e28b1774)
+    val dialog = AlertDialog.Builder(host).setTitle(title)
+        .setNegativeButton(copy(R.string.text_2cd0f3be8738),null)
+        .setPositiveButton(copy(R.string.text_d14f6e1f0a6f),null)
+        .setOnDismissListener { onDismiss() }
+        .create()
+    fun refresh() {
+        val current = selected?.let { choices.getOrNull(it) }?.takeIf { it.available }
+        val pending = copy(R.string.flow_wait_size)
+        lead.title.text = formatName(format)+"  ·  "+(current?.dimensions ?: pending)
+        lead.description.text = space+"  /  "+copy(if (format==ExportFormat.TIFF16) R.string.flow_download else R.string.flow_new_file)
+        colorHeader.value.text = space
+        sizeHeader.value.text = current?.label ?: pending
+        sizeHeader.value.setTextColor(if (current==null) ui.accent else ui.muted)
+        val note = when (format) {
+            ExportFormat.JPEG -> null
+            ExportFormat.PNG -> R.string.flow_png
+            ExportFormat.TIFF16 -> R.string.flow_tiff
+            ExportFormat.ULTRA_HDR -> R.string.flow_hdr
+        }
+        formatNote.visibility = if (note==null) View.GONE else View.VISIBLE
+        formatNote.text = note?.let { copy(it) }
+        qualityBox.visibility = if (format.usesJpegQuality) View.VISIBLE else View.GONE
+        sizeNote.visibility = if (current?.edge == null) View.VISIBLE else View.GONE
+        sizeNote.text = copy(if (current==null) R.string.flow_blocked else R.string.flow_original)
+        sizeNote.setTextColor(if (current==null) ui.accent else ui.muted)
+        help.text = listOfNotNull(
+            when (format) {
+                ExportFormat.TIFF16 -> copy(R.string.text_6e539699fdb0)
+                ExportFormat.ULTRA_HDR -> copy(R.string.export_ultra_hdr_help)
+                else -> null
+            },copy(R.string.text_df0877ff9634),copy(R.string.flow_size_help)
+        ).joinToString("\n\n")
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+            isEnabled = current != null
+            alpha = if (isEnabled) 1f else .4f
+        }
+    }
+    fun bindSizes() {
+        sizes.setOnCheckedChangeListener(null)
+        choices.forEachIndexed { index, option ->
+            sizeButtons[index].apply {
+                text = option.label+" · "+option.dimensions
+                isEnabled = option.available
+                alpha = if (option.available) 1f else .4f
+                setOnClickListener { expand(null) }
+            }
+        }
+        selected = selected?.takeIf { choices[it].available }
+        sizes.check(selected?.let { sizeButtons[it].id } ?: -1)
+        if (selected==null) expand(sizes)
+        sizes.setOnCheckedChangeListener { _, checked ->
+            selected = sizeButtons.indexOfFirst { it.id==checked && it.isEnabled }.takeIf { it>=0 }
+            refresh()
+        }
+    }
+    bindSizes()
+    colors.setOnCheckedChangeListener { _, checked ->
+        colorButtons.indexOfFirst { it.id==checked }.takeIf { it>=0 }?.let { space = spaces[it] }
+        refresh()
+    }
+    colorButtons.forEach { it.setOnClickListener { expand(null) } }
+    segments.setOnCheckedChangeListener { _, checked ->
+        val index = formatButtons.indexOfFirst { it.id==checked }
+        if (index>=0) {
+            format = formats[index]
+            choices = exportSizeChoices(photo,parameters,format)
+            bindSizes()
+            refresh()
+        }
+    }
+    dialog.presentSheet(title,body)
+    refresh()
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { view ->
+        val chosen = selected?.let { choices.getOrNull(it) }?.takeIf { it.available } ?: return@setOnClickListener
+        if (!dialog.isShowing || !view.isEnabled) return@setOnClickListener
+        view.isEnabled = false
+        view.haptic(Haptic.CONFIRM)
+        onExport(format,chosen.edge,quality,space)
+        dialog.dismiss()
+    }
+    return dialog
+}

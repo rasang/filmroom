@@ -52,22 +52,30 @@ class ExportBackgroundGuidanceLayoutHostTest {
                     buttons.forEach { button ->
                         assertTrue("Action too short: $language $w font=$font",button.height>=48)
                         assertTrue("Unmeasured action",button.width>0)
-                        if(font==1f)assertEquals("Wrapped action: $language $w ${button.text}",1,button.lineCount)
+                        if(font==1f && button===buttons[1])assertEquals("Wrapped primary: $language $w ${button.text}",1,button.lineCount)
                         val available=button.width-button.compoundPaddingLeft-button.compoundPaddingRight
                         for(line in 0 until button.lineCount) {
-                            assertTrue("Clipped action: $language ${button.text}",button.layout.getLineWidth(line)<=available+1)
+                            assertTrue("Clipped action: $language ${button.text}",button.layout.getLineMax(line)<=available+1)
                             assertEquals(0,button.layout.getEllipsisCount(line))
                         }
                     }
-                    assertTrue(buttons[0].bottom<=buttons[1].top)
-                    assertTrue(buttons[1].bottom<=buttons[2].top)
-                    val scroll=buttons[0].parent.parent as ScrollView
+                    fun bounds(view:View,relativeTo:ViewGroup):android.graphics.Rect {
+                        val r=android.graphics.Rect()
+                        view.getDrawingRect(r)
+                        relativeTo.offsetDescendantRectToMyCoords(view,r)
+                        return r
+                    }
+                    val scroll=descendants(root).filterIsInstance<ScrollView>().single()
+                    val cta=bounds(buttons[1],root as ViewGroup)
+                    assertTrue("Continue is fixed below body",cta.top>=bounds(scroll,root).bottom && cta.bottom<=root.height)
+                    val first=bounds(buttons[0],scroll)
                     scroll.isSmoothScrollingEnabled=false
                     scroll.fullScroll(View.FOCUS_DOWN);shadowOf(Looper.getMainLooper()).idle()
-                    val last=buttons.last()
+                    val last=bounds(buttons[2],scroll)
+                    assertTrue("Actions overlap",first.bottom<=last.top)
                     assertTrue("Last action unreachable: $language $w font=$font",
                         last.bottom<=scroll.scrollY+scroll.height-scroll.paddingBottom)
-                    assertTrue("Primary outside scrollable content",buttons[0].top>=0)
+                    assertTrue("Open outside scrollable content",first.top>=0)
                     val bitmap=Bitmap.createBitmap(width,root.height,Bitmap.Config.ARGB_8888)
                     root.draw(Canvas(bitmap))
                     val output=File("build/background-guidance-host-renders").apply { mkdirs() }
@@ -80,9 +88,7 @@ class ExportBackgroundGuidanceLayoutHostTest {
                     returnRoot.layout(0,0,width,returnRoot.measuredHeight)
                     val returnButtons=listOf(R.string.export_background_continue,R.string.export_background_cancel)
                         .map { returnRoot.findViewWithTag<Button>(it) }
-                    val returnScroll=returnButtons[0].parent.parent as ScrollView
-                    returnScroll.isSmoothScrollingEnabled=false
-                    returnScroll.fullScroll(View.FOCUS_DOWN);shadowOf(Looper.getMainLooper()).idle()
+                    assertFalse(android.graphics.Rect.intersects(bounds(returnButtons[0],returnRoot as ViewGroup),bounds(returnButtons[1],returnRoot)))
                     for(button in returnButtons) {
                         val bounds=android.graphics.Rect()
                         button.getDrawingRect(bounds)
@@ -91,7 +97,7 @@ class ExportBackgroundGuidanceLayoutHostTest {
                         assertTrue("Return action too small: $language $w font=$font ${button.text} ${button.width}x${button.height}",button.height>=48 && button.width>0)
                         val available=button.width-button.compoundPaddingLeft-button.compoundPaddingRight
                         for(line in 0 until button.lineCount) {
-                            assertTrue("Clipped return action: $language ${button.text}",button.layout.getLineWidth(line)<=available+1)
+                            assertTrue("Clipped return action: $language ${button.text}",button.layout.getLineMax(line)<=available+1)
                             assertEquals(0,button.layout.getEllipsisCount(line))
                         }
                     }

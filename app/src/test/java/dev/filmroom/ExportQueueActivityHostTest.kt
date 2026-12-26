@@ -181,11 +181,15 @@ class ExportQueueActivityHostTest {
                     val summary=views(root).filterIsInstance<TextView>().single{it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)}
                     assertTrue(summary.isShown)
                     val diagnostic=views(root).filterIsInstance<TextView>().single{it.text.toString().contains("导出未完成，保留任务以便重试")}
-                    assertTrue(diagnostic.text.toString().contains(dev.filmroom.i18n.L10n.text(R.string.queue_original_details)))
+                    val rawToggle=views(root).filterIsInstance<Button>().single{it.text==dev.filmroom.i18n.L10n.text(R.string.queue_original_details)}
+                    assertFalse(rawToggle.isShown)
                     assertTrue(diagnostic.text.toString().endsWith("导出未完成，保留任务以便重试"))
                     assertFalse(diagnostic.isShown)
                     val detail=views(root).filterIsInstance<Button>().single{it.contentDescription==dev.filmroom.i18n.L10n.text(R.string.text_a9e8a732c910,1)}
                     detail.performClick()
+                    assertFalse(diagnostic.isShown)
+                    assertTrue(rawToggle.isShown)
+                    rawToggle.performClick()
                     assertTrue(diagnostic.isShown)
                     assertTrue(summary.isShown)
                     assertTrue(views(root).filterIsInstance<Button>().single{it.text=="重试"}.isShown)

@@ -1,28 +1,60 @@
 package dev.filmroom.ui
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.os.Build
-import android.widget.Toast
+import android.view.Gravity
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import dev.filmroom.R
+import dev.filmroom.i18n.L10n
+import java.lang.ref.WeakReference
 
-/** One optional explanation per install, invoked only by an explicit export/list interaction. */
+/** The permission request is always initiated by the inline action, never by opening the queue. */
 class ExportNotificationPermission(private val activity:ComponentActivity) {
-    private var afterPermission:(()->Unit)?=null
-    private val launcher=activity.registerForActivityResult(ActivityResultContracts.RequestPermission()){granted->
-        if(!granted)Toast.makeText(activity,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.toast_notification),Toast.LENGTH_LONG).show()
-        afterPermission?.also{afterPermission=null;it()}
+    private val preferences by lazy { activity.getSharedPreferences("export-notification-ui",0) }
+    private var action: WeakReference<TextView>? = null
+    private val launcher=activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        action?.get()?.apply {
+            text = L10n.text(if (granted) R.string.flow_notify_on else R.string.flow_notify_off)
+            setTextColor(FilmroomPalette.muted)
+        }
+        action = null
     }
-    fun offer(after:()->Unit={}) {
-        if(Build.VERSION.SDK_INT<33 || activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED){after();return}
-        val preferences=activity.getSharedPreferences("export-notification-ui",0)
-        if(preferences.getBoolean("offered",false)){after();return}
-        preferences.edit().putBoolean("offered",true).apply()
-        AlertDialog.Builder(activity).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e1bc9722aab0))
-            .setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_597ba8c43d0f))
-            .setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3834f9cf9f9b)){_,_->afterPermission=after;launcher.launch(Manifest.permission.POST_NOTIFICATIONS)}
-            .setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a2666f394298)){_,_->after()}.setOnCancelListener{after()}.show()
+
+    internal fun row(): View? {
+        if (Build.VERSION.SDK_INT<33 || activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED ||
+            preferences.getBoolean("offered",false)) return null
+        val ui = ExportPanelViews(activity)
+        val status = ui.label(L10n.text(R.string.flow_notify_enable),14f,ui.accent)
+        return LinearLayout(activity).apply {
+            tag = "export-notifications"
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0,ui.dp(12),0,ui.dp(12))
+            minimumHeight = ui.dp(55)
+            addView(ui.column().apply {
+                addView(ui.label(L10n.text(R.string.flow_notify)))
+                addView(ui.label(L10n.text(R.string.flow_notify_optional),12f,ui.muted).apply { setPadding(0,ui.dp(4),0,0) })
+            }, LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=ui.dp(9) })
+            addView(status)
+            isFocusable=true
+            setOnClickListener { target ->
+                if (!target.isEnabled || action?.get()!=null) return@setOnClickListener
+                target.haptic()
+                target.isEnabled=false
+                preferences.edit().putBoolean("offered",true).apply()
+                action=WeakReference(status)
+                try {
+                    launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: RuntimeException) {
+                    action=null
+                    status.text=L10n.text(R.string.flow_notify_off)
+                    status.setTextColor(ui.muted)
+                }
+            }
+        }
     }
 }

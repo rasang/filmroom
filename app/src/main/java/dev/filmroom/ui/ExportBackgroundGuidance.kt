@@ -8,12 +8,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
-import android.widget.Button
+import android.view.View
+import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -112,9 +109,9 @@ class ExportBackgroundGuidance internal constructor(
         }
     }
     /** Called when the existing options flow is dismissed (or the editor is no longer eligible). */
-    fun finish() { phase=Phase.IDLE }
+    fun finish() { phase=Phase.IDLE; notificationShown=false }
     fun close() { dialog?.setOnCancelListener(null);dialog?.dismiss();dialog=null }
-    private fun cancel() { phase=Phase.IDLE }
+    private fun cancel() = finish()
     private fun continueOnce(verified:Boolean=false) {
         if(phase==Phase.CONTINUING)return
         phase=Phase.CONTINUING
@@ -123,105 +120,108 @@ class ExportBackgroundGuidance internal constructor(
             verifiedProceed() // Opens configuration only; never creates an export job.
         } else proceed()
     }
-    private fun show(builder:AlertDialog.Builder) {
-        if(activity.isFinishing || activity.isDestroyed)return
-        dialog=builder.setOnCancelListener { cancel() }.create().also { current ->
-            current.setOnDismissListener { if(dialog===current)dialog=null }
-            current.show()
-            val titleId=activity.resources.getIdentifier("alertTitle","id","android")
-            if(titleId!=0)current.findViewById<TextView>(titleId)?.apply {
-                maxLines=Int.MAX_VALUE;ellipsize=null;setSingleLine(false)
-            }
+    internal var optionalNotifications: ExportNotificationPermission? = null
+    private var notificationShown = false
+    internal fun optionsNotification() = if (notificationShown) null else optionalNotifications?.row()
 
-        }
-    }
-    private fun explanation():String = text(if(status()==ExportBackgroundStatus.RESTRICTED)
-        R.string.export_background_restricted else R.string.export_background_unknown)
     private fun showWarning() {
-        // Vertical, full-width actions avoid the framework's cramped three-button row.
-        val content=LinearLayout(activity).apply {
-            orientation=LinearLayout.VERTICAL
-            setPadding(dp(24),dp(8),dp(24),dp(16))
-        }
-        content.addView(TextView(activity).apply {
-            text=explanation()+"\n\n"+
-                text(ExportBackgroundPolicy.helpResource(Build.MANUFACTURER,Build.BRAND))
-            textSize=15f
-            setTextColor(FilmroomPalette.ink)
-            setPadding(0,0,0,dp(16))
-        })
-        content.addView(TextView(activity).apply {
-            text=text(R.string.export_background_help)
-            textSize=12f;setTextColor(FilmroomPalette.muted)
-            setPadding(0,0,0,dp(12))
-        })
-        fun action(id:Int, primary:Boolean=false, run:()->Unit) {
-            content.addView(Button(activity).apply {
-                tag=id
-                text=text(id);isAllCaps=false;textSize=14f
-                setSingleLine(false);ellipsize=null
-                minHeight=dp(48)
-                setPadding(dp(12),dp(8),dp(12),dp(8))
-                setTextColor(if(primary)FilmroomPalette.surface else FilmroomPalette.ink)
-                background=GradientDrawable().apply {
-                    cornerRadius=dp(12).toFloat()
-                    setColor(if(primary)FilmroomPalette.accent else Color.TRANSPARENT)
+        if (activity.isFinishing || activity.isDestroyed) return
+        val ui = ExportPanelViews(activity)
+        val body = ui.column()
+        val warning = ui.card()
+        val ignored = ui.hint(text(R.string.flow_bg_ignored))
+        val restricted = status()==ExportBackgroundStatus.RESTRICTED
+        val open = ui.action(text(if (restricted) R.string.flow_bg_limited else R.string.flow_bg_unknown),ui.ink).apply {
+            tag = R.string.export_background_open
+            setCompoundDrawablesRelative(activity.getDrawable(R.drawable.ic_warning)?.mutate()?.apply {
+                setTint(ui.muted)
+                setBounds(0,0,ui.dp(19),ui.dp(19))
+            },null,activity.getDrawable(R.drawable.ic_flow_right)?.mutate()?.apply {
+                setBounds(0,0,ui.dp(16),ui.dp(16))
+            },null)
+            compoundDrawablePadding = ui.dp(9)
+            setOnClickListener {
+                if (phase!=Phase.WARNING) return@setOnClickListener
+                it.haptic()
+                phase=Phase.SETTINGS_PENDING
+                dialog?.dismiss()
+                dialog=null
+                if (!openSettings()) {
+                    phase=Phase.RETURN_CONFIRM
+                    Toast.makeText(activity,text(R.string.export_background_settings_missing),Toast.LENGTH_LONG).show()
+                    showReturnConfirmation()
                 }
-                setOnClickListener {
-                    if(phase!=Phase.WARNING)return@setOnClickListener
-                    // Clear before launching: lifecycle callbacks must not see a stale dialog.
-                    dialog?.dismiss();dialog=null
-                    run()
-                }
-            },LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(4) })
-        }
-        action(R.string.export_background_open,true) {
-            phase=Phase.SETTINGS_PENDING
-            if(!openSettings()) {
-                phase=Phase.RETURN_CONFIRM
-                Toast.makeText(activity,text(R.string.export_background_settings_missing),Toast.LENGTH_LONG).show()
-                showReturnConfirmation()
             }
         }
-        action(R.string.export_background_ignore) { continueOnce() }
-        action(R.string.export_background_always_ignore) {
-            preferences.edit().putBoolean(IGNORE_KEY,true).apply()
-            continueOnce()
+        val risk = ui.label(text(R.string.flow_bg_risk),13f,ui.muted).apply {
+            setPadding(ui.dp(28),0,ui.dp(8),ui.dp(12))
+            setOnClickListener { open.performClick() }
         }
-        show(AlertDialog.Builder(activity).setTitle(text(R.string.export_background_title))
-            .setView(ScrollView(activity).apply { addView(content) }))
-    }
-    private fun dp(value:Int)=(value*activity.resources.displayMetrics.density+0.5f).toInt()
-    private fun showReturnConfirmation() {
-        val message=if(status()==ExportBackgroundStatus.STANDARD_ALLOWED)
-            text(R.string.export_background_return_allowed) else explanation()
-        val content=LinearLayout(activity).apply {
-            orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(8),dp(24),dp(16))
+        val info = ImageButton(activity).apply {
+            background = null
+            setImageResource(R.drawable.ic_info)
+            setColorFilter(ui.muted)
+            contentDescription = text(R.string.export_background_title)
+            setPadding(ui.dp(15),ui.dp(15),ui.dp(15),ui.dp(15))
         }
-        content.addView(TextView(activity).apply {
-            text=message+"\n\n"+text(R.string.export_background_return_message)
-            textSize=15f;setTextColor(FilmroomPalette.ink);setPadding(0,0,0,dp(16))
-        })
-        fun action(id:Int, primary:Boolean, run:()->Unit) {
-            content.addView(Button(activity).apply {
-                tag=id;text=text(id);isAllCaps=false;textSize=14f
-                minHeight=dp(48);setSingleLine(false);ellipsize=null
-                setPadding(dp(12),dp(8),dp(12),dp(8))
-                setTextColor(if(primary)FilmroomPalette.surface else FilmroomPalette.ink)
-                background=GradientDrawable().apply {
-                    cornerRadius=dp(12).toFloat()
-                    setColor(if(primary)FilmroomPalette.accent else Color.TRANSPARENT)
-                }
+        val help = ui.hint(text(ExportBackgroundPolicy.helpResource(Build.MANUFACTURER,Build.BRAND))+
+            "\n"+text(R.string.export_background_help)).apply { visibility=View.GONE }
+        info.setOnClickListener { it.haptic();help.visibility=if (help.visibility==View.VISIBLE) View.GONE else View.VISIBLE }
+        warning.addView(open)
+        warning.addView(risk)
+        warning.addView(ui.line())
+        warning.addView(LinearLayout(activity).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(ui.action(text(R.string.flow_bg_ignore)).apply {
+                tag = R.string.export_background_always_ignore
                 setOnClickListener {
-                    if(phase!=Phase.RETURN_CONFIRM)return@setOnClickListener
-                    dialog?.dismiss();dialog=null;run()
+                    if (phase!=Phase.WARNING) return@setOnClickListener
+                    it.haptic()
+                    preferences.edit().putBoolean(IGNORE_KEY,true).apply()
+                    warning.visibility=View.GONE
+                    ignored.visibility=View.VISIBLE
                 }
-            },LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(4) })
+            },LinearLayout.LayoutParams(0,-2,1f))
+            addView(info,LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
+        })
+        warning.addView(help)
+        val suppressed=preferences.getBoolean(IGNORE_KEY,false)
+        warning.visibility=if (suppressed) View.GONE else View.VISIBLE
+        ignored.visibility=if (suppressed) View.VISIBLE else View.GONE
+        body.addView(warning,LinearLayout.LayoutParams(-1,-2).apply { topMargin=ui.dp(8);bottomMargin=ui.dp(8) })
+        body.addView(ignored)
+        optionalNotifications?.row()?.let { body.addView(it);notificationShown=true }
+        showPanel(text(R.string.text_cef4e28b1774),body,Phase.WARNING)
+    }
+
+    private fun showReturnConfirmation() {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val ui=ExportPanelViews(activity)
+        val body=ui.column().apply {
+            addView(ui.label(text(if (status()==ExportBackgroundStatus.RESTRICTED)
+                R.string.flow_bg_limited else R.string.flow_bg_unknown)))
+            addView(ui.hint(text(R.string.flow_bg_risk)))
+            optionalNotifications?.row()?.let { addView(it);notificationShown=true }
         }
-        action(R.string.export_background_continue,true) { continueOnce() }
-        action(R.string.export_background_cancel,false) { cancel() }
-        show(AlertDialog.Builder(activity).setTitle(text(R.string.export_background_return_title))
-            .setView(ScrollView(activity).apply { addView(content) }))
+        showPanel(text(R.string.export_background_return_title),body,Phase.RETURN_CONFIRM)
+    }
+
+    private fun showPanel(title:String,body:View,expected:Phase) {
+        val returning=expected==Phase.RETURN_CONFIRM
+        val builder=AlertDialog.Builder(activity).setTitle(title)
+            .setOnCancelListener { cancel() }
+            .setPositiveButton(text(R.string.flow_bg_next)) { current,_ ->
+                if (phase!=expected || dialog!==current) return@setPositiveButton
+                dialog=null
+                continueOnce()
+            }
+        if (returning) builder.setNegativeButton(text(R.string.export_background_cancel)) { _,_ -> cancel() }
+        val shown=builder.create()
+        dialog=shown
+        shown.setOnDismissListener { if (dialog===shown) dialog=null }
+        shown.presentSheet(title,body)
+        shown.getButton(AlertDialog.BUTTON_POSITIVE).tag=if (returning) R.string.export_background_continue else R.string.export_background_ignore
+        if (returning) shown.getButton(AlertDialog.BUTTON_NEGATIVE).tag=R.string.export_background_cancel
     }
 
     companion object {

@@ -18,6 +18,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import dev.filmroom.R
+import dev.filmroom.export.BackupMediaLink
+import dev.filmroom.export.ExportFinalPreview
+import dev.filmroom.i18n.L10n
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
@@ -31,6 +36,7 @@ internal class ArchivedPhotoAccessUi(
     private val onPermissionResult: (jobId: String, access: Access) -> Unit,
     private val onRelink: suspend (jobId: String, uri: Uri) -> Boolean,
     private val isLinked: (jobId: String, uri: Uri) -> Boolean = { _, _ -> false },
+    private val destination: (jobId: String) -> String? = { null },
 ) : DefaultLifecycleObserver {
     enum class Access { GRANTED, PARTIAL, DENIED }
     private enum class Stage { IDLE, OFFER, PERMISSION, PICKER, CONFIRM, SAVING }
@@ -105,7 +111,6 @@ internal class ArchivedPhotoAccessUi(
         when (stage) {
             Stage.OFFER -> show(AlertDialog.Builder(activity)
                 .setTitle(ArchivedPhotoAccessText.TITLE.text(activity))
-                .setMessage(ArchivedPhotoAccessText.EXPLANATION.text(activity))
                 .setPositiveButton(ArchivedPhotoAccessText.GRANT.text(activity)) { _, _ ->
                     stage = Stage.PERMISSION
                     val current = currentAccess(activity)
@@ -124,7 +129,6 @@ internal class ArchivedPhotoAccessUi(
                 .setNegativeButton(android.R.string.cancel) { _, _ -> reset() }, Stage.OFFER)
             Stage.CONFIRM -> show(AlertDialog.Builder(activity)
                 .setTitle(ArchivedPhotoAccessText.LINK_TITLE.text(activity))
-                .setMessage(ArchivedPhotoAccessText.LINK_CONFIRM.text(activity))
                 .setPositiveButton(ArchivedPhotoAccessText.LINK.text(activity)) { _, _ ->
                     if (stage != Stage.CONFIRM) return@setPositiveButton
                     val id = jobId
@@ -166,12 +170,73 @@ internal class ArchivedPhotoAccessUi(
         dialog = value
         value.setOnCancelListener { if (stage == shownStage) reset() }
         value.setOnDismissListener {
-            if (dialog === value) dialog = null
-            // System launches changed stage first; a simple back/outside dismissal clears the draft.
-            if (stage == shownStage) reset()
+            if (dialog===value) {
+                dialog=null
+                // System launches changed stage first; a simple back/outside dismissal clears the draft.
+                if (stage == shownStage) reset()
+            }
         }
-        value.show()
-        value.window?.setBackgroundDrawableResource(R.drawable.filmroom_dialog_background)
+        val ui = ExportPanelViews(activity)
+        if (shownStage==Stage.OFFER) {
+            value.presentSheet(ArchivedPhotoAccessText.TITLE.text(activity),
+                ui.label(ArchivedPhotoAccessText.EXPLANATION.text(activity)))
+            return
+        }
+        val uri=selected ?: run { reset();dialog=null;return }
+        val lead=ui.lead()
+        lead.title.text=L10n.text(R.string.flow_picked)
+        val body=ui.column()
+        body.addView(lead.root)
+        jobId?.let(destination)?.let { label ->
+            body.addView(ui.label(L10n.text(R.string.flow_relink_to),13f,ui.muted))
+            body.addView(ui.label(label,15f))
+        }
+        body.addView(ui.action(L10n.text(R.string.flow_choose_again)).apply {
+            tag="archive-pick-again"
+            setOnClickListener {
+                if (stage!=Stage.CONFIRM || dialog!==value) return@setOnClickListener
+                it.haptic()
+                stage=Stage.PICKER
+                selected=null
+                dialog=null
+                value.dismiss()
+                try { picker.launch(arrayOf("image/*")) }
+                catch (_: Exception) { reset();toast(ArchivedPhotoAccessText.INVALID_SELECTION.text(activity)) }
+            }
+        })
+        body.addView(ui.hint(L10n.text(R.string.flow_relink)))
+        value.presentSheet(ArchivedPhotoAccessText.LINK_TITLE.text(activity),body)
+        val confirm=value.getButton(AlertDialog.BUTTON_POSITIVE)
+        confirm.isEnabled=false
+        activity.lifecycleScope.launch {
+            // Inspect the temporary picker grant only. Persistent access is still taken on confirmation.
+            val (name,date,preview)=withContext(Dispatchers.IO) {
+                val selectedName=BackupMediaLink.selectedName(activity,uri)
+                val modified=try {
+                    val column=android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                    activity.contentResolver.query(uri,arrayOf(column),null,null,null)?.use { cursor ->
+                        val index=cursor.getColumnIndex(column)
+                        if(index>=0 && cursor.moveToFirst())cursor.getLong(index).takeIf { it>0L } else null
+                    }
+                } catch (_: Exception) { null }
+                val thumbnail=try { ExportFinalPreview.decode(activity,uri,ui.dp(100).coerceIn(100,480)) }
+                    catch(c:CancellationException){ throw c }
+                    catch(_:Exception){ null }
+                    catch(_:OutOfMemoryError){ null }
+                Triple(selectedName,modified,thumbnail)
+            }
+            if(dialog!==value || stage!=Stage.CONFIRM || selected!=uri || !value.isShowing)return@launch
+            lead.show(preview)
+            if(name!=null)lead.title.text=name
+            lead.description.text=when {
+                name==null -> ArchivedPhotoAccessText.INVALID_SELECTION.text(activity)
+                date!=null -> java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
+                    java.text.DateFormat.SHORT,activity.resources.configuration.locales[0]).format(java.util.Date(date))
+                else -> ""
+            }
+            // The store requires a name even if no previous output name was backed up.
+            confirm.isEnabled=name!=null
+        }
     }
     private fun reset() { stage = Stage.IDLE; jobId = null; selected = null }
     private fun toast(message: CharSequence) = Toast.makeText(activity, message, Toast.LENGTH_LONG).show()

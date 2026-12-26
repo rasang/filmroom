@@ -1,6 +1,9 @@
 package dev.filmroom.ui
 
 import android.content.Context
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import dev.filmroom.R
 import android.graphics.*
 import android.os.SystemClock
 import android.text.Layout
@@ -27,6 +30,63 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
             invalidate()
         }
 
+    internal var readOnlyStory=false
+    internal var retry:(()->Unit)?=null
+        set(value){field=value;invalidate()}
+    private var retryTap=false
+    private val retryBox=RectF()
+    override fun onTouchEvent(event:MotionEvent):Boolean {
+        when(event.actionMasked){
+            MotionEvent.ACTION_DOWN -> retryTap=retry!=null && progress>=.99f && retryBox.contains(event.x,event.y)
+            MotionEvent.ACTION_CANCEL -> retryTap=false
+        }
+        return super.onTouchEvent(event)
+    }
+    override fun performLongClick():Boolean {retryTap=false;return super.performLongClick()}
+    override fun performClick():Boolean {
+        if(readOnlyStory)return false
+        if(!retryTap)return super.performClick()
+        retryTap=false
+        retry?.invoke()
+        return true
+    }
+    override fun onInitializeAccessibilityNodeInfo(info:AccessibilityNodeInfo){
+        super.onInitializeAccessibilityNodeInfo(info)
+        if(retry!=null){
+            info.contentDescription="$contentDescription, "+context.getString(R.string.ed_failed)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.ed_retry_action,context.getString(R.string.ed_retry)))
+        }
+    }
+    override fun performAccessibilityAction(action:Int,arguments:android.os.Bundle?):Boolean{
+        retryTap=false
+        if(action==R.id.ed_retry_action && retry!=null){retry?.invoke();return true}
+        return super.performAccessibilityAction(action,arguments)
+    }
+    private fun pending(canvas:Canvas,w:Float,h:Float){
+        val x=w/2;val y=h/2
+        brush.color=FilmroomPalette.accent
+        if(retry==null){
+            brush.style=Paint.Style.STROKE;brush.strokeWidth=dp(2f)
+            val r=dp(9f)
+            canvas.drawArc(x-r,y-r,x+r,y+r,(SystemClock.uptimeMillis()%1000)*.36f,255f,false,brush)
+            postInvalidateOnAnimation()
+        }else{
+            retryBox.set(x-dp(36f),y-dp(6f),x+dp(36f),y+dp(42f))
+            brush.style=Paint.Style.FILL
+            brush.color=FilmroomPalette.raised
+            canvas.drawRoundRect(x-dp(27f),y+dp(3f),x+dp(27f),y+dp(28f),dp(12f),dp(12f),brush)
+            brush.color=FilmroomPalette.accent
+            brush.textAlign=Paint.Align.CENTER
+            brush.textSize=minOf(dp(12f),w/9)
+            canvas.drawText(context.getString(R.string.ed_retry),x,y+dp(19f),brush)
+            brush.color=FilmroomPalette.muted
+            val label=context.getString(R.string.ed_failed)
+            brush.textSize*=minOf(1f,(w-dp(8f))/brush.measureText(label))
+            canvas.drawText(label,x,y-dp(4f),brush)
+        }
+        brush.style=Paint.Style.FILL
+    }
+
     fun placement(p:Float,fromWidth:Int,fromHeight:Int,footer:Int){
         if(p==progress && compactWidth==fromWidth && compactHeight==fromHeight && footerHeight==footer)return
         compactWidth=fromWidth
@@ -36,6 +96,7 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
         invalidate()
     }
     fun fold(){
+        retryTap=false
         progress=-1f
         thumbnail=null
         labels=null
@@ -109,6 +170,7 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
             brush.color=FilmroomPalette.inset
             brush.alpha=(reveal*255).roundToInt()
             canvas.drawRect(0f,0f,w,bottom,brush)
+            if(thumbnail==null && p>=.99f)pending(canvas,w,bottom)
             thumbnail?.let { bitmap ->
                 val fade=((SystemClock.uptimeMillis()-loaded)/110f).coerceIn(0f,1f)
                 if(fade<1f)postInvalidateOnAnimation()

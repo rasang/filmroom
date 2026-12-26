@@ -1,5 +1,7 @@
 package dev.filmroom.ui
 
+import dev.filmroom.R
+import dev.filmroom.i18n.L10n
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.res.ColorStateList
@@ -68,7 +70,7 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
         if(snapshots.isEmpty()){toast(HistoryText.PROTECTED);return}
         val saved=preferences.get(action)
         // A remembered mode is only a default, never consent for this deletion.
-        chooser=showHistoryPrompt(activity,action,snapshots.any{it.state==ExportJobState.FAILED},snapshots.size,saved){mode,remember->
+        chooser=showHistoryPrompt(activity,action,snapshots.any{it.state==ExportJobState.FAILED},snapshots.size,saved, snapshots.singleOrNull()){mode,remember->
             if(remember){try{preferences.set(action,mode)}catch(_:Exception){toast(HistoryText.SAVE_FAILED);return@showHistoryPrompt}}
             start(action,snapshots,mode==ExportHistoryMode.RECORDS_AND_PHOTOS)
         }.also{dialog->dialog.setOnDismissListener{if(chooser===dialog)chooser=null}}
@@ -195,41 +197,122 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
     }
 }
 
-/** A saved scope needs only confirmation; ASK keeps the original scope chooser. */
-internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int,mode:ExportHistoryMode,onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
-    if(mode==ExportHistoryMode.ASK)return showHistoryChoice(activity,action,hasFailures,count,onConfirm=onConfirm)
-    val title=if(action==ExportHistoryAction.SINGLE)HistoryText.SINGLE_TITLE else if(count==1)HistoryText.CLEAR_ONE_TITLE else HistoryText.CLEAR_TITLE
-    val scope=if(mode==ExportHistoryMode.RECORDS_AND_PHOTOS)HistoryText.CONFIRM_PHOTOS else HistoryText.CONFIRM_RECORDS
-    val note=if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR_NOTE else HistoryText.SINGLE_NOTE
-    val message=listOfNotNull(scope.text(activity,count),note.text(activity),if(hasFailures)HistoryText.RETRY_WARNING.text(activity)else null).joinToString("\n\n")
-    return AlertDialog.Builder(activity).setTitle(title.text(activity)).setMessage(message)
-        .setNegativeButton(HistoryText.CANCEL.text(activity),null)
-        .setPositiveButton((if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR else HistoryText.DELETE).text(activity)){dialog,_->
-            (dialog as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).haptic(Haptic.CONFIRM)
-            onConfirm(mode,false)
-        }
-        .show().also{it.window?.setBackgroundDrawableResource(dev.filmroom.R.drawable.filmroom_dialog_background)}
+private fun historyTitle(action:ExportHistoryAction,count:Int) = when {
+    action==ExportHistoryAction.SINGLE -> HistoryText.SINGLE_TITLE
+    count==1 -> HistoryText.CLEAR_ONE_TITLE
+    else -> HistoryText.CLEAR_TITLE
 }
 
-internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int=1,initialMode:ExportHistoryMode=ExportHistoryMode.ASK,onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
-    fun dp(n:Int)=(n*activity.resources.displayMetrics.density).toInt()
-    fun label(key:HistoryText,size:Float)=TextView(activity).apply{text=key.text(activity);textSize=size;setTextColor(FilmroomPalette.muted);setPadding(0,dp(6),0,dp(6))}
-    val body=LinearLayout(activity).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(24),dp(8),dp(24),dp(8))}
-    body.addView(label(if(count>1)HistoryText.PHOTO_MANY else HistoryText.PHOTO_ONE,15f))
-    body.addView(label(if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR_NOTE else HistoryText.SINGLE_NOTE,14f))
-    val group=RadioGroup(activity);val only=View.generateViewId();val both=View.generateViewId()
-    listOf(only to (if(action==ExportHistoryAction.CLEAR)HistoryText.ONLY_CLEAR else HistoryText.ONLY),both to HistoryText.BOTH).forEach{(key,copy)->group.addView(HapticRadioButton(activity).apply{id=key;text=copy.text(activity);textSize=15f;minHeight=dp(48);setTextColor(FilmroomPalette.ink);buttonTintList=ColorStateList.valueOf(FilmroomPalette.accent)})}
-    group.check(if(initialMode==ExportHistoryMode.RECORDS_AND_PHOTOS)both else only);body.addView(group)
-    if(hasFailures)body.addView(label(HistoryText.RETRY_WARNING,12f))
-    val remember=CheckBox(activity).apply{text=HistoryText.REMEMBER.text(activity);textSize=14f;minHeight=dp(48);setTextColor(FilmroomPalette.ink);buttonTintList=ColorStateList.valueOf(FilmroomPalette.accent);tag="history-remember"}
-    val hint=label(HistoryText.HINT,12f).apply{visibility=View.GONE;tag="history-remember-hint"}
-    remember.setOnCheckedChangeListener{_,checked->hint.visibility=if(checked)View.VISIBLE else View.GONE};body.addView(remember);body.addView(hint)
-    val scroll=ScrollView(activity).apply{addView(body)}
-    return AlertDialog.Builder(activity).setTitle((if(action==ExportHistoryAction.SINGLE)HistoryText.SINGLE_TITLE else if(count==1)HistoryText.CLEAR_ONE_TITLE else HistoryText.CLEAR_TITLE).text(activity)).setView(scroll)
-        .setNegativeButton(HistoryText.CANCEL.text(activity),null)
-        .setPositiveButton((if(action==ExportHistoryAction.CLEAR)HistoryText.CLEAR else HistoryText.DELETE).text(activity)){dialog,_->
-            (dialog as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).haptic(Haptic.CONFIRM)
-            onConfirm(if(group.checkedRadioButtonId==both)ExportHistoryMode.RECORDS_AND_PHOTOS else ExportHistoryMode.RECORDS_ONLY,remember.isChecked)
+private fun removalLabel(action: ExportHistoryAction, photos: Boolean) = L10n.text(when {
+    action==ExportHistoryAction.CLEAR && photos -> R.string.flow_clear_photos
+    action==ExportHistoryAction.CLEAR -> R.string.flow_clear_records
+    photos -> R.string.flow_photos
+    else -> R.string.flow_records
+})
+
+private fun AlertDialog.showRemovalSheet(title: String, body: View): AlertDialog {
+    presentSheet(title,body)
+    getButton(AlertDialog.BUTTON_POSITIVE).apply {
+        background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x25ffffff),
+            sheetSurface(context,0xff512d27.toInt()),null)
+        setTextColor(0xffffb6a1.toInt())
+    }
+    return this
+}
+
+private fun removalSubject(activity: ComponentActivity, ui: ExportPanelViews, body: LinearLayout,
+                           action: ExportHistoryAction, count: Int, record: ExportHistorySnapshot?) {
+    if (action==ExportHistoryAction.CLEAR) {
+        body.addView(ui.label(L10n.text(R.string.flow_records_count,count),16f))
+        body.addView(ui.hint(L10n.text(R.string.flow_active_safe)))
+        return
+    }
+    if (record==null) return
+    val lead=ui.lead()
+    val label=L10n.text(R.string.flow_history)
+    lead.title.text=record.outputName?.takeIf { it.isNotBlank() } ?: label
+    lead.description.text=listOfNotNull(
+        label.takeUnless { it==lead.title.text.toString() },
+        record.exportMillis?.let { java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
+            java.text.DateFormat.SHORT,activity.resources.configuration.locales[0]).format(java.util.Date(it)) }
+    ).joinToString(" · ")
+    if (lead.description.text.isEmpty()) lead.description.visibility=View.GONE
+    body.addView(lead.root)
+    val uri=record.mediaUri ?: return
+    activity.lifecycleScope.launch {
+        val photo=withContext(Dispatchers.IO) {
+            try { ExportFinalPreview.decode(activity,uri,ui.dp(100).coerceIn(100,480)) }
+            catch (cancel:CancellationException) { throw cancel }
+            catch (_:Exception) { null }
+            catch (_:OutOfMemoryError) { null }
         }
-        .show().also{it.window?.setBackgroundDrawableResource(dev.filmroom.R.drawable.filmroom_dialog_background)}
+        if (lead.root.isAttachedToWindow) lead.show(photo)
+    }
+}
+
+/** Remembering a scope does not bypass the next confirmation. */
+internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int,
+        mode:ExportHistoryMode,record:ExportHistorySnapshot?=null,
+        onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
+    if (mode==ExportHistoryMode.ASK) return showHistoryChoice(activity,action,hasFailures,count,record=record,onConfirm=onConfirm)
+    val ui=ExportPanelViews(activity)
+    val title=historyTitle(action,count).text(activity)
+    val photos=mode==ExportHistoryMode.RECORDS_AND_PHOTOS
+    val scope=if(photos) HistoryText.CONFIRM_PHOTOS else HistoryText.CONFIRM_RECORDS
+    val body=ui.column()
+    removalSubject(activity,ui,body,action,count,record)
+    body.addView(ui.label(scope.text(activity,count),15f))
+    if (hasFailures) body.addView(ui.hint(HistoryText.RETRY_WARNING.text(activity)))
+    return AlertDialog.Builder(activity).setTitle(title)
+        .setNegativeButton(HistoryText.CANCEL.text(activity),null)
+        .setPositiveButton(removalLabel(action,photos)) { dialog,_ ->
+            (dialog as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).haptic(Haptic.CONFIRM)
+            onConfirm(mode,false)
+        }.create().showRemovalSheet(title,body)
+}
+
+internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int=1,
+        initialMode:ExportHistoryMode=ExportHistoryMode.ASK,record:ExportHistorySnapshot?=null,
+        onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
+    val ui=ExportPanelViews(activity)
+    val title=historyTitle(action,count).text(activity)
+    val body=ui.column()
+    removalSubject(activity,ui,body,action,count,record)
+    val only=ui.choice(removalLabel(action,false))
+    val both=ui.choice(L10n.text(R.string.flow_also_delete))
+    val group=RadioGroup(activity).apply {
+        addView(only)
+        addView(ui.line())
+        addView(both)
+        check(if (initialMode==ExportHistoryMode.RECORDS_AND_PHOTOS) both.id else only.id)
+    }
+    body.addView(group)
+    val note=ui.hint("")
+    body.addView(note)
+    if (hasFailures) body.addView(ui.hint(HistoryText.RETRY_WARNING.text(activity)))
+    val remember=CheckBox(activity).apply {
+        text=HistoryText.REMEMBER.text(activity)
+        textSize=14f;minHeight=ui.dp(48);setTextColor(ui.ink)
+        buttonTintList=ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(ui.accent,ui.muted))
+        tag="history-remember"
+    }
+    val hint=ui.hint(L10n.text(R.string.flow_remember)).apply {
+        visibility=View.GONE; tag="history-remember-hint"
+    }
+    remember.setOnCheckedChangeListener { _,checked -> hint.visibility=if (checked) View.VISIBLE else View.GONE }
+    body.addView(remember)
+    body.addView(hint)
+    val dialog=AlertDialog.Builder(activity).setTitle(title)
+        .setNegativeButton(HistoryText.CANCEL.text(activity),null)
+        .setPositiveButton(removalLabel(action,both.isChecked)) { current,_ ->
+            (current as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).haptic(Haptic.CONFIRM)
+            onConfirm(if(both.isChecked) ExportHistoryMode.RECORDS_AND_PHOTOS else ExportHistoryMode.RECORDS_ONLY,remember.isChecked)
+        }.create().showRemovalSheet(title,body)
+    fun refresh(photos:Boolean) {
+        note.text=L10n.text(if(photos) R.string.flow_safe else R.string.flow_keep)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).text=removalLabel(action,photos)
+    }
+    group.setOnCheckedChangeListener { _,id -> refresh(id==both.id) }
+    refresh(both.isChecked)
+    return dialog
 }

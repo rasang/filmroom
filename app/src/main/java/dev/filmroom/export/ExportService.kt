@@ -53,7 +53,7 @@ class ExportService:Service() {
             var blocked=false
             try {
                 queue=queueFactory()
-                when(queue.runPending {job->getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(job.progress.compactText,job.id))}) {
+                when(queue.runPending {job->getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(job.progress.compactText,job.id,job.progress.displayPercent))}) {
                     ExportRunOutcome.DRAINED->drained=true
                     ExportRunOutcome.BLOCKED_STARTUP_RECOVERY->blocked=true
                 }
@@ -87,10 +87,13 @@ class ExportService:Service() {
         super.onDestroy()
     }
     override fun onBind(intent:Intent?):IBinder?=null
-    private fun notification(text:String,jobId:String?=null):Notification {
+    private fun notification(text:String,jobId:String?=null,percent:Int?=null):Notification {
         val open=PendingIntent.getActivity(this,0,Intent(this,ExportQueueActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("export_job_id",jobId),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val pause=PendingIntent.getService(this,1,Intent(this,ExportService::class.java).setAction(ACTION_PAUSE),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7faeabb91a25)).setContentText(text.replace('\n',' '))
+        return Notification.Builder(this,CHANNEL).setSmallIcon(dev.filmroom.R.drawable.ic_film).setContentTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7faeabb91a25)).setContentText(
+                if(jobId!=null && percent==null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.flow_processing)
+                else text.replace('\n',' '))
+            .setProgress(100,percent ?: 0,percent==null)
             .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).addAction(Notification.Action.Builder(null,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8d12fc0d4eb2),pause).build()).build()
     }
     companion object {

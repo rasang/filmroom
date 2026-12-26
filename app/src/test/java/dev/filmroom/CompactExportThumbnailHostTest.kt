@@ -63,7 +63,7 @@ class CompactExportThumbnailHostTest {
    }
   }}}finally{RuntimeEnvironment.setFontScale(1f);RuntimeEnvironment.setQualifiers("w360dp-h780dp-port-mdpi")}
  }
- @Test fun savedMetadataWarningIsDetailsOnlyWhileFailuresRemainVisible(){
+ @Test fun savedMetadataWarningRemainsVisibleWhileDiagnosticsAreFolded(){
   val raw="Metadata fixture: GPSVersionID omitted; original capture fields retained"
   try{for(font in listOf(1f,1.8f)){setup(320,720,font)
    Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
@@ -72,16 +72,19 @@ class CompactExportThumbnailHostTest {
     val card=views(root).single{it.tag=="export-job:${j.id}"} as ViewGroup
     fun texts()=views(card).filterIsInstance<TextView>()
     val generic=dev.filmroom.i18n.L10n.text(R.string.queue_metadata_warning)
-    fun warning()=texts().single{it.text.toString().contains(generic)}
+    val shortWarning=dev.filmroom.i18n.L10n.text(R.string.flow_metadata)
+    fun warning()=texts().single{it.text.toString().contains(generic) || it.text.toString()==shortWarning}
     val diagnostic=texts().single{it.text.toString().contains(raw)}
-    assertEquals(View.GONE,warning().visibility);assertEquals(View.GONE,diagnostic.visibility)
+    assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text);assertEquals(View.GONE,diagnostic.visibility)
     assertTrue(texts().any{it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.text_1bd91a7d0c53) && it.visibility==View.VISIBLE})
     val frame=views(card).filterIsInstance<ExportPreviewView>().single().parent as View
     assertTrue(card.height-frame.bottom>=12)
-    render(a,j.copy(completionViewed=true));layout(a,320,720);assertEquals(View.GONE,warning().visibility)
+    render(a,j.copy(completionViewed=true));layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
     views(card).filterIsInstance<Button>().single{it.text=="详情"}.performClick();layout(a,320,720)
+    assertEquals(View.GONE,diagnostic.visibility)
+    views(card).single{it.tag=="history-diagnostics:${j.id}"}.performClick()
     assertEquals(View.VISIBLE,diagnostic.visibility);assertTrue(diagnostic.text.toString().endsWith(raw));assertEquals(View.VISIBLE,warning().visibility)
-    views(card).filterIsInstance<Button>().single{it.text=="收起详情"}.performClick();layout(a,320,720);assertEquals(View.GONE,warning().visibility)
+    views(card).filterIsInstance<Button>().single{it.text=="收起详情"}.performClick();layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
     render(a,j.copy(state=ExportJobState.FAILED,message="codec failure fixture"));layout(a,320,720)
     assertEquals(View.VISIBLE,warning().visibility)
     assertTrue(warning().text.contains(dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)))

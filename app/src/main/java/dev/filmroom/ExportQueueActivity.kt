@@ -1,6 +1,7 @@
 package dev.filmroom
 
 import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.ExportPanelViews
 import dev.filmroom.ui.haptic
 
 import dev.filmroom.ui.FilmroomPalette
@@ -45,7 +46,6 @@ class ExportQueueActivity : ComponentActivity() {
         private val seenIntro=android.util.LruCache<String,Boolean>(256)
         private val previewSequences=android.util.LruCache<String,dev.filmroom.ui.ExportPreviewSequence>(256)
     }
-    private val exportNotifications=dev.filmroom.ui.ExportNotificationPermission(this)
     private val ink=FilmroomPalette.ink
     private val muted=FilmroomPalette.muted
     private val accent=FilmroomPalette.accent
@@ -167,7 +167,12 @@ class ExportQueueActivity : ComponentActivity() {
                 }
                 if(success)refreshArchivedPhotos()
                 success
-            },isLinked={id,uri->archiveRelinkStore?.get(id)?.let{it.archivedHistory && it.mediaUri==uri.toString()}==true})
+            },isLinked={id,uri->archiveRelinkStore?.get(id)?.let{it.archivedHistory && it.mediaUri==uri.toString()}==true},
+            destination={ id -> renderedJobs.firstOrNull { it.id==id }?.let { record ->
+                val date=java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM,
+                    resources.configuration.locales[0]).format(java.util.Date(record.exportMillis ?: record.createdAt))
+                "$date · "+(stockNames[record.parameters.filmStock] ?: record.parameters.filmStock)
+            } })
         historyFlow.restore(savedInstanceState)
         renderedLanguage=dev.filmroom.i18n.L10n.language(this)
         savedInstanceState?.getStringArrayList("previewIntros")?.forEach{seenIntro.put(it,true)}
@@ -214,8 +219,14 @@ class ExportQueueActivity : ComponentActivity() {
         rows.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->cards.values.forEach{it.updateThumbnailVisibility()}}
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f));setContentView(root)
         scroll.viewTreeObserver.addOnDrawListener(completionDrawObserver)
-        if(savedInstanceState==null)exportNotifications.offer()
-        lifecycleScope.launch {
+        loadQueue()
+    }
+
+    private var loading: Job?=null
+    private fun loadQueue() {
+        if (loading?.isActive==true) return
+        clearHistory.isEnabled=false
+        loading=lifecycleScope.launch {
             try {
                 val loaded=withContext(Dispatchers.IO){ExportQueue.get(applicationContext)};queue=loaded;historyFlow.attach(loaded)
                 repeatOnLifecycle(Lifecycle.State.STARTED){
@@ -232,9 +243,24 @@ class ExportQueueActivity : ComponentActivity() {
             } catch(c:CancellationException){throw c}
             catch (e: Exception) {
                 placeholder.removeAllViews()
-                placeholder.addView(label(dev.filmroom.i18n.L10n.text(R.string.text_3cd263a38563)))
+                val ui=ExportPanelViews(this@ExportQueueActivity)
+                val error=ui.column().apply {
+                    gravity=Gravity.CENTER
+                    setPadding(dp(8),dp(30),dp(8),dp(30))
+                    addView(ui.label(getString(R.string.flow_load_error),17f).apply { gravity=Gravity.CENTER })
+                    addView(button(getString(R.string.flow_retry)) {
+                        placeholder.removeAllViews()
+                        placeholder.addView(label(getString(R.string.text_f361f0328380)))
+                        loadQueue()
+                    }.apply {
+                        tag="queue-retry"
+                        setTextColor(ink)
+                        background=ui.shape(0xff343434.toInt(),13)
+                    },LinearLayout.LayoutParams(-2,-2).apply { topMargin=dp(14) })
+                }
+                placeholder.addView(error,FrameLayout.LayoutParams(-1,-2))
                 placeholder.visibility = View.VISIBLE
-                toast(dev.filmroom.i18n.L10n.text(R.string.toast_queue_read))
+                rows.gravity=Gravity.CENTER_VERTICAL
             }
         }
     }
@@ -368,7 +394,23 @@ class ExportQueueActivity : ComponentActivity() {
         private val progress=label("",20f).apply{minLines=2;setTypeface(null,Typeface.NORMAL)}
         private val bar=ExportStageRail(this@ExportQueueActivity).apply{importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO}
         private val message=label("",13f).apply{setTextColor(muted)}
-        private val details=label("",13f).apply{setTextColor(muted)}
+        private val facts=LinearLayout(this@ExportQueueActivity).apply {
+            orientation=LinearLayout.VERTICAL
+            tag="history-facts:${this@JobCard.id}"
+        }
+        private val diagnostics=label("",13f).apply {
+            tag="history-raw:${this@JobCard.id}"
+            setTextColor(muted)
+            visibility=View.GONE
+        }
+        private val showDiagnostics=ExportPanelViews(this@ExportQueueActivity)
+            .action(getString(R.string.queue_original_details)).apply {
+                tag="history-diagnostics:${this@JobCard.id}"
+                setOnClickListener {
+                    it.haptic()
+                    diagnostics.visibility=if(diagnostics.visibility==View.VISIBLE) View.GONE else View.VISIBLE
+                }
+            }
         private val retry=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b),true){action(id,true)}
         private val cancel=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2cd0f3be8738)){android.app.AlertDialog.Builder(this@ExportQueueActivity).setTitle(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4c777c000d4a)).setMessage(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a008667aeb14)).setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_670ec25af841),null).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_537d17f1c531)){_,_->action(id,false)}.show()}
         private val open=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9c1ea2e60a71),true){}
@@ -424,8 +466,19 @@ class ExportQueueActivity : ComponentActivity() {
             if(open.visibility!=openVisibility)open.visibility=openVisibility
             if(open.isEnabled!=canOpen)open.isEnabled=canOpen
             effect.visibility=openVisibility;effect.isEnabled=canOpen
-            val compactMetadataWarning=concise && job.state==ExportJobState.COMPLETED && !job.metadataWarning.isNullOrBlank()
-            val messageVisibility=if(!finishing && !compactMetadataWarning && (!job.localizedMessage.isNullOrBlank() || (job.archivedHistory && archivedUnavailable)))View.VISIBLE else View.GONE
+            val completed=job.state==ExportJobState.COMPLETED && !job.archivedHistory
+            val warning=completed && !job.metadataWarning.isNullOrBlank()
+            val summary=when {
+                job.archivedHistory && archivedUnavailable -> getString(R.string.backup_history_no_photos)
+                completed -> listOfNotNull(
+                    job.messageUi?.render()?.takeUnless { it==getString(R.string.text_1bd91a7d0c53) || it==getString(R.string.text_e0cc395f6b84) },
+                    if(warning) getString(if(concise) R.string.flow_metadata else R.string.queue_metadata_warning) else null
+                ).joinToString("\n")
+                else -> job.localizedMessage.orEmpty()
+            }
+            if(message.text.toString()!=summary)message.text=summary
+            message.setTextColor(when { warning->accent;job.state==ExportJobState.FAILED->ink;else->muted })
+            val messageVisibility=if(!finishing && summary.isNotBlank())View.VISIBLE else View.GONE
             if(message.visibility!=messageVisibility)message.visibility=messageVisibility
             rememberPresentation(id,sequence.active)
             val (stage,percent)=sequence.constrainProgress(job.progress.displayStage,job.progress.displayPercent,job.progress.measured)
@@ -477,7 +530,9 @@ class ExportQueueActivity : ComponentActivity() {
                 addView(bar,LinearLayout.LayoutParams(-1,dp(4)).apply{topMargin=dp(10);bottomMargin=dp(8)})
                 addView(message)
 
-                addView(details)
+                addView(facts)
+                addView(showDiagnostics)
+                addView(diagnostics)
             }
             body=LinearLayout(this@ExportQueueActivity).apply {
                 orientation=if(wide)LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -550,8 +605,6 @@ class ExportQueueActivity : ComponentActivity() {
             title.setTextColor(if(job.state==ExportJobState.RUNNING)accent else muted)
             presentVisuals(job)
             progress.setTextColor(if(job.state==ExportJobState.FAILED)Color.rgb(239,181,157)else ink)
-            message.setTextColor(if(job.state==ExportJobState.FAILED)ink else muted)
-            message.text=if(job.archivedHistory && archivedUnavailable)getString(R.string.backup_history_no_photos)else job.localizedMessage ?: ""
             retry.visibility=if(presentation.canRetry)View.VISIBLE else View.GONE;retry.text=if(job.state==ExportJobState.PAUSED)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b8784c8dd563)
             cancel.visibility=if(presentation.canCancel && !historyRemovable(job))View.VISIBLE else View.GONE
             delete.isEnabled=historyRemovable(job) && !working && !historyFlow.busy
@@ -576,17 +629,51 @@ class ExportQueueActivity : ComponentActivity() {
                     } finally { archivedOpenPending=false }
                 }
             }
-            val format=if(job.format==dev.filmroom.io.ExportFormat.ULTRA_HDR)getString(R.string.export_ultra_hdr)else job.format.name
-            val outputLabel = if(job.liveEffect!=null) "Live Photo"+(job.liveOutputSize?.let{" · ${it.width} × ${it.height}"} ?: "")
-                else "${job.outputWidth} × ${job.outputHeight} · $format"
-            details.text=(if(job.state in setOf(ExportJobState.COMPLETED,ExportJobState.CANCELLED))job.progress.compactText+"\n"else "")+"$outputLabel\n${stockNames[job.parameters.filmStock] ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a97cb6107f92)}\n${job.parameters.outputColorSpace}"+
-                if(job.state==ExportJobState.PAUSED && job.inputReady)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3be614977d5d)else ""
-            if(job.archivedHistory)details.text=(if(job.mediaUri==null)getString(R.string.backup_history_no_photos)else getString(R.string.backup_history_archived))+"\n"+(if(job.liveEffect!=null)"Live Photo" else "${job.outputWidth} × ${job.outputHeight} · ${job.format.name}")+"\n$stock"
-            job.originalDiagnostics?.let { raw ->
-                details.append("\n\n"+dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.queue_original_details)+"\n"+raw)
-            }
-            details.visibility=if(id in expandedIds)View.VISIBLE else View.GONE;detailLabel()
+            val expanded=id in expandedIds
+            facts.visibility=if(expanded)View.VISIBLE else View.GONE
+            if(expanded)bindFacts(job,stock)
+            val raw=job.originalDiagnostics
+            if(!expanded || raw.isNullOrBlank() || raw!=previous?.originalDiagnostics)diagnostics.visibility=View.GONE
+            diagnostics.text=raw.orEmpty()
+            showDiagnostics.visibility=if(expanded && !raw.isNullOrBlank())View.VISIBLE else View.GONE
+            detailLabel()
             updateThumbnailVisibility()
+        }
+        private fun bindFacts(job:ExportJob,stock:String) {
+            val format=when(job.format){
+                dev.filmroom.io.ExportFormat.ULTRA_HDR->getString(R.string.export_ultra_hdr)
+                dev.filmroom.io.ExportFormat.TIFF16->"TIFF"
+                else->job.format.name
+            }
+            val output=if(job.liveEffect!=null) "Live Photo"+(job.liveOutputSize?.let{" · ${it.width} × ${it.height}"} ?: "")
+                else "${job.outputWidth} × ${job.outputHeight} · $format"
+            val items=buildList<Pair<Int,String>> {
+                if(job.archivedHistory) add(R.string.flow_source to getString(R.string.backup_history_archived))
+                else if(job.state in setOf(ExportJobState.COMPLETED,ExportJobState.CANCELLED))
+                    add(R.string.flow_progress to job.progress.compactText.replace('\n',' '))
+                add(R.string.flow_output to output)
+                add(R.string.flow_film to stock)
+                if(!job.archivedHistory)add(R.string.flow_space to job.parameters.outputColorSpace)
+                if(job.state==ExportJobState.PAUSED && job.inputReady)
+                    add(R.string.flow_progress to getString(R.string.text_3be614977d5d).trim())
+            }
+            // Keep the same views while progress changes; only rebuild when the field set changes.
+            if(facts.childCount!=items.size) {
+                facts.removeAllViews()
+                repeat(items.size) {
+                    val stacked=resources.configuration.fontScale>1.45f
+                    facts.addView(LinearLayout(this@ExportQueueActivity).apply {
+                        orientation=if(stacked)LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+                        addView(label("",13f).apply{setTextColor(muted)},if(stacked) LinearLayout.LayoutParams(-1,-2) else LinearLayout.LayoutParams(0,-2,.34f))
+                        addView(label("",13f),if(stacked) LinearLayout.LayoutParams(-1,-2) else LinearLayout.LayoutParams(0,-2,.66f))
+                    })
+                }
+            }
+            items.forEachIndexed { index, (title,value) ->
+                val row=facts.getChildAt(index) as LinearLayout
+                (row.getChildAt(0) as TextView).text=getString(title)
+                (row.getChildAt(1) as TextView).text=value
+            }
         }
         fun visibleCompletion():ExportJob? {
             val job=latest ?: return null

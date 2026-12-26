@@ -1,0 +1,36 @@
+<resources>
+    <string name="ed_view_group">%1$sフィルムをすべて表示</string>
+    <string name="ed_clear_all">すべて解除</string>
+    <string name="ed_retry">再試行</string>
+    <string name="ed_failed">プレビュー失敗</string>
+    <string name="ed_follow">フィルム</string>
+    <string name="ed_custom">カスタム</string>
+    <string name="ed_hide">非表示</string>
+    <string name="ed_help">最大32文字。フィルムを変えても保持します。</string>
+    <string name="ed_required">入力するか非表示を選択</string>
+    <string name="ed_type">種類を選択</string>
+    <string name="ed_location">撮影位置を残すには元画像を選択。</string>
+    <string name="ed_original">元画像</string>
+    <string name="ed_zoom">拡大プレビュー</string>
+    <string name="ed_color">プレビュー色空間</string>
+    <string name="ed_stop_import">読み込みを停止しますか？</string>
+    <string name="ed_stop_restore">復元を停止しますか？</string>
+    <string name="ed_stop">読み込みを停止</string>
+    <string name="ed_continue">続ける</string>
+    <string name="ed_again">選び直す</string>
+    <string name="ed_reason">詳細</string>
+    <string name="ed_read_only">直接スキャン・閲覧のみ</string>
+    <string name="ed_meter">画面全体の平均輝度を使用。</string>
+    <string name="ed_median">画面全体の輝度の中央値を使用。</string>
+    <string name="ed_center">画面中央を重視します。</string>
+    <string name="ed_partial">中央の円内のみ測光します。</string>
+    <string name="ed_matrix">5 × 5 の区画で加重測光します。</string>
+    <string name="ed_zones">同心状の 3 領域で加重測光します。</string>
+    <string name="ed_high">明るい画素を重視します。</string>
+    <string name="ed_demo">測光例 · %1$s</string>
+    <string name="ed_exposure">写真から露出を推定します。測光方式の選択でオンになり、オフにしても選択を保持します。</string>
+    <string name="ed_following">フィルムに合わせて更新します。参照がない場合は空白です。</string>
+    <string name="ed_hidden">フィルムを変更しても非表示のままです。</string>
+    <string name="ed_trial">プレビュー</string>
+    <string name="ed_cancel_update">プレビュー更新をキャンセル</string>
+</resources>

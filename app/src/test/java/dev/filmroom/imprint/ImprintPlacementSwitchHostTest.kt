@@ -186,7 +186,7 @@ class ImprintPlacementSwitchHostTest {
             var applied: ImprintSettings? = null
             val dialog = ImprintDialog.show(host.get(), medium.copy(imprint=old), metadata) { applied=it }
             idle()
-            val corner = dialog.window!!.decorView.findViewWithTag<android.widget.Spinner>("imprint-corner")
+            val corner = dialog.window!!.decorView.findViewWithTag<ImprintCorners>("imprint-corner")
             val label = dialog.window!!.decorView.findViewWithTag<View>("imprint-corner-label")
             assertTrue(corner.isEnabled); assertEquals(3, corner.selectedItemPosition)
             toggle(dialog).performClick(); idle()
@@ -200,14 +200,14 @@ class ImprintPlacementSwitchHostTest {
             val draft = ImprintDialog.capture(dialog); dialog.dismiss()
             val restored = ImprintDialog.show(host.get(), medium.copy(imprint=old), metadata, draft) { applied=it }
             idle()
-            assertFalse(restored.window!!.decorView.findViewWithTag<android.widget.Spinner>("imprint-corner").isEnabled)
+            assertFalse(restored.window!!.decorView.findViewWithTag<ImprintCorners>("imprint-corner").isEnabled)
             restored.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); idle()
             assertEquals("top_left", applied!!.corner); assertEquals("edge", applied!!.datePlacement)
             // A retained edge preference in 135/no-border falls back to the photo, so the corner is editable.
             for (state in listOf(medium.copy(mediumFormat=null), medium.copy(filmBorder=false))) {
                 val fallback = ImprintDialog.show(host.get(), state.copy(imprint=applied!!), metadata) {}
                 idle()
-                assertTrue(fallback.window!!.decorView.findViewWithTag<android.widget.Spinner>("imprint-corner").isEnabled)
+                assertTrue(fallback.window!!.decorView.findViewWithTag<ImprintCorners>("imprint-corner").isEnabled)
                 fallback.dismiss()
             }
         } finally { host.pause().stop().destroy() }

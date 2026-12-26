@@ -44,9 +44,11 @@ class RecipeScannerActivity : ComponentActivity() {
     private var returned = false
     private var resumed = false
     private var permissionRequested = false
+    private var permissionPending = false
     private var scanLog: RecipeLog? = null
     private var cameraFailureLogged = false
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permissionPending = false
         if (granted) resumeCamera() else { scanLog?.note(RecipeReason.PERMISSION_DENIED); showCameraUnavailable() }
     }
     private val picker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -66,9 +68,11 @@ class RecipeScannerActivity : ComponentActivity() {
         scanLog?.at(RecipeStep.CAMERA)
         pickerPending = savedInstanceState?.getBoolean("pickerPending") ?: false
         permissionRequested = savedInstanceState?.getBoolean("permissionRequested") ?: false
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        permissionPending = savedInstanceState?.getBoolean("permissionPending") ?: false
+        root = FrameLayout(this)
         camera = DecoratedBarcodeView(this).apply {
             tag = "recipe-camera-preview"
+            visibility = View.GONE
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             setStatusText("")
             barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
@@ -99,7 +103,10 @@ class RecipeScannerActivity : ComponentActivity() {
                 catch (error: Exception) { scanLog?.note(RecipeLog.reason(error)); pickerPending = false; isEnabled = true; resumeCamera() }
             }
         }
-        if (hasPermission()) showCameraControls() else showCameraUnavailable()
+        // The system request sits over the previous screen. Only show the album fallback
+        // after an actual denial or camera failure, including across recreation.
+        if (hasPermission()) showCameraControls()
+        else if (permissionRequested && !permissionPending) showCameraUnavailable()
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -122,7 +129,13 @@ class RecipeScannerActivity : ComponentActivity() {
         })
         if (!hasPermission() && !permissionRequested) {
             permissionRequested = true
-            permission.launch(Manifest.permission.CAMERA)
+            permissionPending = true
+            try { permission.launch(Manifest.permission.CAMERA) }
+            catch (error: RuntimeException) {
+                permissionPending = false
+                scanLog?.note(RecipeLog.reason(error))
+                showCameraUnavailable()
+            }
         }
     }
     private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -200,7 +213,7 @@ class RecipeScannerActivity : ComponentActivity() {
     private fun resumeCamera() {
         if (!resumed || pickerPending || returned || isFinishing) return
         if (hasPermission()) { showCameraControls(); camera.resume() }
-        else showCameraUnavailable()
+        else if (!permissionPending) showCameraUnavailable()
     }
     private fun deliver(result: Intent) {
         if (returned || isFinishing) return
@@ -214,6 +227,7 @@ class RecipeScannerActivity : ComponentActivity() {
         outState.putLong(EXTRA_CORRELATION, scanLog?.correlation ?: 0)
         outState.putBoolean("pickerPending", pickerPending)
         outState.putBoolean("permissionRequested", permissionRequested)
+        outState.putBoolean("permissionPending", permissionPending)
         super.onSaveInstanceState(outState)
     }
     companion object { const val EXTRA_CORRELATION = "recipeDiagnosticCorrelation"; const val EXTRA_QR_TEXT = "recipeQrText" }
