@@ -245,15 +245,16 @@ internal class SavedPresetDialogs(
             plus?.setBounds(0, 0, dp(17), dp(17))
             compoundDrawablePadding = dp(3)
             setCompoundDrawablesRelative(plus, null, null, null)
-            // A second line on the save action can push even a single recipe off a short screen.
-            val fullLabel = text.toString()
-            val compactLabel = L10n.text(R.string.saved_preset_save)
-            contentDescription = fullLabel
-            addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
-                val available = right - left - compoundPaddingLeft - compoundPaddingRight
-                val short = resources.configuration.screenHeightDp <= 380
-                val label = if (short && paint.measureText(fullLabel) > available) compactLabel else fullLabel
-                if (text.toString() != label) text = label
+            // Choose the label before the sheet measures its equal-height buttons. A late
+            // replacement leaves the footer as tall as the initial two-line label.
+            if (resources.configuration.screenHeightDp <= 380) {
+                val sheetWidth = target.window?.attributes?.width?.takeIf { it > 0 }
+                    ?: dp(resources.configuration.screenWidthDp)
+                val available = (sheetWidth - dp(50)) / 2 - compoundPaddingLeft - compoundPaddingRight
+                if (paint.measureText(text.toString()) > available) {
+                    contentDescription = text
+                    text = L10n.text(R.string.saved_preset_save)
+                }
             }
         }
         var summaries = emptyMap<String, RecipeSummary?>()

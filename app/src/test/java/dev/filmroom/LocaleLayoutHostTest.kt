@@ -46,7 +46,8 @@ class LocaleLayoutHostTest {
             assertTrue("Unbounded text layout $tag $name ${v.text}: ${v.layout?.width}",(v.layout?.width ?: 0)<100000)
             assertTrue("Offscreen text scroll $tag $name ${v.text}: ${v.scrollX}",kotlin.math.abs(v.scrollX)<=v.width)
             val available=v.width-v.compoundPaddingLeft-v.compoundPaddingRight
-            for(line in 0 until v.lineCount)assertTrue("Clipped label $tag $name ${v.text}: ${v.layout.getLineWidth(line)} > $available",v.layout.getLineWidth(line)<=available+1f)
+            // Android includes trailing break spaces in getLineWidth. Only visible glyphs occupy the label.
+            for(line in 0 until v.lineCount)assertTrue("Clipped label $tag $name ${v.text}: ${v.layout.getLineMax(line)} > $available",v.layout.getLineMax(line)<=available+1f)
         }
         val image=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
         root.draw(Canvas(image))
@@ -70,7 +71,8 @@ class LocaleLayoutHostTest {
                 model.renderPreview={b,_,_,_->b.copy(Bitmap.Config.ARGB_8888,false)};model.detailPreviewEdge={96}
                 dev.filmroom.border.BorderCatalog.initialize(app.assets){model.borderMemorySnapshot()}
                 val bitmap=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(android.graphics.Color.rgb(84,106,115))}
-                val p=dev.filmroom.model.EditorState(filmBorder=true)
+                val p=dev.filmroom.model.EditorState(independentBorder=dev.filmroom.border.IndependentBorderSelection.Template(
+                    dev.filmroom.border.IndependentBorderTemplate.BARCODE_135,frame=25))
                 val state=EditorUiState(photo=dev.filmroom.io.PhotoSource(File(app.cacheDir,"locale-layout.png"),"fixture","image/png",96,64,1),original=bitmap)
                 @Suppress("UNCHECKED_CAST") val flow=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(model) as kotlinx.coroutines.flow.MutableStateFlow<EditorUiState>
                 flow.value=state

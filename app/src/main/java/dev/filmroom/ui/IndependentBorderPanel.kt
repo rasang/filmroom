@@ -364,6 +364,7 @@ internal class IndependentBorderPanel(
                     setPadding(0, 0, 0, 0)
                     textSize = 12f
                     isSingleLine = true
+                    setHorizontallyScrolling(false)
                     isDuplicateParentStateEnabled = !active
                     isSelected = active
                     isEnabled = enabled

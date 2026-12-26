@@ -203,10 +203,34 @@ class TransientStatusHostTest {
                 assertTrue("Timed out: busy=${vm.state.value.busy}, exporting=${vm.state.value.exporting}, progress=${vm.state.value.exportProgress}",vm.state.value.busy==null&&!vm.state.value.exporting)
                 assertNull(vm.state.value.busy);assertFalse(vm.state.value.exporting);assertNotNull(vm.state.value.message)
             }
-            attempt();val failure=vm.state.value.message;assertEquals(1,ShadowToast.shownToastCount())
-            c.pause().stop();attempt();assertEquals(failure,vm.state.value.message);assertEquals(1,ShadowToast.shownToastCount())
-            c.start().resume();looper.idle();assertEquals(2,ShadowToast.shownToastCount())
-            call(activity,"bind",vm.state.value);assertEquals(2,ShadowToast.shownToastCount())
+            fun assertFeedback(attempts:Int):View? {
+                val notices=all(activity.window.decorView).filter { it.tag=="import-failure" }
+                if(export){
+                    assertTrue(notices.isEmpty())
+                    assertEquals(attempts,ShadowToast.shownToastCount())
+                    return null
+                }
+                assertEquals(0,ShadowToast.shownToastCount())
+                val failure=checkNotNull(vm.state.value.importFailure)
+                val panel=notices.single()
+                val labels=all(panel).filterIsInstance<android.widget.TextView>().map { it.text.toString() }
+                assertTrue(labels.contains(dev.filmroom.i18n.ToastText.forMessage(failure)))
+                assertTrue(labels.none { it.contains("missing-provider") })
+                return panel
+            }
+            attempt()
+            val failure=vm.state.value.message
+            val first=assertFeedback(1)
+            c.pause().stop()
+            attempt()
+            assertEquals(failure,vm.state.value.message)
+            assertSame(first,assertFeedback(1))
+            c.start().resume()
+            looper.idle()
+            val second=assertFeedback(2)
+            if(!export)assertNotSame(first,second)
+            call(activity,"bind",vm.state.value)
+            assertSame(second,assertFeedback(2))
         }
     }
 

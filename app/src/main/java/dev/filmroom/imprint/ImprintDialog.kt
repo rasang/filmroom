@@ -144,8 +144,13 @@ internal object ImprintDialog {
             dialog.presentSheet(title.text(context), scroll, .7f)
         } else {
             val configuration = context.resources.configuration
-            val height = (configuration.screenHeightDp * .20f).coerceIn(88f,170f)
-            form.addView(mirror,0,LinearLayout.LayoutParams(-1,(height*context.resources.displayMetrics.density).toInt()))
+            // Keep the date preview in view while the user scrolls between styles and corners.
+            // An exceptionally short landscape window needs the whole area for scrolling.
+            val screen = configuration.screenHeightDp
+            val pinned = screen >= 460 && (configuration.fontScale <= 1.5f || screen >= 580)
+            val height = if (pinned) (screen * .70f - 355).coerceIn(minOf(screen * .20f, 320f), 320f) else 90f
+            val sampleParams = LinearLayout.LayoutParams(-1,(height*context.resources.displayMetrics.density).toInt())
+            if (!pinned) form.addView(mirror,0,sampleParams)
             val toggle = form.findViewWithTag<Switch>("imprint-date-switch")
             form.removeView(toggle)
             toggle.text = title.text(context)
@@ -180,6 +185,7 @@ internal object ImprintDialog {
                 tag = "no-sheet-scroll"
                 orientation = LinearLayout.VERTICAL
                 addView(bar,LinearLayout.LayoutParams(-1,-2))
+                if (pinned) addView(mirror,sampleParams)
                 addView(scroll,LinearLayout.LayoutParams(-1,-2,1f))
             }
             dialog.presentSheet(null, sheet, .7f)

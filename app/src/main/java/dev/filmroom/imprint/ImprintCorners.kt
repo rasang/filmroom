@@ -23,10 +23,11 @@ internal class ImprintCorners(context: Context, labels: List<String>, start: Int
         gravity = Gravity.CENTER_VERTICAL
         addView(TextView(context).apply {
             tag = "imprint-corner-label"
-            text = ImprintText.POSITION.text(context)
+            text = ImprintText.CORNER_LABEL.text(context)
+            contentDescription = ImprintText.POSITION.text(context)
             textSize = 13f
             setTextColor(FilmroomPalette.muted)
-        }, LayoutParams(0,-2,1.25f))
+        }, LayoutParams(0,-2,1.4f))
         fun choose(index: Int) {
             if (!isEnabled) return
             selectedItemPosition = index

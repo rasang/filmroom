@@ -445,7 +445,11 @@ class ImprintActivityHostTest {
             click(styles,AlertDialog.BUTTON_NEGATIVE)
             val date=f.popup("border-date-preview")
             val dateRoot=mounted("03-corners",date)
-            assertTrue(dateRoot.findViewWithTag<View>("imprint-live-sample").isShown)
+            val sample=dateRoot.findViewWithTag<View>("imprint-live-sample")
+            val formScroll=dateRoot.findViewWithTag<View>("imprint-scroll")
+            assertTrue(sample.isShown)
+            assertSame("The preview stays pinned above scrollable controls", formScroll.parent, sample.parent)
+            assertTrue(sample.bottom<=formScroll.top)
             for ((i,id) in ImprintSettings.CORNERS.withIndex()) {
                 dateRoot.findViewWithTag<View>("imprint-corner:$id").performClick()
                 assertEquals(i,ImprintDialog.capture(date).getInt("imprint-corner"))

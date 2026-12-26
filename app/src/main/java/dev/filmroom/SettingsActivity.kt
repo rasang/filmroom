@@ -249,6 +249,12 @@ class SettingsActivity : ComponentActivity() {
             addView(label(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_546989732ef0),13f,muted).apply{setLineSpacing(dp(3).toFloat(),1f)})
         }
         val notesToggle=Button(this).apply{
+            val info=context.getDrawable(R.drawable.ic_info)?.mutate()?.apply{
+                setTint(muted)
+                setBounds(0,0,dp(16),dp(16))
+            }
+            setCompoundDrawablesRelative(info,null,null,null)
+            compoundDrawablePadding=dp(8)
             tag="settings-log-notes-toggle";isAllCaps=false;textSize=14f;setTextColor(muted);gravity=Gravity.START or Gravity.CENTER_VERTICAL
             minHeight=dp(48);minimumHeight=dp(48);setPadding(0,0,0,0);setBackgroundColor(Color.TRANSPARENT)
         }
