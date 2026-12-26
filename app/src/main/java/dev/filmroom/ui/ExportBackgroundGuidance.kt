@@ -9,7 +9,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
-import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.os.PowerManager
 import android.provider.Settings
@@ -160,33 +159,22 @@ class ExportBackgroundGuidance internal constructor(
                 }
             }
         }
-        val info = ImageButton(activity).apply {
-            background = null
-            setImageResource(R.drawable.ic_info)
-            setColorFilter(ui.muted)
-            contentDescription = text(R.string.export_background_title)
-            setPadding(ui.dp(15),ui.dp(15),ui.dp(15),ui.dp(15))
-        }
-        val help = ui.hint(text(ExportBackgroundPolicy.helpResource(Build.MANUFACTURER,Build.BRAND))+
-            "\n"+text(R.string.export_background_help)).apply { visibility=View.GONE }
-        info.setOnClickListener { it.haptic();help.visibility=if (help.visibility==View.VISIBLE) View.GONE else View.VISIBLE }
+        val path = text(ExportBackgroundPolicy.helpResource(Build.MANUFACTURER,Build.BRAND))
         warning.addView(open)
         warning.addView(ui.line())
-        warning.addView(LinearLayout(activity).apply {
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            addView(ui.action(text(R.string.flow_bg_ignore)).apply {
-                tag = R.string.export_background_always_ignore
-                setOnClickListener {
-                    if (phase!=Phase.WARNING) return@setOnClickListener
-                    it.haptic()
-                    preferences.edit().putBoolean(IGNORE_KEY,true).apply()
-                    warning.visibility=View.GONE
-                    ignored.visibility=View.VISIBLE
-                }
-            },LinearLayout.LayoutParams(0,-2,1f))
-            addView(info,LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
+        warning.addView(ui.hint(path+"\n"+text(R.string.export_background_help)).apply {
+            setPadding(0,ui.dp(12),0,0)
         })
-        warning.addView(help)
+        warning.addView(ui.action(text(R.string.flow_bg_ignore)).apply {
+            tag = R.string.export_background_always_ignore
+            setOnClickListener {
+                if (phase!=Phase.WARNING) return@setOnClickListener
+                it.haptic()
+                preferences.edit().putBoolean(IGNORE_KEY,true).apply()
+                warning.visibility=View.GONE
+                ignored.visibility=View.VISIBLE
+            }
+        },LinearLayout.LayoutParams(-2,-2))
         val suppressed=preferences.getBoolean(IGNORE_KEY,false)
         warning.visibility=if (suppressed) View.GONE else View.VISIBLE
         ignored.visibility=if (suppressed) View.VISIBLE else View.GONE

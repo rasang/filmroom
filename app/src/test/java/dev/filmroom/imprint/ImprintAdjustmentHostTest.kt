@@ -9,6 +9,7 @@ import android.view.View
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.SeekBar
+import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoMetadata
 import dev.filmroom.model.EditorState
 import org.junit.Assert.*
@@ -16,6 +17,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -38,6 +40,59 @@ internal fun SeekBar.dragImprintSlider(checkDuringDrag: () -> Unit) {
 class ImprintAdjustmentHostTest {
     private val metadata = PhotoMetadata.fromAttributes(mapOf("DateTimeOriginal" to "2026:11:05 12:34:56"))
     private fun settle() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250))
+
+    @Test @Config(qualifiers = "w320dp-h680dp-port-mdpi")
+    fun dateLabelIsReadableAndTappingItTogglesWithoutOpeningThePicker() {
+        val app = RuntimeEnvironment.getApplication()
+        val originalLanguage = L10n.language(app)
+        val originalScale = app.resources.configuration.fontScale
+        try {
+            for (language in L10n.supported) for (scale in listOf(1f, 2f)) {
+                RuntimeEnvironment.setFontScale(scale)
+                L10n.choose(app, language)
+                Robolectric.buildActivity(Activity::class.java).setup().use { host ->
+                    for (source in listOf(metadata, PhotoMetadata.fromAttributes(emptyMap()))) {
+                        var preview: ImprintSettings? = null
+                        val dialog = ImprintDialog.show(host.get(), EditorState(), source,
+                            android.os.Bundle().apply { putBoolean("imprint-date-only", true) },
+                            onPreview = { preview = it }, previewSource = View(host.get())) { fail("Unexpected apply") }
+                        settle()
+                        val root = dialog.window!!.decorView
+                        val toggle = root.findViewWithTag<android.widget.Switch>("imprint-date-switch")
+                        val date = root.findViewWithTag<TextView>("imprint-date-value")
+                        val restore = root.findViewWithTag<View>("imprint-restore-capture")
+                        val context = "$language $scale ${date.text}"
+                        assertEquals(context, ImprintText.SHOW_DATE.text(host.get()), toggle.text.toString())
+                        assertTrue(context, toggle.text.isNotBlank() && toggle.isShown)
+                        assertEquals(context, toggle.text, toggle.contentDescription)
+                        assertTrue(context, toggle.right < date.left && date.right <= restore.left)
+                        for (view in listOf(toggle, date)) {
+                            assertTrue(context, view.width > view.compoundPaddingLeft + view.compoundPaddingRight)
+                            val layout = checkNotNull(view.layout)
+                            assertEquals(context, view.text.length, layout.getLineEnd(layout.lineCount - 1))
+                            for (line in 0 until layout.lineCount) assertEquals(context, 0, layout.getEllipsisCount(line))
+                            if (scale == 1f) assertEquals(context, 1, layout.lineCount)
+                        }
+                        val before = toggle.isChecked
+                        val down = SystemClock.uptimeMillis()
+                        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 8f, toggle.height / 2f, 0)
+                            try { assertTrue(context, toggle.dispatchTouchEvent(event)) } finally { event.recycle() }
+                        }
+                        settle()
+                        assertEquals(context, !before, toggle.isChecked)
+                        assertEquals(context, !before, preview!!.dateEnabled)
+                        assertFalse(context, ImprintDialog.capture(dialog).containsKey("imprint-picker"))
+                        dialog.cancel()
+                        settle()
+                    }
+                }
+            }
+        } finally {
+            RuntimeEnvironment.setFontScale(originalScale)
+            L10n.choose(app, originalLanguage)
+        }
+    }
 
     @Test @Config(qualifiers = "w360dp-h800dp-port-mdpi")
     fun bothSlidersKeepTheWholeSheetVisibleAndUpdateTheDraftWhileDragging() {
@@ -153,6 +208,10 @@ class ImprintAdjustmentHostTest {
             val root = dialog.window!!.decorView
             val sample = root.findViewWithTag<View>("imprint-live-sample")
             val controls = root.findViewWithTag<ScrollView>("imprint-scroll")
+            val toggle = root.findViewWithTag<android.widget.Switch>("imprint-date-switch")
+            val date = root.findViewWithTag<TextView>("imprint-date-value")
+            assertTrue(toggle.text.isNotBlank() && toggle.right < date.left)
+            assertEquals(1, date.lineCount)
             val apply = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             assertTrue(sample.width > 0 && sample.height > 0 && sample.right <= controls.left)
             val styles = root.findViewWithTag<android.widget.RadioGroup>("imprint-style")

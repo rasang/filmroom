@@ -2,7 +2,6 @@
     <string name="review_close">Close</string>
     <string name="review_language">Language</string>
     <string name="review_reframe">Framing resets for each new photo.</string>
-    <string name="review_confirm_each">You will still confirm each deletion.</string>
     <string name="review_log_period">Last</string>
     <string name="review_minutes">%1$d min</string>
     <string name="review_custom">Custom</string>

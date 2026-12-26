@@ -38,7 +38,7 @@ internal object ChineseStrings {
         dev.filmroom.R.string.export_background_title to "后台导出提醒",
         dev.filmroom.R.string.export_background_restricted to "系统限制了后台运行。切换应用或锁屏后，导出可能暂停或失败。",
         dev.filmroom.R.string.export_background_unknown to "无法确认后台限制状态。切换应用或锁屏后，导出可能暂停或失败。",
-        dev.filmroom.R.string.export_background_help to "永久忽略仅关闭提醒，不会修改系统设置。",
+        dev.filmroom.R.string.export_background_help to "关闭提醒不会更改系统设置。",
         dev.filmroom.R.string.export_background_help_generic to "前往应用信息 → 电池/后台耗电，选择不限制或允许后台活动（名称随系统版本不同）。",
         dev.filmroom.R.string.export_background_help_vivo to "vivo / iQOO：前往应用信息 → 电池/后台耗电，允许后台运行或后台高耗电（名称随系统版本不同）。",
         dev.filmroom.R.string.export_background_help_oppo to "OPPO / realme / OnePlus：前往应用信息 → 电池/耗电管理，允许后台活动（名称随系统版本不同）。",

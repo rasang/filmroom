@@ -4,11 +4,14 @@ import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Build
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.ScrollView
+import android.widget.TextView
 import dev.filmroom.R
 import dev.filmroom.i18n.L10n
 import org.junit.Assert.*
@@ -69,6 +72,15 @@ class ExportBackgroundGuidanceLayoutHostTest {
                     val cta=bounds(buttons[1],root as ViewGroup)
                     assertTrue("Continue is fixed below body",cta.top>=bounds(scroll,root).bottom && cta.bottom<=root.height)
                     val first=bounds(buttons[0],scroll)
+                    val card=buttons[0].parent as ViewGroup
+                    assertFalse(descendants(card).any { it is ImageButton })
+                    val path=L10n.text(ExportBackgroundPolicy.helpResource(Build.MANUFACTURER,Build.BRAND))
+                    val help=descendants(card).filterIsInstance<TextView>().single { it.text.startsWith(path) }
+                    assertTrue(help.isShown && help.height>0 && help.text.contains(L10n.text(R.string.export_background_help)))
+                    val description=bounds(help,scroll)
+                    assertTrue(first.bottom<=description.top)
+                    assertTrue("Show the settings path before the opt-out",description.bottom<=bounds(buttons[2],scroll).top)
+                    for (line in 0 until help.lineCount) assertEquals(0,help.layout.getEllipsisCount(line))
                     scroll.isSmoothScrollingEnabled=false
                     scroll.fullScroll(View.FOCUS_DOWN);shadowOf(Looper.getMainLooper()).idle()
                     val last=bounds(buttons[2],scroll)

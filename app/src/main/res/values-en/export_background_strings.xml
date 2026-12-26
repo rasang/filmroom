@@ -3,7 +3,7 @@
     <string name="export_background_title" formatted="false">Background export</string>
     <string name="export_background_restricted" formatted="false">Android restricts background activity. Export may pause or fail when you switch apps or lock the screen.</string>
     <string name="export_background_unknown" formatted="false">Background limits cannot be confirmed. Export may pause or fail when you switch apps or lock the screen.</string>
-    <string name="export_background_help" formatted="false">Always ignore only hides this reminder; it does not change system settings.</string>
+    <string name="export_background_help" formatted="false">Hiding this reminder won’t change your system settings.</string>
     <string name="export_background_help_generic" formatted="false">Open App info → Battery / background usage, then choose Unrestricted or Allow background activity (names vary by OS version).</string>
     <string name="export_background_help_vivo" formatted="false">vivo / iQOO: Open App info → Battery / background power use, then allow background activity or high background power use (names vary by OS version).</string>
     <string name="export_background_help_oppo" formatted="false">OPPO / realme / OnePlus: Open App info → Battery / power management, then allow background activity (names vary by OS version).</string>

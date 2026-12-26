@@ -133,10 +133,19 @@ internal object ImprintDialog {
             val sideBySide = compact && config.screenWidthDp >= 560
             val toggle = form.findViewWithTag<Switch>("imprint-date-switch")
             form.removeView(toggle)
-            toggle.text = null
-            toggle.contentDescription = title.text(context)
+            // Keep the label inside the native switch, so tapping either
+            // the text or the thumb toggles the same draft setting.
+            toggle.text = ImprintText.SHOW_DATE.text(context)
+            toggle.contentDescription = toggle.text
+            toggle.switchPadding = dp(8)
+            toggle.setTextColor(dev.filmroom.ui.FilmroomPalette.ink)
+            toggle.setHorizontallyScrolling(false)
+            toggle.maxLines = Int.MAX_VALUE
             val dateRow = form.findViewWithTag<LinearLayout>("imprint-dialog-date-row")
-            dateRow.addView(toggle, 0, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            val switchParams = if (config.fontScale > 1.1f) LinearLayout.LayoutParams(0, -2, 1.3f)
+                else LinearLayout.LayoutParams(-2, -2)
+            dateRow.addView(toggle, 0, switchParams.apply { marginEnd = dp(12) })
+            dateRow.findViewWithTag<Button>("imprint-date-value").gravity = Gravity.END or Gravity.CENTER_VERTICAL
             val heading = TextView(context).apply {
                 text = title.text(context)
                 gravity = Gravity.CENTER_VERTICAL
@@ -411,7 +420,7 @@ internal object ImprintDialog {
         placement.visibility = if (edgeDateSupported) View.VISIBLE else View.GONE
         // The first row now includes the date switch. Keep the optional 120
         // placement controls below it on phones and beside-preview layouts.
-        if (dateOnly && configuration.screenWidthDp >= 460 && configuration.screenHeightDp >= 500 &&
+        if (dateOnly && configuration.screenWidthDp >= 520 && configuration.screenHeightDp >= 500 &&
             configuration.fontScale <= 1.15f) {
             dateRow.addView(placement, LinearLayout.LayoutParams(0, -2, 1.1f))
         } else column.addView(placement, if (dateOnly) 1 else -1, LinearLayout.LayoutParams(-1,-2))

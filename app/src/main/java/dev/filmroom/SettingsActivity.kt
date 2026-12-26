@@ -192,7 +192,6 @@ class SettingsActivity : ComponentActivity() {
                 }
             };historySection.addView(row)
         }
-        content.addView(label(getString(R.string.review_confirm_each),13f,muted).apply { setPadding(0,dp(16),0,0) })
         val backupSection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         backupUi.addTo(backupSection)
         val diagnosticSection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}

@@ -3,7 +3,7 @@
     <string name="export_background_title" formatted="false">后台导出提醒</string>
     <string name="export_background_restricted" formatted="false">系统限制了后台运行。切换应用或锁屏后，导出可能暂停或失败。</string>
     <string name="export_background_unknown" formatted="false">无法确认后台限制状态。切换应用或锁屏后，导出可能暂停或失败。</string>
-    <string name="export_background_help" formatted="false">永久忽略仅关闭提醒，不会修改系统设置。</string>
+    <string name="export_background_help" formatted="false">关闭提醒不会更改系统设置。</string>
     <string name="export_background_help_generic" formatted="false">前往应用信息 → 电池/后台耗电，选择不限制或允许后台活动（名称随系统版本不同）。</string>
     <string name="export_background_help_vivo" formatted="false">vivo / iQOO：前往应用信息 → 电池/后台耗电，允许后台运行或后台高耗电（名称随系统版本不同）。</string>
     <string name="export_background_help_oppo" formatted="false">OPPO / realme / OnePlus：前往应用信息 → 电池/耗电管理，允许后台活动（名称随系统版本不同）。</string>

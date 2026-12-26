@@ -8,6 +8,7 @@ internal enum class ImprintText(val zh:String,val en:String,val ja:String,val ko
     TITLE("日期和参数","Date & data","日付と撮影データ","날짜 및 촬영 정보"),
     DATE("日期","Date","日付","날짜"),
     DATE_DIALOG("日期印字","Date imprint","日付の印字","날짜 인쇄"),
+    SHOW_DATE("显示日期","Show date","日付を表示","날짜 표시"),
     DATE_TIME("日期和时间","Date and time","日付と時刻","날짜 및 시간"),
     TIME("时间","Time","時刻","시간"),
     CHOOSE_DATE("选择日期","Choose date","日付を選択","날짜 선택"),
