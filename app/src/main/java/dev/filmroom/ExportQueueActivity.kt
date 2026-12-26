@@ -5,6 +5,7 @@ import dev.filmroom.ui.ExportPanelViews
 import dev.filmroom.ui.haptic
 
 import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.ui.StillLifeView
 import dev.filmroom.ui.DuskEmptyState
 
 import dev.filmroom.ui.ExportHistoryRemovalController
@@ -223,7 +224,7 @@ class ExportQueueActivity : ComponentActivity() {
     }
 
     private var loading: Job?=null
-    private fun loadQueue() {
+    private fun loadQueue(retrying:Boolean=false) {
         if (loading?.isActive==true) return
         clearHistory.isEnabled=false
         loading=lifecycleScope.launch {
@@ -247,11 +248,17 @@ class ExportQueueActivity : ComponentActivity() {
                 val error=ui.column().apply {
                     gravity=Gravity.CENTER
                     setPadding(dp(8),dp(30),dp(8),dp(30))
-                    addView(ui.label(getString(R.string.flow_load_error),17f).apply { gravity=Gravity.CENTER })
+                    addView(StillLifeView(this@ExportQueueActivity, StillLifeView.Scene.EXPORTS))
+                    addView(ui.label(getString(R.string.flow_load_error),17f).apply {
+                        setPadding(0,dp(8),0,0)
+                        gravity=Gravity.CENTER
+                        accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
+                    })
+                    if (retrying) addView(ui.hint(getString(R.string.recipe_read_help)).apply { gravity=Gravity.CENTER })
                     addView(button(getString(R.string.flow_retry)) {
                         placeholder.removeAllViews()
                         placeholder.addView(label(getString(R.string.text_f361f0328380)))
-                        loadQueue()
+                        loadQueue(retrying=true)
                     }.apply {
                         tag="queue-retry"
                         setTextColor(ink)

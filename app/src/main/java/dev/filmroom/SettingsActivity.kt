@@ -69,21 +69,23 @@ class SettingsActivity : ComponentActivity() {
         },LinearLayout.LayoutParams(dp(48),dp(48)))
         header.addView(label(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_df3d58c7d84b),22f).apply {setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
         root.addView(header)
-        val content=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(dp(16),dp(4),dp(16),dp(24));tag="settings-content"}
+        val content=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(8),dp(20),dp(24));tag="settings-content"}
         fun section(title:Int,key:String):LinearLayout {
             if(key!="language") content.addView(label(getString(title),13f,muted).apply{
                 tag="settings-heading:$key";setTypeface(null,Typeface.BOLD);setPadding(dp(4),0,dp(4),dp(8))
                 isAccessibilityHeading=true
             },LinearLayout.LayoutParams(-1,-2).apply{topMargin=if(content.childCount==0)dp(4) else dp(24)})
             return LinearLayout(this).apply{
-                orientation=LinearLayout.VERTICAL;tag="settings-section:$key";setPadding(dp(16),dp(8),dp(16),dp(8))
+                orientation=LinearLayout.VERTICAL;tag="settings-section:$key"
+                if(key=="update")setPadding(dp(16),dp(8),dp(16),dp(8))
+                else setPadding(dp(14),dp(1),dp(14),dp(1))
                 background=GradientDrawable().apply{setColor(FilmroomPalette.surface);cornerRadius=dp(16).toFloat()}
                 content.addView(this,LinearLayout.LayoutParams(-1,-2))
             }
         }
         fun divider(parent:LinearLayout){parent.addView(View(this).apply{
             tag="settings-divider";setBackgroundColor(FilmroomPalette.divider);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        },LinearLayout.LayoutParams(-1,dp(1).coerceAtLeast(1)).apply{topMargin=dp(10);bottomMargin=dp(10)})}
+        },LinearLayout.LayoutParams(-1,dp(1).coerceAtLeast(1)))}
         val languageSection=section(R.string.settings_group_language,"language")
         fun settingRow(title:String,value:TextView,key:String):LinearLayout {
             val stacked=resources.configuration.fontScale>1.35f || resources.configuration.screenWidthDp<340
@@ -111,6 +113,7 @@ class SettingsActivity : ComponentActivity() {
         fun preferenceRow(title:String,description:String,checked:Boolean,onChange:(Boolean)->Unit){
             val row=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(54);tag="settings-preference-row"}
             val reset=title==getString(R.string.text_2413c386102e)
+            if(reset)row.minimumHeight=dp(68)
             val labels=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL
                 addView(label(title,16f).apply{setPadding(0,dp(6),dp(4),dp(4));tag="settings-preference-title"})
                 if(reset) addView(label(getString(R.string.review_reframe),13f,muted).apply{
@@ -165,7 +168,7 @@ class SettingsActivity : ComponentActivity() {
         }
         photoSection.addView(rawRow)
         content.addView(label(HistoryText.SETTINGS.text(this),13f,muted).apply{isAccessibilityHeading=true;tag="settings-heading:history"},LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(24)})
-        val historySection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="settings-section:history";setPadding(dp(16),dp(8),dp(16),dp(8));background=GradientDrawable().apply{setColor(FilmroomPalette.surface);cornerRadius=dp(16).toFloat()}}
+        val historySection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="settings-section:history";setPadding(dp(14),dp(1),dp(14),dp(1));background=GradientDrawable().apply{setColor(FilmroomPalette.surface);cornerRadius=dp(16).toFloat()}}
         content.addView(historySection,LinearLayout.LayoutParams(-1,-2))
         val historyPreferences=ExportHistoryPreferences(this)
         fun historyModeLabel(mode:ExportHistoryMode)=when(mode){ExportHistoryMode.ASK->HistoryText.ASK;ExportHistoryMode.RECORDS_ONLY->HistoryText.RECORDS;ExportHistoryMode.RECORDS_AND_PHOTOS->HistoryText.PHOTOS}.text(this)
@@ -190,7 +193,7 @@ class SettingsActivity : ComponentActivity() {
             };historySection.addView(row)
         }
         val tip=label(HistoryText.SETTING_NOTE.text(this),13f,muted).apply{ visibility=View.GONE }
-        content.addView(label(getString(R.string.review_confirm_each),13f,muted))
+        content.addView(label(getString(R.string.review_confirm_each),13f,muted).apply { setPadding(0,dp(16),0,0) })
         content.addView(label(getString(R.string.review_history_help),13f).apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_info,0,0,0)
             compoundDrawablePadding=dp(8)

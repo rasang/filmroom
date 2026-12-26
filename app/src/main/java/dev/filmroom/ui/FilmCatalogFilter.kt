@@ -30,16 +30,18 @@ object FilmCatalogFilter {
         gravity=android.view.Gravity.CENTER
         val d = resources.displayMetrics.density
         if(expanded){
-            setPadding(0,(24*d).toInt(),0,0)
-            addView(ImageView(context).apply {
-                setImageResource(R.drawable.ic_film)
-                imageTintList=android.content.res.ColorStateList.valueOf(FilmroomPalette.muted)
-            },(36*d).toInt(),(36*d).toInt())
+            setPadding(0,(12*d).toInt(),0,0)
+            addView(StillLifeView(context, StillLifeView.Scene.FILTER))
         }
         addView(TextView(context).apply {
-            if(expanded)setPadding(0,(14*d).toInt(),0,(16*d).toInt())
-            text=label("empty",dev.filmroom.i18n.L10n.language(context))
-            setTextColor(FilmroomPalette.muted)
+            tag="film-filter-empty-caption"
+            gravity=android.view.Gravity.CENTER
+            if(expanded){
+                setPadding((10*d).toInt(),(8*d).toInt(),(10*d).toInt(),(16*d).toInt())
+                textSize=17f
+                setTypeface(null,android.graphics.Typeface.BOLD)
+            }
+            setTextColor(if (expanded) FilmroomPalette.ink else FilmroomPalette.muted)
         })
         val actions=LinearLayout(context).apply {
             gravity=android.view.Gravity.CENTER
@@ -69,8 +71,18 @@ object FilmCatalogFilter {
         val category=Category.values().firstOrNull { filters.findViewWithTag<View>("film-filter:"+it.name)?.isSelected==true }
         val action=empty.findViewWithTag<TextView>(R.string.ed_view_group)
         action.visibility=if(category!=null && category!=Category.ALL) View.VISIBLE else View.GONE
-        if(category!=null)action.text=empty.context.getString(R.string.ed_view_group,
-            label(category.name,dev.filmroom.i18n.L10n.language(empty.context)))
+        val language=dev.filmroom.i18n.L10n.language(empty.context)
+        val type=category?.takeUnless { it==Category.ALL }?.let { label(it.name,language) }
+        if(type!=null)action.text=empty.context.getString(R.string.ed_view_group,type)
+        val brand=(filters.findViewWithTag<View>("film-filter:brand") as? TextView)
+            ?.takeIf { it.isSelected }?.text?.toString()?.removeSuffix(" ▾")
+        empty.findViewWithTag<TextView>("film-filter-empty-caption").text=when {
+            brand==null || type==null -> label("empty",language)
+            language=="zh" -> "${brand}暂无${type}卷"
+            language=="ja" -> "${brand}の${type}フィルムはありません"
+            language=="ko" -> "${brand} ${type} 필름이 없습니다"
+            else -> "No $brand $type films"
+        }
     }
     fun label(key: String, language: String): String {
         val labels = when (language) {

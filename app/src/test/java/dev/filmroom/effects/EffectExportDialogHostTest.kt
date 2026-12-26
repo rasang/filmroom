@@ -1,6 +1,7 @@
 package dev.filmroom.effects
 
 import android.app.AlertDialog
+import android.graphics.Bitmap
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -31,16 +32,18 @@ class EffectExportDialogHostTest {
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
             val activity = host.get()
             activity.setTheme(R.style.AppTheme)
+            val preview = Bitmap.createBitmap(96,144,Bitmap.Config.ARGB_8888)
             for (live in listOf(false, true)) {
                 val estimate = CompletableDeferred<List<EffectExportOption>>()
                 val notification = View(activity)
                 val confirmed = async(start = CoroutineStart.UNDISPATCHED) {
-                    if (live) activity.chooseEffectExportSize(live, notification) { estimate.await() }
+                    if (live) activity.chooseEffectExportSize(live, notification, preview) { estimate.await() }
                     else activity.chooseEffectExportSize(live) { estimate.await() }
                 }
                 val dialog = ShadowAlertDialog.getLatestAlertDialog()
                 assertEquals(live, views(dialog.window!!.decorView).any { it === notification })
                 assertTrue(views(dialog.window!!.decorView).any { it.tag=="film-sheet" })
+                assertEquals(live, views(dialog.window!!.decorView).any { it.tag=="motion-size-preview" })
                 val export = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 assertFalse(export.isEnabled)
                 estimate.complete(listOf(
@@ -59,7 +62,9 @@ class EffectExportDialogHostTest {
                 export.performClick()
                 await { confirmed.isCompleted }
                 assertEquals(EffectExportQuality.P1080, confirmed.await())
+                assertFalse(preview.isRecycled)
             }
+            preview.recycle()
         }
     }
 

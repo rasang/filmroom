@@ -31,7 +31,6 @@ internal class RecipeImportDialog(
     private val model = ViewModelProvider(activity)[PresetQrViewModel::class.java]
     private var dialog: AlertDialog? = null
     private var input: EditText? = null
-    private var preserving = false
     private var restoredName: String? = null
     private var feedbackOnRead = false
     init {
@@ -70,9 +69,11 @@ internal class RecipeImportDialog(
     }
     private fun text(id: Int) = L10n.text(id)
     private fun dismissPreserving() {
-        preserving = true
-        dialog?.dismiss(); dialog = null; input = null
-        preserving = false
+        // Android can deliver onDismiss after a replacement sheet has already opened.
+        val previous = dialog
+        dialog = null
+        input = null
+        previous?.dismiss()
     }
     private fun render(screen: PresetQrViewModel.Screen) {
         val scanned = feedbackOnRead && screen.phase == "confirm" && screen.error == null
@@ -99,7 +100,8 @@ internal class RecipeImportDialog(
                 tag = "recipe-import-name"
                 hint = text(R.string.saved_preset_name)
                 setSingleLine(true)
-                setText(restoredName ?: model.nameDraft.ifEmpty { screen.draft.name })
+                // The decoder supplies the initial name. A cleared field is also a valid draft.
+                setText(restoredName ?: model.nameDraft)
                 restoredName = null
                 model.nameDraft = this.text.toString()
                 setSelection(length())
@@ -122,8 +124,11 @@ internal class RecipeImportDialog(
                 .setPositiveButton(text(R.string.saved_preset_save), null).create()
             dialog = target
             target.setOnDismissListener {
-                if (dialog === target) { dialog = null; input = null }
-                if (!preserving && model.state.value.phase != "working") model.home()
+                if (dialog === target) {
+                    dialog = null
+                    input = null
+                    model.home()
+                }
             }
             target.presentSheet(text(R.string.preset_qr_save_new), body)
             target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {

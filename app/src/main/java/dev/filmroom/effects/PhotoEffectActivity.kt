@@ -743,7 +743,8 @@ class PhotoEffectActivity : ComponentActivity() {
         val lane=LinearLayout(this).apply {
             tag="motion-recovery";orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
         }
-        lane.addView(MissingPhotoPrint(this),LinearLayout.LayoutParams(dp(200),dp(102)))
+        if (clean) lane.addView(dev.filmroom.ui.StillLifeView(this, dev.filmroom.ui.StillLifeView.Scene.CLEAN))
+        else lane.addView(MissingPhotoPrint(this),LinearLayout.LayoutParams(dp(200),dp(102)))
         lane.addView(TextView(this).apply{
             setText(reason);textSize=17f;gravity=Gravity.CENTER;setTextColor(Palette.ink)
             setPadding(dp(12),dp(14),dp(12),dp(12))

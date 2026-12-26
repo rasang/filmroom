@@ -74,7 +74,7 @@ internal fun AlertDialog.presentSheet(
         val bar = LinearLayout(c).apply { gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48) }
         bar.addView(TextView(c).apply {
             text = title; textSize = 19f; setTextColor(FilmroomPalette.ink)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            typeface = Typeface.create(Typeface.DEFAULT, 650, false)
             isAccessibilityHeading = true
             tag = "film-sheet-title"
         }, LinearLayout.LayoutParams(0, wrap, 1f))
@@ -111,7 +111,7 @@ internal fun AlertDialog.presentSheet(
         minWidth = 0; minimumWidth = 0; minimumHeight = dp(48); minHeight = dp(48)
         setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
             intArrayOf(0x66ffffff, if(primary) FilmroomPalette.onAccent else FilmroomPalette.ink)))
-        typeface = Typeface.create(if (primary) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+        typeface = if(primary) Typeface.create(Typeface.DEFAULT, 600, false) else Typeface.DEFAULT
         backgroundTintList = null; stateListAnimator = null; elevation = 0f
         background = android.graphics.drawable.StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_enabled), RippleDrawable(

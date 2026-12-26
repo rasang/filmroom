@@ -14,6 +14,10 @@ import androidx.activity.ComponentActivity
 import dev.filmroom.R
 import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderTemplate
+import dev.filmroom.effects.EffectExportOption
+import dev.filmroom.effects.EffectExportQuality
+import dev.filmroom.effects.EffectExportSize
+import dev.filmroom.effects.chooseEffectExportSize
 import dev.filmroom.export.ExportGeometry
 import dev.filmroom.export.ExportHistorySnapshot
 import dev.filmroom.export.ExportJobState
@@ -24,6 +28,11 @@ import dev.filmroom.model.CropMode
 import dev.filmroom.model.CropSettings
 import dev.filmroom.model.EditorState
 import dev.filmroom.model.ExportHistoryAction
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -131,6 +140,59 @@ class ExportPanelVisualHostTest {
         image.recycle()
     }
 
+    @Test fun videoAndLiveChooserShowActualPreviewAndKeepAllFourTiers() = runBlocking {
+        L10n.choose(app,"zh")
+        val preview=javaClass.getResourceAsStream("/queue/public-source.jpg").use { BitmapFactory.decodeStream(it) }
+        val sizes=listOf(EffectExportSize(4800,6000),EffectExportSize(3072,3840),
+            EffectExportSize(1536,1920),EffectExportSize(864,1080))
+        try {
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
+                val activity=host.get()
+                activity.setTheme(R.style.AppTheme)
+                for (live in listOf(false,true)) {
+                    val result=async(start=CoroutineStart.UNDISPATCHED) {
+                        activity.chooseEffectExportSize(live,preview=preview) {
+                            EffectExportQuality.entries.mapIndexed { i,key -> EffectExportOption(key,sizes[i]) }
+                        }
+                    }
+                    val dialog=ShadowAlertDialog.getLatestAlertDialog()
+                    val looper=org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                    withTimeout(8000) {
+                        while(!dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled) {
+                            looper.idle()
+                            delay(5)
+                        }
+                    }
+                    assertEquals(4,all(dialog.window!!.decorView).filterIsInstance<RadioButton>().size)
+                    capture(dialog, if(live) "live-zh-360" else "video-zh-360",360,800)
+                    dialog.cancel()
+                    looper.idle()
+                    assertNull(withTimeout(8000) { result.await() })
+                    assertFalse(preview.isRecycled)
+                }
+            }
+        } finally { preview.recycle() }
+    }
+
+    @Test fun nonEmptyDistinctFallbackArt() {
+        val pixels=IntArray(196*94)
+        val hashes=mutableSetOf<Int>()
+        for (scene in StillLifeView.Scene.entries) {
+            val artwork=StillLifeView(app,scene)
+            artwork.layout(0,0,196,94)
+            val bitmap=Bitmap.createBitmap(196,94,Bitmap.Config.ARGB_8888)
+            val canvas=Canvas(bitmap)
+            canvas.drawColor(FilmroomPalette.surface)
+            artwork.draw(canvas)
+            bitmap.getPixels(pixels,0,196,0,0,196,94)
+            assertTrue("No visible artwork for $scene",pixels.count { it!=FilmroomPalette.surface }>500)
+            assertTrue("Duplicate artwork for $scene",hashes.add(pixels.contentHashCode()))
+            File("build/ui-host-renders/export").apply { mkdirs() }.resolve("fallback-$scene.png")
+                .outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG,100,it) }
+            bitmap.recycle()
+        }
+    }
+
     @Test fun captureActiveExportControlsAndDeletionScope() {
         val bitmap=javaClass.getResourceAsStream("/queue/public-source.jpg").use { BitmapFactory.decodeStream(it) }
         try {
@@ -138,7 +200,9 @@ class ExportPanelVisualHostTest {
                 RuntimeEnvironment.setQualifiers("w${width}dp-h800dp-port-mdpi")
                 RuntimeEnvironment.setFontScale(font)
                 L10n.choose(app,language)
-                Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
+                val controller=Robolectric.buildActivity(ComponentActivity::class.java)
+                val notifications=ExportNotificationPermission(controller.get())
+                controller.setup().use { host ->
                     val a=host.get()
                     a.setTheme(R.style.AppTheme)
                     val name="$language-$width-$font"
@@ -161,9 +225,12 @@ class ExportPanelVisualHostTest {
                     a.getSharedPreferences("export-background-guidance",0).edit().clear().commit()
                     a.getSharedPreferences("export-notification-ui",0).edit().clear().commit()
                     val guidance=ExportBackgroundGuidance(a,{ExportBackgroundStatus.UNKNOWN},{false},{fail()})
-                    // Permission registration happens in MainActivity before STARTED. A second host tests this row.
+                    org.robolectric.Shadows.shadowOf(a.application).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+                    guidance.optionalNotifications=notifications
                     guidance.offer()
-                    capture(ShadowAlertDialog.getLatestAlertDialog(),"guidance-$name",width,800)
+                    val notice=ShadowAlertDialog.getLatestAlertDialog()
+                    assertNotNull(notice.window!!.decorView.findViewWithTag<View>("export-notifications"))
+                    capture(notice,"guidance-$name",width,800)
                     guidance.close()
                 }
             }

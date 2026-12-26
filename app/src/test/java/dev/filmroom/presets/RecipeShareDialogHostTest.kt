@@ -67,6 +67,10 @@ class RecipeShareDialogHostTest {
                 assertTrue(kotlin.math.abs(share.width - cancel.width)<=1)
                 val frame = qr.parent as View
                 assertTrue(frame.width > qr.width)
+                // View.draw sets the bounds of the current state drawable on its first frame.
+                val decor=dialog.window!!.decorView
+                val screen=Bitmap.createBitmap(decor.width,decor.height,Bitmap.Config.ARGB_8888)
+                decor.draw(Canvas(screen));write("recipe-modal-full-$index.png",screen)
                 val swatch = Bitmap.createBitmap(share.width,share.height,Bitmap.Config.ARGB_8888)
                 share.background.draw(Canvas(swatch))
                 assertEquals(dev.filmroom.ui.FilmroomPalette.accent,swatch.getPixel(share.width/2,share.height/2))
@@ -75,9 +79,6 @@ class RecipeShareDialogHostTest {
                 qr.draw(Canvas(pixels));write("recipe-modal-image-$index.png",pixels)
                 println("RECIPE_MODAL_IMAGE sample=$index width=${qr.width} height=${qr.height}")
                 assertEquals(parameters,PresetQrCodec.decode(PresetQrImage.decode(pixels)).parameters)
-                val decor=dialog.window!!.decorView
-                val screen=Bitmap.createBitmap(decor.width,decor.height,Bitmap.Config.ARGB_8888)
-                decor.draw(Canvas(screen));write("recipe-modal-full-$index.png",screen)
                 assertNull(shadowOf(activity).nextStartedActivity)
                 presenter.close();await{closed};assertFalse(presenter.isShowing);assertNull(presenter.presetId)
                 pixels.recycle();screen.recycle()

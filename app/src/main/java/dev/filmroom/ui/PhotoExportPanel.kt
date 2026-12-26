@@ -84,12 +84,46 @@ internal fun Activity.showPhotoExportPanel(
     lead.title.tag = "export-summary"
     body.addView(lead.root)
     body.addView(ui.label(copy(R.string.text_42a85b8d8038),13f,ui.muted).apply { setPadding(0,dp(6),0,dp(8)) })
-    val segments = RadioGroup(host).apply {
+    val segments = object : RadioGroup(host) {
+        private var cellWidth = 0
+        private var cellHeight = 0
+        override fun onMeasure(w: Int, h: Int) {
+            val available = MeasureSpec.getSize(w) - paddingLeft - paddingRight
+            val totalWeight = (0 until childCount).sumOf { (getChildAt(it).layoutParams as RadioGroup.LayoutParams).weight.toDouble() }
+            val useGrid = childCount > 2 && available > 0 && (0 until childCount).any { index ->
+                val choice = getChildAt(index) as RadioButton
+                val portion = (choice.layoutParams as RadioGroup.LayoutParams).weight / totalWeight
+                choice.paint.measureText(choice.text.toString()) + dp(6) > portion * available
+            }
+            if (!useGrid) {
+                cellWidth = 0
+                return super.onMeasure(w,h)
+            }
+            // Keep a single accessibility radio group when four labels need two rows.
+            cellWidth = (available / 2).coerceAtLeast(1)
+            cellHeight = 0
+            for (i in 0 until childCount) {
+                val choice = getChildAt(i)
+                choice.measure(MeasureSpec.makeMeasureSpec(cellWidth,MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED))
+                cellHeight = maxOf(cellHeight, choice.measuredHeight)
+            }
+            setMeasuredDimension(MeasureSpec.getSize(w),paddingTop+((childCount+1)/2)*cellHeight+paddingBottom)
+        }
+        override fun onLayout(changed:Boolean,l:Int,t:Int,r:Int,b:Int) {
+            if (cellWidth == 0) return super.onLayout(changed,l,t,r,b)
+            for (i in 0 until childCount) {
+                val x = paddingLeft + (i%2)*cellWidth
+                val y = paddingTop + (i/2)*cellHeight
+                getChildAt(i).layout(x,y,x+cellWidth,y+cellHeight)
+            }
+        }
+    }.apply {
         orientation = RadioGroup.HORIZONTAL
         background = ui.shape(0xff161616.toInt(),12)
         setPadding(dp(4),dp(4),dp(4),dp(4))
     }
-    // Give the long Ultra HDR label more room. Large fonts can wrap without shrinking text.
+    // Give the long Ultra HDR label more room where a single row fits.
     val formatButtons = formats.map { value ->
         HapticRadioButton(host).apply {
             id = View.generateViewId()

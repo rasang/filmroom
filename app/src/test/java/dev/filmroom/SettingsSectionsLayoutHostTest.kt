@@ -227,7 +227,14 @@ class SettingsSectionsLayoutHostTest {
     @Test fun diagnosticsShortcutOpensTheSamePanelAndOnlySharesAfterAnExplicitTap(){
         val app=RuntimeEnvironment.getApplication()
         L10n.choose(app,"zh")
-        dev.filmroom.diagnostics.Diagnostics.initialize(app)
+        // Robolectric can preserve the process singleton across different application
+        // sandboxes. A report owned by another cache directory must never be shared.
+        val diagnostic=dev.filmroom.diagnostics.Diagnostics
+        val shares=diagnostic.javaClass.getDeclaredField("sharesDirectory").apply { isAccessible=true }
+        if(shares.get(diagnostic)!=File(app.cacheDir,"diagnostic-shares")) {
+            diagnostic.javaClass.getDeclaredField("store").apply { isAccessible=true }.set(diagnostic,null)
+        }
+        diagnostic.initialize(app)
         val intent=Intent(app,SettingsActivity::class.java).putExtra("showDiagnostics",true)
         Robolectric.buildActivity(SettingsActivity::class.java,intent).setup().use { c ->
             val activity=c.get()

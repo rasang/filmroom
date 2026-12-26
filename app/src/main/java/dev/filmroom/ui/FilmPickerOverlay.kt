@@ -161,7 +161,11 @@ internal class FilmPickerOverlay(
     private val noFilmText = noFilm?.text
     private val noFilmBackground = noFilm?.background
     private var noFilmInHeading = false
-    private val empty=FilmCatalogFilter.emptyView(compact.filters,true).apply { visibility=GONE }
+    private val empty=android.widget.ScrollView(context).apply {
+        tag="film-stock-empty-expanded"
+        visibility=GONE
+        addView(FilmCatalogFilter.emptyView(compact.filters,true).apply { tag=null })
+    }
     private val rowStub=View(context)
     private val stripStub=View(context).apply{tag="film-picker-placeholder"}
     private var rowIndex=0
@@ -512,6 +516,8 @@ internal class FilmPickerOverlay(
         val gridHeight=(measuredHeight-endDeckY).coerceAtLeast(1)
         grid.measure(MeasureSpec.makeMeasureSpec(measuredWidth,MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(gridHeight,MeasureSpec.EXACTLY))
+        if (empty.visibility==VISIBLE) empty.measure(MeasureSpec.makeMeasureSpec(measuredWidth,MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(gridHeight,MeasureSpec.AT_MOST))
     }
 
     override fun onLayout(changed:Boolean,l:Int,t:Int,r:Int,b:Int){

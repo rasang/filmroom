@@ -7,6 +7,7 @@ import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.sheetSurface
 import dev.filmroom.ui.Haptic
+import dev.filmroom.ui.StillLifeView
 import dev.filmroom.ui.DuskEmptyState
 import dev.filmroom.ui.haptic
 
@@ -231,7 +232,7 @@ internal class SavedPresetDialogs(
             tag = "no-sheet-scroll"
             addView(status, LinearLayout.LayoutParams(-1, -2))
             addView(viewport, LinearLayout.LayoutParams(-1, -2, 1f))
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(if (resources.configuration.screenHeightDp <= 380) 4 else 12))
         }
         val target = AlertDialog.Builder(activity)
             .setNeutralButton(text(R.string.saved_preset_save_current), null)
@@ -244,6 +245,16 @@ internal class SavedPresetDialogs(
             plus?.setBounds(0, 0, dp(17), dp(17))
             compoundDrawablePadding = dp(3)
             setCompoundDrawablesRelative(plus, null, null, null)
+            // A second line on the save action can push even a single recipe off a short screen.
+            val fullLabel = text.toString()
+            val compactLabel = L10n.text(R.string.saved_preset_save)
+            contentDescription = fullLabel
+            addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+                val available = right - left - compoundPaddingLeft - compoundPaddingRight
+                val short = resources.configuration.screenHeightDp <= 380
+                val label = if (short && paint.measureText(fullLabel) > available) compactLabel else fullLabel
+                if (text.toString() != label) text = label
+            }
         }
         var summaries = emptyMap<String, RecipeSummary?>()
         fun lead(item: SavedPresetStore.Preset) = RecipeLead(activity).apply { bind(item.name, summaries[item.id]) }
@@ -267,6 +278,7 @@ internal class SavedPresetDialogs(
             }.also { it.show(item) }
             updateBackdrop()
         }
+        var retryingRead = false
         lateinit var reload: () -> Unit
         fun delete(item: SavedPresetStore.Preset) {
             if (working || !active(target) || confirmation != null || shareDialog != null) return
@@ -362,6 +374,7 @@ internal class SavedPresetDialogs(
                     } }
                     if (!active(target)) return@launch
                     measured("list bind") {
+                        retryingRead = false
                         items = loaded.first
                         if (items.none { it.id == selection }) selection = null
                         summaries = loaded.second
@@ -411,12 +424,14 @@ internal class SavedPresetDialogs(
                     val errorBody = LinearLayout(activity).apply {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
+                        addView(StillLifeView(activity, StillLifeView.Scene.RECIPES))
                         addView(TextView(activity).apply {
                             text = text(R.string.recipe_read_failed)
+                            setPadding(0,dp(8),0,dp(if (retryingRead) 0 else 18))
                             textSize = 18f; setTextColor(FilmroomPalette.ink)
                             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
                         })
-                        addView(TextView(activity).apply {
+                        if (retryingRead) addView(TextView(activity).apply {
                             text = text(R.string.recipe_read_help); textSize = 13f
                             setTextColor(FilmroomPalette.muted); gravity = Gravity.CENTER
                             setPadding(0, dp(6), 0, dp(18))
@@ -430,6 +445,7 @@ internal class SavedPresetDialogs(
                             setOnClickListener {
                                 if (working || !active(target)) return@setOnClickListener
                                 it.haptic(); isEnabled = false
+                                retryingRead = true
                                 showMessage(text(R.string.saved_preset_loading))
                                 reload()
                             }

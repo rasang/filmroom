@@ -167,6 +167,41 @@ class SavedPresetsUiHostTest {
             deleting.cancel();vm.cancel()
         }
     }
+    @Test(timeout=30000) fun recipeReadFailureRetriesInPlaceWithoutWritingOrApplying() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity=host.get()
+            val original=EditorState(brightness=.2f)
+            val (_,flow)=setup(activity,original)
+            val store=SavedPresetStore(activity)
+            val entry=store.save("Saved",EditorState(brightness=.8f))
+            val file=File(activity.filesDir,"saved-presets.json")
+            val intact=file.readBytes()
+            file.writeText("{")
+            button(activity,"recipeButton").performClick()
+            val sheet=latest()
+            val root=sheet.window!!.decorView
+            fun retry(): Button?=root.findViewWithTag("recipe-retry")
+            fun helpVisible()=all(root).filterIsInstance<TextView>().any {
+                it.text.toString()==dev.filmroom.i18n.L10n.text(R.string.recipe_read_help) && it.isShown
+            }
+            await{retry()?.isShown==true}
+            assertNotNull(root.findViewWithTag<View>("still-life:RECIPES"))
+            assertFalse(helpVisible())
+            assertFalse(sheet.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled)
+            retry()!!.performClick()
+            await{helpVisible() && retry()?.isEnabled==true}
+            assertEquals("{",file.readText())
+            file.writeBytes(intact)
+            retry()!!.performClick()
+            await{list(sheet).adapter?.count==1}
+            assertSame(sheet,latest())
+            assertTrue(sheet.isShowing)
+            assertFalse(helpVisible())
+            assertEquals(entry,store.list().single())
+            assertEquals(original,flow.value.parameters)
+            sheet.cancel()
+        }
+    }
     @Test(timeout=30000) fun staleDialogAndCompositionDraftCannotApply() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             val activity=host.get();val before=EditorState(brightness=.5f)
@@ -324,10 +359,19 @@ class SavedPresetsUiHostTest {
             assertEquals("Scanned",input(naming).text.toString())
             assertTrue(SavedPresetStore(activity).list().isEmpty())
             input(naming).setText("Imported")
-            naming.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            naming.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            await{SavedPresetStore(activity).list().size==1 && latest()!==naming && latest().isShowing}
+            host.pause().stop()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(naming.isShowing)
+            host.start().resume()
+            await{latest()!==naming && latest().isShowing}
+            val resumed=latest()
+            assertEquals("Imported",input(resumed).text.toString())
+            assertTrue(SavedPresetStore(activity).list().isEmpty())
+            resumed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            resumed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            await{SavedPresetStore(activity).list().size==1 && latest()!==resumed && latest().isShowing}
             assertTrue(all(latest().window!!.decorView).any{it.tag=="saved-preset-list"})
+            assertEquals("Imported",SavedPresetStore(activity).list().single().name)
             assertEquals(.8f,SavedPresetStore(activity).list().single().parameters().brightness)
             assertEquals(correlation, dev.filmroom.presets.RecipeCorrelation.forApply(SavedPresetStore(activity).list().single().id))
             assertEquals(original,flow.value.parameters)
@@ -343,7 +387,18 @@ class SavedPresetsUiHostTest {
             activity.activityResultRegistry.dispatchResult(launch.requestCode,android.app.Activity.RESULT_OK,
                 Intent().putExtra(dev.filmroom.presets.RecipeScannerActivity.EXTRA_QR_TEXT,PresetQrCodec.encode("Cancel",EditorState())))
             await{latest()!==recipes && latest().isShowing}
-            latest().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            val before=latest()
+            input(before).setText("")
+            host.pause().stop().start().resume()
+            await{latest()!==before && latest().isShowing}
+            val resumed=latest()
+            assertEquals("",input(resumed).text.toString())
+            resumed.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            val qr=ViewModelProvider(activity)[dev.filmroom.presets.PresetQrViewModel::class.java]
+            await{!resumed.isShowing && qr.state.value.phase=="home"}
+            host.pause().stop().start().resume()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true)
             assertTrue(SavedPresetStore(activity).list().isEmpty());assertEquals(original,flow.value.parameters)
         }
     }
