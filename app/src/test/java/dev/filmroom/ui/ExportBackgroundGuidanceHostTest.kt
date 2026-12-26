@@ -72,14 +72,34 @@ class ExportBackgroundGuidanceHostTest {
         guidance.finish();guidance.offer();assertTrue(dialog().isShowing)
     }
     @Test fun alwaysIgnorePersistsAcrossControllerAndStatusChanges() {
-        guidance.offer();press(R.string.export_background_always_ignore)
-        assertEquals(0,continuations)
-        assertTrue(dialog().isShowing)
-        press(R.string.export_background_ignore)
+        guidance.offer()
+        val warning=dialog()
+        val ignore=warning.window!!.decorView.findViewWithTag<Button>(R.string.export_background_always_ignore)
+        ignore.performClick()
+        assertFalse(warning.isShowing)
+        assertEquals(1,continuations)
+        ignore.performClick()
+        warning.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        guidance.onResume()
+        assertEquals(1,continuations)
+        assertEquals(0,verifiedContinuations)
+        assertEquals(0,ShadowToast.shownToastCount())
+        val saved=Bundle().also(guidance::save)
+        guidance=newGuidance();guidance.restore(saved);guidance.onResume()
         assertEquals(1,continuations)
         state=ExportBackgroundStatus.RESTRICTED
-        guidance=newGuidance();guidance.offer()
+        guidance.offer()
         assertEquals(2,continuations);assertEquals(0,launches)
+    }
+    @Test fun priorVersionOptOutDoesNotRestoreTheIntermediateScreen() {
+        activity.getSharedPreferences("export-background-guidance",Context.MODE_PRIVATE).edit()
+            .putBoolean(ExportBackgroundGuidance.IGNORE_KEY,true).commit()
+        guidance.restore(Bundle().apply { putString(ExportBackgroundGuidance.STATE_KEY, "WARNING") })
+        guidance.onResume();guidance.onResume()
+        assertEquals(1,continuations)
+        assertEquals(0,launches)
+        assertFalse(dialog()?.isShowing == true)
     }
     @Test fun unknownSettingsReturnNeverGrantsOrAutomaticallyContinues() {
         guidance.offer();press(R.string.export_background_open)

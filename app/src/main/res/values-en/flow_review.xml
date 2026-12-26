@@ -30,7 +30,6 @@
     <string name="flow_bg_unknown">Check background access</string>
     <string name="flow_bg_risk">Export may pause when you switch apps or lock the screen.</string>
     <string name="flow_bg_ignore">Do not remind me</string>
-    <string name="flow_bg_ignored">Reminder off. System settings are unchanged.</string>
     <string name="flow_bg_next">Export options</string>
     <string name="flow_notify">Show export progress</string>
     <string name="flow_notify_optional">Optional. Export works without it.</string>

@@ -97,7 +97,8 @@ class ExportBackgroundGuidance internal constructor(
     fun onResume() {
         if(dialog!=null)return
         when(phase) {
-            Phase.WARNING -> showWarning()
+            // A pre-upgrade saved warning may already have been opted out of.
+            Phase.WARNING -> if (preferences.getBoolean(IGNORE_KEY, false)) continueOnce() else showWarning()
             Phase.SETTINGS_PENDING -> {
                 // A successful navigation is not a grant. Re-read only on this explicit pending return.
                 if(status()==ExportBackgroundStatus.STANDARD_ALLOWED)continueOnce(verified=true)
@@ -128,7 +129,6 @@ class ExportBackgroundGuidance internal constructor(
         val ui = ExportPanelViews(activity)
         val body = ui.column()
         val warning = ui.card()
-        val ignored = ui.hint(text(R.string.flow_bg_ignored))
         val restricted = status()==ExportBackgroundStatus.RESTRICTED
         val heading = text(if (restricted) R.string.flow_bg_limited else R.string.flow_bg_unknown)
         val message = android.text.SpannableString(heading+"\n"+text(R.string.flow_bg_risk)).apply {
@@ -168,18 +168,19 @@ class ExportBackgroundGuidance internal constructor(
         warning.addView(ui.action(text(R.string.flow_bg_ignore)).apply {
             tag = R.string.export_background_always_ignore
             setOnClickListener {
-                if (phase!=Phase.WARNING) return@setOnClickListener
+                val current = dialog ?: return@setOnClickListener
+                if (phase != Phase.WARNING || !current.isShowing || it.rootView !== current.window?.decorView) return@setOnClickListener
                 it.haptic()
                 preferences.edit().putBoolean(IGNORE_KEY,true).apply()
-                warning.visibility=View.GONE
-                ignored.visibility=View.VISIBLE
+                dialog = null
+                current.dismiss()
+                // The opt-out applies only to background guidance. Offer progress
+                // notifications in the options panel even on this first transition.
+                notificationShown = false
+                continueOnce()
             }
         },LinearLayout.LayoutParams(-2,-2))
-        val suppressed=preferences.getBoolean(IGNORE_KEY,false)
-        warning.visibility=if (suppressed) View.GONE else View.VISIBLE
-        ignored.visibility=if (suppressed) View.VISIBLE else View.GONE
         body.addView(warning,LinearLayout.LayoutParams(-1,-2).apply { topMargin=ui.dp(8);bottomMargin=ui.dp(8) })
-        body.addView(ignored)
         optionalNotifications?.row()?.let { body.addView(it);notificationShown=true }
         showPanel(text(R.string.text_cef4e28b1774),body,Phase.WARNING)
     }

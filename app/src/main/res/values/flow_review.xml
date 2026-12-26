@@ -30,7 +30,6 @@
     <string name="flow_bg_unknown">后台权限待确认</string>
     <string name="flow_bg_risk">切换应用或锁屏可能中断导出。</string>
     <string name="flow_bg_ignore">不再提醒</string>
-    <string name="flow_bg_ignored">已关闭提醒，系统设置未改变。</string>
     <string name="flow_bg_next">继续选择导出选项</string>
     <string name="flow_notify">通知栏显示进度</string>
     <string name="flow_notify_optional">可选，不影响本次导出</string>

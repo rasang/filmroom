@@ -30,7 +30,6 @@
     <string name="flow_bg_unknown">バックグラウンド設定の確認</string>
     <string name="flow_bg_risk">アプリの切り替えや画面のロックで書き出しが中断する場合があります。</string>
     <string name="flow_bg_ignore">今後表示しない</string>
-    <string name="flow_bg_ignored">通知をオフにしました。システム設定は変わりません。</string>
     <string name="flow_bg_next">書き出し設定へ</string>
     <string name="flow_notify">進捗を通知</string>
     <string name="flow_notify_optional">任意。許可しなくても書き出せます。</string>
