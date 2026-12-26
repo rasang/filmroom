@@ -151,7 +151,7 @@ internal class FilmPickerOverlay(
     }
     private val reflow = FilmPickerReflow(grid, deck)
     // The filtered, horizontal strip is always in catalog order. Only these slots are regrouped.
-    private data class Slot(val compactIndex: Int, val column: Int, val y: Int, val heading: Boolean = false)
+    private class Slot(val compactIndex: Int, val heading: Boolean = false, var y: Int = 0)
     private val slots = ArrayList<Slot>()
     private var pendingAnchor: Int? = null
     private var pickedOffset: PointF? = null
@@ -199,7 +199,12 @@ internal class FilmPickerOverlay(
     private var filterChanged=false
     private var selectionChanged=false
     private var priorAccessibility=IMPORTANT_FOR_ACCESSIBILITY_AUTO
-    private var laidGridWidth=0
+    private data class GridBounds(val width: Int, val height: Int, val left: Int, val right: Int,
+        val bottom: Int, val deckTop: Int, val hasPreview: Boolean)
+    private var laidGrid: GridBounds? = null
+    private var columns = 3
+    private var cellWidth = 1
+    private var restoredStockId: String? = null
     private val headingHeight get() = maxOf(dp(48), dp((30 * resources.configuration.fontScale).roundToInt()))
     private var toggleExpanded=false
     val didOpen get()=committed
@@ -306,10 +311,9 @@ internal class FilmPickerOverlay(
         // render() or onLayout() places the cards once the drag or scroll offset is known.
     }
 
-    private fun cellWidth():Int=((if(width>0)width else editor.width)-editor.paddingLeft-editor.paddingRight-dp(24)-2*gap).coerceAtLeast(3)/3
-    // Fill the cell in photo mode. The compact carousel has its own narrower viewport.
-    private fun cardWidth()=if(previewSource!=null)cellWidth()
-        else sharedCardWidth.takeIf{it>0}?.coerceAtMost(cellWidth()) ?: cellWidth()
+    // The compact strip keeps its own pitch for the fold animation.
+    private fun cardWidth()=if(previewSource!=null)cellWidth
+        else sharedCardWidth.takeIf{it>0}?.coerceAtMost(cellWidth) ?: cellWidth
     private fun compactHeight()=sharedCardHeight.takeIf{it>0} ?: rowHeight
     private fun cardHeight()=if(previewSource==null)compactHeight()
         else maxOf(compactHeight()+dp(12),minOf(cardWidth(),dp(184))+footerHeight)
@@ -377,6 +381,7 @@ internal class FilmPickerOverlay(
         previews?.close()
         previewSource = make()
         previews = if (mounted) previewSource?.let { FilmPickerPreviews(context.assets, it) } else null
+        if (laidGrid?.hasPreview != (previewSource != null)) requestLayout()
         scheduleThumbnails()
     }
 
@@ -469,18 +474,11 @@ internal class FilmPickerOverlay(
     private fun buildDeck() {
         deck.removeAllViews()
         slots.clear()
-        val rowPitch = pitch
-        var y = 0
         fun add(view: View, slot: Slot) {
             slots += slot
             deck.addView(view, LayoutParams(1, 1))
         }
-        fun cards(indices: List<Int>) {
-            indices.forEachIndexed { i, index ->
-                add(compact.cards.getValue(choicesNow[index].id), Slot(index, i % 3, y + i / 3 * rowPitch))
-            }
-            y += (indices.size + 2) / 3 * rowPitch
-        }
+        fun card(index: Int) = add(compact.cards.getValue(choicesNow[index].id), Slot(index))
         val none = choicesNow.indexOfFirst { it.id == "none" }
         val grouped = groupSwitch.isChecked && choicesNow.any { it.id != "none" }
         styleNoFilm(grouped && none >= 0)
@@ -488,42 +486,70 @@ internal class FilmPickerOverlay(
             val groups = choicesNow.indices.groupBy { FilmStyle.of(choicesNow[it].id) }
             for (style in FilmStyle.entries) {
                 val indices = groups[style] ?: continue
-                add(heading(style, indices.size), Slot(-1, 0, y, heading = true))
-                if (y == 0 && none >= 0) add(checkNotNull(noFilm), Slot(none, 2, 0))
-                y += headingHeight + dp(4)
-                cards(indices)
+                val first = slots.isEmpty()
+                add(heading(style, indices.size), Slot(-1, heading = true))
+                if (first && none >= 0) card(none)
+                indices.forEach(::card)
             }
         } else {
-            cards(choicesNow.indices.toList())
+            choicesNow.indices.forEach(::card)
         }
-        var deckHeight = y + dp(12) + editor.paddingBottom
-        // A complete last row needs to scroll clear of the floating back-to-top button.
-        val viewport = (if (height > 0) height else editor.height) - endDeckY
-        if (slots.lastOrNull()?.column == 2 && deckHeight > viewport) {
-            val button = top.layoutParams as LayoutParams
-            deckHeight += button.height + button.bottomMargin - gap
-        }
-        // ScrollView measures its child with an unspecified height, ignoring fixed LayoutParams.
-        deck.minimumHeight = deckHeight
-        sizeDeck(if (width > 0) width else editor.width)
+        laidGrid = null
+        sizeDeck(if (width > 0) width else editor.width, if (height > 0) height else editor.height)
     }
 
-    private fun sizeDeck(w: Int) {
-        if (w <= 0 || slots.isEmpty()) return
-        laidGridWidth = w
-        val cell = cellWidth()
-        val stride = cell + gap
+    // Save a stock, never a row number. A wider window may pack that stock into another row.
+    fun viewportStockId(): String? {
+        if (initialScrollPending) return restoredStockId
+        if (grid.scrollY == 0) return ""
+        val slot = slots.firstOrNull { !it.heading && it.y >= grid.scrollY && it.y < grid.scrollY + grid.height }
+            ?: slots.firstOrNull { !it.heading && it.y + cardHeight() > grid.scrollY }
+        return slot?.let { choicesNow[it.compactIndex].id }
+    }
+
+    private fun sizeDeck(w: Int, h: Int) {
+        if (!mounted || w <= 0 || h <= 0) return
+        val bounds = GridBounds(w, h, editor.paddingLeft, editor.paddingRight, editor.paddingBottom, endDeckY, previewSource != null)
+        if (laidGrid == bounds) return
+        val usable = (w - bounds.left - bounds.right - dp(24)).coerceAtLeast(1)
+        // Keep the normal phone layout and bound the number of simultaneous photo previews.
+        val target = (dp(130) * resources.configuration.fontScale.coerceIn(1f, 1.4f)).roundToInt()
+        val nextColumns = ((usable + gap) / (target + gap)).coerceIn(3, 8)
+        val nextWidth = ((usable - (nextColumns - 1) * gap) / nextColumns).coerceAtLeast(1)
+        // A viewport or inset update alone must not interrupt a regroup animation.
+        if (laidGrid != null && !initialScrollPending) {
+            if (columns != nextColumns) reflow.cancel()
+            val rowsChanged = columns != nextColumns || laidGrid?.hasPreview != bounds.hasPreview ||
+                (bounds.hasPreview && cellWidth != nextWidth)
+            if (pendingAnchor == null && rowsChanged) {
+                val anchor = viewportStockId()
+                pendingAnchor = choicesNow.indexOfFirst { it.id == anchor }.takeIf { it >= 0 }
+            }
+        }
+        laidGrid = bounds
+        columns = nextColumns
+        cellWidth = nextWidth
+        val stride = cellWidth + gap
         val tileWidth = cardWidth()
         val tileHeight = cardHeight()
-        val firstLeft = editor.paddingLeft + dp(12) + (cell - tileWidth) / 2
+        val rowPitch = pitch
+        val firstLeft = bounds.left + dp(12) + (cellWidth - tileWidth) / 2
+        var y = 0
+        var nextColumn = 0
         for ((i, slot) in slots.withIndex()) {
             val v = deck.getChildAt(i)
             val a = v.layoutParams as FrameLayout.LayoutParams
             val action = v === noFilm && noFilmInHeading
+            if (slot.heading && nextColumn != 0) {
+                y += rowPitch
+                nextColumn = 0
+            }
+            slot.y = if (action) 0 else y
+            val column = if (action) columns - 1 else nextColumn
             val reserved = if (slot.y == 0 && noFilmInHeading) stride else 0
-            val targetWidth = if (slot.heading) w - editor.paddingLeft - editor.paddingRight - dp(32) - reserved else tileWidth
+            val targetWidth = if (slot.heading) (usable - dp(8) - reserved).coerceAtLeast(1) else tileWidth
             val targetHeight = if (slot.heading || action) headingHeight else tileHeight
-            val left = if (slot.heading) editor.paddingLeft + dp(16) else firstLeft + slot.column * stride
+            val left = if (slot.heading) bounds.left + dp(16) else firstLeft + column * stride
             if (a.width != targetWidth || a.height != targetHeight || a.leftMargin != left || a.topMargin != slot.y) {
                 a.width = targetWidth
                 a.height = targetHeight
@@ -531,7 +557,24 @@ internal class FilmPickerOverlay(
                 a.topMargin = slot.y
                 v.layoutParams = a
             }
+            if (slot.heading) {
+                y += headingHeight + dp(4)
+            } else if (!action) {
+                nextColumn++
+                if (nextColumn == columns) {
+                    nextColumn = 0
+                    y += rowPitch
+                }
+            }
         }
+        if (nextColumn != 0) y += rowPitch
+        var deckHeight = y + dp(12) + bounds.bottom
+        // Only a complete final row can sit under the floating back-to-top button.
+        if (slots.isNotEmpty() && nextColumn == 0 && deckHeight > h - bounds.deckTop) {
+            val button = top.layoutParams as LayoutParams
+            deckHeight += button.height + button.bottomMargin - gap
+        }
+        deck.minimumHeight = deckHeight
     }
 
     fun refreshChoices(){
@@ -573,12 +616,8 @@ internal class FilmPickerOverlay(
         sync();dismiss(animated)
     }
 
-    override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){
-        super.onSizeChanged(w,h,oldw,oldh)
-        if(w!=laidGridWidth)sizeDeck(w)
-    }
-
     override fun onMeasure(w:Int,h:Int){
+        sizeDeck(MeasureSpec.getSize(w), MeasureSpec.getSize(h))
         super.onMeasure(w,h)
         val available = (measuredWidth - editor.paddingLeft - editor.paddingRight - dp(34)).coerceAtLeast(1)
         val headerHeight = MeasureSpec.makeMeasureSpec(dp(48), MeasureSpec.EXACTLY)
@@ -610,7 +649,12 @@ internal class FilmPickerOverlay(
             initialScrollPending=false
             val first=choicesNow.indexOfFirst{c->start[c.id]?.let{it.right>startDeck.left&&it.left<startDeck.right}==true}
             val selected = choicesNow.indexOfFirst { it.id == current() }
+            val restored = restoredStockId
+            restoredStockId = null
+            val restoredIndex = choicesNow.indexOfFirst { it.id == restored }
             pendingAnchor = when {
+                restored == "" -> null
+                restoredIndex >= 0 -> restoredIndex
                 !groupSwitch.isChecked -> first
                 filmScroll == 0 -> null
                 start[current()]?.let { it.right > startDeck.left && it.left < startDeck.right } == true -> selected
@@ -659,6 +703,39 @@ internal class FilmPickerOverlay(
         return RectF(x,startDeck.top,x+w,startDeck.top+compactHeight())
     }
 
+    // In a split editor the filters start inside the right pane. Expand the
+    // same row to the grid margins, keeping the original strip scroll on return.
+    private fun placeFilterRow(p: Float) {
+        val row = compact.filterRow
+        val margin = dp(12)
+        val left = editor.paddingLeft + margin
+        val available = (width - left - editor.paddingRight - margin).coerceAtLeast(1)
+        val stretch = available > startRow.width() + dp(48) ||
+            startRow.right > width - editor.paddingRight || startRow.left < editor.paddingLeft
+        val rowW = (if (stretch) mix(startRow.width(), available.toFloat(), p) else startRow.width()).roundToInt()
+        val rowH = startRow.height().roundToInt()
+        row.translationX = if (stretch) mix(startRow.left, left.toFloat(), p) else startRow.left
+        if (row.measuredWidth != rowW || row.measuredHeight != rowH) {
+            row.measure(MeasureSpec.makeMeasureSpec(rowW, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(rowH, MeasureSpec.EXACTLY))
+        }
+        if (row.left != 0 || row.top != 0 || row.width != rowW || row.height != rowH) {
+            row.layout(0, 0, rowW, rowH)
+        }
+        if (stretch && p < 1f && !filterChanged) compact.filters.scrollTo(filterScroll, 0)
+        if (stretch && p < 1f && filterChanged) {
+            // A chip at the end may have been visible only on the expanded row.
+            val track = compact.filters.getChildAt(0) as? ViewGroup ?: return
+            val chip = (track.childCount - 1 downTo 0).firstNotNullOfOrNull {
+                track.getChildAt(it).takeIf { child -> child.isSelected }
+            } ?: return
+            val x = compact.filters.scrollX
+            val w = compact.filters.width
+            if (chip.left < x) compact.filters.scrollTo(chip.left, 0)
+            else if (chip.right > x + w) compact.filters.scrollTo(chip.right - w, 0)
+        }
+    }
+
     private fun updatePlacement(){
         if(!mounted||closed)return
         val p=fraction
@@ -681,13 +758,8 @@ internal class FilmPickerOverlay(
         groupSwitch.alpha = title.alpha
         groupSwitch.translationY = title.translationY
         groupSwitch.isEnabled = isExpanded && p == 1f
-        compact.filterRow.translationX=startRow.left
+        placeFilterRow(p)
         compact.filterRow.translationY=rowY
-        // Always lay the single row at the layer origin; only its translation changes.
-        val rowW=startRow.width().roundToInt()
-        val rowH=startRow.height().roundToInt()
-        if(compact.filterRow.left!=0||compact.filterRow.top!=0||compact.filterRow.width!=rowW||compact.filterRow.height!=rowH)
-            compact.filterRow.layout(0,0,rowW,rowH)
         val expandedIcon=p>=.50f
         if(expandedIcon!=toggleExpanded){
             toggleExpanded=expandedIcon
@@ -797,7 +869,7 @@ internal class FilmPickerOverlay(
 
     /** The first visible row may be offset by restored scroll, a group heading or "None". */
     fun firstVisibleRow(): List<FilmStockCard> {
-        val row = ArrayList<FilmStockCard>(3)
+        val row = ArrayList<FilmStockCard>(columns)
         for (i in 0 until deck.childCount) {
             val tile = deck.getChildAt(i) as? FilmStockCard ?: continue
             if (tile.stockId == "none" || tile.top < grid.scrollY || tile.top >= grid.scrollY + grid.height) continue
@@ -807,8 +879,9 @@ internal class FilmPickerOverlay(
         return row
     }
 
-    fun expand(){
+    fun expand(restoreStockId: String? = null){
         if(committed||closing)return
+        restoredStockId = restoreStockId
         mount()
         committed=true;render(maxOf(fraction, FilmPickerMotion.dragProgress(guideLift, travel)))
         between(1f,280){
@@ -851,6 +924,7 @@ internal class FilmPickerOverlay(
         previews?.close()
         previews=null
         if(mounted){
+            placeFilterRow(0f)
             val lastTabs=compact.filters.scrollX
             removeView(compact.filterRow)
             compact.filterRow.translationX=0f;compact.filterRow.translationY=0f

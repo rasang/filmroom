@@ -1,5 +1,6 @@
 <resources>
     <string name="border_panel_tool">필름 테두리</string>
+    <string name="independent_border_white_holes">흰색 홀</string>
     <string name="border_panel_templates">템플릿</string>
     <string name="border_panel_mark">필름 각인</string>
     <string name="border_panel_frame">프레임 번호</string>

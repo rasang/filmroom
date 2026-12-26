@@ -1,5 +1,6 @@
 <resources>
     <string name="border_panel_tool">フィルム枠</string>
+    <string name="independent_border_white_holes">白い穴</string>
     <string name="border_panel_templates">テンプレート</string>
     <string name="border_panel_mark">フィルム印字</string>
     <string name="border_panel_frame">コマ番号</string>

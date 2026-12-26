@@ -174,6 +174,7 @@ class MainActivity:ComponentActivity() {
     }
     private var filmPickerReturnScroll:Int?=null
     private var restoringFilmPicker=false
+    private var restoringPickerStock: String? = null
     private val lastTool=mutableMapOf<String,String>()
     private var toolPhoto:String?=null
     private var group="film";private var selected="brightness";private var dragging=false
@@ -247,6 +248,13 @@ class MainActivity:ComponentActivity() {
         filmFilterBrand=dev.filmroom.ui.FilmCatalogFilter.restoreBrand(savedInstanceState?.getString("filmFilterBrand"))
         filmFilterScrollX=savedInstanceState?.getInt("filmFilterScrollX") ?: 0
         restoringFilmPicker=savedInstanceState?.getBoolean("filmPickerOpen") ?: false
+        restoringPickerStock=savedInstanceState?.getString("filmPickerStock")
+        // A two-pane editor can open the grid while a different compact tool
+        // is selected. The folded layout needs the film strip as its host.
+        if (restoringFilmPicker && !landscapeEditor) {
+            group = "film"
+            selected = "filmStock"
+        }
         pendingSavedPreset=savedInstanceState?.getBundle("savedPresetDialog")
         savedInstanceState?.let(independentBorderPanel::restore)
         pendingImprintDraft=savedInstanceState?.getBundle("imprintDraft");pendingImprintSource=savedInstanceState?.getString("imprintSource")
@@ -341,6 +349,7 @@ class MainActivity:ComponentActivity() {
         outState.putString("homeMotionKind",homeMotionKind?.name);outState.putString("homeMotionAutoSource",homeMotionAutoSource)
         outState.putString("filmFilterCategory",filmFilterCategory.name);outState.putString("filmFilterBrand",filmFilterBrand);outState.putInt("filmFilterScrollX",filmFilterScrollX)
         outState.putBoolean("filmPickerOpen",filmPicker?.isExpanded==true || restoringFilmPicker)
+        outState.putString("filmPickerStock",filmPicker?.viewportStockId() ?: restoringPickerStock)
         (savedPresetDialogs.capture() ?: pendingSavedPreset)?.let{outState.putBundle("savedPresetDialog",it)}
         independentBorderPanel.save(outState)
         imprintDialog?.takeIf{it.isShowing}?.let{outState.putBundle("imprintDraft",dev.filmroom.imprint.ImprintDialog.capture(it));outState.putString("imprintSource",imprintDialogSource)}
@@ -915,8 +924,13 @@ class MainActivity:ComponentActivity() {
             picker.syncPreview(s.original, s.parameters) { filmPickerPhoto(s) }
         }
         if(restoringFilmPicker && s.editable && !s.compositionEditing && !s.exporting){
-            restoringFilmPicker=false
-            editorHost.post{openFilmPicker(null)}
+            editorHost.post {
+                if (!restoringFilmPicker || isFinishing || isDestroyed) return@post
+                val picker = buildFilmPicker(null) ?: return@post
+                restoringFilmPicker = false
+                picker.expand(restoringPickerStock)
+                restoringPickerStock = null
+            }
         }
         if (homeHoldTarget != null && !currentHold(s)) releaseHomeMotionHold()
         if(homeMotionInputKey!=s.photo?.cacheKey){homeMotionInputOwner?.close();homeMotionInputOwner=null;homeMotionInputKey=null}
@@ -1428,7 +1442,7 @@ class MainActivity:ComponentActivity() {
             if(section.key!=key){
                 if(id!=preserveSlider){
                     forgetSectionStrips(section.view);section.view.removeAllViews()
-                    if(id=="filmStock")controlHeading(control,null,section.view)
+                    if(id=="filmStock" || id=="paper")controlHeading(control,null,section.view)
                     renderControl(control,p,s,section.view)
                 }
                 section.key=key
@@ -1492,7 +1506,10 @@ class MainActivity:ComponentActivity() {
         }
         when(control.id){
             "filmStock"->stockChoices(p,s,target)
-            "independentBorder"->target.addView(independentBorderPanel.create(),LinearLayout.LayoutParams(-1,-2))
+            "independentBorder"->{
+                val title = if (landscapeEditor) sectionTitle(control.label, control.icon) else null
+                target.addView(independentBorderPanel.create(title),LinearLayout.LayoutParams(-1,-2))
+            }
             "paper"->paperChoices(p,s,target)
             else->singleSlider(control,p,s.editable,target)
         }
@@ -1677,7 +1694,8 @@ class MainActivity:ComponentActivity() {
     }
 
     private val inlineScrollableTools get() = selected == "independentBorder" ||
-        (selected == "filmStock" && model.filmGuide.step != null && resources.configuration.fontScale > 1.35f)
+        (selected == "filmStock" && (model.filmGuide.step != null || restoringFilmPicker) &&
+            resources.configuration.fontScale > 1.35f)
 
     private fun mountTools(){
         if(landscapeEditor)return
@@ -1874,7 +1892,9 @@ class MainActivity:ComponentActivity() {
                     filmPicker=null
                     if (model.filmGuide.step == FilmGuide.Step.DETAILS) filmGuide.skip()
                     if(!isDestroyed && !isFinishing){
-                        if(picker.needsToolsRefresh || builtParameters!=model.state.value.parameters){
+                        val returnToLargeTextTools = !landscapeEditor && !inlineScrollableTools &&
+                            toolHost.findViewWithTag<View>("film-tools-scroll") != null
+                        if(picker.needsToolsRefresh || builtParameters!=model.state.value.parameters || returnToLargeTextTools){
                             // The rebuilt controls must use the closing animation's destination on their first layout.
                             filmPickerReturnScroll=picker.pickedCompactScroll
                             try{buildTools()}finally{filmPickerReturnScroll=null}

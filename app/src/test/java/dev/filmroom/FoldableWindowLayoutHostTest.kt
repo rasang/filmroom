@@ -2,15 +2,22 @@ package dev.filmroom
 
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ScrollView
+import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
+import dev.filmroom.border.IndependentBorderSelection
+import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.i18n.L10n
 import dev.filmroom.ui.EditorLayoutPolicy
 import dev.filmroom.ui.EditorSystemBars
+import dev.filmroom.ui.FilmPickerOverlay
+import dev.filmroom.ui.GlyphAlignedSectionTitleView
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -36,6 +43,153 @@ class FoldableWindowLayoutHostTest {
     private fun all(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList())
     private fun layout(a:MainActivity,w:Int,h:Int){repeat(2){root(a).measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));root(a).layout(0,0,w,h);idle()}}
     private fun wide(a:MainActivity)=all(root(a)).any{it.tag=="landscape-parameters-scroll"}
+
+    private fun bindPreview(a: MainActivity): EditorViewModel {
+        val vm = ViewModelProvider(a)[EditorViewModel::class.java]
+        val operation = EditorViewModel::class.java.getDeclaredField("operationJob").apply { isAccessible = true }
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while ((operation.get(vm) as? kotlinx.coroutines.Job)?.isCompleted != true && System.nanoTime() < deadline) {
+            idle()
+            Thread.sleep(5)
+        }
+        assertTrue(vm.state.value.startupReady)
+        // Enable the real controls without a JNI render or a picker round trip.
+        val preview = checkNotNull(BitmapFactory.decodeResource(a.resources, R.drawable.dusk_coast))
+        val source = dev.filmroom.io.PhotoSource(File(a.cacheDir, "fold-preview"), "coast.webp",
+            "image/webp", preview.width, preview.height, 0)
+        val parameters = vm.state.value.parameters.selectIndependentBorder(
+            IndependentBorderSelection.Template(IndependentBorderTemplate.SOLID_SQUARES_135, frame = 29))
+        @Suppress("UNCHECKED_CAST")
+        val state = EditorViewModel::class.java.getDeclaredField("mutable").apply { isAccessible = true }
+            .get(vm) as kotlinx.coroutines.flow.MutableStateFlow<EditorUiState>
+        state.value = EditorUiState(photo = source, original = preview, rendered = preview,
+            parameters = parameters, renderedParameters = parameters)
+        idle()
+        return vm
+    }
+
+    @Test @Config(sdk=[35], qualifiers="w393dp-h852dp-mdpi")
+    fun foldBackFromTwoPanePickerKeepsTheViewedStockAfterStartingOnBorders() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { c ->
+            val vm = bindPreview(c.get())
+            val before = vm.state.value
+            fun changeWindow(w: Int, h: Int) {
+                val old = c.get()
+                c.configurationChange(Configuration(old.resources.configuration).apply {
+                    screenWidthDp = w
+                    screenHeightDp = h
+                    orientation = Configuration.ORIENTATION_PORTRAIT
+                }).visible()
+                idle()
+                assertNotSame(old, c.get())
+                layout(c.get(), w, h)
+                assertEquals(w >= 600, wide(c.get()))
+                assertSame(vm, ViewModelProvider(c.get())[EditorViewModel::class.java])
+                assertSame(before.photo, vm.state.value.photo)
+                assertSame(before.original, vm.state.value.original)
+                assertEquals(before.parameters, vm.state.value.parameters)
+            }
+            fun picker() = checkNotNull(root(c.get()).findViewWithTag<FilmPickerOverlay>("film-stock-expanded"))
+            fun grid() = picker().findViewWithTag<ScrollView>("film-stock-grid")
+            layout(c.get(), 393, 852)
+            assertFalse(wide(c.get()))
+            assertTrue(root(c.get()).findViewWithTag<View>("independentBorder").performClick())
+            assertNotNull(root(c.get()).findViewWithTag<View>("independent-border-panel"))
+
+            changeWindow(840, 900)
+            assertTrue(root(c.get()).findViewWithTag<View>("film-stock-expand").performClick())
+            layout(c.get(), 840, 900)
+            // configurationChange recreates the activity but the host display
+            // still reports the phone width on its next automatic traversal.
+            root(c.get()).apply {
+                measure(View.MeasureSpec.makeMeasureSpec(840, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY))
+                layout(0, 0, 840, 900)
+            }
+            assertEquals(840, grid().width)
+            grid().scrollTo(0, 0)
+            val deck = grid().getChildAt(0) as ViewGroup
+            assertEquals(6, (0 until deck.childCount).count { deck.getChildAt(it).top == 0 })
+            val filters = picker().findViewWithTag<View>("film-filter-scroll")
+            assertTrue(filters.width > 700)
+            grid().apply { scrollTo(0, (getChildAt(0).height - height) / 2) }
+            val stock = checkNotNull(picker().viewportStockId())
+            assertTrue(stock.isNotEmpty())
+
+            changeWindow(393, 852)
+            assertTrue(picker().isExpanded && grid().isShown)
+            val restored = checkNotNull(grid().findViewWithTag<View>(stock))
+            val visible = Rect()
+            assertTrue(stock, restored.getGlobalVisibleRect(visible))
+            assertEquals(stock, restored.height, visible.height())
+        }
+    }
+
+    @Test @Config(sdk=[35])
+    fun twoPaneBorderAndPaperKeepTheirHeadingsAndReachableControls() {
+        for ((w, h, font) in listOf(Triple(792, 360, 1f), Triple(600, 800, 1f),
+                Triple(600, 800, 1.4f), Triple(1200, 800, 1f))) {
+            val window = "${w}x${h}-font$font"
+            RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-mdpi")
+            RuntimeEnvironment.setFontScale(font)
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+                val a = controller.get()
+                bindPreview(a)
+                layout(a, w, h)
+                fun tagged(tag: String) = all(root(a)).single { it.tag == tag }
+                val scroll = tagged("landscape-parameters-scroll") as ScrollView
+                fun bounds(view: View) = Rect(0, 0, view.width, view.height).apply {
+                    scroll.offsetDescendantRectToMyCoords(view, this)
+                }
+                fun visible(view: View) {
+                    val area = Rect()
+                    val id = "$window ${view.tag ?: (view as? TextView)?.text}"
+                    assertTrue(id, view.isShown && view.getGlobalVisibleRect(area))
+                    assertEquals(id, view.width, area.width())
+                    assertEquals(id, view.height, area.height())
+                    if (view is TextView && view.text.isNotEmpty()) {
+                        val lines = checkNotNull(view.layout)
+                        assertTrue(id, lines.lineCount in 1..view.maxLines)
+                        assertEquals(id, view.text.length, lines.getLineEnd(lines.lineCount - 1))
+                        for (line in 0 until lines.lineCount) {
+                            assertEquals(id, 0, lines.getEllipsisCount(line))
+                            assertTrue("$id line $line exceeds ${lines.width}", lines.getLineMax(line) <= lines.width + 1f)
+                        }
+                    }
+                }
+                fun heading(section: String, label: Int): Rect {
+                    val group = tagged("parameter-section:$section")
+                    val title = all(group).filterIsInstance<TextView>().single { it.text.toString() == a.getString(label) }
+                    assertTrue(window, title is GlyphAlignedSectionTitleView)
+                    assertNotNull(window, title.compoundDrawablesRelative[0])
+                    scroll.scrollTo(0, bounds(group).top)
+                    visible(title)
+                    return bounds(title)
+                }
+                val title = heading("independentBorder", R.string.border_panel_tool)
+                val master = bounds(tagged("border-master-switch"))
+                assertTrue("One row for border title and switch $window",
+                    title.right <= master.left && title.centerY() in master.top until master.bottom)
+                val image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                try {
+                    root(a).draw(Canvas(image))
+                    File("build/fold-window-renders").apply { mkdirs() }.resolve("border-$window.png")
+                        .outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                } finally { image.recycle() }
+                for (tag in listOf("master-switch", "exposure", "format:135", "format:120",
+                        "orientation:0", "orientation:1", "white-holes", "frame-label",
+                        "previous-frame", "edit-frame", "next-frame")) {
+                    val view = tagged("border-$tag")
+                    scroll.scrollTo(0, bounds(view).top)
+                    visible(view)
+                    assertTrue("$window $tag", view.isEnabled && (tag == "frame-label" || view.isClickable))
+                }
+                assertTrue(tagged("print").performClick())
+                layout(a, w, h)
+                heading("paper", R.string.text_813cd5bf9234)
+            }
+        }
+    }
     @Test fun boundaryAndNarrowMultiwindowPolicy(){
         assertFalse(EditorLayoutPolicy.usesTwoPanes(599,800));assertTrue(EditorLayoutPolicy.usesTwoPanes(600,800));assertTrue(EditorLayoutPolicy.usesTwoPanes(601,800))
         assertTrue(EditorLayoutPolicy.usesTwoPanes(840,900));assertFalse(EditorLayoutPolicy.usesTwoPanes(393,852))

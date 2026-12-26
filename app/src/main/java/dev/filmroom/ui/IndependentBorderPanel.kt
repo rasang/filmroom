@@ -56,7 +56,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 
-/** Four always-present rows. Only committed changes enter the recipe and undo history. */
+/** Compact tool or titled editor section. Only committed changes enter the recipe and undo history. */
 internal class IndependentBorderPanel(
     private val activity: Activity,
     private val state: () -> EditorUiState,
@@ -146,7 +146,7 @@ internal class IndependentBorderPanel(
         val next=transform(t)
         if(next!=t){remember(next);update(s.parameters.selectIndependentBorder(next))}
     }
-    fun create(): View {
+    fun create(sectionTitle: TextView? = null): View {
         val s = state()
         val active = s.parameters.activeIndependentBorder
         if (!s.compositionEditing && active != null) remember(active)
@@ -178,13 +178,10 @@ internal class IndependentBorderPanel(
             if (now.editable && now.parameters.activeIndependentBorder != null)
                 update(now.parameters.copy(imprint = now.parameters.imprint.copy(exposure = checked)))
         }
-        val controls = row().apply {
-            addView(formats(medium, enabled) { use120 -> mutate { forFormat(it, use120) } }, weight())
-            val names = listOf(string(R.string.border_panel_landscape_short), string(R.string.border_panel_portrait_short))
-            addView(segments("border-orientation", names, if (t.portrait) 1 else 0, enabled) { i ->
-                mutate { it.copy(portrait = i == 1) }
-            }, weight())
-            addView(holes, weight(1.22f).apply { marginStart = dp(9) })
+        val format = formats(medium, enabled) { use120 -> mutate { forFormat(it, use120) } }
+        val names = listOf(string(R.string.border_panel_landscape_short), string(R.string.border_panel_portrait_short))
+        val orientationChoice = segments("border-orientation", names, if (t.portrait) 1 else 0, enabled) { i ->
+            mutate { it.copy(portrait = i == 1) }
         }
         val style = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -260,11 +257,34 @@ internal class IndependentBorderPanel(
         }
         return column().apply {
             tag = "independent-border-panel"
-            setPadding(dp(4), dp(2), dp(4), dp(4))
-            addRow("border-switches", pair(master, exposure))
-            addRow("border-format-orientation", controls)
-            addRow("border-previews", pair(styleButton, dateButton))
-            addRow("border-letters", pair(mark, frame))
+            if (sectionTitle == null) {
+                setPadding(dp(4), dp(2), dp(4), dp(4))
+                addRow("border-switches", pair(master, exposure))
+                addRow("border-format-orientation", row().apply {
+                    addView(format, weight())
+                    addView(orientationChoice, weight())
+                    addView(holes, weight(1.22f).apply { marginStart = dp(9) })
+                })
+                addRow("border-previews", pair(styleButton, dateButton))
+                addRow("border-letters", pair(mark, frame))
+            } else {
+                // The switch already has an accessible name. Give it a single visible label.
+                master.text = null
+                master.isAccessibilityHeading = true
+                sectionTitle.minimumHeight = dp(48)
+                sectionTitle.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                sectionTitle.isFocusable = false
+                sectionTitle.isEnabled = master.isEnabled
+                if (master.isEnabled) sectionTitle.setOnClickListener { master.performClick() }
+                addView(row().apply {
+                    addView(sectionTitle, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(master, LinearLayout.LayoutParams(-2, -2))
+                }, -1, -2)
+                addPaneRow("border-switches", exposure, holes, 112)
+                addPaneRow("border-format-orientation", format, orientationChoice, 106)
+                addPaneRow("border-previews", styleButton, dateButton, 96, scaleText = false)
+                addPaneRow("border-letters", mark, frame, 198)
+            }
             if (enabled && pending != null) doOnLayout {
                 val draft = pending ?: return@doOnLayout
                 pending = null
@@ -292,6 +312,38 @@ internal class IndependentBorderPanel(
         addView(View(activity).apply { setBackgroundColor(FilmroomPalette.divider) },
             LinearLayout.LayoutParams(dp(1),dp(20)).apply { setMargins(dp(9),0,dp(9),0) })
         addView(right, weight())
+    }
+
+    // The right pane can be only 240dp on an unfolded device. Reflow within
+    // the existing vertical scroller and keep focus and checked state on resize.
+    private fun LinearLayout.addPaneRow(key: String, leading: View, trailing: View, cellDp: Int, scaleText: Boolean = true) {
+        val scale = if (scaleText) resources.configuration.fontScale.coerceAtLeast(1f) else 1f
+        val rowHeight = maxOf(dp(48), (dp(34) * scale).toInt())
+        val requiredWidth = (dp(cellDp) * scale * 2).toInt() + dp(19)
+        addView(View(activity).apply { setBackgroundColor(FilmroomPalette.divider) }, -1, dp(1))
+        addView(object : LinearLayout(activity) {
+            init {
+                tag = key
+                isBaselineAligned = false
+                gravity = Gravity.CENTER_VERTICAL
+                addView(leading, weight())
+                addView(View(activity).apply { setBackgroundColor(FilmroomPalette.divider) },
+                    LayoutParams(dp(1), dp(20)).apply { setMargins(dp(9), 0, dp(9), 0) })
+                addView(trailing, weight())
+            }
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val stacked = MeasureSpec.getSize(widthMeasureSpec) < requiredWidth
+                if (stacked != (orientation == VERTICAL)) {
+                    orientation = if (stacked) VERTICAL else HORIZONTAL
+                    getChildAt(1).visibility = if (stacked) GONE else VISIBLE
+                    for (index in intArrayOf(0, 2)) {
+                        getChildAt(index).layoutParams = if (stacked) LayoutParams(-1, rowHeight) else weight()
+                    }
+                }
+                val height = if (stacked) rowHeight * 2 else rowHeight
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY))
+            }
+        }, -1, -2)
     }
 
     private fun LinearLayout.addRow(key: String, controls: LinearLayout) {

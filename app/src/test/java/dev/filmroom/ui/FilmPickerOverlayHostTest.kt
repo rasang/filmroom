@@ -67,6 +67,7 @@ class FilmPickerOverlayHostTest {
         var onChoose: (String) -> Unit = {}
         val source=FilmPickerCompactSource(compact,filterRow,filters,toggle,carousel,strip,cards,TextView(a))
         private val hostLayout=FrameLayout.LayoutParams(360,160,Gravity.BOTTOM)
+        private var windowWidth = 360
         init{
             a.setContentView(host)
             editor.addView(compact,hostLayout)
@@ -83,10 +84,11 @@ class FilmPickerOverlayHostTest {
         val picker=FilmPickerOverlay(a,editor,source,{rows},{chosen},{true},
             {chosen=it;applies++;onChoose(it)},{},photo?.let{FilmPickerPhoto(it,it.width,it.height,EditorState()) { id -> EditorState(filmStock=id) }})
         fun attach(){host.addView(picker,FrameLayout.LayoutParams(-1,-1));layout()}
-        fun layout(){
-            host.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
+        fun layout(width: Int = windowWidth){
+            windowWidth = width
+            host.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(720,View.MeasureSpec.EXACTLY))
-            host.layout(0,0,360,720)
+            host.layout(0,0,width,720)
         }
         fun settle(){
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
@@ -97,6 +99,155 @@ class FilmPickerOverlayHostTest {
             if(v is ViewGroup)for(i in 0 until v.childCount)n+=countTag(v.getChildAt(i),tag)
             return n
         }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk=[35], qualifiers="w1200dp-h720dp-mdpi")
+    fun expandedGridReflowsAcrossTabletFoldAndPhoneWithoutReopening() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val photo = checkNotNull(android.graphics.BitmapFactory.decodeResource(app.resources, dev.filmroom.R.drawable.dusk_coast))
+        val profiles = app.assets.open("engine-data/profile_catalog.json").bufferedReader().use {
+            JSONObject(it.readText()).getJSONArray("profiles")
+        }
+        val names = (0 until profiles.length()).map { profiles.getJSONObject(it) }
+            .associate { it.getString("id") to it.getString("name") }
+        val stocks = FilmStyle.NATURAL.stockIds.take(24)
+        val f = Fixture(shared = true, ids = listOf("none") + stocks, photo = photo)
+        (f.compact.layoutParams as FrameLayout.LayoutParams).gravity = Gravity.END or Gravity.BOTTOM
+        f.filters.layoutParams = LinearLayout.LayoutParams(0, 48, 1f)
+        val cards = stocks.map { id ->
+            (f.cards.getValue(id) as FilmStockCard).apply {
+                text = FilmStockArtwork.cardLabel(id, names.getValue(id))
+                textSize = 12f
+            }
+        }
+        val none = f.cards.getValue("none")
+        f.layout(1200)
+        f.filters.scrollTo(82, 0)
+        // MainActivity expands immediately after attaching, before the next layout.
+        f.host.addView(f.picker, FrameLayout.LayoutParams(-1, -1))
+        f.picker.expand()
+        f.layout()
+        f.settle()
+        val grid = f.picker.findViewWithTag<ScrollView>("film-stock-grid")
+        val toggle = f.picker.findViewWithTag<Switch>("film-stock-group-by-style")
+        fun verifyRows(tiles: List<View>, columns: Int) {
+            val rows = tiles.chunked(columns)
+            for (row in rows) {
+                assertTrue("Expected $columns columns at ${grid.width}: " + row.map { "${it.left},${it.top} ${it.width}x${it.height}" },
+                    row.all { it.top == row.first().top && it.height > 0 && it.width > 0 })
+                assertTrue(row.first().left >= f.editor.paddingLeft && row.last().right <= grid.width - f.editor.paddingRight)
+                row.zipWithNext().forEach { (left, right) -> assertEquals(7, right.left - left.right) }
+            }
+            rows.zipWithNext().forEach { (above, below) ->
+                assertEquals("row spacing at ${grid.width}", 7, below.first().top - above.first().bottom)
+            }
+            assertTrue(tiles.last().bottom <= grid.getChildAt(0).height)
+        }
+        try {
+            verifyRows(listOf(none) + cards, 8)
+            assertEquals(12f, f.filterRow.x, 0.1f)
+            assertEquals(1200 - 24, f.filterRow.width)
+            assertEquals(0, f.filters.scrollX)
+            toggle.performClick()
+            assertTrue(toggle.isChecked)
+            f.layout()
+            f.settle()
+            for ((width, columns) in listOf(1200 to 8, 840 to 6, 600 to 4, 360 to 3)) {
+                f.layout(width)
+                f.layout()
+                assertEquals(width, grid.width)
+                assertTrue(f.filterRow.x >= 0 && f.filterRow.x + f.filterRow.width <= width)
+                verifyRows(cards, columns)
+                val heading = grid.findViewWithTag<TextView>("film-style:NATURAL")
+                assertEquals(heading.top, none.top)
+                assertTrue(heading.right <= none.left && heading.bottom < cards.first().top)
+                assertEquals("None belongs in the last column at $width", cards[columns - 1].left, none.left)
+                assertEquals(cards[columns - 1].right, none.right)
+                // Only capture the real grouped grid, excluding the fixture's synthetic filter chips.
+                val visibleRows = cards.take(2 * columns)
+                val deadline = System.nanoTime() + 10_000_000_000L
+                while (visibleRows.any { it.thumbnail == null } && System.nanoTime() < deadline) {
+                    Thread.sleep(5)
+                    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+                    f.layout(width)
+                }
+                assertTrue("Loaded photo tiles at $width", visibleRows.all { it.thumbnail != null })
+                val image = Bitmap.createBitmap(width, visibleRows.last().bottom + 7, Bitmap.Config.ARGB_8888)
+                try {
+                    image.eraseColor(FilmroomPalette.surface)
+                    grid.draw(Canvas(image))
+                    java.io.File("build/fold-window-renders").apply { mkdirs() }.resolve("grid-$width.png")
+                        .outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                } finally { image.recycle() }
+            }
+            val middle = cards[12]
+            grid.scrollTo(0, middle.top)
+            assertEquals(middle.stockId, f.picker.viewportStockId())
+            f.layout(600)
+            f.layout()
+            assertTrue(middle.top >= grid.scrollY && middle.bottom <= grid.scrollY + grid.height)
+            f.picker.syncPreview(null, EditorState()) { null }
+            f.layout()
+            grid.scrollTo(0, cards[4].top)
+            val restoredId = f.picker.viewportStockId()
+            f.picker.syncPreview(photo, EditorState()) {
+                FilmPickerPhoto(photo, photo.width, photo.height, EditorState()) { id -> EditorState(filmStock = id) }
+            }
+            f.layout()
+            val restored = cards.first { it.stockId == restoredId }
+            assertTrue(restored.top >= grid.scrollY && restored.bottom <= grid.scrollY + grid.height)
+            grid.scrollTo(0, grid.getChildAt(0).height)
+            val top = f.picker.findViewWithTag<View>("film-stock-top")
+            assertTrue(cards.last().bottom - grid.scrollY + grid.top <= top.top)
+            grid.scrollTo(0, 0)
+            f.layout(360)
+            f.layout()
+            assertEquals(0, grid.scrollY)
+            toggle.performClick()
+            assertFalse(toggle.isChecked)
+            f.layout()
+            f.settle()
+            verifyRows(listOf(none) + cards, 3)
+            assertTrue(none.isSelected)
+            assertEquals(0, f.applies)
+        } finally { f.picker.dismiss(false) }
+    }
+
+    @Test @Config(sdk=[35], qualifiers="w840dp-h720dp-mdpi")
+    fun wideFiltersReturnToOriginalCompactWidthAndPosition() {
+        val f = Fixture()
+        f.filters.layoutParams = LinearLayout.LayoutParams(0, 48, 1f)
+        f.editor.setPadding(24, 0, 16, 0)
+        f.layout(840)
+        f.filters.scrollTo(82, 0)
+        f.host.addView(f.picker, FrameLayout.LayoutParams(-1, -1))
+        f.picker.expand()
+        f.layout()
+        f.settle()
+        assertEquals(36f, f.filterRow.x, .1f)
+        assertEquals(840 - 24 - 16 - 24, f.filterRow.width)
+        assertEquals(0, f.filters.scrollX)
+        f.picker.dismiss(false)
+        f.layout()
+        assertEquals(360, f.filterRow.width)
+        assertEquals(82, f.filters.scrollX)
+    }
+
+    @Test @Config(sdk=[35], qualifiers="w840dp-h720dp-mdpi")
+    fun lastFilterSelectedInExpandedGridRemainsVisibleOnReturnToPane() {
+        val f = Fixture()
+        f.filters.layoutParams = LinearLayout.LayoutParams(0, 48, 1f)
+        f.layout(840)
+        f.host.addView(f.picker, FrameLayout.LayoutParams(-1, -1))
+        f.picker.expand()
+        f.layout()
+        f.settle()
+        val last = f.track.getChildAt(f.track.childCount - 1)
+        last.isSelected = true
+        f.picker.refreshChoices()
+        f.picker.dismiss(false)
+        f.layout()
+        assertTrue(last.right <= f.filters.width + f.filters.scrollX)
     }
 
     @Test fun emptyFiltersAndRetryAreIndependentFromPickingAStock() {
