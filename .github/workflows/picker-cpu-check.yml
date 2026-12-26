@@ -16,4 +16,6 @@ jobs:
         working-directory: native
         run: |
           rustup toolchain install 1.88.0 --profile minimal
-          cargo +1.88.0 test --locked -p film-engine --lib --features precision-f64,adreno-gpu picker_matches_cpu_recipe_and_never_meters_the_card -- --nocapture
+          rustup target add --toolchain 1.88.0 aarch64-linux-android
+          cargo +1.88.0 check --locked -p film-engine --lib --features precision-f64,adreno-gpu --target aarch64-linux-android
+          CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=12 cargo +1.88.0 test --release --locked -p film-engine --lib --features precision-f64,adreno-gpu picker_ -- --nocapture --test-threads=1
