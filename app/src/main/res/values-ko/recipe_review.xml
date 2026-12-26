@@ -11,4 +11,6 @@
     <string name="recipe_read_help">저장 공간을 확인하거나 앱을 업데이트하세요.</string>
     <string name="recipe_delete">레시피 삭제</string>
     <string name="recipe_qr_invalid_short">레시피 QR 코드를 찾지 못했습니다</string>
+    <string name="recipe_back">레시피 목록으로 돌아가기</string>
+    <string name="recipe_confirm_delete">‘%1$s’ 레시피를 삭제할까요?</string>
 </resources>

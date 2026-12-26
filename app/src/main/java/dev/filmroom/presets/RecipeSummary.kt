@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.AbsListView
 import android.widget.Checkable
+import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -22,6 +23,8 @@ import dev.filmroom.model.CropMode
 import dev.filmroom.model.EditorState
 import dev.filmroom.ui.FilmStockArtwork
 import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.ui.sheetSurface
+import dev.filmroom.ui.haptic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -84,6 +87,12 @@ internal data class RecipeSummary(
 
 internal fun View.recipeDp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
 
+internal fun EditText.finishRecipeTyping() {
+    context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        ?.hideSoftInputFromWindow(windowToken, 0)
+    clearFocus()
+}
+
 internal fun EditText.recipeField() {
     setTextColor(FilmroomPalette.ink)
     setHintTextColor(FilmroomPalette.muted)
@@ -98,9 +107,10 @@ internal fun EditText.recipeField() {
 }
 
 /** Shared cover and type hierarchy for saved entries, QR confirmation and QR sharing. */
-internal class RecipeLead(private val activity: ComponentActivity, private val compact: Boolean = false) :
+internal class RecipeLead(private val activity: ComponentActivity, private val compact: Boolean = false, private val sharing: Boolean = false) :
     LinearLayout(activity) {
     private val artwork = ImageView(activity).apply {
+        tag = "recipe-stock-art"
         scaleType = ImageView.ScaleType.FIT_CENTER
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
@@ -127,15 +137,15 @@ internal class RecipeLead(private val activity: ComponentActivity, private val c
             details.ellipsize = android.text.TextUtils.TruncateAt.END
         }
         orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+        gravity = if (sharing) Gravity.CENTER else Gravity.CENTER_VERTICAL
         setPadding(0, recipeDp(8), 0, recipeDp(if (compact) 8 else 15))
-        val size = recipeDp(if (compact) if (resources.configuration.screenWidthDp <= 370) 44 else 53 else 62)
-        addView(artwork, LayoutParams(size, if (compact) size else recipeDp(76)))
+        val size = recipeDp(when { sharing -> 56; !compact -> 62; resources.configuration.screenWidthDp <= 370 -> 44; else -> 53 })
+        addView(artwork, LayoutParams(size, if (compact) size else recipeDp(if (sharing) 66 else 76)))
         addView(LinearLayout(activity).apply {
             orientation = VERTICAL
             addView(title, LayoutParams(-1, -2))
             addView(details, LayoutParams(-1, -2))
-        }, LayoutParams(0, -2, 1f).apply { marginStart = recipeDp(if (compact) 9 else 14) })
+        }, (if (sharing) LayoutParams(-2, -2) else LayoutParams(0, -2, 1f)).apply { marginStart = recipeDp(if (compact) 9 else 14) })
     }
 
     fun bind(name: String?, summary: RecipeSummary?) {
@@ -143,6 +153,7 @@ internal class RecipeLead(private val activity: ComponentActivity, private val c
         details.text = when {
             summary == null -> ""
             name == null -> summary.paper + " · " + summary.framing
+            sharing -> summary.film + "\n" + summary.paper
             else -> summary.subtitle
         }
         details.visibility = if (summary == null) GONE else VISIBLE
@@ -158,7 +169,9 @@ internal class RecipeLead(private val activity: ComponentActivity, private val c
     }
 }
 
-/** Only the trailing 48dp button handles secondary actions. The row remains a ListView item. */
+internal fun View.recipeRowHeight() = recipeDp(if (resources.configuration.screenWidthDp <= 370) 60 else 74)
+
+/** Keep selection on the ListView while showing actions in the matching row only. */
 internal class RecipeRow(activity: ComponentActivity) : LinearLayout(activity), Checkable {
     val lead = RecipeLead(activity, compact = true)
     private val tick = ImageView(activity).apply {
@@ -177,14 +190,90 @@ internal class RecipeRow(activity: ComponentActivity) : LinearLayout(activity), 
         isFocusable = false
     }
 
-    init {
-        layoutParams = AbsListView.LayoutParams(-1, -2)
-        orientation = HORIZONTAL
+    private val top = LinearLayout(activity).apply {
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = recipeDp(if (resources.configuration.screenWidthDp <= 370) 60 else 74)
+        minimumHeight = recipeRowHeight()
         addView(lead, LayoutParams(0, -2, 1f))
         addView(tick, LayoutParams(recipeDp(19), recipeDp(19)))
         addView(more, LayoutParams(recipeDp(48), recipeDp(48)))
+    }
+    init {
+        layoutParams = AbsListView.LayoutParams(-1, -2)
+        orientation = VERTICAL
+        addView(top, LayoutParams(-1, -2))
+    }
+
+    fun actions(
+        expanded: Boolean, confirming: Boolean, itemName: String, keyboardActions: Boolean,
+        onShare: () -> Unit, onDelete: () -> Unit, onCancel: () -> Unit, onConfirm: () -> Unit
+    ) {
+        if (childCount > 1) removeViewAt(1)
+        more.isSelected = expanded
+        if (!expanded) return
+        val red = 0xfffa9a8c.toInt()
+        val panel = LinearLayout(context).apply {
+            tag = if (confirming) "recipe-confirm" else "recipe-actions"
+            orientation = VERTICAL
+            background = sheetSurface(context, 0xff2e2e2e.toInt(), 10)
+        }
+        fun button(label: Int, color: Int, icon: Int?, act: () -> Unit) = Button(context).apply {
+            text = L10n.text(label)
+            textSize = 13f
+            isAllCaps = false
+            background = android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(0x26ffffff), null, sheetSurface(context, 0xffffffff.toInt(), 10))
+            minWidth = 0
+            minHeight = recipeDp(48)
+            setTextColor(color)
+            setPadding(recipeDp(8), recipeDp(6), recipeDp(8), recipeDp(6))
+            if (icon != null) {
+                val image = context.getDrawable(icon)?.mutate()
+                image?.setBounds(0, 0, recipeDp(16), recipeDp(16))
+                image?.setTint(color)
+                setCompoundDrawablesRelative(image, null, null, null)
+                compoundDrawablePadding = recipeDp(6)
+                // Center the icon and label together, including after a width change.
+                addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+                    val inset = ((r - l - recipeDp(22) - paint.measureText(text.toString())) / 2)
+                        .toInt().coerceAtLeast(recipeDp(8))
+                    if (paddingLeft != inset) setPadding(inset, paddingTop, inset, paddingBottom)
+                }
+            }
+            setOnClickListener { it.haptic(); act() }
+            isFocusable = keyboardActions
+        }
+        val first: Button
+        val second: Button
+        if (confirming) {
+            panel.addView(TextView(context).apply {
+                text = L10n.text(R.string.recipe_confirm_delete, itemName)
+                textSize = 14f
+                setTextColor(FilmroomPalette.ink)
+                setPadding(recipeDp(12), recipeDp(9), recipeDp(12), 0)
+                accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+            }, LayoutParams(-1, -2))
+            first = button(R.string.saved_preset_cancel, FilmroomPalette.ink, null, onCancel).apply {
+                tag = "recipe-delete-cancel"
+            }
+            second = button(R.string.recipe_delete, red, null, onConfirm).apply {
+                tag = "recipe-delete-confirm"
+            }
+        } else {
+            first = button(R.string.preset_qr_share, FilmroomPalette.ink, R.drawable.ic_share, onShare).apply {
+                id = R.id.recipe_action_share
+            }
+            second = button(R.string.saved_preset_delete, red, R.drawable.ic_recipe_trash, onDelete).apply {
+                id = R.id.recipe_action_delete
+            }
+        }
+        panel.addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+            addView(first, LayoutParams(0, -2, if (confirming) 1f else 1.35f))
+            addView(View(context).apply { setBackgroundColor(FilmroomPalette.track) }, LayoutParams(1, recipeDp(20)))
+            addView(second, LayoutParams(0, -2, 1f))
+        }, LayoutParams(-1, -2))
+        addView(panel, LayoutParams(-1, -2).apply { bottomMargin = recipeDp(6) })
     }
     override fun isChecked() = tick.visibility == VISIBLE
     override fun toggle() = setChecked(!isChecked)

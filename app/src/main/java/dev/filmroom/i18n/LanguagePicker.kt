@@ -2,15 +2,69 @@ package dev.filmroom.i18n
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.res.Resources
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.Drawable
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
 import android.view.View
 import android.widget.TextView
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.view.Gravity
 import dev.filmroom.R
+import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.SheetChoices
 import dev.filmroom.ui.presentSheet
-import android.content.res.Resources
+
+/** First launch only. The photograph lives behind the title and takes no space from the list. */
+private class LanguageGlow(context: Context) : Drawable() {
+    private val resources = context.resources
+    private val coast = BitmapFactory.decodeResource(resources, R.drawable.dusk_coast,
+        BitmapFactory.Options().apply { inScaled = false; inSampleSize = 8 })
+    private val photo = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 64 }
+    private val shade = Paint()
+    private val crop = RectF()
+    private val outlinePath = Path()
+
+    override fun onBoundsChange(bounds: Rect) {
+        val w = bounds.width()
+        val h = bounds.height()
+        val image = coast ?: return
+        if (w <= 0 || h <= 0) return
+        val density = resources.displayMetrics.density
+        val scale = maxOf(w.toFloat() / image.width, h.toFloat() / image.height)
+        val left = (w - image.width * scale) / 2f
+        // Move the light slightly above the title, fading into the sheet before the first row.
+        val top = ((h - image.height * scale) * .41f - 8f * density).coerceAtLeast(h - image.height * scale)
+        crop.set(left, top, left + image.width * scale, top + image.height * scale)
+        val tint = FilmroomPalette.surface
+        shade.shader = LinearGradient(0f,0f,0f,h.toFloat(),
+            intArrayOf(tint and 0x00ffffff, tint and 0x44ffffff, tint),
+            floatArrayOf(0f,.39f,1f), Shader.TileMode.CLAMP)
+        outlinePath.reset()
+        val radius = 22f * density
+        outlinePath.addRoundRect(0f,0f,w.toFloat(),h.toFloat(),
+            floatArrayOf(radius,radius,radius,radius,0f,0f,0f,0f), Path.Direction.CW)
+    }
+
+    override fun draw(canvas: Canvas) {
+        val image = coast ?: return
+        val checkpoint = canvas.save()
+        canvas.clipPath(outlinePath)
+        canvas.drawBitmap(image, null, crop, photo)
+        canvas.drawRect(bounds, shade)
+        canvas.restoreToCount(checkpoint)
+    }
+
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
+    override fun setAlpha(alpha: Int) { photo.alpha = alpha / 4; invalidateSelf() }
+    override fun setColorFilter(filter: ColorFilter?) { photo.colorFilter = filter; invalidateSelf() }
+}
 
 /** Choices use their native names so users can recover from choosing an unfamiliar language. */
 object LanguagePicker {
@@ -50,24 +104,9 @@ object LanguagePicker {
             divider=android.graphics.drawable.ColorDrawable(dev.filmroom.ui.FilmroomPalette.divider)
             dividerHeight=1
         }
-        // Keep all four rows visible before allocating space for the print.
         val config=context.resources.configuration
-        val available=(config.screenHeightDp*.70f-160-4*maxOf(54f,24*config.fontScale+20)).toInt()
-        val intro=if(required && available>=72) LinearLayout(context).apply {
-            orientation=LinearLayout.VERTICAL
-            val h=minOf(102,available-10)
-            val density=resources.displayMetrics.density
-            addView(ImageView(context).apply {
-                setImageResource(R.drawable.dusk_coast)
-                scaleType=ImageView.ScaleType.FIT_CENTER
-                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                tag="language-print"
-            }, LinearLayout.LayoutParams((h*1.25f*density).toInt(),(h*density).toInt()).apply {
-                gravity=Gravity.CENTER_HORIZONTAL
-                bottomMargin=(10*density).toInt()
-            })
-        } else null
-        return dialog.presentSheet(titles[selected],list,maxHeight=.70f,intro=intro,
+        val glow = if (required && config.screenHeightDp >= 480) LanguageGlow(context) else null
+        return dialog.presentSheet(titles[selected],list,maxHeight=.70f,headerBackdrop=glow,
             headerAction=if (required) View(context).apply { visibility=View.GONE } else null)
     }
     private val confirmNames=listOf("继续","Continue","続ける","계속")

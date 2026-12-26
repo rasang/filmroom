@@ -44,6 +44,50 @@ class SavedPresetListPerformanceHostTest {
         println("RECIPE_PROFILE $label ms=$millis")
         return millis
     }
+    @Test(timeout=30000) fun cancellingSecondSaveRestartsPendingReadWithoutFlashingStaleRows() {
+        val app = RuntimeEnvironment.getApplication()
+        dev.filmroom.i18n.L10n.choose(app, "zh")
+        File(app.filesDir, "saved-presets.json").delete()
+        File(app.filesDir, "saved-presets.json.bak").delete()
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.setTheme(R.style.AppTheme)
+            val state = EditorUiState(photo = PhotoSource(File(activity.cacheDir, "test.png"), "fixture",
+                "image/png", 96, 64, 1), parameters = EditorState())
+            val dialogs = SavedPresetDialogs(activity, { state }, { _, _, _ -> error("No apply") }, { it.show() })
+            dialogs.open()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            val decor = dialog.window!!.decorView
+            val list = all(decor).filterIsInstance<ListView>().single()
+            await { list.adapter?.count == 0 }
+            assertTrue(all(decor).any { it is dev.filmroom.ui.DuskEmptyState && it.isShown })
+            val reading = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            dialogs.timingObserver = { stage, _, _ ->
+                if (stage == "store read and names") {
+                    reading.countDown()
+                    check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                }
+            }
+            try {
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+                all(decor).filterIsInstance<android.widget.EditText>().single().setText("New")
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                await { reading.count == 0L }
+                assertNull(list.adapter)
+                assertFalse(all(decor).any { it is dev.filmroom.ui.DuskEmptyState })
+                assertTrue(decor.findViewWithTag<View>("recipe-list-empty").isShown)
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            } finally {
+                release.countDown()
+            }
+            await { list.adapter?.count == 1 && list.childCount == 1 }
+            assertTrue(all(list).any { it is android.widget.TextView && it.text.toString() == "New" })
+            assertFalse(list.canScrollVertically(1))
+            dialog.cancel()
+        }
+    }
     @Test(timeout=60000) fun coldMaximumListReadsAndParsesOffMainAndCancelledLoadsCannotReopen() {
         val app=RuntimeEnvironment.getApplication()
         dev.filmroom.i18n.L10n.choose(app,"zh")

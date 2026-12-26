@@ -28,8 +28,11 @@ internal class SavedPresetStore(private val file: File) {
     enum class Problem { INVALID_NAME, DUPLICATE_NAME, FULL, UNREADABLE, INCOMPATIBLE, WRITE_FAILED, MISSING }
     class Failure(val problem: Problem) : Exception(problem.name)
 
+    // A layout hint only. Never read the file on the UI thread or use this for data decisions.
+    val lastKnownCount: Int? get() = lastCount?.takeIf { it.first == file }?.second
+
     fun list(): List<Preset> = RecipeLog.trace(RecipeAction.LIST) { log -> synchronized(lock) {
-        log.at(RecipeStep.STORE_READ); read().also { log.end(Outcome.SUCCESS, count = it.size) }
+        log.at(RecipeStep.STORE_READ); read().also { lastCount = file to it.size; log.end(Outcome.SUCCESS, count = it.size) }
     } }
     fun save(name: String, parameters: EditorState, correlation: Long = RecipeCorrelation.next()): Preset = RecipeLog.trace(RecipeAction.SAVE, correlation) { log -> synchronized(lock) {
         log.at(RecipeStep.VALIDATE)
@@ -133,6 +136,7 @@ internal class SavedPresetStore(private val file: File) {
             atomic.finishWrite(output)
             output = null
             if (!atomic.readFully().contentEquals(bytes)) throw Failure(Problem.WRITE_FAILED)
+            lastCount = file to presets.size
         } catch (_: Exception) {
             output?.let { atomic.failWrite(it) }
             throw Failure(Problem.WRITE_FAILED)
@@ -141,6 +145,7 @@ internal class SavedPresetStore(private val file: File) {
 
     companion object {
         private val lock = Any()
+        @Volatile private var lastCount: Pair<File, Int>? = null
         const val MAX_NAME_LENGTH = 60
         private const val MAX_PRESETS = 200
         private const val MAX_BYTES = 2 * 1024 * 1024

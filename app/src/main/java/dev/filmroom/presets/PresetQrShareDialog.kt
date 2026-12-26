@@ -7,7 +7,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
-import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.sheetSurface
 import android.widget.FrameLayout
 import android.widget.ProgressBar
@@ -43,6 +42,8 @@ internal class PresetQrShareDialog(
     private var shareJob: Job? = null
     private var bitmap: Bitmap? = null
     private var sharing = false
+    private var hosted = false
+    private var preview: ImageView? = null
     var presetId: String? = null
         private set
     val isShowing: Boolean get() = dialog?.isShowing == true
@@ -53,33 +54,40 @@ internal class PresetQrShareDialog(
     private fun active(target: AlertDialog) = dialog === target && target.isShowing &&
         !activity.isFinishing && !activity.isDestroyed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
 
-    fun show(item: SavedPresetStore.Preset) {
+    fun show(item: SavedPresetStore.Preset, host: RecipeSheet? = null, summary: RecipeSummary? = null) {
         if (dialog != null) return
         presetId = item.id
         val qr = ImageView(activity).apply {
             tag = "recipe-share-qr"
-            contentDescription = text(R.string.preset_qr_image_description)
+            contentDescription = text(R.string.preset_qr_image_description) + ". " + text(R.string.preset_qr_share_scope)
             adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.WHITE)
             visibility = View.GONE
         }
         val status = TextView(activity).apply {
             tag = "recipe-share-status"
+            visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setTextColor(FilmroomPalette.muted)
             textSize = 13f
             setPadding(0, dp(12), 0, dp(12))
         }
-        val lead = RecipeLead(activity).apply {
-            bind(item.name, null)
+        val lead = RecipeLead(activity, sharing = true).apply {
+            bind(item.name, summary)
             title.setTextIsSelectable(true)
         }
         val spinner = ProgressBar(activity).apply { contentDescription = text(R.string.preset_qr_working) }
         val frame = FrameLayout(activity).apply {
             tag = "recipe-share-frame"
-            setPadding(dp(9), dp(9), dp(9), dp(9))
+            minimumHeight = minOf(dp(200), (resources.displayMetrics.widthPixels * .55f).toInt())
             addView(spinner, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
-            addView(qr, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            addView(FrameLayout(activity).apply {
+                tag = "recipe-share-square"
+                background = sheetSurface(context, Color.WHITE, 10)
+                setPadding(dp(5), dp(5), dp(5), dp(5))
+                visibility = View.GONE
+                addView(qr, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         }
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -90,27 +98,20 @@ internal class PresetQrShareDialog(
         }
         // Keep the quiet zone and align to whole pixels per module, even after a resize.
         fun sizeQr(image: Bitmap) {
-            val available = frame.width.takeIf { it > 0 }?.minus(dp(18))
-                ?: (activity.resources.displayMetrics.widthPixels - dp(58))
-            val width = qrWidth(image.width, available)
+            val bodyWidth = frame.width.takeIf { it > 0 }
+                ?: (activity.resources.displayMetrics.widthPixels - dp(40))
+            val desired = minOf(dp(215), ((bodyWidth + dp(40)) * .56f).toInt())
+            val minForDensity = image.width / PresetQrImage.PIXELS_PER_MODULE * 3
+            val width = qrWidth(image.width, minOf(bodyWidth - dp(10), maxOf(desired, minForDensity)))
             if (qr.maxWidth != width) qr.maxWidth = width
         }
         frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> bitmap?.let(::sizeQr) }
-        val target = AlertDialog.Builder(activity)
-            .setNegativeButton(text(R.string.saved_preset_cancel), null)
-            .setPositiveButton(text(R.string.preset_qr_share_image), null).create()
+        val target = host ?: RecipeSheet(activity)
+        hosted = host != null
+        preview = qr
         dialog = target
-        target.setOnDismissListener {
-            if (dialog === target) {
-                renderJob?.cancel(); shareJob?.cancel()
-                qr.setImageDrawable(null)
-                // The background PNG writer may still hold its own reference until it finishes.
-                // Do not recycle a bitmap while that writer is using it.
-                bitmap = null; dialog = null; presetId = null; sharing = false
-                onDismiss()
-            }
-        }
-        target.presentSheet(text(R.string.preset_qr_title), body)
+        if (host == null) target.setOnDismissListener { release() }
+        target.page(R.string.preset_qr_title, body, R.string.preset_qr_share_image, canGoBack = hosted)
         target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
         target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val image = bitmap ?: return@setOnClickListener
@@ -142,7 +143,7 @@ internal class PresetQrShareDialog(
                     // Success means chooser opened, not that another app received the image.
                     log.end(Outcome.SUCCESS)
                 } catch (cancelled: CancellationException) { log.failed(cancelled); throw cancelled }
-                catch (error: Exception) { log.failed(error); if (active(target)) status.text = text(R.string.preset_qr_share_failed) }
+                catch (error: Exception) { log.failed(error); if (active(target)) { status.text = text(R.string.preset_qr_share_failed); status.visibility = View.VISIBLE } }
                 catch (error: OutOfMemoryError) { log.failed(error); throw error }
                 finally { if (dialog === target) { sharing = false; target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = bitmap != null } }
             }
@@ -163,26 +164,47 @@ internal class PresetQrShareDialog(
                 }
                 if (!active(target)) { log.end(Outcome.CANCELLED, RecipeReason.INACTIVE); return@launch }
                 lead.bind(item.name, summary)
-                frame.background = sheetSurface(activity, 0xfffafafa.toInt(), 6)
                 sizeQr(image)
                 qr.setImageBitmap(image)
                 bitmap = image
                 owned = null // The displayed/shareable bitmap now owns this allocation.
                 (qr.drawable as? BitmapDrawable)?.paint?.isFilterBitmap = false
                 qr.visibility = View.VISIBLE
-                status.text = text(R.string.preset_qr_share_scope)
+                (qr.parent as View).visibility = View.VISIBLE
                 target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
                 log.end(Outcome.SUCCESS)
             } catch (cancelled: CancellationException) { log.failed(cancelled); throw cancelled }
-            catch (error: Exception) { log.failed(error); if (active(target)) status.text = text(when {
+            catch (error: Exception) { log.failed(error); if (active(target)) {
+                frame.visibility = View.GONE
+                status.visibility = View.VISIBLE
+                status.text = text(when {
                 error is PresetQrCodec.Failure && error.problem == PresetQrCodec.Problem.TOO_LARGE -> R.string.preset_qr_too_large
                 error is SavedPresetStore.Failure && error.problem == SavedPresetStore.Problem.INCOMPATIBLE -> R.string.preset_qr_incompatible
                 else -> R.string.preset_qr_share_failed
-            }) }
+                })
+            } }
             catch (error: OutOfMemoryError) { log.failed(error); throw error }
             finally { spinner.visibility = View.GONE; owned?.recycle() }
         }
     }
 
-    fun close() { dialog?.dismiss() }
+    // A hosted page must relinquish its jobs and footer before the list takes them back.
+    private fun release() {
+        if (dialog == null) return
+        dialog = null
+        renderJob?.cancel(); renderJob = null
+        shareJob?.cancel(); shareJob = null
+        preview?.setImageDrawable(null)
+        preview = null
+        // A worker writing the share poster may still hold the same bitmap.
+        bitmap = null
+        presetId = null
+        sharing = false
+        onDismiss()
+    }
+
+    fun close() {
+        if (!hosted) dialog?.dismiss()
+        release()
+    }
 }

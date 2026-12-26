@@ -11,4 +11,6 @@
     <string name="recipe_read_help">空き容量を確認するか、アプリを更新してください。</string>
     <string name="recipe_delete">レシピを削除</string>
     <string name="recipe_qr_invalid_short">レシピのQRコードが見つかりません</string>
+    <string name="recipe_back">レシピ一覧に戻る</string>
+    <string name="recipe_confirm_delete">「%1$s」を削除しますか？</string>
 </resources>

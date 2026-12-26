@@ -15,13 +15,16 @@ internal open class GuideHost<T : Any>(
     private var layer: GuideOverlay? = null
     private var anchor: View? = null
 
-    fun hide(animated: Boolean = false) {
+    protected fun takeLayer(): GuideOverlay? {
         val previous = layer
         layer = null
         anchor = null
-        if (previous != null) {
-            if (animated) previous.retire() else host.removeView(previous)
-        }
+        return previous
+    }
+
+    fun hide(animated: Boolean = false) {
+        val previous = takeLayer() ?: return
+        if (animated) previous.retire() else host.removeView(previous)
     }
 
     fun skip(): Boolean {

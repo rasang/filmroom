@@ -53,20 +53,32 @@ class RecipeShareDialogHostTest {
                 assertEquals(dev.filmroom.ui.FilmroomPalette.onAccent, share.currentTextColor)
                 assertNotNull(dialog.window!!.decorView.findViewWithTag<View>("film-sheet"))
                 assertEquals(android.view.Gravity.BOTTOM, dialog.window!!.attributes.gravity and android.view.Gravity.VERTICAL_GRAVITY_MASK)
-                assertTrue(dialog.window!!.decorView.findViewWithTag<android.widget.TextView>("recipe-summary").text.contains("·"))
-                val cancel=dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
-                assertEquals("取消",cancel.text.toString())
+                val root = dialog.window!!.decorView
+                val meta = root.findViewWithTag<android.widget.TextView>("recipe-summary")
+                val summary = RecipeSummary.read(activity, parameters)
+                assertEquals(summary.film + "\n" + summary.paper, meta.text.toString())
+                assertEquals(name,root.findViewWithTag<android.widget.TextView>("recipe-title").text.toString())
+                assertFalse(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isShown)
                 assertNull(share.compoundDrawablesRelative[0])
                 assertEquals("分享二维码", share.text.toString())
                 val status = all(dialog.window!!.decorView).filterIsInstance<android.widget.TextView>()
                     .single { it.tag == "recipe-share-status" }
-                assertEquals("请使用 Filmroom 配方页的扫码功能扫描。", status.text.toString())
+                assertFalse(status.isShown)
                 shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
                 val qr=all(dialog.window!!.decorView).filterIsInstance<ImageView>().single{it.tag=="recipe-share-qr"}
                 assertTrue(qr.width>0 && qr.height>0);assertEquals(qr.width,qr.height)
-                assertTrue(kotlin.math.abs(share.width - cancel.width)<=1)
                 val frame = qr.parent as View
-                assertTrue(frame.width > qr.width)
+                val lead = meta.parent.parent as RecipeLead
+                val cover = lead.findViewWithTag<ImageView>("recipe-stock-art")
+                val group = meta.parent as View
+                assertTrue(kotlin.math.abs(cover.left - (lead.width - group.right)) <= 1)
+                assertTrue(cover.right < group.left)
+                assertTrue(lead.bottom <= (frame.parent as View).top)
+                assertTrue(share.width >= root.width - 42)
+                assertEquals(frame.width, frame.height)
+                assertEquals(qr.width + 10, frame.width)
+                assertTrue(frame.width < root.width - 40)
+                assertEquals(0, qr.width % (((qr.drawable as android.graphics.drawable.BitmapDrawable).bitmap.width) / PresetQrImage.PIXELS_PER_MODULE))
                 // View.draw sets the bounds of the current state drawable on its first frame.
                 val decor=dialog.window!!.decorView
                 val screen=Bitmap.createBitmap(decor.width,decor.height,Bitmap.Config.ARGB_8888)

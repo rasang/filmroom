@@ -271,6 +271,7 @@ class FilmGuideHostTest {
             await { vm.filmGuide.step == FilmGuide.Step.DETAILS }
             root.layoutEditor()
             val picker = root.required("film-stock-expanded") as FilmPickerOverlay
+            val departing = root.required("film-guide-details")
             root.tap(picker.firstVisibleRow().first(), hold = true)
             await { root.findViewWithTag<View>("film-story-overlay") != null }
             assertNull(root.findViewWithTag<View>("film-guide-browse"))
@@ -278,6 +279,7 @@ class FilmGuideHostTest {
             await { root.findViewWithTag<View>("film-story-overlay") == null }
             assertNull(vm.filmGuide.step)
             assertTrue(picker.isShown)
+            assertNull(departing.parent)
             assertNull(root.findViewWithTag<View>("film-guide-details"))
         }
     }
@@ -303,6 +305,10 @@ class FilmGuideHostTest {
             assertEquals(.95f, card.scaleX, .01f)
             assertEquals(card.scaleX, card.scaleY, .001f)
             assertTrue(row.drop(1).all { it.scaleX == 1f && it.scaleY == 1f })
+            // The finger is still down, even in the last 80 ms before a long click.
+            advance(ViewConfiguration.getLongPressTimeout() / 2L - 20)
+            root.viewTreeObserver.dispatchOnPreDraw()
+            assertEquals(.95f, card.scaleX, .001f)
             root.touch(start, MotionEvent.ACTION_CANCEL, r.exactCenterX(), r.exactCenterY())
             advance(50)
             root.viewTreeObserver.dispatchOnPreDraw()

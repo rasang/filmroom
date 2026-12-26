@@ -4,7 +4,6 @@ import android.content.res.ColorStateList
 import android.graphics.drawable.ColorDrawable
 import android.view.Gravity
 import dev.filmroom.ui.FilmroomPalette
-import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.sheetSurface
 import dev.filmroom.ui.Haptic
 import dev.filmroom.ui.StillLifeView
@@ -21,6 +20,7 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import androidx.activity.ComponentActivity
+import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.filmroom.EditorUiState
@@ -42,8 +42,7 @@ internal class SavedPresetDialogs(
     private val scanRecipe: () -> Unit = {},
 ) {
     private val store = SavedPresetStore(activity)
-    private var dialog: AlertDialog? = null
-    private var confirmation: AlertDialog? = null
+    private var dialog: RecipeSheet? = null
     private var mode: String? = null
     private var source: String? = null
     private var baseline: EditorState? = null
@@ -51,10 +50,7 @@ internal class SavedPresetDialogs(
     private var selection: String? = null
     private var working = false
     private var listJob: Job? = null
-    private var actionMenu: AlertDialog? = null
     private var shareDialog: PresetQrShareDialog? = null
-    private var returnToList = false
-    private var nextDialog: (() -> Unit)? = null
     internal var timingObserver: ((String, Long, Boolean) -> Unit)? = null
     private inline fun <T> measured(stage: String, block: () -> T): T {
         val start = System.nanoTime()
@@ -70,13 +66,8 @@ internal class SavedPresetDialogs(
         !activity.isFinishing && !activity.isDestroyed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     private fun canOpen(): Boolean = dialog == null && state().let { it.editable && !it.compositionEditing }
 
-    fun save(draft: String = "", returnToRecipes: Boolean = false) {
-        if (!canOpen()) return
-        val current = state()
-        source = current.photo!!.cacheKey
-        baseline = current.parameters
+    private fun save(target: RecipeSheet, draft: String, finished: (Boolean) -> Unit) {
         mode = "save"
-        returnToList = returnToRecipes
         val input = EditText(activity).apply {
             recipeField()
             tag = "saved-preset-name"
@@ -89,18 +80,14 @@ internal class SavedPresetDialogs(
         }
         nameField = input
         val scope = TextView(activity).apply {
-            text = text(R.string.saved_preset_scope)
+            text = text(R.string.recipe_save_brief) + "\n" + text(R.string.saved_preset_scope)
             textSize = 13f
             setTextColor(FilmroomPalette.muted)
             visibility = View.GONE
         }
-        val hint = LinearLayout(activity).apply {
+        val row = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(TextView(activity).apply {
-                text = text(R.string.recipe_save_brief)
-                textSize = 13f
-                setTextColor(FilmroomPalette.muted)
-            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(input, LinearLayout.LayoutParams(0, -2, 1f))
             addView(ImageButton(activity).apply {
                 setImageResource(R.drawable.ic_info)
                 imageTintList = ColorStateList.valueOf(FilmroomPalette.muted)
@@ -115,16 +102,18 @@ internal class SavedPresetDialogs(
         }
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            addView(input, LinearLayout.LayoutParams(-1, -2))
-            addView(hint, LinearLayout.LayoutParams(-1, -2))
+            addView(row, LinearLayout.LayoutParams(-1, -2))
             addView(scope, LinearLayout.LayoutParams(-1, -2))
         }
-        val target = AlertDialog.Builder(activity)
-            .setNegativeButton(text(R.string.saved_preset_cancel), null)
-            .setPositiveButton(text(R.string.saved_preset_save), null).create()
-        track(target)
-        target.presentSheet(text(R.string.saved_preset_save), body)
-        target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        target.page(R.string.saved_preset_save_current, body, R.string.saved_preset_save,
+            R.string.saved_preset_cancel, canGoBack = true)
+        val commit = target.getButton(AlertDialog.BUTTON_POSITIVE)
+        target.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { if (!working) finished(false) }
+        input.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+        input.setOnEditorActionListener { _, action, _ ->
+            action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE && commit.performClick()
+        }
+        commit.setOnClickListener {
             if (working || !active(target)) return@setOnClickListener
             val name = try { SavedPresetStore.cleanName(input.text.toString()) }
             catch (error: SavedPresetStore.Failure) { RecipeLog(RecipeAction.SAVE).failed(error); input.error = problem(error); return@setOnClickListener }
@@ -134,33 +123,37 @@ internal class SavedPresetDialogs(
             target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
             target.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
             target.setCancelable(false); target.setCanceledOnTouchOutside(false)
+            input.isEnabled = false
             activity.lifecycleScope.launch {
+                var saved = false
                 try {
                     withContext(Dispatchers.IO) { store.save(name, parameters) }
                     if (active(target)) {
                         target.window?.decorView?.takeIf(View::hasWindowFocus)?.haptic(Haptic.CONFIRM)
                         Toast.makeText(activity, text(R.string.saved_preset_saved), Toast.LENGTH_SHORT).show()
-                        target.dismiss()
+                        saved = true
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { if (active(target)) input.error = problem(error) }
                 finally { if (dialog === target) {
                     working = false
+                    input.isEnabled = true
                     target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
                     target.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
                     target.setCancelable(true); target.setCanceledOnTouchOutside(true)
+                    if (saved) finished(true)
                 } }
             }
         }
     }
 
-    fun open(selectedId: String? = null, sharedId: String? = null) = measured("dialog create") {
-        if (!canOpen()) return@measured
+    fun open(selectedId: String? = null, sharedId: String? = null, host: RecipeSheet? = null,
+             saveDraft: String? = null) = measured("dialog create") {
+        if (!canOpen()) { host?.dismiss(); return@measured }
         val current = state()
         source = current.photo!!.cacheKey
         baseline = current.parameters
         mode = "import"
-        returnToList = false
         selection = selectedId
         val status = TextView(activity).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -216,11 +209,13 @@ internal class SavedPresetDialogs(
         }
         val viewport = object : FrameLayout(activity) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cap = dp(296)
+                val loading = list.adapter == null && emptyStatus.parent === placeholder
+                val rows = if (loading) (store.lastKnownCount ?: 1).coerceIn(1, 5) else 5
+                val cap = rows * recipeRowHeight() + (rows - 1) * list.dividerHeight
                 val available = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) cap
                     else minOf(MeasureSpec.getSize(heightMeasureSpec), cap)
-                // Keep a stable reading viewport for long lists, but don't leave a large void below one row.
-                val mode = if (list.count in 1..3) MeasureSpec.AT_MOST else MeasureSpec.EXACTLY
+                // Reserve complete rows while reading. Empty, short or expanded lists fit their content.
+                val mode = if (loading) MeasureSpec.EXACTLY else MeasureSpec.AT_MOST
                 super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available, mode))
             }
         }.apply {
@@ -234,129 +229,119 @@ internal class SavedPresetDialogs(
             addView(viewport, LinearLayout.LayoutParams(-1, -2, 1f))
             setPadding(0, 0, 0, dp(if (resources.configuration.screenHeightDp <= 380) 4 else 12))
         }
-        val target = AlertDialog.Builder(activity)
-            .setNeutralButton(text(R.string.saved_preset_save_current), null)
-            .setPositiveButton(text(R.string.saved_preset_apply), null).create()
+        val target = host ?: RecipeSheet(activity)
         track(target)
-        target.presentSheet(text(R.string.saved_preset_import), body, headerAction = actions)
-        close.setOnClickListener { it.haptic(); target.cancel() }
-        target.getButton(AlertDialog.BUTTON_NEUTRAL).apply {
-            val plus = activity.getDrawable(R.drawable.ic_recipe_plus)?.mutate()
-            plus?.setBounds(0, 0, dp(17), dp(17))
-            compoundDrawablePadding = dp(3)
-            setCompoundDrawablesRelative(plus, null, null, null)
-            // Choose the label before the sheet measures its equal-height buttons. A late
-            // replacement leaves the footer as tall as the initial two-line label.
-            if (resources.configuration.screenHeightDp <= 380) {
-                val sheetWidth = target.window?.attributes?.width?.takeIf { it > 0 }
-                    ?: dp(resources.configuration.screenWidthDp)
-                val available = (sheetWidth - dp(50)) / 2 - compoundPaddingLeft - compoundPaddingRight
-                if (paint.measureText(text.toString()) > available) {
-                    contentDescription = text
-                    text = L10n.text(R.string.saved_preset_save)
+        close.setOnClickListener { if (!working) { it.haptic(); target.cancel() } }
+        fun styleSave() {
+            target.getButton(AlertDialog.BUTTON_NEUTRAL).apply {
+                val plus = activity.getDrawable(R.drawable.ic_recipe_plus)?.mutate()
+                plus?.setBounds(0, 0, dp(17), dp(17))
+                compoundDrawablePadding = dp(3)
+                setCompoundDrawablesRelative(plus, null, null, null)
+                // Choose the label before the sheet measures its equal-height buttons. A late
+                // replacement leaves the footer as tall as the initial two-line label.
+                if (resources.configuration.screenHeightDp <= 380) {
+                    val sheetWidth = target.window?.attributes?.width?.takeIf { it > 0 }
+                        ?: dp(resources.configuration.screenWidthDp)
+                    val available = (sheetWidth - dp(50)) / 2 - compoundPaddingLeft - compoundPaddingRight
+                    if (paint.measureText(text.toString()) > available) {
+                        contentDescription = text
+                        text = L10n.text(R.string.saved_preset_save)
+                    }
                 }
             }
         }
         var summaries = emptyMap<String, RecipeSummary?>()
-        fun lead(item: SavedPresetStore.Preset) = RecipeLead(activity).apply { bind(item.name, summaries[item.id]) }
-        fun updateBackdrop() {
-            target.window?.decorView?.alpha = if (shareDialog != null || confirmation != null || actionMenu != null) 0f else 1f
-        }
+        var expanded: String? = null
+        var pendingDelete: String? = null
+        var keyboardActions = false
         var items = emptyList<SavedPresetStore.Preset>()
         var restoreShare = sharedId
         fun selected() = items.firstOrNull { it.id == selection }
         fun buttons() {
-            // Scanning and saving do not need the list read to finish.
+            if (mode != "import") return
             qrMenu.isEnabled = !working
-            target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !working && selected() != null
+            target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !working && pendingDelete == null && selected() != null
             target.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = !working
-        }
-        fun share(item: SavedPresetStore.Preset) {
-            if (working || !active(target) || confirmation != null || shareDialog != null) return
-            actionMenu?.dismiss()
-            shareDialog = PresetQrShareDialog(activity, showReadable) {
-                shareDialog = null; updateBackdrop()
-            }.also { it.show(item) }
-            updateBackdrop()
         }
         var retryingRead = false
         lateinit var reload: () -> Unit
-        fun delete(item: SavedPresetStore.Preset) {
-            if (working || !active(target) || confirmation != null || shareDialog != null) return
-            val details = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(lead(item), LinearLayout.LayoutParams(-1, -2))
-                addView(TextView(activity).apply {
-                    text = text(R.string.saved_preset_delete_question, item.name)
-                    setTextColor(FilmroomPalette.ink); textSize = 15f
-                    setPadding(0, 0, 0, dp(14))
+        lateinit var displayList: (Boolean) -> Unit
+        fun canAct() = !working && mode == "import" && active(target)
+        fun share(item: SavedPresetStore.Preset) {
+            if (!canAct()) return
+            mode = "share"
+            expanded = null
+            pendingDelete = null
+            val presenter = PresetQrShareDialog(activity, showReadable) {}
+            shareDialog = presenter
+            presenter.show(item, target, summaries[item.id])
+        }
+        fun expand(id: String?, confirm: Boolean = false, keyboard: Boolean = keyboardActions): Boolean {
+            if (!canAct()) return false
+            val restoreFocus = keyboardActions && id == null
+            keyboardActions = keyboard && id != null
+            list.setItemsCanFocus(keyboardActions)
+            list.descendantFocusability = if (keyboardActions) ViewGroup.FOCUS_AFTER_DESCENDANTS
+                else ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            if (restoreFocus) list.requestFocus()
+            expanded = id
+            pendingDelete = id.takeIf { confirm }
+            (list.adapter as? BaseAdapter)?.notifyDataSetChanged()
+            buttons()
+            if (id != null) {
+                list.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        list.viewTreeObserver.removeOnPreDrawListener(this)
+                        if (!canAct() || expanded != id) return true
+                        val position = items.indexOfFirst { it.id == id }
+                        if (position < 0) return true
+                        val row = list.getChildAt(position - list.firstVisiblePosition)
+                        if (row == null) list.setSelection(position)
+                        else {
+                            if (row.bottom > list.height) list.scrollListBy(row.bottom - list.height)
+                            if (keyboardActions) {
+                                val first = if (confirm) row.findViewWithTag<Button>("recipe-delete-cancel")
+                                    else row.findViewById<Button>(R.id.recipe_action_share)
+                                first?.requestFocusFromTouch()
+                            }
+                        }
+                        return true
+                    }
                 })
             }
-            val confirm = AlertDialog.Builder(activity)
-                .setNegativeButton(text(R.string.saved_preset_cancel), null)
-                .setPositiveButton(text(R.string.saved_preset_delete), null).create()
-            confirmation = confirm
-            confirm.setOnDismissListener { if (confirmation === confirm) confirmation = null; updateBackdrop() }
-            confirm.presentSheet(item.name, details)
-            confirm.window?.setDimAmount(0f)
-            updateBackdrop()
-            confirm.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (!active(target) || confirmation !== confirm || !confirm.isShowing || working) return@setOnClickListener
-                working = true; buttons(); confirm.dismiss()
-                close.isEnabled = false
-                target.setCancelable(false); target.setCanceledOnTouchOutside(false)
-                activity.lifecycleScope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { store.delete(item.id) }
-                        if (active(target)) { if (selection == item.id) selection = null; reload() }
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: Exception) { if (active(target)) {
-                        working = false; status.visibility = View.VISIBLE; status.text = problem(error); buttons()
-                        close.isEnabled = true
-                        target.setCancelable(true); target.setCanceledOnTouchOutside(true)
-                    } }
-                }
-            }
-        }
-        fun showActions(item: SavedPresetStore.Preset): Boolean {
-            if (working || !active(target) || confirmation != null || shareDialog != null || actionMenu != null) return false
-            val popup = AlertDialog.Builder(activity)
-                .setNegativeButton(text(R.string.saved_preset_cancel), null).create()
-            fun action(id: Int, title: Int, icon: Int, perform: () -> Unit) = Button(activity).apply {
-                this.id = id
-                text = text(title); textSize = 15f; isAllCaps = false
-                setTextColor(FilmroomPalette.ink); background = null
-                minHeight = dp(62)
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                setPadding(0, dp(10), 0, dp(10))
-                compoundDrawablePadding = dp(12)
-                setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, R.drawable.ic_recipe_next, 0)
-                compoundDrawableTintList = ColorStateList.valueOf(FilmroomPalette.muted)
-                setOnClickListener {
-                    if (actionMenu !== popup || !popup.isShowing || working || !active(target)) return@setOnClickListener
-                    it.haptic()
-                    actionMenu = null
-                    popup.dismiss()
-                    perform()
-                }
-            }
-            val options = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(lead(item), LinearLayout.LayoutParams(-1, -2))
-                addView(action(R.id.recipe_action_share, R.string.preset_qr_share, R.drawable.ic_recipe_scan) { share(item) }, LinearLayout.LayoutParams(-1, -2))
-                addView(View(activity).apply { setBackgroundColor(0x10ffffff) }, LinearLayout.LayoutParams(-1, 1))
-                addView(action(R.id.recipe_action_delete, R.string.recipe_delete, R.drawable.ic_recipe_trash) { delete(item) }, LinearLayout.LayoutParams(-1, -2))
-                setPadding(0, 0, 0, dp(12))
-            }
-            popup.setOnDismissListener { if (actionMenu === popup) actionMenu = null; updateBackdrop() }
-            actionMenu = popup
-            popup.presentSheet(item.name, options)
-            popup.window?.setDimAmount(0f)
-            updateBackdrop()
             return true
         }
+        fun delete(item: SavedPresetStore.Preset) {
+            if (!canAct() || pendingDelete != item.id) return
+            working = true; buttons()
+            close.isEnabled = false
+            target.setCancelable(false); target.setCanceledOnTouchOutside(false)
+            activity.lifecycleScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { store.delete(item.id) }
+                    if (active(target)) {
+                        if (selection == item.id) selection = null
+                        expanded = null
+                        pendingDelete = null
+                        if (keyboardActions) {
+                            keyboardActions = false
+                            list.setItemsCanFocus(false)
+                            list.requestFocus()
+                        }
+                        reload()
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { if (active(target)) {
+                    working = false; status.visibility = View.VISIBLE; status.text = problem(error); buttons()
+                    close.isEnabled = true
+                    target.setCancelable(true); target.setCanceledOnTouchOutside(true)
+                } }
+            }
+        }
+        fun showActions(item: SavedPresetStore.Preset) = expand(if (expanded == item.id) null else item.id)
         qrMenu.setOnClickListener {
-            if (working || !active(target) || shareDialog != null || confirmation != null) return@setOnClickListener
+            if (!canAct()) return@setOnClickListener
             it.haptic()
             target.dismiss()
             scanRecipe()
@@ -373,9 +358,25 @@ internal class SavedPresetDialogs(
                             catch (_: SavedPresetStore.Failure) { null }
                         }
                     } }
-                    if (!active(target)) return@launch
+                    if (!active(target) || mode != "import") return@launch
                     measured("list bind") {
                         retryingRead = false
+                        if (list.adapter == null && emptyStatus.parent === placeholder &&
+                            android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                            // On cold start, expand from the visible edge even if the read finishes mid-rise.
+                            (body.parent as? View)?.let { sheet ->
+                                val before = sheet.height
+                                sheet.doOnNextLayout {
+                                    val growth = sheet.height - before
+                                    if (before > 0 && growth > 0 && canAct() && body.parent === sheet) {
+                                        sheet.animate().cancel()
+                                        sheet.translationY += growth
+                                        sheet.animate().translationY(0f).setDuration(220)
+                                            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                                    }
+                                }
+                            }
+                        }
                         items = loaded.first
                         if (items.none { it.id == selection }) selection = null
                         summaries = loaded.second
@@ -391,6 +392,13 @@ internal class SavedPresetDialogs(
                                     more.setOnClickListener { it.haptic(); showActions(item) }
                                     more.isFocusable = false
                                     setChecked(selection == item.id)
+                                    this.actions(
+                                        expanded == item.id, pendingDelete == item.id, item.name, keyboardActions,
+                                        onShare = { if (expanded == item.id && pendingDelete == null) share(item) },
+                                        onDelete = { if (expanded == item.id) expand(item.id, confirm = true) },
+                                        onCancel = { if (pendingDelete == item.id) expand(item.id) },
+                                        onConfirm = { delete(item) }
+                                    )
                                     accessibilityDelegate = object : View.AccessibilityDelegate() {
                                         override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                                             super.onInitializeAccessibilityNodeInfo(host, info)
@@ -401,7 +409,7 @@ internal class SavedPresetDialogs(
                                         }
                                         override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean = when (action) {
                                             R.id.recipe_action_share -> { share(item); true }
-                                            R.id.recipe_action_delete -> { delete(item); true }
+                                            R.id.recipe_action_delete -> expand(item.id, confirm = true)
                                             else -> super.performAccessibilityAction(host, action, args)
                                         }
                                     }
@@ -456,7 +464,7 @@ internal class SavedPresetDialogs(
                         isFillViewport = true; addView(errorBody)
                     }, FrameLayout.LayoutParams(-1, -1))
                 } }
-                finally { if (dialog === target) {
+                finally { if (dialog === target && mode == "import" && listJob === coroutineContext[Job]) {
                     working = false; buttons()
                     close.isEnabled = true
                     target.setCancelable(true); target.setCanceledOnTouchOutside(true)
@@ -468,7 +476,7 @@ internal class SavedPresetDialogs(
                 val id = items.getOrNull(position)?.id
                 if (id != null && id != selection) list.haptic()
                 selection = id
-                buttons()
+                if (expanded != null) expand(null) else buttons()
             }
         }
         list.setOnItemLongClickListener { _, _, position, _ -> items.getOrNull(position)?.let(::showActions) ?: false }
@@ -476,47 +484,89 @@ internal class SavedPresetDialogs(
             if (event.action == KeyEvent.ACTION_UP && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_F10 && event.isShiftPressed)) {
                 val index = list.selectedItemPosition.takeIf { it >= 0 } ?: list.checkedItemPosition
                 val anchor = list.getChildAt(index - list.firstVisiblePosition)
-                items.getOrNull(index)?.let { if (anchor != null) showActions(it) else false } ?: false
+                items.getOrNull(index)?.let { if (anchor != null) expand(it.id, keyboard = true) else false } ?: false
             } else false
         }
-        target.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-            if (working || !active(target)) return@setOnClickListener
-            if (!unchanged()) {
-                if (items.isEmpty()) showMessage(text(R.string.saved_preset_stale))
-                else { status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale) }
-                return@setOnClickListener
-            }
-            nextDialog = { save(returnToRecipes = true) }
-            target.dismiss()
+        fun finishSave(saved: Boolean) {
+            nameField?.finishRecipeTyping()
+            nameField = null
+            displayList(saved || list.adapter == null)
         }
-        target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (working || !active(target)) return@setOnClickListener
-            val item = selected() ?: return@setOnClickListener
-            if (!unchanged()) { RecipeLog(RecipeAction.APPLY, correlation = RecipeCorrelation.forApply(item.id)).end(Outcome.FAILED, RecipeReason.STALE); status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale); return@setOnClickListener }
-            working = true; buttons()
-            listJob = activity.lifecycleScope.launch {
-                val log = RecipeLog(RecipeAction.APPLY, correlation = RecipeCorrelation.forApply(item.id))
-                try {
-                    log.at(RecipeStep.PARAMETERS)
-                    val parameters = withContext(Dispatchers.IO) { measured("apply parse and stocks") { item.parameters().also(::validateStocks) } }
-                    if (!active(target)) { log.end(Outcome.CANCELLED, RecipeReason.INACTIVE); return@launch }
-                    log.at(RecipeStep.COMMIT)
-                    if (unchanged() && apply(checkNotNull(source), checkNotNull(baseline), parameters)) {
-                        target.window?.decorView?.takeIf(View::hasWindowFocus)?.haptic(Haptic.CONFIRM)
-                        log.end(Outcome.SUCCESS)
-                        target.dismiss()
-                    }
-                    else { log.end(Outcome.FAILED, RecipeReason.STALE); status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale) }
-                } catch (cancelled: CancellationException) { log.failed(cancelled); throw cancelled }
-                catch (error: Exception) { log.failed(error); if (active(target)) { status.visibility = View.VISIBLE; status.text = problem(error) } }
-                finally { if (dialog === target) { working = false; buttons() } }
+        fun beginSave(draft: String) {
+            listJob?.cancel()
+            listJob = null
+            expanded = null
+            pendingDelete = null
+            save(target, draft, ::finishSave)
+        }
+        target.navigateUp = {
+            when {
+                working -> true
+                mode == "share" -> {
+                    shareDialog?.close()
+                    shareDialog = null
+                    displayList(false)
+                    true
+                }
+                mode == "save" -> { finishSave(false); true }
+                pendingDelete != null -> expand(expanded)
+                expanded != null -> expand(null)
+                else -> false
             }
         }
-        buttons()
-        // Defer cold I/O until the next UI frame rather than running it in the opening call.
-        // Do not depend on onDraw: an obscured/paused window may never draw.
-        list.postOnAnimation { if (active(target)) reload() }
-
+        displayList = { refresh ->
+            mode = "import"
+            if (refresh) {
+                // Never reattach stale rows or the old empty state after a write. A null adapter
+                // also tells a subsequent save/cancel that the pending read still needs to run.
+                list.adapter = null
+                items = emptyList()
+                summaries = emptyMap()
+                showMessage(text(R.string.saved_preset_loading))
+            }
+            target.page(R.string.saved_preset_import, body, R.string.saved_preset_apply,
+                neutral = R.string.saved_preset_save_current, actions = actions)
+            styleSave()
+            keyboardActions = false
+            list.setItemsCanFocus(false)
+            if (list.adapter != null) (list.adapter as BaseAdapter).notifyDataSetChanged()
+            target.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if (!canAct()) return@setOnClickListener
+                if (!unchanged()) {
+                    if (items.isEmpty()) showMessage(text(R.string.saved_preset_stale))
+                    else { status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale) }
+                    return@setOnClickListener
+                }
+                beginSave("")
+            }
+            target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!canAct() || pendingDelete != null) return@setOnClickListener
+                val item = selected() ?: return@setOnClickListener
+                if (!unchanged()) { RecipeLog(RecipeAction.APPLY, correlation = RecipeCorrelation.forApply(item.id)).end(Outcome.FAILED, RecipeReason.STALE); status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale); return@setOnClickListener }
+                working = true; buttons()
+                listJob = activity.lifecycleScope.launch {
+                    val log = RecipeLog(RecipeAction.APPLY, correlation = RecipeCorrelation.forApply(item.id))
+                    try {
+                        log.at(RecipeStep.PARAMETERS)
+                        val parameters = withContext(Dispatchers.IO) { measured("apply parse and stocks") { item.parameters().also(::validateStocks) } }
+                        if (!active(target)) { log.end(Outcome.CANCELLED, RecipeReason.INACTIVE); return@launch }
+                        log.at(RecipeStep.COMMIT)
+                        if (unchanged() && apply(checkNotNull(source), checkNotNull(baseline), parameters)) {
+                            target.window?.decorView?.takeIf(View::hasWindowFocus)?.haptic(Haptic.CONFIRM)
+                            log.end(Outcome.SUCCESS)
+                            target.dismiss()
+                        }
+                        else { log.end(Outcome.FAILED, RecipeReason.STALE); status.visibility = View.VISIBLE; status.text = text(R.string.saved_preset_stale) }
+                    } catch (cancelled: CancellationException) { log.failed(cancelled); throw cancelled }
+                    catch (error: Exception) { log.failed(error); if (active(target)) { status.visibility = View.VISIBLE; status.text = problem(error) } }
+                    finally { if (dialog === target) { working = false; buttons() } }
+                }
+            }
+            buttons()
+            // Do not block the opening call on cold I/O.
+            if (refresh) list.postOnAnimation { if (canAct()) reload() }
+        }
+        if (saveDraft != null) beginSave(saveDraft) else displayList(true)
     }
 
     private fun unchanged() = state().let { it.editable && !it.compositionEditing && it.photo?.cacheKey == source && it.parameters == baseline }
@@ -525,39 +575,43 @@ internal class SavedPresetDialogs(
         if (!dev.filmroom.model.StockSelectionValidation.isSupported(parameters, rows))
             throw SavedPresetStore.Failure(SavedPresetStore.Problem.INCOMPATIBLE)
     }
-    private fun track(target: AlertDialog) {
+    private fun track(target: RecipeSheet) {
         dialog = target
         working = false
-        target.setOnDismissListener {
-            if (dialog === target) {
-                val next = nextDialog
-                nextDialog = null
-                val backToList = returnToList && unchanged() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !activity.isFinishing && !activity.isDestroyed
-                returnToList = false
-                listJob?.cancel(); listJob = null
-                actionMenu?.dismiss(); actionMenu = null
-                shareDialog?.close(); shareDialog = null
-                confirmation?.dismiss(); confirmation = null; dialog = null; mode = null; nameField = null; working = false
-                if (!activity.isFinishing && !activity.isDestroyed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    if (next != null) next() else if (backToList) open()
-                }
-            }
-        }
+        target.setOnDismissListener { if (dialog === target) clear() }
     }
+
+    private fun clear() {
+        dialog?.navigateUp = null
+        dialog = null
+        listJob?.cancel()
+        listJob = null
+        shareDialog?.close()
+        shareDialog = null
+        mode = null
+        nameField = null
+        working = false
+    }
+
     fun capture(): Bundle? {
         if (dialog?.isShowing != true || working) return null
         return Bundle().apply {
             putString("mode", mode); putString("source", source); putString("baseline", baseline?.let { SavedPresetStore.snapshot(it) })
             putString("name", nameField?.text?.toString()); putString("selection", selection)
-            putBoolean("returnToList", returnToList); putString("shareId", shareDialog?.presetId)
+            putString("shareId", shareDialog?.presetId)
         }
     }
     fun restore(saved: Bundle) {
         val expected = runCatching { EditorState.fromJson(saved.getString("baseline") ?: return) }.getOrNull() ?: return
         if (state().photo?.cacheKey != saved.getString("source") || state().parameters != expected) return
-        when (saved.getString("mode")) { "save" -> save(saved.getString("name").orEmpty(), saved.getBoolean("returnToList")); "import" -> open(saved.getString("selection"), saved.getString("shareId")) }
+        open(saved.getString("selection"), saved.getString("shareId"),
+            saveDraft = if (saved.getString("mode") == "save") saved.getString("name").orEmpty() else null)
     }
-    fun close() { nextDialog = null; returnToList = false; listJob?.cancel(); actionMenu?.dismiss(); shareDialog?.close(); shareDialog = null; confirmation?.dismiss(); confirmation = null; dialog?.dismiss(); dialog = null }
+    fun close() {
+        val target = dialog
+        clear()
+        target?.dismiss()
+    }
     private fun problem(error: Exception) = text(when ((error as? SavedPresetStore.Failure)?.problem) {
         SavedPresetStore.Problem.INVALID_NAME -> R.string.saved_preset_invalid_name
         SavedPresetStore.Problem.DUPLICATE_NAME -> R.string.saved_preset_duplicate_name

@@ -19,12 +19,14 @@ internal class SheetChoices(context: Context, choices: List<String>) :
         fun dp(i: Int) = (i*density+.5f).toInt()
         return (convertView as? CheckedTextView ?: CheckedTextView(context).apply {
             layoutParams = AbsListView.LayoutParams(-1,-2)
-            minHeight=dp(54);gravity=Gravity.CENTER_VERTICAL
+            gravity=Gravity.CENTER_VERTICAL
             setPadding(dp(2),dp(10),dp(6),dp(10));textSize=16f
             checkMarkDrawable=StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_checked),context.getDrawable(R.drawable.ic_check)!!.mutate().apply { setTint(FilmroomPalette.accent) })
                 addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
             }
+            // Installing a check mark resets TextView's line minimum to the mark height.
+            minimumHeight=dp(52)
             setTextColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(FilmroomPalette.accent,FilmroomPalette.ink)))
         }).apply { text=getItem(position) }

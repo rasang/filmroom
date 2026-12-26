@@ -11,4 +11,6 @@
     <string name="recipe_read_help">Check your storage or update the app.</string>
     <string name="recipe_delete">Delete recipe</string>
     <string name="recipe_qr_invalid_short">No recipe QR code found</string>
+    <string name="recipe_back">Back to recipes</string>
+    <string name="recipe_confirm_delete">Delete “%1$s”?</string>
 </resources>

@@ -63,6 +63,7 @@ internal class GuideOverlay(
     private var pressFrom = 0f
     private var releaseFrom = 0f
     private var retiring = false
+    private var freezeSpotlight = false
     private var waitingForResult = false
     private val ease = DecelerateInterpolator()
     private val resume = Runnable {
@@ -120,9 +121,9 @@ internal class GuideOverlay(
         else animate().alpha(value).setDuration(duration).setInterpolator(ease).start()
     }
 
-    /** Release input immediately. Only the drawing survives for the short exit transition. */
-    fun retire() {
-        if (retiring) return
+    /** Release input immediately. A returning view transfers the exit fade to the destination. */
+    fun retire(handoff: Boolean = false): View? {
+        if (retiring) return null
         retiring = true
         tag = null
         skip.tag = null
@@ -130,14 +131,24 @@ internal class GuideOverlay(
         removeCallbacks(hold)
         removeCallbacks(resume)
         animate().cancel()
-        if (gesture == GuideGesture.SWIPE_HORIZONTAL) resetPreview() else releasePreview()
-        val container = parent as? ViewGroup ?: return
+        freezeSpotlight = handoff && gesture == GuideGesture.LONG_PRESS
+        if (freezeSpotlight && focus.isEmpty) {
+            getLocationInWindow(origin)
+            updateFocus()
+        }
+        if (freezeSpotlight || gesture == GuideGesture.SWIPE_HORIZONTAL) resetPreview() else releasePreview()
+        val container = parent as? ViewGroup ?: return null
         if (!isShown || !ValueAnimator.areAnimatorsEnabled() || alpha <= .01f) {
             container.removeView(this)
-            return
+            return null
+        }
+        if (freezeSpotlight) {
+            invalidate()
+            return this
         }
         animate().alpha(0f).setDuration(180L).setInterpolator(ease)
             .withEndAction { if (parent === container) container.removeView(this) }.start()
+        return null
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean =
@@ -145,7 +156,7 @@ internal class GuideOverlay(
 
     // Apply transforms before the editor is drawn, so both the cutout and hit test see this frame.
     private val beforeDraw = ViewTreeObserver.OnPreDrawListener {
-        if (!forwarding && !waitingForResult && isShown && windowVisibility == VISIBLE) {
+        if (!freezeSpotlight && !forwarding && !waitingForResult && isShown && windowVisibility == VISIBLE) {
             val now = SystemClock.uptimeMillis()
             val held = pressedTarget
             val elapsed = now - started
@@ -160,8 +171,8 @@ internal class GuideOverlay(
                     previewTarget = target
                 }
                 amount = if (held == null) motion.progress else {
-                    val press = pressFrom + (1f - pressFrom) * part(now - began, 100)
-                    press * part(holdTime - (now - began), 80)
+                    // Keep the press until the real gesture ends. A cancelled hold still releases below.
+                    pressFrom + (1f - pressFrom) * part(now - began, 100)
                 }
                 preview?.render(target, amount)
             }
@@ -198,13 +209,18 @@ internal class GuideOverlay(
         return visible.intersect(0, 0, width, height)
     }
 
-    override fun onDraw(canvas: Canvas) {
-        if (alpha == 0f && (forwarding || waitingForResult)) return
-        getLocationInWindow(origin)
+    private fun updateFocus() {
         focus.setEmpty()
         for (target in targets) if (bounds(target)) {
             focus.union(visible.left.toFloat(), visible.top.toFloat(), visible.right.toFloat(), visible.bottom.toFloat())
         }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (alpha == 0f && (forwarding || waitingForResult)) return
+        getLocationInWindow(origin)
+        // The incoming front hides its source. Keep the last hole even for a one-item row.
+        if (!freezeSpotlight) updateFocus()
         val center = targets[targets.size / 2]
         if (gesture == GuideGesture.SWIPE_HORIZONTAL && !focus.isEmpty) {
             // A card can be partly off screen. Center the hand on the full card, not its clipped part.
@@ -219,7 +235,7 @@ internal class GuideOverlay(
         val lift = if (gesture == GuideGesture.SWIPE_UP) swipeHost?.translationY ?: 0f else 0f
         art.draw(canvas, safe, focus, example, alt, gesture, label, index, count, motion, lift,
             if (holding) start else null, ((now - began) / holdTime.toFloat()).coerceIn(0f, 1f),
-            if (pressedTarget != null || waitingForResult) 1f - part(now - began, 100) else 1f)
+            if (freezeSpotlight) 0f else if (pressedTarget != null || waitingForResult) 1f - part(now - began, 100) else 1f)
         if (!retiring && (motion.animated || holding) && isShown && windowVisibility == VISIBLE) postInvalidateOnAnimation()
     }
 

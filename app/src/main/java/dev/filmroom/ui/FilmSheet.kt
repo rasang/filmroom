@@ -15,6 +15,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
+import androidx.core.view.doOnPreDraw
 import dev.filmroom.R
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -40,7 +41,8 @@ private class SheetColumn(ctx: Context, private val fraction: Float, private val
 /** Keep the framework buttons and callbacks. Only the chrome and scrolling are shared. */
 internal fun AlertDialog.presentSheet(
     title: CharSequence?, content: View, maxHeight: Float = .93f,
-    headerAction: View? = null, fixedHeight: Boolean = false, intro: View? = null
+    headerAction: View? = null, fixedHeight: Boolean = false, headerBackdrop: android.graphics.drawable.Drawable? = null,
+    leadingAction: View? = null, riseFromBottom: Boolean = false
 ): AlertDialog {
     val dialog = this
     val c = context
@@ -50,6 +52,8 @@ internal fun AlertDialog.presentSheet(
     win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
     win.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
     win.setDimAmount(.60f)
+    // The system dialog animation and a bottom-sheet translation must not both run.
+    if (first && riseFromBottom) win.setWindowAnimations(0)
     if (first) show()
     win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
     win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
@@ -69,9 +73,26 @@ internal fun AlertDialog.presentSheet(
         addView(View(c).apply { background = sheetSurface(c, Color.rgb(81,81,81), 3) },
             FrameLayout.LayoutParams(dp(32), dp(4), Gravity.CENTER))
     }
-    root.addView(grip, LinearLayout.LayoutParams(full,dp(22)))
+    val header = if (headerBackdrop == null) root else {
+        root.clipToPadding = false
+        LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "film-sheet-header"
+            background = headerBackdrop
+            setPadding(dp(20), 0, dp(20), 0)
+            root.addView(this, LinearLayout.LayoutParams(full,wrap).apply {
+                leftMargin = -dp(20); rightMargin = -dp(20)
+            })
+        }
+    }
+    header.addView(grip, LinearLayout.LayoutParams(full,dp(22)))
     if (title != null) {
         val bar = LinearLayout(c).apply { gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48) }
+        if (headerBackdrop != null) bar.setPadding(0, dp(14), 0, 0)
+        if (leadingAction != null) {
+            leadingAction.detachSheetView()
+            bar.addView(leadingAction, LinearLayout.LayoutParams(dp(48),dp(48)).apply { marginStart = -dp(12) })
+        }
         bar.addView(TextView(c).apply {
             text = title; textSize = 19f; setTextColor(FilmroomPalette.ink)
             typeface = Typeface.create(Typeface.DEFAULT, 650, false)
@@ -87,9 +108,8 @@ internal fun AlertDialog.presentSheet(
         }
         end.detachSheetView()
         bar.addView(end, LinearLayout.LayoutParams(if (end is LinearLayout) wrap else dp(48),dp(48)))
-        root.addView(bar,LinearLayout.LayoutParams(full, wrap).apply { bottomMargin=dp(8);marginEnd=-dp(8) })
+        header.addView(bar,LinearLayout.LayoutParams(full, wrap).apply { bottomMargin=dp(8);marginEnd=-dp(8) })
     }
-    if (intro != null) root.addView(intro, LinearLayout.LayoutParams(full,wrap))
     content.detachSheetView()
     val scrolls = content is ScrollView || content is AbsListView || content.tag == "no-sheet-scroll"
     val body = if (scrolls) content else ScrollView(c).apply {
@@ -150,8 +170,15 @@ internal fun AlertDialog.presentSheet(
         true
     }
     if (first && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-        root.translationY = dp(42).toFloat()
-        root.animate().translationY(0f).setDuration(220).setInterpolator(DecelerateInterpolator()).start()
+        if (riseFromBottom) {
+            root.doOnPreDraw {
+                root.translationY = root.height.toFloat()
+                root.animate().translationY(0f).setDuration(300).setInterpolator(DecelerateInterpolator(1.5f)).start()
+            }
+        } else {
+            root.translationY = dp(42).toFloat()
+            root.animate().translationY(0f).setDuration(220).setInterpolator(DecelerateInterpolator()).start()
+        }
     }
     return this
 }

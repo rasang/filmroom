@@ -14,11 +14,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowAlertDialog
 
 /** The actual import chooser label changes; document-picker contract stays unchanged. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35],application=Application::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk=[35],application=Application::class,qualifiers="w360dp-h800dp-port-mdpi")
 class ImportDescriptionHostTest {
     @Test fun fourLocalesShowPhotoRawDescriptionAndKeepDocumentPickerMimeContract() {
         val app=RuntimeEnvironment.getApplication()
@@ -46,6 +48,28 @@ class ImportDescriptionHostTest {
                 assertEquals(label,file.text.toString().substringBefore('\n'))
                 assertEquals(L10n.text(R.string.text_543b8fb9aa67),album.text)
                 assertSame(file.parent,info.parent)
+                val sheet = root.findViewWithTag<android.view.View>("film-sheet")
+                val width = 360
+                sheet.measure(android.view.View.MeasureSpec.makeMeasureSpec(width,android.view.View.MeasureSpec.EXACTLY),android.view.View.MeasureSpec.makeMeasureSpec(800,android.view.View.MeasureSpec.AT_MOST))
+                sheet.layout(0,0,width,sheet.measuredHeight)
+                val first = album.parent as android.view.View
+                val second = file.parent as android.view.View
+                assertTrue(first.bottom < second.top)
+                assertNotNull(first.background)
+                assertNotNull(second.background)
+                for (choice in listOf(album,file)) {
+                    assertNotNull(choice.compoundDrawables[0])
+                    assertTrue(choice.compoundPaddingLeft >= choice.paddingLeft + 23 + 14)
+                    assertTrue(choice.height >= 68)
+                }
+                assertFalse(dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).isShown)
+                assertTrue(album.isClickable && file.isClickable && info.isClickable)
+                val frame = android.graphics.Bitmap.createBitmap(width,sheet.height,android.graphics.Bitmap.Config.ARGB_8888)
+                sheet.draw(android.graphics.Canvas(frame))
+                val artifact = java.io.File("build/ui-host-renders/import/$tag.png")
+                artifact.parentFile?.mkdirs()
+                artifact.outputStream().use { frame.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it) }
+                frame.recycle()
                 assertEquals(android.view.View.GONE,details.visibility)
                 info.performClick()
                 assertEquals(android.view.View.VISIBLE,details.visibility)

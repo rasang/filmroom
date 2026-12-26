@@ -5,6 +5,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -102,12 +103,16 @@ class SavedPresetsUiHostTest {
         val rows=list(dialog);await{rows.childCount>index}
         assertTrue(rows.onItemLongClickListener!!.onItemLongClick(rows,rows.getChildAt(index),index,index.toLong()))
         val menu=latest()
-        assertNotSame(dialog, menu)
+        assertSame(dialog, menu)
         assertTrue(menu.isShowing)
+        await { menu.findViewById<Button>(R.id.recipe_action_share)?.isShown == true }
         assertNotNull(menu.findViewById<Button>(R.id.recipe_action_share))
         assertNotNull(menu.findViewById<Button>(R.id.recipe_action_delete))
         render(menu, "recipe-long-press-menu")
+        assertTrue(menu.findViewById<Button>(id).height >= 48)
         assertTrue(menu.findViewById<Button>(id)!!.performClick())
+        if (id == R.id.recipe_action_delete)
+            await { menu.window!!.decorView.findViewWithTag<View>("recipe-delete-confirm")?.isShown == true }
     }
     private fun render(dialog:AlertDialog,name:String) {
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
@@ -127,7 +132,9 @@ class SavedPresetsUiHostTest {
             assertTrue(store.list().isEmpty());assertEquals(parameters,flow.value.parameters);assertTrue(flow.value.compare)
             openSave(activity);val saved=latest();input(saved).setText("  夕阳  ")
             saved.getButton(AlertDialog.BUTTON_POSITIVE).performClick();saved.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            await{!saved.isShowing};assertEquals(1,store.list().size);assertEquals("夕阳",store.list().single().name)
+            await{saved.isShowing && all(saved.window!!.decorView).any { it is ListView && it.count == 1 }}
+            assertSame(first,saved)
+            assertEquals(1,store.list().size);assertEquals("夕阳",store.list().single().name)
             assertEquals(parameters,store.list().single().parameters());assertFalse(flow.value.canUndo);assertTrue(flow.value.compare)
             openSave(activity);val duplicate=latest();input(duplicate).setText("夕阳")
             duplicate.getButton(AlertDialog.BUTTON_POSITIVE).performClick();await{input(duplicate).error!=null};assertTrue(duplicate.isShowing)
@@ -150,13 +157,18 @@ class SavedPresetsUiHostTest {
             await{button(activity,"recipeButton").visibility==View.VISIBLE}
             button(activity,"recipeButton").performClick();val deleting=latest();choose(deleting)
             action(deleting,R.id.recipe_action_delete);val confirmation=latest()
-            assertNotSame(deleting,confirmation);confirmation.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
-            assertFalse(confirmation.isShowing)
+            assertSame(deleting,confirmation)
+            val root = confirmation.window!!.decorView
+            val staleConfirm = root.findViewWithTag<Button>("recipe-delete-confirm")
+            assertFalse(confirmation.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled)
+            root.findViewWithTag<Button>("recipe-delete-cancel").performClick()
+            await { root.findViewWithTag<Button>("recipe-delete-confirm") == null }
             assertEquals(1,store.list().size);assertTrue(deleting.isShowing)
-            confirmation.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            staleConfirm.performClick()
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32));assertEquals(1,store.list().size)
-            action(deleting,R.id.recipe_action_delete);latest().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            root.findViewById<Button>(R.id.recipe_action_delete).performClick()
+            await { root.findViewWithTag<Button>("recipe-delete-confirm")?.isShown == true }
+            root.findViewWithTag<Button>("recipe-delete-confirm").performClick()
             await{list(deleting).adapter?.count==0};assertEquals(after,flow.value.parameters)
             val emptyViews = all(deleting.window!!.decorView)
             assertTrue(emptyViews.filterIsInstance<dev.filmroom.ui.DuskEmptyState>().single().isShown)
@@ -275,7 +287,12 @@ class SavedPresetsUiHostTest {
                         val field=input(dialog);val visible=android.graphics.Rect()
                         assertTrue(field.getGlobalVisibleRect(visible));assertTrue("Name input must be visible without scrolling",visible.height()>=field.height)
                     }
-                    for(which in if(mode=="recipeButton") listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEUTRAL) else listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE)) {
+                    val footer = when (mode) {
+                        "recipeButton" -> listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEUTRAL)
+                        "shareRecipe" -> listOf(AlertDialog.BUTTON_POSITIVE)
+                        else -> listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE)
+                    }
+                    for(which in footer) {
                         val action=dialog.getButton(which);val rect=android.graphics.Rect()
                         assertTrue(action.getGlobalVisibleRect(rect));assertTrue("Dialog action is clipped",rect.height()>=action.height)
                     }
@@ -369,7 +386,8 @@ class SavedPresetsUiHostTest {
             assertTrue(SavedPresetStore(activity).list().isEmpty())
             resumed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
             resumed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            await{SavedPresetStore(activity).list().size==1 && latest()!==resumed && latest().isShowing}
+            await{SavedPresetStore(activity).list().size==1 && latest()===resumed && resumed.isShowing &&
+                all(resumed.window!!.decorView).any{it.tag=="saved-preset-list"}}
             assertTrue(all(latest().window!!.decorView).any{it.tag=="saved-preset-list"})
             assertEquals("Imported",SavedPresetStore(activity).list().single().name)
             assertEquals(.8f,SavedPresetStore(activity).list().single().parameters().brightness)
@@ -402,6 +420,40 @@ class SavedPresetsUiHostTest {
             assertTrue(SavedPresetStore(activity).list().isEmpty());assertEquals(original,flow.value.parameters)
         }
     }
+    @Test(timeout=30000) fun keyboardMenuOpensRowActionsAndDeleteDefaultsToCancel() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity=host.get()
+            setup(activity,EditorState())
+            val store=SavedPresetStore(activity)
+            store.save("Gold",EditorState())
+            button(activity,"recipeButton").performClick()
+            val sheet=latest()
+            choose(sheet)
+            val rows=list(sheet)
+            await { rows.childCount > 0 }
+            assertNull(sheet.findViewById<Button>(R.id.recipe_action_share))
+            rows.requestFocusFromTouch()
+            rows.setSelection(0)
+            assertTrue(rows.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MENU)))
+            await { sheet.findViewById<Button>(R.id.recipe_action_share)?.isFocused == true }
+            val remove=sheet.findViewById<Button>(R.id.recipe_action_delete)
+            assertTrue(remove.isFocusable)
+            assertTrue(remove.requestFocus())
+            remove.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_ENTER))
+            remove.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_ENTER))
+            val root=sheet.window!!.decorView
+            await { root.findViewWithTag<Button>("recipe-delete-cancel")?.isFocused == true }
+            sheet.onBackPressed()
+            await { sheet.findViewById<Button>(R.id.recipe_action_share)?.isFocused == true }
+            sheet.onBackPressed()
+            await { sheet.findViewById<Button>(R.id.recipe_action_share) == null }
+            assertSame(sheet,latest())
+            assertEquals(1,store.list().size)
+            assertEquals(0,rows.checkedItemPosition)
+            sheet.cancel()
+        }
+    }
+
     @Test(timeout=60000) fun longPressSharesInModalAndOnlyShareImageOpensChooser() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             val activity=host.get();val parameters=EditorState(brightness=.7f);val(_,flow)=setup(activity,parameters)
@@ -417,17 +469,20 @@ class SavedPresetsUiHostTest {
             val more=row.findViewWithTag<ImageButton>("recipe-more")
             assertTrue(more.width>=48 && more.height>=48)
             assertTrue(more.performClick())
-            val actions=latest();assertNotSame(recipes,actions)
+            val actions=latest();assertSame(recipes,actions)
+            await { actions.findViewById<Button>(R.id.recipe_action_share)?.isShown == true }
             assertNotNull(actions.findViewById<Button>(R.id.recipe_action_share))
             assertNotNull(actions.findViewById<Button>(R.id.recipe_action_delete))
-            actions.cancel()
+            actions.onBackPressed()
+            await { recipes.findViewById<Button>(R.id.recipe_action_share) == null }
+            assertTrue(recipes.isShowing)
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
             assertEquals(0,rows.checkedItemPosition)
             assertEquals(parameters,flow.value.parameters)
-            val node=row.createAccessibilityNodeInfo()
+            val node=rows.getChildAt(0).createAccessibilityNodeInfo()
             assertTrue(node.actionList.any{it.id==R.id.recipe_action_share});assertTrue(node.actionList.any{it.id==R.id.recipe_action_delete})
             action(recipes,R.id.recipe_action_share)
-            val modal=latest();assertNotSame(recipes,modal);assertTrue(recipes.isShowing)
+            val modal=latest();assertSame(recipes,modal);assertTrue(recipes.isShowing)
             await{modal.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled}
             assertNull(shadowOf(activity).nextStartedActivity)
             val qr=all(modal.window!!.decorView).filterIsInstance<ImageView>().single{it.tag=="recipe-share-qr"}
@@ -445,7 +500,10 @@ class SavedPresetsUiHostTest {
             assertEquals(item.parameters(),PresetQrCodec.decode(PresetQrImage.read(activity,uri)).parameters)
             assertNull(shadowOf(activity).nextStartedActivity)
             assertEquals(parameters,flow.value.parameters);assertEquals(listOf(item),store.list())
-            modal.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();await{!modal.isShowing};assertTrue(recipes.isShowing)
+            modal.window!!.decorView.findViewWithTag<View>("recipe-back").performClick()
+            await{all(recipes.window!!.decorView).any{it is ListView}}
+            assertEquals(0,list(recipes).checkedItemPosition)
+            assertTrue(recipes.isShowing)
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
             scan.performClick()
             val intent=shadowOf(activity).nextStartedActivity
@@ -463,7 +521,8 @@ class SavedPresetsUiHostTest {
             await{latest()!==first && latest().isShowing && all(latest().window!!.decorView).any{it.tag=="recipe-share-qr"}}
             val modal=latest();await{modal.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled}
             assertNull(shadowOf(activity).nextStartedActivity);assertFalse(flow.value.canUndo)
-            modal.cancel();await{!modal.isShowing}
+            modal.onBackPressed()
+            await{modal.isShowing && all(modal.window!!.decorView).any{it is ListView}}
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
             val list=org.robolectric.shadows.ShadowDialog.getShownDialogs().filterIsInstance<AlertDialog>().single{it.isShowing && all(it.window!!.decorView).any{view->view is ListView}}
             choose(list)

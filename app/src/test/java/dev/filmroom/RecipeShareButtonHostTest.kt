@@ -4,10 +4,7 @@ import android.app.AlertDialog
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.drawable.InsetDrawable
 import android.os.Looper
-import android.view.View
-import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import dev.filmroom.i18n.L10n
@@ -36,24 +33,19 @@ class RecipeShareButtonHostTest {
             RuntimeEnvironment.setFontScale(if(width==280)1.3f else 1f)
             Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
                 val activity=host.get();activity.setTheme(R.style.AppTheme);L10n.choose(activity,language)
-                var target:AlertDialog?=null
-                val share=PresetQrShareDialog(activity,{ dialog ->
-                    dialog.show(); target=dialog
-                    for(id in listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE)) {
-                        dialog.getButton(id).apply { setSingleLine(false);maxLines=Int.MAX_VALUE;ellipsize=null;setHorizontallyScrolling(false)
-                            layoutParams=layoutParams.apply{height=ViewGroup.LayoutParams.WRAP_CONTENT} }
-                    }
-                },{})
+                val share=PresetQrShareDialog(activity,{it.show()},{})
                 share.show(SavedPresetStore.Preset("fixture","柔光电影",0,SavedPresetStore.snapshot(EditorState())))
                 repeat(15){idle();Thread.sleep(5)}
-                val dialog=target!!;val button=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                val dialog=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                val button=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 val bar=button.parent as LinearLayout
-                assertTrue(button.height>=48);assertTrue(bar.paddingBottom>=12)
-                assertTrue(button.background is InsetDrawable)
-                assertTrue("icon start inset", button.paddingStart >= 12)
-                assertTrue("label end inset", button.paddingEnd >= 12)
-                assertEquals(20,button.compoundDrawablesRelative[0].bounds.width())
-                assertTrue("bottom space",bar.height-button.bottom>=12)
+                assertTrue(button.height>=48)
+                assertTrue(button.paddingStart>=8 && button.paddingEnd>=8)
+                assertNull(button.compoundDrawablesRelative[0])
+                assertEquals(L10n.text(R.string.preset_qr_share_image), button.text.toString())
+                assertFalse(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isShown)
+                val sheet=dialog.window!!.decorView.findViewWithTag<LinearLayout>("film-sheet")
+                assertTrue("bottom space",sheet.paddingBottom>=12)
                 assertTrue(button.width<=bar.width-bar.paddingLeft-bar.paddingRight)
                 assertTrue(button.layout.lineCount>0)
                 assertEquals(0,button.layout.getEllipsisCount(button.layout.lineCount-1))

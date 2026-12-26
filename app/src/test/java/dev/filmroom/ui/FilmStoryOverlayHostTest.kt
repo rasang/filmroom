@@ -3,12 +3,16 @@ package dev.filmroom.ui
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import dev.filmroom.ui.guide.GuideGesture
+import dev.filmroom.ui.guide.GuideMarker
+import dev.filmroom.ui.guide.GuideOverlay
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,6 +21,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import java.io.File
 import java.time.Duration
 
@@ -24,6 +29,46 @@ import java.time.Duration
 @Config(sdk = [30], qualifiers = "w360dp-h800dp-port-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryOverlayHostTest {
+    @Test @Config(sdk = [35])
+    fun lastHighlightedTileDoesNotFlashTheBackgroundDuringTheFlip() {
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val a = active.get()
+            val host = FrameLayout(a)
+            val deck = FrameLayout(a).apply { setBackgroundColor(Color.rgb(192, 192, 192)) }
+            val tile = FilmStockCard(a, "kodak_portra_400")
+            deck.addView(tile, FrameLayout.LayoutParams(104, 152).apply { topMargin = 100 })
+            host.addView(deck)
+            a.setContentView(host)
+            val guide = GuideOverlay(deck, GuideGesture.LONG_PRESS, listOf(tile), "Hold", 1, 3,
+                null, null, GuideMarker(), null) {}
+            host.addView(guide)
+            val image = Bitmap.createBitmap(360, 800, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(image)
+            fun sample(ms: Long): Int {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+                host.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+                host.layout(0, 0, 360, 800)
+                host.viewTreeObserver.dispatchOnPreDraw()
+                host.draw(canvas)
+                return Color.red(image.getPixel(50, 750))
+            }
+            val before = sample(32)
+            val story = FilmStoryOverlay(tile, deck, deck, FilmStory.load(a.assets, "zh"), { false }) {}
+            story.continueFromPress(1f, checkNotNull(guide.retire(handoff = true)))
+            host.addView(story)
+            assertEquals(before, sample(0))
+            val peak = (1..32).maxOf { sample(16) }
+            val after = sample(320)
+            assertTrue(after > before)
+            assertTrue("Background peaked at $peak instead of $after", peak <= after + 2)
+            assertNull(guide.parent)
+            story.dismiss(false)
+        }
+    }
+
     @Test @Config(sdk = [35])
     fun descendersLeaveClearSpaceAboveTheSecondLine() {
         Robolectric.buildActivity(Activity::class.java).setup().use { active ->

@@ -18,6 +18,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val STORY_CARD_SCALE = .92f
+private const val STORY_DIM_ALPHA = 0x8c
 
 /** Browsing can reveal another tile, but only an explicit choice changes the selected stock. */
 internal class FilmStoryOverlay(
@@ -39,7 +40,7 @@ internal class FilmStoryOverlay(
     private val returnFocus = underneath.findFocus()
     private val fallback = FilmPickerFallback(context)
     private val blur = FilmPickerBackdrop(underneath, fallback, uniform = true)
-    private val dim = View(context).apply { setBackgroundColor(0x8c090907.toInt()) }
+    private val dim = View(context).apply { setBackgroundColor((STORY_DIM_ALPHA shl 24) or 0x090907) }
     private val front = object : ImageView(context) {
         override fun onDraw(canvas: Canvas) {
             if (drawable != null) return super.onDraw(canvas)
@@ -83,6 +84,7 @@ internal class FilmStoryOverlay(
     private var closing = false
     private var released = false
     private var progress = 0f
+    private var pressHandoff: PressHandoff? = null
     private var anim: ValueAnimator? = null
     private val slide = PathInterpolator(.26f, .06f, .26f, 1f)
     private var offset = 0f
@@ -220,7 +222,44 @@ internal class FilmStoryOverlay(
         return drawn
     }
 
+    /** Only the long-press lesson supplies this layer. Ordinary stories use the original flip. */
+    fun continueFromPress(scale: Float, guide: View) {
+        pressHandoff = PressHandoff(scale, guide)
+    }
+
+    private inner class PressHandoff(val scale: Float, val guide: View) {
+        private var shrink = 1f - scale
+
+        fun frame(p: Float, previous: Float) {
+            if (closing) {
+                // Back may reverse the opening before either layer has settled.
+                val remaining = if (previous > 0f) p / previous else 0f
+                shrink *= remaining
+                guide.alpha *= remaining
+            } else {
+                val remaining = (1f - p / .25f).coerceAtLeast(0f)
+                shrink = (1f - scale) * remaining * remaining
+                // Composite the two scrims on the same clock. Account for the part of the
+                // old scrim already occluded by the incoming, partially transparent dim.
+                guide.alpha = (1f - motion.fog) / (1f - motion.fog * STORY_DIM_ALPHA / 255f)
+            }
+            if (shrink != 0f) motion.matrix.preScale(1f - shrink, 1f - shrink,
+                bounds.exactCenterX(), bounds.exactCenterY())
+            if (guide.alpha <= 0f) finish()
+        }
+
+        fun finish() {
+            pressHandoff = null
+            guide.alpha = 0f
+            val host = guide.parent as? ViewGroup ?: return
+            if (!guide.isAttachedToWindow) return
+            if (released || host.isInLayout) host.post { if (guide.parent === host) host.removeView(guide) }
+            else host.removeView(guide)
+        }
+    }
+
     private fun frame(p: Float) {
+        val previous = progress
         progress = p
         if ((isApplying || landing != null) && landing?.isAttachedToWindow != true && !resolveLanding()) {
             detach()
@@ -239,6 +278,7 @@ internal class FilmStoryOverlay(
             // Hand the last pixels to the real button before removing the overlay.
             tile.visibility = if (motion.atTile) VISIBLE else INVISIBLE
         }
+        pressHandoff?.frame(p, previous)
         card.visibility = if (motion.back) VISIBLE else INVISIBLE
         front.visibility = if (motion.back || motion.atTile) INVISIBLE else VISIBLE
         card.sheen = motion.sheen
@@ -516,6 +556,8 @@ internal class FilmStoryOverlay(
 
     private fun detach() {
         if (released) return
+        // Remove the older sibling before ViewGroup starts detaching this one by index.
+        pressHandoff?.finish()
         (parent as? ViewGroup)?.removeView(this)
         release()
         finished()
@@ -551,6 +593,7 @@ internal class FilmStoryOverlay(
         if (released) return
         released = true
         anim?.cancel()
+        pressHandoff?.finish()
         finishPreview(animate = false)
         blur.clear()
         front.setImageDrawable(null)

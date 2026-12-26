@@ -8,7 +8,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
 import android.widget.TextView
-import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.FilmroomPalette
 import androidx.activity.ComponentActivity
 import androidx.core.widget.doAfterTextChanged
@@ -26,10 +25,10 @@ import kotlinx.coroutines.launch
 internal class RecipeImportDialog(
     private val activity: ComponentActivity,
     private val showReadable: (AlertDialog) -> Unit,
-    private val onSaved: () -> Unit,
+    private val onSaved: (RecipeSheet?) -> Unit,
 ) {
     private val model = ViewModelProvider(activity)[PresetQrViewModel::class.java]
-    private var dialog: AlertDialog? = null
+    private var dialog: RecipeSheet? = null
     private var input: EditText? = null
     private var restoredName: String? = null
     private var feedbackOnRead = false
@@ -80,10 +79,15 @@ internal class RecipeImportDialog(
         if (screen.phase != "working") feedbackOnRead = false
         if (screen.phase == "saved") {
             dialog?.window?.decorView?.takeIf { it.hasWindowFocus() }?.haptic(Haptic.CONFIRM)
-            dismissPreserving()
+            val host = dialog?.takeIf { it.isShowing }
+            input?.finishRecipeTyping()
+            dialog = null
+            input = null
             model.home()
             Toast.makeText(activity, text(R.string.saved_preset_saved), Toast.LENGTH_SHORT).show()
-            onSaved()
+            host?.setCancelable(true)
+            host?.setCanceledOnTouchOutside(true)
+            onSaved(host)
             return
         }
         if (screen.draft == null) {
@@ -119,9 +123,7 @@ internal class RecipeImportDialog(
                 addView(name, LinearLayout.LayoutParams(-1, -2))
                 setPadding(0, 0, 0, recipeDp(12))
             }
-            val target = AlertDialog.Builder(activity)
-                .setNegativeButton(text(R.string.saved_preset_cancel), null)
-                .setPositiveButton(text(R.string.saved_preset_save), null).create()
+            val target = RecipeSheet(activity)
             dialog = target
             target.setOnDismissListener {
                 if (dialog === target) {
@@ -130,7 +132,8 @@ internal class RecipeImportDialog(
                     model.home()
                 }
             }
-            target.presentSheet(text(R.string.preset_qr_save_new), body)
+            target.page(R.string.preset_qr_save_new, body, R.string.saved_preset_save, R.string.saved_preset_cancel)
+            target.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { if (model.state.value.phase != "working") target.cancel() }
             target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (model.state.value.phase == "confirm") model.save(name.text.toString())
             }

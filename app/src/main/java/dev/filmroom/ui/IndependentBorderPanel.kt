@@ -394,10 +394,7 @@ internal class IndependentBorderPanel(
         val now = editState()
         val before = now.parameters.activeIndependentBorder ?: return
         if (!now.editable || dialog?.isShowing == true) return
-        val content = column().apply {
-            tag = "border-style-picker"
-
-        }
+        val content = column().apply { tag = "border-style-picker" }
         val picker = AlertDialog.Builder(activity)
             .setTitle(R.string.border_panel_styles)
             .setNegativeButton(ImprintText.CANCEL.text(activity), null)
@@ -419,7 +416,40 @@ internal class IndependentBorderPanel(
         val preview = ImageView(activity).apply {
             tag = "border-trial"
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(FilmroomPalette.inset)
+            background = sheetSurface(activity, FilmroomPalette.inset, 8)
+            clipToOutline = true
+        }
+        val screenHeight = activity.resources.configuration.screenHeightDp
+        val gap = dp((screenHeight * .011f).toInt().coerceIn(4, 10))
+        val stripHeight = dp((screenHeight * .042f).toInt().coerceIn(22, 32))
+        // Measure inside the sheet, after its title, actions and window insets.
+        // Give the grid its full text height first. Only very short windows or
+        // large fonts should need to scroll past the minimum usable preview.
+        val viewport = object : ScrollView(activity) {
+            init {
+                isVerticalScrollBarEnabled = false
+                addView(content, LayoutParams(-1, -2))
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val width = MeasureSpec.getSize(widthMeasureSpec) + dp(40)
+                val preferred = if (medium) minOf(dp(216), width * 55 / 100, dp(screenHeight) * 28 / 100)
+                    else minOf(dp(174), width * 44 / 100, dp(screenHeight) * 22 / 100)
+                val minimum = dp(58)
+                val target = preferred.coerceAtLeast(minimum)
+                fun sizePreview(height: Int) {
+                    if (preview.layoutParams.height == height) return
+                    preview.layoutParams.height = height
+                    content.forceLayout()
+                }
+                sizePreview(target)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                val overflow = content.measuredHeight - measuredHeight
+                if (overflow > 0 && target > minimum) {
+                    sizePreview((target - overflow).coerceAtLeast(minimum))
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         var rendering: Job? = null
@@ -474,27 +504,27 @@ internal class IndependentBorderPanel(
             content.removeAllViews()
             content.addView(formats(medium, true) { medium = it; bind() }, -1, dp(48))
             val selection = selected()
-            content.addView(preview, -1, dp(142))
+            preview.contentDescription = IndependentBorderUi.title(activity, selection.style)
+            content.addView(preview, -1, dp(58))
             sample(selection)
-            content.addView(caption(string(R.string.ed_trial) + "    " + IndependentBorderUi.title(activity,selection.style)), -1, dp(36))
             for (styles in IndependentBorderTemplate.entries.filter { it.isMedium == medium }.chunked(2)) {
-                val line = row()
+                val line = row().apply { isBaselineAligned = false }
                 for (style in styles) {
                     val candidate = selection.copy(style = style, artworkVersion = style.currentArtworkVersion,
                         shortMark = selection.shortMark?.takeIf { style.hasShortMark })
-                    val tile = templateTile(candidate, style == selection.style) {
+                    val tile = templateTile(candidate, style == selection.style, stripHeight) {
                         trials[medium] = style
                         bind()
                     }
-                    line.addView(tile, LinearLayout.LayoutParams(0,-2,1f).apply {
-                        setMargins(dp(3),dp(4),dp(3),dp(4))
+                    line.addView(tile, LinearLayout.LayoutParams(0,-1,1f).apply {
+                        if (line.childCount != 0) marginStart = gap
                     })
                 }
-                content.addView(line, lp())
+                content.addView(line, lp().apply { topMargin = gap })
             }
         }
         bind()
-        attach(picker, "style", R.string.border_panel_styles, content, { scope.cancel() }) {
+        attach(picker, "style", R.string.border_panel_styles, viewport, { scope.cancel() }) {
             putBoolean("medium", medium)
             trials.forEach { (format, style) -> putString("trial-$format",style.assetKey) }
         }
@@ -660,7 +690,7 @@ internal class IndependentBorderPanel(
         val source = state().photo?.cacheKey
         dialogDraft = { Bundle().apply { putString("source", source); putString("kind", kind); capture() } }
         picker.setOnDismissListener { onDismiss(); if (dialog === picker) { dialog = null; dialogDraft = null } }
-        picker.presentSheet(string(title),content,.7f)
+        picker.presentSheet(string(title), content, if (kind == "style") .94f else .7f)
     }
 
     private fun ImageView.showThumbnail(selection: Template) {
@@ -682,25 +712,28 @@ internal class IndependentBorderPanel(
         setImageDrawable(android.graphics.drawable.LayerDrawable(arrayOf(base, strip)))
     }
 
-    private fun templateTile(selection:Template,isSelected:Boolean,onTap:()->Unit)=column().apply{
+    private fun templateTile(selection:Template,isSelected:Boolean,stripHeight:Int,onTap:()->Unit)=column().apply{
         val style = selection.style
         tag="border-template:${style.assetKey}"
         val desc=IndependentBorderUi.title(activity,style).substringAfter(" · ")
         contentDescription=desc
         isClickable=true;isFocusable=true;this.isSelected=isSelected
-        background=choiceBackground(isSelected)
-        setPadding(dp(6),dp(5),dp(6),dp(4))
+        background=choiceBackground(isSelected, if (isSelected) 0x11E8AB57 else Color.TRANSPARENT)
+        gravity=Gravity.CENTER
+        minimumHeight=dp(48)
+        setPadding(dp(4),dp(5),dp(4),dp(4))
         setOnClickListener{haptic();onTap()}
         addView(ImageView(activity).apply{
             tag="border-template-detail:${style.assetKey}"
             importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
             scaleType=ImageView.ScaleType.FIT_CENTER
             showThumbnail(selection)
-        },LinearLayout.LayoutParams(-1,dp(31)))
+        },LinearLayout.LayoutParams(-1,stripHeight))
         addView(TextView(activity).apply{
-            text=desc;textSize=11f;gravity=Gravity.CENTER;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END
+            text=desc;textSize=13f;gravity=Gravity.CENTER
+            importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
             setTextColor(if(isSelected)FilmroomPalette.accent else FilmroomPalette.ink)
-        },LinearLayout.LayoutParams(-1,dp(23)))
+        },lp().apply { topMargin=dp(4) })
     }
 
     private fun loadDetail(selection:Template):Bitmap?=runCatching {
@@ -758,9 +791,9 @@ internal class IndependentBorderPanel(
             return Rect(left,bottom-cropHeight,left+cropWidth,bottom)
         }
     }
-    private fun choiceBackground(selected:Boolean)=RippleDrawable(
+    private fun choiceBackground(selected:Boolean,fill:Int=Color.TRANSPARENT)=RippleDrawable(
         ColorStateList.valueOf(0x22FFFFFF),
-        background(Color.TRANSPARENT,if(selected)FilmroomPalette.accent else null),
+        background(fill,if(selected)FilmroomPalette.accent else null),
         background(Color.WHITE),
     )
     private fun background(color:Int,stroke:Int?=null)=GradientDrawable().apply{

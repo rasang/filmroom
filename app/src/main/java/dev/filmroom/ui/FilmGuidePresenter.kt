@@ -47,6 +47,12 @@ internal class FilmGuidePresenter(
         }
     }
 
+    fun storyOpening(story: FilmStoryOverlay, card: FilmStockCard) {
+        val scale = card.scaleX
+        // Retiring the lesson restores the live tile. Only the opening front keeps its pressed size.
+        takeLayer()?.retire(handoff = true)?.let { story.continueFromPress(scale, it) }
+    }
+
     fun storyReady(story: FilmStoryOverlay, stockId: String) {
         guide.storyId = stockId
         guide.complete(Step.DETAILS)

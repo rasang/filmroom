@@ -11,4 +11,6 @@
     <string name="recipe_read_help">请检查存储空间或更新应用。</string>
     <string name="recipe_delete">删除配方</string>
     <string name="recipe_qr_invalid_short">未识别到配方二维码</string>
+    <string name="recipe_back">返回配方列表</string>
+    <string name="recipe_confirm_delete">删除“%1$s”？</string>
 </resources>

@@ -212,7 +212,7 @@ class MainActivity:ComponentActivity() {
     private var builtCompositionEditing=false;private var builtCompositionAspect:Double?=null;private var boundCompositionEditing:Boolean?=null;private var boundCompare:Boolean?=null;private var builtParameters:EditorState?=null;private var builtRawSource:Boolean?=null;private var lastBitmap:android.graphics.Bitmap?=null
     private var shownPhoto: dev.filmroom.io.PhotoSource? = null
     private val shownSource get() = shownPhoto?.cacheKey
-    private val recipeImport: dev.filmroom.presets.RecipeImportDialog by lazy { dev.filmroom.presets.RecipeImportDialog(this,{it.showReadable()},{savedPresetDialogs.open()}) }
+    private val recipeImport: dev.filmroom.presets.RecipeImportDialog by lazy { dev.filmroom.presets.RecipeImportDialog(this,{it.showReadable()},{host -> savedPresetDialogs.open(host = host)}) }
     private val recipeScanner: androidx.activity.result.ActivityResultLauncher<Intent> =registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->recipeImport.accept(result.resultCode,result.data)}
     private val picker=registerForActivityResult(object:ActivityResultContracts.PickVisualMedia(){
         override fun createIntent(context:android.content.Context,input:PickVisualMediaRequest):Intent =
@@ -1820,7 +1820,7 @@ class MainActivity:ComponentActivity() {
                 if (!print && !isChangingConfigurations) filmGuide.dismiss()
             }
             if (!print && picker != null && model.filmGuide.step != null) {
-                filmGuide.hide(animated = true)
+                filmGuide.storyOpening(overlay, card)
                 overlay.onOpened = { if (filmStory === overlay) filmGuide.storyReady(overlay, card.stockId) }
                 overlay.onPageChanged = filmGuide::pageChanged
             }
@@ -2189,21 +2189,36 @@ class MainActivity:ComponentActivity() {
     }
     private fun importDialog(){
         if(!model.state.value.startupReady||model.state.value.busy!=null)return
-        val dialog=AlertDialog.Builder(this).setNegativeButton(R.string.text_7eefaaff791f,null).create()
-        val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val dialog=AlertDialog.Builder(this).create()
+        val body=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setPadding(0,dp(8),0,dp(8))
+        }
         val details=text(getString(R.string.ed_location_details),13f,muted).apply {
             tag="import-location-details";visibility=View.GONE
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
         fun source(title:Int, file:Boolean) {
-            val line=row()
-            val label=text(getString(title),15f).apply {
+            val line=row().apply {
+                background=shape(Color.rgb(48,48,48))
+                clipToOutline=true
+            }
+            val label=text(getString(title),16f).apply {
                 tag=if(file)"import-file" else "import-album"
-                minimumHeight=dp(56);isFocusable=true;setTextColor(accent)
-                setPadding(dp(12),dp(6),dp(4),dp(6))
+                minimumHeight=dp(68)
+                isFocusable=true
+                setPaddingRelative(dp(16),dp(10),dp(8),dp(10))
+                val symbol = getDrawable(if(file) R.drawable.ic_import_folder else R.drawable.ic_gallery)!!.mutate()
+                symbol.setTint(accent)
+                symbol.setBounds(0,0,dp(23),dp(23))
+                setCompoundDrawables(symbol,null,null,null)
+                compoundDrawablePadding=dp(14)
+                background=android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x22FFFFFF),null,shape(Color.WHITE))
                 if(file){
                     val note=getString(R.string.ed_location)
                     val caption=android.text.SpannableString("$text\n$note")
+                    setLineSpacing(dp(2).toFloat(),1f)
                     caption.setSpan(android.text.style.RelativeSizeSpan(.84f),caption.length-note.length,caption.length,0)
                     caption.setSpan(android.text.style.ForegroundColorSpan(muted),caption.length-note.length,caption.length,0)
                     text=caption
@@ -2217,11 +2232,15 @@ class MainActivity:ComponentActivity() {
             line.addView(label,LinearLayout.LayoutParams(0,-2,1f))
             if(file)line.addView(iconButton(getString(R.string.ed_location),R.drawable.ic_info){
                 details.visibility=if(details.visibility==View.VISIBLE)View.GONE else View.VISIBLE
-            }.apply {tag="import-location-info"})
-            body.addView(line,LinearLayout.LayoutParams(-1,-2).apply { bottomMargin=dp(8) })
+            }.apply {
+                tag="import-location-info"
+                compoundDrawables[0]?.setTint(muted)
+                background=android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x20FFFFFF),null,shape(Color.WHITE))
+            },LinearLayout.LayoutParams(dp(48),dp(48)).apply { marginEnd=dp(4) })
+            body.addView(line,LinearLayout.LayoutParams(-1,-2).apply { if(!file) bottomMargin=dp(12) })
         }
         source(R.string.text_543b8fb9aa67,false)
-        body.addView(View(this).apply { setBackgroundColor(raised) },-1,dp(1))
         source(R.string.text_85534f27f5d9,true)
         body.addView(details)
         dialog.presentSheet(getString(R.string.text_d6d466c03f8e),body,.7f)
