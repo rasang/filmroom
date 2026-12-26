@@ -153,6 +153,7 @@ class PhotoEffectActivity : ComponentActivity() {
     // Partial access may change its selected set without changing permission bits.
     // Retry at most once per actual onResume, never from load/updatePairControl.
     private fun refreshPairAccessOnResume(){
+        if(exportPanel!=null)return
         val access=currentPairAccess()
         val changed=EffectPairPermissionPolicy.shouldReloadAfterAccessChange(pairAccessSnapshot,access,
             EffectMotionInput.needsPair(sourceUri),sourceMotionFile!=null)
@@ -163,6 +164,7 @@ class PhotoEffectActivity : ComponentActivity() {
         }
     }
     private fun requestPairPermissionIfNeeded(){
+        if(exportPanel!=null)return
         val image=sourceUri ?: return
         if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || working || exportChecking || pageBusy || pairAssociating || loadJob?.isActive==true || source==null || result==null)return
         if(!EffectPairPermissionPolicy.shouldRequest(kind==EffectKind.OPTICAL_LEAK,
@@ -782,18 +784,19 @@ class PhotoEffectActivity : ComponentActivity() {
         panel.requestApplyInsets()
         return panel
     }
-    private fun endProgress(){
+    private fun endProgress(refresh:Boolean=false){
         val panel=exportPanel?:return
         (panel.parent as? ViewGroup)?.removeView(panel)
         (stage.parent as? View)?.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         exportPanel=null
         status.text="";status.visibility=View.GONE
+        if(refresh){refreshPairAccessOnResume();requestPairPermissionIfNeeded()}
     }
     private fun showResult(panel:MotionExportPanel,live:Boolean,open:(()->Unit)?){
         if(isDestroyed || isFinishing || panel!==exportPanel)return
         val saved=open!=null
         val cancelledByUser=cancelled.get() && !saved
-        panel.finish(status.text,saved,!cancelledByUser,{endProgress()}){
+        panel.finish(status.text,saved,!cancelledByUser,{endProgress(true)}){
             if(open!=null)open() else {endProgress();chooseExport(live)}
         }
         status.visibility=View.GONE
@@ -938,7 +941,7 @@ class PhotoEffectActivity : ComponentActivity() {
         val file=sourceMotionFile ?: return null
         return try{EffectMotionSource(file,sourceComposition)}catch(e:Exception){throw EffectMotionExportException(e)}
     }
-    private fun leave(){holdReplay?.cancel();if(exportPanel?.completed==true){endProgress();return};if(!working)finish()else AlertDialog.Builder(this).setMessage(t("取消导出并返回？","Cancel export and return?")).setNegativeButton(t("继续导出","Keep exporting"),null).setPositiveButton(t("返回","Leave")){_,_->cancelled.set(true);finish()}.show()}
+    private fun leave(){holdReplay?.cancel();if(exportPanel?.completed==true){endProgress(true);return};if(!working)finish()else AlertDialog.Builder(this).setMessage(t("取消导出并返回？","Cancel export and return?")).setNegativeButton(t("继续导出","Keep exporting"),null).setPositiveButton(t("返回","Leave")){_,_->cancelled.set(true);finish()}.show()}
     override fun onSaveInstanceState(out:Bundle){pairAccessSnapshot?.let{out.putInt("pair_access_snapshot",it)};out.putString("pair_permission_source",pairPermissionSource);out.putStringArrayList("pair_permission_attempts",ArrayList(pairPermissionAttempts));out.putString("pair_picker_source",pairPickerSource);out.putLong(CORRELATION_ID,correlationId);out.putString("record_source_uri",recordSourceUri);out.putString("record_result_uri",recordResultUri);out.putBoolean("source_temporary",sourceTemporary);out.putBoolean("result_temporary",resultTemporary);out.putString(JOB_ID,jobId);out.putBoolean("effect_slow",selectedSlow);out.putString(RESULT_URI,resultUri);out.putString(SOURCE_URI,sourceUri);super.onSaveInstanceState(out)}
     override fun onResume(){super.onResume();preview?.onResume();refreshPairAccessOnResume();requestPairPermissionIfNeeded();if(source!=null)preloadAdjacentPhotos()}
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)clearAdjacentPhotos()}

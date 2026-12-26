@@ -3,7 +3,7 @@
     <string name="review_language">Language</string>
     <string name="review_reframe">Framing resets for each new photo.</string>
     <string name="review_confirm_each">You will still confirm each deletion.</string>
-    <string name="review_log_period">Log time range</string>
+    <string name="review_log_period">Last</string>
     <string name="review_minutes">%1$d min</string>
     <string name="review_custom">Custom</string>
     <string name="review_backup_out">Save as a ZIP file</string>
@@ -37,4 +37,7 @@
     <string name="review_play_live">View Live Photo</string>
     <string name="review_finish">Done</string>
     <string name="review_more">More information</string>
+    <string name="review_minutes_label">min</string>
+    <string name="review_log_summary">Redacted logs exclude photos and locations.</string>
+    <string name="review_history_help">Photos and deletion</string>
 </resources>

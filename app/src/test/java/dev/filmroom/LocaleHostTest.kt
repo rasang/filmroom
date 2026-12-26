@@ -3,6 +3,9 @@ package dev.filmroom
 import android.app.AlertDialog
 import android.os.Looper
 import android.view.KeyEvent
+import android.view.Gravity
+import android.view.View
+import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.i18n.L10n
 import dev.filmroom.i18n.LanguagePicker
@@ -31,12 +34,22 @@ class LocaleHostTest {
         L10n.initialize(app)
         android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale",Float::class.javaPrimitiveType).apply{isAccessible=true}.invoke(null,0f)
     }
+    private fun languageTitle(dialog: AlertDialog): String =
+        requireNotNull(dialog.window).decorView.findViewWithTag<TextView>("film-sheet-title").text.toString()
     private fun verifyFirstChoice(tag: String, confirm: String) {
         val preferences = app.getSharedPreferences("filmroom-language", 0)
         Robolectric.buildActivity(MainActivity::class.java).setup().use {
             val dialog = ShadowAlertDialog.getLatestAlertDialog()
             assertTrue(dialog.isShowing)
             assertEquals(L10n.supported.indexOf(tag), dialog.listView.checkedItemPosition)
+            val window=requireNotNull(dialog.window)
+            val panel=window.decorView.findViewWithTag<View>("film-sheet")
+            assertEquals(Gravity.BOTTOM,window.attributes.gravity and Gravity.VERTICAL_GRAVITY_MASK)
+            panel.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.AT_MOST))
+            assertTrue("The welcome panel must leave the editor visible",panel.measuredHeight in 1..546)
+            assertEquals(L10n.nativeNames,(0 until dialog.listView.count).map { dialog.listView.getItemAtPosition(it).toString() })
+            assertEquals(listOf("选择语言","Choose a language","言語を選択","언어 선택")[L10n.supported.indexOf(tag)],languageTitle(dialog))
             val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             assertEquals(confirm, button.text.toString())
             assertFalse(L10n.hasChosen(app))
@@ -82,11 +95,14 @@ class LocaleHostTest {
             val first=ShadowAlertDialog.getLatestAlertDialog()
             shadowOf(Looper.getMainLooper()).idle()
             first.listView.performItemClick(first.listView.getChildAt(3),3,3)
+            assertEquals("언어 선택",languageTitle(first))
+            assertEquals("계속",first.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
             assertFalse(L10n.hasChosen(app))
             controller.recreate()
             val rotated=ShadowAlertDialog.getLatestAlertDialog()
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(3,rotated.listView.checkedItemPosition)
+            assertEquals("언어 선택",languageTitle(rotated))
             assertEquals("계속", rotated.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
             assertFalse(L10n.hasChosen(app))
             rotated.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
@@ -212,12 +228,16 @@ class LocaleHostTest {
             assertEquals(L10n.supported.indexOf("zh"), canceled.listView.checkedItemPosition)
             shadowOf(Looper.getMainLooper()).idle()
             canceled.listView.performItemClick(canceled.listView.getChildAt(1),1,1)
+            assertEquals("Choose a language",languageTitle(canceled))
+            assertEquals("Continue", canceled.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
             canceled.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
             assertEquals("zh",L10n.language(app))
             var applied=false
             val confirmed=LanguagePicker.show(a,false){applied=true}
             shadowOf(Looper.getMainLooper()).idle()
             confirmed.listView.performItemClick(confirmed.listView.getChildAt(2),2,2)
+            assertEquals("言語を選択",languageTitle(confirmed))
+            assertEquals("続ける",confirmed.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
             confirmed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
             assertTrue(applied);assertEquals("ja",L10n.language(app))
         }

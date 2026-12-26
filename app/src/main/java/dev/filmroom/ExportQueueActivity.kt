@@ -339,7 +339,10 @@ class ExportQueueActivity : ComponentActivity() {
     private fun historyDialog(job:ExportJob?) {
         val q=queue ?: return
         val ids=if(job==null)renderedJobs.filter{historyRemovable(it)}.map{it.id}.toSet()else setOf(job.id)
-        historyFlow.request(if(job==null)ExportHistoryAction.CLEAR else ExportHistoryAction.SINGLE,q.historySnapshot(ids))
+        val snapshots=q.historySnapshot(ids)
+        val preview=job?.takeIf { it.mediaUri==snapshots.singleOrNull()?.mediaUri }
+            ?.let { cards[it.id]?.historyPreview() }
+        historyFlow.request(if(job==null)ExportHistoryAction.CLEAR else ExportHistoryAction.SINGLE,snapshots,preview)
     }
     private fun afterRowsLayout(action:()->Unit) {
         if(rows.isLaidOut && !rows.isLayoutRequested && scroll.isLaidOut && !scroll.isLayoutRequested){action();return}
@@ -451,6 +454,8 @@ class ExportQueueActivity : ComponentActivity() {
         private var sequenceTask:Job?=null
         private var introPending=false
         private var archivedUnavailable=false
+        fun historyPreview() = image.currentFrame?.takeIf { !archivedUnavailable && previewPlaceholder.visibility!=View.VISIBLE }
+
         private var archivedOpenPending=false
         private fun presentingCompletion(job:ExportJob)=previewSequenceEnabled && sequence.active && job.state==ExportJobState.COMPLETED
         private fun presentVisuals(job:ExportJob) {

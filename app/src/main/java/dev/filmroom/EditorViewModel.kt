@@ -239,10 +239,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             }
             catch(e: Exception) {
                 val fallback=dev.filmroom.i18n.UiMessage.of(R.string.text_c976e3b99689)
-                val reason=if(e is PhotoException)e.uiMessage else fallback
+                val reason=if(e is PhotoException)e.uiMessage ?: fallback else fallback
                 mutable.value=mutable.value.copy(busyUi=null,busy=null,
-                    importFailure=if(adopted)null else reason ?: fallback,
-                    messageUi=reason,messageIsDiagnostic=reason==null,message=(e as? PhotoException)?.message ?: fallback.render())
+                    importFailure=if(adopted)null else reason,
+                    messageUi=reason,messageIsDiagnostic=false,message=(e as? PhotoException)?.message ?: fallback.render())
             }
             finally { idlePrewarmer.end();if(!adopted) loaded?.let { it.preview.recycle(); repository.discard(it.source) };resumeDeferredRefinement() }
         }

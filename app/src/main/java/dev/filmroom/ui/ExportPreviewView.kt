@@ -12,6 +12,8 @@ import kotlin.math.*
 internal class ExportPreviewView(context: Context) : View(context) {
     companion object { const val FADE_DURATION_MS=250L }
     private var current: Bitmap? = null
+    // Read-only reference to the frame already admitted and decoded for this list row.
+    internal val currentFrame: Bitmap? get() = current?.takeUnless { it.isRecycled }
     private var previous: Bitmap? = null
     private var blend = 1f
     private var light = 0f

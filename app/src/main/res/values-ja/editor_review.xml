@@ -33,4 +33,8 @@
     <string name="ed_hidden">フィルムを変更しても非表示のままです。</string>
     <string name="ed_trial">プレビュー</string>
     <string name="ed_cancel_update">プレビュー更新をキャンセル</string>
+    <string name="ed_smaller">低解像度のコピーを選択してください</string>
+    <string name="ed_diagnose">診断情報を確認するか、後でもう一度お試しください</string>
+    <string name="ed_zero">%1$s は 0 ›</string>
+    <string name="ed_location_details">読み取るのは写真の撮影位置だけで、端末の現在地は取得しません。拒否しても編集できます。すでに削除された位置情報は復元できません。</string>
 </resources>

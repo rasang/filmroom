@@ -131,8 +131,15 @@ class ExportBackgroundGuidance internal constructor(
         val warning = ui.card()
         val ignored = ui.hint(text(R.string.flow_bg_ignored))
         val restricted = status()==ExportBackgroundStatus.RESTRICTED
-        val open = ui.action(text(if (restricted) R.string.flow_bg_limited else R.string.flow_bg_unknown),ui.ink).apply {
+        val heading = text(if (restricted) R.string.flow_bg_limited else R.string.flow_bg_unknown)
+        val message = android.text.SpannableString(heading+"\n"+text(R.string.flow_bg_risk)).apply {
+            setSpan(android.text.style.ForegroundColorSpan(ui.muted),heading.length+1,length,0)
+            setSpan(android.text.style.RelativeSizeSpan(.87f),heading.length+1,length,0)
+        }
+        val open = ui.action(message,ui.ink).apply {
             tag = R.string.export_background_open
+            setPadding(0,ui.dp(12),0,ui.dp(8))
+            setLineSpacing(ui.dp(3).toFloat(),1f)
             setCompoundDrawablesRelative(activity.getDrawable(R.drawable.ic_warning)?.mutate()?.apply {
                 setTint(ui.muted)
                 setBounds(0,0,ui.dp(19),ui.dp(19))
@@ -153,10 +160,6 @@ class ExportBackgroundGuidance internal constructor(
                 }
             }
         }
-        val risk = ui.label(text(R.string.flow_bg_risk),13f,ui.muted).apply {
-            setPadding(ui.dp(28),0,ui.dp(8),ui.dp(12))
-            setOnClickListener { open.performClick() }
-        }
         val info = ImageButton(activity).apply {
             background = null
             setImageResource(R.drawable.ic_info)
@@ -168,7 +171,6 @@ class ExportBackgroundGuidance internal constructor(
             "\n"+text(R.string.export_background_help)).apply { visibility=View.GONE }
         info.setOnClickListener { it.haptic();help.visibility=if (help.visibility==View.VISIBLE) View.GONE else View.VISIBLE }
         warning.addView(open)
-        warning.addView(risk)
         warning.addView(ui.line())
         warning.addView(LinearLayout(activity).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL

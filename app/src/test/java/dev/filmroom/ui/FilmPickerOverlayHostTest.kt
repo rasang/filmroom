@@ -98,6 +98,41 @@ class FilmPickerOverlayHostTest {
         }
     }
 
+    @Test fun emptyFiltersAndRetryAreIndependentFromPickingAStock() {
+        val context=Robolectric.buildActivity(Activity::class.java).setup().get()
+        val filters=LinearLayout(context)
+        var brandCleared=false
+        var allCleared=false
+        filters.addView(TextView(context).apply { tag="film-filter:MOVIE";isSelected=true })
+        filters.addView(TextView(context).apply { tag="film-filter:ALL";setOnClickListener { allCleared=true } })
+        filters.setTag(dev.filmroom.R.id.ed_filter_action,Runnable { brandCleared=true })
+        val empty=FilmCatalogFilter.emptyView(filters,true)
+        empty.findViewWithTag<View>(dev.filmroom.R.string.ed_view_group).performClick()
+        assertTrue(brandCleared)
+        assertFalse(allCleared)
+        empty.findViewWithTag<View>(dev.filmroom.R.string.ed_clear_all).performClick()
+        assertTrue(allCleared)
+        val card=FilmStockCard(context,"kodak_doublex")
+        var retries=0
+        var picks=0
+        var reads=0
+        card.setOnClickListener { picks++ }
+        card.setOnLongClickListener { reads++; true }
+        card.retry={ retries++ }
+        assertTrue(card.performAccessibilityAction(dev.filmroom.R.id.ed_retry_action,null))
+        assertEquals(1,retries)
+        assertEquals(0,picks)
+        card.performClick()
+        assertEquals(1,picks)
+        assertTrue(card.performLongClick())
+        assertEquals(1,reads)
+        card.readOnlyStory=true
+        assertFalse(card.performClick())
+        assertEquals(1,picks)
+        assertTrue(card.performLongClick())
+        assertEquals(2,reads)
+    }
+
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk=[35],qualifiers="w360dp-h720dp-mdpi")
     fun photosOnlyLiveInTheExpandedViewportAndFollowTheStockThroughFiltering(){
         val photo=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xffb84016.toInt())}

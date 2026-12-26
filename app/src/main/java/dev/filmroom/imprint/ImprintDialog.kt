@@ -140,17 +140,52 @@ internal object ImprintDialog {
             mirror?.invalidate()
         }, onApply)
         scroll.addView(form)
-        val header = mirror?.let {
-            val toggle = form.findViewWithTag<Switch>("imprint-date-switch")
-            form.removeView(toggle)
-            toggle.text = ""
-            toggle.contentDescription = title.text(context)
+        if (mirror == null) {
+            dialog.presentSheet(title.text(context), scroll, .7f)
+        } else {
             val configuration = context.resources.configuration
             val height = (configuration.screenHeightDp * .20f).coerceIn(88f,170f)
-            form.addView(it,0,LinearLayout.LayoutParams(-1,(height*context.resources.displayMetrics.density).toInt()))
-            LinearLayout(context).apply { addView(toggle) }
+            form.addView(mirror,0,LinearLayout.LayoutParams(-1,(height*context.resources.displayMetrics.density).toInt()))
+            val toggle = form.findViewWithTag<Switch>("imprint-date-switch")
+            form.removeView(toggle)
+            toggle.text = title.text(context)
+            toggle.gravity = Gravity.CENTER
+            toggle.textSize = 14f
+            // Reuse the framework buttons so validation, keyboard dismissal and back handling stay intact.
+            dialog.show()
+            val bar = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                isBaselineAligned = false
+            }
+            fun headerButton(which: Int): Button {
+                val button = dialog.getButton(which)
+                (button.parent as android.view.ViewGroup).removeView(button)
+                button.visibility = View.GONE
+                button.isAllCaps = false
+                button.textSize = 14f
+                button.setSingleLine(false)
+                button.minWidth = 0
+                button.minimumWidth = 0
+                button.setPadding(0,0,0,0)
+                button.setTextColor(if (which == AlertDialog.BUTTON_POSITIVE)
+                    dev.filmroom.ui.FilmroomPalette.accent else dev.filmroom.ui.FilmroomPalette.muted)
+                return button
+            }
+            val cancel = headerButton(AlertDialog.BUTTON_NEGATIVE)
+            val applyButton = headerButton(AlertDialog.BUTTON_POSITIVE)
+            bar.addView(cancel,LinearLayout.LayoutParams(0,-2,1f))
+            bar.addView(toggle,LinearLayout.LayoutParams(0,-2,2.1f))
+            bar.addView(applyButton,LinearLayout.LayoutParams(0,-2,1f))
+            val sheet = LinearLayout(context).apply {
+                tag = "no-sheet-scroll"
+                orientation = LinearLayout.VERTICAL
+                addView(bar,LinearLayout.LayoutParams(-1,-2))
+                addView(scroll,LinearLayout.LayoutParams(-1,-2,1f))
+            }
+            dialog.presentSheet(null, sheet, .7f)
+            cancel.visibility = View.VISIBLE
+            applyButton.visibility = View.VISIBLE
         }
-        dialog.presentSheet(title.text(context), scroll, .7f, headerAction = header)
         return dialog
     }
 

@@ -142,7 +142,7 @@ internal fun AlertDialog.presentSheet(
             MotionEvent.ACTION_MOVE -> root.translationY = (event.rawY-origin).coerceAtLeast(0f)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (event.actionMasked == MotionEvent.ACTION_UP && root.translationY > min(dp(82),root.height/4)) dialog.onBackPressed()
-                else root.animate().translationY(0f).setDuration(165).start()
+                if (dialog.isShowing) root.animate().translationY(0f).setDuration(165).start()
             }
         }
         true

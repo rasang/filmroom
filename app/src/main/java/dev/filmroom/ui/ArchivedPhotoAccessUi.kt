@@ -188,8 +188,14 @@ internal class ArchivedPhotoAccessUi(
         val body=ui.column()
         body.addView(lead.root)
         jobId?.let(destination)?.let { label ->
-            body.addView(ui.label(L10n.text(R.string.flow_relink_to),13f,ui.muted))
-            body.addView(ui.label(label,15f))
+            body.addView(LinearLayout(activity).apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                minimumHeight = ui.dp(44)
+                addView(ui.label(L10n.text(R.string.flow_relink_to),13f,ui.muted),
+                    LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=ui.dp(8) })
+                addView(ui.label(label,14f).apply { gravity=android.view.Gravity.END },
+                    LinearLayout.LayoutParams(0,-2,2.5f))
+            })
         }
         body.addView(ui.action(L10n.text(R.string.flow_choose_again)).apply {
             tag="archive-pick-again"
@@ -204,7 +210,7 @@ internal class ArchivedPhotoAccessUi(
                 catch (_: Exception) { reset();toast(ArchivedPhotoAccessText.INVALID_SELECTION.text(activity)) }
             }
         })
-        body.addView(ui.hint(L10n.text(R.string.flow_relink)))
+        body.addView(ui.hint(L10n.text(R.string.flow_relink)).apply { setTextColor(ui.ink) })
         value.presentSheet(ArchivedPhotoAccessText.LINK_TITLE.text(activity),body)
         val confirm=value.getButton(AlertDialog.BUTTON_POSITIVE)
         confirm.isEnabled=false
@@ -219,7 +225,7 @@ internal class ArchivedPhotoAccessUi(
                         if(index>=0 && cursor.moveToFirst())cursor.getLong(index).takeIf { it>0L } else null
                     }
                 } catch (_: Exception) { null }
-                val thumbnail=try { ExportFinalPreview.decode(activity,uri,ui.dp(100).coerceIn(100,480)) }
+                val thumbnail=try { ExportFinalPreview.decode(activity,uri.toString(),ui.dp(100).coerceIn(100,480)) }
                     catch(c:CancellationException){ throw c }
                     catch(_:Exception){ null }
                     catch(_:OutOfMemoryError){ null }

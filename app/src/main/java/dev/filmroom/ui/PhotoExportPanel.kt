@@ -163,16 +163,23 @@ internal fun Activity.showPhotoExportPanel(
     body.addView(card, LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(7);bottomMargin=dp(4) })
     val sizeNote = ui.hint("")
     body.addView(sizeNote)
-    val about = ui.action(copy(R.string.flow_about)).apply {
+    val about = ui.Disclosure(copy(R.string.flow_about),isHelp=true)
+    about.title.apply {
+        textSize = 13f
+        setTextColor(ui.muted)
         setCompoundDrawablesRelative(host.getDrawable(R.drawable.ic_info)?.mutate()?.apply {
-            setTint(ui.accent)
+            setTint(ui.muted)
             setBounds(0,0,dp(17),dp(17))
         },null,null,null)
         compoundDrawablePadding = dp(7)
     }
     val help = ui.hint("").apply { visibility=View.GONE }
-    about.setOnClickListener { it.haptic(); help.visibility = if (help.visibility==View.VISIBLE) View.GONE else View.VISIBLE }
-    body.addView(about)
+    about.root.setOnClickListener {
+        it.haptic()
+        help.visibility = if (help.visibility==View.VISIBLE) View.GONE else View.VISIBLE
+        about.expand(help.visibility==View.VISIBLE)
+    }
+    body.addView(about.root)
     body.addView(help)
     notificationRow?.let { body.addView(ui.line());body.addView(it) }
 
@@ -183,7 +190,7 @@ internal fun Activity.showPhotoExportPanel(
         colorHeader.expand(target===colors)
     }
     fun toggle(target: RadioGroup) {
-        target.haptic()
+        (if (target===sizes) sizeHeader.root else colorHeader.root).haptic()
         expand(if (target.visibility==View.VISIBLE) null else target)
     }
     sizeHeader.root.setOnClickListener { toggle(sizes) }
@@ -268,8 +275,8 @@ internal fun Activity.showPhotoExportPanel(
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { view ->
         val chosen = selected?.let { choices.getOrNull(it) }?.takeIf { it.available } ?: return@setOnClickListener
         if (!dialog.isShowing || !view.isEnabled) return@setOnClickListener
-        view.isEnabled = false
         view.haptic(Haptic.CONFIRM)
+        view.isEnabled = false
         onExport(format,chosen.edge,quality,space)
         dialog.dismiss()
     }

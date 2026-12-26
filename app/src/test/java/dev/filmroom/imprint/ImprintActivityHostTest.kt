@@ -364,6 +364,106 @@ class ImprintActivityHostTest {
         val content=dialog.window!!.decorView.findViewWithTag<ScrollView>("imprint-scroll").getChildAt(0)
         capture("$name-full-content",content,(width-48).coerceAtLeast(1),10_000)
     }
+    @Test fun editorToolMemoryAndRefreshControlsDoNotAlterParameters() {
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            val baseline=f.flow.value
+            fun group(tag:String) {
+                (field(f.a,"categoryBar") as View).findViewWithTag<View>(tag).performClick()
+                idleUi()
+                f.layout()
+            }
+            group("light")
+            f.selectTool("diffusionSize")
+            val jump=f.controlsRoot.findViewWithTag<TextView>("select-diffusion-type")
+            assertEquals("选类型",jump.text)
+            jump.performClick()
+            assertEquals("diffusionFilter",field(f.a,"selected"))
+            f.selectTool("diffusionSize")
+            group("grain")
+            f.selectTool("grainSize")
+            group("light")
+            assertEquals("diffusionSize",field(f.a,"selected"))
+            group("grain")
+            assertEquals("grainSize",field(f.a,"selected"))
+            assertEquals(baseline.parameters,f.flow.value.parameters)
+            f.flow.value=baseline.copy(updating=true)
+            await("refresh is cancellable") { f.root.findViewWithTag<View>("cancel-preview-update").isShown }
+            f.layout()
+            listOf("infoButton","recipeButton","homeMotionButton","compare").forEach { key ->
+                val control=field(f.a,key) as View
+                assertTrue(key,control.isShown)
+                assertFalse(key,control.isEnabled)
+            }
+            capture("35-refresh",f.root)
+            f.root.findViewWithTag<View>("cancel-preview-update").performClick()
+            assertFalse(f.flow.value.updating)
+            val failure=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3052d04d78c2)
+            f.flow.value=baseline.copy(importFailure=failure,messageUi=failure,message=failure.render())
+            await("persistent import error") { f.root.findViewWithTag<View>("import-failure")!=null }
+            f.layout()
+            val panel=f.root.findViewWithTag<View>("import-failure")
+            assertTrue(all(panel).filterIsInstance<TextView>().any { it.text=="请改选分辨率较低的副本" })
+            assertSame(baseline.photo,f.flow.value.photo)
+            capture("34-import-error",f.root)
+        }
+    }
+
+    @Test fun narrowEditorReviewUsesCurrentPhotoAndKeepsDraftActionsVisible() {
+        RuntimeEnvironment.setQualifiers("w320dp-h680dp-port-mdpi")
+        dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            fun mounted(name:String,dialog:AlertDialog): View {
+                idleUi()
+                val root=dialog.window!!.decorView
+                root.measure(View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(680,View.MeasureSpec.AT_MOST))
+                root.layout(0,0,320,root.measuredHeight)
+                val apply=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                assertTrue(name,apply.width>0 && apply.height>0 && apply.isShown)
+                assertTrue(name,apply.getGlobalVisibleRect(android.graphics.Rect()))
+                capture("narrow-$name",root)
+                return root
+            }
+            (field(f.a,"infoButton") as View).performClick()
+            val info=ShadowAlertDialog.getLatestAlertDialog() as AlertDialog
+            val facts=all(mounted("12-photo-info",info)).filterIsInstance<TextView>().joinToString { it.text }
+            assertTrue(facts.contains("6000 × 4000"))
+            assertTrue(facts.contains("imprint-activity.jpg"))
+            listOf("RAW","双指","手势","元信息","元数据","GPS").forEach { assertFalse(it,facts.contains(it)) }
+            click(info,AlertDialog.BUTTON_POSITIVE)
+            f.imprintTools()
+            f.tap("border-master-switch")
+            val before=f.flow.value.parameters
+            val styles=f.popup("border-style-preview")
+            val styleRoot=mounted("09-style",styles)
+            assertNotNull(styleRoot.findViewWithTag<android.widget.ImageView>("border-trial").drawable)
+            styleRoot.findViewWithTag<View>("border-format:120").performClick()
+            styleRoot.findViewWithTag<View>("border-template:09-both").performClick()
+            mounted("09-style-120",styles)
+            assertEquals(before,f.flow.value.parameters)
+            click(styles,AlertDialog.BUTTON_NEGATIVE)
+            val date=f.popup("border-date-preview")
+            val dateRoot=mounted("03-corners",date)
+            assertTrue(dateRoot.findViewWithTag<View>("imprint-live-sample").isShown)
+            for ((i,id) in ImprintSettings.CORNERS.withIndex()) {
+                dateRoot.findViewWithTag<View>("imprint-corner:$id").performClick()
+                assertEquals(i,ImprintDialog.capture(date).getInt("imprint-corner"))
+            }
+            mounted("03-top-left",date)
+            click(date,AlertDialog.BUTTON_NEGATIVE)
+            val mark=f.popup("border-edit-mark")
+            val markRoot=mounted("14-follow",mark)
+            markRoot.findViewWithTag<View>("border-custom-mark").performClick()
+            markRoot.findViewWithTag<EditText>("border-mark-input").setText("TEST 400")
+            mounted("14-custom",mark)
+            markRoot.findViewWithTag<View>("border-hide-mark").performClick()
+            mounted("14-hidden",mark)
+            click(mark,AlertDialog.BUTTON_NEGATIVE)
+            assertEquals(before,f.flow.value.parameters)
+        }
+    }
+
     @Test fun nativePickerPendingSelectionsSurviveRotationAcrossPresentationModes() {
         Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
             for(kind in listOf("date")) {

@@ -33,4 +33,8 @@
     <string name="ed_hidden">更换胶卷后也不显示印字。</string>
     <string name="ed_trial">试选</string>
     <string name="ed_cancel_update">取消更新预览</string>
+    <string name="ed_smaller">请改选分辨率较低的副本</string>
+    <string name="ed_diagnose">查看诊断信息或稍后再试</string>
+    <string name="ed_zero">%1$s为 0 ›</string>
+    <string name="ed_location_details">只读取照片里已有的拍摄位置，不会获取手机当前位置。拒绝授权仍可编辑。相册或分享副本已移除的位置无法恢复。</string>
 </resources>

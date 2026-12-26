@@ -1,10 +1,15 @@
 package dev.filmroom
 
+import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Looper
+import org.robolectric.Shadows.shadowOf
 import android.graphics.Canvas
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -18,6 +23,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowAlertDialog
 import java.io.File
 
 /** Real SettingsActivity native view drawing on host; not a phone screenshot or touch-performance test. */
@@ -45,11 +51,17 @@ class SettingsSectionsLayoutHostTest {
                 val content=tagged("settings-content") as ViewGroup
                 val cards=all(root).filter{(it.tag as? String)?.startsWith("settings-section:")==true}
                 assertEquals(listOf("settings-section:language","settings-section:photos","settings-section:history","settings-section:backup","settings-section:diagnostics","settings-section:update"),cards.map{it.tag})
-                assertTrue(all(tagged("language-setting")).filterIsInstance<TextView>().any{it.text.toString()==L10n.multilingualTitle})
-                assertTrue(all(tagged("language-setting")).filterIsInstance<TextView>().any{it.text.toString()==L10n.multilingualDescription})
+                val languageRow=tagged("language-setting")
+                val nativeName=L10n.nativeNames[L10n.supported.indexOf(language)]
+                assertEquals(listOf(a.getString(R.string.review_language),nativeName),
+                    all(languageRow).filterIsInstance<TextView>().map{it.text.toString()})
+                assertEquals(L10n.multilingualTitle+" · "+nativeName,languageRow.contentDescription.toString())
                 for((previous,nextKey) in listOf(cards[0] to "photos",cards[1] to "history",cards[2] to "backup",cards[3] to "diagnostics")){
                     val heading=tagged("settings-heading:$nextKey")
-                    assertTrue("Groups retain visible breathing space",heading.top-previous.bottom>=24)
+                    assertTrue(heading.isShown)
+                    val next=if (heading.parent===content) heading else tagged("settings-section:$nextKey")
+                    val spacing=if (heading.parent===content) 24 else 12
+                    assertTrue("Groups retain visible breathing space",next.top-previous.bottom>=spacing)
                 }
                 val history=tagged("settings-section:history") as ViewGroup
                 for(key in listOf("single-delete-mode","clear-history-mode")){
@@ -65,22 +77,50 @@ class SettingsSectionsLayoutHostTest {
                 dividers.forEach{assertEquals(1,it.height);assertTrue(it.width>0)}
                 val preferenceRows=all(root).filter{it.tag=="settings-preference-row"}.map{it as ViewGroup}
                 assertEquals(2,preferenceRows.size)
-                preferenceRows.forEach{row->
-                    val labels=row.getChildAt(0);val toggle=row.getChildAt(1) as Switch
+                preferenceRows.forEachIndexed{index,row->
+                    val labels=row.getChildAt(0);val toggle=row.getChildAt(row.childCount-1) as Switch
+                    if(index==0){
+                        val info=tagged("settings-reset-info")
+                        assertSame(row,info.parent)
+                        assertTrue("Reset help precedes the switch",labels.right<=info.left && info.right<=toggle.left)
+                        assertTrue(info.width>=48 && info.height>=48)
+                    }
                     assertTrue("Descriptions cannot overlap switches",labels.right<=toggle.left)
                     assertTrue(toggle.right<=row.width);assertTrue(toggle.width>=48);assertTrue(toggle.height>=48)
+                    assertEquals("Switches align at the trailing edge", row.width, toggle.right)
                 }
                 val prefix="$language-${w}x${h}-font$font"
                 capture(root,w,h,"$prefix-top")
-                // Empty EditText.text does not expose hint glyph bounds: inspect its actual hint layout.
-                val input=all(root).filterIsInstance<android.widget.EditText>().single()
-                assertEquals("1–1440",input.hint.toString())
-                val hintLayout=TextView::class.java.getDeclaredField("mHintLayout").apply{isAccessible=true}.get(input) as android.text.Layout
-                assertEquals("Range hint stays on one line",1,hintLayout.lineCount)
-                assertEquals(0,hintLayout.getEllipsisCount(0))
-                assertTrue("Hint glyphs cannot clip at $language/$font/$w",hintLayout.getLineMax(0)<=input.width-input.compoundPaddingLeft-input.compoundPaddingRight+1)
-                assertTrue("Hint height cannot clip",hintLayout.getLineBottom(0)<=input.height-input.compoundPaddingTop-input.compoundPaddingBottom+1)
-                fun readable(){all(root).filterIsInstance<TextView>().filter{it.isShown&&it.text.isNotEmpty()}.forEach{v->
+                assertTrue("Content remains scrollable rather than shrinking",content.height>scroll.height)
+                val scrollXY=IntArray(2);scroll.getLocationInWindow(scrollXY)
+                scroll.scrollTo(0,(content.height-scroll.height).coerceAtLeast(0))
+                val updateButton=tagged("check-updates") as Button
+                val updateXY=IntArray(2);updateButton.getLocationInWindow(updateXY)
+                assertTrue("Update action fully reachable",updateXY[1]>=scrollXY[1]&&updateXY[1]+updateButton.height<=scrollXY[1]+scroll.height)
+                capture(root,w,h,"$prefix-bottom")
+                assertTrue(all(root).none { it.tag=="settings-log-share" || it.tag=="backup-export" })
+                fun open(key:String):View {
+                    val entry=tagged("settings-$key-open")
+                    val bounds=android.graphics.Rect(0,0,entry.width,entry.height)
+                    content.offsetDescendantRectToMyCoords(entry,bounds)
+                    scroll.scrollTo(0,(bounds.bottom-scroll.height).coerceAtLeast(0))
+                    val xy=IntArray(2); entry.getLocationInWindow(xy)
+                    assertTrue("$key entry fully reachable",xy[1]>=scrollXY[1] && xy[1]+entry.height<=scrollXY[1]+scroll.height)
+                    assertTrue(entry.height>=48 && entry.performClick())
+                    val popup=ShadowAlertDialog.getLatestAlertDialog()
+                    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(250))
+                    assertTrue(popup.isShowing)
+                    val panel=requireNotNull(popup.window).decorView.findViewWithTag<View>("film-sheet")
+                    return panel
+                }
+                fun measurePanel(panel:View) {
+                    val width=if(w>580)560 else w
+                    panel.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.AT_MOST))
+                    panel.layout(0,0,width,panel.measuredHeight)
+                    assertTrue(panel.height in 1..h)
+                }
+                fun readable(target:View){all(target).filterIsInstance<TextView>().filter{it.isShown&&it.text.isNotEmpty()}.forEach{v->
                     val textLayout=v.layout ?: error("Text has not been laid out: ${v.text}")
                     for(line in 0 until textLayout.lineCount){
                         assertEquals("No ellipsis: $language/$font/$w ${v.text}",0,textLayout.getEllipsisCount(line))
@@ -93,24 +133,60 @@ class SettingsSectionsLayoutHostTest {
                     }
                     assertTrue("No vertical clipping: $language/$font/$w ${v.text}",textLayout.getLineBottom(textLayout.lineCount-1)<=v.height-v.compoundPaddingTop-v.compoundPaddingBottom+1)
                 }}
-                readable();assertEquals(View.GONE,tagged("settings-log-notes").visibility)
-                assertEquals(View.VISIBLE,tagged("settings-log-summary").visibility)
-                assertTrue("Content remains scrollable rather than shrinking",content.height>scroll.height)
-                val share=SettingsActivity::class.java.getDeclaredField("share").apply{isAccessible=true}.get(a) as Button
-                val shareRect=android.graphics.Rect(0,0,share.width,share.height)
-                content.offsetDescendantRectToMyCoords(share,shareRect)
-                scroll.scrollTo(0,(shareRect.bottom-scroll.height).coerceAtLeast(0))
-                val actionXY=IntArray(2);share.getLocationInWindow(actionXY);val scrollXY=IntArray(2);scroll.getLocationInWindow(scrollXY)
-                assertTrue("TXT action fully reachable",actionXY[1]>=scrollXY[1]&&actionXY[1]+share.height<=scrollXY[1]+scroll.height)
-                scroll.scrollTo(0,(content.height-scroll.height).coerceAtLeast(0))
-                val updateButton=tagged("check-updates") as Button
-                val updateXY=IntArray(2);updateButton.getLocationInWindow(updateXY)
-                assertTrue("Update action fully reachable",updateXY[1]>=scrollXY[1]&&updateXY[1]+updateButton.height<=scrollXY[1]+scroll.height)
-                capture(root,w,h,"$prefix-bottom")
-                tagged("settings-log-notes-toggle").performClick();layout(root,w,h);layout(root,w,h)
-                assertEquals(View.VISIBLE,tagged("settings-log-notes").visibility);readable()
-                scroll.scrollTo(0,(content.height-scroll.height).coerceAtLeast(0))
-                capture(root,w,h,"$prefix-details")
+                readable(root)
+                val backup=open("backup")
+                measurePanel(backup);readable(backup)
+                assertEquals(listOf("backup-export","backup-import"),all(backup).filter{it.tag=="backup-export" || it.tag=="backup-import"}.map{it.tag})
+                capture(backup,backup.width,backup.height,"$prefix-backup")
+                val scope=all(backup).filterIsInstance<TextView>().single { it.text.toString()==a.getString(R.string.backup_description) }
+                val more=all(backup).single { it.contentDescription==a.getString(R.string.backup_title)+" · "+a.getString(R.string.review_more) }
+                assertFalse(scope.isShown)
+                more.performClick();measurePanel(backup)
+                assertTrue(scope.isShown);readable(backup)
+                more.performClick()
+                assertFalse(scope.isShown)
+                ShadowAlertDialog.getLatestAlertDialog().cancel()
+                shadowOf(Looper.getMainLooper()).idle()
+                val diagnostics=open("diagnostics")
+                measurePanel(diagnostics)
+                fun diagnostic(tag:String)=all(diagnostics).single { it.tag==tag }
+                // Empty EditText.text does not expose hint glyph bounds: inspect its actual hint layout.
+                val input=all(diagnostics).filterIsInstance<android.widget.EditText>().single()
+                val range=all(diagnostics).filterIsInstance<RadioGroup>().single()
+                val choices=all(range).filterIsInstance<RadioButton>()
+                assertEquals(listOf(5,15,30).map { a.getString(R.string.review_minutes,it) } + a.getString(R.string.review_custom),
+                    choices.map{it.text.toString()})
+                if (font==1f) assertEquals(RadioGroup.HORIZONTAL,range.orientation)
+                choices[1].performClick()
+                assertEquals(View.GONE,input.visibility)
+                choices.last().performClick()
+                measurePanel(diagnostics)
+                assertTrue(input.isShown && input.isEnabled)
+                assertEquals("1–1440",input.hint.toString())
+                val hintLayout=TextView::class.java.getDeclaredField("mHintLayout").apply{isAccessible=true}.get(input) as android.text.Layout
+                assertEquals("Range hint stays on one line",1,hintLayout.lineCount)
+                assertEquals(0,hintLayout.getEllipsisCount(0))
+                assertTrue("Hint glyphs cannot clip at $language/$font/$w",hintLayout.getLineMax(0)<=input.width-input.compoundPaddingLeft-input.compoundPaddingRight+1)
+                assertTrue("Hint height cannot clip",hintLayout.getLineBottom(0)<=input.height-input.compoundPaddingTop-input.compoundPaddingBottom+1)
+                readable(diagnostics)
+                choices.first().performClick(); measurePanel(diagnostics)
+                assertFalse(input.isShown)
+                assertEquals(View.GONE,diagnostic("settings-log-notes").visibility)
+                assertEquals(View.VISIBLE,diagnostic("settings-log-summary").visibility)
+                val share=diagnostic("settings-log-share") as Button
+                fun verifyShareReachable() {
+                    val viewport=all(diagnostics).filterIsInstance<ScrollView>().single()
+                    viewport.scrollTo(0, (viewport.getChildAt(0).height-viewport.height).coerceAtLeast(0))
+                    val bounds=android.graphics.Rect(0,0,share.width,share.height)
+                    (diagnostics as ViewGroup).offsetDescendantRectToMyCoords(share,bounds)
+                    assertTrue("TXT action fully reachable",bounds.top>=viewport.top && bounds.bottom<=viewport.bottom && share.height>=48)
+                }
+                verifyShareReachable()
+                capture(diagnostics,diagnostics.width,diagnostics.height,"$prefix-logs")
+                diagnostic("settings-log-notes-toggle").performClick();measurePanel(diagnostics)
+                assertEquals(View.VISIBLE,diagnostic("settings-log-notes").visibility)
+                readable(diagnostics);verifyShareReachable()
+                capture(diagnostics,diagnostics.width,diagnostics.height,"$prefix-details")
             }
         }}finally{RuntimeEnvironment.setFontScale(1f);RuntimeEnvironment.setQualifiers("w393dp-h852dp-mdpi");L10n.choose(app,"zh")}
     }
@@ -120,12 +196,64 @@ class SettingsSectionsLayoutHostTest {
         try{Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
             fun root()=c.get().findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             val rows=all(root()).filter{it.tag=="settings-preference-row"}.map{it as ViewGroup}
+            val resetInfo=all(rows[0]).single { it.tag=="settings-reset-info" }
+            val brief=all(rows[0]).filterIsInstance<TextView>().single { it.tag=="settings-preference-description" }
+            assertEquals(c.get().getString(R.string.review_reframe),brief.text.toString())
+            assertTrue(all(rows[1]).none { it.tag=="settings-preference-description" })
+            val rules=c.get().getString(R.string.text_712623100497)
+            assertFalse(all(root()).filterIsInstance<TextView>().any { it.text.toString()==rules })
+            resetInfo.performClick()
+            val help=ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(help.isShowing)
+            assertTrue(all(requireNotNull(help.window).decorView).filterIsInstance<TextView>().any { it.text.toString()==rules })
+            assertEquals(reset,prefs.resetOnImport)
+            assertEquals(restore,prefs.restoreLastPhoto)
+            help.cancel()
+            assertFalse(help.isShowing)
             rows[0].getChildAt(0).performClick();assertEquals(!reset,prefs.resetOnImport);assertEquals(restore,prefs.restoreLastPhoto)
             (rows[1].getChildAt(1) as Switch).performClick();assertEquals(!restore,prefs.restoreLastPhoto)
-            all(root()).single{it.tag=="settings-log-notes-toggle"}.performClick()
+            all(root()).single{it.tag=="settings-diagnostics-open"}.performClick()
+            val logDialog=ShadowAlertDialog.getLatestAlertDialog()
+            all(requireNotNull(logDialog.window).decorView).single{it.tag=="settings-log-notes-toggle"}.performClick()
             c.recreate()
-            assertEquals(View.VISIBLE,all(root()).single{it.tag=="settings-log-notes"}.visibility)
+            shadowOf(Looper.getMainLooper()).idle()
+            val restored=ShadowAlertDialog.getLatestAlertDialog()
+            assertNotSame(logDialog,restored);assertTrue(restored.isShowing)
+            assertEquals(View.VISIBLE,all(requireNotNull(restored.window).decorView).single{it.tag=="settings-log-notes"}.visibility)
             assertEquals(listOf(!reset,!restore),all(root()).filterIsInstance<Switch>().map{it.isChecked})
         }}finally{prefs.resetOnImport=reset;prefs.restoreLastPhoto=restore}
+    }
+
+    @Test fun diagnosticsShortcutOpensTheSamePanelAndOnlySharesAfterAnExplicitTap(){
+        val app=RuntimeEnvironment.getApplication()
+        L10n.choose(app,"zh")
+        dev.filmroom.diagnostics.Diagnostics.initialize(app)
+        val intent=Intent(app,SettingsActivity::class.java).putExtra("showDiagnostics",true)
+        Robolectric.buildActivity(SettingsActivity::class.java,intent).setup().use { c ->
+            val activity=c.get()
+            val panel=ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(panel.isShowing)
+            val children=all(requireNotNull(panel.window).decorView)
+            children.filterIsInstance<RadioButton>().single { it.text.toString()==activity.getString(R.string.review_minutes,5) }.performClick()
+            assertNull(shadowOf(activity).nextStartedActivity)
+            val share=children.single { it.tag=="settings-log-share" }
+            share.performClick()
+            val deadline=System.nanoTime()+10_000_000_000L
+            while(!share.isEnabled && System.nanoTime()<deadline){
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
+                Thread.sleep(5)
+            }
+            assertTrue(share.isEnabled)
+            val chooser=requireNotNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(Intent.ACTION_CHOOSER,chooser.action)
+            val send=requireNotNull(chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+            assertEquals(Intent.ACTION_SEND,send.action)
+            assertEquals("text/plain",send.type)
+            assertEquals(activity.getString(R.string.text_22a603ffe91d,5),send.getStringExtra(Intent.EXTRA_SUBJECT))
+            val uri=requireNotNull(send.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM))
+            assertEquals(activity.packageName+".diagnostics",uri.authority)
+            assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION,send.flags)
+            assertEquals(uri,send.clipData!!.getItemAt(0).uri)
+        }
     }
 }

@@ -33,10 +33,13 @@ class EffectExportDialogHostTest {
             activity.setTheme(R.style.AppTheme)
             for (live in listOf(false, true)) {
                 val estimate = CompletableDeferred<List<EffectExportOption>>()
+                val notification = View(activity)
                 val confirmed = async(start = CoroutineStart.UNDISPATCHED) {
-                    activity.chooseEffectExportSize(live) { estimate.await() }
+                    if (live) activity.chooseEffectExportSize(live, notification) { estimate.await() }
+                    else activity.chooseEffectExportSize(live) { estimate.await() }
                 }
                 val dialog = ShadowAlertDialog.getLatestAlertDialog()
+                assertEquals(live, views(dialog.window!!.decorView).any { it === notification })
                 val export = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 assertFalse(export.isEnabled)
                 estimate.complete(listOf(

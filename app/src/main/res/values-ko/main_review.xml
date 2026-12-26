@@ -3,7 +3,7 @@
     <string name="review_language">언어 / Language</string>
     <string name="review_reframe">새 사진의 구도는 항상 초기화됩니다.</string>
     <string name="review_confirm_each">삭제할 때마다 확인합니다.</string>
-    <string name="review_log_period">로그 시간 범위</string>
+    <string name="review_log_period">최근</string>
     <string name="review_minutes">%1$d분</string>
     <string name="review_custom">직접 입력</string>
     <string name="review_backup_out">ZIP 파일로 저장</string>
@@ -37,4 +37,7 @@
     <string name="review_play_live">Live Photo 보기</string>
     <string name="review_finish">완료</string>
     <string name="review_more">자세히 보기</string>
+    <string name="review_minutes_label">분</string>
+    <string name="review_log_summary">사진과 위치가 제외된 익명 로그만 공유됩니다.</string>
+    <string name="review_history_help">사진 및 삭제 설정</string>
 </resources>

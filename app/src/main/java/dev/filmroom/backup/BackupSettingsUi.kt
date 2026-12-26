@@ -54,7 +54,7 @@ internal class BackupSettingsUi(private val activity: ComponentActivity) {
             setSingleLine(false); maxLines=Int.MAX_VALUE; ellipsize=null; minHeight=dp(68)
             setPadding(0,dp(12),0,dp(12));setLineSpacing(dp(3).toFloat(),1f)
             background=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x21FFFFFF),null,sheetSurface(activity,Color.WHITE,8))
-            setCompoundDrawablesRelativeWithIntrinsicBounds(icon,0,0,0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(icon,0,R.drawable.ic_flow_right,0)
             compoundDrawablePadding=dp(12); compoundDrawableTintList=android.content.res.ColorStateList.valueOf(FilmroomPalette.muted)
         }
         val export=action(R.string.backup_export,R.string.review_backup_out,R.drawable.ic_export,"backup-export").apply {
@@ -64,10 +64,27 @@ internal class BackupSettingsUi(private val activity: ComponentActivity) {
             setOnClickListener { launchPicker { open.launch(arrayOf("application/zip","application/x-zip-compressed","application/json","application/octet-stream","text/plain")) } }
         }
         buttons=listOf(export,import)
-        parent.addView(export,LinearLayout.LayoutParams(-1,-2))
-        parent.addView(View(activity).apply{setBackgroundColor(FilmroomPalette.divider)},LinearLayout.LayoutParams(-1,1))
-        parent.addView(import,LinearLayout.LayoutParams(-1,-2))
-        parent.addView(note(R.string.review_backup_note))
+        parent.addView(LinearLayout(activity).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(14),0,dp(14),0)
+            background=sheetSurface(activity,FilmroomPalette.raised)
+            addView(export,LinearLayout.LayoutParams(-1,-2))
+            addView(View(activity).apply{setBackgroundColor(FilmroomPalette.divider)},LinearLayout.LayoutParams(-1,1))
+            addView(import,LinearLayout.LayoutParams(-1,-2))
+        },LinearLayout.LayoutParams(-1,-2))
+        val scope=note(R.string.backup_description).apply{visibility=View.GONE}
+        parent.addView(LinearLayout(activity).apply {
+            gravity=Gravity.CENTER_VERTICAL
+            addView(note(R.string.review_backup_note),LinearLayout.LayoutParams(0,-2,1f))
+            addView(android.widget.ImageButton(activity).apply{
+                setImageResource(R.drawable.ic_info)
+                imageTintList=android.content.res.ColorStateList.valueOf(FilmroomPalette.muted)
+                setBackgroundColor(Color.TRANSPARENT)
+                contentDescription=activity.getString(R.string.backup_title)+" · "+activity.getString(R.string.review_more)
+                setOnClickListener{scope.visibility=if(scope.visibility==View.GONE)View.VISIBLE else View.GONE}
+            },LinearLayout.LayoutParams(dp(48),dp(48)))
+        })
+        parent.addView(scope)
         updateButtons()
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -76,7 +93,11 @@ internal class BackupSettingsUi(private val activity: ComponentActivity) {
                     updateButtons()
                     when(state) {
                         is AppBackupViewModel.State.Idle -> Unit
-                        is AppBackupViewModel.State.Busy -> show(AlertDialog.Builder(activity).setMessage(R.string.backup_working).setCancelable(false))
+                        is AppBackupViewModel.State.Busy -> show(AlertDialog.Builder(activity).setView(LinearLayout(activity).apply {
+                            gravity=Gravity.CENTER_VERTICAL;setPadding(dp(20),dp(20),dp(20),dp(20))
+                            addView(android.widget.ProgressBar(activity),LinearLayout.LayoutParams(dp(26),dp(26)).apply{marginEnd=dp(14)})
+                            addView(note(R.string.backup_working))
+                        }).setCancelable(false))
                         is AppBackupViewModel.State.Preview -> preview(state)
                         is AppBackupViewModel.State.Finished -> show(AlertDialog.Builder(activity)
                             .setTitle(R.string.backup_done)

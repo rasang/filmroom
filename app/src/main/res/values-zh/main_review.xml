@@ -3,7 +3,7 @@
     <string name="review_language">语言 / Language</string>
     <string name="review_reframe">新照片始终重新构图。</string>
     <string name="review_confirm_each">每次删除仍需确认。</string>
-    <string name="review_log_period">日志时间范围</string>
+    <string name="review_log_period">最近</string>
     <string name="review_minutes">%1$d 分钟</string>
     <string name="review_custom">自定义</string>
     <string name="review_backup_out">保存 ZIP 文件</string>
@@ -37,4 +37,7 @@
     <string name="review_play_live">查看实况</string>
     <string name="review_finish">完成</string>
     <string name="review_more">查看说明</string>
+    <string name="review_minutes_label">分钟</string>
+    <string name="review_log_summary">仅分享脱敏日志，不含照片或位置。</string>
+    <string name="review_history_help">照片与删除偏好</string>
 </resources>

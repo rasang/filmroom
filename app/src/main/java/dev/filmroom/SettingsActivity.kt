@@ -48,6 +48,8 @@ class SettingsActivity : ComponentActivity() {
     private var shareJob:Job?=null
     private var pending:AlertDialog?=null
     private var logNotesExpanded=false
+    private var subSheet: AlertDialog?=null
+    private var openPanel: String?=null
     private fun dp(value:Int)=(value*resources.displayMetrics.density).toInt()
     private fun label(value:String,size:Float,color:Int=ink)=TextView(this).apply {
         text=value;textSize=size;setTextColor(color);setPadding(0,dp(8),0,dp(8))
@@ -187,10 +189,21 @@ class SettingsActivity : ComponentActivity() {
                 }
             };historySection.addView(row)
         }
-        historySection.addView(label(getString(R.string.review_confirm_each),12f,muted))
-        backupUi.addTo(section(R.string.backup_title,"backup"))
-        val diagnosticSection=section(R.string.settings_group_diagnostics,"diagnostics")
-        diagnosticSection.addView(label(getString(R.string.review_log_period),15f))
+        val tip=label(HistoryText.SETTING_NOTE.text(this),13f,muted).apply{ visibility=View.GONE }
+        content.addView(label(getString(R.string.review_confirm_each),13f,muted))
+        content.addView(label(getString(R.string.review_history_help),13f).apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_info,0,0,0)
+            compoundDrawablePadding=dp(8)
+            compoundDrawableTintList=ColorStateList.valueOf(muted)
+            minHeight=dp(48); gravity=Gravity.CENTER_VERTICAL
+            setOnClickListener{tip.visibility=if(tip.visibility==View.GONE) View.VISIBLE else View.GONE}
+        })
+        content.addView(tip)
+        val backupSection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        backupUi.addTo(backupSection)
+        val diagnosticSection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        diagnosticSection.addView(label(getString(R.string.review_log_period),13f,muted))
+
         val segmented = resources.configuration.fontScale<=1.3f && resources.configuration.screenWidthDp>=320
         radios=RadioGroup(this).apply{
             orientation=if(segmented) RadioGroup.HORIZONTAL else RadioGroup.VERTICAL
@@ -215,15 +228,19 @@ class SettingsActivity : ComponentActivity() {
             inputType=InputType.TYPE_CLASS_NUMBER;hint="1–1440";contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_75a879d2307c)
             setTextColor(ink);setHintTextColor(muted);minHeight=dp(48);isSaveEnabled=false
         }
-        diagnosticSection.addView(field)
+        val minutesRow=LinearLayout(this).apply {
+            gravity=Gravity.CENTER_VERTICAL
+            addView(field,LinearLayout.LayoutParams(0,-2,1f))
+            addView(label(getString(R.string.review_minutes_label),14f,muted))
+        }
+        diagnosticSection.addView(minutesRow)
         val saved=getSharedPreferences("diagnostic-ui",0).getInt("minutes",15).coerceIn(1,1440)
         val selected=savedInstanceState?.getInt("selection") ?: values.indexOf(saved)
         field.setText(savedInstanceState?.getString("custom") ?: if(saved !in values)saved.toString() else "")
         radios.check(if(selected in ids.indices)ids[selected] else custom.id)
-        fun updateEnabled(){field.isEnabled=radios.checkedRadioButtonId==custom.id;field.visibility=if(field.isEnabled)View.VISIBLE else View.GONE}
+        fun updateEnabled(){field.isEnabled=radios.checkedRadioButtonId==custom.id;minutesRow.visibility=if(field.isEnabled)View.VISIBLE else View.GONE;field.visibility=minutesRow.visibility}
         radios.setOnCheckedChangeListener{_,_->updateEnabled()};updateEnabled()
-        divider(diagnosticSection)
-        diagnosticSection.addView(label(getString(R.string.settings_log_privacy_summary),13f,muted).apply{tag="settings-log-summary";setLineSpacing(dp(3).toFloat(),1f)})
+        diagnosticSection.addView(label(getString(R.string.review_log_summary),13f,muted).apply{tag="settings-log-summary";setLineSpacing(dp(3).toFloat(),1f)})
         val notes=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="settings-log-notes"
             addView(label(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1fdccd5c32ea),13f,muted).apply{setLineSpacing(dp(3).toFloat(),1f)})
             addView(label(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_546989732ef0),13f,muted).apply{setLineSpacing(dp(3).toFloat(),1f)})
@@ -239,6 +256,7 @@ class SettingsActivity : ComponentActivity() {
         notesToggle.setOnClickListener{logNotesExpanded=!logNotesExpanded;updateNotes()};updateNotes()
         diagnosticSection.addView(notesToggle,LinearLayout.LayoutParams(-1,-2));diagnosticSection.addView(notes)
         share=Button(this).apply {
+            tag="settings-log-share"
             text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d09e99fe27d8);isAllCaps=false;textSize=16f;minHeight=dp(48);setTextColor(ink)
             background=sheetSurface(context,0xff343434.toInt())
             setOnClickListener {
@@ -250,11 +268,51 @@ class SettingsActivity : ComponentActivity() {
             }
         }
         diagnosticSection.addView(share,LinearLayout.LayoutParams(-1,-2).apply {topMargin=dp(8);bottomMargin=dp(8)})
+        fun panelEntry(key:String,title:Int,body:LinearLayout) {
+            val card=LinearLayout(this).apply {
+                tag="settings-section:$key"
+                background=sheetSurface(context,FilmroomPalette.surface,16)
+            }
+            val entry=LinearLayout(this).apply {
+                tag="settings-$key-open"
+                gravity=Gravity.CENTER_VERTICAL
+                minimumHeight=dp(58);setPadding(dp(16),dp(4),dp(16),dp(4))
+                addView(label(getString(title),16f).apply{tag="settings-heading:$key"},LinearLayout.LayoutParams(0,-2,1f))
+                addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_flow_right)
+                    imageTintList=ColorStateList.valueOf(muted)
+                },LinearLayout.LayoutParams(dp(18),dp(18)))
+                setOnClickListener {
+                    if(subSheet?.isShowing==true || pending?.isShowing==true)return@setOnClickListener
+                    haptic()
+                    openPanel=key
+                    val d=AlertDialog.Builder(this@SettingsActivity).setTitle(title).create()
+                    subSheet=d
+                    d.setOnDismissListener{
+                        if(subSheet===d){openPanel=null;subSheet=null}
+                    }
+                    d.presentSheet(getString(title),body)
+                }
+            }
+            card.addView(entry,LinearLayout.LayoutParams(-1,-2))
+            content.addView(card,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
+        }
+        panelEntry("backup",R.string.backup_title,backupSection)
+        panelEntry("diagnostics",R.string.settings_group_diagnostics,diagnosticSection)
         updateUi.addTo(content)
         root.addView(ScrollView(this).apply{isFillViewport=true;tag="settings-scroll";addView(content)},LinearLayout.LayoutParams(-1,0,1f))
         setContentView(root)
+        val requested=savedInstanceState?.getString("openPanel")
+            ?: if(savedInstanceState==null && intent.getBooleanExtra("showDiagnostics",false))"diagnostics" else null
+        if(requested!=null)content.findViewWithTag<View>("settings-$requested-open")?.performClick()
     }
-    override fun onSaveInstanceState(out:Bundle){out.putBoolean("logNotesExpanded",logNotesExpanded);out.putInt("selection",ids.indexOf(radios.checkedRadioButtonId));out.putString("custom",field.text.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){
+        out.putString("openPanel",openPanel)
+        out.putBoolean("logNotesExpanded",logNotesExpanded)
+        out.putInt("selection",ids.indexOf(radios.checkedRadioButtonId))
+        out.putString("custom",field.text.toString())
+        super.onSaveInstanceState(out)
+    }
     private fun shareDiagnostics(minutes:Int){
         if(shareJob?.isCompleted==false)return
         share.isEnabled=false
@@ -271,5 +329,5 @@ class SettingsActivity : ComponentActivity() {
             finally{dialog.dismiss();if(pending===dialog)pending=null;share.isEnabled=true}
         }
     }
-    override fun onDestroy(){if(::updateUi.isInitialized)updateUi.close();if(::backupUi.isInitialized)backupUi.close();pending?.dismiss();pending=null;super.onDestroy()}
+    override fun onDestroy(){subSheet?.dismiss();subSheet=null;if(::updateUi.isInitialized)updateUi.close();if(::backupUi.isInitialized)backupUi.close();pending?.dismiss();pending=null;super.onDestroy()}
 }

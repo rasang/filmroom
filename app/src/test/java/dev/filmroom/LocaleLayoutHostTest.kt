@@ -90,7 +90,19 @@ class LocaleLayoutHostTest {
             }
             Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
                 capture(c.get(),tag,"settings",w,h)
-                assertNotNull(c.get().findViewById<ViewGroup>(android.R.id.content).findViewWithTag<View>("language-setting"))
+                val content=c.get().findViewById<ViewGroup>(android.R.id.content)
+                val selector=requireNotNull(content.findViewWithTag<View>("language-setting"))
+                assertTrue(selector.isShown && selector.isClickable && selector.height>=48)
+                val labels=all(selector).filterIsInstance<TextView>()
+                assertEquals(listOf(c.get().getString(R.string.review_language),L10n.nativeNames[L10n.supported.indexOf(tag)]),
+                    labels.map { it.text.toString() })
+                labels.forEach { v ->
+                    val layout=requireNotNull(v.layout)
+                    for (line in 0 until layout.lineCount) {
+                        assertEquals(0,layout.getEllipsisCount(line))
+                        assertTrue(layout.getLineMax(line)<=layout.width+1f)
+                    }
+                }
             }
             Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->
                 val jobs=listOf(

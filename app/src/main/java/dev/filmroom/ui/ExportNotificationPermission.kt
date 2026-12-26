@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.view.Gravity
 import android.view.View
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -35,6 +36,10 @@ class ExportNotificationPermission(private val activity:ComponentActivity) {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0,ui.dp(12),0,ui.dp(12))
             minimumHeight = ui.dp(55)
+            addView(ImageView(activity).apply {
+                setImageResource(R.drawable.ic_flow_bell)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },LinearLayout.LayoutParams(ui.dp(18),ui.dp(18)).apply { marginEnd=ui.dp(10) })
             addView(ui.column().apply {
                 addView(ui.label(L10n.text(R.string.flow_notify)))
                 addView(ui.label(L10n.text(R.string.flow_notify_optional),12f,ui.muted).apply { setPadding(0,ui.dp(4),0,0) })

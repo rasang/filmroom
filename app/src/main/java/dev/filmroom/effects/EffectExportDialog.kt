@@ -21,6 +21,7 @@ import kotlinx.coroutines.withContext
 /** Shared by editor output and both motion export actions in the effect viewer. */
 internal suspend fun Activity.chooseEffectExportSize(
     live: Boolean,
+    notificationRow: View? = null,
     estimate: suspend () -> List<EffectExportOption>
 ): EffectExportQuality? = coroutineScope {
     if (isFinishing || isDestroyed) return@coroutineScope null
@@ -39,6 +40,7 @@ internal suspend fun Activity.chooseEffectExportSize(
         setPadding(dp(24), dp(8), dp(24), dp(8))
         addView(message)
         addView(choices)
+        notificationRow?.let { addView(it) }
     }
     val dialog = AlertDialog.Builder(this@chooseEffectExportSize)
         .setTitle(if (live) R.string.effect_export_live_title else R.string.effect_export_video_title)

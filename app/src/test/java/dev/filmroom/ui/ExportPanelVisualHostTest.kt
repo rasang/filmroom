@@ -144,7 +144,7 @@ class ExportPanelVisualHostTest {
                     assertTrue(root.findViewWithTag<TextView>("export-summary").text.contains("4096"))
                     d.cancel()
                     val record=ExportHistorySnapshot("review","fingerprint",ExportJobState.COMPLETED,null,1798185600000L,"IMG_2874.jpg")
-                    val history=showHistoryChoice(a,ExportHistoryAction.SINGLE,false,record=record){_,_->fail()}
+                    val history=showHistoryChoice(a,ExportHistoryAction.SINGLE,false,record=record,preview=bitmap){_,_->fail()}
                     capture(history,"remove-$name",width,800)
                     all(history.window!!.decorView).filterIsInstance<RadioButton>().last().performClick()
                     capture(history,"remove-both-$name",width,800)

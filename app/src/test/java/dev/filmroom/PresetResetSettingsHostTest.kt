@@ -142,11 +142,28 @@ class PresetResetSettingsHostTest {
     }
     @Test(timeout=30000) fun settingsPreservesCustomInputOnRecreationAndRejectsOutOfRangeWithoutSharing(){
         Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
-            val a=c.get();all(root(a)).filterIsInstance<RadioButton>().single{it.text.toString()=="自定义分钟数"}.performClick()
-            val field=all(root(a)).filterIsInstance<EditText>().single();field.setText("1441")
-            button(a,"分享 TXT 日志").performClick();assertNotNull(field.error);assertNull(shadowOf(a).nextStartedActivity)
+            val a=c.get()
+            assertTrue(all(root(a)).single{it.tag=="settings-diagnostics-open"}.performClick())
+            val panel=ShadowAlertDialog.getLatestAlertDialog()
+            assertTrue(panel.isShowing)
+            val views=all(requireNotNull(panel.window).decorView)
+            val options=views.filterIsInstance<RadioButton>()
+            val field=views.filterIsInstance<EditText>().single()
+            options.single{it.text.toString()==a.getString(R.string.review_minutes,15)}.performClick()
+            assertFalse(field.isEnabled);assertEquals(View.GONE,field.visibility)
+            options.single{it.text.toString()==a.getString(R.string.review_custom)}.performClick()
+            assertTrue(field.isEnabled);assertTrue(field.isShown)
+            field.setText("1441")
+            val share=views.single{it.tag=="settings-log-share"} as Button
+            assertEquals("分享 TXT 日志",share.text.toString())
+            share.performClick();assertNotNull(field.error);assertNull(shadowOf(a).nextStartedActivity)
             field.setText("42");c.recreate()
-            val restored=all(root(c.get())).filterIsInstance<EditText>().single();assertEquals("42",restored.text.toString());assertTrue(restored.isEnabled)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
+            val reopened=ShadowAlertDialog.getLatestAlertDialog()
+            assertNotSame(panel,reopened);assertTrue(reopened.isShowing)
+            val restored=all(requireNotNull(reopened.window).decorView).filterIsInstance<EditText>().single()
+            assertEquals("42",restored.text.toString());assertTrue(restored.isEnabled)
+            assertTrue(restored.isShown)
         }
     }
     @Test(timeout=30000) fun settingsChoicesPersistAndColdRestoreOffDoesNotClearSavedSession(){

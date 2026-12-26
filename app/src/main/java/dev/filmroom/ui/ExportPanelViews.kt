@@ -107,7 +107,7 @@ internal class ExportPanelViews(private val context: Context) {
         }
     }
     fun lead() = Lead()
-    inner class Disclosure(caption: CharSequence) {
+    inner class Disclosure(caption: CharSequence, private val isHelp: Boolean = false) {
         val title = label(caption)
         val value = label("",14f,muted).apply { gravity = Gravity.END }
         private val arrow = object : View(context) {
@@ -116,6 +116,16 @@ internal class ExportPanelViews(private val context: Context) {
                 strokeWidth = resources.displayMetrics.density * 1.6f
             }
             override fun onDraw(canvas: Canvas) {
+                if (isHelp) {
+                    paint.style = Paint.Style.FILL
+                    canvas.drawPath(Path().apply {
+                        moveTo(0f,height*.24f)
+                        lineTo(width*.72f,height*.5f)
+                        lineTo(0f,height*.76f)
+                        close()
+                    },paint)
+                    return
+                }
                 canvas.drawLine(width*.35f,height*.21f,width*.65f,height*.5f,paint)
                 canvas.drawLine(width*.65f,height*.5f,width*.35f,height*.79f,paint)
             }
@@ -124,9 +134,14 @@ internal class ExportPanelViews(private val context: Context) {
             minimumHeight = dp(53)
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0,dp(9),0,dp(9))
-            addView(title,LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=dp(6) })
-            addView(value,LinearLayout.LayoutParams(0,-2,1f))
-            addView(arrow,LinearLayout.LayoutParams(dp(16),dp(16)).apply { marginStart=dp(4) })
+            if (isHelp) {
+                addView(arrow,LinearLayout.LayoutParams(dp(10),dp(16)).apply { marginEnd=dp(3) })
+                addView(title,LinearLayout.LayoutParams(0,-2,1f))
+            } else {
+                addView(title,LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=dp(6) })
+                addView(value,LinearLayout.LayoutParams(0,-2,1f))
+                addView(arrow,LinearLayout.LayoutParams(dp(16),dp(16)).apply { marginStart=dp(4) })
+            }
             isFocusable = true
             background = RippleDrawable(ColorStateList.valueOf(0x20ffffff),null,shape(Color.WHITE,8))
         }

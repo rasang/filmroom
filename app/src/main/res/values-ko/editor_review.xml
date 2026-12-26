@@ -33,4 +33,8 @@
     <string name="ed_hidden">필름을 바꿔도 표시하지 않습니다.</string>
     <string name="ed_trial">미리보기</string>
     <string name="ed_cancel_update">미리보기 업데이트 취소</string>
+    <string name="ed_smaller">해상도가 더 낮은 사본을 선택하세요</string>
+    <string name="ed_diagnose">진단 정보를 보거나 나중에 다시 시도하세요</string>
+    <string name="ed_zero">%1$s 0 ›</string>
+    <string name="ed_location_details">사진에 저장된 촬영 위치만 읽으며 현재 위치는 수집하지 않습니다. 권한을 거부해도 편집할 수 있습니다. 이미 제거된 위치 정보는 복원할 수 없습니다.</string>
 </resources>

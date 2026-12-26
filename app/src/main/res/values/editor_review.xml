@@ -35,4 +35,8 @@
     <string name="ed_hidden">Stays hidden when changing films.</string>
     <string name="ed_trial">Preview</string>
     <string name="ed_cancel_update">Cancel preview update</string>
+    <string name="ed_smaller">Choose a lower-resolution copy</string>
+    <string name="ed_diagnose">View diagnostics or try again later</string>
+    <string name="ed_zero">%1$s is 0 ›</string>
+    <string name="ed_location_details">Only reads the location embedded in the photo, never your current location. You can still edit if you decline access. Location removed from a gallery or shared copy cannot be restored.</string>
 </resources>

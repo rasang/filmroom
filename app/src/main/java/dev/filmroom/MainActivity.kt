@@ -964,33 +964,60 @@ class MainActivity:ComponentActivity() {
         straightenDial?.angle=straighten
         straightenReset?.let{enabled(it,s.editable && s.compositionEditing && straighten!=0.0)}
     }
+    private var importErrorKey:String?=null
     private var importErrorView:View?=null
     private fun showImportError(s:EditorUiState){
         val failure=s.importFailure
-        if(failure==null || s.busy!=null){
-            importErrorView?.let { homeMotionFrame.removeView(it) }
-            importErrorView=null
-            return
-        }
-        if(importErrorView!=null)return
-        val reason=dev.filmroom.i18n.ToastText.forMessage(failure)
-        val panel=LinearLayout(this).apply {
-            orientation=LinearLayout.VERTICAL
-            tag="import-failure";background=shape(surface)
-            setPadding(dp(12),dp(6),dp(12),dp(4))
-            addView(row().apply {
-                addView(text(reason,14f).apply { accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE },LinearLayout.LayoutParams(0,-2,1f))
-                addView(iconButton(getString(android.R.string.cancel),android.R.drawable.ic_menu_close_clear_cancel){model.dismissImportFailure()})
+        val engine=failure==null && s.engineUnavailableDisplay!=null && lastEngineNotice==null
+        val key=if(engine)"engine" else failure?.let { "${s.messageAttempt}:${it.key}" }
+        if(importErrorView!=null && importErrorKey==key && s.busy==null)return
+        importErrorView?.let { homeMotionFrame.removeView(it) }
+        importErrorView=null
+        if(key==null || s.busy!=null)return
+        val code=if(engine)R.string.toast_engine else dev.filmroom.i18n.ToastText.resourceForKey(failure?.key)
+        val diagnostics=code==R.string.toast_engine
+        val smaller=code in listOf(R.string.toast_raw_pixel_limit,R.string.toast_raster_pixel_limit,
+            R.string.toast_file_limit,R.string.toast_memory,R.string.toast_edge_limit_30000,R.string.toast_edge_limit_32768)
+        val reason=if(engine)getString(code) else dev.filmroom.i18n.ToastText.forMessage(failure)
+        val panel=row().apply {
+            tag="import-failure"
+            background=shape(surface)
+            setPadding(dp(10),dp(8),dp(4),dp(8))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_info)
+                imageTintList=ColorStateList.valueOf(accent)
+            },LinearLayout.LayoutParams(dp(22),dp(22)).apply { marginEnd=dp(10) })
+            addView(LinearLayout(context).apply {
+                orientation=LinearLayout.VERTICAL
+                isFocusable=true
+                addView(text(reason,15f).apply { accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE })
+                addView(text(getString(when {
+                    diagnostics -> R.string.ed_diagnose
+                    smaller -> R.string.ed_smaller
+                    else -> R.string.ed_again
+                }),13f,accent))
+                setOnClickListener {
+                    haptic()
+                    if(diagnostics) {
+                        if(!settingsOpening) {
+                            settingsOpening=true
+                            startActivity(Intent(this@MainActivity,SettingsActivity::class.java).putExtra("showDiagnostics",true))
+                        }
+                    } else importDialog()
+                }
+            },LinearLayout.LayoutParams(0,-2,1f))
+            if(!diagnostics && !smaller && failure!=null)addView(button(getString(R.string.ed_reason)){
+                val safe=failure.takeIf{it.args.isEmpty()}?.render() ?: getString(R.string.text_c976e3b99689)
+                AlertDialog.Builder(this@MainActivity).create().presentSheet(reason,text(safe),.7f)
             })
-            addView(row().apply {
-                addView(button(getString(R.string.ed_reason)){
-                    val safe=failure.takeIf{it.args.isEmpty()}?.render() ?: getString(R.string.text_c976e3b99689)
-                    AlertDialog.Builder(this@MainActivity).create().presentSheet(reason,text(safe),.7f)
-                },LinearLayout.LayoutParams(0,-2,1f))
-                addView(button(getString(R.string.ed_again),primary=true){importDialog()},LinearLayout.LayoutParams(0,-2,1f))
+            addView(iconButton(getString(R.string.review_close),R.drawable.ic_close){
+                if(engine)lastEngineNotice=s.engineUnavailableDisplay
+                else model.dismissImportFailure()
+                showImportError(model.state.value)
             })
         }
         importErrorView=panel
+        importErrorKey=key
         homeMotionFrame.addView(panel,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM).apply{setMargins(dp(12),0,dp(12),dp(if(s.photo==null)8 else 64))})
     }
     private fun showStatus(s:EditorUiState){
@@ -1012,10 +1039,9 @@ class MainActivity:ComponentActivity() {
             toast(getString(R.string.independent_border_legacy_retired_toast))
         }
         val message=s.messageDisplay?.takeUnless{it==s.photo?.developmentWarning||s.recoveryFailed||s.restoreRetryAvailable}
-        if(s.importFailure==null&&message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
+        if((s.importFailure==null || s.messageUi!==s.importFailure)&&message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
         lastToastMessage=message;lastToastAttempt=s.messageAttempt
-        if(s.engineUnavailableDisplay!=null&&s.engineUnavailableDisplay!=lastEngineNotice)Toast.makeText(this,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.toast_engine),Toast.LENGTH_LONG).show()
-        lastEngineNotice=s.engineUnavailableDisplay
+        if(s.engineUnavailableDisplay==null)lastEngineNotice=null
     }
     private fun dismissExportProgress(){
         exportProgressDialog?.dismiss();exportProgressDialog=null
@@ -1993,12 +2019,19 @@ class MainActivity:ComponentActivity() {
         val values=row().also{heading.addView(it,LinearLayout.LayoutParams(-2,-2))}
         val params=model.state.value.parameters
         val type=when(control.id){
+            "grainSize" -> if(params.grain<=0)"grain" else null
+            "halationSize" -> if(params.halation<=0)"halation" else null
             "diffusionSize","diffusionStrength" -> if(params.diffusionFilter=="off")"diffusionFilter" else null
             "printDiffusionSize","printDiffusionStrength" -> if(params.printDiffusionFilter=="off" && params.outputRoute=="print")"printDiffusionFilter" else null
             else->null
         }
-        if(type!=null)values.addView(text(getString(R.string.ed_type),13f,accent).apply{
-            tag="select-diffusion-type"
+        val dependencyLabel=when(type) {
+            "grain" -> getString(R.string.ed_zero,getString(R.string.text_5acbd63667a0))
+            "halation" -> getString(R.string.ed_zero,getString(R.string.text_e8b4d7c5c3d2))
+            else -> getString(R.string.ed_type)
+        }
+        if(type!=null)values.addView(text(dependencyLabel,13f,accent).apply{
+            tag=if(type=="grain" || type=="halation")"select-$type" else "select-diffusion-type"
             minimumHeight=dp(48);setPadding(dp(8),0,dp(10),0)
             isFocusable=true
             setOnClickListener {
@@ -2158,7 +2191,7 @@ class MainActivity:ComponentActivity() {
         if(!model.state.value.startupReady||model.state.value.busy!=null)return
         val dialog=AlertDialog.Builder(this).setNegativeButton(R.string.text_7eefaaff791f,null).create()
         val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
-        val details=text(getString(R.string.photo_location_import_help),13f,muted).apply {
+        val details=text(getString(R.string.ed_location_details),13f,muted).apply {
             tag="import-location-details";visibility=View.GONE
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
@@ -2218,7 +2251,7 @@ class MainActivity:ComponentActivity() {
                     val support=EffectLivePhotoExporter.preflight(this@MainActivity)
                     ensureActive()
                     if(support.unsupported){toast(getString(R.string.home_live_unsupported));return@launch}
-                    val quality=chooseEffectExportSize(live=true) {
+                    val quality=chooseEffectExportSize(live=true,notificationRow=exportBackgroundGuidance.optionsNotification()) {
                         DirectLiveExport.exportOptions(photo,snapshot.parameters,kind)
                     } ?: return@launch
                     val current=model.state.value

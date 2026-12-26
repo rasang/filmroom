@@ -4,6 +4,7 @@ import dev.filmroom.R
 import dev.filmroom.i18n.L10n
 import android.app.Activity
 import android.app.AlertDialog
+import android.graphics.Bitmap
 import android.content.res.ColorStateList
 import android.os.Bundle
 import android.view.View
@@ -55,7 +56,7 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
             operation?.let{queue?.store?.releaseHistory(it)}
         }
     }
-    fun request(action:ExportHistoryAction,snapshots:List<ExportHistorySnapshot>){
+    fun request(action:ExportHistoryAction,snapshots:List<ExportHistorySnapshot>,preview:Bitmap?=null){
         if(busy || chooser?.isShowing==true)return
         restoredId?.let{abandoned->
             // A lost OS callback is not approval and must not lock out a fresh explicit action.
@@ -64,13 +65,13 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
                 try{withContext(NonCancellable+Dispatchers.IO){queue?.store?.readHistoryOperation(abandoned)?.let{old->queue?.store?.releaseHistory(old);queue?.store?.updateHistoryOperation(old.copy(status="abandoned"))}}}
                 catch(_:Exception){toast(HistoryText.INTERRUPTED)}
                 finally{busy=false;changed()}
-                request(action,snapshots)
+                request(action,snapshots,preview)
             };return
         }
         if(snapshots.isEmpty()){toast(HistoryText.PROTECTED);return}
         val saved=preferences.get(action)
         // A remembered mode is only a default, never consent for this deletion.
-        chooser=showHistoryPrompt(activity,action,snapshots.any{it.state==ExportJobState.FAILED},snapshots.size,saved, snapshots.singleOrNull()){mode,remember->
+        chooser=showHistoryPrompt(activity,action,snapshots.any{it.state==ExportJobState.FAILED},snapshots.size,saved, snapshots.singleOrNull(),preview){mode,remember->
             if(remember){try{preferences.set(action,mode)}catch(_:Exception){toast(HistoryText.SAVE_FAILED);return@showHistoryPrompt}}
             start(action,snapshots,mode==ExportHistoryMode.RECORDS_AND_PHOTOS)
         }.also{dialog->dialog.setOnDismissListener{if(chooser===dialog)chooser=null}}
@@ -221,7 +222,7 @@ private fun AlertDialog.showRemovalSheet(title: String, body: View): AlertDialog
 }
 
 private fun removalSubject(activity: ComponentActivity, ui: ExportPanelViews, body: LinearLayout,
-                           action: ExportHistoryAction, count: Int, record: ExportHistorySnapshot?) {
+                           action: ExportHistoryAction, count: Int, record: ExportHistorySnapshot?, preview: Bitmap?) {
     if (action==ExportHistoryAction.CLEAR) {
         body.addView(ui.label(L10n.text(R.string.flow_records_count,count),16f))
         body.addView(ui.hint(L10n.text(R.string.flow_active_safe)))
@@ -238,29 +239,21 @@ private fun removalSubject(activity: ComponentActivity, ui: ExportPanelViews, bo
     ).joinToString(" · ")
     if (lead.description.text.isEmpty()) lead.description.visibility=View.GONE
     body.addView(lead.root)
-    val uri=record.mediaUri ?: return
-    activity.lifecycleScope.launch {
-        val photo=withContext(Dispatchers.IO) {
-            try { ExportFinalPreview.decode(activity,uri,ui.dp(100).coerceIn(100,480)) }
-            catch (cancel:CancellationException) { throw cancel }
-            catch (_:Exception) { null }
-            catch (_:OutOfMemoryError) { null }
-        }
-        if (lead.root.isAttachedToWindow) lead.show(photo)
-    }
+    // Do not reopen a MediaStore URI here. Archive identity and access checks belong to the queue.
+    lead.show(preview)
 }
 
 /** Remembering a scope does not bypass the next confirmation. */
 internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int,
-        mode:ExportHistoryMode,record:ExportHistorySnapshot?=null,
+        mode:ExportHistoryMode,record:ExportHistorySnapshot?=null,preview:Bitmap?=null,
         onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
-    if (mode==ExportHistoryMode.ASK) return showHistoryChoice(activity,action,hasFailures,count,record=record,onConfirm=onConfirm)
+    if (mode==ExportHistoryMode.ASK) return showHistoryChoice(activity,action,hasFailures,count,record=record,preview=preview,onConfirm=onConfirm)
     val ui=ExportPanelViews(activity)
     val title=historyTitle(action,count).text(activity)
     val photos=mode==ExportHistoryMode.RECORDS_AND_PHOTOS
     val scope=if(photos) HistoryText.CONFIRM_PHOTOS else HistoryText.CONFIRM_RECORDS
     val body=ui.column()
-    removalSubject(activity,ui,body,action,count,record)
+    removalSubject(activity,ui,body,action,count,record,preview)
     body.addView(ui.label(scope.text(activity,count),15f))
     if (hasFailures) body.addView(ui.hint(HistoryText.RETRY_WARNING.text(activity)))
     return AlertDialog.Builder(activity).setTitle(title)
@@ -272,12 +265,12 @@ internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAc
 }
 
 internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int=1,
-        initialMode:ExportHistoryMode=ExportHistoryMode.ASK,record:ExportHistorySnapshot?=null,
+        initialMode:ExportHistoryMode=ExportHistoryMode.ASK,record:ExportHistorySnapshot?=null,preview:Bitmap?=null,
         onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
     val ui=ExportPanelViews(activity)
     val title=historyTitle(action,count).text(activity)
     val body=ui.column()
-    removalSubject(activity,ui,body,action,count,record)
+    removalSubject(activity,ui,body,action,count,record,preview)
     val only=ui.choice(removalLabel(action,false))
     val both=ui.choice(L10n.text(R.string.flow_also_delete))
     val group=RadioGroup(activity).apply {
