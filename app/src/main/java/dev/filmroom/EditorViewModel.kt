@@ -52,6 +52,10 @@ data class EditorUiState(
     val messageDisplay:String? get()=if(message==null)null else messageUi?.render() ?: if(messageIsDiagnostic)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.queue_original_details)+"\n"+message else message
     val busyDisplay:String? get()=if(busy==null)null else busyUi?.render() ?: busy
     val editable get()=startupReady && photo!=null && engineUnavailable==null && busy==null
+    // A plain editor frame already has the crop. Decorations must be stripped by
+    // using the uncropped composition source, then applying the picker's crop once.
+    internal val pickerFrameCropped get() = !parameters.filmBorder &&
+        parameters.activeIndependentBorder == null && !parameters.imprint.enabled
     val canExport get()=!compositionEditing && editable && !updating && rendered!=null && renderedParameters==parameters &&
         (photo?.rawProfileCorrections==null || photo.rawProfileCorrections==parameters.profileCorrections)
 }
@@ -90,17 +94,29 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         prepare={parameters,allowed->engine.prewarmFront(parameters,allowed)},cancelNative=engine::cancelPrewarm,
         interactiveIdle={renderJob?.isActive!=true && !mutable.value.exporting && !mutable.value.updating && !mutable.value.previewRefining})
     private var previewForeground=true
+    // Activity visibility and Live ownership change independently of the sheet.
+    // Neither is allowed to restart REFINED while the picker covers the editor.
+    internal var filmPickerExpanded = false
+        set(value) {
+            if (field == value) return
+            field = value
+            updateRefinementVisibility()
+        }
+    private val canRefinePreview get() = previewForeground && !filmPickerExpanded
     /** Speculative idle work is separate from the visible preview's refinement. */
     fun setPrewarmForeground(foreground:Boolean) { idlePrewarmer.setForeground(foreground) }
     /** Both the ordinary photo and the Live cover consume whole-photo REFINED frames. */
     fun setPreviewForeground(foreground:Boolean) {
-        val changed=previewForeground!=foreground
+        if (previewForeground == foreground) return
         previewForeground=foreground
-        if(!foreground && activeRefinementRequest!=null && renderJob?.isActive==true){
+        updateRefinementVisibility()
+    }
+    private fun updateRefinementVisibility() {
+        if(!canRefinePreview && activeRefinementRequest!=null && renderJob?.isActive==true){
             // Optional whole-photo refinement yields when invisible. QUICK may
             // finish, and durable export/detail own separate handles/lifecycles.
             cancelPreviewEngine();renderJob?.cancel()
-        } else if(foreground && changed)resumeDeferredRefinement()
+        } else if(canRefinePreview)resumeDeferredRefinement()
     }
     private var diagnosticPhoto:java.lang.ref.WeakReference<PhotoSource>?=null
     private var diagnosticSourceToken=0L
@@ -462,11 +478,23 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         processedPhoto=null;processedScience=null;processedBitmap=null;processedDetailed=false;processedBorder=null
         processedDiagnosticContext=null;interactiveBorderKey=null;interactiveBorderCache=null
     }
+    /** During RAW redevelopment the UI can still display the previous source's
+     * render. A matching file name or recipe does not give that frame ownership. */
+    internal fun filmPickerFrame(state: EditorUiState): Bitmap? {
+        val photo = state.photo ?: return null
+        val params = state.parameters
+        if (processedPhoto !== photo || state.compositionSource !== processedBitmap ||
+            processedBitmap?.isRecycled != false || state.renderedParameters != params ||
+            params.preImagingBorder || (photo.rawProfileCorrections != null &&
+                photo.rawProfileCorrections != params.profileCorrections)) return null
+        val result = if (state.pickerFrameCropped) state.rendered else state.compositionSource
+        return result?.takeUnless { it.isRecycled }
+    }
     private fun resumeDeferredRefinement(){
         val pending=pendingRefinement ?: return
         val current=mutable.value
         if(current.photo!==pending.photo || previewScience(current.parameters)!=pending.science){pendingRefinement=null;return}
-        if(!previewForeground || exportRenderingActive || compositionGestureActive || current.busy!=null || renderJob?.isCompleted==false)return
+        if(!canRefinePreview || exportRenderingActive || compositionGestureActive || current.busy!=null || renderJob?.isCompleted==false)return
         scheduleRender(settled=true,presentationOnly=true,requestRefinement=false)
     }
     internal var renderPreview:suspend (Bitmap,EditorState,PhotoSource?,Boolean)->Bitmap = { source,params,photo,settled -> engine.render(source,params,"preview",photo,settled) }
@@ -739,9 +767,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     // A scientific request keeps one pending final refinement. Presentation edits
                     // do not create new requests. During export QUICK stays usable and edits remain
                     // light; completion/cancel/failure resumes only the latest photo+science.
-                    if(!previewForeground || exportRenderingActive)return@launch
+                    if(!canRefinePreview || exportRenderingActive)return@launch
                     delay(REFINEMENT_SETTLE_MS)
-                    if(!previewForeground || exportRenderingActive || request!=generation || mutable.value.photo!==activePhoto)return@launch
+                    if(!canRefinePreview || exportRenderingActive || request!=generation || mutable.value.photo!==activePhoto)return@launch
                     try {
                         val target=minOf(detailPreviewEdge(source),maxOf(source.width,source.height))
                         if(target>responsivePhotoEdge)publish(true)

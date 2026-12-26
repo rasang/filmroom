@@ -43,6 +43,10 @@ internal object ExportWorkAdmissions {
     val active=admission.active
     // Do not broaden active: it drives interactive scientific refinement policy.
     val prewarmBlocked:Boolean get()=active.value || queueActivity.active
-    suspend fun <T> withQueueActivity(work:suspend ()->T):T=queueActivity.run(work)
-    suspend fun <T> run(work:suspend ()->T):T=admission.run(work)
+    // An encoded cache hit may occupy the queue without any native lease.
+    // Notify after the activity count / active flag actually clears.
+    suspend fun <T> withQueueActivity(work:suspend ()->T):T =
+        try { queueActivity.run(work) } finally { NativeWorkReservations.notifyPicker() }
+    suspend fun <T> run(work:suspend ()->T):T =
+        try { admission.run(work) } finally { NativeWorkReservations.notifyPicker() }
 }

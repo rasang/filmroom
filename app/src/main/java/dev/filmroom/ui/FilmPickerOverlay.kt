@@ -49,6 +49,7 @@ internal class FilmPickerOverlay(
     private val choose:(String)->Unit,
     private val dismissed:()->Unit,
     private var previewSource:FilmPickerPhoto?=null,
+    private val onExpansionChanged:(Boolean)->Unit = {},
 ):FrameLayout(context) {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
     private fun clamp(x:Float)=x.coerceIn(0f,1f)
@@ -373,10 +374,14 @@ internal class FilmPickerOverlay(
     }
 
     /** An async restore or edit can change the recipe without changing the selected stock. */
-    fun syncPreview(original: android.graphics.Bitmap?, params: dev.filmroom.model.EditorState, make: () -> FilmPickerPhoto?) {
+    fun syncPreview(original: android.graphics.Bitmap?, params: dev.filmroom.model.EditorState, activeFrame: android.graphics.Bitmap? = null, make: () -> FilmPickerPhoto?) {
         // choose() can synchronously publish the new stock just before dismiss() starts the fold.
         if (selectionChanged || closing || closed) return
-        if (previewSource?.original === original && previewSource?.parameters == params) return
+        if (previewSource?.original === original && previewSource?.parameters == params) {
+            // A matching QUICK/REFINED frame may finish after the grid opened.
+            if (activeFrame != null && previewSource?.adopt(activeFrame) == true) previews?.frameChanged()
+            return
+        }
         interruptRefinement()
         previews?.close()
         previewSource = make()
@@ -883,9 +888,15 @@ internal class FilmPickerOverlay(
         if(committed||closing)return
         restoredStockId = restoreStockId
         mount()
-        committed=true;render(maxOf(fraction, FilmPickerMotion.dragProgress(guideLift, travel)))
+        committed=true
+        onExpansionChanged(true)
+        render(maxOf(fraction, FilmPickerMotion.dragProgress(guideLift, travel)))
         between(1f,280){
-            afterMotion()
+            // Opening has already settled. Reserve the quiet period for actual motion.
+            if (canRefine()) {
+                removeCallbacks(refine)
+                postDelayed(refine, 64L)
+            }
             if(!isInTouchMode)compact.toggle.requestFocus()
             compact.toggle.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
             if (onExpanded != null) {
@@ -911,8 +922,17 @@ internal class FilmPickerOverlay(
         if(animated&&mounted)between(0f,245,::finishDismiss)else finishDismiss()
     }
 
+    private var coverageReleased = false
+    private fun releaseCoverage() {
+        if (committed && !coverageReleased) {
+            coverageReleased = true
+            onExpansionChanged(false)
+        }
+    }
+
     override fun onDetachedFromWindow(){
         interruptRefinement()
+        releaseCoverage()
         previews?.close()
         previews=null
         super.onDetachedFromWindow()
@@ -958,6 +978,8 @@ internal class FilmPickerOverlay(
             (compact.carousel as? FilmStockScrollView)?.restoreAfterPicker(x)
             editor.importantForAccessibility=priorAccessibility
         }
-        (parent as? ViewGroup)?.removeView(this);dismissed()
+        (parent as? ViewGroup)?.removeView(this)
+        releaseCoverage()
+        dismissed()
     }
 }

@@ -165,6 +165,51 @@ class ZoomFrameControllerHostTest {
         }finally{f.close()}
         assertEquals(0,f.leases)
     }
+    @Test fun pickerKeepsReadyFrameAndCancelsOnlyOutstandingTier(){
+        val f=Fixture()
+        val gate=CompletableDeferred<Unit>()
+        try {
+            f.bind();f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            val ready=f.controller.bitmap!!
+            f.provider.gate=gate
+            f.controller.viewport(3.0);await{f.controller.loading}
+            f.controller.setPickerCovered(true)
+            assertEquals(1,f.provider.cancelled)
+            assertFalse(f.controller.loading)
+            assertSame(ready,f.controller.bitmap);assertEquals(1,f.leases)
+            gate.complete(Unit)
+            await{f.provider.results.size==2 && f.provider.results.last().isRecycled}
+            f.bind();f.controller.viewport(3.0);pump(1000)
+            assertEquals(listOf(2048,3072),f.provider.calls)
+            assertSame(ready,f.controller.bitmap)
+            f.controller.setPickerCovered(false)
+            assertSame(ready,f.controller.bitmap)
+            await{f.controller.bitmap?.width==3072}
+            assertEquals(listOf(2048,3072,3072),f.provider.calls)
+            val full=f.controller.bitmap!!
+            f.controller.setPickerCovered(true);f.controller.setPickerCovered(false);pump(1000)
+            assertSame(full,f.controller.bitmap);assertEquals(3,f.provider.calls.size)
+        } finally {gate.complete(Unit);f.close()}
+    }
+    @Test fun pickerDoesNotProtectFramesFromPressureOrBackgroundRetirement(){
+        val f=Fixture()
+        try {
+            f.bind();f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            f.controller.setPickerCovered(true)
+            f.pressure!!.invoke()
+            await{f.leases==0}
+            f.controller.setPickerCovered(false);pump(1000)
+            assertNull(f.controller.bitmap);assertEquals(1,f.provider.calls.size)
+            f.controller.viewport(1.0);f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            f.controller.setPickerCovered(true)
+            f.controller.foreground(false)
+            assertNull(f.controller.bitmap);assertEquals(0,f.leases)
+            f.controller.foreground(true);pump(1000)
+            assertEquals(2,f.provider.calls.size)
+            f.controller.setPickerCovered(false);await{f.controller.bitmap!=null}
+            assertEquals(3,f.provider.calls.size)
+        } finally {f.close()}
+    }
     @Test fun higherTierFailureKeeps2048WithoutAutomaticRetry(){
         val f=Fixture();f.provider.failEdge=3072
         try {

@@ -221,6 +221,87 @@ class PreviewSchedulingHostTest {
         }finally{Dispatchers.resetMain()}
     }
 
+    @Test fun expandedPickerAllowsQuickButDefersOnlyTheLatestRefinementUntilVisible()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm, s) = setup()
+            seed(s)
+            vm.detailPreviewEdge = { 768 }
+            val calls = mutableListOf<Pair<Float,Boolean>>()
+            vm.renderPreview = { _, p, _, detail ->
+                calls += p.printExposureEv to detail
+                delay(100)
+                Bitmap.createBitmap(if (detail) 768 else 512, 1, Bitmap.Config.ARGB_8888)
+            }
+            val edited = EditorState(printExposureEv = 1f)
+            vm.parameters(edited)
+            advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS + 1)
+            runCurrent()
+            vm.filmPickerExpanded = true
+            advanceUntilIdle()
+            assertEquals(listOf(1f to false), calls)
+            assertTrue(s.value.canExport)
+            assertSame(s.value.rendered, vm.filmPickerFrame(s.value))
+            vm.setPreviewForeground(false)
+            vm.setPreviewForeground(true)
+            vm.setPrewarmForeground(false)
+            advanceUntilIdle()
+            assertEquals(1, calls.size)
+            vm.parameters(edited.copy(printExposureEv = -1f))
+            assertNull(vm.filmPickerFrame(s.value))
+            advanceUntilIdle()
+            assertEquals(listOf(1f to false, -1f to false), calls)
+            vm.setPreviewForeground(false)
+            vm.filmPickerExpanded = false
+            advanceUntilIdle()
+            assertEquals(2, calls.size)
+            vm.setPreviewForeground(true)
+            advanceUntilIdle()
+            assertEquals(listOf(1f to false, -1f to false, -1f to true), calls)
+            assertEquals(768, s.value.rendered!!.width)
+            vm.cancel()
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun pickerInterruptsRefinementAndNeverReusesPresentationOrOldSourcePixels()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm, s) = setup()
+            seed(s)
+            vm.detailPreviewEdge = { 768 }
+            var refinements = 0
+            vm.renderPreview = { _, _, _, detail ->
+                if (detail && ++refinements == 1) awaitCancellation()
+                Bitmap.createBitmap(if (detail) 768 else 512, 1, Bitmap.Config.ARGB_8888)
+            }
+            vm.parameters(EditorState(printExposureEv = .5f))
+            advanceUntilIdle()
+            assertEquals(1, refinements)
+            vm.filmPickerExpanded = true
+            advanceUntilIdle()
+            val quick = s.value
+            assertFalse(quick.previewRefining)
+            assertTrue(quick.pickerFrameCropped)
+            assertSame(quick.rendered, vm.filmPickerFrame(quick))
+            val sameFile = PhotoSource(File("unused"), "test", "image/jpeg", 6000, 4000, 0)
+            assertNull(vm.filmPickerFrame(quick.copy(photo = sameFile)))
+            val overlay = Bitmap.createBitmap(64, 32, Bitmap.Config.ARGB_8888)
+            fun presented(p: EditorState) = quick.copy(parameters = p, renderedParameters = p, rendered = overlay)
+            val dated = presented(quick.parameters.copy(imprint = quick.parameters.imprint.copy(dateEnabled = true)))
+            assertFalse(dated.pickerFrameCropped)
+            assertSame(quick.compositionSource, vm.filmPickerFrame(dated))
+            val border = quick.parameters.copy(filmBorder = true, filmBorderStage = 0)
+            assertSame(quick.compositionSource, vm.filmPickerFrame(presented(border)))
+            assertNull(vm.filmPickerFrame(presented(border.copy(filmBorderStage = 1))))
+            vm.filmPickerExpanded = false
+            advanceUntilIdle()
+            assertEquals(2, refinements)
+            assertSame(s.value.rendered, vm.filmPickerFrame(s.value))
+            assertNull(vm.filmPickerFrame(quick))
+            vm.cancel()
+        } finally { Dispatchers.resetMain() }
+    }
+
     @Test fun backgroundRetiresRefinementAndForegroundResumesOnlyAfterRelease()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

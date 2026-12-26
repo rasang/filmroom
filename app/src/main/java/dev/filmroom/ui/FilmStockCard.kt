@@ -23,9 +23,14 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
     private var footerHeight=0
     private var loaded=0L
     private var previousThumbnail:Bitmap?=null
+    internal var waitingForNative = false
+        set(value) { if (field != value) { field = value; invalidate() } }
+    // A wide viewport can hold more images than the off-screen cache.
+    internal var hasRefinedThumbnail = false
     internal var thumbnail:Bitmap?=null
         set(value){
             if(field===value)return
+            hasRefinedThumbnail = false
             previousThumbnail = if (value == null) null else field
             field=value
             loaded=if(value==null)0 else SystemClock.uptimeMillis()
@@ -153,6 +158,7 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
         val w=width.toFloat()
         val h=FilmPickerMotion.lerp(compactHeight.toFloat(),height.toFloat(),p)
         val photoHeight=(height-footerHeight).toFloat()
+        val rollOnly = thumbnail == null && retry == null && waitingForNative
         val reveal=((p-.15f)/.70f).coerceIn(0f,1f)
         val footer=((p-.48f)/.50f).coerceIn(0f,1f)
         val insetX=(w-compactWidth).coerceAtLeast(0f)*.5f*(1f-p)
@@ -172,7 +178,7 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
             brush.color=FilmroomPalette.inset
             brush.alpha=(reveal*255).roundToInt()
             canvas.drawRect(0f,0f,w,bottom,brush)
-            if(thumbnail==null && p>=.99f)pending(canvas,w,bottom)
+            if(thumbnail==null && !rollOnly && p>=.99f)pending(canvas,w,bottom)
             thumbnail?.let { bitmap ->
                 val fade=((SystemClock.uptimeMillis()-loaded)/110f).coerceIn(0f,1f)
                 if(fade<1f)postInvalidateOnAnimation()
@@ -195,9 +201,9 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
         val inset=dp(3f)
         if(art!=null && art.bounds.width()>0){
             val initial=art.bounds.width().toFloat()
-            val size=FilmPickerMotion.lerp(initial,edge,p)
-            val cx=FilmPickerMotion.lerp(w/2f,inset+edge/2f,p)
-            val cy=FilmPickerMotion.lerp(paddingTop+initial/2f,h-footerHeight/2f,p)
+            val size=FilmPickerMotion.lerp(initial,if(rollOnly) minOf(initial,w*.6f) else edge,p)
+            val cx=FilmPickerMotion.lerp(w/2f,if(rollOnly) w/2f else inset+edge/2f,p)
+            val cy=FilmPickerMotion.lerp(paddingTop+initial/2f,if(rollOnly) (h-footerHeight)/2f else h-footerHeight/2f,p)
             val save=canvas.save()
             canvas.translate(cx-size/2f,cy-size/2f)
             canvas.scale(size/initial,size/initial)
@@ -215,7 +221,7 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
             paint.alpha=alpha
         }
         if(footer>0f){
-            val left=edge+inset+dp(1f)
+            val left=if(rollOnly) inset else edge+inset+dp(1f)
             val caption=labels((w-left-dp(5f)).toInt().coerceAtLeast(1))
             val gap=if(caption.brand==null)0f else dp(1f)
             val blockHeight=caption.name.height+(caption.brand?.height ?: 0)+gap

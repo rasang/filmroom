@@ -20,7 +20,11 @@ interface RetainedNativeWork:AutoCloseable {
 object NativeWorkReservations {
     internal const val SAFETY_BYTES=16L*NativeMemoryPolicy.MIB
     internal const val MAX_ESTIMATE_BYTES = 2L * 1024 * NativeMemoryPolicy.MIB
-    private val limiter=NativeWorkLimiter { !ExportWorkAdmissions.prewarmBlocked }
+    private val limiter = NativeWorkLimiter { !ExportWorkAdmissions.prewarmBlocked }
+    internal val idleChanges get() = limiter.idleChanges
+    internal fun notifyPicker() {
+        if (!ExportWorkAdmissions.prewarmBlocked) idleChanges.changed()
+    }
     /** Read-only retry gate; does not raise capacity or alter reservation accounting. */
     fun detailRetryIdle():Boolean=limiter.activeCount()==0
     fun preemptIdle()=limiter.preemptIdle()
@@ -46,6 +50,7 @@ object NativeWorkReservations {
 
 /** Tiny process-local ledger. A fresh OS snapshot is checked on every cancellable retry. */
 internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
+    val idleChanges = PickerRetrySignal()
     private val lock=Any()
     private var foregroundWaiters=0
     private var idlePreempt:(()->Unit)?=null
@@ -56,6 +61,15 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     private val evicting=mutableSetOf<Long>()
     internal fun activeCount():Int=synchronized(lock){count}
     internal fun reservedBytes():Long=synchronized(lock){reserved}
+    /** Publish after changing the ledger. A waiter never holds a slot or wakes
+     * from polling activeCount, which ignores passive reservations and waiters. */
+    private inline fun release(update: () -> Unit) {
+        val idle = synchronized(lock) {
+            update()
+            count == 0 && foregroundWaiters == 0 && evicting.isEmpty()
+        }
+        if (idle && idleAllowed()) idleChanges.changed()
+    }
     private sealed class Attempt {
         class Ready(val lease:Lease):Attempt()
         object Wait:Attempt()
@@ -81,13 +95,19 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
             if(memory.lowMemory || count!=0 || foregroundWaiters!=0 || idlePreempt!=null || evicting.isNotEmpty() || charge>capacity || reserved>capacity-charge)return null
             count++;reserved+=charge;idlePreempt=onPreempt
-            Lease {synchronized(lock){idlePreempt=null;count--;reserved-=charge;check(count>=0&&reserved>=0)}}
+            Lease {release {idlePreempt=null;count--;reserved-=charge;check(count>=0&&reserved>=0)}}
         }
         try {currentCoroutineContext().ensureActive();return work()} finally {lease.close()}
     }
     private fun foregroundWaiting(){synchronized(lock){foregroundWaiters++};preemptIdle()}
-    private fun foregroundReady(){synchronized(lock){foregroundWaiters--;check(foregroundWaiters>=0)}}
-    fun retain(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):AutoCloseable=synchronized(lock) {
+    private fun foregroundReady(){release {foregroundWaiters--;check(foregroundWaiters>=0)}}
+    fun retain(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):AutoCloseable {
+        val unreserve = reserve(estimate, memory, onPressure)
+        return Lease { release(unreserve) }
+    }
+    /** Return the locked part of release so a retained worker can return both
+     * its slot and its bytes atomically, then wake listeners outside the lock. */
+    private fun reserve(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?):()->Unit=synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
         val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)
             memory.availableBytes-memory.thresholdBytes else 0L
@@ -95,15 +115,21 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         if(memory.lowMemory || estimate>capacity || reserved>capacity-estimate)throw NativeWorkUnavailable()
         reserved+=estimate
         val id=++passiveSerial;if(onPressure!=null)passive[id]=onPressure
-        Lease { synchronized(lock){reserved-=estimate;passive.remove(id);evicting.remove(id);check(reserved>=0)} }
+        return@synchronized { reserved-=estimate;passive.remove(id);evicting.remove(id);check(reserved>=0) }
     }
     /** Detail-only ownership. Normal export/codec admission and eviction stay unchanged. */
     fun retainForWork(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):RetainedNativeWork {
-        val reservation=retain(Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES),memory,onPressure)
+        val unreserve=reserve(Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES),memory,onPressure)
         return object:RetainedNativeWork {
             private var closed=false
             private var workers=0
-            override fun close(){synchronized(lock){if(!closed){closed=true;if(workers==0)reservation.close()}}}
+            override fun close() {
+                release {
+                    if (closed) return
+                    closed = true
+                    if (workers == 0) unreserve()
+                }
+            }
             override suspend fun <T> run(memory:()->NativeMemorySnapshot,work:suspend ()->T):T=withContext(Dispatchers.IO) {
                 var acquired=false
                 foregroundWaiting()
@@ -123,7 +149,13 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
                 }
                 } finally {foregroundReady()}
                 try {currentCoroutineContext().ensureActive();work()}
-                finally {synchronized(lock){count--;workers--;check(count>=0 && workers==0);if(closed)reservation.close()}}
+                finally {
+                    release {
+                        count--; workers--
+                        check(count >= 0 && workers == 0)
+                        if (closed) unreserve()
+                    }
+                }
             }
         }
     }
@@ -144,7 +176,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         }
         dev.filmroom.diagnostics.ImportObservation.current()?.admission(estimate,memory,capacity,reserved,count,false)
         count++;reserved+=charge
-        Attempt.Ready(Lease {synchronized(lock){count--;reserved-=charge;check(count>=0&&reserved>=0)}})
+        Attempt.Ready(Lease {release {count--;reserved-=charge;check(count>=0&&reserved>=0)}})
     }
     suspend fun <T> run(estimate:Long,memory:()->NativeMemorySnapshot,work:suspend ()->T):T=withContext(Dispatchers.IO) {
         var lease:Lease?=null

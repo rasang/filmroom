@@ -97,8 +97,10 @@ class FoldableWindowLayoutHostTest {
             assertNotNull(root(c.get()).findViewWithTag<View>("independent-border-panel"))
 
             changeWindow(840, 900)
+            assertFalse(vm.filmPickerExpanded)
             assertTrue(root(c.get()).findViewWithTag<View>("film-stock-expand").performClick())
             layout(c.get(), 840, 900)
+            assertTrue(vm.filmPickerExpanded)
             // configurationChange recreates the activity but the host display
             // still reports the phone width on its next automatic traversal.
             root(c.get()).apply {
@@ -118,10 +120,13 @@ class FoldableWindowLayoutHostTest {
 
             changeWindow(393, 852)
             assertTrue(picker().isExpanded && grid().isShown)
+            assertTrue(vm.filmPickerExpanded)
             val restored = checkNotNull(grid().findViewWithTag<View>(stock))
             val visible = Rect()
             assertTrue(stock, restored.getGlobalVisibleRect(visible))
             assertEquals(stock, restored.height, visible.height())
+            picker().dismiss(animated = false)
+            assertFalse(vm.filmPickerExpanded)
         }
     }
 

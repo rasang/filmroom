@@ -61,6 +61,7 @@ class ZoomFrameController(
     private var base:Bitmap?=null
     private var allowed=false
     private var front=true
+    private var coveredByPicker=false
     private var zoom=1.0
     private var moving=false
     private var closed=false
@@ -108,6 +109,14 @@ class ZoomFrameController(
         if(!value)invalidate(clear=true)
         demand()
     }
+    /** The picker folds over the current frame. Keep its evictable lease, but
+     * yield outstanding work and don't start another tier until the fold ends. */
+    fun setPickerCovered(value:Boolean) {
+        if(closed || coveredByPicker==value)return
+        coveredByPicker=value
+        if(value && job?.isActive==true)invalidate(clear=false,resetFailure=false)
+        demand()
+    }
     /** Explicit pressure retirement. The same request cannot immediately allocate again
      * from pan/rebind; leaving zoom, a new source/science key, or foreground reentry resets it. */
     fun releaseForPressure() {
@@ -124,6 +133,7 @@ class ZoomFrameController(
         if(previousDesired!=desired)changed()
         if(pressureBlocked)return
         if(target==null){if(job!=null || ready!=null || failedEdge!=null)invalidate(clear=true);return}
+        if(coveredByPicker)return
         if(moving){if(job!=null && !started)invalidate(clear=false,resetFailure=false);return}
         if(job?.isActive==true)return
         val edge=ZoomFramePolicy.next(target,readyTier,maxOf(input!!.width,input.height)) ?: return

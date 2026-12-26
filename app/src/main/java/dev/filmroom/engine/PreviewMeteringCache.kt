@@ -15,6 +15,7 @@ internal class PreviewMeteringCache<T> {
     private val owner=UUID.randomUUID().toString()
     private var revision:String?=null
     private val entries=mutableMapOf<String,T>()
+    internal val published = PickerRetrySignal()
     /** Read-only for speculative previews. Callers must match the source revision. */
     fun peek(method:String):T?=synchronized(publicationLock){entries[method]}
     fun close()=synchronized(publicationLock){closed=true;entries.clear()}
@@ -28,6 +29,9 @@ internal class PreviewMeteringCache<T> {
         val result=build(owner)
         currentCoroutineContext().ensureActive()
         synchronized(publicationLock){check(!closed){"Metering source closed"};entries[method]=result}
+        // The native lease has already been released. A picker waiting for this
+        // photo's meter needs the publication itself to wake it up.
+        published.changed()
         result
     }
 }

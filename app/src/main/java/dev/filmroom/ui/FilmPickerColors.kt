@@ -66,7 +66,10 @@ internal class FilmPickerColors private constructor(private val tables:Map<Strin
     }
 
     fun render(id:String,points:IntArray,out:IntArray) {
-        val lut=tables.getValue(id)
+        render(tables.getValue(id),points,out)
+    }
+
+    fun render(lut:IntArray,points:IntArray,out:IntArray) {
         require(points.size==out.size*4)
         var k=0
         for(i in out.indices){

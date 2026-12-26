@@ -88,6 +88,90 @@ class FilmPickerPreviewHostTest {
         assertEquals(base, sample(editor.copy(autoExposure = true, metering = "matrix", filmExposure = 1f), fake))
     }
 
+    @Test fun lateMeterUpdatesAlreadyVisibleDraftsWithoutReplacingTheMainPhotoOrNeedingIdle() {
+        val reading = kotlinx.coroutines.CompletableDeferred<PreviewMeteringResult>()
+        val fake = object : FilmPickerRefiner {
+            override fun meter(method: String) = if (reading.isCompleted) meter(-1.0) else null
+            override suspend fun awaitMeter(method: String) = reading.await()
+            override suspend fun render(params: EditorState): Bitmap = error("No idle admission")
+            override fun interrupt() = Unit
+        }
+        val p = editor.copy(autoExposure = true, metering = "matrix", printExposureEv = -.5f)
+        val cards = listOf(portra, gold, bw).map { FilmStockCard(app, it) }
+        val grid = FilmPickerPreviews(app.assets, snapshot(p, current = image(0xff807060.toInt()), renderer = fake))
+        try {
+            grid.show(cards, cards.size)
+            waitFor { cards.all { it.thumbnail != null } }
+            val before = cards.map { it.thumbnail!! }
+            reading.complete(meter(-1.0))
+            waitFor { (1..2).all { cards[it].thumbnail != null && cards[it].thumbnail !== before[it] } }
+            assertSame(before[0], cards[0].thumbnail)
+            for (i in 1..2) assertNotEquals(before[i].getPixel(60, 60), cards[i].thumbnail!!.getPixel(60, 60))
+        } finally { grid.close() }
+    }
+
+    @Test fun draftRespectsPaperExposureBeforeAnyIdleWorkAndDoesNotRegradeSlides() {
+        val original = image(0xff818181.toInt())
+        fun sample(ev: Float): List<Int> {
+            val cards = listOf(gold, bw, slide).map { FilmStockCard(app, it) }
+            val grid = FilmPickerPreviews(app.assets, snapshot(editor.copy(printExposureEv = ev), original))
+            try {
+                grid.show(cards, cards.size)
+                waitFor { cards.all { it.thumbnail != null } }
+                return cards.map { it.thumbnail!!.getPixel(96,96) and 255 }
+            } finally { grid.close() }
+        }
+        val dark = sample(1f)
+        val light = sample(-1f)
+        assertTrue(dark[0] < light[0])
+        assertTrue(dark[1] < light[1])
+        assertEquals(light[2], dark[2])
+    }
+
+    @Test fun aCustomPaperCannotStarveOtherDraftsOrReceiveTheDefaultColor() {
+        val params = editor.copy(printExposureEv = .5f)
+        val original = image(0xffb45a33.toInt())
+        val renderer = object : FilmPickerRefiner {
+            override fun meter(method: String) = null
+            override fun interrupt() = Unit
+            override suspend fun render(params: EditorState) = image(0xff999999.toInt())
+        }
+        val photo = FilmPickerPhoto(original,48,32,params,refiner=renderer) { id ->
+            params.copy(filmStock=id,paperStock=if(id==gold) "kodak_2302" else params.paperStock)
+        }
+        val cards = listOf(gold,portra).map { FilmStockCard(app, it) }
+        val grid = FilmPickerPreviews(app.assets,photo)
+        try {
+            grid.show(cards, 2)
+            waitFor { cards[1].thumbnail != null }
+            assertNull(cards[0].thumbnail)
+            assertTrue(cards[0].waitingForNative)
+            grid.refineVisible()
+            waitFor { cards[0].thumbnail != null }
+            assertFalse(cards[0].waitingForNative)
+            assertEquals(0xff999999.toInt(),cards[0].thumbnail!!.getPixel(96,96))
+        } finally { grid.close() }
+    }
+
+    @Test fun aLateMainFrameWinsAndOnlyReplacesTheSelectedCard() {
+        val photo = snapshot()
+        val cards = listOf(portra,gold).map { FilmStockCard(app,it) }
+        val grid = FilmPickerPreviews(app.assets,photo)
+        try {
+            grid.show(cards,2)
+            waitFor { cards.all { it.thumbnail != null } }
+            val untouched = cards[1].thumbnail
+            for (color in listOf(0xff123456.toInt(),0xff987654.toInt())) {
+                val frame = image(color)
+                assertTrue(photo.adopt(frame))
+                grid.frameChanged()
+                waitFor { cards[0].thumbnail?.getPixel(96,96)==color }
+                assertFalse(photo.adopt(frame))
+                assertSame(untouched,cards[1].thumbnail)
+            }
+        } finally { grid.close() }
+    }
+
     @Test fun nativeUsesTheSelectedRecipeAndFullPhotoMeterWithoutPresentationOrGrain() {
         val params = editor.copy(brightness = .5f, filmExposure = -1f, contrast = 1.25f, warmth = .5f,
             saturation = .75f, autoExposure = true, metering = "matrix", printExposureEv = .25f,

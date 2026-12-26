@@ -219,7 +219,7 @@ impl MobileParams {
     }
     /// Preview consumers share EV while request identity retains the user's compensation.
     /// Export calls runtime_for_film directly and rejects any preview contract in plan_export.
-    pub(crate) fn preview_runtime_for_film(&self,film:&Profile)->RuntimeParams {
+    pub fn preview_runtime_for_film(&self,film:&Profile)->RuntimeParams {
         self.apply_preview_metering(self.runtime_for_film(film))
     }
     fn apply_preview_metering(&self,mut runtime:RuntimeParams)->RuntimeParams {

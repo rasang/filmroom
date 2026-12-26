@@ -155,6 +155,8 @@ class MainActivity:ComponentActivity() {
     private lateinit var editorHost:FrameLayout
     private lateinit var filmGuide: FilmGuidePresenter
     private var filmPicker:dev.filmroom.ui.FilmPickerOverlay?=null
+    private val filmPickerCache = dev.filmroom.ui.FilmPickerCache()
+    private var printPickerWarmupStarted = false
     private var filmStory: FilmStoryOverlay? = null
     private var storyRequest: Job? = null
     private var preparingStory: Job? = null
@@ -317,16 +319,33 @@ class MainActivity:ComponentActivity() {
             }
         }
     }
-    override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){zoomFrames?.releaseForPressure();dev.filmroom.border.BorderCatalog.clearCache();if(::photo.isInitialized)photo.releaseDetail()}}
-    override fun onStart(){super.onStart();if(::photo.isInitialized)photo.setForeground(true);if(::histogram.isInitialized)histogram.setForeground(true)}
-    override fun onResume(){super.onResume();zoomFrames?.foreground(true);model.setPrewarmForeground(true);model.setPreviewForeground(true);if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this)){recreate();return};settingsOpening=false;if(startupUpdateUi==null){startupUpdateUi=dev.filmroom.update.UpdateSettingsUi(this).also{it.checkOnColdStart()}};exportBackgroundGuidance.onResume();homeMotionInputOwner?.close();homeMotionInputOwner=null;homeMotionInputKey=null;dev.filmroom.ui.EditorSystemBars.apply(this);detailForeground=true;if(::photo.isInitialized){photo.setForeground(!liveOwnsViewport());updateDetailStatus(photo.detailStatus)};refreshHomeMotion()}
+    override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){filmPickerCache.clear();zoomFrames?.releaseForPressure();dev.filmroom.border.BorderCatalog.clearCache();if(::photo.isInitialized)photo.releaseDetail()}}
+    override fun onStart(){super.onStart();if(::photo.isInitialized)photo.setForeground(!model.filmPickerExpanded);if(::histogram.isInitialized)histogram.setForeground(true)}
+    override fun onResume(){
+        super.onResume()
+        // Do not race a pending picker restoration with a deferred whole-photo render.
+        model.filmPickerExpanded = filmPicker?.isExpanded == true || (restoringFilmPicker && canOpenFilmPicker())
+        model.setPrewarmForeground(true)
+        model.setPreviewForeground(true)
+        if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this)){recreate();return};settingsOpening=false;if(startupUpdateUi==null){startupUpdateUi=dev.filmroom.update.UpdateSettingsUi(this).also{it.checkOnColdStart()}};exportBackgroundGuidance.onResume();homeMotionInputOwner?.close();homeMotionInputOwner=null;homeMotionInputKey=null;dev.filmroom.ui.EditorSystemBars.apply(this);detailForeground=true
+        updateViewportVisibility()
+        if(::photo.isInitialized)updateDetailStatus(photo.detailStatus)
+        refreshHomeMotion()
+    }
     override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)}
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
     override fun onPause(){if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
     override fun onDestroy(){
         if (::filmGuide.isInitialized) filmGuide.hide()
         clearFilmStory()
-        independentBorderPanel.dismiss();val picker=filmPicker;filmPicker=null;picker?.dismiss(false);stopHomeMotion();homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
+        independentBorderPanel.dismiss()
+        val picker=filmPicker
+        filmPicker=null
+        picker?.dismiss(false)
+        filmPickerCache.clear()
+        stopHomeMotion()
+        model.filmPickerExpanded=false
+        homeMotionInputOwner?.close();homeMotionInputOwner=null;startupUpdateUi?.close();startupUpdateUi=null;zoomFrames?.close();zoomFrames=null;imprintDialog?.dismiss();imprintDialog=null;exportBackgroundGuidance.close();languageDialog?.dismiss();languageDialog=null;detailForeground=false;if(model.detailInvalidator===invalidateDetail)model.detailInvalidator=null;if(::photo.isInitialized)photo.close();super.onDestroy()}
     override fun onStop(){
         if(::photo.isInitialized)photo.setForeground(false)
         if(::histogram.isInitialized)histogram.setForeground(false)
@@ -648,7 +667,7 @@ class MainActivity:ComponentActivity() {
         homeMotionWaiting = false
         homeHoldTarget = null
     }
-    private fun mayHoldMotion(s: EditorUiState) = detailForeground && s.editable && s.original != null &&
+    private fun mayHoldMotion(s: EditorUiState) = detailForeground && !model.filmPickerExpanded && s.editable && s.original != null &&
         !s.compare && !s.exporting && !s.compositionEditing
     private fun currentHold(s: EditorUiState): Boolean {
         val target = homeHoldTarget ?: return false
@@ -735,12 +754,12 @@ class MainActivity:ComponentActivity() {
     }
     private fun settleHomeMotion(){homeMotionRequestedAutoplay=false;homeMotion?.showCover();refreshHomeMotion()}
     private fun refreshHomeMotion(){
-        if(homeMotionRefreshPosted || homeMotionKind==null || !detailForeground || !::photo.isInitialized)return
+        if(homeMotionRefreshPosted || homeMotionKind==null || !detailForeground || model.filmPickerExpanded || !::photo.isInitialized)return
         homeMotionRefreshPosted=true
         photo.post{
             homeMotionRefreshPosted=false
             val s=model.state.value;val kind=homeMotionKind?:return@post
-            if(!detailForeground || homeMotionHeld || HomeMotionSnapshot.matches(homeMotionState,s) || HomeMotionSnapshot.matches(homeMotionPreparingState,s) || !HomeMotionSnapshot.ready(s))return@post
+            if(!detailForeground || model.filmPickerExpanded || homeMotionHeld || HomeMotionSnapshot.matches(homeMotionState,s) || HomeMotionSnapshot.matches(homeMotionPreparingState,s) || !HomeMotionSnapshot.ready(s))return@post
             playHomeMotion(kind,homeMotionAutoSource!=s.photo?.cacheKey)
         }
     }
@@ -798,7 +817,7 @@ class MainActivity:ComponentActivity() {
                     transferred=true;homeMotion=player;homeMotionState=s;homeMotionPreparingState=null;homeMotionPhotoKey=s.photo?.cacheKey
                     // Hide ordinary-photo detail and speculative prewarm, not the editor's
                     // whole-frame refinement: the visible Live cover also needs its sharp frame.
-                    photo.setForeground(false);zoomFrames?.foreground(detailForeground);model.setPrewarmForeground(false)
+                    updateViewportVisibility();model.setPrewarmForeground(false)
                     val stage=HomeMotionStage(this@MainActivity,kind,snapshot.result.width,snapshot.result.height,player)
                     homeMotionStage=stage
                     homeMotionFrame.addView(stage,1,FrameLayout.LayoutParams(-1,-1).apply{bottomMargin=(photo.layoutParams as FrameLayout.LayoutParams).bottomMargin})
@@ -857,8 +876,30 @@ class MainActivity:ComponentActivity() {
         val old=homeMotion;homeMotion=null;homeMotionViewportMoving=false;old?.close()
         homeMotionStage?.let{(it.parent as? ViewGroup)?.removeView(it)};homeMotionStage=null
         updateHomeMotionButton()
-        if(::photo.isInitialized)photo.setForeground(detailForeground)
-        zoomFrames?.foreground(detailForeground);model.setPrewarmForeground(detailForeground);model.setPreviewForeground(detailForeground)
+        updateViewportVisibility()
+        model.setPrewarmForeground(detailForeground);model.setPreviewForeground(detailForeground)
+    }
+
+    private fun updateViewportVisibility() {
+        val visible = detailForeground && !model.filmPickerExpanded
+        if (::photo.isInitialized) photo.setForeground(visible && !liveOwnsViewport())
+        zoomFrames?.setPickerCovered(model.filmPickerExpanded)
+        zoomFrames?.foreground(detailForeground)
+    }
+
+    private fun pickerCoverageChanged(expanded: Boolean) {
+        if (expanded == model.filmPickerExpanded) return
+        model.filmPickerExpanded = expanded
+        if (expanded) {
+            // A pending hold or late Live preparation must not play behind the grid.
+            homeMotionRequestedAutoplay = false
+            if (!releaseHomeMotionHold()) homeMotion?.showCover()
+        }
+        updateViewportVisibility()
+        if (!expanded) {
+            refreshHomeMotion()
+            refreshHomeMotionDetail()
+        }
     }
 
     private fun bindZoomFrame(s:EditorUiState) {
@@ -869,6 +910,7 @@ class MainActivity:ComponentActivity() {
         refreshHomeMotionDetail()
     }
     private fun refreshHomeMotionDetail(){
+        if (model.filmPickerExpanded) return
         val player=homeMotion?:return
         val kind=homeMotionKind?:return
         val state=model.state.value
@@ -917,16 +959,25 @@ class MainActivity:ComponentActivity() {
         }
     }
     private fun bind(s:EditorUiState){
+        if (!printPickerWarmupStarted && s.editable && s.parameters.printExposureEv != 0f) {
+            printPickerWarmupStarted = true
+            lifecycleScope.launch(Dispatchers.IO) {
+                dev.filmroom.ui.FilmPickerPreviews.warmPrint(applicationContext.assets)
+            }
+        }
         if (!s.editable || s.compositionEditing || s.exporting || s.photo == null || shownPhoto !== s.photo) clearFilmStory()
         if(s.compositionEditing || s.exporting || s.photo==null || shownPhoto!==s.photo)filmPicker?.dismiss(false)
         else filmPicker?.let { picker ->
             picker.sync()
-            picker.syncPreview(s.original, s.parameters) { filmPickerPhoto(s) }
+            picker.syncPreview(s.original, s.parameters, activeFrame = model.filmPickerFrame(s)) { filmPickerPhoto(s) }
         }
         if(restoringFilmPicker && s.editable && !s.compositionEditing && !s.exporting){
             editorHost.post {
                 if (!restoringFilmPicker || isFinishing || isDestroyed) return@post
-                val picker = buildFilmPicker(null) ?: return@post
+                val picker = buildFilmPicker(null) ?: run {
+                    pickerCoverageChanged(false)
+                    return@post
+                }
                 restoringFilmPicker = false
                 picker.expand(restoringPickerStock)
                 restoringPickerStock = null
@@ -969,6 +1020,7 @@ class MainActivity:ComponentActivity() {
         }
         val photoChanged = shownPhoto !== s.photo
         if (photoChanged) {
+            filmPickerCache.clear()
             imprintDraftPreview = null
             if (shownPhoto != null) { independentBorderPanel.dismiss(); imprintDialog?.dismiss(); imprintDialog = null }
         }
@@ -1859,14 +1911,10 @@ class MainActivity:ComponentActivity() {
         val params = state.parameters
         val stocks = films
         val previousDefault = stocks.firstOrNull { it.id == params.filmStock }?.paper
-        // Adopt only an exact, unframed frame. It may already contain a crop or a RAW correction.
-        val current = state.rendered?.takeIf {
-            state.renderedParameters == params && !params.filmBorder &&
-                params.activeIndependentBorder == null && !params.imprint.enabled
-        }
         return dev.filmroom.ui.FilmPickerPhoto(
-            original, photo.originalWidth, photo.originalHeight, params, current,
-            dev.filmroom.engine.FilmPickerEngine(applicationContext, photo, original)
+            original, photo.originalWidth, photo.originalHeight, params, model.filmPickerFrame(state),
+            dev.filmroom.engine.FilmPickerEngine(applicationContext, photo, original),
+            currentFrameCropped = state.pickerFrameCropped, cache = filmPickerCache, sourceIdentity = photo
         ) { id ->
             val stock = stocks.first { it.id == id }
             params.selectFilm(id, stock.paper, stock.route, previousDefault)
@@ -1883,6 +1931,7 @@ class MainActivity:ComponentActivity() {
         lateinit var picker:dev.filmroom.ui.FilmPickerOverlay
         picker=dev.filmroom.ui.FilmPickerOverlay(this,root,source,
             previewSource=preview,
+            onExpansionChanged={ expanded -> if (filmPicker === picker) pickerCoverageChanged(expanded) },
             choices={filteredFilms().map{dev.filmroom.ui.FilmPickerChoice(it.id,it.name)}},
             current={model.state.value.parameters.filmStock},
             editable={model.state.value.editable},
@@ -1890,6 +1939,7 @@ class MainActivity:ComponentActivity() {
             dismissed={
                 if(filmPicker===picker){
                     filmPicker=null
+                    pickerCoverageChanged(false)
                     if (model.filmGuide.step == FilmGuide.Step.DETAILS) filmGuide.skip()
                     if(!isDestroyed && !isFinishing){
                         val returnToLargeTextTools = !landscapeEditor && !inlineScrollableTools &&

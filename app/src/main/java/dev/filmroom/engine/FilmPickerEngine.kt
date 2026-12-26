@@ -11,15 +11,18 @@ import dev.filmroom.model.EditorState
 import kotlinx.coroutines.Dispatchers
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Called serially off Main, except for interrupt(). A null result means yield to foreground work. */
+/** Render serially off Main. A null result means yield and wait cancellably before retrying. */
 internal interface FilmPickerRefiner {
     fun meter(method: String): PreviewMeteringResult?
+    suspend fun awaitMeter(method: String): PreviewMeteringResult? = null
     suspend fun render(params: EditorState): Bitmap?
+    suspend fun awaitReady(backoffMs: Long) = delay(backoffMs)
     fun interrupt()
 }
 
@@ -32,12 +35,26 @@ internal class FilmPickerEngine(
     private var input: LinearPreview? = null
     private var revision: String? = null
     @Volatile private var active: Request? = null
+    @Volatile private var retry: PickerRetrySignal.Ticket? = null
 
     override fun meter(method: String) = photo.previewMetering.peek(method)?.takeIf {
         it.sourceRevision == photo.previewSourceRevision() && it.method == method
     }
 
+    override suspend fun awaitMeter(method: String): PreviewMeteringResult {
+        while (true) {
+            val ticket = photo.previewMetering.published.ticket()
+            meter(method)?.let { return it }
+            ticket.awaitChange()
+        }
+    }
+
     override fun interrupt() { active?.cancel() }
+
+    override suspend fun awaitReady(backoffMs: Long) {
+        // Installation locks and Android memory pressure have no completion event.
+        retry?.await(backoffMs) ?: delay(backoffMs)
+    }
 
     // A fresh handle per stock isolates cancellation, pipeline state and cache retirement.
     // Nothing native survives its idle reservation. A late preemption only targets this request.
@@ -57,11 +74,22 @@ internal class FilmPickerEngine(
     override suspend fun render(params: EditorState): Bitmap? {
         val job = currentCoroutineContext()
         job.ensureActive()
-        if (ExportWorkAdmissions.prewarmBlocked) return null
+        retry = null
+        val idle = NativeWorkReservations.idleChanges.ticket()
+        if (ExportWorkAdmissions.prewarmBlocked) {
+            retry = idle
+            return null
+        }
         val data = VersionedEngineAssets.preparedForPrewarm() ?: return null
         val stamp = photo.previewSourceRevision()
         check(revision == null || stamp == revision)
-        val metering = if (params.autoExposure) meter(params.metering) ?: return null else null
+        val metering = if (params.autoExposure) {
+            val published = photo.previewMetering.published.ticket()
+            meter(params.metering) ?: run {
+                retry = published
+                return null
+            }
+        } else null
         val memory = NativeWorkReservations.snapshot(context)
         val budget = NativeMemoryPolicy.chooseBudgetMiB(memory.availableBytes, memory.thresholdBytes, memory.lowMemory)
             ?: return null
@@ -95,7 +123,10 @@ internal class FilmPickerEngine(
                 }
             }
             job.ensureActive()
-            if (request.cancelled) return null
+            if (request.cancelled || rendered == null) {
+                retry = idle
+                return null
+            }
             check(photo.previewSourceRevision() == stamp)
             return rendered.also { rendered = null }
         } finally {

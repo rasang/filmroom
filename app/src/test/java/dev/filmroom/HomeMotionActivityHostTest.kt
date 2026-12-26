@@ -43,6 +43,24 @@ class HomeMotionActivityHostTest {
             block(a)
         }}finally{image.recycle()}
     }
+    @Test fun expandedFilmPickerRetiresPendingLiveHoldAndLetsNextHoldStartAfterClose() = withReady { a ->
+        set(a,"homeMotionRefreshPosted",true) // Exclude native player preparation.
+        touch(a,MotionEvent.ACTION_DOWN)
+        assertNotNull(field(a,"homeMotionHold"))
+        set(a,"homeMotionRequestedAutoplay",true)
+        val cover = MainActivity::class.java.getDeclaredMethod("pickerCoverageChanged", Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        cover.invoke(a,true)
+        assertNull(field(a,"homeMotionHold"))
+        assertEquals(false,field(a,"homeMotionRequestedAutoplay"))
+        touch(a,MotionEvent.ACTION_DOWN)
+        assertNull(field(a,"homeMotionHold"))
+        cover.invoke(a,false)
+        touch(a,MotionEvent.ACTION_DOWN)
+        assertNotNull(field(a,"homeMotionHold"))
+        touch(a,MotionEvent.ACTION_UP)
+    }
+
     @Test fun pausedLiveRestoresMagnificationAndPositionOnlyForSamePhotoAndMode(){withReady{a->
         val vm=MainActivity::class.java.getDeclaredMethod("getModel").apply{isAccessible=true}.invoke(a) as EditorViewModel
         val state=vm.state.value
