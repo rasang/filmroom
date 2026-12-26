@@ -44,6 +44,49 @@ class CompactExportThumbnailHostTest {
   val b=Bitmap.createBitmap(root.width,root.height,Bitmap.Config.ARGB_8888);root.draw(Canvas(b));File(out,"$name.png").outputStream().use{b.compress(Bitmap.CompressFormat.PNG,100,it)};b.recycle()
  }
  @Test fun capturePortraitCompleted(){setup(360,780,1f);try{Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{c->render(c.get(),job(ExportJobState.COMPLETED).copy(metadataWarning="fixture",message="已保存\n部分照片元信息未能完整保留，详情见原始诊断。"));capture(layout(c.get(),360,780),"portrait")}}finally{RuntimeEnvironment.setFontScale(1f)}}
+ @Test fun completedCardKeepsEffectsBesideDeleteWhenDetailsToggle(){
+  try {
+   for(language in listOf("zh","en","ja","ko")) for((width,scale) in listOf(360 to 1f,320 to 1f,280 to 2f)){
+    setup(width,780,scale)
+    dev.filmroom.i18n.L10n.choose(RuntimeEnvironment.getApplication(),language)
+    Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use{host->
+     val activity=host.get()
+     val job=job(ExportJobState.COMPLETED)
+     render(activity,job)
+     val root=layout(activity,width,780)
+     val effect=root.findViewWithTag<Button>("history-effects:${job.id}")
+     val bar=effect.parent as ViewGroup
+     val actions=(0 until bar.childCount).map(bar::getChildAt).filterIsInstance<Button>().filter{it.visibility==View.VISIBLE}
+     assertEquals(4,actions.size)
+     val (open,detail,delete,play)=actions
+     assertSame(effect,play)
+     assertNotNull(detail.compoundDrawablesRelative[0])
+     assertEquals(play.contentDescription,play.tooltipText)
+     for(step in 0..2){
+      val label="$language ${width}dp ×$scale, step $step"
+      assertEquals(label,delete.top,play.top)
+      assertTrue(label,delete.right<=play.left)
+      if(language=="zh" && scale==1f) {
+       assertEquals(listOf("查看照片",if(step==1)"收起" else "详情","删除"),listOf(open,detail,delete).map{it.text.toString()})
+       assertEquals(if(step==1)"收起详情" else "详情",detail.tooltipText.toString())
+       if(width==360) {
+        assertEquals(label,1,actions.map{it.top}.distinct().size)
+        assertTrue(label,actions.all{it.lineCount<=1})
+       }
+      }
+      for(button in actions){
+       assertTrue(label,button.width>=48 && button.height>=48)
+       assertTrue(label,button.left>=bar.paddingLeft && button.right<=bar.width-bar.paddingRight)
+       assertTrue(label,button.bottom<=bar.height)
+       assertFalse(label,button.contentDescription.isNullOrBlank())
+       for(line in 0 until button.lineCount)assertEquals(label,0,button.layout.getEllipsisCount(line))
+      }
+      if(step<2){assertTrue(detail.performClick());layout(activity,width,780)}
+     }
+    }
+   }
+  } finally {setup(360,780,1f)}
+ }
  @Test fun compactStatesHaveInsetAndRetainTextWidthAcrossWindowsAndFonts(){
   try{for((w,h) in listOf(320 to 720,360 to 780,740 to 360)){for(font in listOf(1f,1.8f)){setup(w,h,font)
    for(state in listOf(ExportJobState.COMPLETED,ExportJobState.PENDING,ExportJobState.RETRY,ExportJobState.CANCELLED)){
@@ -84,7 +127,7 @@ class CompactExportThumbnailHostTest {
     assertEquals(View.GONE,diagnostic.visibility)
     views(card).single{it.tag=="history-diagnostics:${j.id}"}.performClick()
     assertEquals(View.VISIBLE,diagnostic.visibility);assertTrue(diagnostic.text.toString().endsWith(raw));assertEquals(View.VISIBLE,warning().visibility)
-    views(card).filterIsInstance<Button>().single{it.text=="收起详情"}.performClick();layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
+    views(card).filterIsInstance<Button>().single{it.text=="收起"}.performClick();layout(a,320,720);assertEquals(View.VISIBLE,warning().visibility);assertEquals(shortWarning,warning().text)
     render(a,j.copy(state=ExportJobState.FAILED,message="codec failure fixture"));layout(a,320,720)
     assertEquals(View.VISIBLE,warning().visibility)
     assertTrue(warning().text.contains(dev.filmroom.i18n.L10n.text(R.string.text_6e4445df6957)))
@@ -99,7 +142,7 @@ class CompactExportThumbnailHostTest {
    val before=(frame.layoutParams as LinearLayout.LayoutParams);assertEquals(12,before.marginStart)
    views(c.get().window.decorView).filterIsInstance<Button>().single{it.text=="详情"}.performClick();layout(c.get(),360,780)
    assertEquals(0,(frame.layoutParams as LinearLayout.LayoutParams).marginStart)
-   views(c.get().window.decorView).filterIsInstance<Button>().single{it.text=="收起详情"}.performClick();layout(c.get(),360,780)
+   views(c.get().window.decorView).filterIsInstance<Button>().single{it.text=="收起"}.performClick();layout(c.get(),360,780)
    assertEquals(12,(frame.layoutParams as LinearLayout.LayoutParams).marginStart)
    render(c.get(),j.copy(state=ExportJobState.RUNNING,progress=ExportDisplayProgress(3,1,10)));layout(c.get(),360,780)
    val lp=frame.layoutParams as LinearLayout.LayoutParams;assertEquals(0,lp.marginStart);assertEquals(0,lp.topMargin);assertEquals(176,frame.height)

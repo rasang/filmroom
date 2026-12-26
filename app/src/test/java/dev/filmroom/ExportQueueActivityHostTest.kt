@@ -99,7 +99,7 @@ class ExportQueueActivityHostTest {
             val before=views(a.window.decorView).filterIsInstance<TextView>().single{it.text.toString()=="生成颗粒\n第 5/7 步 · 65%"}
             views(a.window.decorView).filterIsInstance<Button>().single{it.text=="详情"}.performClick()
             assertTrue(before.isShown)
-            views(a.window.decorView).filterIsInstance<Button>().single{it.text=="收起详情"}.performClick()
+            views(a.window.decorView).filterIsInstance<Button>().single{it.text=="收起"}.performClick()
             render(a,listOf(job.copy(progress=ExportDisplayProgress(5,70,100))))
             assertSame(before,views(a.window.decorView).filterIsInstance<TextView>().single{it.text.toString()=="生成颗粒\n第 5/7 步 · 70%"})
         }
@@ -264,7 +264,7 @@ class ExportQueueActivityHostTest {
             val before=thumbnail.height
             views(completed).filterIsInstance<Button>().single{it.text=="详情"}.performClick();layout()
             assertTrue(thumbnail.height>before)
-            assertTrue(views(completed).filterIsInstance<Button>().any{it.text=="收起详情"})
+            assertTrue(views(completed).filterIsInstance<Button>().any{it.text=="收起"})
         }
     }
     @Test fun notificationJobOpensWithDetailsExpanded(){
@@ -272,7 +272,7 @@ class ExportQueueActivityHostTest {
         val intent=Intent().putExtra(ExportQueueActivity.EXTRA_JOB_ID,job.id)
         Robolectric.buildActivity(ExportQueueActivity::class.java,intent).setup().use{c->
             render(c.get(),listOf(job))
-            assertTrue(views(c.get().window.decorView).filterIsInstance<Button>().any{it.text=="收起详情"})
+            assertTrue(views(c.get().window.decorView).filterIsInstance<Button>().any{it.text=="收起"})
         }
     }
 }

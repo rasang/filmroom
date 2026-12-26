@@ -70,11 +70,16 @@ internal class FilmStoryCard(context: Context, applyFilm: () -> Unit) : LinearLa
         strokeWidth = density
         pathEffect = DashPathEffect(floatArrayOf(dp(4).toFloat(), dp(4).toFloat()), 0f)
     }
+    private companion object {
+        // The paper grain has a fixed seed. All three cards can share this immutable bitmap.
+        val grain by lazy {
+            val random = Random(18)
+            val pixels = IntArray(96 * 96) { Color.argb(random.nextInt(14), 30, 17, 3) }
+            Bitmap.createBitmap(pixels, 96, 96, Bitmap.Config.ARGB_8888).apply { prepareToDraw() }
+        }
+    }
     private val texture = Paint().apply {
-        val random = Random(18)
-        val pixels = IntArray(96 * 96) { Color.argb(random.nextInt(14), 30, 17, 3) }
-        shader = BitmapShader(Bitmap.createBitmap(pixels, 96, 96, Bitmap.Config.ARGB_8888),
-            Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        shader = BitmapShader(grain, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
     private val foil = Paint()
     private val softwareClip = Path()

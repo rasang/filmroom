@@ -73,11 +73,19 @@ internal class GuideOverlay(
         fadeTo(1f, 150L)
         invalidate()
     }
+    // Only a real, sustained press requests work. The animated hint never prepares a page.
+    var prepareHold: ((View?) -> Unit)? = null
+    private val prepare = Runnable { pressedTarget?.let { prepareHold?.invoke(it) } }
+    private fun discardPreparation() {
+        removeCallbacks(prepare)
+        prepareHold?.invoke(null)
+    }
     private val hold = Runnable {
         val target = pressedTarget
         pressedTarget = null
         releasePreview()
         if (target?.isShown == true) target.performLongClick()
+        discardPreparation()
         invalidate()
     }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
@@ -129,6 +137,7 @@ internal class GuideOverlay(
         skip.tag = null
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         removeCallbacks(hold)
+        discardPreparation()
         removeCallbacks(resume)
         animate().cancel()
         freezeSpotlight = handoff && gesture == GuideGesture.LONG_PRESS
@@ -262,6 +271,7 @@ internal class GuideOverlay(
             pressedTarget = alternate?.takeIf(::hit) ?: targets.firstOrNull(::hit)
             pressFrom = if (pressedTarget === previewTarget) amount else 0f
             if (pressedTarget != null && gesture == GuideGesture.LONG_PRESS) {
+                postDelayed(prepare, minOf(120L, holdTime / 3))
                 postDelayed(hold, holdTime)
             }
             invalidate()
@@ -289,6 +299,7 @@ internal class GuideOverlay(
             } else {
                 pressedTarget = null
                 removeCallbacks(hold)
+                discardPreparation()
                 releasePreview()
             }
             invalidate()
@@ -300,6 +311,7 @@ internal class GuideOverlay(
             val click = !cancelled && !forwarding && !moved && (target === alternate || gesture == GuideGesture.TAP)
             pressedTarget = null
             removeCallbacks(hold)
+            discardPreparation()
             if (!retiring && (forwarding || click && target === alternate)) {
                 // A completed gesture removes this layer via its feature callback. A cancelled
                 // gesture returns to the same lesson after the real control has settled.
@@ -321,6 +333,7 @@ internal class GuideOverlay(
         removeCallbacks(resume)
         resetPreview()
         removeCallbacks(hold)
+        discardPreparation()
         down?.recycle()
         down = null
         super.onDetachedFromWindow()

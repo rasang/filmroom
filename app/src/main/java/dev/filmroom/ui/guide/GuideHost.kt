@@ -12,7 +12,8 @@ internal open class GuideHost<T : Any>(
     private val guide: GuideSequence<T>,
     private val tagPrefix: String
 ) {
-    private var layer: GuideOverlay? = null
+    protected var layer: GuideOverlay? = null
+        private set
     private var anchor: View? = null
 
     protected fun takeLayer(): GuideOverlay? {

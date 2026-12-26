@@ -260,6 +260,10 @@ class FilmGuideHostTest {
         visibleCard.translationX < -42f
     }
 
+    private fun MainActivity.preparedCard() =
+        MainActivity::class.java.getDeclaredField("preparedStory").apply { isAccessible = true }
+            .get(this) as? FilmStoryOverlay
+
     @Test fun backDuringTheOpeningFlipDoesNotLeaveAPendingGuide() {
         // Run individual frames so the opening flip cannot finish in the same turn as the hold.
         ShadowChoreographer.setPaused(true)
@@ -272,8 +276,21 @@ class FilmGuideHostTest {
             root.layoutEditor()
             val picker = root.required("film-stock-expanded") as FilmPickerOverlay
             val departing = root.required("film-guide-details")
-            root.tap(picker.firstVisibleRow().first(), hold = true)
+            val tile = picker.firstVisibleRow().first()
+            val r = root.visiblePart(tile)
+            val start = SystemClock.uptimeMillis()
+            root.touch(start, MotionEvent.ACTION_DOWN, r.exactCenterX(), r.exactCenterY())
+            advance(ViewConfiguration.getLongPressTimeout() / 2L)
+            val ready = requireNotNull(host.get().preparedCard())
+            assertNull(ready.parent)
+            assertTrue(ready.visibleCard.width > 0 && ready.visibleCard.height > 0)
+            assertTrue(tile.isShown)
+            advance(ViewConfiguration.getLongPressTimeout() / 2L + 120L)
+            root.touch(start, MotionEvent.ACTION_UP, r.exactCenterX(), r.exactCenterY())
+            root.layoutEditor()
             await { root.findViewWithTag<View>("film-story-overlay") != null }
+            assertSame(ready, root.required("film-story-overlay"))
+            assertNull(host.get().preparedCard())
             assertNull(root.findViewWithTag<View>("film-guide-browse"))
             host.get().onBackPressedDispatcher.onBackPressed()
             await { root.findViewWithTag<View>("film-story-overlay") == null }
@@ -309,7 +326,9 @@ class FilmGuideHostTest {
             advance(ViewConfiguration.getLongPressTimeout() / 2L - 20)
             root.viewTreeObserver.dispatchOnPreDraw()
             assertEquals(.95f, card.scaleX, .001f)
+            assertNotNull(host.get().preparedCard())
             root.touch(start, MotionEvent.ACTION_CANCEL, r.exactCenterX(), r.exactCenterY())
+            assertNull(host.get().preparedCard())
             advance(50)
             root.viewTreeObserver.dispatchOnPreDraw()
             assertTrue(card.scaleX > .95f && card.scaleX < 1f)

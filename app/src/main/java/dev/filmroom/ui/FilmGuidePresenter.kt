@@ -11,7 +11,8 @@ import dev.filmroom.ui.guide.GuideMarker
 
 /** Binds the three lessons to editor widgets only while those widgets are on screen. */
 internal class FilmGuidePresenter(
-    host: FrameLayout, editor: View, private val guide: FilmGuide
+    host: FrameLayout, editor: View, private val guide: FilmGuide,
+    private val prepare: (FilmStockCard?) -> Unit
 ) : GuideHost<Step>(host, editor, guide, "film-guide") {
     private val density = editor.resources.displayMetrics.density
 
@@ -31,11 +32,14 @@ internal class FilmGuidePresenter(
     fun expanded(picker: FilmPickerOverlay) {
         guide.complete(Step.EXPAND)
         when (guide.step) {
-            Step.DETAILS -> show(picker.firstVisibleRow(), GuideGesture.LONG_PRESS, R.string.film_guide_details,
-                marker = GuideMarker(y = .43f)) { card, amount ->
-                val scale = 1f - .05f * (amount ?: 0f)
-                card.scaleX = scale
-                card.scaleY = scale
+            Step.DETAILS -> {
+                show(picker.firstVisibleRow(), GuideGesture.LONG_PRESS, R.string.film_guide_details,
+                    marker = GuideMarker(y = .43f)) { card, amount ->
+                    val scale = 1f - .05f * (amount ?: 0f)
+                    card.scaleX = scale
+                    card.scaleY = scale
+                }
+                layer?.prepareHold = { prepare(it as? FilmStockCard) }
             }
             Step.BROWSE -> {
                 // Re-attach to the same stock after the Activity and its grid have been recreated.

@@ -52,7 +52,6 @@ import dev.filmroom.ui.presentSheet
 import dev.filmroom.ui.ProcessingVisualStage
 import dev.filmroom.ui.ProcessingAnimationView
 import dev.filmroom.ui.RulerSeekBar
-import dev.filmroom.ui.WrappingActionLayout
 import dev.filmroom.ui.PhotoView
 import dev.filmroom.ui.DiagnosticShareIntents
 import dev.filmroom.diagnostics.Diagnostics
@@ -153,6 +152,8 @@ class MainActivity:ComponentActivity() {
     private var filmPicker:dev.filmroom.ui.FilmPickerOverlay?=null
     private var filmStory: FilmStoryOverlay? = null
     private var storyRequest: Job? = null
+    private var preparingStory: Job? = null
+    private var preparedStory: FilmStoryOverlay? = null
     private val filmStories by stories(StoryDeck.FILM)
     private val printStories by stories(StoryDeck.PRINT)
     private fun stories(deck: StoryDeck) = lazy {
@@ -372,7 +373,7 @@ class MainActivity:ComponentActivity() {
         root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(FilmroomPalette.background)}
         dev.filmroom.ui.EditorSystemBars.attach(this,root)
         editorHost=FrameLayout(this).apply{addView(root,FrameLayout.LayoutParams(-1,-1))}
-        filmGuide = FilmGuidePresenter(editorHost, root, model.filmGuide)
+        filmGuide = FilmGuidePresenter(editorHost, root, model.filmGuide, ::prepareGuidedStory)
         setContentView(editorHost)
         // Keep seven semantic touch targets; use compact visual glyphs and spend spare
         // space at group boundaries, rather than squeezing seven painted tiles together.
@@ -1050,24 +1051,53 @@ class MainActivity:ComponentActivity() {
     private fun updateExportProgress(s:EditorUiState){
         if(!s.exporting){dismissExportProgress();return}
         if(exportProgressDialog==null){
+            val dialogWidth=dp(minOf(resources.configuration.screenWidthDp-32,360))
             val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(20),dp(20),dp(16));setBackgroundResource(R.drawable.filmroom_dialog_background)}
             val animation=ProcessingAnimationView(this)
-            content.addView(animation,LinearLayout.LayoutParams(-1,dp(148)))
+            val details=text("",13f,muted).apply{setPadding(0,dp(4),0,dp(12))}
+            val logs=button(getString(R.string.text_bb1d19b85634)){diagnosticsDialog()}
+            val detailPane=ScrollView(this).apply {
+                visibility=View.GONE
+                addView(LinearLayout(context).apply {
+                    orientation=LinearLayout.VERTICAL
+                    addView(details,LinearLayout.LayoutParams(-1,-2))
+                    addView(logs,LinearLayout.LayoutParams(-2,-2).apply { gravity=Gravity.CENTER_HORIZONTAL })
+                })
+            }
+            // Switching the preview never moves the progress text or the cancel target.
+            content.addView(FrameLayout(this).apply {
+                addView(animation,FrameLayout.LayoutParams(-1,-1))
+                addView(detailPane,FrameLayout.LayoutParams(-1,-1))
+            },LinearLayout.LayoutParams(-1,dp(148)))
             val progress=text("",18f).apply{gravity=Gravity.CENTER;minLines=2;accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;setPadding(0,dp(8),0,dp(16))}
             content.addView(progress,LinearLayout.LayoutParams(-1,-2))
-            val details=text("",13f,muted).apply{visibility=View.GONE;setPadding(0,dp(12),0,dp(12))}
-            val logs=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb1d19b85634)){diagnosticsDialog()}.apply{visibility=View.GONE}
-            val actions=WrappingActionLayout(this,dp(8))
-            val cancel=button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7eefaaff791f)){if(!model.state.value.cancelling)haptic();model.cancel()}
-            actions.addView(cancel)
-            actions.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_979a332955c8)){
-                val show=details.visibility!=View.VISIBLE
-                details.visibility=if(show)View.VISIBLE else View.GONE
-                logs.visibility=details.visibility
-                (actions.getChildAt(1) as Button).text=if(show)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0ae7312510f4)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_979a332955c8)
-            }.apply{background=shape(Color.TRANSPARENT);setTextColor(muted)})
+            val expand=getString(R.string.text_979a332955c8)
+            val collapse=dev.filmroom.ui.HistoryText.COLLAPSE.text(this)
+            fun Button.reserveLabel(alternate:String){
+                val widest=maxOf(paint.measureText(text.toString()),paint.measureText(alternate))
+                minimumWidth=maxOf(minimumWidth,widest.roundToInt()+compoundPaddingLeft+compoundPaddingRight+dp(2))
+            }
+            val cancel=button(getString(R.string.text_7eefaaff791f)){
+                if(!model.state.value.cancelling){haptic();model.cancel()}
+            }.apply { reserveLabel(getString(R.string.text_cd33cfaad6ad)) }
+            val toggle=button(expand){
+                val show=detailPane.visibility!=View.VISIBLE
+                animation.visibility=if(show)View.GONE else View.VISIBLE
+                detailPane.visibility=if(show)View.VISIBLE else View.GONE
+                if(show)detailPane.scrollTo(0,0)
+                text=if(show)collapse else expand
+            }.apply{background=shape(Color.TRANSPARENT);setTextColor(muted);reserveLabel(collapse)}
+            val actions=row().apply {
+                gravity=Gravity.CENTER
+                isBaselineAligned=false
+                val stack=cancel.minimumWidth+toggle.minimumWidth+dp(8)>dialogWidth-content.paddingLeft-content.paddingRight
+                if(stack)orientation=LinearLayout.VERTICAL
+                addView(cancel,LinearLayout.LayoutParams(-2,-2))
+                addView(toggle,LinearLayout.LayoutParams(-2,-2).apply {
+                    if(stack)topMargin=dp(8) else marginStart=dp(8)
+                })
+            }
             content.addView(actions,LinearLayout.LayoutParams(-1,-2))
-            content.addView(details,LinearLayout.LayoutParams(-1,-2));content.addView(logs)
             exportAnimation=animation;exportProgressText=progress;exportDetailsText=details;exportCancelButton=cancel
             exportProgressDialog=AlertDialog.Builder(this)
                 .setView(ScrollView(this).apply{isVerticalScrollBarEnabled=false;addView(content)}).setCancelable(false).create().apply{
@@ -1080,7 +1110,7 @@ class MainActivity:ComponentActivity() {
                     }
                     show()
                     window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-                    window?.setLayout(dp(minOf(resources.configuration.screenWidthDp-32,360)),ViewGroup.LayoutParams.WRAP_CONTENT)
+                    window?.setLayout(dialogWidth,ViewGroup.LayoutParams.WRAP_CONTENT)
                 }
         }
         val stage=s.busyDisplay ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_25e7efea7600)
@@ -1590,7 +1620,15 @@ class MainActivity:ComponentActivity() {
             val label=if(model.state.value.compositionEditing)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_f02806d5dc08) else (controls()+extraControls()).firstOrNull{it.id==selected}?.label ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_9634fb0832be)
             toolHost.addView(button(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_06ea736a7066, label),R.drawable.ic_adjust){
                 haptic()
-                val scroll=ScrollView(this@MainActivity).apply{setPadding(dp(12),dp(8),dp(12),dp(8));addView(tools)}
+                // Keep a stable viewport when a large-text tool is replaced by a shorter one.
+                val scroll=object:ScrollView(this@MainActivity){
+                    override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+                        val target=(dp(resources.configuration.screenHeightDp)*.62f).roundToInt()
+                        val height=if(MeasureSpec.getMode(heightMeasureSpec)==MeasureSpec.UNSPECIFIED)target
+                            else minOf(target,MeasureSpec.getSize(heightMeasureSpec))
+                        super.onMeasure(widthMeasureSpec,MeasureSpec.makeMeasureSpec(height,MeasureSpec.EXACTLY))
+                    }
+                }.apply{setPadding(dp(12),dp(8),dp(12),dp(8));addView(tools)}
                 expandedToolId=selected
                 expandedTools=AlertDialog.Builder(this@MainActivity).setView(scroll).setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c0b3fbff51cc),null).create().apply{
                     setOnDismissListener{scroll.removeView(tools);expandedTools=null;mountTools()};showReadable()
@@ -1773,6 +1811,7 @@ class MainActivity:ComponentActivity() {
     private fun openFilmPicker(anchor:dev.filmroom.ui.FilmPickerDragLayout?){buildFilmPicker(anchor)?.expand()}
 
     private fun clearFilmStory() {
+        prepareGuidedStory(null)
         storyRequest?.cancel()
         filmStory?.dismiss(animated = false)
     }
@@ -1785,6 +1824,40 @@ class MainActivity:ComponentActivity() {
         ) { v, _ -> v.performLongClick() }
     }
 
+    private fun prepareGuidedStory(card: FilmStockCard?) {
+        preparingStory?.cancel()
+        preparingStory = null
+        preparedStory = null
+        if (card == null) return
+        val picker = filmPicker ?: return
+        preparingStory = lifecycleScope.launch {
+            val catalog = filmStories.await()
+            if (card.stockId !in catalog || filmStory != null || picker !== filmPicker ||
+                !card.isAttachedToWindow || !card.isShown || !picker.isExpanded ||
+                editorHost.width <= 0 || editorHost.height <= 0) return@launch
+            val id = card.stockId
+            launch(Dispatchers.IO) { dev.filmroom.ui.FilmStockArtwork.detailDrawable(assets, id) }
+            preparedStory = storyOverlay(card, picker, catalog, false).apply {
+                prepare(editorHost.width, editorHost.height)
+            }
+        }
+    }
+
+    private fun storyOverlay(card: FilmStockCard, picker: dev.filmroom.ui.FilmPickerOverlay?,
+                             catalog: Map<String, FilmStory>, print: Boolean) =
+        FilmStoryOverlay(card, picker ?: root, root, catalog, select = { pick ->
+            if (card.readOnlyStory || picker !== filmPicker || !canOpenFilmPicker()) false
+            else {
+                if (picker == null) pick.performClick()
+                else picker.pick(pick.stockId, pick, animated = false)
+                val params = model.state.value.parameters
+                (if (print) params.paperStock else params.filmStock) == pick.stockId
+            }
+        }) {
+            filmStory = null
+            if (!print && !isChangingConfigurations) filmGuide.dismiss()
+        }
+
     private fun showFilmStory(card: FilmStockCard, deck: StoryDeck): Boolean {
         val print = deck == StoryDeck.PRINT
         val picker = filmPicker
@@ -1792,10 +1865,13 @@ class MainActivity:ComponentActivity() {
             card.width > 0 && card.height > 0 && card.isShown && picker === filmPicker &&
             (picker == null || !print && picker.isExpanded && picker.expansionProgress == 1f)
         if (!allowed()) return false
+        val guided = !print && picker != null && model.filmGuide.step == dev.filmroom.model.FilmGuide.Step.DETAILS
+        val prepared = preparedStory?.takeIf { guided && it.preparedFor(card, picker) }
+        prepareGuidedStory(null)
         storyRequest?.cancel()
         storyRequest = lifecycleScope.launch {
             val catalog = (if (print) printStories else filmStories).await()
-            if (!allowed()) return@launch
+            if (!allowed() || (guided && model.filmGuide.step != dev.filmroom.model.FilmGuide.Step.DETAILS)) return@launch
             if (card.stockId !in catalog) {
                 val message = if (print) R.string.print_story_missing else R.string.film_story_missing
                 Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
@@ -1807,18 +1883,7 @@ class MainActivity:ComponentActivity() {
             val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
             try { editorHost.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
             homeMotion?.showCover()
-            val overlay = FilmStoryOverlay(card, picker ?: root, root, catalog, select = { pick ->
-                if (card.readOnlyStory || picker !== filmPicker || !canOpenFilmPicker()) false
-                else {
-                    if (picker == null) pick.performClick()
-                    else picker.pick(pick.stockId, pick, animated = false)
-                    val params = model.state.value.parameters
-                    (if (print) params.paperStock else params.filmStock) == pick.stockId
-                }
-            }) {
-                filmStory = null
-                if (!print && !isChangingConfigurations) filmGuide.dismiss()
-            }
+            val overlay = prepared ?: storyOverlay(card, picker, catalog, print)
             if (!print && picker != null && model.filmGuide.step != null) {
                 filmGuide.storyOpening(overlay, card)
                 overlay.onOpened = { if (filmStory === overlay) filmGuide.storyReady(overlay, card.stockId) }
@@ -2016,7 +2081,7 @@ class MainActivity:ComponentActivity() {
     private fun controlHeading(control:Control,value:String?,target:LinearLayout=tools):TextView{
         val heading=dev.filmroom.ui.ResponsiveSectionHeading(this)
         heading.addView(sectionTitle(control.label,control.icon),LinearLayout.LayoutParams(0,-2,1f))
-        val values=row().also{heading.addView(it,LinearLayout.LayoutParams(-2,-2))}
+        val values=row()
         val params=model.state.value.parameters
         val type=when(control.id){
             "grainSize" -> if(params.grain<=0)"grain" else null
@@ -2025,21 +2090,38 @@ class MainActivity:ComponentActivity() {
             "printDiffusionSize","printDiffusionStrength" -> if(params.printDiffusionFilter=="off" && params.outputRoute=="print")"printDiffusionFilter" else null
             else->null
         }
-        val dependencyLabel=when(type) {
-            "grain" -> getString(R.string.ed_zero,getString(R.string.text_5acbd63667a0))
-            "halation" -> getString(R.string.ed_zero,getString(R.string.text_e8b4d7c5c3d2))
-            else -> getString(R.string.ed_type)
-        }
-        if(type!=null)values.addView(text(dependencyLabel,13f,accent).apply{
-            tag=if(type=="grain" || type=="halation")"select-$type" else "select-diffusion-type"
-            minimumHeight=dp(48);setPadding(dp(8),0,dp(10),0)
-            isFocusable=true
-            setOnClickListener {
+        if(type==null)heading.addView(values,LinearLayout.LayoutParams(-2,-2))
+        else {
+            val dependencyLabel=when(type) {
+                "grain" -> getString(R.string.ed_zero,getString(R.string.text_5acbd63667a0))
+                "halation" -> getString(R.string.ed_zero,getString(R.string.text_e8b4d7c5c3d2))
+                else -> getString(R.string.ed_type)
+            }
+            val jump=button(dependencyLabel) {
                 haptic()
                 if(landscapeEditor)landscapeSections[type]?.view?.let{landscapeScroll?.smoothScrollTo(0,it.top)}
                 else{selected=type;buildTools()}
+            }.apply {
+                tag=if(type=="grain" || type=="halation")"select-$type" else "select-diffusion-type"
+                textSize=13f
+                setTextColor(ink)
+                stateListAnimator=null
+                elevation=0f
+                backgroundTintList=null
+                // Inset only the surface so the whole 48dp button remains touchable.
+                val fill=shape(raised,FilmroomPalette.track).apply { cornerRadius=dp(9).toFloat() }
+                val ripple=android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x22FFFFFF),fill,null)
+                background=android.graphics.drawable.InsetDrawable(ripple,0,dp(7),0,dp(7))
+                setPadding(dp(12),dp(11),dp(12),dp(11))
             }
-        })
+            // Keep the reading and its help action together when a long translation wraps.
+            values.setPaddingRelative(dp(16),0,0,0)
+            heading.addView(dev.filmroom.ui.ResponsiveSectionHeading(this,stretchLeading=false).apply {
+                setPaddingRelative(dp(8),0,0,0)
+                addView(jump)
+                addView(values)
+            },LinearLayout.LayoutParams(-2,-2))
+        }
         val label=text(value ?: "",14f,accent)
         values.addView(label,LinearLayout.LayoutParams(-2,-2))
         values.addView(iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_4e3db4596715, control.label),R.drawable.ic_info){

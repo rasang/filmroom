@@ -141,6 +141,18 @@ internal class FilmStoryOverlay(
         }
     }
 
+    /** Layout the detached card subtrees while the finger is stationary. The overlay
+     * itself must not run onLayout (animation) or onAttachedToWindow (snapshot) yet. */
+    fun prepare(width: Int, height: Int) {
+        check(!isAttachedToWindow && !started)
+        measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY))
+        for (item in cards) item.layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
+    }
+
+    fun preparedFor(tile: FilmStockCard, picker: View?) =
+        source === tile && underneath === picker && !started && !released
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         underneath.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS

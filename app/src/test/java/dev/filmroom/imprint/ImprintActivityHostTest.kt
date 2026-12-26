@@ -374,6 +374,17 @@ class ImprintActivityHostTest {
                 f.layout()
             }
             group("light")
+            f.selectTool("diffusionStrength")
+            val shortcut=f.controlsRoot.findViewWithTag<Button>("select-diffusion-type")
+            assertTrue(shortcut.width>=48 && shortcut.height>=48)
+            assertEquals(dev.filmroom.ui.FilmroomPalette.ink,shortcut.currentTextColor)
+            val reading=all(shortcut.parent as View).filterIsInstance<TextView>().single { it.text.toString()=="50%" }
+            val jumpPosition=IntArray(2)
+            val valuePosition=IntArray(2)
+            shortcut.getLocationInWindow(jumpPosition)
+            reading.getLocationInWindow(valuePosition)
+            assertTrue("Leave room between action and reading",valuePosition[0]-jumpPosition[0]-shortcut.width>=14)
+            assertEquals(dev.filmroom.ui.FilmroomPalette.accent,reading.currentTextColor)
             f.selectTool("diffusionSize")
             val jump=f.controlsRoot.findViewWithTag<TextView>("select-diffusion-type")
             assertEquals("选类型",jump.text)

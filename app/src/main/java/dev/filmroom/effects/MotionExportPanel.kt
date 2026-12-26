@@ -3,12 +3,17 @@ package dev.filmroom.effects
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.*
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.*
 import dev.filmroom.R
+import dev.filmroom.i18n.L10n
 import dev.filmroom.ui.FilmroomPalette as Palette
 import dev.filmroom.ui.haptic
 import dev.filmroom.ui.sheetSurface
@@ -16,14 +21,9 @@ import kotlin.math.roundToInt
 
 /** Only borrows the already decoded still. Progress never outruns the encoder or MediaStore. */
 internal class MotionExportPanel(
-    context:Context, image:Bitmap?, private val live:Boolean, onCancel:()->Unit
-): LinearLayout(context) {
+    context:Context, image:Bitmap?, live:Boolean, onCancel:()->Unit
+): FrameLayout(context) {
     private fun dp(n:Int)=(resources.displayMetrics.density*n).roundToInt()
-    private val title=TextView(context).apply {
-        textSize=18f;setTextColor(Palette.ink);gravity=Gravity.CENTER
-        isAccessibilityHeading=true;accessibilityLiveRegion=ACCESSIBILITY_LIVE_REGION_POLITE
-        setText(if(live) R.string.review_live_exporting else R.string.review_video_exporting)
-    }
     private val progress=object:View(context){
         val frame=RectF()
         val clip=Path()
@@ -37,8 +37,10 @@ internal class MotionExportPanel(
         val tick=Path()
         val dst=RectF()
         override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int) {
-            val fw=minOf(w.toFloat(),h*.8f)
-            frame.set((w-fw)/2,(h-fw*1.25f)/2,(w+fw)/2,(h+fw*1.25f)/2)
+            // Keep the existing 4:5 scan. Widen its crop only in a very shallow preview.
+            val fw=minOf(w.toFloat(),maxOf(h*.8f,minOf(dp(208).toFloat(),h*1.9f)))
+            val fh=minOf(h.toFloat(),fw*1.25f)
+            frame.set((w-fw)/2,(h-fh)/2,(w+fw)/2,(h+fh)/2)
             clip.reset();clip.addRoundRect(frame,dp(5).toFloat(),dp(5).toFloat(),Path.Direction.CW)
             val cx=w/2f;val cy=h/2f
             val sx=image?.width?.toFloat()?:1f;val sy=image?.height?.toFloat()?:1f
@@ -69,74 +71,110 @@ internal class MotionExportPanel(
                 pen.strokeWidth=dp(2).toFloat();pen.color=0xffffefcd.toInt()
                 pen.setShadowLayer(dp(12).toFloat(),0f,0f,0x99f9bd67.toInt())
                 canvas.drawLine(edge,frame.top,edge,frame.bottom,pen)
-                val size=minOf(dp(52).toFloat(),frame.width()*.18f)
-                pen.color=Color.WHITE;pen.textSize=size;pen.setShadowLayer(dp(9).toFloat(),0f,1f,0x99000000.toInt())
-                val number=percent.toString()
-                val w=pen.measureText(number)
-                val left=cx-(w+size*.54f)/2
-                canvas.drawText(number,left,cy+size*.34f,pen)
-                pen.textSize=size*.53f
-                canvas.drawText("%",left+w+dp(3),cy+size*.34f,pen)
             }
             canvas.restore()
         }
     }
-    private val buttons=LinearLayout(context).apply{isBaselineAligned=false;gravity=Gravity.CENTER}
     private var percent=0
     private var stopped=false
+    private var cancelling=false
     var completed=false
         private set
-    init{
-        tag="motion-export-panel"
-        orientation=VERTICAL;isClickable=true;isFocusable=true
-        setBackgroundColor(Palette.inset)
-        fun pad(l:Int,t:Int,r:Int,b:Int){
-            val x=dp(if(resources.configuration.screenHeightDp<480)16 else 26)
-            val y=dp(if(resources.configuration.screenHeightDp<480)10 else 24)
-            setPadding(l+x,t+y,r+x,b+y)
+
+    private val number=TextView(context).apply {
+        tag="motion-export-percent"
+        gravity=Gravity.CENTER
+        includeFontPadding=false
+        setTextColor(Color.WHITE)
+        setShadowLayer(dp(7).toFloat(),0f,dp(1).toFloat(),0xcc000000.toInt())
+        importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO // Progress exposes the same value.
+    }
+    private val cancel=Button(context).apply {
+        tag="motion-export-cancel"
+        text=L10n.text(R.string.review_cancel_video)
+        isAllCaps=false
+        textSize=14f
+        gravity=Gravity.CENTER
+        minWidth=dp(96);minimumWidth=minWidth
+        minHeight=dp(48);minimumHeight=minHeight
+        setTextColor(Palette.ink)
+        backgroundTintList=null
+        stateListAnimator=null
+        elevation=0f
+        val pill=sheetSurface(context,0xb01a1a1a.toInt(),32).apply {
+            setStroke(1,0x50ffffff)
         }
-        pad(0,0,0,0)
-        setOnApplyWindowInsetsListener { _,i -> pad(i.systemWindowInsetLeft,i.systemWindowInsetTop,i.systemWindowInsetRight,i.systemWindowInsetBottom);i }
-        val short=resources.configuration.screenHeightDp<480
-        val gap=dp(if(short)8 else 22)
-        addView(ScrollView(context).apply{ addView(title,FrameLayout.LayoutParams(-1,-2)) },LayoutParams(-1,-2))
-        addView(progress,LayoutParams(-1,0,1f).apply{topMargin=gap;bottomMargin=gap})
-        addView(buttons,LayoutParams(-1,-2))
-        progress.contentDescription="0%"
-        button(R.string.review_cancel_video,false) {
-            isEnabled=false;setText(R.string.review_cancel_wait);onCancel()
+        // A light visual footprint with a full-height touch target.
+        background=InsetDrawable(RippleDrawable(ColorStateList.valueOf(0x30ffffff),pill,null),
+            0,dp(4),0,dp(4))
+        setPadding(dp(18),dp(6),dp(18),dp(6))
+        accessibilityLiveRegion=ACCESSIBILITY_LIVE_REGION_POLITE
+        setOnClickListener {
+            if(completed || cancelling)return@setOnClickListener
+            cancelling=true
+            isEnabled=false
+            text=L10n.text(R.string.review_cancel_wait)
+            haptic()
+            onCancel()
         }
     }
-    private fun button(label:Int,primary:Boolean,click:Button.()->Unit){
-        val b=Button(context).apply{
-            setText(label);setSingleLine(false);isAllCaps=false;maxLines=Int.MAX_VALUE;ellipsize=null
-            textSize=15f;minimumHeight=dp(48);minHeight=dp(48);minWidth=0;minimumWidth=0
-            setTextColor(if(primary)Palette.onAccent else Palette.ink)
-            backgroundTintList=null
-            background=RippleDrawable(ColorStateList.valueOf(0x22FFFFFF),sheetSurface(context,if(primary)Palette.accent else Palette.raised),null)
-            setPadding(dp(8),dp(10),dp(8),dp(10))
-            setOnClickListener { haptic();click() }
+    private val controls=object:LinearLayout(context) {
+        init {
+            orientation=VERTICAL
+            gravity=Gravity.CENTER_HORIZONTAL
+            addView(number,LinearLayout.LayoutParams(-1,-2))
+            addView(cancel,LinearLayout.LayoutParams(-2,-2))
         }
-        buttons.addView(b,LayoutParams(0,-1,1f).apply{if(buttons.childCount>0)marginStart=dp(9)})
+        override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int) {
+            val w=MeasureSpec.getSize(widthMeasureSpec)
+            val h=MeasureSpec.getSize(heightMeasureSpec)
+            // Reserve the localized button first, including large-font line height.
+            cancel.measure(MeasureSpec.makeMeasureSpec(w,MeasureSpec.AT_MOST),
+                MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED))
+            val gap=minOf(dp(12),h/24)
+            (number.layoutParams as LinearLayout.LayoutParams).bottomMargin=gap
+            val preferred=(minOf(w.toFloat(),h*.8f)*.18f).coerceIn(dp(22).toFloat(),dp(52).toFloat())
+            val size=minOf(preferred, ((h-cancel.measuredHeight-gap)*.75f).coerceAtLeast(dp(12).toFloat()))
+            if(number.textSize!=size)number.setTextSize(TypedValue.COMPLEX_UNIT_PX,size)
+            super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+        }
+    }
+
+    init {
+        tag="motion-export-panel"
+        isClickable=true
+        setBackgroundColor(Palette.background)
+        accessibilityPaneTitle=L10n.text(if(live) R.string.review_live_exporting else R.string.review_video_exporting)
+        addView(progress,LayoutParams(-1,-1))
+        addView(controls,LayoutParams(-1,-2,Gravity.CENTER))
+        showPercent()
+    }
+    private fun showPercent(){
+        val label="$percent%"
+        number.text=SpannableString(label).apply {
+            setSpan(RelativeSizeSpan(.53f),lastIndex,length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        progress.contentDescription=label
+        progress.invalidate()
     }
     fun update(fraction:Float){
         if(completed || !fraction.isFinite())return
         val next=(fraction.coerceIn(0f,1f)*100).toInt().coerceIn(percent,99)
         if(next==percent)return
-        percent=next;progress.contentDescription="$percent%";progress.invalidate()
+        percent=next
+        showPercent()
     }
-    fun finish(message:CharSequence,success:Boolean,failed:Boolean,done:()->Unit,action:()->Unit){
+
+    /** The activity owns the result and restores the same page after this final frame. */
+    fun finish(success:Boolean){
         if(completed)return
-        completed=true;stopped=!success
+        completed=true
+        stopped=!success
+        cancel.isEnabled=false
+        cancel.setOnClickListener(null)
+        removeView(controls)
         if(success)percent=100
-        title.text=message;progress.contentDescription=if(success)"100%" else null
+        progress.contentDescription=if(success)"100%" else null
         progress.invalidate()
-        buttons.removeAllViews()
-        button(R.string.review_finish,false){done()}
-        button(when {
-            !success -> if (failed) R.string.flow_retry else R.string.review_export_again
-            live -> R.string.review_play_live
-            else -> R.string.review_play_video
-        },true){action()}
     }
 }

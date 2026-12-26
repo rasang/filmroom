@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import dev.filmroom.R
 import dev.filmroom.i18n.L10n
@@ -37,56 +38,101 @@ class MotionExportPanelHostTest {
         File(dir,"$name.png").outputStream().use{output.compress(Bitmap.CompressFormat.PNG,100,it)}
         return output
     }
+    private fun checkLayout(panel: MotionExportPanel, expected: String): Button {
+        val views = all(panel)
+        val cancel = views.filterIsInstance<Button>().single()
+        val percent = views.filterIsInstance<TextView>().single { it !== cancel }
+        assertEquals(expected, percent.text.toString())
+        assertEquals(1, percent.lineCount)
+        assertTrue(cancel.height >= 48 && cancel.width >= 48)
+        assertEquals(0, cancel.layout.getEllipsisCount(0))
+        assertTrue(cancel.height >= cancel.compoundPaddingTop + cancel.layout.height + cancel.compoundPaddingBottom)
+        val group = cancel.parent as ViewGroup
+        assertSame(group, percent.parent)
+        assertTrue(percent.bottom <= cancel.top)
+        assertTrue(group.top + percent.top >= 0)
+        assertTrue(group.top + cancel.bottom <= panel.height)
+        assertEquals(panel.width / 2f, group.left + (cancel.left + cancel.right) / 2f, 1f)
+        assertEquals(panel.height / 2f, group.top + (percent.top + cancel.bottom) / 2f, 1f)
+        return cancel
+    }
+
     @Test fun videoFollowsRealProgressAndOnlyFinishesOnce() {
         L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
             val a=host.get();a.setTheme(R.style.AppTheme)
             val source=Bitmap.createBitmap(400,320,Bitmap.Config.ARGB_8888).apply{eraseColor(Color.rgb(201,152,98))}
-            var viewed=0;var closed=0
-            val v=MotionExportPanel(a,source,false){fail()}
+            val v=MotionExportPanel(a,source,false){fail("Late cancellation")}
             v.update(.48f)
             v.update(.30f)
-            val progress=render(v,"working")
+            v.update(Float.NaN)
+            val progress=render(v,"working",328,460)
+            val cancel=checkLayout(v,"48%")
+            assertEquals(L10n.text(R.string.review_cancel_video),cancel.text.toString())
             assertTrue(all(v).any{it.contentDescription=="48%"})
-            assertTrue(Color.red(progress.getPixel(85,368)) > Color.red(progress.getPixel(269,368)))
+            // Sample the photo away from the text and button, on opposite sides of the scan line.
+            assertTrue(Color.red(progress.getPixel(65,130)) > Color.red(progress.getPixel(260,130)))
             v.update(1f)
             assertTrue(all(v).any{it.contentDescription=="99%"})
             assertFalse(v.completed)
-            v.finish("视频已保存",true,false,{closed++},{viewed++})
+            v.finish(success=true)
+            v.finish(success=false)
             v.update(0f)
+            cancel.performClick()
             assertTrue(v.completed)
             assertTrue(all(v).any{it.contentDescription=="100%"})
-            render(v,"saved")
-            val buttons=all(v).filterIsInstance<Button>()
-            assertEquals(2,buttons.size)
-            assertTrue(buttons.all{it.height>=48 && it.width>=48})
-            buttons.last().performClick();buttons.first().performClick()
-            assertEquals(1,viewed);assertEquals(1,closed)
+            val saved=render(v,"saved",328,460)
+            assertTrue(all(v).none{it is Button})
+            assertEquals(Color.red(saved.getPixel(65,130)),Color.red(saved.getPixel(260,130)))
             assertFalse(source.isRecycled)
         }
     }
-    @Test fun liveCancellationAndRetryAreSeparateAndKeepOriginalBitmap() {
+
+    @Test fun liveCancelFiresOnceAndLeavesNoResultControls() {
+        L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
-            val a=host.get()
-            var cancel=0;var retry=0
+            val a=host.get();a.setTheme(R.style.AppTheme)
+            var cancel=0
             val v=MotionExportPanel(a,null,true){cancel++}
-            render(v,"live",640,320)
-            val button=all(v).filterIsInstance<Button>().single()
+            render(v,"live",640,132)
+            val button=checkLayout(v,"0%")
+            button.performClick()
             button.performClick()
             assertFalse(button.isEnabled)
+            assertEquals(L10n.text(R.string.review_cancel_wait),button.text.toString())
             assertEquals(1,cancel)
-            var restarted=0
-            v.finish("已取消导出",false,false,{},{restarted++})
-            val actions=all(v).filterIsInstance<Button>()
-            assertEquals(2,actions.size)
-            assertNotEquals(actions.first().text, actions.last().text)
-            actions.last().performClick()
-            assertEquals(1,restarted)
-            val failed=MotionExportPanel(a,null,true){}
-            failed.finish("导出失败",false,true,{},{retry++})
-            render(failed,"failed",320,600)
-            all(failed).filterIsInstance<Button>().last().performClick()
-            assertEquals(1,retry)
+            v.finish(success=false)
+            v.finish(success=true)
+            v.update(1f)
+            button.performClick()
+            assertTrue(v.completed)
+            assertEquals(1,cancel)
+            assertTrue(all(v).none{it is Button || it.contentDescription=="100%"})
+            render(v,"cancelled",640,132)
+        }
+    }
+
+    @Test fun largeTextAndShallowPreviewsKeepCancelBelowProgressInEachLanguage() {
+        try {
+            RuntimeEnvironment.setFontScale(2f)
+            for(language in L10n.supported) {
+                L10n.choose(RuntimeEnvironment.getApplication(),language)
+                Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
+                    val a=host.get();a.setTheme(R.style.AppTheme)
+                    val panel=MotionExportPanel(a,null,true){}
+                    panel.update(.67f)
+                    render(panel,"short-$language",608,88)
+                    val cancel=checkLayout(panel,"67%")
+                    assertEquals(L10n.text(R.string.review_cancel_video),cancel.text.toString())
+                    cancel.performClick()
+                    render(panel,"narrow-$language",280,150)
+                    checkLayout(panel,"67%")
+                    assertEquals(L10n.text(R.string.review_cancel_wait),cancel.text.toString())
+                }
+            }
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+            L10n.choose(RuntimeEnvironment.getApplication(),"zh")
         }
     }
 }

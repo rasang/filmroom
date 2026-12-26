@@ -125,6 +125,8 @@ class SavedPresetListPerformanceHostTest {
             await{dialog.window!!.decorView.width>0 && dialog.window!!.decorView.height>0}
             val decor=dialog.window!!.decorView
             val status=all(decor).filterIsInstance<android.widget.TextView>().first{it.text.toString() in listOf(dev.filmroom.i18n.L10n.text(R.string.saved_preset_choose),dev.filmroom.i18n.L10n.text(R.string.saved_preset_loading))}
+            val loadingPanelHeight=decor.findViewWithTag<View>("film-sheet").height
+            assertTrue("The content must be measured separately from its window", loadingPanelHeight in 1 until decor.height)
             val loadingHeight=decor.height;val loadingStatusHeight=status.height
             val screen=android.graphics.Bitmap.createBitmap(decor.width,decor.height,android.graphics.Bitmap.Config.ARGB_8888)
             measure("first explicit host draw"){decor.draw(android.graphics.Canvas(screen))}
@@ -135,8 +137,10 @@ class SavedPresetListPerformanceHostTest {
                 val bitmap=android.graphics.Bitmap.createBitmap(decor.width,decor.height,android.graphics.Bitmap.Config.ARGB_8888)
                 decor.draw(android.graphics.Canvas(bitmap));bitmap.recycle()
             }
-            println("RECIPE_GEOMETRY loadingDialog=$loadingHeight loadedDialog=${decor.height} loadingStatus=$loadingStatusHeight loadedStatus=${status.height}")
+            val loadedPanelHeight=decor.findViewWithTag<View>("film-sheet").height
+            println("RECIPE_GEOMETRY loadingDialog=$loadingHeight loadedDialog=${decor.height} loadingPanel=$loadingPanelHeight loadedPanel=$loadedPanelHeight loadingStatus=$loadingStatusHeight loadedStatus=${status.height}")
             assertEquals("Loading must not resize the recipe dialog",loadingHeight,decor.height)
+            assertEquals("Loading must not resize the visible sheet",loadingPanelHeight,loadedPanelHeight)
             assertEquals("Loading must not resize the instructions",loadingStatusHeight,status.height)
             assertTrue(timing.any{it.stage=="store read and names" && !it.main})
             assertTrue(timing.filter{it.stage=="list bind" || it.stage=="dialog create"}.all{it.main})

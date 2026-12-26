@@ -118,6 +118,58 @@ class LandscapeParametersHostTest {
             assertSame(other,section(a,"brightness").getChildAt(1));assertEquals(y,viewport.scrollY)
         }
     }
+    @Test(timeout=60000) @Config(qualifiers="en-rUS-w640dp-h320dp-land-mdpi")
+    fun largeEnglishDependencyActionsKeepReadingsAndHelpReachable(){
+        val app=RuntimeEnvironment.getApplication()
+        RuntimeEnvironment.setFontScale(2f)
+        L10n.choose(app,"en")
+        try {
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { c ->
+                val a=c.get()
+                fixture(a)
+                val model=vm(a)
+                model.parameters(model.state.value.parameters.copy(grain=0f,halation=0f))
+                await { model.state.value.canExport }
+                val original=model.state.value.parameters
+                fun verify(id:String,tag:String){
+                    layout(a,640,320)
+                    val heading=section(a,id).getChildAt(0) as ViewGroup
+                    val jump=heading.findViewWithTag<Button>(tag)
+                    val views=all(heading)
+                    val reading=views.filterIsInstance<TextView>().single { it.currentTextColor==dev.filmroom.ui.FilmroomPalette.accent }
+                    val info=views.filterIsInstance<Button>().single { it!==jump }
+                    fun bounds(v:View)=android.graphics.Rect(0,0,v.width,v.height).apply {
+                        heading.offsetDescendantRectToMyCoords(v,this)
+                    }
+                    val area=android.graphics.Rect(0,0,heading.width,heading.height)
+                    assertTrue(id,jump.isClickable && jump.isFocusable && jump.width>=48 && jump.height>=48)
+                    assertTrue(id,info.width>=48 && info.height>=48)
+                    assertEquals(id,dev.filmroom.ui.FilmroomPalette.ink,jump.currentTextColor)
+                    assertTrue(id,jump.background is android.graphics.drawable.InsetDrawable)
+                    assertTrue(id,area.contains(bounds(jump)) && area.contains(bounds(reading)) && area.contains(bounds(info)))
+                    assertFalse(id,android.graphics.Rect.intersects(bounds(jump),bounds(reading)))
+                    assertFalse(id,android.graphics.Rect.intersects(bounds(jump),bounds(info)))
+                    for(text in listOf(jump,reading)){
+                        assertTrue(id,text.lineCount>0)
+                        assertEquals(id,text.text.length,text.layout.getLineEnd(text.lineCount-1))
+                        assertTrue(id,text.layout.height<=text.height)
+                    }
+                    assertTrue(jump.performClick())
+                    assertEquals(original,model.state.value.parameters)
+                }
+                category(a,"light")
+                verify("diffusionStrength","select-diffusion-type")
+                verify("diffusionSize","select-diffusion-type")
+                verify("halationSize","select-halation")
+                category(a,"grain")
+                verify("grainSize","select-grain")
+                category(a,"print")
+                verify("printDiffusionStrength","select-diffusion-type")
+                verify("printDiffusionSize","select-diffusion-type")
+            }
+        } finally { RuntimeEnvironment.setFontScale(1f); L10n.choose(app,"zh") }
+    }
+
     @Test(timeout=60000) fun accessibilitySliderUpdatesDependentSectionsWithoutLosingFocusedControl(){
         Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val a=c.get();fixture(a);category(a,"grain")

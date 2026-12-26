@@ -1,13 +1,18 @@
 package dev.filmroom.ui
 
+import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.RadioButton
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -39,10 +44,13 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowChoreographer
 import java.io.File
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -51,6 +59,124 @@ class ExportPanelVisualHostTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private fun source(width:Int,height:Int) = PhotoSource(File(app.cacheDir,"size-test.jpg"),"size-test.jpg","image/jpeg",width,height,1L)
     private fun all(v:View):List<View> = listOf(v)+if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))} else emptyList()
+
+    private fun View.screenY() = IntArray(2).also { getLocationOnScreen(it) }[1]
+
+    private fun withPhotoPanel(check: (AlertDialog) -> Unit) {
+        L10n.choose(app,"zh")
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            activity.setTheme(R.style.AppTheme)
+            val dialog = activity.showPhotoExportPanel(source(3072,4096), EditorState(), null,
+                ExportFormat.entries, null, {}) { _,_,_,_ -> fail("Unexpected export") }
+            try {
+                repeat(40) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16)) }
+                check(dialog)
+            } finally {
+                dialog.dismiss()
+            }
+        }
+    }
+
+    @Test fun switchingPhotoOptionsMidAnimationKeepsBothActionsAnchored() {
+        val scale = ValueAnimator.getDurationScale()
+        val setScale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        setScale.invoke(null, 1f)
+        try {
+            withPhotoPanel { dialog ->
+                val decor = dialog.window!!.decorView
+                val sheet = decor.findViewWithTag<View>("film-sheet")
+                val size = decor.findViewWithTag<View>("export-size-toggle")
+                val space = decor.findViewWithTag<View>("export-space-toggle")
+                val title = all(sheet).filterIsInstance<TextView>().single { it.text == L10n.text(R.string.flow_about) }
+                val about = title.parent as ViewGroup
+                assertEquals(2, about.childCount)
+                assertSame(title, about.getChildAt(1))
+                val arrow = about.getChildAt(0)
+                assertTrue(arrow.isShown && arrow.width > 0 && arrow.right <= title.left)
+                assertNull(title.compoundDrawables[0])
+                val actions = listOf(AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE).map { dialog.getButton(it) }
+                val actionYs = actions.map { it.screenY() }
+                val top = sheet.screenY()
+                val bottom = top + sheet.height
+                assertTrue(sheet.height > 0 && top > decor.screenY())
+                val clock = shadowOf(Looper.getMainLooper())
+                var frames = 0
+                fun checkFrame() {
+                    assertTrue(dialog.isShowing)
+                    assertEquals("Sheet bottom at frame $frames", bottom, sheet.screenY() + sheet.height)
+                    assertTrue(actions.all { it.isShown && it.height >= 48 })
+                    assertEquals("Action positions at frame $frames", actionYs, actions.map { it.screenY() })
+                }
+                val observer = ViewTreeObserver.OnPreDrawListener { frames++; checkFrame(); true }
+                decor.viewTreeObserver.addOnPreDrawListener(observer)
+                fun tap(row: View, ticks: Int = 18) {
+                    assertTrue(row.performClick())
+                    repeat(ticks) {
+                        clock.idleFor(Duration.ofMillis(16))
+                        checkFrame()
+                    }
+                }
+                try {
+                    tap(size, 4)
+                    assertTrue("Size expansion must still be in progress", sheet.screenY() < top && sheet.height < sheet.measuredHeight)
+                    tap(space)
+                    assertTrue(sheet.screenY() < top)
+                    assertTrue(all(sheet).filterIsInstance<RadioButton>().single { it.text == "Display P3" }.isShown)
+                    tap(space, 4)
+                    tap(about)
+                    assertEquals(90f, arrow.rotation, 0f)
+                    assertNull(title.compoundDrawables[0])
+                    assertTrue(sheet.screenY() < top)
+                    tap(size, 4)
+                    tap(about, 4)
+                    tap(size)
+                    assertEquals(0f, arrow.rotation, 0f)
+                    assertEquals(top, sheet.screenY())
+                    assertTrue("No frames were observed", frames > 0)
+                } finally {
+                    decor.viewTreeObserver.removeOnPreDrawListener(observer)
+                }
+            }
+        } finally {
+            setScale.invoke(null, scale)
+            ShadowChoreographer.setPaused(false)
+        }
+    }
+
+    @Test fun tappingOutsidePhotoPanelHonorsCancelabilityAndNotifiesOnce() {
+        withPhotoPanel { dialog ->
+            val decor = dialog.window!!.decorView
+            val sheet = decor.findViewWithTag<View>("film-sheet")
+            val top = sheet.screenY() - decor.screenY()
+            assertTrue(top > 0 && sheet.height > 0)
+            var cancelled = 0
+            dialog.setOnCancelListener { cancelled++ }
+            dialog.setCanceledOnTouchOutside(true)
+            fun tap(y: Float) {
+                val start = SystemClock.uptimeMillis()
+                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, decor.width / 2f, y, 0)
+                    try { dialog.dispatchTouchEvent(event) } finally { event.recycle() }
+                }
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(32))
+            }
+            dialog.setCancelable(false)
+            tap(top / 2f)
+            assertTrue(dialog.isShowing)
+            assertEquals(0, cancelled)
+            dialog.setCancelable(true)
+            tap(top + 40f)
+            assertTrue(dialog.isShowing)
+            assertEquals(0, cancelled)
+            tap(top / 2f)
+            assertFalse(dialog.isShowing)
+            assertEquals(1, cancelled)
+        }
+    }
 
     @Test fun sizeTableMatchesActualSourceAndFinalGeometry() {
         L10n.choose(app,"zh")

@@ -6,6 +6,7 @@ import dev.filmroom.i18n.L10n
 /** App-owned four-language copy, keyed independently of enum ordinals or preference wire values. */
 internal enum class HistoryText(val zh:String,val en:String,val ja:String,val ko:String) {
  PHOTO_EFFECTS("照片动效","Photo effects","写真エフェクト","사진 효과"),
+ COLLAPSE("收起","Hide","閉じる","접기"),
  CONFIRM_RECORDS("将仅删除 %1\$d 条记录，保留导出的照片。","Delete %1\$d records only. Exported photos will be kept.","履歴 %1\$d 件のみ削除します。書き出した写真は残ります。","기록 %1\$d개만 삭제하고 내보낸 사진은 유지합니다。"),
  CONFIRM_PHOTOS("将删除 %1\$d 条记录及对应的导出照片，不会删除原图。无法访问或确认的相册文件会保留，仅移除记录。","Delete %1\$d records and their exported photos. Originals will not be deleted. Inaccessible or unverifiable gallery files will be kept; only their records will be removed.","履歴 %1\$d 件と対応する書き出し写真を削除します。元画像は削除しません。アクセスまたは確認できない写真は残し、履歴のみ削除します。","기록 %1\$d개와 해당 내보낸 사진을 삭제합니다. 원본은 삭제하지 않습니다. 접근하거나 확인할 수 없는 사진은 유지하고 기록만 삭제합니다。"),
  SINGLE_TITLE("删除这条记录？","Delete this record?","この履歴を削除しますか？","이 기록을 삭제할까요?"),

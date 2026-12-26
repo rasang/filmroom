@@ -201,11 +201,6 @@ internal fun Activity.showPhotoExportPanel(
     about.title.apply {
         textSize = 13f
         setTextColor(ui.muted)
-        setCompoundDrawablesRelative(host.getDrawable(R.drawable.ic_info)?.mutate()?.apply {
-            setTint(ui.muted)
-            setBounds(0,0,dp(17),dp(17))
-        },null,null,null)
-        compoundDrawablePadding = dp(7)
     }
     val help = ui.hint("").apply { visibility=View.GONE }
     about.root.setOnClickListener {

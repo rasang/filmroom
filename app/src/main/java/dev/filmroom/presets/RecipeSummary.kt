@@ -169,7 +169,8 @@ internal class RecipeLead(private val activity: ComponentActivity, private val c
     }
 }
 
-internal fun View.recipeRowHeight() = recipeDp(if (resources.configuration.screenWidthDp <= 370) 60 else 74)
+internal fun View.recipeRowHeight() = if (resources.configuration.screenWidthDp <= 370)
+    maxOf(recipeDp(60), recipeDp(44) + 2 * recipeDp(8)) else recipeDp(74)
 
 /** Keep selection on the ListView while showing actions in the matching row only. */
 internal class RecipeRow(activity: ComponentActivity) : LinearLayout(activity), Checkable {

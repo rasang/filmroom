@@ -1,10 +1,13 @@
 package dev.filmroom
 
-import android.app.AlertDialog
+import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.ScrollView
 import android.widget.TextView
+import dev.filmroom.i18n.L10n
+import dev.filmroom.ui.HistoryText
 import dev.filmroom.ui.ProcessingAnimationView
 import dev.filmroom.engine.ExportDisplayProgress
 import org.junit.Assert.*
@@ -12,6 +15,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlertDialog
 
@@ -64,12 +68,99 @@ class ExportProgressDialogHostTest {
             update(c.get(),EditorUiState(exporting=true,busy="印相柔光",exportSpaceNote=note,exportProgress=ExportDisplayProgress(6,35,100)))
             val labels=descendants(ShadowAlertDialog.getLatestAlertDialog().window!!.decorView).filterIsInstance<TextView>()
             val details=labels.single{it.text.contains(note)}
-            assertEquals(View.GONE,details.visibility)
+            assertFalse(details.isShown)
             assertTrue(labels.any{it.text.toString()=="印相和扫描\n第 6/7 步 · 35%"})
             labels.filterIsInstance<Button>().single{it.text.toString()=="详情"}.performClick()
-            assertEquals(View.VISIBLE,details.visibility)
+            assertTrue(details.isShown)
             assertTrue(details.text.contains("印相柔光"))
         }
+    }
+
+    @Test fun detailsUseOnlyThePreviewSlotAndKeepActionsInPlace(){
+        val app=RuntimeEnvironment.getApplication()
+        try {
+            for(language in L10n.supported)for(scale in listOf(1f,2f)){
+                RuntimeEnvironment.setQualifiers("w320dp-h640dp-port-mdpi")
+                RuntimeEnvironment.setFontScale(scale)
+                L10n.choose(app,language)
+                Robolectric.buildActivity(MainActivity::class.java).setup().use { c ->
+                    val activity=c.get()
+                    val state=EditorUiState(exporting=true,busy="RAW",exportSpaceNote="12.34 GiB\n".repeat(24),
+                        exportProgress=ExportDisplayProgress(5,45,100))
+                    update(activity,state)
+                    val root=ShadowAlertDialog.getLatestAlertDialog().window!!.decorView as ViewGroup
+                    val views=descendants(root)
+                    val preview=views.filterIsInstance<ProcessingAnimationView>().single()
+                    val progress=views.filterIsInstance<TextView>().single{it.text==state.exportProgress!!.compactText}
+                    fun action(id:Int)=views.filterIsInstance<Button>().single { it.text==activity.getString(id) }
+                    val toggle=action(R.string.text_979a332955c8)
+                    val cancel=action(R.string.text_7eefaaff791f)
+                    val logs=action(R.string.text_bb1d19b85634)
+                    val pane=logs.parent.parent as ScrollView
+                    fun bounds(view:View)=Rect(0,0,view.width,view.height).apply {
+                        root.offsetDescendantRectToMyCoords(view,this)
+                    }
+                    fun positions():List<Rect>{
+                        root.measure(View.MeasureSpec.makeMeasureSpec(288,View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(600,View.MeasureSpec.AT_MOST))
+                        root.layout(0,0,288,root.measuredHeight)
+                        assertTrue(cancel.height>=48 && toggle.height>=48 && toggle.width>=48)
+                        assertFalse(Rect.intersects(bounds(toggle),bounds(cancel)))
+                        return listOf(root,progress,cancel,toggle).map(::bounds)
+                    }
+                    val before=positions()
+                    val slot=bounds(preview)
+                    assertEquals(148,slot.height())
+                    assertTrue(preview.isShown && !logs.isShown)
+                    toggle.performClick()
+                    assertEquals("$language $scale",before,positions())
+                    assertEquals(HistoryText.COLLAPSE.text(activity),toggle.text.toString())
+                    assertEquals(slot,bounds(pane))
+                    assertTrue(!preview.isShown && logs.isShown && logs.isEnabled)
+                    pane.scrollTo(0,pane.getChildAt(0).height)
+                    assertTrue(pane.scrollY>0 && !pane.canScrollVertically(1))
+                    assertTrue(slot.contains(bounds(logs)))
+                    toggle.performClick()
+                    assertEquals(before,positions())
+                    assertTrue(preview.isShown && !logs.isShown)
+                }
+            }
+        } finally {
+            RuntimeEnvironment.setFontScale(1f)
+            L10n.choose(app,"zh")
+        }
+    }
+
+    @Test @Config(qualifiers="w360dp-h780dp-port-mdpi")
+    fun largeTextToolViewportKeepsItsHeightAcrossContentChanges(){
+        RuntimeEnvironment.setFontScale(1.6f)
+        try {
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { c ->
+                val activity=c.get()
+                fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply { isAccessible=true }
+                field("selected").set(activity,"filmExposure")
+                MainActivity::class.java.getDeclaredMethod("mountTools").apply { isAccessible=true }.invoke(activity)
+                val host=field("toolHost").get(activity) as ViewGroup
+                host.getChildAt(0).performClick()
+                val tools=field("tools").get(activity) as ViewGroup
+                val scroll=tools.parent as ScrollView
+                val decor=ShadowAlertDialog.getLatestAlertDialog().window!!.decorView
+                fun height():Int{
+                    decor.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.AT_MOST))
+                    decor.layout(0,0,360,decor.measuredHeight)
+                    assertTrue(scroll.height in 1..546)
+                    return decor.height
+                }
+                val before=height()
+                val extra=View(activity)
+                tools.addView(extra,-1,1200)
+                assertEquals(before,height())
+                assertTrue(scroll.canScrollVertically(1))
+                tools.removeView(extra)
+                assertEquals(before,height())
+            }
+        } finally { RuntimeEnvironment.setFontScale(1f) }
     }
 
     @Test fun collapsedProgressStaysVisibleAcrossPassChangesAndDetailsToggle(){

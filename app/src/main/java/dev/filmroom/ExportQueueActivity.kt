@@ -429,6 +429,7 @@ class ExportQueueActivity : ComponentActivity() {
         }
         private val delete=button(HistoryText.DELETE.text(this@ExportQueueActivity)) { latest?.takeIf{historyRemovable(it)}?.let{historyDialog(it)} }.apply {
             tag="history-delete:${this@JobCard.id}"
+            tooltipText=text
             setCompoundDrawablesRelative(HistoryActionIcon(muted,false).apply{setBounds(0,0,dp(18),dp(18))},null,null,null)
             compoundDrawablePadding=dp(6)
         }
@@ -445,6 +446,7 @@ class ExportQueueActivity : ComponentActivity() {
         }}.apply {
             tag="history-effects:${this@JobCard.id}"
             contentDescription=HistoryText.PHOTO_EFFECTS.text(this@ExportQueueActivity)
+            tooltipText=contentDescription
             minWidth=dp(48);minimumWidth=dp(48);minHeight=dp(48);minimumHeight=dp(48)
             setPadding(dp(13),dp(13),dp(13),dp(13))
             backgroundTintList=null
@@ -554,8 +556,18 @@ class ExportQueueActivity : ComponentActivity() {
             }
             container.addView(body)
             actions=WrappingActionLayout(this@ExportQueueActivity,dp(4)).apply{
-                setPadding(dp(12),dp(6),dp(12),0)
+                val narrow=resources.configuration.screenWidthDp <= 340
+                val inset=dp(if(narrow)8 else 12)
+                setPadding(inset,dp(6),inset,0)
+                // Preserve the label size, icons and minimum targets in both detail states.
+                for (button in listOf(open,detail,delete)) {
+                    val side=dp(if(narrow)7 else if(button===open)14 else 10)
+                    button.setPadding(side,dp(8),side,dp(8))
+                    button.setSingleLine(false)
+                    button.ellipsize=null
+                }
                 addView(retry);addView(open);addView(detail);addView(delete);addView(effect);addView(cancel)
+                keepWithNext=delete
             }
             container.addView(actions,LinearLayout.LayoutParams(-1,-2))
         }
@@ -582,7 +594,12 @@ class ExportQueueActivity : ComponentActivity() {
             }
             return concise
         }
-        private fun detailLabel(){detail.text=if(id in expandedIds)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0ae7312510f4)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_979a332955c8)}
+        private fun detailLabel(){
+            val expanded=id in expandedIds
+            val full=dev.filmroom.i18n.L10n.text(if(expanded)R.string.text_0ae7312510f4 else R.string.text_979a332955c8)
+            detail.text=if(expanded)HistoryText.COLLAPSE.text(this@ExportQueueActivity) else full
+            detail.tooltipText=full
+        }
         fun bind(job:ExportJob) {
             val previous=latest
             latest=job

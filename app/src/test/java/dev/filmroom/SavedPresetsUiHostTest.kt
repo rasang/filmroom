@@ -8,6 +8,9 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Button
 import android.widget.EditText
@@ -120,6 +123,77 @@ class SavedPresetsUiHostTest {
         val output=File("build/ui-host-renders/$name.png");output.parentFile.mkdirs()
         Bitmap.createBitmap(decor.width,decor.height,Bitmap.Config.ARGB_8888).let{bitmap->decor.draw(Canvas(bitmap));output.outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}
     }
+    @Test(timeout=30000) fun emptyRecipesAndSaveKeepTheWindowAndButtonsAnchoredOnEveryFrame() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            setup(activity, EditorState())
+            android.animation.ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(null, 1f)
+            assertTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
+            button(activity, "recipeButton").performClick()
+            val dialog = latest()
+            val window = dialog.window!!
+            val decor = window.decorView
+            val clock = shadowOf(Looper.getMainLooper())
+            fun sheet() = decor.findViewWithTag<LinearLayout>("film-sheet")!!
+            fun View.screenY() = IntArray(2).also { getLocationOnScreen(it) }[1]
+            await { list(dialog).adapter?.count == 0 && all(decor).any { it is dev.filmroom.ui.DuskEmptyState && it.isShown } }
+            // Let both initial entry and the asynchronous empty-state layout settle before switching pages.
+            clock.idleFor(java.time.Duration.ofMillis(600))
+            val panel = sheet()
+            val frame = panel.parent as FrameLayout
+            val emptyHeight = panel.height
+            val windowY = decor.screenY()
+            val windowHeight = decor.height
+            val baseline = frame.screenY() + frame.height - frame.paddingBottom
+            val buttonY = dialog.getButton(AlertDialog.BUTTON_POSITIVE).screenY()
+            assertTrue(emptyHeight in 1 until windowHeight)
+            var drawCount = 0
+            fun checkFrame() {
+                val current = sheet()
+                val name = "frame $drawCount"
+                assertSame(dialog, latest())
+                assertTrue(dialog.isShowing)
+                assertSame(frame, current.parent)
+                assertEquals(name, ViewGroup.LayoutParams.MATCH_PARENT, window.attributes.height)
+                assertEquals(name, windowY, decor.screenY())
+                assertEquals(name, windowHeight, decor.height)
+                assertEquals(name, baseline, current.screenY() + current.height)
+                assertEquals(name, 0f, current.translationY, 0.01f)
+                val secondary = if (dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isShown)
+                    AlertDialog.BUTTON_NEGATIVE else AlertDialog.BUTTON_NEUTRAL
+                for (id in listOf(secondary, AlertDialog.BUTTON_POSITIVE)) {
+                    val action = dialog.getButton(id)
+                    assertTrue(name, action.isShown)
+                    assertEquals(name, buttonY, action.screenY())
+                }
+            }
+            checkFrame()
+            val observer = ViewTreeObserver.OnPreDrawListener { drawCount++; checkFrame(); true }
+            decor.viewTreeObserver.addOnPreDrawListener(observer)
+            fun switchPage(action: () -> Unit) {
+                val before = drawCount
+                action()
+                // The recorded drop lasted ~320 ms. Check drawn frames and idle intervals beyond it.
+                repeat(28) {
+                    clock.idleFor(java.time.Duration.ofMillis(16))
+                    checkFrame()
+                }
+                assertTrue("The replacement page was never drawn", drawCount > before)
+            }
+            try {
+                switchPage { dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick() }
+                assertTrue(input(dialog).isShown)
+                assertTrue("Only the content should shrink", sheet().height in 1 until emptyHeight)
+                switchPage { dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick() }
+                assertEquals(emptyHeight, sheet().height)
+                assertTrue(all(decor).any { it is dev.filmroom.ui.DuskEmptyState && it.isShown })
+            } finally {
+                decor.viewTreeObserver.removeOnPreDrawListener(observer)
+                dialog.cancel()
+            }
+        }
+    }
     @Test(timeout=30000) fun saveValidatesNameAndCancelDoesNotWriteOrChangeCompare() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             val activity=host.get();val parameters=EditorState(brightness=1.3f)
@@ -156,7 +230,12 @@ class SavedPresetsUiHostTest {
             vm.redo();assertEquals(after,flow.value.parameters)
             await{button(activity,"recipeButton").visibility==View.VISIBLE}
             button(activity,"recipeButton").performClick();val deleting=latest();choose(deleting)
+            val sheet = deleting.window!!.decorView.findViewWithTag<View>("film-sheet")
+            await { list(deleting).childCount == 1 && sheet.height > 0 }
+            val listHeight = sheet.height
+            assertTrue("Even one recipe keeps the list near half screen", listHeight in 390..530)
             action(deleting,R.id.recipe_action_delete);val confirmation=latest()
+            assertEquals(listHeight, sheet.height)
             assertSame(deleting,confirmation)
             val root = confirmation.window!!.decorView
             val staleConfirm = root.findViewWithTag<Button>("recipe-delete-confirm")
@@ -170,6 +249,8 @@ class SavedPresetsUiHostTest {
             await { root.findViewWithTag<Button>("recipe-delete-confirm")?.isShown == true }
             root.findViewWithTag<Button>("recipe-delete-confirm").performClick()
             await{list(deleting).adapter?.count==0};assertEquals(after,flow.value.parameters)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
+            assertEquals(listHeight, sheet.height)
             val emptyViews = all(deleting.window!!.decorView)
             assertTrue(emptyViews.filterIsInstance<dev.filmroom.ui.DuskEmptyState>().single().isShown)
             assertFalse(emptyViews.single { it.tag == "recipe-list-instructions" }.isShown)

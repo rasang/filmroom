@@ -9,6 +9,22 @@ import kotlin.math.max
 class WrappingActionLayout(context: Context, private val gap: Int) : ViewGroup(context) {
     override fun generateDefaultLayoutParams() = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
 
+    /** Prefer to wrap a trailing icon with its adjacent action when both fit on one line. */
+    var keepWithNext: View? = null
+        set(value) {
+            field = value
+            requestLayout()
+        }
+
+    private fun span(index: Int, available: Int): Int {
+        val child = getChildAt(index)
+        if (child !== keepWithNext) return child.measuredWidth
+        val next = getChildAt(index + 1)
+        if (next == null || next.visibility == View.GONE) return child.measuredWidth
+        val pair = child.measuredWidth + gap + next.measuredWidth
+        return if (pair <= available) pair else child.measuredWidth
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val widthMode = MeasureSpec.getMode(widthMeasureSpec)
         val available = if (widthMode == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else
@@ -25,8 +41,12 @@ class WrappingActionLayout(context: Context, private val gap: Int) : ViewGroup(c
             val childWidth = if (available == Int.MAX_VALUE) MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
                 else MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST)
             child.measure(childWidth, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        }
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (child.visibility == View.GONE) continue
             val spacing = if (lineWidth == 0) 0 else gap
-            if (lineWidth > 0 && lineWidth + spacing + child.measuredWidth > available) {
+            if (lineWidth > 0 && lineWidth + spacing + span(i, available) > available) {
                 usedWidth = max(usedWidth, lineWidth)
                 usedHeight += lineHeight + gap
                 lineWidth = 0
@@ -50,7 +70,7 @@ class WrappingActionLayout(context: Context, private val gap: Int) : ViewGroup(c
             val child = getChildAt(i)
             if (child.visibility == View.GONE) continue
             val spacing = if (x == 0) 0 else gap
-            if (x > 0 && x + spacing + child.measuredWidth > available) {
+            if (x > 0 && x + spacing + span(i, available) > available) {
                 x = 0; y += lineHeight + gap; lineHeight = 0
             }
             if (x > 0) x += gap

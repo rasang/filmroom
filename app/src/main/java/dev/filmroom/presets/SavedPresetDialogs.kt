@@ -20,7 +20,6 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import androidx.activity.ComponentActivity
-import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.filmroom.EditorUiState
@@ -209,14 +208,12 @@ internal class SavedPresetDialogs(
         }
         val viewport = object : FrameLayout(activity) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val loading = list.adapter == null && emptyStatus.parent === placeholder
-                val rows = if (loading) (store.lastKnownCount ?: 1).coerceIn(1, 5) else 5
-                val cap = rows * recipeRowHeight() + (rows - 1) * list.dividerHeight
+                // Reserve five slots, including loading, empty and expanded states. The
+                // parent still limits the list on a short screen or above the keyboard.
+                val cap = 5 * recipeRowHeight() + 4 * list.dividerHeight
                 val available = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) cap
                     else minOf(MeasureSpec.getSize(heightMeasureSpec), cap)
-                // Reserve complete rows while reading. Empty, short or expanded lists fit their content.
-                val mode = if (loading) MeasureSpec.EXACTLY else MeasureSpec.AT_MOST
-                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available, mode))
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available, MeasureSpec.EXACTLY))
             }
         }.apply {
             addView(list, FrameLayout.LayoutParams(-1, -2))
@@ -361,22 +358,6 @@ internal class SavedPresetDialogs(
                     if (!active(target) || mode != "import") return@launch
                     measured("list bind") {
                         retryingRead = false
-                        if (list.adapter == null && emptyStatus.parent === placeholder &&
-                            android.animation.ValueAnimator.areAnimatorsEnabled()) {
-                            // On cold start, expand from the visible edge even if the read finishes mid-rise.
-                            (body.parent as? View)?.let { sheet ->
-                                val before = sheet.height
-                                sheet.doOnNextLayout {
-                                    val growth = sheet.height - before
-                                    if (before > 0 && growth > 0 && canAct() && body.parent === sheet) {
-                                        sheet.animate().cancel()
-                                        sheet.translationY += growth
-                                        sheet.animate().translationY(0f).setDuration(220)
-                                            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
-                                    }
-                                }
-                            }
-                        }
                         items = loaded.first
                         if (items.none { it.id == selection }) selection = null
                         summaries = loaded.second

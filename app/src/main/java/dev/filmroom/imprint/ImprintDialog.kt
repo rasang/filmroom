@@ -157,7 +157,7 @@ internal object ImprintDialog {
             toggle.gravity = Gravity.CENTER
             toggle.textSize = 14f
             // Reuse the framework buttons so validation, keyboard dismissal and back handling stay intact.
-            dialog.show()
+            dialog.create()
             val bar = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 isBaselineAligned = false
