@@ -9,7 +9,7 @@ This product includes DNG technology under license by Adobe.
 自本版本起，所有按内容识别为 DNG 的文件（IFD0 含 DNGVersion）都交给官方 **Adobe DNG SDK 1.7.1（build 2802）** 处理，旧的 Rust DNG 解码路径不再被调用。源码与许可见 [`../third-party/adobe-dng-sdk/`](../third-party/adobe-dng-sdk/README.md)，桥接代码在 `cpp/dng_sdk/`，Rust 入口为 `src/dng_sdk.rs`。
 
 - 解析、解压（未压缩、无损 JPEG、有损 JPEG、Deflate、JPEG XL）、线性化、黑白电平、Opcode List 1/2/3、增益图、去马赛克（含非拜耳 CFA）、默认缩放与默认裁切全部由 SDK 完成；色彩由 SDK 的 `dng_render` 按相机配置文件（ColorMatrix/ForwardMatrix、HueSatMap、LookTable、BaselineExposure 及其 Offset）计算。
-- 输出契约不变：最终方向、默认裁切后的**线性 sRGB float32 RGB 私有文件**。为配合线性胶片流程，渲染使用线性 sRGB 色彩空间、恒等色调曲线、Shadows=0，并去除配置文件内的 ProfileToneCurve；结果裁切到 [0,1]。
+- 输出为完成方向校正和默认裁切的**线性 sRGB float32 RGB 私有文件**。渲染使用恒等色调曲线和 Shadows=0，去除 ProfileToneCurve。普通场景线性 DNG 的正曝光增益在最终颜色转换后施加一次，保留超过 1 的高光，供后续曝光调整使用。带 HDR 相机配置的 DNG、输出参考图像和使用 LookTable 或 MaskedRGBTables 的配置仍按 SDK 原顺序处理。
 - JPEG XL 瓦片使用仓库内 `../third-party/libjxl` 的 libjxl 0.12.0 解码器；SDK 的 DNG 写入用到的 JPEG XL 编码入口以失败即报错的占位实现链接，读取路径不会调用。
 - 资源：SDK 的各阶段为整幅缓冲。超过本次内存预算（DNG 默认 128 MiB，JXL DNG 384 MiB）的大块像素缓冲会落到应用私有缓存目录中预先分配、已 unlink 的文件并以共享映射访问，因此需要额外临时空间（约为整幅中间结果大小）；空间不足时在解码开始前或分配时明确返回 `DISK_BUDGET` / `NO_SPACE`，不会崩溃或留下半成品。5200 万像素导入上限不变。
 - 取消通过 SDK 的 `dng_abort_sniffer` 实现；失败时删除输出文件。

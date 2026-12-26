@@ -53,6 +53,7 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -937,6 +938,45 @@ void FillInfo(dng_host &host, dng_stream &stream, dng_info &info, dng_negative &
 	out->baseline_exposure = negative.TotalBaselineExposure(dng_camera_profile_id());
 }
 
+// The SDK clamps ordinary profiles both at the exposure ramp and at the
+// final RGB matrix. For a linear render we can apply positive exposure last.
+// Reserve two stops for the matrix (the largest positive row sum of
+// ProPhoto -> linear sRGB is < 2.04). The SDK's final 1D table clamps its
+// input only, so a linear ramp restores both factors in the same tile pass.
+class LinearSrgbHeadroom final : public dng_space_sRGB_Linear {
+public:
+	explicit LinearSrgbHeadroom(real64 gain) : restore_(0.25 / gain, 0.0, 0.0, true) {
+		fMatrixFromPCS.Scale(0.25);
+		fMatrixToPCS.Scale(4.0);
+	}
+
+	const dng_1d_function &GammaFunction() const override { return restore_; }
+
+private:
+	dng_function_exposure_ramp restore_;
+};
+
+real64 DeferredExposure(const dng_negative &negative, const dng_render &render) {
+	const auto &id = render.CameraProfileID();
+	// Match dng_render_task::Start, including profile offset and any gain
+	// already applied during stage 3. Negative EV uses a non-linear shoulder.
+	const real64 ev = negative.TotalBaselineExposure(id)
+					- std::log(negative.Stage3Gain()) / std::log(2.0);
+	if (!std::isfinite(ev)) ThrowBadFormat("Invalid DNG baseline exposure");
+	if (ev <= 0.0 || negative.IsOutputReferred()) return 0.0;
+	dng_camera_profile profile;
+	// HDR profiles have native overrange. Look/RGB tables follow exposure, so
+	// moving exposure past them would change the profile's rendering.
+	if (negative.GetProfileByID(id, profile) &&
+		(profile.IsHDR() || profile.HasLookTable() || profile.HasMaskedRGBTables())) {
+		return 0.0;
+	}
+	if (std::exp2(ev) > std::numeric_limits<real32>::max() / 4.0) {
+		ThrowBadFormat("DNG baseline exposure exceeds float range");
+	}
+	return ev;
+}
+
 // The film engine applies its own tone response; drop profile tone curves so
 // dng_render keeps scene-linear values (identity curve set by the caller).
 void StripProfileToneCurves(dng_negative &negative) {
@@ -1024,7 +1064,15 @@ int32_t Run(const char *path, int outFd, const char *scratchDir, uint64_t heapBu
 		}
 
 		dng_render render(host, *negative);
-		render.SetFinalSpace(dng_space_sRGB_Linear::Get());
+		std::unique_ptr<LinearSrgbHeadroom> headroom;
+		const real64 deferred = DeferredExposure(*negative, render);
+		if (deferred > 0.0) {
+			headroom.reset(new LinearSrgbHeadroom(std::exp2(deferred)));
+			render.SetExposure(-deferred);
+			render.SetFinalSpace(*headroom);
+		} else {
+			render.SetFinalSpace(dng_space_sRGB_Linear::Get());
+		}
 		render.SetFinalPixelType(ttFloat);
 		render.SetToneCurve(dng_1d_identity::Get());
 		render.SetShadows(0.0);

@@ -93,8 +93,15 @@ fn density_initial(logs:&[PathBuf;3],pipe:&Pipeline,backend:&dyn ComputeBackend,
 }
 fn dir_density(logs:[PathBuf;3],density:[PathBuf;3],pipe:&Pipeline,backend:&dyn ComputeBackend,pitch:f32,w:u32,h:u32,s:&mut Scratch,c:&mut impl FnMut()->bool,p:&mut impl ProgressSink)->Result<[PathBuf;3]> {
  let d=&pipe.params.film_render.dir_couplers;let n=w as u64*h as u64;if !d.active {for q in logs{s.remove(&q)?;}return Ok(density);}
- let mut matrix=spektrafilm_model::couplers::compute_dir_couplers_matrix(d.gamma_samelayer_rgb,d.gamma_interlayer_r_to_gb,d.gamma_interlayer_g_to_rb,d.gamma_interlayer_b_to_rg,d.inhibition_samelayer,d.inhibition_interlayer);for row in &mut matrix{for x in row{*x*=d.amount;}}
- let rawcurves=pipe.film.density_curves_f32();let norm=spektrafilm_model::density_curves::normalize_density_curves(&rawcurves);let le=pipe.film.log_exposure_f32();let curves0=spektrafilm_model::couplers::compute_curves_before_dir(&norm,&le,&matrix.map(|r|r.map(|v|v as f32)),pipe.film.is_positive());let axis:Vec<f64>=le.iter().map(|&x|x as f64).collect();let curves:Vec<[f64;3]>=curves0.iter().map(|r|r.map(|x|x as f64)).collect();let positive=pipe.film.is_positive();let dmax=spektrafilm_model::density_curves::max_density(&norm).map(|v|v as f64);let mut result:Vec<PathBuf>=Vec::new();
+ let matrix=spektrafilm_model::couplers::compute_dir_couplers_matrix(d.gamma_samelayer_rgb,d.gamma_interlayer_r_to_gb,d.gamma_interlayer_g_to_rb,d.gamma_interlayer_b_to_rg,d.inhibition_samelayer,d.inhibition_interlayer);
+ let le=pipe.film.log_exposure_f32();
+ let positive=pipe.film.is_positive();
+ let prepared=spektrafilm_model::couplers::prepare_dir(&le,&pipe.film.density_curves_f32(),matrix,d.amount,positive,pipe.params.film_render.density_curve_gamma);
+ let matrix=prepared.matrix;
+ let curves=prepared.curves;
+ let dmax=prepared.density_max.map(f64::from);
+ let axis:Vec<f64>=le.into_iter().map(f64::from).collect();
+ let mut result:Vec<PathBuf>=Vec::new();
  for ch in 0..3 {let corr=s.path("dir-correction");combine_new(&corr,&[&density[0],&density[1],&density[2]],n,c,|x|if positive{(dmax[0]-x[0])*matrix[0][ch]+(dmax[1]-x[1])*matrix[1][ch]+(dmax[2]-x[2])*matrix[2][ch]}else{x[0]*matrix[0][ch]+x[1]*matrix[1][ch]+x[2]*matrix[2][ch]})?;s.observe()?;
   if d.diffusion_size_um>0. {let core=s.blur(&corr,w,h,(d.diffusion_size_um/pitch as f64)as f32,"dir_diffusion",c,p)?;let tail=s.exponential(&corr,w,h,(d.diffusion_tail_um/pitch as f64)as f32,"dir_diffusion",c,p)?;let wt=d.diffusion_tail_weight;inplace_with(&corr,&[&core,&tail],n,c,|_,x|(1.-wt)*x[0]+wt*x[1])?;s.remove(&core)?;s.remove(&tail)?;}
   let output=s.path("dir-density");let mut out=new_file(&output)?;let mut log=File::open(&logs[ch]).map_err(io)?;let mut correction=File::open(&corr).map_err(io)?;let rows=rows_per_chunk(w);

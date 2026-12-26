@@ -6,7 +6,8 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
-const VERSION: &str = "filmroom-streamed-f64-checkpoint-v1";
+const VERSION: &str = "filmroom-streamed-f64-checkpoint-v2";
+const BEFORE_DIR_AND_GAMUT_FIX: &str = "filmroom-streamed-f64-checkpoint-v1";
 const BUFFER: usize = 128 * 1024;
 fn invalid() -> io::Error {
     io::Error::new(
@@ -93,6 +94,11 @@ fn hash_tree(
         if kind.is_dir() {
             hash_tree(root, &e.path(), hash, c)?;
         } else if kind.is_file() {
+            // VersionedEngineAssets rewrites the installer stamp on each APK
+            // update. Hash the installed data itself, independent of that stamp.
+            if dir == root && e.file_name() == ".prepared-v2" {
+                continue;
+            }
             let name = e
                 .path()
                 .strip_prefix(root)
@@ -155,6 +161,14 @@ impl Checkpoints {
             }
             let mut manifest: Manifest =
                 serde_json::from_slice(&fs::read(&path)?).map_err(|_| invalid())?;
+            let legacy = manifest.identity.version == BEFORE_DIR_AND_GAMUT_FIX;
+            let replay = legacy && (manifest.stage >= 4 || manifest.identity.profiles != identity.profiles);
+            if legacy {
+                manifest.identity.version = VERSION.into();
+                // v1 included the APK stamp. A different digest always forces
+                // a cold render, including for the early log-exposure stages.
+                manifest.identity.profiles.clone_from(&identity.profiles);
+            }
             if compatible.contains(&manifest.identity.configuration) {
                 manifest.identity.configuration.clone_from(&identity.configuration);
             }
@@ -185,7 +199,17 @@ impl Checkpoints {
                     return Err(invalid());
                 }
             }
-            Some(manifest)
+            // Verified v1 log-exposure planes (2/3) are still reusable. The
+            // density, grain and final scan (4/5/6) can contain inverted DIR
+            // or an sRGB result labelled as wide gamut. Replay these jobs.
+            if replay {
+                cancelled(c)?;
+                fs::remove_file(&path)?;
+                sync_dir(root)?;
+                None
+            } else {
+                Some(manifest)
+            }
         } else {
             None
         };
@@ -559,6 +583,66 @@ mod tests {
             source: "synthetic".into(),
             profiles: "synthetic".into(),
         }
+    }
+    #[test]
+    fn apk_stamp_change_replays_v1_and_keeps_verified_v2_data() {
+        let root = std::env::temp_dir().join(format!("checkpoint-apk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let input = root.join("input");
+        fs::write(&input, [0u8; 12]).unwrap();
+        fs::write(assets.join("profile"), b"film").unwrap();
+        let stamp = assets.join(".prepared-v2");
+        fs::write(&stamp, b"assets-v2:1").unwrap();
+        let identity = || Identity::new(&assets, &input, 1, 1, "test".into(), &mut || false).unwrap();
+        let mut old = identity();
+        old.version = BEFORE_DIR_AND_GAMUT_FIX.into();
+        old.profiles = "old digest including APK stamp".into();
+        let dir = root.join("checkpoint");
+        let mut cp = Checkpoints::open(&dir, old, &mut || false).unwrap();
+        let plane = root.join("plane");
+        fs::write(&plane, [0u8; 8]).unwrap();
+        cp.commit(3, &vec![plane; 3], None, &mut || false).unwrap();
+        fs::write(&stamp, b"assets-v2:2").unwrap();
+        let mut cp = Checkpoints::open(&dir, identity(), &mut || false).unwrap();
+        assert_eq!(cp.stage(), 0);
+        cp.commit(6, &[input.clone()], None, &mut || false).unwrap();
+        fs::write(&stamp, b"assets-v2:3").unwrap();
+        let cp = Checkpoints::open(&dir, identity(), &mut || false).unwrap();
+        assert_eq!(cp.stage(), 6);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn upgrade_replays_legacy_density_and_scans_only_after_validation() {
+        let root = std::env::temp_dir().join(format!("checkpoint-upgrade-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        for stage in 2..=6 {
+            let dir = root.join(format!("job-{stage}"));
+            let mut old = fault_identity();
+            old.version = BEFORE_DIR_AND_GAMUT_FIX.into();
+            let mut cp = Checkpoints::open(&dir, old, &mut || false).unwrap();
+            let src = root.join("input");
+            fs::write(&src, vec![0u8; if stage == 6 { 12 } else { 8 }]).unwrap();
+            let planes = vec![src; if stage == 6 { 1 } else { 3 }];
+            cp.commit(stage, &planes, None, &mut || false).unwrap();
+            let mut different = fault_identity();
+            different.source = "different".into();
+            assert!(Checkpoints::open(&dir, different, &mut || false).is_err());
+            assert!(dir.join("manifest.json").is_file());
+            let mut cp = Checkpoints::open(&dir, fault_identity(), &mut || false).unwrap();
+            if stage < 4 {
+                assert_eq!(cp.stage(), stage);
+            } else {
+                assert_eq!(cp.stage(), 0);
+                assert!(!dir.join("manifest.json").exists());
+                cp.commit(stage, &planes, None, &mut || false).unwrap();
+                let resumed = Checkpoints::open(&dir, fault_identity(), &mut || false).unwrap();
+                assert_eq!(resumed.stage(), stage);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn commit_fault_worker() {

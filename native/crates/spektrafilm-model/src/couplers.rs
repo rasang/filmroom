@@ -124,6 +124,73 @@ pub fn compute_exposure_correction(
     result
 }
 
+/// The inverse curve and per-pixel correction must use the same inhibitor
+/// strength across previews, tiled GPU renders and streamed CPU exports.
+pub struct PreparedDir {
+    pub matrix: [[f64; 3]; 3],
+    pub curves: Vec<[f64; 3]>,
+    pub density_max: [f32; 3],
+}
+
+pub fn prepare_dir(
+    log_exposure: &[f32],
+    density_curves: &[[f32; 3]],
+    mut matrix: [[f64; 3]; 3],
+    amount: f64,
+    positive: bool,
+    gamma: f32,
+) -> PreparedDir {
+    let norm = normalize_density_curves(density_curves);
+    let density_max = crate::density_curves::max_density(&norm);
+    // The inverse lookup requires E - silver(E) * M to increase strictly.
+    // Donor layers may reach their steepest slopes at different exposures
+    // (e.g. coloured light), so bound each donor independently. On reversal
+    // film silver = max_density - density.
+    let mut peak = [0.0_f64; 3];
+    for (e, d) in log_exposure.windows(2).zip(norm.windows(2)) {
+        let step = f64::from(e[1]) - f64::from(e[0]);
+        for c in 0..3 {
+            let delta = f64::from(d[1][c]) - f64::from(d[0][c]);
+            let slope = if positive { -delta } else { delta } / step;
+            peak[c] = peak[c].max(slope);
+        }
+    }
+    for row in &mut matrix {
+        for v in row {
+            *v *= amount;
+        }
+    }
+    // Pixels use E / gamma, whereas the inverse lookup uses E. Protect
+    // both axes and leave 10% of each interval to avoid near-singular
+    // interpolation in f32. Scale all coefficients together to keep ratios.
+    const MAX_SLOPE: f64 = 0.90;
+    let mut worst = 0.0_f64;
+    for c in 0..3 {
+        let slope = peak[0] * matrix[0][c] + peak[1] * matrix[1][c] + peak[2] * matrix[2][c];
+        worst = worst.max(slope);
+    }
+    worst *= f64::from(gamma).max(1.0);
+    if worst > MAX_SLOPE {
+        let scale = MAX_SLOPE / worst;
+        for row in &mut matrix {
+            for v in row {
+                *v *= scale;
+            }
+        }
+    }
+    let curves = compute_curves_before_dir(
+        &norm,
+        log_exposure,
+        &matrix.map(|row| row.map(|v| v as f32)),
+        positive,
+    );
+    PreparedDir {
+        matrix,
+        curves: curves.into_iter().map(|row| row.map(f64::from)).collect(),
+        density_max,
+    }
+}
+
 /// Full DIR coupler density correction pipeline.
 ///
 /// Port of Python `apply_density_correction_dir_couplers`.
@@ -143,51 +210,17 @@ pub fn apply_density_correction(
     gamma_factor: f32,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    let mut matrix_scaled = *couplers_matrix;
-    for row in &mut matrix_scaled {
-        for v in row.iter_mut() {
-            *v *= amount;
-        }
-    }
-
-    // Compute density curves before DIR couplers — still uses f32
-    // density_curves from the profile because that's how the curves
-    // come in; we promote to f64 just for the matrix coupling.
-    let norm_curves = normalize_density_curves(density_curves);
-    let matrix_scaled_f32: [[f32; 3]; 3] = [
-        [
-            matrix_scaled[0][0] as f32,
-            matrix_scaled[0][1] as f32,
-            matrix_scaled[0][2] as f32,
-        ],
-        [
-            matrix_scaled[1][0] as f32,
-            matrix_scaled[1][1] as f32,
-            matrix_scaled[1][2] as f32,
-        ],
-        [
-            matrix_scaled[2][0] as f32,
-            matrix_scaled[2][1] as f32,
-            matrix_scaled[2][2] as f32,
-        ],
-    ];
-    let density_curves_0 =
-        compute_curves_before_dir(&norm_curves, log_exposure, &matrix_scaled_f32, positive);
-    let density_max_f32 = crate::density_curves::max_density(&norm_curves);
-    let density_max = [
-        density_max_f32[0] as f64,
-        density_max_f32[1] as f64,
-        density_max_f32[2] as f64,
-    ];
-
+    let dir = prepare_dir(
+        log_exposure, density_curves, *couplers_matrix, amount, positive, gamma_factor,
+    );
     let diffusion_size_px = (diffusion_size_um / pixel_size_um as f64) as f32;
     let diffusion_tail_px = (diffusion_tail_um / pixel_size_um as f64) as f32;
 
     let log_raw_corrected = compute_exposure_correction(
         log_raw,
         density_cmy,
-        density_max,
-        &matrix_scaled,
+        dir.density_max.map(f64::from),
+        &dir.matrix,
         diffusion_size_px,
         diffusion_tail_px,
         diffusion_tail_weight,
@@ -196,14 +229,10 @@ pub fn apply_density_correction(
     );
 
     let log_exposure_f64: Vec<f64> = log_exposure.iter().map(|&v| v as f64).collect();
-    let density_curves_0_f64: Vec<[f64; 3]> = density_curves_0
-        .iter()
-        .map(|row| [row[0] as f64, row[1] as f64, row[2] as f64])
-        .collect();
     backend.density_curve_interp(
         &log_raw_corrected,
         &log_exposure_f64,
-        &density_curves_0_f64,
+        &dir.curves,
         gamma_factor as f64,
     )
 }
@@ -252,4 +281,55 @@ pub fn compute_curves_before_dir(
     }
 
     corrected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_amounts_match_the_original_curve_exactly() {
+        let axis = [-1., 0., 1.];
+        let curves = [[0.; 3], [0.5; 3], [1.; 3]];
+        for amount in [0., 1., 2.] {
+            let dir = prepare_dir(&axis, &curves, [[0.25; 3]; 3], amount, false, 1.);
+            let expected = [[0.25 * amount; 3]; 3];
+            assert_eq!(dir.matrix, expected);
+            let narrow = expected.map(|row| row.map(|v| v as f32));
+            let original = compute_curves_before_dir(&curves, &axis, &narrow, false);
+            for (old, new) in original.iter().zip(dir.curves) {
+                assert_eq!(old.map(f64::from), new);
+            }
+        }
+    }
+
+    #[test]
+    fn strong_dir_keeps_both_exposure_axes_increasing() {
+        let axis = [-1., -0.5, 0., 0.5];
+        // Three donors peak in different intervals. A coloured ramp can
+        // reach all three peaks simultaneously, unlike a neutral one.
+        let rising = [[0.; 3], [1., 0., 0.], [1., 1., 0.], [1.; 3]];
+        let matrix = [[0.3, 0.2, 0.1], [0.2, 0.3, 0.1], [0.1, 0.1, 0.3]];
+        for positive in [false, true] {
+            let curves = rising.map(|r| r.map(|v| if positive { 1. - v } else { v }));
+            for gamma in [0.5, 1., 2.] {
+                let dir = prepare_dir(&axis, &curves, matrix, 4., positive, gamma);
+                let scale = dir.matrix[0][0] / matrix[0][0];
+                assert!(scale > 0. && scale < 4.);
+                for c in 0..3 {
+                    for k in 0..3 {
+                        assert!((dir.matrix[k][c] - matrix[k][c] * scale).abs() < 1e-12);
+                    }
+                    let combined: f32 = dir.matrix.iter().map(|row| row[c] as f32).sum();
+                    assert!(combined < 0.5 && combined < 0.5 / gamma);
+                    let shifted = (0..axis.len()).map(|i| {
+                        axis[i] - (0..3).map(|k| rising[i][k] * dir.matrix[k][c] as f32).sum::<f32>()
+                    }).collect::<Vec<_>>();
+                    assert!(shifted.windows(2).all(|p| p[1] > p[0]));
+                    assert!(dir.curves.windows(2).all(|p|
+                        if positive { p[1][c] <= p[0][c] } else { p[1][c] >= p[0][c] }));
+                }
+            }
+        }
+    }
 }

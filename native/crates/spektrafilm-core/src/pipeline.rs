@@ -2657,15 +2657,8 @@ impl Pipeline {
             viewing_white,
             output_white,
         );
-        let base_xyz_to_rgb = match self.params.io.output_color_space.as_str() {
-            "sRGB" => spektrafilm_math::colorspace::XYZ_TO_SRGB_F64,
-            "ProPhoto RGB" => spektrafilm_math::colorspace::XYZ_TO_PROPHOTO_F64,
-            "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => {
-                spektrafilm_math::colorspace::XYZ_TO_REC2020_F64
-            }
-            "ACES2065-1" => spektrafilm_math::colorspace::XYZ_TO_ACES_F64,
-            _ => spektrafilm_math::colorspace::XYZ_TO_SRGB_F64,
-        };
+        let base_xyz_to_rgb =
+            stages::scanning::output_colorspace_from_xyz_f64(&self.params.io.output_color_space);
         let mut scan_xyz_to_rgb = [[0.0f64; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
@@ -2799,50 +2792,18 @@ impl Pipeline {
                 dir.inhibition_samelayer,
                 dir.inhibition_interlayer,
             );
-            let mut matrix_scaled = matrix;
-            for row in &mut matrix_scaled {
-                for v in row.iter_mut() {
-                    *v *= dir.amount;
-                }
-            }
-            let film_curves_f32 = self.film.density_curves_f32();
-            let film_log_exp_f32 = self.film.log_exposure_f32();
-            let norm_curves_f32 =
-                spektrafilm_model::density_curves::normalize_density_curves(&film_curves_f32);
-            // Narrow matrix to f32 just for the compute_curves_before_dir helper
-            // (which still operates on f32 density curves from the profile).
-            let matrix_scaled_f32: [[f32; 3]; 3] = [
-                [
-                    matrix_scaled[0][0] as f32,
-                    matrix_scaled[0][1] as f32,
-                    matrix_scaled[0][2] as f32,
-                ],
-                [
-                    matrix_scaled[1][0] as f32,
-                    matrix_scaled[1][1] as f32,
-                    matrix_scaled[1][2] as f32,
-                ],
-                [
-                    matrix_scaled[2][0] as f32,
-                    matrix_scaled[2][1] as f32,
-                    matrix_scaled[2][2] as f32,
-                ],
-            ];
-            let density_curves_0_f32 = spektrafilm_model::couplers::compute_curves_before_dir(
-                &norm_curves_f32,
-                &film_log_exp_f32,
-                &matrix_scaled_f32,
+            let prepared = spektrafilm_model::couplers::prepare_dir(
+                &self.film.log_exposure_f32(),
+                &self.film.density_curves_f32(),
+                matrix,
+                dir.amount,
                 self.film.is_positive(),
+                self.params.film_render.density_curve_gamma,
             );
-            let density_curves_0_f64: Vec<[f64; 3]> = density_curves_0_f32
-                .iter()
-                .map(|row| [row[0] as f64, row[1] as f64, row[2] as f64])
-                .collect();
-            let density_max_f32 = spektrafilm_model::density_curves::max_density(&norm_curves_f32);
             Some((
-                density_curves_0_f64,
-                matrix_scaled,
-                density_max_f32,
+                prepared.curves,
+                prepared.matrix,
+                prepared.density_max,
                 pix_um,
                 dir.diffusion_size_um,
                 dir.diffusion_tail_um,
@@ -3326,7 +3287,7 @@ mod resident_contract_tests {
     use spektrafilm_math::precision::from_f64;
     use std::sync::Mutex;
     #[derive(Default)]
-    struct Probe { ranges: Mutex<Vec<(spektrafilm_gpu::ChainStart, spektrafilm_gpu::ChainStop, bool)>>, deferred_gamut: Mutex<Vec<bool>>, calls: Mutex<Vec<(Option<u32>, Option<f32>)>>, blurs: std::sync::atomic::AtomicUsize, blur_sizes: Mutex<Vec<(u32, u32)>>, fronts: Mutex<Vec<[[f64;3];3]>> }
+    struct Probe { scans: Mutex<Vec<[[f64;3];3]>>, ranges: Mutex<Vec<(spektrafilm_gpu::ChainStart, spektrafilm_gpu::ChainStop, bool)>>, deferred_gamut: Mutex<Vec<bool>>, calls: Mutex<Vec<(Option<u32>, Option<f32>)>>, blurs: std::sync::atomic::AtomicUsize, blur_sizes: Mutex<Vec<(u32, u32)>>, fronts: Mutex<Vec<[[f64;3];3]>> }
     impl ComputeBackend for Probe {
         fn colorspace_convert(&self,i:&ImageBuf,_:&[[f32;3];3])->ImageBuf{i.clone()}
         fn cctf_encode_srgb(&self,i:&ImageBuf)->ImageBuf{i.clone()}
@@ -3343,6 +3304,7 @@ mod resident_contract_tests {
             for f in [&p.diffusion_scattered, &p.enlarger_scattered].into_iter().flatten() {
                 assert!(f.valid_for(p.image.width(), p.image.height()));
             }
+            self.scans.lock().unwrap().push(*p.scan_xyz_to_rgb);
             self.ranges.lock().unwrap().push((p.start_at,p.stop_after,p.halation.is_some()));
             self.deferred_gamut.lock().unwrap().push(p.defer_gamut_to_cpu);
             self.calls.lock().unwrap().push((p.grain.as_ref().map(|g|g.base_seed),p.highlight_boost.as_ref().and_then(|h|h.max_raw_override)));
@@ -3363,6 +3325,39 @@ mod resident_contract_tests {
         let mut p=RuntimeParams::default();p.camera.auto_exposure=false;p.camera.pixel_size_um_override=Some(5.);
         p.camera.diffusion_filter.active=false;p.enlarger.diffusion_filter.active=false;p.scanner.unsharp_mask=[0.,0.];
         Pipeline::new_with_spectral(film,paper,p,&data).unwrap()
+    }
+
+    #[test]
+    fn resident_scan_uses_requested_output_primaries() {
+        use spektrafilm_math::{colorspace, spectral};
+        let base = pipe();
+        let spectrum = select_illuminant(&base.print.info.viewing_illuminant);
+        let white = spectral::illuminant_xyz_f64(spectrum);
+        for (space, matrix) in [
+            ("sRGB", colorspace::XYZ_TO_SRGB_F64),
+            ("Display P3", crate::output_color::XYZ_TO_P3),
+            ("Adobe RGB (1998)", crate::output_color::XYZ_TO_ADOBE),
+            ("ProPhoto RGB", colorspace::XYZ_TO_PROPHOTO_F64),
+            ("Rec. 2020", colorspace::XYZ_TO_REC2020_F64),
+            ("ACES2065-1", colorspace::XYZ_TO_ACES_F64),
+        ] {
+            let mut params = base.params.clone();
+            params.io.output_color_space = space.into();
+            params.io.output_gamut_compress.algorithm = "off".into();
+            let pipe = base.clone().with_params(params);
+            let probe = Probe::default();
+            pipe.process_gpu_resident_cpu_gamut_f32(&[0.2; 4 * 4 * 3], 4, 4, &probe).unwrap();
+            let scan = probe.scans.lock().unwrap()[0];
+            let adapt = colorspace::chromatic_adaptation_matrix_f64(
+                white, spectral::colorspace_white_xyz_f64(space),
+            );
+            for i in 0..3 {
+                for j in 0..3 {
+                    let expected: f64 = (0..3).map(|k| matrix[i][k] * adapt[k][j]).sum();
+                    assert!((scan[i][j] - expected).abs() < 1e-12, "{space} [{i}][{j}]");
+                }
+            }
+        }
     }
 
     #[test]

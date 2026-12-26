@@ -32,11 +32,11 @@ const MIB: u64 = 1024 * 1024;
 const BASE: u64 = 32 * MIB;
 const THREADS: u32 = 2;
 pub const DEVELOPMENT_POLICY: &str = "Adobe DNG SDK 1.7.1 build 2802: stage1-3 + dng_render camera profile, \
-BaselineExposure; linear sRGB float, no tone curve, no shadow ramp";
+BaselineExposure; linear sRGB float, no tone curve, no shadow ramp, headroom-v1";
 pub const DEVELOPMENT_POLICY_LENSFUN: &str = "Adobe DNG SDK 1.7.1 build 2802 + lensfun-v3: stage1-3 + dng_render \
-camera profile, BaselineExposure; linear sRGB float, no tone curve, no shadow ramp";
+camera profile, BaselineExposure; linear sRGB float, no tone curve, no shadow ramp, headroom-v1";
 pub const DEVELOPMENT_POLICY_UNCORRECTED: &str = "Adobe DNG SDK 1.7.1 build 2802: stage1-3 (profileCorrections=off) + \
-dng_render camera profile, BaselineExposure; linear sRGB float, no tone curve, no shadow ramp";
+dng_render camera profile, BaselineExposure; linear sRGB float, no tone curve, no shadow ramp, headroom-v1";
 
 // Must match `OpticalFlags` in cpp/dng_sdk/bridge.cpp.
 const FLAG_HAS_OPCODE_TAG: u32 = 1 << 0;

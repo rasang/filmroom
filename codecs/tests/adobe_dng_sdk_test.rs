@@ -57,11 +57,12 @@ fn valid_dng_fixtures_decode_via_adobe_sdk() {
         assert_eq!(p.height, q.height, "{name}");
         let bytes = fs::read(&out).expect(name);
         assert_eq!(bytes.len() as u64, q.output_bytes, "{name}");
+        let ceiling = if name == "lossless-baseline.dng" { 4.0 } else { 1.0 };
         assert!(
             bytes
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
+                .all(|v| v.is_finite() && (0.0..=ceiling).contains(&v)),
             "{name} produced out-of-range float"
         );
         fs::remove_file(&out).unwrap();
@@ -72,6 +73,60 @@ fn valid_dng_fixtures_decode_via_adobe_sdk() {
     let _ = fs::remove_file(&out);
     assert!(decode(&bad, &out, &Budget::default(), &AtomicBool::new(false)).is_err());
     assert!(!out.exists());
+}
+
+#[test]
+fn positive_baseline_keeps_linear_highlights_and_shadow_exposure() {
+    // Identical sensor samples. The second DNG declares +2 EV.
+    let read = |name: &str| {
+        let out = temp(&format!("headroom-{name}.f32"));
+        let _ = fs::remove_file(&out);
+        decode(&fixture(name), &out, &Budget::default(), &AtomicBool::new(false)).unwrap();
+        let data = fs::read(&out).unwrap();
+        fs::remove_file(out).unwrap();
+        data.chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let reference = read("RGGB.dng");
+    let exposed = read("lossless-baseline-plain.dng");
+    assert_eq!(reference.len(), exposed.len());
+    assert!(exposed.iter().any(|&v| v > 0.0 && v < 1.0));
+    assert!(exposed.iter().any(|&v| v > 1.0 && v < 2.0));
+    assert!(exposed.iter().any(|&v| v > 2.0));
+    for (a, b) in reference.iter().zip(&exposed) {
+        assert!((4.0 * a - b).abs() < 2e-6, "EV0 {a}, EV+2 {b}");
+    }
+}
+
+#[test]
+fn look_table_keeps_sdk_exposure_order() {
+    let base = fs::read(fixture("lossless-baseline-plain.dng")).unwrap();
+    let dims = [1u32, 2, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+    let table = [0f32, 1., 1., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes).collect();
+    let input = temp("look-table.dng");
+    let out = temp("look-table.f32");
+    let _ = fs::remove_file(&out);
+    fs::write(&input, scale::replace(scale::replace(base, 50981, 4, 3, dims), 50982, 11, 6, table)).unwrap();
+    decode(&input, &out, &Budget::default(), &AtomicBool::new(false)).unwrap();
+    let pixels = fs::read(&out).unwrap();
+    let peak = pixels.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .fold(0f32, f32::max);
+    assert!((0.99..=1.).contains(&peak));
+    fs::remove_file(input).unwrap();
+    fs::remove_file(out).unwrap();
+}
+
+#[test]
+fn unrepresentable_positive_exposure_leaves_no_output() {
+    let base = fs::read(fixture("RGGB.dng")).unwrap();
+    let input = temp("huge-exposure.dng");
+    let out = temp("huge-exposure.f32");
+    let _ = fs::remove_file(&out);
+    fs::write(&input, scale::replace(base, 50730, 10, 1, scale::rational(&[(200, 1)]))).unwrap();
+    assert!(decode(&input, &out, &Budget::default(), &AtomicBool::new(false)).is_err());
+    assert!(!out.exists());
+    fs::remove_file(input).unwrap();
 }
 
 #[test]

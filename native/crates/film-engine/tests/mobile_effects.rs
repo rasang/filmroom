@@ -97,3 +97,31 @@ fn compare(mut p:RuntimeParams,w:u32,h:u32)->Vec<f32>{
  p.enlarger.preflash_exposure=0.2;p.enlarger.print_exposure=16.;p.print_render.glare.active=true;p.print_render.glare.percent=5.;p.print_render.glare.roughness=1.;p.print_render.glare.blur=20.;
  let values=compare(p,73,67);assert!(values.iter().all(|v|v.is_finite()&&*v>=0.&&*v<=1.));
 }
+
+#[test]
+fn strong_dir_preserves_the_order_of_a_portra_grey_wedge() {
+    use film_engine::mobile;
+    let id = mobile::create(data().to_str().unwrap()).unwrap();
+    let engine = mobile::get(id).unwrap();
+    let (w, h) = (1024, 32);
+    let pixels: Vec<_> = (0..w * h * 3)
+        .map(|i| (((i / 3 % w) / 16) as f32 + 0.5) / 64.)
+        .collect();
+    let mut p = MobileParams::parse(r#"{"filmStock":"kodak_portra_400","paperStock":"kodak_portra_endura","outputRoute":"print","useGpu":false,"grainAmount":0,"halationAmount":0,"scatterAmount":0}"#).unwrap();
+    for (dir, saturation, gamma) in [(1., 2., 1.), (2., 2., 1.), (2., 2., 2.)] {
+        p.dir_amount = dir;
+        p.saturation = saturation;
+        p.film_gamma = gamma;
+        let out = mobile::render(&engine, 0, &pixels, w, h, &p).unwrap();
+        let y: Vec<_> = (0..64)
+            .map(|step| {
+                let i = (16 * w as usize + step * 16 + 8) * 3;
+                let rgb = &out.pixels[i..i + 3];
+                0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+            })
+            .collect();
+        assert!(y.windows(2).all(|pair| pair[1] > pair[0]),
+            "DIR {dir} saturation {saturation} gamma {gamma}");
+    }
+    mobile::destroy(id);
+}

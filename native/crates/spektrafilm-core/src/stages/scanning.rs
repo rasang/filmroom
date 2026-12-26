@@ -619,7 +619,7 @@ pub fn select_illuminant_f64(name: &str) -> &'static [f64] {
     }
 }
 
-fn output_colorspace_from_xyz_f64(name: &str) -> [[f64; 3]; 3] {
+pub(crate) fn output_colorspace_from_xyz_f64(name: &str) -> [[f64; 3]; 3] {
     match name {
         "sRGB" => colorspace::XYZ_TO_SRGB_F64,
         "Display P3" => crate::output_color::XYZ_TO_P3,
