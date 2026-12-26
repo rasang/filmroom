@@ -150,8 +150,11 @@ class ImprintPlacementSwitchHostTest {
                 assertTrue(glow.isEnabled);assertEquals(View.VISIBLE,tip.visibility)
                 assertEquals(ImprintText.EDGE_SIZE_FIXED.text(host.get()),tip.text)
                 assertEquals(tip.text,size.tooltipText)
-                val fade=ImprintAdjustmentFade(dialog)
-                fade.begin(glow);fade.finishImmediately()
+                glow.dragImprintSlider {
+                    assertFalse(size.isEnabled)
+                    assertEquals(1f, glow.alpha, 0f)
+                    assertTrue(glow.isEnabled)
+                }
                 assertFalse(size.isEnabled);assertTrue(glow.isEnabled)
                 assertEquals(83,size.progress)
                 toggle(dialog).performClick();idle()

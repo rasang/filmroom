@@ -16,10 +16,15 @@ import android.os.Bundle
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.ComponentActivity
+import androidx.core.view.doOnAttach
+import androidx.core.view.doOnDetach
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -77,6 +82,35 @@ internal class SavedPresetDialogs(
         !activity.isFinishing && !activity.isDestroyed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     private fun canOpen(): Boolean = dialog == null && state().let { it.editable && !it.compositionEditing }
 
+    private fun beginTyping(target: RecipeSheet, input: EditText) {
+        // The list already owns the window when switching pages. A restored draft
+        // instead needs its first window focus before the IME can connect.
+        input.requestFocus()
+        input.doOnAttach {
+            val show = Runnable {
+                if (nameField === input && active(target) && input.isAttachedToWindow &&
+                    input.hasWindowFocus() && input.isFocused && input.isEnabled) {
+                    input.context.getSystemService(InputMethodManager::class.java)
+                        ?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+            val tree = input.viewTreeObserver
+            val once = object : ViewTreeObserver.OnWindowFocusChangeListener {
+                override fun onWindowFocusChanged(hasFocus: Boolean) {
+                    if (!hasFocus) return
+                    tree.removeOnWindowFocusChangeListener(this)
+                    input.post(show)
+                }
+            }
+            if (input.hasWindowFocus()) input.post(show) else tree.addOnWindowFocusChangeListener(once)
+            input.doOnDetach {
+                input.removeCallbacks(show)
+                if (tree.isAlive) tree.removeOnWindowFocusChangeListener(once)
+                if (nameField === input) input.finishRecipeTyping()
+            }
+        }
+    }
+
     private fun save(target: RecipeSheet, draft: String, finished: (Boolean) -> Unit) {
         mode = "save"
         val input = EditText(activity).apply {
@@ -86,6 +120,7 @@ internal class SavedPresetDialogs(
             contentDescription = hint
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_DONE
             setText(draft)
             setSelection(length())
         }
@@ -120,9 +155,8 @@ internal class SavedPresetDialogs(
             R.string.saved_preset_cancel, canGoBack = true)
         val commit = target.getButton(AlertDialog.BUTTON_POSITIVE)
         target.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { if (!working) finished(false) }
-        input.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
         input.setOnEditorActionListener { _, action, _ ->
-            action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE && commit.performClick()
+            action == EditorInfo.IME_ACTION_DONE && nameField === input && commit.performClick()
         }
         commit.setOnClickListener {
             if (working || !active(target)) return@setOnClickListener
@@ -156,6 +190,7 @@ internal class SavedPresetDialogs(
                 } }
             }
         }
+        beginTyping(target, input)
     }
 
     fun open(selectedId: String? = null, expandedId: String? = null, host: RecipeSheet? = null,
@@ -600,6 +635,7 @@ internal class SavedPresetDialogs(
     }
 
     private fun clear() {
+        nameField?.takeIf { it.isAttachedToWindow }?.finishRecipeTyping()
         dialog?.navigateUp = null
         dialog = null
         listJob?.cancel()

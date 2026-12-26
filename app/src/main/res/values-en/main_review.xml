@@ -39,6 +39,5 @@
     <string name="review_more">More information</string>
     <string name="review_minutes_label">min</string>
     <string name="review_log_summary">Redacted logs exclude photos and locations.</string>
-    <string name="review_history_help">Deletion preferences</string>
     <string name="review_export_again">Export again</string>
 </resources>

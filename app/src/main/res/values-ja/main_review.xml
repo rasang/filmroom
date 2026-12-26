@@ -39,6 +39,5 @@
     <string name="review_more">詳細を表示</string>
     <string name="review_minutes_label">分</string>
     <string name="review_log_summary">写真や位置情報を除いたログのみ共有します。</string>
-    <string name="review_history_help">削除の設定</string>
     <string name="review_export_again">再度書き出す</string>
 </resources>

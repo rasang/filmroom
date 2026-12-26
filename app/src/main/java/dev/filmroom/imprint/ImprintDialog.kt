@@ -117,80 +117,68 @@ internal object ImprintDialog {
         val dialog = AlertDialog.Builder(context).setTitle(title.text(context))
             .setNegativeButton(ImprintText.CANCEL.text(context), null)
             .setPositiveButton(ImprintText.APPLY.text(context), null).create()
-        // Mirror the actual draft compositor (including the current crop and any 120 rail).
-        // Drawing into a scaled canvas avoids allocating a second full-resolution photo.
-        val mirror = previewSource?.takeIf { draft?.getBoolean("imprint-date-only") == true }?.let { source ->
-            object : View(context) {
-                override fun onDraw(canvas: android.graphics.Canvas) {
-                    if (source.width < 1 || source.height < 1) return
-                    val scale = minOf(width.toFloat()/source.width, height.toFloat()/source.height)
-                    val save = canvas.save()
-                    canvas.translate((width-source.width*scale)/2, (height-source.height*scale)/2)
-                    canvas.scale(scale,scale)
-                    source.draw(canvas)
-                    canvas.restoreToCount(save)
-                }
-            }.apply {
-                tag = "imprint-live-sample"
-                setBackgroundColor(dev.filmroom.ui.FilmroomPalette.inset)
-            }
+        val sample = previewSource?.takeIf { draft?.getBoolean("imprint-date-only") == true }?.apply {
+            tag = "imprint-live-sample"
+            setBackgroundColor(dev.filmroom.ui.FilmroomPalette.inset)
         }
-        val form = build(context, state, metadata, draft, dialog, {
-            onPreview(it)
-            mirror?.invalidate()
-        }, onApply)
+        val form = build(context, state, metadata, draft, dialog, onPreview, onApply)
         scroll.addView(form)
-        if (mirror == null) {
+        if (sample == null) {
             dialog.presentSheet(title.text(context), scroll, .7f)
         } else {
-            val configuration = context.resources.configuration
-            // Keep the date preview in view while the user scrolls between styles and corners.
-            // An exceptionally short landscape window needs the whole area for scrolling.
-            val screen = configuration.screenHeightDp
-            val pinned = screen >= 460 && (configuration.fontScale <= 1.5f || screen >= 580)
-            val height = if (pinned) (screen * .70f - 355).coerceIn(minOf(screen * .20f, 320f), 320f) else 90f
-            val sampleParams = LinearLayout.LayoutParams(-1,(height*context.resources.displayMetrics.density).toInt())
-            if (!pinned) form.addView(mirror,0,sampleParams)
+            val config = context.resources.configuration
+            val density = context.resources.displayMetrics.density
+            fun dp(n: Int) = (n * density).roundToInt()
+            val compact = config.screenHeightDp < 500
+            val sideBySide = compact && config.screenWidthDp >= 560
             val toggle = form.findViewWithTag<Switch>("imprint-date-switch")
             form.removeView(toggle)
-            toggle.text = title.text(context)
-            toggle.gravity = Gravity.CENTER
-            toggle.textSize = 14f
-            // Reuse the framework buttons so validation, keyboard dismissal and back handling stay intact.
-            dialog.create()
-            val bar = LinearLayout(context).apply {
+            toggle.text = null
+            toggle.contentDescription = title.text(context)
+            val dateRow = form.findViewWithTag<LinearLayout>("imprint-dialog-date-row")
+            dateRow.addView(toggle, 0, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            val heading = TextView(context).apply {
+                text = title.text(context)
                 gravity = Gravity.CENTER_VERTICAL
-                isBaselineAligned = false
+                textSize = 19f
+                minimumHeight = dp(48)
+                isAccessibilityHeading = true
+                typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 650, false)
+                setTextColor(dev.filmroom.ui.FilmroomPalette.ink)
             }
-            fun headerButton(which: Int): Button {
-                val button = dialog.getButton(which)
-                (button.parent as android.view.ViewGroup).removeView(button)
-                button.visibility = View.GONE
-                button.isAllCaps = false
-                button.textSize = 14f
-                button.setSingleLine(false)
-                button.minWidth = 0
-                button.minimumWidth = 0
-                button.setPadding(0,0,0,0)
-                button.setTextColor(if (which == AlertDialog.BUTTON_POSITIVE)
-                    dev.filmroom.ui.FilmroomPalette.accent else dev.filmroom.ui.FilmroomPalette.muted)
-                return button
+            // Reserve the measured controls before sizing the preview. Keep the
+            // preview pinned even if large text makes the controls scroll.
+            val body = object : LinearLayout(context) {
+                override fun onMeasure(w: Int, h: Int) {
+                    if (!sideBySide && MeasureSpec.getMode(h) != MeasureSpec.UNSPECIFIED) {
+                        val available = MeasureSpec.getSize(h)
+                        form.measure(w, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                        val minimum = minOf(dp(96), available * 2 / 5)
+                        sample.layoutParams.height = (available - form.measuredHeight).coerceIn(minimum, dp(320))
+                    }
+                    super.onMeasure(w, h)
+                }
+            }.apply {
+                orientation = if (sideBySide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (sideBySide) {
+                    addView(sample, LinearLayout.LayoutParams(0, -1, .8f).apply { marginEnd = dp(14) })
+                    addView(scroll, LinearLayout.LayoutParams(0, -1, 1f))
+                } else {
+                    addView(sample, LinearLayout.LayoutParams(-1, dp(96)))
+                    addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                }
             }
-            val cancel = headerButton(AlertDialog.BUTTON_NEGATIVE)
-            val applyButton = headerButton(AlertDialog.BUTTON_POSITIVE)
-            bar.addView(cancel,LinearLayout.LayoutParams(0,-2,1f))
-            bar.addView(toggle,LinearLayout.LayoutParams(0,-2,2.1f))
-            bar.addView(applyButton,LinearLayout.LayoutParams(0,-2,1f))
             val sheet = LinearLayout(context).apply {
                 tag = "no-sheet-scroll"
                 orientation = LinearLayout.VERTICAL
-                addView(bar,LinearLayout.LayoutParams(-1,-2))
-                if (pinned) addView(mirror,sampleParams)
-                addView(scroll,LinearLayout.LayoutParams(-1,-2,1f))
+                addView(heading, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
             }
-            dialog.presentSheet(null, sheet, .7f)
-            cancel.visibility = View.VISIBLE
-            applyButton.visibility = View.VISIBLE
+            // Use the same anchored cancel/apply row as the recipe sheet.
+            // Leave both adjustment rows in view on short phones, while
+            // retaining the usual seven-tenths sheet on taller screens.
+            val fraction = (560f / config.screenHeightDp.coerceAtLeast(1)).coerceIn(.70f, .86f)
+            dialog.presentSheet(null, sheet, fraction, fixedHeight = true)
         }
         return dialog
     }
@@ -203,10 +191,22 @@ internal object ImprintDialog {
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
             val width = MeasureSpec.getSize(widthSpec)
             columns = if (width >= 276*resources.displayMetrics.density && resources.configuration.fontScale <= 1.15f) 4 else 2
-            val cell = MeasureSpec.makeMeasureSpec(((width - (columns-1)*gap) / columns).coerceAtLeast(1), MeasureSpec.EXACTLY)
+            val cellWidth = ((width - (columns-1)*gap) / columns).coerceAtLeast(1)
+            val cell = MeasureSpec.makeMeasureSpec(cellWidth, MeasureSpec.EXACTLY)
             cellHeight = 0
             for (i in 0 until childCount) {
-                val v = getChildAt(i)
+                val v = getChildAt(i) as RadioButton
+                // A split sheet or an inset window can be much narrower than the screen.
+                val glyph = v.compoundDrawables[1] as? android.graphics.drawable.BitmapDrawable
+                if (glyph != null) {
+                    val limit = (cellWidth - v.paddingLeft - v.paddingRight).coerceAtLeast(1)
+                    val bitmap = glyph.bitmap
+                    val fit = minOf(limit, (minOf(104, bitmap.width) * resources.displayMetrics.density).roundToInt())
+                    if (glyph.bounds.width() != fit) {
+                        glyph.setBounds(0, 0, fit, (fit.toDouble() * bitmap.height / bitmap.width).roundToInt())
+                        v.setCompoundDrawables(null, glyph, null, null)
+                    }
+                }
                 v.measure(cell, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
                 cellHeight = maxOf(cellHeight, v.measuredHeight)
             }
@@ -253,7 +253,7 @@ internal object ImprintDialog {
             tag = "imprint-form"
             orientation = LinearLayout.VERTICAL
             val side = 0
-            setPadding(side, if (dateOnly) 0 else dp(8), side, dp(12))
+            setPadding(side, if (dateOnly) 0 else dp(8), side, if (dateOnly) 0 else dp(12))
         }
         fun mounted() = dialog.isShowing
         val exposure = if (dateOnly) null else Switch(context).apply {
@@ -342,7 +342,7 @@ internal object ImprintDialog {
             if (dateOnly) {
                 setPadding(0,0,0,0)
                 background = null
-                textSize = 13f
+                textSize = 14f
             }
         }
         column.removeView(dateValue)
@@ -409,32 +409,39 @@ internal object ImprintDialog {
         }
         placement.tag = "imprint-placement"
         placement.visibility = if (edgeDateSupported) View.VISIBLE else View.GONE
-        if (dateOnly && configuration.screenWidthDp >= 360 && configuration.fontScale <= 1.15f) {
+        // The first row now includes the date switch. Keep the optional 120
+        // placement controls below it on phones and beside-preview layouts.
+        if (dateOnly && configuration.screenWidthDp >= 460 && configuration.screenHeightDp >= 500 &&
+            configuration.fontScale <= 1.15f) {
             dateRow.addView(placement, LinearLayout.LayoutParams(0, -2, 1.1f))
         } else column.addView(placement, if (dateOnly) 1 else -1, LinearLayout.LayoutParams(-1,-2))
         val corner = ImprintCorners(context, listOf(ImprintText.BR, ImprintText.BL, ImprintText.TR, ImprintText.TL).map(::t),
             draft?.getInt("imprint-corner", ImprintSettings.CORNERS.indexOf(old.corner)) ?: ImprintSettings.CORNERS.indexOf(old.corner))
         column.addView(corner, -1, -2)
         fun slider(key: ImprintText, start: Int, tagName: String): SeekBar {
-            val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+            val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false }
             column.addView(row,-1,-2)
             row.addView(TextView(context).apply {
                 tag = "$tagName-label"
                 text = t(key)
                 setTextColor(dev.filmroom.ui.FilmroomPalette.muted)
-                textSize = 13f
-            }, LinearLayout.LayoutParams(0,-2,1.6f))
+                textSize = 14f
+            }, LinearLayout.LayoutParams(0, -2, 1.6f))
             val seek = SeekBar(context).apply {
                 tag = tagName; contentDescription = t(key); max = 100
-                progress = (draft?.getInt(tagName, start) ?: start).coerceIn(0, 100); minimumHeight = dp(48)
+                progress = (draft?.getInt(tagName, start) ?: start).coerceIn(0, 100)
             }
-            row.addView(seek,LinearLayout.LayoutParams(0,-2,4f))
-            row.addView(TextView(context).apply {
+            // AbsSeekBar can measure to just the thumb height under WRAP_CONTENT.
+            // Give the actual interactive view a full row, not just its parent.
+            row.addView(seek, LinearLayout.LayoutParams(0, dp(48), 4f))
+            val number = TextView(context).apply {
                 tag = "$tagName-number"
-                textSize = 12f
+                textSize = 14f
                 gravity = Gravity.END
                 setTextColor(dev.filmroom.ui.FilmroomPalette.accent)
-            }, dp(46), -2)
+            }
+            val valueWidth = maxOf(dp(46), number.paint.measureText("888%").roundToInt() + dp(4))
+            row.addView(number, valueWidth, -2)
             return seek
         }
         val size = slider(ImprintText.SIZE, ((old.size - .6) * 100).roundToInt(), "imprint-size")
@@ -511,7 +518,7 @@ internal object ImprintDialog {
                         bitmap.setPixels(row, 0, raster.width, 0, y, raster.width, 1)
                     }
                     android.graphics.drawable.BitmapDrawable(context.resources, bitmap).apply {
-                        val maxDp = if (dateOnly) ((configuration.screenWidthDp - 90) / 4).coerceIn(40, 104) else (context.resources.configuration.screenWidthDp - 100).coerceIn(80, 210)
+                        val maxDp = if (dateOnly) 104 else (configuration.screenWidthDp - 100).coerceIn(80, 210)
                         val width = dp(minOf(maxDp, raster.width))
                         setBounds(0, 0, width, (width.toDouble() * raster.height / raster.width).roundToInt())
                     }
@@ -592,11 +599,7 @@ internal object ImprintDialog {
                 refresh()
             }
         }
-        val fade = ImprintAdjustmentFade(dialog)
-        form.interrupted = {
-            adjusting = false
-            fade.finishImmediately()
-        }
+        form.interrupted = { adjusting = false }
         fun bindSlider(bar: SeekBar, neutral: Int) {
             val detents = HapticDetents(0, bar.max, 5, neutral)
             var previous = bar.progress
@@ -607,11 +610,10 @@ internal object ImprintDialog {
                     previous = value
                     refresh()
                 }
-                override fun onStartTrackingTouch(bar: SeekBar) { adjusting = true; fade.begin(bar) }
+                override fun onStartTrackingTouch(bar: SeekBar) { adjusting = true }
                 override fun onStopTrackingTouch(bar: SeekBar) {
                     adjusting = false
                     if (dateOnly) refresh()
-                    fade.end()
                 }
             })
         }
@@ -622,7 +624,7 @@ internal object ImprintDialog {
             refresh()
         }
         refresh()
-        dialog.setOnDismissListener { fade.finishImmediately(); form.dismissPicker(); onPreview(null) }
+        dialog.setOnDismissListener { form.dismissPicker(); onPreview(null) }
         dialog.setOnShowListener {
             val scroll = form.parent as ScrollView
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {

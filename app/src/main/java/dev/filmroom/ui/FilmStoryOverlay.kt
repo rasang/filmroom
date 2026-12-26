@@ -89,6 +89,7 @@ internal class FilmStoryOverlay(
     private val slide = PathInterpolator(.26f, .06f, .26f, 1f)
     private var offset = 0f
     private var previewing = false
+    private var previewEntry: ValueAnimator? = null
     private var previewExit: ValueAnimator? = null
     private var exitAfterPage = false
     private var paging = false
@@ -354,8 +355,8 @@ internal class FilmStoryOverlay(
     }
 
     // Use the existing adjacent pages for the guide. Outside the guide both start off screen.
+    private val outside get() = maxOf(bounds.right, width - bounds.left, 1).toFloat()
     private val travel: Float get() {
-        val outside = maxOf(bounds.right, width - bounds.left, 1).toFloat()
         // Avoid covering the side caption in landscape or showing an entire extra card on tablets.
         return if (previewing) maxOf(bounds.width() + 14f * density, outside - 16f * density) else outside
     }
@@ -366,7 +367,19 @@ internal class FilmStoryOverlay(
             if (paging) exitAfterPage = previewing else finishPreview()
         } else if (canPage && !released && !closing && progress == 1f && anim == null &&
             previewExit == null && !paging && !dragging) {
-            previewing = true
+            if (!previewing) {
+                previewing = true
+                // One entrance per lesson, independent of the repeating hand and the
+                // paging animator. A real swipe can take over from the very first frame.
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    previewEntry = ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = 300L
+                        interpolator = android.view.animation.DecelerateInterpolator()
+                        addUpdateListener { positionCards(offset) }
+                    }
+                    previewEntry?.start()
+                }
+            }
             positionCards(offsetPx / travel)
         }
     }
@@ -375,6 +388,8 @@ internal class FilmStoryOverlay(
     private fun finishPreview(animate: Boolean = true) {
         if (!animate) previewExit?.end()
         if (!previewing) return
+        previewEntry?.cancel()
+        previewEntry = null
         previewing = false
         dragging = false
         fromCard = false
@@ -417,11 +432,18 @@ internal class FilmStoryOverlay(
     private fun positionCards(fraction: Float) {
         offset = fraction
         val distance = travel
+        // Only the neighbours move in. Taper the extra gap to zero for a swipe
+        // that reaches the next page before the entrance has finished.
+        val reveal = previewEntry?.animatedFraction ?: 1f
+        val extra = (outside - distance) * (1f - reveal) * (1f - abs(fraction)).coerceAtLeast(0f)
         for (step in -1..1) {
             val item = neighbor(step)
             val page = fraction + step
-            item.translationX = page * distance
-            item.alpha = if (previewing) 1f - .32f * ((abs(page) - .25f) * 2f).coerceIn(0f, 1f) else 1f
+            item.translationX = page * distance + step * extra
+            val alpha = if (previewing) 1f - .32f * ((abs(page) - .25f) * 2f).coerceIn(0f, 1f) else 1f
+            // Soften only the first sliver of shadow, never a page pulled into view.
+            item.alpha = if (step == 0 || reveal >= .5f) alpha else
+                alpha * maxOf(2f * reveal, abs(fraction) * distance / (16f * density)).coerceAtMost(1f)
             item.visibility = if (previewing || step == 0 || fraction * step < 0f) VISIBLE else INVISIBLE
         }
     }

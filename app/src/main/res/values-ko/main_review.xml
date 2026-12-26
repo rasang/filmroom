@@ -39,6 +39,5 @@
     <string name="review_more">자세히 보기</string>
     <string name="review_minutes_label">분</string>
     <string name="review_log_summary">사진과 위치가 제외된 익명 로그만 공유됩니다.</string>
-    <string name="review_history_help">삭제 설정</string>
     <string name="review_export_again">다시 내보내기</string>
 </resources>

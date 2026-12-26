@@ -30,6 +30,89 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilmStoryOverlayHostTest {
     @Test @Config(sdk = [35])
+    fun guideNeighboursSlideInOnceAndCanBeInterrupted() {
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+        Robolectric.buildActivity(Activity::class.java).setup().use { active ->
+            val a = active.get()
+            val host = FrameLayout(a)
+            val deck = LinearLayout(a)
+            host.addView(deck)
+            a.setContentView(host)
+            val catalog = FilmStory.load(a.assets, "zh")
+            val tiles = listOf("kodak_gold_200", "kodak_portra_160", "kodak_portra_400").map {
+                FilmStockCard(a, it).also { tile -> deck.addView(tile, LinearLayout.LayoutParams(108, 148)) }
+            }
+            fun step() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
+            fun open(): FilmStoryOverlay {
+                val story = FilmStoryOverlay(tiles[1], deck, deck, catalog, { error("Selected") }) {}
+                host.addView(story)
+                host.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+                host.layout(0, 0, 360, 800)
+                repeat(48) { step() }
+                return story
+            }
+            fun sides(story: FilmStoryOverlay) = (0 until story.childCount)
+                .map { story.getChildAt(it) }.filterIsInstance<FilmStoryCard>()
+                .filter { it !== story.visibleCard }.sortedBy { it.x }
+            val story = open()
+            val center = story.visibleCard
+            assertTrue(sides(story).none { it.isShown })
+            story.previewPaging(0f)
+            val (left, right) = sides(story)
+            val widths = (0..24).map { i ->
+                if (i > 0) step()
+                story.previewPaging(0f)
+                assertEquals(0f, center.translationX, 0f)
+                assertEquals(left.x + left.width, story.width - right.x, .01f)
+                left.x + left.width
+            }
+            assertEquals(0f, widths.first(), .01f)
+            assertTrue(widths.last() in 14f..16f)
+            assertTrue(widths.zipWithNext().all { (a, b) -> a <= b })
+            assertTrue(widths.distinct().size >= 10)
+            assertTrue(widths[7] > widths.last() / 2 && widths[7] < widths.last())
+            // Another demonstration starts at zero without pulling the edges away.
+            story.previewPaging(-48f)
+            assertEquals(-48f, center.translationX, .01f)
+            story.previewPaging(0f)
+            assertEquals(widths.last(), left.x + left.width, .01f)
+            story.dismiss(false)
+
+            val skipped = open()
+            skipped.previewPaging(0f)
+            repeat(4) { step() }
+            skipped.previewPaging(null)
+            repeat(22) { step() }
+            assertTrue(sides(skipped).none { it.isShown })
+            assertEquals(0f, skipped.visibleCard.translationX, 0f)
+            skipped.dismiss(false)
+
+            val early = open()
+            val original = early.visibleCard
+            early.previewPaging(0f)
+            val next = sides(early).last()
+            val start = android.os.SystemClock.uptimeMillis()
+            fun drag(action: Int, x: Float) {
+                val event = android.view.MotionEvent.obtain(start, android.os.SystemClock.uptimeMillis(), action, x, 380f, 0)
+                try { early.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            drag(android.view.MotionEvent.ACTION_DOWN, 316f)
+            step()
+            drag(android.view.MotionEvent.ACTION_MOVE, 12f)
+            assertEquals(1f, next.alpha, .01f)
+            assertTrue(kotlin.math.abs(next.translationX) < 16f)
+            drag(android.view.MotionEvent.ACTION_UP, 12f)
+            repeat(40) { step() }
+            assertNotSame(original, early.visibleCard)
+            assertEquals(0f, early.visibleCard.translationX, 0f)
+            assertTrue(sides(early).none { it.isShown })
+            early.dismiss(false)
+        }
+    }
+
+    @Test @Config(sdk = [35])
     fun openingKeepsOneBackLayerThroughTheTurnAndReleasesItOnRestOrBack() {
         ShadowChoreographer.setPaused(true)
         ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))

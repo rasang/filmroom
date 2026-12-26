@@ -490,7 +490,9 @@ class FilmGuideHostTest {
             val before = vm.state.value.parameters
             await {
                 root.viewTreeObserver.dispatchOnPreDraw()
-                story.visibleCard.translationX == 0f && story.shownCards().size == 3
+                val adjacent = story.shownCards().filter { it !== story.visibleCard }
+                story.visibleCard.translationX == 0f && adjacent.size == 2 &&
+                    adjacent.all { it.x + it.width >= 14f && it.x <= story.width - 14f }
             }
             val neighbors = story.shownCards().filter { it !== story.visibleCard }
             val peeks = neighbors.map { root.visiblePart(it) }

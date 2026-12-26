@@ -65,6 +65,33 @@ class HomeMotionSnapshotTest {
             assertFalse(HomeMotionSnapshot.ready(it))
         }
     }
+    @Test fun manualHoldCanUseOnlyAnAlreadyComposedFrameWithCurrentParameters() {
+        val quick = state().copy(previewRefining = true)
+        assertFalse(HomeMotionSnapshot.ready(quick))
+        assertTrue(HomeMotionSnapshot.ready(quick, held = true))
+        val refined = quick.copy(rendered = bitmap(64, 48), previewRefining = false)
+        assertTrue(HomeMotionSnapshot.matches(quick, refined, held = true))
+        // A cached frame can be refined after resume without a refining indicator.
+        val cached = quick.copy(previewRefining = false)
+        assertTrue(HomeMotionSnapshot.matches(cached, refined, held = true))
+        assertFalse(HomeMotionSnapshot.matches(cached, refined))
+        assertFalse(HomeMotionSnapshot.matches(quick, refined))
+        for (kind in listOf(EffectKind.OPTICAL_LEAK, EffectKind.LIGHT_TABLE)) {
+            HomeMotionSnapshot.capture(quick, kind, held = true).use {
+                assertNotSame(quick.rendered, it.result)
+                assertTrue(it.result.sameAs(quick.rendered))
+            }
+        }
+        val changed = quick.parameters.copy(filmBorder = !quick.parameters.filmBorder)
+        for (blocked in listOf(quick.copy(updating = true), quick.copy(compare = true), quick.copy(exporting = true),
+            quick.copy(parameters = changed), quick.copy(compositionEditing = true), quick.copy(rendered = null))) {
+            assertFalse(HomeMotionSnapshot.ready(blocked, held = true))
+            assertFalse(HomeMotionSnapshot.matches(quick, blocked, held = true))
+        }
+        assertFalse(HomeMotionSnapshot.matches(quick, refined.copy(parameters = changed, renderedParameters = changed), held = true))
+        assertFalse(HomeMotionSnapshot.matches(quick, state(), held = true))
+    }
+
     @Test fun retentionAllowsParameterUpdateButNotPhotoOrCompositionChange() {
         val state=state()
         assertTrue(HomeMotionSnapshot.canRetain(state,state.copy(previewRefining=true,updating=true)))

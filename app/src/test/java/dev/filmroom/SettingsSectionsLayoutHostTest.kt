@@ -64,6 +64,13 @@ class SettingsSectionsLayoutHostTest {
                     assertTrue("Groups retain visible breathing space",next.top-previous.bottom>=spacing)
                 }
                 val history=tagged("settings-section:history") as ViewGroup
+                val noteIndex=content.indexOfChild(history)+1
+                val confirmation=content.getChildAt(noteIndex) as TextView
+                assertEquals(a.getString(R.string.review_confirm_each),confirmation.text.toString())
+                assertTrue(confirmation.isShown)
+                assertFalse(confirmation.isClickable)
+                assertSame("Only the confirmation note separates history from backup",
+                    tagged("settings-section:backup"),content.getChildAt(noteIndex+1))
                 for(key in listOf("single-delete-mode","clear-history-mode")){
                     val setting=tagged("history-setting:$key")
                     val value=tagged("history-value:$key") as TextView

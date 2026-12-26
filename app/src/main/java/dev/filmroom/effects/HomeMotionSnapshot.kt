@@ -34,19 +34,23 @@ internal class HomeMotionSnapshot(
         const val MAX_EDGE = 1600
         fun canRetain(frozen: EditorUiState, current: EditorUiState) =
             frozen.photo === current.photo && !current.compositionEditing && !current.exporting
-        fun matches(frozen: EditorUiState?, current: EditorUiState) =
-            frozen != null && ready(current) && frozen.photo === current.photo &&
-                frozen.rendered === current.rendered && frozen.parameters == current.parameters
-        fun ready(state: EditorUiState) = state.canExport && !state.previewRefining &&
-            !state.compare && !state.exporting && state.original != null
+        // Only a manual hold may use the current, fully composed QUICK frame.
+        // When refinement arrives, finish that one playback before trading up.
+        fun matches(frozen: EditorUiState?, current: EditorUiState, held: Boolean = false) =
+            frozen != null && ready(current, held) && frozen.photo === current.photo &&
+                frozen.parameters == current.parameters &&
+                (frozen.rendered === current.rendered || (held && ready(frozen, held = true)))
+        fun ready(state: EditorUiState, held: Boolean = false) =
+            state.canExport && (held || !state.previewRefining) &&
+                !state.compare && !state.exporting && state.original != null
         private fun copyBounded(bitmap: Bitmap, maxEdge:Int=MAX_EDGE): Bitmap {
             val scale = minOf(1.0, maxEdge.toDouble() / maxOf(bitmap.width, bitmap.height))
             val copy = Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt().coerceAtLeast(1),
                 (bitmap.height * scale).toInt().coerceAtLeast(1), true)
             return if (copy === bitmap) checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false)) else copy
         }
-        fun capture(state: EditorUiState, kind: EffectKind, prepare: Boolean = true, detailResult:Bitmap?=null): HomeMotionSnapshot {
-            check(ready(state)) { "Preview not settled" }
+        fun capture(state: EditorUiState, kind: EffectKind, prepare: Boolean = true, detailResult:Bitmap?=null, held: Boolean = false): HomeMotionSnapshot {
+            check(ready(state, held)) { "Preview not settled" }
             val result = if(detailResult!=null)copyBounded(detailResult,dev.filmroom.roi.ZoomFramePolicy.MAX_EDGE) else copyBounded(checkNotNull(state.rendered))
             var source: Bitmap? = null
             var owned: HomeMotionSnapshot? = null

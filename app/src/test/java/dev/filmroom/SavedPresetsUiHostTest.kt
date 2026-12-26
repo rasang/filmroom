@@ -9,6 +9,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -39,6 +40,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowViewRootImpl
+import org.robolectric.shadow.api.Shadow
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
@@ -69,6 +72,11 @@ class SavedPresetsUiHostTest {
     private fun latest() = ShadowAlertDialog.getLatestAlertDialog()
     private fun list(dialog:AlertDialog) = all(dialog.window!!.decorView).filterIsInstance<ListView>().single()
     private fun input(dialog:AlertDialog) = all(dialog.window!!.decorView).filterIsInstance<EditText>().single()
+    private fun focusWindow(dialog: AlertDialog, focused: Boolean) {
+        val decor = dialog.window!!.decorView
+        Shadow.extract<ShadowViewRootImpl>(decor.parent).callWindowFocusChanged(focused)
+        await { decor.hasWindowFocus() == focused }
+    }
     private fun await(condition:()->Boolean) {
         val deadline=System.nanoTime()+10_000_000_000L
         do { shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32)); Thread.sleep(5); if(condition())return } while(System.nanoTime()<deadline)
@@ -193,6 +201,42 @@ class SavedPresetsUiHostTest {
             }
         }
     }
+    @Test(timeout=30000) fun saveFocusesNameOnceAndBackCancelsPendingKeyboard() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+            val activity = host.get()
+            setup(activity, EditorState())
+            val ime = activity.getSystemService(InputMethodManager::class.java)!!
+            val keyboard = shadowOf(ime)
+            button(activity, "recipeButton").performClick()
+            val sheet = latest()
+            await { list(sheet).adapter?.count == 0 }
+            focusWindow(sheet, true)
+            val save = sheet.getButton(AlertDialog.BUTTON_NEUTRAL)
+            assertFalse(keyboard.isSoftInputVisible)
+            save.performClick()
+            await { input(sheet).isFocused && keyboard.isSoftInputVisible }
+            assertSame(sheet, latest())
+            val name = input(sheet)
+            assertTrue(name.isFocusableInTouchMode)
+            assertFalse(name.hint.isNullOrBlank())
+            ime.hideSoftInputFromWindow(name.windowToken, 0)
+            focusWindow(sheet, false)
+            focusWindow(sheet, true)
+            assertFalse(keyboard.isSoftInputVisible)
+            sheet.onBackPressed()
+            save.performClick()
+            sheet.onBackPressed()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            assertFalse(keyboard.isSoftInputVisible)
+            assertTrue(list(sheet).isShown || list(sheet).adapter?.count == 0)
+            save.performClick()
+            await { keyboard.isSoftInputVisible }
+            sheet.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            assertFalse(keyboard.isSoftInputVisible)
+            assertTrue(SavedPresetStore(activity).list().isEmpty())
+            sheet.cancel()
+        }
+    }
     @Test(timeout=30000) fun saveValidatesNameAndCancelDoesNotWriteOrChangeCompare() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
             val activity=host.get();val parameters=EditorState(brightness=1.3f)
@@ -312,6 +356,11 @@ class SavedPresetsUiHostTest {
             val activity=host.get();val before=EditorState(brightness=.5f);setup(activity,before)
             openSave(activity);input(latest()).setText("旋转后的名字")
             host.recreate();await{latest().isShowing && all(latest().window!!.decorView).filterIsInstance<EditText>().any{it.text.toString()=="旋转后的名字"}}
+            focusWindow(latest(), true)
+            val restored = input(latest())
+            assertTrue(restored.isFocused)
+            assertEquals(restored.length(), restored.selectionStart)
+            await { shadowOf(host.get().getSystemService(InputMethodManager::class.java)!!).isSoftInputVisible }
             assertTrue(SavedPresetStore(host.get()).list().isEmpty());latest().cancel()
         }
     }

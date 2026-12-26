@@ -35,6 +35,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.view.doOnAttach
+import androidx.core.view.doOnDetach
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -120,6 +122,9 @@ class MainActivity:ComponentActivity() {
     private var homeMotionChooser:PopupWindow?=null
     private var homeMotionHold:Runnable?=null
     private var homeMotionHeld=false
+    private var homeMotionWaiting=false
+    private class HoldTarget(val photo: dev.filmroom.io.PhotoSource, val parameters: EditorState, val kind: EffectKind)
+    private var homeHoldTarget: HoldTarget? = null
     private var homeMotionDownX=0f
     private var homeMotionDownY=0f
     private var homeMotionEpoch=0L
@@ -628,7 +633,41 @@ class MainActivity:ComponentActivity() {
         popup.setOnDismissListener{if(homeMotionChooser===popup)homeMotionChooser=null}
         homeMotionChooser=popup;popup.showAsDropDown(homeMotionButton,-dp(68),-homeMotionButton.height-dp(156))
     }
-    private fun cancelHomeMotionHold(){homeMotionHold?.let{if(::photo.isInitialized)photo.removeCallbacks(it)};homeMotionHold=null}
+    private fun cancelHomeMotionHold() {
+        homeMotionHold?.let { photo.removeCallbacks(it) }
+        homeMotionHold = null
+        homeMotionWaiting = false
+        homeHoldTarget = null
+    }
+    private fun mayHoldMotion(s: EditorUiState) = detailForeground && s.editable && s.original != null &&
+        !s.compare && !s.exporting && !s.compositionEditing
+    private fun currentHold(s: EditorUiState): Boolean {
+        val target = homeHoldTarget ?: return false
+        return mayHoldMotion(s) && target.photo === s.photo && target.kind == homeMotionKind && target.parameters == s.parameters
+    }
+    private fun startWaitingMotion() {
+        if (!homeMotionWaiting) return
+        val s = model.state.value
+        if (!currentHold(s)) { cancelHomeMotionHold(); return }
+        if (!HomeMotionSnapshot.ready(s, held = true)) return
+        val kind = homeHoldTarget!!.kind
+        homeMotionWaiting = false
+        homeMotionHeld = true
+        HomeMotionLog.record(HomeMotionEvent.HOLD_TRIGGER, kind)
+        homeMotion?.cancelViewportGesture()
+        val cancel = MotionEvent.obtain(0, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        try { photo.onTouchEvent(cancel) } finally { cancel.recycle() }
+        playHomeMotion(kind)
+    }
+    private fun releaseHomeMotionHold(): Boolean {
+        cancelHomeMotionHold()
+        if (!homeMotionHeld) return false
+        homeMotionHeld = false
+        homeMotionRequestedAutoplay = false
+        homeMotion?.showCover()
+        refreshHomeMotion()
+        return true
+    }
     private fun liveOwnsViewport()=homeMotion!=null && homeMotionKind!=null && !model.state.value.compare
     private fun handleHomeMotionTouch(event:MotionEvent):Boolean {
         if(model.state.value.compare){cancelHomeMotionHold();homeMotion?.cancelViewportGesture();return false}
@@ -638,29 +677,40 @@ class MainActivity:ComponentActivity() {
             MotionEvent.ACTION_DOWN->{
                 homeMotionRequestedAutoplay=false;homeMotion?.showCover();cancelHomeMotionHold();homeMotionHeld=false
                 homeMotionDownX=event.x;homeMotionDownY=event.y
-                if(homeMotionKind!=null && !HomeMotionSnapshot.ready(model.state.value))HomeMotionLog.record(HomeMotionEvent.REJECT,homeMotionKind,HomeMotionReason.NOT_READY)
-                if(homeMotionKind!=null && HomeMotionSnapshot.ready(model.state.value)){
-                    val hold=Runnable{
-                        homeMotionHold=null
-                        val kind=homeMotionKind?:return@Runnable
-                        if(!HomeMotionSnapshot.ready(model.state.value))return@Runnable
-                        HomeMotionLog.record(HomeMotionEvent.HOLD_TRIGGER,kind)
+                val s = model.state.value
+                val kind = homeMotionKind
+                if (kind != null && mayHoldMotion(s) && s.photo != null) {
+                    homeHoldTarget = HoldTarget(s.photo, s.parameters, kind)
+                    // The finger owns playback, including the first frame of a new photo.
+                    homeMotionAutoSource = s.photo.cacheKey
+                    val hold = Runnable {
+                        homeMotionHold = null
+                        if (!currentHold(model.state.value)) { cancelHomeMotionHold(); return@Runnable }
                         photo.haptic(Haptic.HOLD)
-                        homeMotionHeld=true
-                        homeMotion?.cancelViewportGesture()
-                        MotionEvent.obtain(0,SystemClock.uptimeMillis(),MotionEvent.ACTION_CANCEL,0f,0f,0).also{photo.onTouchEvent(it);it.recycle()}
-                        playHomeMotion(kind)
+                        homeMotionWaiting = true
+                        startWaitingMotion()
                     }
-                    homeMotionHold=hold;HomeMotionLog.record(HomeMotionEvent.HOLD_PENDING,homeMotionKind);photo.postDelayed(hold,350)
+                    homeMotionHold = hold
+                    HomeMotionLog.record(HomeMotionEvent.HOLD_PENDING, kind)
+                    photo.postDelayed(hold, 350)
+                } else if (kind != null) {
+                    HomeMotionLog.record(HomeMotionEvent.REJECT, kind, HomeMotionReason.NOT_READY)
                 }
             }
-            MotionEvent.ACTION_MOVE->{val slop=ViewConfiguration.get(this).scaledTouchSlop
-                if(kotlin.math.abs(event.x-homeMotionDownX)>slop || kotlin.math.abs(event.y-homeMotionDownY)>slop){if(homeMotionHold!=null)HomeMotionLog.record(HomeMotionEvent.REJECT,homeMotionKind,HomeMotionReason.MOVED);cancelHomeMotionHold()}}
-            MotionEvent.ACTION_POINTER_DOWN->{if(homeMotionHold!=null)HomeMotionLog.record(HomeMotionEvent.REJECT,homeMotionKind,HomeMotionReason.MULTITOUCH);cancelHomeMotionHold();if(homeMotionHeld){homeMotionHeld=false;homeMotionRequestedAutoplay=false;homeMotion?.showCover()}}
-            MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{
-                cancelHomeMotionHold();val held=homeMotionHeld;homeMotionHeld=false
-                if(held){homeMotionRequestedAutoplay=false;homeMotion?.showCover();refreshHomeMotion();return true}
+            MotionEvent.ACTION_MOVE -> {
+                val slop = ViewConfiguration.get(this).scaledTouchSlop
+                if ((homeMotionHold != null || homeMotionWaiting) &&
+                    (kotlin.math.abs(event.x - homeMotionDownX) > slop || kotlin.math.abs(event.y - homeMotionDownY) > slop)) {
+                    HomeMotionLog.record(HomeMotionEvent.REJECT, homeMotionKind, HomeMotionReason.MOVED)
+                    cancelHomeMotionHold()
+                }
             }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (homeMotionHold != null || homeMotionWaiting)
+                    HomeMotionLog.record(HomeMotionEvent.REJECT, homeMotionKind, HomeMotionReason.MULTITOUCH)
+                releaseHomeMotionHold()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (releaseHomeMotionHold()) return true
         }
         // While a Live cover owns the picture, never pan/zoom an invisible ordinary preview.
         return homeMotionHeld || live!=null
@@ -672,7 +722,7 @@ class MainActivity:ComponentActivity() {
         photo.post{
             homeMotionRefreshPosted=false
             val s=model.state.value;val kind=homeMotionKind?:return@post
-            if(!detailForeground || HomeMotionSnapshot.matches(homeMotionState,s) || HomeMotionSnapshot.matches(homeMotionPreparingState,s) || !HomeMotionSnapshot.ready(s))return@post
+            if(!detailForeground || homeMotionHeld || HomeMotionSnapshot.matches(homeMotionState,s) || HomeMotionSnapshot.matches(homeMotionPreparingState,s) || !HomeMotionSnapshot.ready(s))return@post
             playHomeMotion(kind,homeMotionAutoSource!=s.photo?.cacheKey)
         }
     }
@@ -684,15 +734,15 @@ class MainActivity:ComponentActivity() {
     }
     private fun playHomeMotion(kind:EffectKind,autoplay:Boolean=true){
         val s=model.state.value
-        if(homeMotionKind==kind && HomeMotionSnapshot.matches(homeMotionPreparingState,s)){homeMotionRequestedAutoplay=autoplay;return}
+        if(homeMotionKind==kind && HomeMotionSnapshot.matches(homeMotionPreparingState,s,homeMotionHeld)){homeMotionRequestedAutoplay=autoplay;return}
         val retained=homeMotion
-        if(retained!=null && homeMotionKind==kind && HomeMotionSnapshot.matches(homeMotionState,s)){
+        if(retained!=null && homeMotionKind==kind && HomeMotionSnapshot.matches(homeMotionState,s,homeMotionHeld)){
             if(autoplay){homeMotionDetailToken++;homeMotionDetailJob?.cancel();homeMotionDetailPending=null;retained.cancelReplacement();retained.replay()}else retained.showCover();return
         }
         cancelHomeMotionPreparation();retained?.showCover()
-        if(!HomeMotionSnapshot.ready(s))return
+        if(!HomeMotionSnapshot.ready(s,homeMotionHeld))return
         HomeMotionLog.record(HomeMotionEvent.PREPARE,kind)
-        val snapshot=try{HomeMotionSnapshot.capture(s,kind,false)}catch(_:Exception){toast(dev.filmroom.i18n.L10n.text(R.string.home_motion_error));return}catch(_:OutOfMemoryError){toast(dev.filmroom.i18n.L10n.text(R.string.toast_memory));return}
+        val snapshot=try{HomeMotionSnapshot.capture(s,kind,false,held=homeMotionHeld)}catch(_:Exception){toast(dev.filmroom.i18n.L10n.text(R.string.home_motion_error));return}catch(_:OutOfMemoryError){toast(dev.filmroom.i18n.L10n.text(R.string.toast_memory));return}
         val motionOwner=if(kind==EffectKind.OPTICAL_LEAK && s.photo!=null){
             if(homeMotionInputKey!=s.photo.cacheKey){homeMotionMissingPair=false;homeMotionInputOwner?.close();homeMotionInputOwner=HomeMotionInputOwner(this,s.photo);homeMotionInputKey=s.photo.cacheKey}
             homeMotionInputOwner
@@ -705,11 +755,11 @@ class MainActivity:ComponentActivity() {
                 val job=currentCoroutineContext()
                 withContext(Dispatchers.Default){snapshot.prepare{job.ensureActive()};snapshot.motionInput=motionOwner?.acquire{job.ensureActive()}}
                 ensureActive()
-                if(epoch==homeMotionEpoch && HomeMotionSnapshot.matches(s,model.state.value)){
+                if(epoch==homeMotionEpoch && HomeMotionSnapshot.matches(s,model.state.value,homeMotionHeld)){
                     homeMotionMissingPair=kind==EffectKind.OPTICAL_LEAK && snapshot.motionInput?.file==null && EffectMotionInput.needsPair(s.photo?.originalUri)
                     homeMotionFrame.post{homePairAccess.requestIfNeeded(homeMotionMissingPair)}
                 }
-                if(epoch!=homeMotionEpoch || homeMotionKind!=kind || !HomeMotionSnapshot.matches(s,model.state.value))return@launch
+                if(epoch!=homeMotionEpoch || homeMotionKind!=kind || !HomeMotionSnapshot.matches(s,model.state.value,homeMotionHeld))return@launch
                 if(retained!=null && homeMotion===retained){
                     retained.replaceSnapshot(snapshot){applied->
                         if(epoch==homeMotionEpoch && homeMotion===retained){
@@ -852,6 +902,7 @@ class MainActivity:ComponentActivity() {
             restoringFilmPicker=false
             editorHost.post{openFilmPicker(null)}
         }
+        if (homeHoldTarget != null && !currentHold(s)) releaseHomeMotionHold()
         if(homeMotionInputKey!=s.photo?.cacheKey){homeMotionInputOwner?.close();homeMotionInputOwner=null;homeMotionInputKey=null}
         if(homeMotion!=null && (homeMotionPhotoKey!=s.photo?.cacheKey || s.compositionEditing || s.exporting))stopHomeMotion()
         // Compare brings the original in front of the retained Live stage. Never destroy/rebuild
@@ -862,9 +913,10 @@ class MainActivity:ComponentActivity() {
         homeMotionStage?.translationZ=if(s.compare)-1f else 0f
         homeMotionState?.let{old->
             if(!HomeMotionSnapshot.canRetain(old,s))stopHomeMotion()
-            else if(!HomeMotionSnapshot.matches(old,s))homeMotion?.showCover()
+            else if(!HomeMotionSnapshot.matches(old,s,homeMotionHeld))homeMotion?.showCover()
         }
-        homeMotionPreparingState?.let{if(!HomeMotionSnapshot.matches(it,s))cancelHomeMotionPreparation()}
+        homeMotionPreparingState?.let{if(!HomeMotionSnapshot.matches(it,s,homeMotionHeld))cancelHomeMotionPreparation()}
+        startWaitingMotion()
         refreshHomeMotion()
         if(s.exporting)window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val hasPhoto=s.photo!=null
@@ -2032,15 +2084,33 @@ class MainActivity:ComponentActivity() {
     }
     private val imprintPreviewSession=dev.filmroom.imprint.ImprintPreviewSession()
     private var imprintDraftPreview:dev.filmroom.imprint.ImprintSettings?=null
-    private fun bindImprintPreview(s:EditorUiState){
-        val draft=imprintDraftPreview?.takeIf{imprintDialogSource==s.photo?.cacheKey && !s.compare}
+    private var imprintSample: PhotoView? = null
+    // The date sheet needs a fitted, edited frame even while the main viewer
+    // is zoomed or showing the original. Share the already rendered bitmaps.
+    private fun PhotoView.bindSampleFrame(s: EditorUiState) {
+        disableDetail()
+        bitmap = s.rendered ?: s.original
+        preImagingCompositionPreview = s.renderedParameters?.preImagingBorder == true
+        val border = s.presentation
+        if (border != null) {
+            bindComposition(border, s.compositionSource, border.composition, false, s.interactiveBorder) { _, _ -> }
+        } else {
+            bindCrop(s.cropPresentation, s.compositionSource, s.cropPresentation?.settings ?: s.parameters.crop, false) { _, _ -> }
+        }
+    }
+    private fun bindImprintPreview(s:EditorUiState, updateFrame: Boolean = true){
+        val draft=imprintDraftPreview?.takeIf{imprintDialogSource==s.photo?.cacheKey}
         val border=s.presentation
         val crop=s.cropPresentation
         val plan=if(draft!=null && s.photo!=null && (border!=null || crop!=null)) {
             dev.filmroom.imprint.ImprintPlan.create(draft,s.photo.photoMetadata,
                 border?.outputWidth ?: crop!!.outputWidth,border?.outputHeight ?: crop!!.outputHeight,border,s.parameters.isMonochromeFilm)
-        }else if(s.compare)null else s.imprintPlan
-        photo.bindImprint(plan,draftPreview=draft!=null)
+        }else s.imprintPlan
+        photo.bindImprint(if (s.compare) null else plan, draftPreview = draft != null && !s.compare)
+        imprintSample?.takeIf { imprintDialogSource == s.photo?.cacheKey }?.let { sample ->
+            if (updateFrame) sample.bindSampleFrame(s)
+            sample.bindImprint(plan, draftPreview = draft != null)
+        }
     }
     private var imprintDialog:AlertDialog?=null
     private var imprintDialogSource:String?=null
@@ -2052,11 +2122,23 @@ class MainActivity:ComponentActivity() {
         if(!current.editable)return
         finishCompositionForParameterEdit()
         imprintDialogSource=source.cacheKey
+        imprintSample = if (draft.getBoolean("imprint-date-only")) PhotoView(this).apply {
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnTouchListener { _, _ -> true }
+            bindSampleFrame(current)
+            doOnAttach {
+                doOnDetach {
+                    if (imprintSample === this) imprintSample = null
+                    close()
+                }
+            }
+        } else null
         val publishPreview=imprintPreviewSession.begin {settings->
             imprintDraftPreview=if(model.state.value.photo===source)settings else null
-            bindImprintPreview(model.state.value)
+            bindImprintPreview(model.state.value, updateFrame = false)
         }
-        imprintDialog=dev.filmroom.imprint.ImprintDialog.show(this,current.parameters,source.photoMetadata,draft,onPreview=publishPreview,previewSource=photo){settings->
+        imprintDialog=dev.filmroom.imprint.ImprintDialog.show(this,current.parameters,source.photoMetadata,draft,onPreview=publishPreview,previewSource=imprintSample){settings->
             val latest=model.state.value
             if (latest.editable && latest.photo === source) {
                 val next = if (draft.getBoolean("imprint-date-only"))

@@ -3,11 +3,16 @@ package dev.filmroom
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import dev.filmroom.effects.EffectKind
+import dev.filmroom.effects.HomeMotionPreview
+import dev.filmroom.effects.HomeMotionSnapshot
+import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +20,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.File
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],qualifiers="w360dp-h780dp-port-mdpi")
@@ -101,6 +108,95 @@ class HomeMotionActivityHostTest {
     @Test fun dragAndMultitouchCancelPendingHold(){withReady{a->
         touch(a,MotionEvent.ACTION_DOWN);touch(a,MotionEvent.ACTION_MOVE,300f);assertNull(field(a,"homeMotionHold"))
         touch(a,MotionEvent.ACTION_DOWN);touch(a,MotionEvent.ACTION_POINTER_DOWN);assertNull(field(a,"homeMotionHold"))
+    }}
+    /** Drive the installed touch listener and the activity's real state collector. */
+    private inner class Press(private val a:MainActivity) {
+        private val photo=field(a,"photo") as View
+        private val vm=MainActivity::class.java.getDeclaredMethod("getModel").apply{isAccessible=true}.invoke(a)
+        @Suppress("UNCHECKED_CAST")
+        private val flow=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(vm) as MutableStateFlow<EditorUiState>
+        private val main=shadowOf(Looper.getMainLooper())
+        private var downTime=0L
+        val ready=flow.value
+        val quick=ready.copy(previewRefining=true)
+        val pending=quick.copy(updating=true,rendered=null,renderedParameters=null)
+        val waiting get()=field(a,"homeMotionWaiting") as Boolean
+        val held get()=field(a,"homeMotionHeld") as Boolean
+        fun publish(state:EditorUiState){ flow.value=state;main.idle() }
+        fun advance(ms:Long)=main.idleFor(Duration.ofMillis(ms))
+        fun send(action:Int,x:Float=110f) {
+            val now=SystemClock.uptimeMillis()
+            if(action==MotionEvent.ACTION_DOWN)downTime=now
+            val event=if(action==MotionEvent.ACTION_POINTER_DOWN) {
+                val properties=Array(2){i->MotionEvent.PointerProperties().apply{id=i;toolType=MotionEvent.TOOL_TYPE_FINGER}}
+                val positions=Array(2){i->MotionEvent.PointerCoords().apply{this.x=x+60f*i;y=100f;pressure=1f;size=1f}}
+                MotionEvent.obtain(downTime,now,action or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,
+                    properties,positions,0,0,1f,1f,0,0,0,0)
+            } else MotionEvent.obtain(downTime,now,action,x,100f,0)
+            try{assertTrue(photo.dispatchTouchEvent(event))}finally{event.recycle()}
+        }
+    }
+
+    @Test fun holdStartsOnFirstQuickFrameAndRefinementDoesNotInterruptReplay(){withReady{a->
+        val p=Press(a)
+        p.publish(p.pending)
+        p.send(MotionEvent.ACTION_DOWN)
+        p.advance(349)
+        assertFalse(p.held || p.waiting)
+        p.advance(1)
+        assertTrue(p.waiting)
+        assertFalse(p.held)
+        // Retain a detached player so replay intent is observable without a device GL surface.
+        val player=HomeMotionPreview(a,EffectKind.LIGHT_TABLE,HomeMotionSnapshot.capture(p.ready,EffectKind.LIGHT_TABLE),false){}
+        val refined=Bitmap.createBitmap(320,240,Bitmap.Config.ARGB_8888)
+        try {
+            set(a,"homeMotion",player)
+            set(a,"homeMotionState",p.quick)
+            set(a,"homeMotionPhotoKey",p.ready.photo!!.cacheKey)
+            p.publish(p.quick)
+            assertFalse(p.waiting)
+            assertTrue(p.held && player.isPlaying)
+            p.send(MotionEvent.ACTION_UP)
+            assertFalse(p.held || player.isPlaying)
+            p.send(MotionEvent.ACTION_DOWN)
+            p.advance(350)
+            assertTrue(p.held && player.isPlaying)
+            p.publish(p.ready.copy(rendered=refined))
+            assertTrue("Detail must not restore the cover during playback",p.held && player.isPlaying)
+            assertSame(p.quick.rendered,(field(a,"homeMotionState") as EditorUiState).rendered)
+            set(a,"homeMotionRefreshPosted",true) // No GPU upload on the host after release.
+            p.send(MotionEvent.ACTION_UP)
+            assertFalse(p.held || p.waiting || player.isPlaying)
+        }finally{
+            set(a,"homeMotion",null)
+            player.close()
+            p.publish(p.ready)
+            refined.recycle()
+        }
+    }}
+
+    @Test fun cancelledWaitDoesNotReplayWhenTheFirstFrameArrives(){withReady{a->
+        val p=Press(a)
+        val other=PhotoSource(File(a.cacheDir,"other-frame"),"other.jpg","image/jpeg",160,120,1)
+        for(reason in listOf("release","cancel","drag","pinch","compare","replace")) {
+            p.publish(p.pending)
+            p.send(MotionEvent.ACTION_DOWN)
+            p.advance(350)
+            assertTrue(reason,p.waiting)
+            when(reason) {
+                "release" -> p.send(MotionEvent.ACTION_UP)
+                "cancel" -> p.send(MotionEvent.ACTION_CANCEL)
+                "drag" -> p.send(MotionEvent.ACTION_MOVE,210f)
+                "pinch" -> p.send(MotionEvent.ACTION_POINTER_DOWN)
+                "compare" -> p.publish(p.quick.copy(compare=true))
+                "replace" -> p.publish(p.pending.copy(photo=other))
+            }
+            assertFalse(reason,p.waiting || p.held)
+            p.publish(if(reason=="replace")p.quick.copy(photo=other) else p.quick)
+            p.advance(400)
+            assertFalse(reason,p.waiting || p.held || field(a,"homeMotionRequestedAutoplay") as Boolean)
+            if(reason!="release" && reason!="cancel")p.send(MotionEvent.ACTION_CANCEL)
+        }
     }}
     @Test fun liveOwnsZoomDemandButComparisonReturnsItToPhotoView(){withReady{a->
         val vm=MainActivity::class.java.getDeclaredMethod("getModel").apply{isAccessible=true}.invoke(a) as EditorViewModel

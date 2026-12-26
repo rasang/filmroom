@@ -461,6 +461,7 @@ class ImprintActivityHostTest {
             assertTrue(sample.isShown)
             assertSame("The preview stays pinned above scrollable controls", formScroll.parent, sample.parent)
             assertTrue(sample.bottom<=formScroll.top)
+            assertFalse("Both adjustment tracks should fit at 320 x 680", formScroll.canScrollVertically(1))
             for ((i,id) in ImprintSettings.CORNERS.withIndex()) {
                 dateRoot.findViewWithTag<View>("imprint-corner:$id").performClick()
                 assertEquals(i,ImprintDialog.capture(date).getInt("imprint-corner"))
@@ -837,6 +838,45 @@ class ImprintActivityHostTest {
                 b.raster.writeArgbRow(y,output)
                 assertArrayEquals(live,output)
             }
+        }
+    }
+
+    @Test fun dateSampleAlwaysFitsTheEditedImageAndPreservesOriginalComparison() {
+        Fixture(Robolectric.buildActivity(MainActivity::class.java).setup()).use { f ->
+            f.applyDate()
+            val main = photo(f.a)
+            (field(f.a, "compare") as View).performClick()
+            await("original comparison") { f.flow.value.compare && main.bitmap === f.flow.value.original }
+            main.pinch(2.0, main.width / 2.0, main.height / 2.0)
+            val zoom = main.transform()
+            assertTrue(zoom[0] > 1f)
+            val dialog = f.popup("border-date-preview")
+            val root = dialog.window!!.decorView
+            val sample = root.findViewWithTag<PhotoView>("imprint-live-sample")
+            assertSame(f.flow.value.rendered, sample.bitmap)
+            assertEquals(1f, sample.transform()[0], .001f)
+            assertFalse(checkNotNull(boundPlan(sample)).isEmpty)
+            fun render(): Bitmap {
+                sample.layout(0, 0, 360, 240)
+                return Bitmap.createBitmap(360, 240, Bitmap.Config.ARGB_8888).also { sample.draw(Canvas(it)) }
+            }
+            val enabled = render()
+            val toggle = root.findViewWithTag<Switch>("imprint-date-switch")
+            toggle.performClick()
+            assertTrue(checkNotNull(boundPlan(sample)).isEmpty)
+            val disabled = render()
+            assertFalse("The stamp must visibly change even in comparison mode", enabled.sameAs(disabled))
+            enabled.recycle()
+            disabled.recycle()
+            toggle.performClick()
+            assertFalse(checkNotNull(boundPlan(sample)).isEmpty)
+            assertNull(boundPlan(main))
+            click(dialog, AlertDialog.BUTTON_NEGATIVE)
+            assertTrue(f.flow.value.compare)
+            assertSame(f.flow.value.original, main.bitmap)
+            assertArrayEquals(zoom, main.transform(), .001f)
+            assertNull(sample.bitmap)
+            assertFalse(checkNotNull(f.flow.value.rendered).isRecycled)
         }
     }
 

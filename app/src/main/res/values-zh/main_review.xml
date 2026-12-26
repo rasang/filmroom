@@ -39,6 +39,5 @@
     <string name="review_more">查看说明</string>
     <string name="review_minutes_label">分钟</string>
     <string name="review_log_summary">仅分享脱敏日志，不含照片或位置。</string>
-    <string name="review_history_help">删除偏好</string>
     <string name="review_export_again">重新导出</string>
 </resources>

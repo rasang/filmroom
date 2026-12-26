@@ -192,16 +192,7 @@ class SettingsActivity : ComponentActivity() {
                 }
             };historySection.addView(row)
         }
-        val tip=label(HistoryText.SETTING_NOTE.text(this),13f,muted).apply{ visibility=View.GONE }
         content.addView(label(getString(R.string.review_confirm_each),13f,muted).apply { setPadding(0,dp(16),0,0) })
-        content.addView(label(getString(R.string.review_history_help),13f).apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_info,0,0,0)
-            compoundDrawablePadding=dp(8)
-            compoundDrawableTintList=ColorStateList.valueOf(muted)
-            minHeight=dp(48); gravity=Gravity.CENTER_VERTICAL
-            setOnClickListener{tip.visibility=if(tip.visibility==View.GONE) View.VISIBLE else View.GONE}
-        })
-        content.addView(tip)
         val backupSection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         backupUi.addTo(backupSection)
         val diagnosticSection=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
