@@ -114,7 +114,15 @@ class FilmFilterActivityHostTest {
     tagged("film-filter:brand").performClick()
     ShadowPopupMenu.getLatestPopupMenu().menu.performIdentifierAction(3,0) // Ilford has no movie stock.
     assertStable("empty")
-    assertTrue(all(selector).filterIsInstance<android.widget.TextView>().any{it.text.toString()==F.label("empty",lang)})
+    val empty=tagged("film-filter-empty-caption") as android.widget.TextView
+    assertTrue(empty.isShown)
+    assertEquals(when(lang) {
+     "en"->"No Ilford Cinema films"
+     "ja"->"Ilfordの映画用フィルムはありません"
+     "ko"->"Ilford 영화용 필름이 없습니다"
+     else->"伊尔福暂无电影卷"
+    },empty.text.toString())
+    assertEquals(p,flow.value.parameters)
     tagged("film-filter:ALL").performClick();layout()
     assertTrue((tagged("kodak_portra_400") as Button).isSelected)
     val output=System.getProperty("filmroom.filterReviewDir")
