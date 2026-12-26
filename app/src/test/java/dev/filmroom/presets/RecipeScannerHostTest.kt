@@ -41,7 +41,15 @@ class RecipeScannerHostTest {
             val a=host.get();denyCamera(a); val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             root.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));root.layout(0,0,360,780)
             val album=all(root).single{it.tag=="recipe-camera-album"} as Button
-            assertTrue(album.isEnabled);assertTrue(album.height>=48);assertTrue(album.left<180);assertTrue(album.top>390)
+            val close = all(root).single { it.tag == "recipe-camera-close" }
+            val message = all(root).single { it.tag == "recipe-camera-status" } as android.widget.TextView
+            assertEquals("相机不可用", message.text.toString())
+            assertFalse(all(root).single { it.tag == "recipe-camera-preview" }.isShown)
+            assertTrue(album.isEnabled);assertTrue(album.height>=48)
+            assertSame(close.parent,album.parent);assertTrue(album.width>close.width)
+            assertTrue(close.left<album.left)
+            val panel = message.parent as View
+            assertTrue(panel.top<390 && panel.bottom>390)
             assertFalse(album.contentDescription.isNullOrBlank())
             val image=Bitmap.createBitmap(360,780,Bitmap.Config.ARGB_8888);root.draw(Canvas(image))
             val output=File("build/ui-host-renders/recipe-camera-denied.png");output.parentFile!!.mkdirs();output.outputStream().use{image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()

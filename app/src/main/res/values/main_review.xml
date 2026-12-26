@@ -16,4 +16,25 @@
     <string name="review_restore_same">同名另存</string>
     <string name="review_restore_skip">重复跳过</string>
     <string name="review_restore_grant">不含照片文件。恢复后需要重新授权访问图片。</string>
+    <string name="review_pair_title">未找到配对视频</string>
+    <string name="review_pair_prompt">从原始文件夹选择这张实况照片对应的视频。</string>
+    <string name="review_pair_mismatch">无法读取或视频不匹配，请重新选择。</string>
+    <string name="review_pair_choose">选择视频</string>
+    <string name="review_missing_original">无法访问原图</string>
+    <string name="review_missing_output">无法访问导出照片</string>
+    <string name="review_missing_clean">无法读取无动效成片</string>
+    <string name="review_missing_clean_note">请从原图重新导出。实况封面无法用于其他动效。</string>
+    <string name="review_missing_wrong">选中的照片不匹配</string>
+    <string name="review_missing_bad">无法读取所选照片</string>
+    <string name="review_back_exports">返回导出列表</string>
+    <string name="review_pick_original">选择原图</string>
+    <string name="review_pick_output">选择导出照片</string>
+    <string name="review_cancel_video">取消导出</string>
+    <string name="review_cancel_wait">正在取消…</string>
+    <string name="review_video_exporting">正在导出视频</string>
+    <string name="review_live_exporting">正在导出 Live Photo</string>
+    <string name="review_play_video">查看视频</string>
+    <string name="review_play_live">查看实况</string>
+    <string name="review_finish">完成</string>
+    <string name="review_more">查看说明</string>
 </resources>

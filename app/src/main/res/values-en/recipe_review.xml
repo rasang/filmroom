@@ -1,0 +1,14 @@
+<resources>
+    <string name="recipe_camera_off">Camera unavailable</string>
+    <string name="recipe_more">More actions for %1$s</string>
+    <string name="recipe_direct">Direct scan</string>
+    <string name="recipe_original">Original ratio</string>
+    <string name="recipe_free">Free crop</string>
+    <string name="recipe_import_brief">Framing, borders and imprints are saved. Your current photo stays unchanged.</string>
+    <string name="recipe_save_brief">Saved on this device without photos.</string>
+    <string name="recipe_scope_info">What does a recipe include?</string>
+    <string name="recipe_read_failed">Could not load recipes</string>
+    <string name="recipe_read_help">Check your storage or update the app.</string>
+    <string name="recipe_delete">Delete recipe</string>
+    <string name="recipe_qr_invalid_short">No recipe QR code found</string>
+</resources>

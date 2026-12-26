@@ -1,0 +1,14 @@
+<resources>
+    <string name="recipe_camera_off">カメラを使用できません</string>
+    <string name="recipe_more">%1$s のその他の操作</string>
+    <string name="recipe_direct">直接スキャン</string>
+    <string name="recipe_original">元の比率</string>
+    <string name="recipe_free">自由に切り抜き</string>
+    <string name="recipe_import_brief">構図、フィルム枠、印字を保存します。現在の写真は変わりません。</string>
+    <string name="recipe_save_brief">端末にのみ保存します。写真は含まれません。</string>
+    <string name="recipe_scope_info">レシピに含まれる内容</string>
+    <string name="recipe_read_failed">レシピを読み込めませんでした</string>
+    <string name="recipe_read_help">空き容量を確認するか、アプリを更新してください。</string>
+    <string name="recipe_delete">レシピを削除</string>
+    <string name="recipe_qr_invalid_short">レシピのQRコードが見つかりません</string>
+</resources>

@@ -16,4 +16,25 @@
     <string name="review_restore_same">同名なら別名で保存</string>
     <string name="review_restore_skip">重複はスキップ</string>
     <string name="review_restore_grant">写真は含まれません。復元後に写真へのアクセスを再度許可してください。</string>
+    <string name="review_pair_title">ペアの動画が見つかりません</string>
+    <string name="review_pair_prompt">元のフォルダからこの写真に対応する動画を選んでください。</string>
+    <string name="review_pair_mismatch">動画を読み込めないか、一致しません。選び直してください。</string>
+    <string name="review_pair_choose">動画を選ぶ</string>
+    <string name="review_missing_original">元の写真を開けません</string>
+    <string name="review_missing_output">書き出した写真を開けません</string>
+    <string name="review_missing_clean">静止画が見つかりません</string>
+    <string name="review_missing_clean_note">元の写真からもう一度書き出してください。Live の表紙は他のエフェクトに使えません。</string>
+    <string name="review_missing_wrong">選んだ写真が一致しません</string>
+    <string name="review_missing_bad">この写真を読み込めません</string>
+    <string name="review_back_exports">書き出し一覧へ</string>
+    <string name="review_pick_original">元の写真を選ぶ</string>
+    <string name="review_pick_output">書き出した写真を選ぶ</string>
+    <string name="review_cancel_video">書き出しを中止</string>
+    <string name="review_cancel_wait">中止しています…</string>
+    <string name="review_video_exporting">動画を書き出し中</string>
+    <string name="review_live_exporting">Live Photo を書き出し中</string>
+    <string name="review_play_video">動画を見る</string>
+    <string name="review_play_live">Live Photo を見る</string>
+    <string name="review_finish">完了</string>
+    <string name="review_more">詳細を表示</string>
 </resources>

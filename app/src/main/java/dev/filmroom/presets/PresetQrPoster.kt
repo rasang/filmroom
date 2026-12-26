@@ -49,7 +49,7 @@ internal object PresetQrPoster {
             for(i in 0 until catalog.length()) { val row=catalog.getJSONObject(i);if(row.getString("id")==id)return row.getString("name") }
             throw PresetQrCodec.Failure(PresetQrCodec.Problem.INCOMPATIBLE)
         }
-        return render(context,qr,name,stock(parameters.filmStock,words.noFilm),stock(parameters.paperStock,words.noPaper),words)
+        return render(context,qr,name,stock(parameters.filmStock,words.noFilm),if (parameters.outputRoute == "direct") L10n.text(R.string.recipe_direct) else stock(parameters.paperStock,words.noPaper),words)
     }
     internal fun render(context:Context,qr:Bitmap,name:String,film:String,paper:String,words:Copy):Bitmap {
         require(!qr.isRecycled && qr.width==qr.height && qr.width<=1480)

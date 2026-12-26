@@ -51,9 +51,12 @@ class RecipeShareDialogHostTest {
                 await{dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled}
                 val share = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 assertEquals(dev.filmroom.ui.FilmroomPalette.onAccent, share.currentTextColor)
-                assertEquals(dev.filmroom.ui.FilmroomPalette.accent,
-                    ((share.background as android.graphics.drawable.InsetDrawable).drawable as android.graphics.drawable.GradientDrawable).color!!.defaultColor)
-                assertNotNull(share.compoundDrawablesRelative[0])
+                assertNotNull(dialog.window!!.decorView.findViewWithTag<View>("film-sheet"))
+                assertEquals(android.view.Gravity.BOTTOM, dialog.window!!.attributes.gravity and android.view.Gravity.VERTICAL_GRAVITY_MASK)
+                assertTrue(dialog.window!!.decorView.findViewWithTag<android.widget.TextView>("recipe-summary").text.contains("·"))
+                val cancel=dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+                assertEquals("取消",cancel.text.toString())
+                assertNull(share.compoundDrawablesRelative[0])
                 assertEquals("分享二维码", share.text.toString())
                 val status = all(dialog.window!!.decorView).filterIsInstance<android.widget.TextView>()
                     .single { it.tag == "recipe-share-status" }
@@ -61,6 +64,13 @@ class RecipeShareDialogHostTest {
                 shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
                 val qr=all(dialog.window!!.decorView).filterIsInstance<ImageView>().single{it.tag=="recipe-share-qr"}
                 assertTrue(qr.width>0 && qr.height>0);assertEquals(qr.width,qr.height)
+                assertTrue(kotlin.math.abs(share.width - cancel.width)<=1)
+                val frame = qr.parent as View
+                assertTrue(frame.width > qr.width)
+                val swatch = Bitmap.createBitmap(share.width,share.height,Bitmap.Config.ARGB_8888)
+                share.background.draw(Canvas(swatch))
+                assertEquals(dev.filmroom.ui.FilmroomPalette.accent,swatch.getPixel(share.width/2,share.height/2))
+                swatch.recycle()
                 val pixels=Bitmap.createBitmap(qr.width,qr.height,Bitmap.Config.ARGB_8888)
                 qr.draw(Canvas(pixels));write("recipe-modal-image-$index.png",pixels)
                 println("RECIPE_MODAL_IMAGE sample=$index width=${qr.width} height=${qr.height}")

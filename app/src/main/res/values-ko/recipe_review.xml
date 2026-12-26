@@ -1,0 +1,14 @@
+<resources>
+    <string name="recipe_camera_off">카메라를 사용할 수 없습니다</string>
+    <string name="recipe_more">%1$s 작업 더보기</string>
+    <string name="recipe_direct">직접 스캔</string>
+    <string name="recipe_original">원본 비율</string>
+    <string name="recipe_free">자유 자르기</string>
+    <string name="recipe_import_brief">구도와 필름 테두리, 인쇄 설정도 저장됩니다. 현재 사진은 바뀌지 않습니다.</string>
+    <string name="recipe_save_brief">기기에만 저장되며 사진은 포함되지 않습니다.</string>
+    <string name="recipe_scope_info">레시피에 포함되는 항목</string>
+    <string name="recipe_read_failed">레시피를 불러오지 못했습니다</string>
+    <string name="recipe_read_help">저장 공간을 확인하거나 앱을 업데이트하세요.</string>
+    <string name="recipe_delete">레시피 삭제</string>
+    <string name="recipe_qr_invalid_short">레시피 QR 코드를 찾지 못했습니다</string>
+</resources>

@@ -30,9 +30,9 @@ import kotlin.math.roundToInt
 
 /** The parent supplies a scrollable viewport for short screens and larger text. */
 internal class DuskEmptyState(activity: ComponentActivity, scene: Scene) : LinearLayout(activity) {
-    enum class Scene(val title: Int, val hint: Int) {
-        RECIPES(R.string.empty_recipes_title, R.string.empty_recipes_hint),
-        EXPORTS(R.string.empty_exports_title, R.string.empty_exports_hint),
+    enum class Scene(val title: Int) {
+        RECIPES(R.string.empty_recipes_title),
+        EXPORTS(R.string.empty_exports_title),
     }
 
     init {
@@ -55,14 +55,6 @@ internal class DuskEmptyState(activity: ComponentActivity, scene: Scene) : Linea
             includeFontPadding = false
             setTextColor(FilmroomPalette.ink)
             setPadding(0, dp(if (export) 18 else 15), 0, dp(7))
-        }, LayoutParams(-1, -2))
-        addView(TextView(activity).apply {
-            text = L10n.text(scene.hint)
-            gravity = Gravity.CENTER
-            textSize = 14f
-            includeFontPadding = false
-            setLineSpacing(dp(3).toFloat(), 1f)
-            setTextColor(FilmroomPalette.muted)
         }, LayoutParams(-1, -2))
     }
 }

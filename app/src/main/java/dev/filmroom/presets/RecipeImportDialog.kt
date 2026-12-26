@@ -7,6 +7,9 @@ import android.os.Bundle
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
+import android.widget.TextView
+import dev.filmroom.ui.presentSheet
+import dev.filmroom.ui.FilmroomPalette
 import androidx.activity.ComponentActivity
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
@@ -84,7 +87,7 @@ internal class RecipeImportDialog(
         }
         if (screen.draft == null) {
             if (screen.error != null) {
-                Toast.makeText(activity, problem(screen.error), Toast.LENGTH_LONG).show()
+                Toast.makeText(activity, problem(screen.error), Toast.LENGTH_SHORT).show()
                 model.home()
             }
             return
@@ -92,6 +95,7 @@ internal class RecipeImportDialog(
         if (screen.phase != "confirm" && screen.phase != "working") return
         if (dialog == null) {
             val name = EditText(activity).apply {
+                recipeField()
                 tag = "recipe-import-name"
                 hint = text(R.string.saved_preset_name)
                 setSingleLine(true)
@@ -102,12 +106,18 @@ internal class RecipeImportDialog(
                 doAfterTextChanged { model.nameDraft = it.toString() }
             }
             input = name
-            val padding = (24 * activity.resources.displayMetrics.density).toInt()
             val body = LinearLayout(activity).apply {
-                setPadding(padding, padding / 3, padding, padding / 3)
+                orientation = LinearLayout.VERTICAL
+                addView(RecipeLead(activity).apply { bind(null, screen.summary) }, LinearLayout.LayoutParams(-1, -2))
+                addView(TextView(activity).apply {
+                    text = text(R.string.recipe_import_brief)
+                    setTextColor(FilmroomPalette.muted); textSize = 13f
+                    setPadding(0, recipeDp(10), 0, recipeDp(12))
+                }, LinearLayout.LayoutParams(-1, -2))
                 addView(name, LinearLayout.LayoutParams(-1, -2))
+                setPadding(0, 0, 0, recipeDp(12))
             }
-            val target = AlertDialog.Builder(activity).setTitle(text(R.string.preset_qr_save_new)).setView(body)
+            val target = AlertDialog.Builder(activity)
                 .setNegativeButton(text(R.string.saved_preset_cancel), null)
                 .setPositiveButton(text(R.string.saved_preset_save), null).create()
             dialog = target
@@ -115,7 +125,7 @@ internal class RecipeImportDialog(
                 if (dialog === target) { dialog = null; input = null }
                 if (!preserving && model.state.value.phase != "working") model.home()
             }
-            showReadable(target)
+            target.presentSheet(text(R.string.preset_qr_save_new), body)
             target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (model.state.value.phase == "confirm") model.save(name.text.toString())
             }
@@ -140,8 +150,8 @@ internal class RecipeImportDialog(
         is PresetQrCodec.Failure -> when (error.problem) {
             PresetQrCodec.Problem.INCOMPATIBLE -> R.string.preset_qr_incompatible
             PresetQrCodec.Problem.TOO_LARGE -> R.string.preset_qr_too_large
-            else -> R.string.preset_qr_invalid
+            else -> R.string.recipe_qr_invalid_short
         }
-        else -> R.string.preset_qr_invalid
+        else -> R.string.recipe_qr_invalid_short
     })
 }

@@ -1,6 +1,9 @@
 package dev.filmroom
 
 import dev.filmroom.ui.haptic
+import dev.filmroom.ui.SheetChoices
+import dev.filmroom.ui.presentSheet
+import dev.filmroom.ui.sheetSurface
 import dev.filmroom.ui.filmroomSwitch
 
 import dev.filmroom.ui.FilmroomPalette
@@ -66,7 +69,7 @@ class SettingsActivity : ComponentActivity() {
         root.addView(header)
         val content=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setPadding(dp(16),dp(4),dp(16),dp(24));tag="settings-content"}
         fun section(title:Int,key:String):LinearLayout {
-            content.addView(label(getString(title),13f,muted).apply{
+            if(key!="language") content.addView(label(getString(title),13f,muted).apply{
                 tag="settings-heading:$key";setTypeface(null,Typeface.BOLD);setPadding(dp(4),0,dp(4),dp(8))
                 isAccessibilityHeading=true
             },LinearLayout.LayoutParams(-1,-2).apply{topMargin=if(content.childCount==0)dp(4) else dp(24)})
@@ -80,27 +83,53 @@ class SettingsActivity : ComponentActivity() {
             tag="settings-divider";setBackgroundColor(FilmroomPalette.divider);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
         },LinearLayout.LayoutParams(-1,dp(1).coerceAtLeast(1)).apply{topMargin=dp(10);bottomMargin=dp(10)})}
         val languageSection=section(R.string.settings_group_language,"language")
-        val languageRow=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(0,dp(6),0,dp(12));tag="language-setting"
-            addView(label(dev.filmroom.i18n.L10n.multilingualTitle,16f).apply{setTypeface(null,Typeface.BOLD)})
-            addView(label(dev.filmroom.i18n.L10n.multilingualDescription,12f,muted))
-            addView(label(dev.filmroom.i18n.L10n.nativeNames[dev.filmroom.i18n.L10n.supported.indexOf(renderedLanguage)],14f,accent))
-            isClickable=true;isFocusable=true;contentDescription=dev.filmroom.i18n.L10n.multilingualTitle
-            setOnClickListener { if(pending?.isShowing!=true) pending=dev.filmroom.i18n.LanguagePicker.show(this@SettingsActivity,false){pending=null;recreate()} }
+        fun settingRow(title:String,value:TextView,key:String):LinearLayout {
+            val stacked=resources.configuration.fontScale>1.35f || resources.configuration.screenWidthDp<340
+            return LinearLayout(this).apply {
+                tag=key; gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(54)
+                orientation=if(stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+                isClickable=true;isFocusable=true
+                val name=label(title,16f)
+                if(stacked) { addView(name);addView(value) }
+                else {
+                    addView(name,LinearLayout.LayoutParams(0,-2,1f))
+                    value.gravity=Gravity.END or Gravity.CENTER_VERTICAL
+                    value.maxWidth=dp((resources.configuration.screenWidthDp.coerceAtMost(640)-70)*46/100)
+                    addView(value,LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(10)})
+                }
+            }
         }
-        languageSection.addView(languageRow)
+        val current=dev.filmroom.i18n.L10n.nativeNames[dev.filmroom.i18n.L10n.supported.indexOf(renderedLanguage)]
+        languageSection.addView(settingRow(getString(R.string.review_language),label(current,15f,accent),"language-setting").apply {
+            contentDescription=dev.filmroom.i18n.L10n.multilingualTitle+" · "+current
+            setOnClickListener { if(pending?.isShowing!=true) pending=dev.filmroom.i18n.LanguagePicker.show(this@SettingsActivity,false){pending=null;recreate()} }
+        })
         val preferences=dev.filmroom.model.EditorPreferences(this)
         val photoSection=section(R.string.settings_group_photos,"photos")
         fun preferenceRow(title:String,description:String,checked:Boolean,onChange:(Boolean)->Unit){
-            val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.TOP;setPadding(0,dp(8),0,dp(8));tag="settings-preference-row"}
+            val row=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(54);tag="settings-preference-row"}
+            val reset=title==getString(R.string.text_2413c386102e)
             val labels=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL
-                addView(label(title,16f).apply{setTypeface(null,Typeface.BOLD);setPadding(0,0,dp(12),dp(6));tag="settings-preference-title"})
-                addView(label(description,13f,muted).apply{setPadding(0,0,dp(12),0);setLineSpacing(dp(3).toFloat(),1f);tag="settings-preference-description"})
+                addView(label(title,16f).apply{setPadding(0,dp(6),dp(4),dp(4));tag="settings-preference-title"})
+                if(reset) addView(label(getString(R.string.review_reframe),13f,muted).apply{
+                    setPadding(0,0,dp(4),dp(6));tag="settings-preference-description"
+                })
             }
             row.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
-            val toggle = filmroomSwitch(title, checked, onChange = onChange).apply {
-                tag = "settings-preference-switch"
-            }
-            labels.setOnClickListener{toggle.toggle()};row.addView(toggle,LinearLayout.LayoutParams(-2,dp(48)))
+            val toggle=filmroomSwitch(title,checked,onChange=onChange).apply { tag="settings-preference-switch" }
+            labels.setOnClickListener { toggle.toggle() }
+            if(reset) row.addView(ImageButton(this).apply{
+                tag="settings-reset-info"
+                contentDescription=title+" · "+getString(R.string.review_more)
+                setImageResource(R.drawable.ic_info); imageTintList=ColorStateList.valueOf(muted)
+                setBackgroundColor(Color.TRANSPARENT)
+                setOnClickListener {
+                    haptic()
+                    if(pending?.isShowing!=true) pending=AlertDialog.Builder(this@SettingsActivity)
+                        .setPositiveButton(android.R.string.ok,null).create().presentSheet(title,label(description,15f,muted))
+                }
+            }, LinearLayout.LayoutParams(dp(48),dp(48)))
+            row.addView(toggle,LinearLayout.LayoutParams(-2,dp(48)))
             photoSection.addView(row)
         }
         preferenceRow(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2413c386102e),dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_712623100497),preferences.resetOnImport){preferences.resetOnImport=it}
@@ -109,13 +138,7 @@ class SettingsActivity : ComponentActivity() {
         divider(photoSection)
         val rawPreferences=dev.filmroom.model.RawBatchPreferences(this)
         val rawValue=label(getString(rawPreferences.mode.titleRes),14f,accent).apply{tag="raw-batch-value"}
-        val rawRow=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;setPadding(0,dp(8),0,dp(8));minimumHeight=dp(48)
-            tag="raw-batch-setting";isClickable=true;isFocusable=true
-            addView(label(getString(R.string.raw_batch_title),16f).apply{setTypeface(null,Typeface.BOLD)})
-            addView(label(getString(R.string.raw_batch_description),13f,muted).apply{setLineSpacing(dp(3).toFloat(),1f)})
-            addView(rawValue)
-        }
+        val rawRow=settingRow(getString(R.string.raw_batch_title),rawValue,"raw-batch-setting")
         fun updateRawValue(){
             rawValue.text=getString(rawPreferences.mode.titleRes)
             rawRow.contentDescription=getString(R.string.raw_batch_title)+" · "+rawValue.text
@@ -125,13 +148,7 @@ class SettingsActivity : ComponentActivity() {
             if(pending?.isShowing!=true){
                 val modes=dev.filmroom.model.RawBatchMode.entries
                 var selected=modes.indexOf(rawPreferences.mode)
-                val choices=object:ArrayAdapter<String>(this,android.R.layout.select_dialog_singlechoice,modes.map{getString(it.titleRes)}){
-                    override fun getView(position:Int,recycled:View?,parent:android.view.ViewGroup):View =
-                        (super.getView(position,recycled,parent) as CheckedTextView).apply{
-                            setSingleLine(false);maxLines=Int.MAX_VALUE;ellipsize=null
-                            layoutParams=AbsListView.LayoutParams(-1,-2);minHeight=dp(48)
-                        }
-                }
+                val choices=SheetChoices(this,modes.map{getString(it.titleRes)})
                 val dialog=AlertDialog.Builder(this)
                     .setTitle(R.string.raw_batch_title)
                     .setSingleChoiceItems(choices,selected){_,which->selected=which}
@@ -139,7 +156,9 @@ class SettingsActivity : ComponentActivity() {
                     .setNegativeButton(R.string.text_2cd0f3be8738,null)
                     .create()
                 dialog.setOnDismissListener{if(pending===dialog)pending=null}
-                pending=dialog;dialog.show()
+                pending=dialog
+                dialog.listView.addFooterView(label(getString(R.string.raw_batch_description),13f,muted),null,false)
+                dialog.presentSheet(getString(R.string.raw_batch_title),dialog.listView)
             }
         }
         photoSection.addView(rawRow)
@@ -152,32 +171,46 @@ class SettingsActivity : ComponentActivity() {
             if(index>0)divider(historySection)
             val title=(if(action==ExportHistoryAction.SINGLE)HistoryText.SINGLE_SETTING else HistoryText.CLEAR_SETTING).text(this)
             val value=label(historyModeLabel(historyPreferences.get(action)),14f,accent).apply{tag="history-value:${action.key}"}
-            val row=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;tag="history-setting:${action.key}";minimumHeight=dp(48);isClickable=true;isFocusable=true;addView(label(title,16f));addView(value)}
+            val row=settingRow(title,value,"history-setting:${action.key}")
             fun updateValue(){value.text=historyModeLabel(historyPreferences.get(action));row.contentDescription=title+" · "+value.text};updateValue()
             row.setOnClickListener{
                 if(pending?.isShowing!=true){
                     val modes=ExportHistoryMode.entries;var selected=modes.indexOf(historyPreferences.get(action))
                     val dialog=AlertDialog.Builder(this).setTitle(title)
-                        .setSingleChoiceItems(modes.map{historyModeLabel(it)}.toTypedArray(),selected){_,which->selected=which}
+                        .setSingleChoiceItems(SheetChoices(this,modes.map{historyModeLabel(it)}),selected){_,which->selected=which}
                         .setNegativeButton(HistoryText.CANCEL.text(this),null)
                         .setPositiveButton(HistoryText.SAVE.text(this)){_,_->try{historyPreferences.set(action,modes[selected]);updateValue()}catch(_:Exception){Toast.makeText(this,HistoryText.SAVE_FAILED.text(this),Toast.LENGTH_LONG).show()}}
                         .create()
-                    dialog.setOnDismissListener{if(pending===dialog)pending=null};pending=dialog;dialog.show()
-                    dialog.window?.setBackgroundDrawableResource(dev.filmroom.R.drawable.filmroom_dialog_background)
+                    dialog.setOnDismissListener{if(pending===dialog)pending=null};pending=dialog
+                    dialog.listView.addFooterView(label(HistoryText.SETTING_NOTE.text(this),13f,muted),null,false)
+                    dialog.presentSheet(title,dialog.listView)
                 }
             };historySection.addView(row)
         }
-        historySection.addView(label(HistoryText.SETTING_NOTE.text(this),12f,muted))
+        historySection.addView(label(getString(R.string.review_confirm_each),12f,muted))
         backupUi.addTo(section(R.string.backup_title,"backup"))
         val diagnosticSection=section(R.string.settings_group_diagnostics,"diagnostics")
-        diagnosticSection.addView(label(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_84a61a56ecc6),16f).apply{setTypeface(null,Typeface.BOLD)})
-        radios=RadioGroup(this)
-        ids=values.map { minutes -> RadioButton(this).apply {
-            id=View.generateViewId();text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b46da08445e2, minutes);textSize=16f;minHeight=dp(48);setTextColor(ink)
-            buttonTintList=ColorStateList.valueOf(accent)
-        }.also(radios::addView).id }
-        custom=RadioButton(this).apply {id=View.generateViewId();text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_45809131f9a2);textSize=16f;minHeight=dp(48);setTextColor(ink);buttonTintList=ColorStateList.valueOf(accent)}
-        radios.addView(custom);diagnosticSection.addView(radios)
+        diagnosticSection.addView(label(getString(R.string.review_log_period),15f))
+        val segmented = resources.configuration.fontScale<=1.3f && resources.configuration.screenWidthDp>=320
+        radios=RadioGroup(this).apply{
+            orientation=if(segmented) RadioGroup.HORIZONTAL else RadioGroup.VERTICAL
+            background=sheetSurface(context,FilmroomPalette.inset,13)
+            setPadding(dp(3),dp(3),dp(3),dp(3))
+        }
+        fun option(name:String)=RadioButton(this).apply{
+            id=View.generateViewId(); text=name;textSize=13f; buttonDrawable=null
+            setPadding(dp(3),dp(6),dp(3),dp(6)); minHeight=dp(48); gravity=Gravity.CENTER
+            layoutParams=if(segmented) RadioGroup.LayoutParams(0,-2,1f) else RadioGroup.LayoutParams(-1,-2)
+            setTextColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked),intArrayOf()),intArrayOf(accent,muted)))
+            background=android.graphics.drawable.StateListDrawable().apply{
+                addState(intArrayOf(android.R.attr.state_checked),sheetSurface(context,0xff38332d.toInt(),10))
+                addState(intArrayOf(),android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            }
+            radios.addView(this)
+        }
+        ids=values.map { option(getString(R.string.review_minutes,it)).id }
+        custom=option(getString(R.string.review_custom))
+        diagnosticSection.addView(radios,LinearLayout.LayoutParams(-1,-2))
         field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_NUMBER;hint="1–1440";contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_75a879d2307c)
             setTextColor(ink);setHintTextColor(muted);minHeight=dp(48);isSaveEnabled=false
@@ -187,7 +220,7 @@ class SettingsActivity : ComponentActivity() {
         val selected=savedInstanceState?.getInt("selection") ?: values.indexOf(saved)
         field.setText(savedInstanceState?.getString("custom") ?: if(saved !in values)saved.toString() else "")
         radios.check(if(selected in ids.indices)ids[selected] else custom.id)
-        fun updateEnabled(){field.isEnabled=radios.checkedRadioButtonId==custom.id;field.alpha=if(field.isEnabled)1f else .45f}
+        fun updateEnabled(){field.isEnabled=radios.checkedRadioButtonId==custom.id;field.visibility=if(field.isEnabled)View.VISIBLE else View.GONE}
         radios.setOnCheckedChangeListener{_,_->updateEnabled()};updateEnabled()
         divider(diagnosticSection)
         diagnosticSection.addView(label(getString(R.string.settings_log_privacy_summary),13f,muted).apply{tag="settings-log-summary";setLineSpacing(dp(3).toFloat(),1f)})
@@ -206,8 +239,8 @@ class SettingsActivity : ComponentActivity() {
         notesToggle.setOnClickListener{logNotesExpanded=!logNotesExpanded;updateNotes()};updateNotes()
         diagnosticSection.addView(notesToggle,LinearLayout.LayoutParams(-1,-2));diagnosticSection.addView(notes)
         share=Button(this).apply {
-            text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d09e99fe27d8);isAllCaps=false;textSize=16f;minHeight=dp(48);setTextColor(FilmroomPalette.onAccent)
-            background=GradientDrawable().apply{setColor(accent);cornerRadius=dp(12).toFloat()}
+            text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d09e99fe27d8);isAllCaps=false;textSize=16f;minHeight=dp(48);setTextColor(ink)
+            background=sheetSurface(context,0xff343434.toInt())
             setOnClickListener {
                 val index=ids.indexOf(radios.checkedRadioButtonId)
                 val minutes=if(index>=0)values[index] else field.text.toString().toIntOrNull()

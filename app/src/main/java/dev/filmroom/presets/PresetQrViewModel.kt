@@ -16,7 +16,7 @@ import org.json.JSONObject
 
 internal class PresetQrViewModel(app: Application) : AndroidViewModel(app) {
     data class Screen(val phase: String = "home", val draft: PresetQrCodec.Draft? = null,
-        val bitmap: Bitmap? = null, val payload: String? = null, val error: Exception? = null)
+        val bitmap: Bitmap? = null, val payload: String? = null, val error: Exception? = null, val summary: RecipeSummary? = null)
     private val mutable = MutableStateFlow(Screen())
     val state = mutable.asStateFlow()
     var initialized = false
@@ -69,7 +69,7 @@ internal class PresetQrViewModel(app: Application) : AndroidViewModel(app) {
         validateStocks(draft.parameters)
         log.at(RecipeStep.CONFIRM)
         nameDraft = draft.name
-        return Screen("confirm", draft = draft, payload = text)
+        return Screen("confirm", draft = draft, payload = text, summary = RecipeSummary.read(getApplication(), draft.parameters))
     }
     fun save(name: String) {
         val draft = mutable.value.takeIf { it.phase == "confirm" }?.draft ?: return

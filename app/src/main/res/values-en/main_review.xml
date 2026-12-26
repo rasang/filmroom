@@ -16,4 +16,25 @@
     <string name="review_restore_same">Keep both if names match</string>
     <string name="review_restore_skip">Skip duplicates</string>
     <string name="review_restore_grant">Photos are not included. Grant access to them again after restoring.</string>
+    <string name="review_pair_title">Paired video not found</string>
+    <string name="review_pair_prompt">Select the matching video from the original folder.</string>
+    <string name="review_pair_mismatch">Unreadable or mismatched video. Choose again.</string>
+    <string name="review_pair_choose">Select video</string>
+    <string name="review_missing_original">Original photo unavailable</string>
+    <string name="review_missing_output">Exported photo unavailable</string>
+    <string name="review_missing_clean">Still image unavailable</string>
+    <string name="review_missing_clean_note">Export from the original again. The Live cover cannot be used for other effects.</string>
+    <string name="review_missing_wrong">Photo does not match</string>
+    <string name="review_missing_bad">Cannot read this photo</string>
+    <string name="review_back_exports">Back to exports</string>
+    <string name="review_pick_original">Select original</string>
+    <string name="review_pick_output">Select exported photo</string>
+    <string name="review_cancel_video">Cancel export</string>
+    <string name="review_cancel_wait">Cancelling…</string>
+    <string name="review_video_exporting">Exporting video</string>
+    <string name="review_live_exporting">Exporting Live Photo</string>
+    <string name="review_play_video">View video</string>
+    <string name="review_play_live">View Live Photo</string>
+    <string name="review_finish">Done</string>
+    <string name="review_more">More information</string>
 </resources>

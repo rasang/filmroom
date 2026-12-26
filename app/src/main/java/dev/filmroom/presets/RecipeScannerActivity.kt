@@ -12,6 +12,11 @@ import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.LinearLayout
+import android.view.ViewGroup
+import android.graphics.Typeface
+import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.ui.sheetSurface
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +37,9 @@ class RecipeScannerActivity : ComponentActivity() {
     private lateinit var camera: DecoratedBarcodeView
     private lateinit var status: TextView
     private lateinit var album: Button
+    private lateinit var close: Button
+    private lateinit var root: FrameLayout
+    private var fallback: View? = null
     private var pickerPending = false
     private var returned = false
     private var resumed = false
@@ -58,7 +66,7 @@ class RecipeScannerActivity : ComponentActivity() {
         scanLog?.at(RecipeStep.CAMERA)
         pickerPending = savedInstanceState?.getBoolean("pickerPending") ?: false
         permissionRequested = savedInstanceState?.getBoolean("permissionRequested") ?: false
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         camera = DecoratedBarcodeView(this).apply {
             tag = "recipe-camera-preview"
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -73,13 +81,11 @@ class RecipeScannerActivity : ComponentActivity() {
             setBackgroundColor(0x99000000.toInt())
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(64) })
-        val close = Button(this).apply {
+        close = Button(this).apply {
             text = text(R.string.saved_preset_cancel); tag = "recipe-camera-close"
             isAllCaps = false; minHeight = dp(48); setTextColor(Color.WHITE); background = buttonBackground()
             setOnClickListener { finish() }
         }
-        root.addView(close, FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP or Gravity.END).apply { rightMargin = dp(16); topMargin = dp(8) })
         album = Button(this).apply {
             text = text(R.string.preset_qr_album); contentDescription = text
             tag = "recipe-camera-album"; isAllCaps = false; minWidth = dp(112); minHeight = dp(48)
@@ -93,9 +99,7 @@ class RecipeScannerActivity : ComponentActivity() {
                 catch (error: Exception) { scanLog?.note(RecipeLog.reason(error)); pickerPending = false; isEnabled = true; resumeCamera() }
             }
         }
-        root.addView(album, FrameLayout.LayoutParams(-2, dp(56), Gravity.BOTTOM or Gravity.LEFT).apply {
-            leftMargin = dp(20); bottomMargin = dp(24)
-        })
+        if (hasPermission()) showCameraControls() else showCameraUnavailable()
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -122,10 +126,80 @@ class RecipeScannerActivity : ComponentActivity() {
         }
     }
     private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    private fun showCameraUnavailable() { status.text = text(R.string.preset_qr_camera_denied) }
+    private fun detachControls() {
+        listOf(status, close, album).forEach { (it.parent as? ViewGroup)?.removeView(it) }
+    }
+
+    private fun showCameraControls() {
+        if (status.parent === root) return
+        detachControls()
+        fallback?.let(root::removeView)
+        fallback = null
+        root.setBackgroundColor(Color.BLACK)
+        camera.visibility = View.VISIBLE
+        status.apply {
+            text = text(R.string.preset_qr_scan_prompt)
+            setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+            setPadding(dp(24), dp(16), dp(24), dp(16))
+            setBackgroundColor(0x99000000.toInt())
+        }
+        listOf(close, album).forEach {
+            it.background = buttonBackground()
+            it.setTextColor(Color.WHITE)
+            it.setPadding(dp(16), 0, dp(16), 0)
+        }
+        root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(64) })
+        root.addView(close, FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP or Gravity.END).apply {
+            marginEnd = dp(16); topMargin = dp(8)
+        })
+        root.addView(album, FrameLayout.LayoutParams(-2, dp(56), Gravity.BOTTOM or Gravity.START).apply {
+            marginStart = dp(20); bottomMargin = dp(24)
+        })
+    }
+
+    private fun showCameraUnavailable() {
+        if (fallback != null || isFinishing || isDestroyed) return
+        camera.visibility = View.GONE
+        root.setBackgroundColor(0xb3000000.toInt())
+        detachControls()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = sheetSurface(context, FilmroomPalette.surface, 23)
+            setPadding(dp(18), dp(25), dp(18), dp(18))
+        }
+        status.apply {
+            text = text(R.string.recipe_camera_off)
+            setTextColor(FilmroomPalette.ink)
+            textSize = if (resources.configuration.screenWidthDp <= 337) 18f else 20f
+            gravity = Gravity.START
+            setPadding(dp(5), 0, dp(5), dp(24))
+            background = null
+        }
+        panel.addView(status, LinearLayout.LayoutParams(-1, -2))
+        val actions = LinearLayout(this).apply { isBaselineAligned = false }
+        listOf(close, album).forEach { button ->
+            val primary = button === album
+            button.apply {
+                background = sheetSurface(context, if (primary) FilmroomPalette.accent else 0xff303030.toInt(), 12)
+                setTextColor(if (primary) FilmroomPalette.onAccent else FilmroomPalette.ink)
+                textSize = 15f
+                if (primary) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                minimumWidth = 0; minWidth = 0; minimumHeight = dp(48); minHeight = dp(48)
+                setSingleLine(false); maxLines = Int.MAX_VALUE; ellipsize = null
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+            }
+            actions.addView(button, LinearLayout.LayoutParams(0, -1, if (primary) 1.7f else 1f).apply {
+                if (primary) marginStart = dp(9)
+            })
+        }
+        panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
+        fallback = panel
+        val width = (resources.configuration.screenWidthDp * .875f).toInt().coerceIn(240, 440)
+        root.addView(panel, FrameLayout.LayoutParams(dp(width), -2, Gravity.CENTER))
+    }
     private fun resumeCamera() {
         if (!resumed || pickerPending || returned || isFinishing) return
-        if (hasPermission()) { status.text = text(R.string.preset_qr_scan_prompt); camera.resume() }
+        if (hasPermission()) { showCameraControls(); camera.resume() }
         else showCameraUnavailable()
     }
     private fun deliver(result: Intent) {

@@ -1,6 +1,16 @@
 package dev.filmroom.backup
 
 import android.app.AlertDialog
+import android.graphics.Color
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
+import android.text.style.ForegroundColorSpan
+import android.view.Gravity
+import android.view.View
+import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.ui.presentSheet
+import dev.filmroom.ui.sheetSurface
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -32,14 +42,32 @@ internal class BackupSettingsUi(private val activity: ComponentActivity) {
             super.createIntent(context,input).addCategory(android.content.Intent.CATEGORY_OPENABLE)
     }) { finishPicker(it, model::read) }
     fun addTo(parent: LinearLayout) {
-        val title = TextView(activity).apply { setText(R.string.backup_title); textSize=16f; setTextColor(dev.filmroom.ui.FilmroomPalette.ink) }
-        val note = TextView(activity).apply { setText(R.string.backup_description); textSize=13f; setTextColor(dev.filmroom.ui.FilmroomPalette.muted) }
-        parent.addView(title); parent.addView(note)
-        val export = Button(activity).apply { setText(R.string.backup_export); isAllCaps=false; tag="backup-export"
-            setOnClickListener { launchPicker { create.launch("Filmroom-backup-${java.time.LocalDate.now()}.zip") } } }
-        val import = Button(activity).apply { setText(R.string.backup_import); isAllCaps=false; tag="backup-import"
-            setOnClickListener { launchPicker { open.launch(arrayOf("application/zip","application/x-zip-compressed","application/json","application/octet-stream","text/plain")) } } }
-        buttons=listOf(export,import); buttons.forEach(parent::addView)
+        fun action(title:Int, hint:Int, icon:Int, id:String) = Button(activity).apply {
+            val name = activity.getString(title)
+            val caption = activity.getString(hint)
+            text = SpannableString("$name\n$caption").apply {
+                setSpan(RelativeSizeSpan(.82f),name.length+1,length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(ForegroundColorSpan(FilmroomPalette.muted),name.length+1,length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            isAllCaps=false; tag=id; textSize=16f; setTextColor(FilmroomPalette.ink)
+            gravity=Gravity.START or Gravity.CENTER_VERTICAL
+            setSingleLine(false); maxLines=Int.MAX_VALUE; ellipsize=null; minHeight=dp(68)
+            setPadding(0,dp(12),0,dp(12));setLineSpacing(dp(3).toFloat(),1f)
+            background=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x21FFFFFF),null,sheetSurface(activity,Color.WHITE,8))
+            setCompoundDrawablesRelativeWithIntrinsicBounds(icon,0,0,0)
+            compoundDrawablePadding=dp(12); compoundDrawableTintList=android.content.res.ColorStateList.valueOf(FilmroomPalette.muted)
+        }
+        val export=action(R.string.backup_export,R.string.review_backup_out,R.drawable.ic_export,"backup-export").apply {
+            setOnClickListener { launchPicker { create.launch("Filmroom-backup-${java.time.LocalDate.now()}.zip") } }
+        }
+        val import=action(R.string.backup_import,R.string.review_backup_in,R.drawable.ic_import,"backup-import").apply {
+            setOnClickListener { launchPicker { open.launch(arrayOf("application/zip","application/x-zip-compressed","application/json","application/octet-stream","text/plain")) } }
+        }
+        buttons=listOf(export,import)
+        parent.addView(export,LinearLayout.LayoutParams(-1,-2))
+        parent.addView(View(activity).apply{setBackgroundColor(FilmroomPalette.divider)},LinearLayout.LayoutParams(-1,1))
+        parent.addView(import,LinearLayout.LayoutParams(-1,-2))
+        parent.addView(note(R.string.review_backup_note))
         updateButtons()
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -49,11 +77,7 @@ internal class BackupSettingsUi(private val activity: ComponentActivity) {
                     when(state) {
                         is AppBackupViewModel.State.Idle -> Unit
                         is AppBackupViewModel.State.Busy -> show(AlertDialog.Builder(activity).setMessage(R.string.backup_working).setCancelable(false))
-                        is AppBackupViewModel.State.Preview -> show(AlertDialog.Builder(activity)
-                            .setTitle(R.string.backup_import)
-                            .setMessage(activity.getString(R.string.backup_confirm,state.document.settings.length(),state.document.recipes.size,state.document.history.length()))
-                            .setNegativeButton(android.R.string.cancel){_,_->model.dismiss()}
-                            .setPositiveButton(R.string.backup_restore){_,_->model.restore()}, dismiss=true)
+                        is AppBackupViewModel.State.Preview -> preview(state)
                         is AppBackupViewModel.State.Finished -> show(AlertDialog.Builder(activity)
                             .setTitle(R.string.backup_done)
                             .setMessage(if(state.importing) activity.getString(R.string.backup_restored,state.recipes,state.history) else activity.getString(R.string.backup_exported))
@@ -65,6 +89,43 @@ internal class BackupSettingsUi(private val activity: ComponentActivity) {
                 }
             }
         }
+    }
+    private fun dp(n:Int)=(n*activity.resources.displayMetrics.density+.5f).toInt()
+    private fun note(id:Int)=TextView(activity).apply{
+        setText(id);textSize=13f;setTextColor(FilmroomPalette.muted);setPadding(0,dp(10),0,dp(8))
+    }
+    private fun preview(state:AppBackupViewModel.State.Preview) {
+        val body=LinearLayout(activity).apply{orientation=LinearLayout.VERTICAL}
+        val group=LinearLayout(activity).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(14),dp(4),dp(14),dp(4))
+            background=sheetSurface(activity,FilmroomPalette.raised)
+        }
+        fun line(title:Int,count:Int,detail:Int,warning:Boolean=false) {
+            if(group.childCount>0)group.addView(View(activity).apply{setBackgroundColor(FilmroomPalette.divider)},LinearLayout.LayoutParams(-1,1))
+            val row=LinearLayout(activity).apply {gravity=Gravity.CENTER_VERTICAL; minimumHeight=dp(52)}
+            row.addView(TextView(activity).apply {
+                text=activity.getString(title,count);textSize=15f;setTextColor(FilmroomPalette.ink)
+                setPadding(0,dp(8),dp(8),dp(8))
+            },LinearLayout.LayoutParams(0,-2,1f))
+            row.addView(note(detail).apply{
+                maxWidth=dp((resources.configuration.screenWidthDp-72).coerceIn(200,500)*44/100)
+                gravity=Gravity.END
+                if(warning)setTextColor(FilmroomPalette.accent)
+            })
+            group.addView(row)
+        }
+        val data=state.document
+        line(R.string.review_restore_settings,data.settings.length(),R.string.review_restore_warn,true)
+        line(R.string.review_restore_recipes,data.recipes.size,R.string.review_restore_same)
+        line(R.string.review_restore_history,data.history.length(),R.string.review_restore_skip)
+        body.addView(group)
+        body.addView(note(R.string.review_restore_grant))
+        dialog=AlertDialog.Builder(activity).setTitle(R.string.backup_import)
+            .setNegativeButton(android.R.string.cancel){_,_->model.dismiss()}
+            .setPositiveButton(R.string.backup_restore){_,_->model.restore()}
+            .setOnCancelListener { model.dismiss() }.create()
+            .presentSheet(activity.getString(R.string.backup_import),body)
     }
     private fun updateButtons() {
         buttons.forEach { it.isEnabled = !pickerPending && model.state.value !is AppBackupViewModel.State.Busy }

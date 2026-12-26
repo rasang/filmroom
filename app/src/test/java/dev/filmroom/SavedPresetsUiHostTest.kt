@@ -14,7 +14,6 @@ import android.widget.ListView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.content.Intent
-import org.robolectric.shadows.ShadowPopupMenu
 import dev.filmroom.presets.PresetQrCodec
 import dev.filmroom.presets.PresetQrImage
 import dev.filmroom.presets.PresetQrActivity
@@ -102,19 +101,13 @@ class SavedPresetsUiHostTest {
     private fun action(dialog:AlertDialog,id:Int,index:Int=0) {
         val rows=list(dialog);await{rows.childCount>index}
         assertTrue(rows.onItemLongClickListener!!.onItemLongClick(rows,rows.getChildAt(index),index,index.toLong()))
-        val menu=ShadowPopupMenu.getLatestPopupMenu()
-        assertNotNull(menu)
-        val popup=shadowOf(RuntimeEnvironment.getApplication()).latestPopupWindow
-        if(popup!=null) {
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
-            val root=popup.contentView.rootView
-            if(root.width>0 && root.height>0) {
-                val output=File("build/ui-host-renders/recipe-long-press-menu.png");output.parentFile.mkdirs()
-                val image=Bitmap.createBitmap(root.width,root.height,Bitmap.Config.ARGB_8888)
-                root.draw(Canvas(image));output.outputStream().use{image.compress(Bitmap.CompressFormat.PNG,100,it)};image.recycle()
-            }
-        }
-        assertTrue(menu.menu.performIdentifierAction(id,0))
+        val menu=latest()
+        assertNotSame(dialog, menu)
+        assertTrue(menu.isShowing)
+        assertNotNull(menu.findViewById<Button>(R.id.recipe_action_share))
+        assertNotNull(menu.findViewById<Button>(R.id.recipe_action_delete))
+        render(menu, "recipe-long-press-menu")
+        assertTrue(menu.findViewById<Button>(id)!!.performClick())
     }
     private fun render(dialog:AlertDialog,name:String) {
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
@@ -234,9 +227,12 @@ class SavedPresetsUiHostTest {
                     val decor=dialog.window!!.decorView
                     assertTrue(decor.width>0 && decor.height>0)
                     if(mode=="recipeButton") {
+                        val close=all(decor).single{it.tag=="recipe-close"}
+                        val bounds=android.graphics.Rect()
+                        assertTrue(close.getGlobalVisibleRect(bounds));assertTrue(bounds.height()>=close.height)
                         val entries=list(dialog);val row=entries.getChildAt(0)
                         assertNotNull(row);assertTrue("A complete preset row must fit in the list",entries.height>=row.height)
-                        val label=row as android.widget.TextView;val visible=android.graphics.Rect()
+                        val label=row.findViewWithTag<TextView>("recipe-title");val visible=android.graphics.Rect()
                         assertTrue(label.getGlobalVisibleRect(visible))
                         assertTrue("Preset name row is clipped by an ancestor",visible.height()>=label.height)
                         assertTrue("Preset name text is clipped within its row",label.height-label.compoundPaddingTop-label.compoundPaddingBottom>=label.layout.height)
@@ -244,7 +240,7 @@ class SavedPresetsUiHostTest {
                         val field=input(dialog);val visible=android.graphics.Rect()
                         assertTrue(field.getGlobalVisibleRect(visible));assertTrue("Name input must be visible without scrolling",visible.height()>=field.height)
                     }
-                    for(which in if(mode=="recipeButton") listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE,AlertDialog.BUTTON_NEUTRAL) else listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE)) {
+                    for(which in if(mode=="recipeButton") listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEUTRAL) else listOf(AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE)) {
                         val action=dialog.getButton(which);val rect=android.graphics.Rect()
                         assertTrue(action.getGlobalVisibleRect(rect));assertTrue("Dialog action is clipped",rect.height()>=action.height)
                     }
@@ -263,7 +259,7 @@ class SavedPresetsUiHostTest {
                 val activity=host.get();setup(activity,EditorState());SavedPresetStore(activity).save(name,EditorState())
                 button(activity,"recipeButton").performClick();val dialog=latest();choose(dialog)
                 shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(64))
-                val entries=list(dialog);val row=entries.getChildAt(0) as android.widget.TextView
+                val entries=list(dialog);val row=entries.getChildAt(0).findViewWithTag<TextView>("recipe-title")
                 assertEquals(name,row.text.toString())
                 assertTrue("All name lines must fit within their row",row.height-row.compoundPaddingTop-row.compoundPaddingBottom>=row.layout.height)
                 entries.scrollListBy(10000);shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
@@ -323,6 +319,8 @@ class SavedPresetsUiHostTest {
                     .putExtra(dev.filmroom.presets.RecipeScannerActivity.EXTRA_CORRELATION, correlation))
             await{latest()!==recipes && latest().isShowing}
             val naming=latest();assertEquals("recipe-import-name",input(naming).tag)
+            assertTrue(naming.window!!.decorView.findViewWithTag<TextView>("recipe-summary").text.contains("·"))
+            render(naming,"recipe-import-zh")
             assertEquals("Scanned",input(naming).text.toString())
             assertTrue(SavedPresetStore(activity).list().isEmpty())
             input(naming).setText("Imported")
@@ -355,10 +353,22 @@ class SavedPresetsUiHostTest {
             val store=SavedPresetStore(activity);val item=store.save("暖调日光",parameters)
             button(activity,"recipeButton").performClick();val recipes=latest();choose(recipes)
             render(recipes,"recipes-list-zh")
-            val scan=all(recipes.window!!.decorView).filterIsInstance<ImageButton>().single()
+            val scan=all(recipes.window!!.decorView).filterIsInstance<ImageButton>().single{ it.tag == "recipe-qr-scan" }
             assertEquals("recipe-qr-scan",scan.tag);assertNull(scan.background);assertEquals(48,scan.width);assertEquals(48,scan.height)
             val rows=list(recipes);await{rows.childCount>0}
             val row=rows.getChildAt(0)
+            assertTrue(row.findViewWithTag<View>("recipe-selected").isShown)
+            assertFalse(all(recipes.window!!.decorView).any { it is android.widget.RadioButton || it is android.widget.CheckedTextView })
+            val more=row.findViewWithTag<ImageButton>("recipe-more")
+            assertTrue(more.width>=48 && more.height>=48)
+            assertTrue(more.performClick())
+            val actions=latest();assertNotSame(recipes,actions)
+            assertNotNull(actions.findViewById<Button>(R.id.recipe_action_share))
+            assertNotNull(actions.findViewById<Button>(R.id.recipe_action_delete))
+            actions.cancel()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
+            assertEquals(0,rows.checkedItemPosition)
+            assertEquals(parameters,flow.value.parameters)
             val node=row.createAccessibilityNodeInfo()
             assertTrue(node.actionList.any{it.id==R.id.recipe_action_share});assertTrue(node.actionList.any{it.id==R.id.recipe_action_delete})
             action(recipes,R.id.recipe_action_share)
@@ -375,7 +385,7 @@ class SavedPresetsUiHostTest {
             assertEquals(Intent.ACTION_CHOOSER,chooser!!.action)
             val send=chooser!!.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
             val uri=send.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)!!
-            assertEquals("image/png",send.type);assertEquals("dev.filmroom.presetqr",uri.authority)
+            assertEquals("image/png",send.type);assertEquals("${activity.packageName}.presetqr",uri.authority)
             assertTrue(send.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0);assertEquals(uri,send.clipData!!.getItemAt(0).uri)
             assertEquals(item.parameters(),PresetQrCodec.decode(PresetQrImage.read(activity,uri)).parameters)
             assertNull(shadowOf(activity).nextStartedActivity)

@@ -7,14 +7,15 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
+import dev.filmroom.ui.presentSheet
+import dev.filmroom.ui.sheetSurface
+import android.widget.FrameLayout
+import android.widget.ProgressBar
 import dev.filmroom.ui.FilmroomPalette
 import android.view.Gravity
 import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.core.content.FileProvider
@@ -65,36 +66,38 @@ internal class PresetQrShareDialog(
         val status = TextView(activity).apply {
             tag = "recipe-share-status"
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            text = text(R.string.preset_qr_working)
-            setPadding(0, dp(12), 0, 0)
+            setTextColor(FilmroomPalette.muted)
+            textSize = 13f
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        val lead = RecipeLead(activity).apply {
+            bind(item.name, null)
+            title.setTextIsSelectable(true)
+        }
+        val spinner = ProgressBar(activity).apply { contentDescription = text(R.string.preset_qr_working) }
+        val frame = FrameLayout(activity).apply {
+            tag = "recipe-share-frame"
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            addView(spinner, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            addView(qr, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         }
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(8), dp(24), dp(16))
-            addView(TextView(activity).apply {
-                text = item.name; textSize = 18f
-                setPadding(0, 0, 0, dp(16)); setTextIsSelectable(true)
-            }, LinearLayout.LayoutParams(-1, -2))
-            addView(qr, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            addView(lead, LinearLayout.LayoutParams(-1, -2))
+            addView(frame, LinearLayout.LayoutParams(-1, -2))
             addView(status, LinearLayout.LayoutParams(-1, -2))
+            setPadding(0, 0, 0, dp(12))
         }
-        body.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            bitmap?.let { image ->
-                val width = qrWidth(image.width, body.width - body.paddingLeft - body.paddingRight)
-                if (qr.maxWidth != width) qr.maxWidth = width
-            }
+        // Keep the quiet zone and align to whole pixels per module, even after a resize.
+        fun sizeQr(image: Bitmap) {
+            val available = frame.width.takeIf { it > 0 }?.minus(dp(18))
+                ?: (activity.resources.displayMetrics.widthPixels - dp(58))
+            val width = qrWidth(image.width, available)
+            if (qr.maxWidth != width) qr.maxWidth = width
         }
-        // Wrap short content; cap long content so actions remain outside the scroll area.
-        val scroll = object : ScrollView(activity) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cap = dp((activity.resources.configuration.screenHeightDp - 220).coerceIn(80, 520))
-                val allowed = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) cap
-                    else minOf(cap, MeasureSpec.getSize(heightMeasureSpec))
-                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(allowed, MeasureSpec.AT_MOST))
-            }
-        }.apply { addView(body) }
-        val target = AlertDialog.Builder(activity).setTitle(text(R.string.preset_qr_title)).setView(scroll)
-            .setNegativeButton(text(R.string.preset_qr_done), null)
+        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> bitmap?.let(::sizeQr) }
+        val target = AlertDialog.Builder(activity)
+            .setNegativeButton(text(R.string.saved_preset_cancel), null)
             .setPositiveButton(text(R.string.preset_qr_share_image), null).create()
         dialog = target
         target.setOnDismissListener {
@@ -107,55 +110,8 @@ internal class PresetQrShareDialog(
                 onDismiss()
             }
         }
-        showReadable(target)
-        target.getButton(AlertDialog.BUTTON_POSITIVE).apply {
-            isEnabled = false
-            minHeight = dp(48)
-            minimumHeight = dp(48)
-            textSize = 14f
-            includeFontPadding = false
-            isAllCaps = false
-            setTextColor(FilmroomPalette.onAccent)
-            backgroundTintList = null
-            background = InsetDrawable(GradientDrawable().apply {
-                setColor(FilmroomPalette.accent)
-                cornerRadius = dp(10).toFloat()
-            }, 0, dp(4), 0, dp(4))
-            // A background replacement resets View padding. Apply the content
-            // inset afterwards so the icon and label never touch the orange edge.
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            val shareIcon = activity.getDrawable(R.drawable.ic_share)!!.mutate().apply {
-                setTint(FilmroomPalette.onAccent)
-                setBounds(0, 0, dp(20), dp(20))
-            }
-            setCompoundDrawablesRelative(shareIcon, null, null, null)
-            compoundDrawablePadding = dp(6)
-        }
-        target.getButton(AlertDialog.BUTTON_NEGATIVE).apply {
-            minHeight = dp(48); minimumHeight = dp(48); textSize = 14f
-        }
-        // Keep the full 48dp touch target, but inset the colored surface and leave
-        // breathing room above the dialog edge on both stock and OEM alert themes.
-        val positive = target.getButton(AlertDialog.BUTTON_POSITIVE)
-        val negative = target.getButton(AlertDialog.BUTTON_NEGATIVE)
-        (positive.parent as? LinearLayout)?.let { bar ->
-            bar.setPadding(bar.paddingLeft, bar.paddingTop, bar.paddingRight, maxOf(bar.paddingBottom, dp(12)))
-            bar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                val available = bar.width - bar.paddingLeft - bar.paddingRight
-                val required = listOf(negative, positive).sumOf { button ->
-                    val margins = button.layoutParams as? android.view.ViewGroup.MarginLayoutParams
-                    kotlin.math.ceil(button.paint.measureText(button.text.toString())).toInt() +
-                        button.compoundPaddingLeft + button.compoundPaddingRight +
-                        (margins?.leftMargin ?: 0) + (margins?.rightMargin ?: 0)
-                }
-                if (available > 0 && required > available && bar.orientation != LinearLayout.VERTICAL) {
-                    bar.orientation = LinearLayout.VERTICAL
-                    listOf(negative, positive).forEach { button ->
-                        button.layoutParams = LinearLayout.LayoutParams(-1, -2)
-                    }
-                }
-            }
-        }
+        target.presentSheet(text(R.string.preset_qr_title), body)
+        target.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
         target.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val image = bitmap ?: return@setOnClickListener
             if (!active(target) || sharing) return@setOnClickListener
@@ -197,14 +153,18 @@ internal class PresetQrShareDialog(
             var owned: Bitmap? = null
             val log = RecipeLog(RecipeAction.QR_SHARE)
             try {
-                val image = withContext(Dispatchers.Default) {
+                val (image, summary) = withContext(Dispatchers.Default) {
                     log.at(RecipeStep.QR_ENCODE)
-                    val payload = PresetQrCodec.encode(item.name, item.parameters())
+                    val parameters = item.parameters()
+                    val payload = PresetQrCodec.encode(item.name, parameters)
+                    val description = RecipeSummary.read(activity, parameters)
                     log.at(RecipeStep.QR_RENDER)
-                    renderQr(activity, payload).also { owned = it }
+                    renderQr(activity, payload).also { owned = it } to description
                 }
                 if (!active(target)) { log.end(Outcome.CANCELLED, RecipeReason.INACTIVE); return@launch }
-                qr.maxWidth = qrWidth(image.width, activity.resources.displayMetrics.widthPixels - dp(96))
+                lead.bind(item.name, summary)
+                frame.background = sheetSurface(activity, 0xfffafafa.toInt(), 6)
+                sizeQr(image)
                 qr.setImageBitmap(image)
                 bitmap = image
                 owned = null // The displayed/shareable bitmap now owns this allocation.
@@ -220,7 +180,7 @@ internal class PresetQrShareDialog(
                 else -> R.string.preset_qr_share_failed
             }) }
             catch (error: OutOfMemoryError) { log.failed(error); throw error }
-            finally { owned?.recycle() }
+            finally { spinner.visibility = View.GONE; owned?.recycle() }
         }
     }
 
