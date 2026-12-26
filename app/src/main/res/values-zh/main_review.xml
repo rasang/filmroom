@@ -17,7 +17,7 @@
     <string name="review_restore_skip">重复跳过</string>
     <string name="review_restore_grant">不含照片文件。恢复后需要重新授权访问图片。</string>
     <string name="review_pair_title">未找到配对视频</string>
-    <string name="review_pair_prompt">从原始文件夹选择这张实况照片对应的视频。</string>
+    <string name="review_pair_prompt">请选择原 Live 视频。</string>
     <string name="review_pair_mismatch">无法读取或视频不匹配，请重新选择。</string>
     <string name="review_pair_choose">选择视频</string>
     <string name="review_missing_original">无法访问原图</string>
@@ -39,5 +39,6 @@
     <string name="review_more">查看说明</string>
     <string name="review_minutes_label">分钟</string>
     <string name="review_log_summary">仅分享脱敏日志，不含照片或位置。</string>
-    <string name="review_history_help">照片与删除偏好</string>
+    <string name="review_history_help">删除偏好</string>
+    <string name="review_export_again">重新导出</string>
 </resources>

@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.LinearLayout
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -237,7 +238,7 @@ internal class ArchivedPhotoAccessUi(
             lead.description.text=when {
                 name==null -> ArchivedPhotoAccessText.INVALID_SELECTION.text(activity)
                 date!=null -> java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
-                    java.text.DateFormat.SHORT,activity.resources.configuration.locales[0]).format(java.util.Date(date))
+                    java.text.DateFormat.SHORT,java.util.Locale.forLanguageTag(L10n.language(activity))).format(java.util.Date(date))
                 else -> ""
             }
             // The store requires a name even if no previous output name was backed up.

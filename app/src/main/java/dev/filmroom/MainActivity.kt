@@ -1039,7 +1039,7 @@ class MainActivity:ComponentActivity() {
             toast(getString(R.string.independent_border_legacy_retired_toast))
         }
         val message=s.messageDisplay?.takeUnless{it==s.photo?.developmentWarning||s.recoveryFailed||s.restoreRetryAvailable}
-        if((s.importFailure==null || s.messageUi!==s.importFailure)&&message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
+        if((s.importFailure==null || s.messageUi!=s.importFailure)&&message!=null&&(message!=lastToastMessage||s.messageAttempt!=lastToastAttempt))Toast.makeText(this,dev.filmroom.i18n.ToastText.forMessage(s.messageUi),Toast.LENGTH_LONG).show()
         lastToastMessage=message;lastToastAttempt=s.messageAttempt
         if(s.engineUnavailableDisplay==null)lastEngineNotice=null
     }
@@ -2251,7 +2251,7 @@ class MainActivity:ComponentActivity() {
                     val support=EffectLivePhotoExporter.preflight(this@MainActivity)
                     ensureActive()
                     if(support.unsupported){toast(getString(R.string.home_live_unsupported));return@launch}
-                    val quality=chooseEffectExportSize(live=true,notificationRow=exportBackgroundGuidance.optionsNotification()) {
+                    val quality=chooseEffectExportSize(live=true,notificationRow=exportBackgroundGuidance.optionsNotification(),preview=snapshot.rendered) {
                         DirectLiveExport.exportOptions(photo,snapshot.parameters,kind)
                     } ?: return@launch
                     val current=model.state.value

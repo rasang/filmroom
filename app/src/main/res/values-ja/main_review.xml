@@ -17,7 +17,7 @@
     <string name="review_restore_skip">重複はスキップ</string>
     <string name="review_restore_grant">写真は含まれません。復元後に写真へのアクセスを再度許可してください。</string>
     <string name="review_pair_title">ペアの動画が見つかりません</string>
-    <string name="review_pair_prompt">元のフォルダからこの写真に対応する動画を選んでください。</string>
+    <string name="review_pair_prompt">元のLive Photoの動画を選択してください。</string>
     <string name="review_pair_mismatch">動画を読み込めないか、一致しません。選び直してください。</string>
     <string name="review_pair_choose">動画を選ぶ</string>
     <string name="review_missing_original">元の写真を開けません</string>
@@ -39,5 +39,6 @@
     <string name="review_more">詳細を表示</string>
     <string name="review_minutes_label">分</string>
     <string name="review_log_summary">写真や位置情報を除いたログのみ共有します。</string>
-    <string name="review_history_help">写真と削除の設定</string>
+    <string name="review_history_help">削除の設定</string>
+    <string name="review_export_again">再度書き出す</string>
 </resources>

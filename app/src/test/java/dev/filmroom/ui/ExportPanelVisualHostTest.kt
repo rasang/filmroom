@@ -119,6 +119,15 @@ class ExportPanelVisualHostTest {
         val image=Bitmap.createBitmap(root.width,root.height,Bitmap.Config.ARGB_8888)
         root.draw(Canvas(image))
         File("build/ui-host-renders/export").apply { mkdirs() }.resolve("$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
+        // Match the visible button, not merely the theme's text color. Nested RippleDrawable
+        // states can otherwise render an enabled primary action with the disabled dark fill.
+        val primary=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        if (primary.isEnabled && !name.startsWith("remove")) {
+            val area=Rect(0,0,primary.width,primary.height)
+            root.offsetDescendantRectToMyCoords(primary,area)
+            val gold=(area.left until area.right).count { x -> image.getPixel(x,area.top+8)==FilmroomPalette.accent }
+            assertTrue("$name enabled primary must have gold fill ($gold of ${area.width()} pixels)",gold>area.width()/2)
+        }
         image.recycle()
     }
 

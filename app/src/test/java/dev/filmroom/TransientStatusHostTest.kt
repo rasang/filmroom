@@ -21,9 +21,10 @@ class TransientStatusHostTest {
     private fun all(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList())
     private fun layout(v:View){v.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(780,View.MeasureSpec.EXACTLY));v.layout(0,0,360,780)}
     @Test fun actualToastBoundaryUsesOnlyShortLocalizedTextAndPreservesOriginalState(){
-        Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
-            for(tag in dev.filmroom.i18n.L10n.supported){
-                dev.filmroom.i18n.L10n.choose(org.robolectric.RuntimeEnvironment.getApplication(),tag)
+        for(tag in dev.filmroom.i18n.L10n.supported){
+            resetAndroidViewModelFactoryForHostTest()
+            dev.filmroom.i18n.L10n.choose(org.robolectric.RuntimeEnvironment.getApplication(),tag)
+            Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
                 val raw="private-path " + "long diagnostic ".repeat(200)
                 for((key,expected) in listOf(
                     null to R.string.toast_failed,
@@ -42,9 +43,33 @@ class TransientStatusHostTest {
                     assertEquals(raw,state.message)
                     call(c.get(),"showStatus",state);assertEquals(1,ShadowToast.shownToastCount())
                 }
-                call(c.get(),"showStatus",EditorUiState(engineUnavailable=raw))
-                assertEquals(dev.filmroom.i18n.L10n.text(R.string.toast_engine),ShadowToast.getTextOfLatestToast())
+                ShadowToast.reset()
+                val engine=EditorUiState(engineUnavailable=raw)
+                repeat(2){call(c.get(),"showStatus",engine)}
+                val panels=all(c.get().window.decorView).filter{it.tag=="import-failure"}
+                val labels=all(panels.single()).filterIsInstance<android.widget.TextView>().map{it.text.toString()}
+                assertTrue(labels.contains(dev.filmroom.i18n.L10n.text(R.string.toast_engine)))
+                assertTrue(labels.contains(dev.filmroom.i18n.L10n.text(R.string.ed_diagnose)))
+                assertTrue(labels.none{it.contains("private-path")})
+                assertEquals(0,ShadowToast.shownToastCount())
             }
+        }
+    }
+    @Test fun restoredImportErrorSuppressesOnlyItsOwnMessage(){
+        Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
+            val failure=dev.filmroom.i18n.UiMessage.of(R.string.text_063189730acc)
+            val state=EditorUiState(importFailure=failure,messageUi=failure.copy(),message=failure.render())
+            ShadowToast.reset()
+            repeat(2){call(c.get(),"showStatus",state)}
+            assertEquals(0,ShadowToast.shownToastCount())
+            val panel=c.get().window.decorView.findViewWithTag<View>("import-failure")
+            assertNotNull(panel)
+            val queued=dev.filmroom.i18n.UiMessage("text_bb8990972dce")
+            val next=state.copy(messageUi=queued,message=queued.render())
+            repeat(2){call(c.get(),"showStatus",next)}
+            assertSame(panel,c.get().window.decorView.findViewWithTag<View>("import-failure"))
+            assertEquals(1,ShadowToast.shownToastCount())
+            assertEquals(dev.filmroom.i18n.L10n.text(R.string.toast_queued),ShadowToast.getTextOfLatestToast())
         }
     }
     @Test fun statusMessagesCannotMovePhotoOrControlsAndRepeatedBindsDoNotToast(){

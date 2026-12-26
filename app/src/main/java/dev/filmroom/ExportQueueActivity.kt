@@ -170,7 +170,7 @@ class ExportQueueActivity : ComponentActivity() {
             },isLinked={id,uri->archiveRelinkStore?.get(id)?.let{it.archivedHistory && it.mediaUri==uri.toString()}==true},
             destination={ id -> renderedJobs.firstOrNull { it.id==id }?.let { record ->
                 val date=java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM,
-                    resources.configuration.locales[0]).format(java.util.Date(record.exportMillis ?: record.createdAt))
+                    java.util.Locale.forLanguageTag(dev.filmroom.i18n.L10n.language(this))).format(java.util.Date(record.exportMillis ?: record.createdAt))
                 "$date · "+(stockNames[record.parameters.filmStock] ?: record.parameters.filmStock)
             } })
         historyFlow.restore(savedInstanceState)

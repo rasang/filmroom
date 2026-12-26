@@ -1,6 +1,7 @@
 package dev.filmroom.export
 
 import android.app.Application
+import android.app.Notification
 import android.content.Intent
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
@@ -30,6 +31,25 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 class ExportServiceLifecycleHostTest {
     private fun scope(service:ExportService)=ExportService::class.java.getDeclaredField("scope").apply{isAccessible=true}.get(service) as CoroutineScope
+    @Test fun progressUsesMeasuredValuesOnlyAndKeepsPauseAction() {
+        val controller=Robolectric.buildService(ExportService::class.java).create()
+        try {
+            val method=ExportService::class.java.getDeclaredMethod("notification",String::class.java,
+                String::class.java,Int::class.javaObjectType).apply { isAccessible=true }
+            fun notice(p: ExportDisplayProgress) = method.invoke(controller.get(),p.compactText,"job",p.displayPercent) as Notification
+            val known=notice(ExportDisplayProgress(2,47,100,measured=true))
+            assertEquals(100,known.extras.getInt(Notification.EXTRA_PROGRESS_MAX))
+            assertEquals(47,known.extras.getInt(Notification.EXTRA_PROGRESS))
+            assertFalse(known.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+            assertTrue(known.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("47%"))
+            val unknown=notice(ExportDisplayProgress(7))
+            assertTrue(unknown.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+            assertFalse(unknown.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("%"))
+            assertNotNull(unknown.contentIntent)
+            assertNotNull(unknown.actions.single().actionIntent)
+        } finally { controller.destroy() }
+    }
+
     @Test fun explicitStartAfterPauseBeforeDestroyGetsFreshLiveSession() {
         val controller=Robolectric.buildService(ExportService::class.java).create()
         val service=controller.get();val original=scope(service)

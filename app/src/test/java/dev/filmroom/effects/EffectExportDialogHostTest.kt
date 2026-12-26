@@ -40,6 +40,7 @@ class EffectExportDialogHostTest {
                 }
                 val dialog = ShadowAlertDialog.getLatestAlertDialog()
                 assertEquals(live, views(dialog.window!!.decorView).any { it === notification })
+                assertTrue(views(dialog.window!!.decorView).any { it.tag=="film-sheet" })
                 val export = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 assertFalse(export.isEnabled)
                 estimate.complete(listOf(
@@ -50,6 +51,8 @@ class EffectExportDialogHostTest {
                 val rows = views(dialog.window!!.decorView).filterIsInstance<RadioButton>().toList()
                 assertEquals(2, rows.size)
                 assertTrue(rows.first().isChecked)
+                assertTrue(rows.first().buttonDrawable==null)
+                assertTrue(rows.first().compoundDrawablesRelative[2]!=null)
                 assertTrue(rows.last().text.contains("1080 × 668"))
                 rows.last().performClick()
                 assertFalse(confirmed.isCompleted)

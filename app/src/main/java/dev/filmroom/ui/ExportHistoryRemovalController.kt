@@ -234,8 +234,8 @@ private fun removalSubject(activity: ComponentActivity, ui: ExportPanelViews, bo
     lead.title.text=record.outputName?.takeIf { it.isNotBlank() } ?: label
     lead.description.text=listOfNotNull(
         label.takeUnless { it==lead.title.text.toString() },
-        record.exportMillis?.let { java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
-            java.text.DateFormat.SHORT,activity.resources.configuration.locales[0]).format(java.util.Date(it)) }
+        record.exportMillis?.let { java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM,
+            java.util.Locale.forLanguageTag(L10n.language(activity))).format(java.util.Date(it)) }
     ).joinToString(" · ")
     if (lead.description.text.isEmpty()) lead.description.visibility=View.GONE
     body.addView(lead.root)

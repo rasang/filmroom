@@ -743,10 +743,7 @@ class PhotoEffectActivity : ComponentActivity() {
         val lane=LinearLayout(this).apply {
             tag="motion-recovery";orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
         }
-        lane.addView(ImageView(this).apply{
-            setImageResource(R.drawable.ic_gallery)
-            imageTintList=android.content.res.ColorStateList.valueOf(Palette.muted)
-        },LinearLayout.LayoutParams(dp(32),dp(32)))
+        lane.addView(MissingPhotoPrint(this),LinearLayout.LayoutParams(dp(200),dp(102)))
         lane.addView(TextView(this).apply{
             setText(reason);textSize=17f;gravity=Gravity.CENTER;setTextColor(Palette.ink)
             setPadding(dp(12),dp(14),dp(12),dp(12))
@@ -764,7 +761,7 @@ class PhotoEffectActivity : ComponentActivity() {
                 else->R.string.review_pick_output
             })
             textSize=15f;isAllCaps=false;minimumHeight=dp(48);setTextColor(Palette.onAccent)
-            background=sheetSurface(context,Palette.accent);setPadding(dp(20),dp(8),dp(20),dp(8))
+            backgroundTintList=null; background=sheetSurface(context,Palette.accent);setPadding(dp(20),dp(8),dp(20),dp(8))
             setOnClickListener{
                 haptic()
                 if(clean)finish()
@@ -830,7 +827,7 @@ class PhotoEffectActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val support = if (live) checkLiveExport(exportCorrelationId, parentCorrelationId) ?: return@launch else null
-                val quality = chooseEffectExportSize(live) {
+                val quality = chooseEffectExportSize(live,preview=result) {
                     EffectExportImages.exportOptions(this@PhotoEffectActivity, kind, original, edited, live, composition, record)
                 } ?: return@launch
                 if (isFinishing || isDestroyed || correlationId != parentCorrelationId || resultUri != edited || sourceUri != original) return@launch

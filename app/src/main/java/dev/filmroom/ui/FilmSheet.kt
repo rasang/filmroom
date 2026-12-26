@@ -40,7 +40,7 @@ private class SheetColumn(ctx: Context, private val fraction: Float, private val
 /** Keep the framework buttons and callbacks. Only the chrome and scrolling are shared. */
 internal fun AlertDialog.presentSheet(
     title: CharSequence?, content: View, maxHeight: Float = .93f,
-    headerAction: View? = null, fixedHeight: Boolean = false
+    headerAction: View? = null, fixedHeight: Boolean = false, intro: View? = null
 ): AlertDialog {
     val dialog = this
     val c = context
@@ -89,6 +89,7 @@ internal fun AlertDialog.presentSheet(
         bar.addView(end, LinearLayout.LayoutParams(if (end is LinearLayout) wrap else dp(48),dp(48)))
         root.addView(bar,LinearLayout.LayoutParams(full, wrap).apply { bottomMargin=dp(8);marginEnd=-dp(8) })
     }
+    if (intro != null) root.addView(intro, LinearLayout.LayoutParams(full,wrap))
     content.detachSheetView()
     val scrolls = content is ScrollView || content is AbsListView || content.tag == "no-sheet-scroll"
     val body = if (scrolls) content else ScrollView(c).apply {
@@ -100,7 +101,7 @@ internal fun AlertDialog.presentSheet(
     val positive = getButton(AlertDialog.BUTTON_POSITIVE)
     val actions = listOfNotNull(getButton(AlertDialog.BUTTON_NEUTRAL), getButton(AlertDialog.BUTTON_NEGATIVE), positive)
         .filter { it.visibility == View.VISIBLE }
-    fun style(b: Button, wide: Boolean) = b.apply {
+    fun style(b: Button) = b.apply {
         detachSheetView()
         val primary = this === positive
         val fill = if (primary) FilmroomPalette.accent else Color.rgb(52,52,52)
@@ -112,21 +113,22 @@ internal fun AlertDialog.presentSheet(
             intArrayOf(0x66ffffff, if(primary) FilmroomPalette.onAccent else FilmroomPalette.ink)))
         typeface = Typeface.create(if (primary) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
         backgroundTintList = null; stateListAnimator = null; elevation = 0f
-        val bg = android.graphics.drawable.StateListDrawable().apply {
-            addState(intArrayOf(-android.R.attr.state_enabled), sheetSurface(c,FilmroomPalette.raised))
-            addState(intArrayOf(), sheetSurface(c,if(wide) Color.TRANSPARENT else fill))
+        background = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_enabled), RippleDrawable(
+                ColorStateList.valueOf(0x22FFFFFF), sheetSurface(c, fill), sheetSurface(c, Color.WHITE)
+            ))
+            addState(intArrayOf(), sheetSurface(c, FilmroomPalette.raised))
         }
-        background = RippleDrawable(ColorStateList.valueOf(0x22FFFFFF),bg,sheetSurface(c,Color.WHITE))
         gravity = Gravity.CENTER
         setPadding(dp(8),dp(8),dp(8),dp(8))
     }
     if (actions.isNotEmpty()) {
         val footer = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
-        if (actions.size == 3) footer.addView(style(actions.first(), true), LinearLayout.LayoutParams(full,wrap))
+        if (actions.size == 3) footer.addView(style(actions.first()), LinearLayout.LayoutParams(full,wrap))
         val row = LinearLayout(c).apply { gravity = Gravity.CENTER_VERTICAL;isBaselineAligned=false }
         val final = actions.takeLast(2)
         for ((i, b) in final.withIndex()) {
-            row.addView(style(b,false),LinearLayout.LayoutParams(0,full,1f).apply { if (i>0) marginStart=dp(10) })
+            row.addView(style(b),LinearLayout.LayoutParams(0,full,1f).apply { if (i>0) marginStart=dp(10) })
         }
         footer.addView(row,LinearLayout.LayoutParams(full,wrap))
         root.addView(footer,LinearLayout.LayoutParams(full,wrap).apply { topMargin=dp(12) })

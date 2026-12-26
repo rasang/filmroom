@@ -75,8 +75,13 @@ class MotionExportPanelHostTest {
             button.performClick()
             assertFalse(button.isEnabled)
             assertEquals(1,cancel)
-            v.finish("已取消导出",false,false,{},{fail()})
-            assertEquals(1,all(v).filterIsInstance<Button>().size)
+            var restarted=0
+            v.finish("已取消导出",false,false,{},{restarted++})
+            val actions=all(v).filterIsInstance<Button>()
+            assertEquals(2,actions.size)
+            assertNotEquals(actions.first().text, actions.last().text)
+            actions.last().performClick()
+            assertEquals(1,restarted)
             val failed=MotionExportPanel(a,null,true){}
             failed.finish("导出失败",false,true,{},{retry++})
             render(failed,"failed",320,600)

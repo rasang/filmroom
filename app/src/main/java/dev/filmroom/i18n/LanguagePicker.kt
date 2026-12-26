@@ -4,6 +4,10 @@ import android.app.AlertDialog
 import android.content.Context
 import android.view.View
 import android.widget.TextView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.view.Gravity
+import dev.filmroom.R
 import dev.filmroom.ui.SheetChoices
 import dev.filmroom.ui.presentSheet
 import android.content.res.Resources
@@ -46,8 +50,24 @@ object LanguagePicker {
             divider=android.graphics.drawable.ColorDrawable(dev.filmroom.ui.FilmroomPalette.divider)
             dividerHeight=1
         }
-        // A short sheet keeps the editor in view. A first launch still requires explicit consent.
-        return dialog.presentSheet(titles[selected],list,maxHeight=.70f,
+        // Keep all four rows visible before allocating space for the print.
+        val config=context.resources.configuration
+        val available=(config.screenHeightDp*.70f-160-4*maxOf(54f,24*config.fontScale+20)).toInt()
+        val intro=if(required && available>=72) LinearLayout(context).apply {
+            orientation=LinearLayout.VERTICAL
+            val h=minOf(102,available-10)
+            val density=resources.displayMetrics.density
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.dusk_coast)
+                scaleType=ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                tag="language-print"
+            }, LinearLayout.LayoutParams((h*1.25f*density).toInt(),(h*density).toInt()).apply {
+                gravity=Gravity.CENTER_HORIZONTAL
+                bottomMargin=(10*density).toInt()
+            })
+        } else null
+        return dialog.presentSheet(titles[selected],list,maxHeight=.70f,intro=intro,
             headerAction=if (required) View(context).apply { visibility=View.GONE } else null)
     }
     private val confirmNames=listOf("继续","Continue","続ける","계속")

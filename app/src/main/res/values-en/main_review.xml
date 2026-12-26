@@ -17,7 +17,7 @@
     <string name="review_restore_skip">Skip duplicates</string>
     <string name="review_restore_grant">Photos are not included. Grant access to them again after restoring.</string>
     <string name="review_pair_title">Paired video not found</string>
-    <string name="review_pair_prompt">Select the matching video from the original folder.</string>
+    <string name="review_pair_prompt">Choose the original Live Photo video.</string>
     <string name="review_pair_mismatch">Unreadable or mismatched video. Choose again.</string>
     <string name="review_pair_choose">Select video</string>
     <string name="review_missing_original">Original photo unavailable</string>
@@ -39,5 +39,6 @@
     <string name="review_more">More information</string>
     <string name="review_minutes_label">min</string>
     <string name="review_log_summary">Redacted logs exclude photos and locations.</string>
-    <string name="review_history_help">Photos and deletion</string>
+    <string name="review_history_help">Deletion preferences</string>
+    <string name="review_export_again">Export again</string>
 </resources>

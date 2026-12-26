@@ -125,7 +125,7 @@ internal class MotionExportPanel(
         if(next==percent)return
         percent=next;progress.contentDescription="$percent%";progress.invalidate()
     }
-    fun finish(message:CharSequence,success:Boolean,allowRetry:Boolean,done:()->Unit,action:()->Unit){
+    fun finish(message:CharSequence,success:Boolean,failed:Boolean,done:()->Unit,action:()->Unit){
         if(completed)return
         completed=true;stopped=!success
         if(success)percent=100
@@ -133,8 +133,8 @@ internal class MotionExportPanel(
         progress.invalidate()
         buttons.removeAllViews()
         button(R.string.review_finish,false){done()}
-        if(success || allowRetry) button(when {
-            !success -> R.string.flow_retry
+        button(when {
+            !success -> if (failed) R.string.flow_retry else R.string.review_export_again
             live -> R.string.review_play_live
             else -> R.string.review_play_video
         },true){action()}
