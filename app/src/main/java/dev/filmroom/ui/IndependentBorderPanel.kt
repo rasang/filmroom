@@ -38,6 +38,7 @@ import dev.filmroom.border.IndependentBorderSelection.Template
 import dev.filmroom.border.IndependentBorderTemplate
 import dev.filmroom.border.IndependentFull135
 import dev.filmroom.border.IndependentMediumRailPlan
+import dev.filmroom.border.NegativeBorderMaterial
 import dev.filmroom.imprint.ImprintContent
 import dev.filmroom.imprint.ImprintText
 import dev.filmroom.imprint.ImprintDatePreviewButton
@@ -85,7 +86,7 @@ internal class IndependentBorderPanel(
     private var draft135=saved("135")
     private var draft120=saved("120")
     private var lastMedium=prefs.getBoolean("last_medium",false)
-    private val thumbCache=android.util.LruCache<Template,Bitmap>(14)
+    private val thumbCache=android.util.LruCache<Pair<Template, Int?>,Bitmap>(14)
     private val detailCache=android.util.LruCache<IndependentBorderTemplate,IndependentBorderArtwork.Detail>(2)
     private fun string(id:Int)=activity.getString(id)
     private fun dp(n:Int)=(n*activity.resources.displayMetrics.density+.5f).toInt()
@@ -769,18 +770,22 @@ internal class IndependentBorderPanel(
     }
 
     private fun ImageView.showThumbnail(selection: Template) {
-        // The cached artwork stays in colour so reusing a style after a film switch is safe.
-        colorFilter = if (state().parameters.isMonochromeFilm) android.graphics.ColorMatrixColorFilter(
+        val params = state().parameters
+        val baseColor = params.independentNegativeBase
+        colorFilter = if (baseColor == null && params.isMonochromeFilm) android.graphics.ColorMatrixColorFilter(
             android.graphics.ColorMatrix().apply { setSaturation(0f) }) else null
         // The square-pair design is identified by its upper rail. Other 135
         // styles show the lower rail and don't need to cache model variants.
         val style = selection.style
         val ink = if (style.isMedium || style == IndependentBorderTemplate.SOLID_SQUARES_135) {
-            val resolved = checkNotNull(state().parameters.selectIndependentBorder(selection).resolvedIndependentBorder)
+            val resolved = checkNotNull(params.selectIndependentBorder(selection).resolvedIndependentBorder)
             Template(style, frame = resolved.frame, modelMark = resolved.modelMark, shortMark = resolved.shortMark,
                 artworkVersion = resolved.artworkVersion)
         } else Template(style, frame = selection.frame)
-        setImageBitmap(thumbCache.get(ink) ?: loadDetail(ink)?.also { thumbCache.put(ink,it) })
+        val key = ink to baseColor
+        setImageBitmap(thumbCache.get(key) ?: loadDetail(ink, baseColor?.let {
+            NegativeBorderMaterial(style, it, params.isMonochromeFilm)
+        })?.also { thumbCache.put(key,it) })
         if (style.isMedium) return
         val strip = drawable ?: return
         val base = android.graphics.drawable.ColorDrawable(if (selection.whiteHoles) Color.WHITE else Color.BLACK)
@@ -811,7 +816,7 @@ internal class IndependentBorderPanel(
         },lp().apply { topMargin=dp(4) })
     }
 
-    private fun loadDetail(selection:Template):Bitmap?=runCatching {
+    private fun loadDetail(selection:Template, material: NegativeBorderMaterial?):Bitmap?=runCatching {
         val style = selection.style
         val detail = detailCache.get(style) ?: run {
             val bounds = if (style.isMedium)
@@ -820,10 +825,20 @@ internal class IndependentBorderPanel(
             IndependentBorderArtwork.Detail(style, activity.assets, bounds).also { detailCache.put(style, it) }
         }
         val strip = detail.render(selection)
-        if(style.isMedium)strip else try { fullThumbnail(style,strip,detail.bounds) } finally { strip.recycle() }
+        if (!style.isMedium) return@runCatching try {
+            fullThumbnail(style,strip,detail.bounds,material)
+        } finally { strip.recycle() }
+        // The small 120 crop is mutable and private. Leave the shared atlas untouched.
+        if (material != null) {
+            val pixels = IntArray(strip.width * strip.height)
+            strip.getPixels(pixels,0,strip.width,0,0,strip.width,strip.height)
+            for (i in pixels.indices) pixels[i] = material.argb(pixels[i])
+            strip.setPixels(pixels,0,strip.width,0,0,strip.width,strip.height)
+        }
+        strip
     }.getOrNull()
 
-    private fun fullThumbnail(style:IndependentBorderTemplate,source:Bitmap,bounds:Rect):Bitmap {
+    private fun fullThumbnail(style:IndependentBorderTemplate,source:Bitmap,bounds:Rect,material:NegativeBorderMaterial?):Bitmap {
         val sourcePixels=IntArray(source.width*source.height)
         source.getPixels(sourcePixels,0,source.width,0,0,source.width,source.height)
         val width=bounds.width()/2
@@ -831,11 +846,12 @@ internal class IndependentBorderPanel(
         val output=IntArray(width*height)
         for(y in 0 until height) for(x in 0 until width){
             val point=(bounds.left+2*x+1.0) to (bounds.top+2*y+1.0)
-            output[y*width+x]=IndependentFull135.sample(style,point,2.0){sx,sy->
+            val art=IndependentFull135.sample(style,point,2.0){sx,sy->
                 val ix=(sx-bounds.left).coerceIn(0,source.width-1)
                 val iy=(sy-bounds.top).coerceIn(0,source.height-1)
                 sourcePixels[iy*source.width+ix]
             }
+            output[y*width+x] = material?.argb(art) ?: art
         }
         return Bitmap.createBitmap(output,width,height,Bitmap.Config.ARGB_8888)
     }

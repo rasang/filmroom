@@ -23,6 +23,24 @@ class IndependentBorderQueueHostTest {
     private fun decode(raw:String)=ExportJobStore.Companion.javaClass.getDeclaredMethod("decode",String::class.java)
         .apply{isAccessible=true}.invoke(ExportJobStore.Companion,raw) as ExportJob
 
+    @Test fun negativeScanKeepsItsFrozenBaseAcrossStillAndLiveRetries() {
+        val template = IndependentBorderSelection.Template(IndependentBorderTemplate.BARCODE_135, modelMark = "TEST")
+        val state = EditorState(outputRoute = "direct").selectIndependentBorder(template)
+        val scan = ExportGeometry.freeze(state, 720, 480, 720, 480).border!!
+        assertNotNull(scan.independentNegativeBase)
+        for (effect in listOf(null, "LIGHT_TABLE", "OPTICAL_LEAK")) {
+            val job = ExportJob(ExportJobStore.newId(), 1, state, 720, 480, ExportFormat.JPEG, 95,
+                border = scan, liveEffect = effect)
+            assertEquals(scan, decode(encode(job)).border)
+            assertTrue(runCatching { job.copy(parameters = state.selectOutputRoute("print")) }.isFailure)
+            // A previous profile's swatch and a pre-fix positive job both remain reproducible.
+            for (base in listOf(0xcb8855, null)) {
+                val old = scan.copy(independentNegativeBase = base)
+                assertEquals(old, decode(encode(job.copy(border = old))).border)
+            }
+        }
+    }
+
     @Test fun independentStillAndLiveQueueKeepFrozenMarksAnd120Date() {
         for(effect in listOf(null,"LIGHT_TABLE")){
             val frame=IndependentBorderSelection.Template(IndependentBorderTemplate.SINGLE_RAIL_120,frame=27,modelMark="TEST 400")

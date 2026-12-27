@@ -30,7 +30,8 @@ internal object IndependentBorderArtwork {
 
     fun verify(s:BorderSnapshot) {
         val selected=checkNotNull(s.independentSelection)
-        check(s==BorderSnapshot.independent(selected,s.sourceWidth,s.sourceHeight,s.canonicalWidth,s.canonicalHeight,s.composition,s.independentMonochrome))
+        check(s==BorderSnapshot.independent(selected,s.sourceWidth,s.sourceHeight,s.canonicalWidth,s.canonicalHeight,
+            s.composition,s.independentMonochrome,s.independentNegativeBase))
     }
 
     fun load(s:BorderSnapshot, assets: AssetManager, checkActive:()->Unit): BorderRaster {
@@ -458,7 +459,10 @@ internal object IndependentBorderArtwork {
         override fun holeCoverage(snapshot:BorderSnapshot,x:Double,y:Double):Double =
             if(checkNotNull(snapshot.independentSelection).style.isMedium || inside(snapshot,x,y))0.0 else 1-(p(snapshot,x,y) ushr 24)/255.0
         override fun sample(snapshot:BorderSnapshot,x:Double,y:Double,rgb:FloatArray) {
-            val v=p(snapshot,x,y)
+            // Convert the finished artwork, including output-resolution 120 ink,
+            // before applying the user's matte to the perforations.
+            val art=p(snapshot,x,y)
+            val v=snapshot.negativeMaterial?.argb(art) ?: art
             val a=(v ushr 24)/255f
             val matte=if(checkNotNull(snapshot.independentSelection).whiteHoles)1f else 0f
             val inPhoto=inside(snapshot,x,y)

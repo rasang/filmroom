@@ -5,6 +5,7 @@ import dev.filmroom.border.IndependentBorderSelection
 import dev.filmroom.border.IndependentBorderNativeMarks
 import dev.filmroom.border.Format135
 import dev.filmroom.border.MediumFormat
+import dev.filmroom.border.negativeFilmBase
 
 /** Only supported middle-level controls cross the native boundary. */
 data class EditorState(
@@ -201,6 +202,10 @@ data class EditorState(
             composition=composition.copy(targetAspect=dev.filmroom.border.BorderCatalog.frameAspect(frameStock,portrait,format)))
     }
     val activeIndependentBorder get()=independentBorder as? IndependentBorderSelection.Template
+    // With paper omitted the engine reads the negative back as a positive, even
+    // when the saved route is still direct. Reversals have no negative base.
+    internal val independentNegativeBase: Int?
+        get() = if (hasPaper && outputRoute == "direct") negativeFilmBase(filmStock) else null
     /** Resolve auto markings for the current stock. Persist manual intent separately from rendered text. */
     internal val resolvedIndependentBorder: IndependentBorderSelection.Template?
         get() = activeIndependentBorder?.let { raw ->
@@ -215,10 +220,11 @@ data class EditorState(
     internal fun independentSnapshot(width:Int, height:Int, canonicalWidth:Int, canonicalHeight:Int) =
         resolvedIndependentBorder?.let {
             dev.filmroom.border.BorderSnapshot.independent(it, width, height, canonicalWidth, canonicalHeight,
-                crop.transform, isMonochromeFilm)
+                crop.transform, isMonochromeFilm, independentNegativeBase)
         }
     internal fun matchesIndependentSnapshot(snapshot:dev.filmroom.border.BorderSnapshot?) =
         snapshot?.independentSelection != null && snapshot.independentMonochrome == isMonochromeFilm &&
+            snapshot.independentNegativeBase == independentNegativeBase &&
             snapshot.independentSelection == resolvedIndependentBorder
 
     fun presentationTransform(w:Int,h:Int):CompositionTransform {

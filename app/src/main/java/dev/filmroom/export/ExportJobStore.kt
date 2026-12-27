@@ -85,8 +85,13 @@ data class ExportJob(
             val frozen = requireNotNull(border?.independentSelection)
             require(independent.allowsFrozenInk(frozen))
             require(!border.independentMonochrome || parameters.isMonochromeFilm)
+            if (border.independentNegativeBase != null) {
+                // Keep the captured RGB even if a stock's profile is revised later.
+                require(parameters.independentNegativeBase != null &&
+                    border.independentMonochrome == parameters.isMonochromeFilm)
+            }
             require(border==BorderSnapshot.independent(frozen,width,height,sourceWidth,sourceHeight,
-                parameters.crop.transform, border.independentMonochrome)) { "Queued independent border differs from frozen parameters" }
+                parameters.crop.transform, border.independentMonochrome, border.independentNegativeBase)) { "Queued independent border differs from frozen parameters" }
         } else {
         require(border?.independentSelection==null)
         val frozen2302=border?.let{dev.filmroom.border.BorderCatalog.isFrozen2302Frame(it,parameters.filmStock,parameters.paperStock,parameters.outputRoute)}==true

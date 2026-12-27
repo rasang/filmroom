@@ -55,7 +55,7 @@ internal object ScanPreviewStore {
                 // Keep the job's frozen version and resolved text at thumbnail size.
                 val target = frozen.independentSelection?.let {
                     BorderSnapshot.independent(it, original.width, original.height, frozen.canonicalWidth,
-                        frozen.canonicalHeight, frozen.composition, frozen.independentMonochrome)
+                        frozen.canonicalHeight, frozen.composition, frozen.independentMonochrome, frozen.independentNegativeBase)
                 }
                 val raster=provider.resolve(target ?: frozen,checkActive)
                 if(job.parameters.preImagingBorder){

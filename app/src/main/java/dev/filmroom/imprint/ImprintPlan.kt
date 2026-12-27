@@ -89,6 +89,12 @@ class ImprintPlan private constructor(
             val content=ImprintContent.from(metadata,settings);val stamps=mutableListOf<Stamp>();var omitted=0
             val tone=if(!monochromeFilm && border?.appearance?.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)
                 ImprintTone.DARK else ImprintTone.forFilm(monochromeFilm)
+            // A date placed on the photograph retains its chosen appearance.
+            val edgeTone = when {
+                border?.independentNegativeBase == null -> tone
+                monochromeFilm -> ImprintTone.DARK_MONOCHROME
+                else -> ImprintTone.DARK
+            }
             val legacyMedium=border?.takeIf{it.geometryVersion==5}?.let{MediumImprintMarks.layout(it)}
             val medium=legacyMedium ?: border?.let{independentLowerRail(it)}
             val frame120=border?.mediumLayout
@@ -187,7 +193,7 @@ class ImprintPlan private constructor(
                     val offset = if (count % 2 == 1 || slot < half) slot - half else slot - half + 1
                     val atlasCenter=((templateGap ?: reviewed135?.centralGapMm ?: 19.0)+offset*(reviewed135?.pitchMm ?: 4.75))*unit
                     val center=if(compact135) atlasCenter*IndependentCompact135.ALONG_SCALE else atlasCenter
-                    val r=ImprintRaster.create(field.text,"pentax_mzs",fh,CAPTURE_DATA_GLOW,tone,
+                    val r=ImprintRaster.create(field.text,"pentax_mzs",fh,CAPTURE_DATA_GLOW,edgeTone,
                         maxVerticalPadding = padY, maxHorizontalPadding = padX)
                     val base=if(border.independentSelection?.style==IndependentBorderTemplate.COLOR_LINES_135)30.4 else if(border.stock in setOf("fujifilm_c200","fujifilm_xtra_400","fujifilm_pro_400h"))30.48 else 31.28
                     val x=center-r.coreWidth/ppm/2
@@ -257,7 +263,7 @@ class ImprintPlan private constructor(
                         var x=if(legacyMedium!=null)(nativeWidth-total/ppm)/2 else (medium.clearStartMm+medium.clearEndMm-total/ppm)/2
                         pieces.forEachIndexed { i,piece ->
                             // Create one raster at a time, so rotation cannot retain a second full set.
-                            val r=ImprintRaster.create(piece.text,piece.style,fh,if(piece.date)settings.glow else CAPTURE_DATA_GLOW,tone,maxPadY)
+                            val r=ImprintRaster.create(piece.text,piece.style,fh,if(piece.date)settings.glow else CAPTURE_DATA_GLOW,edgeTone,maxPadY)
                             val y=(nativeHeight-.92-r.coreHeight/ppm).coerceIn(58.5+r.coreTop/ppm,61.0-(r.height-r.coreTop)/ppm)
                             if(!add(r,x,y,lowerRailRows=railRows))omitted++
                             x+=r.coreWidth/ppm+(gaps.getOrNull(i) ?: 0.0)

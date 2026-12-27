@@ -21,8 +21,14 @@ data class BorderSnapshot(
     // Only snapshots carry the stock's rendering choice. A saved template can be
     // reused with a different film, and historical queues retain their colour.
     val independentMonochrome: Boolean = false,
+    // Frozen sRGB film base. Missing on positives and on all pre-fix jobs.
+    val independentNegativeBase: Int? = null,
 ) {
     internal val monochrome = independentMonochrome || stock in dev.filmroom.model.FilmProfileCapabilities.monochromeFilms || stock == "kodak_2302"
+    internal val negativeMaterial = independentNegativeBase?.let {
+        require(it in 0..0xffffff)
+        NegativeBorderMaterial(checkNotNull(independentSelection).style, it, independentMonochrome)
+    }
     internal val independentLayout = independentSelection?.let { IndependentBorderLayout.freeze(it, sourceWidth, sourceHeight) }
     internal val mediumLayout=independentSelection?.let{it.mediumFormat?.geometry(it.portrait)} ?: mediumFormat?.geometry(mediumPortrait)
     internal val layout get()=if(geometryVersion==4)BwFrameGeometry.forFrozenAsset(stock,assetVersion) else null
@@ -87,6 +93,7 @@ data class BorderSnapshot(
         appearance?.let { put("appearance",it.json()) }
         independentSelection?.let { put("independentBorder",it.json()) }
         if (independentMonochrome) put("independentMonochrome", true)
+        independentNegativeBase?.let { put("independentNegativeBase", it) }
         put("photoWidth",photoWidth);put("photoHeight",photoHeight);put("rail",rail);put("end",end)
         if(geometryVersion==5){put("mediumFormat",mediumFormat!!.name);put("mediumPortrait",mediumPortrait);put("stripCenterMm",stripCenterMm)}
         put("frame",if(geometryVersion==5)"synthetic-120-reference-v1" else if(geometryVersion==4)"reviewed-reference" else if(geometryVersion==6)"independent-artwork-v1" else "25/25A");put("featherTotalAt3072",featherTotalAt3072)
@@ -110,7 +117,8 @@ data class BorderSnapshot(
                 if(version==5)j.getBoolean("mediumPortrait")else false,
                 if(version==5)j.getDouble("stripCenterMm")else null,
                 if(j.has("independentBorder"))IndependentBorderSelection.fromJson(j.getJSONObject("independentBorder")) as? IndependentBorderSelection.Template ?: error("Expected frozen independent template") else null,
-                if(j.has("independentMonochrome")) j.get("independentMonochrome") as Boolean else false)
+                if(j.has("independentMonochrome")) j.get("independentMonochrome") as Boolean else false,
+                if(j.has("independentNegativeBase")) j.get("independentNegativeBase") as Int else null)
         }
         internal const val INDEPENDENT_STOCK = "independent_border"
         internal fun independentAssetVersion(s: IndependentBorderSelection.Template) =
@@ -121,12 +129,14 @@ data class BorderSnapshot(
             s.mediumFormat?.geometry(s.portrait)?.aspect ?: s.format135.aspect(s.portrait)
 
         internal fun independent(s: IndependentBorderSelection.Template, sourceWidth:Int, sourceHeight:Int,
-            canonicalWidth:Int, canonicalHeight:Int, composition:CompositionTransform, monochrome:Boolean=false): BorderSnapshot {
+            canonicalWidth:Int, canonicalHeight:Int, composition:CompositionTransform, monochrome:Boolean=false,
+            negativeBase:Int?=null): BorderSnapshot {
             val layout=IndependentBorderLayout.freeze(s,sourceWidth,sourceHeight)
             val c=composition.copy(targetAspect=independentAspect(s)).clamped(canonicalWidth,canonicalHeight)
             return BorderSnapshot(INDEPENDENT_STOCK,independentAssetVersion(s),6,
                 layout.aperture.width,layout.aperture.height,1,1,0.0,sourceWidth,sourceHeight,
-                canonicalWidth,canonicalHeight,c,independentSelection=s,independentMonochrome=monochrome)
+                canonicalWidth,canonicalHeight,c,independentSelection=s,independentMonochrome=monochrome,
+                independentNegativeBase=negativeBase)
         }
 
         fun medium120(stock:String,version:String,sourceWidth:Int,sourceHeight:Int,canonicalWidth:Int=sourceWidth,canonicalHeight:Int=sourceHeight,composition:CompositionTransform=CompositionTransform(),mediumFormat:MediumFormat,mediumPortrait:Boolean=false,stripCenterMm:Double=410.0,featherTotalAt3072:Double=4.0):BorderSnapshot {

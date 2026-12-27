@@ -4,7 +4,7 @@ import dev.filmroom.io.OutputColorSpace
 import kotlin.math.*
 
 enum class ImprintTone {
-    WARM, MONOCHROME, DARK;
+    WARM, MONOCHROME, DARK, DARK_MONOCHROME;
 
     companion object {
         internal fun forFilm(monochrome: Boolean) = if (monochrome) MONOCHROME else WARM
@@ -94,6 +94,7 @@ class ImprintRaster private constructor(
             val src=when(tone){
                 ImprintTone.WARM->floatArrayOf(1f,.7874f,.3424f, 1f,.243f,.01165f, 1f,.04324f,.001935f)
                 ImprintTone.MONOCHROME->FloatArray(9) { 1f }
+                ImprintTone.DARK_MONOCHROME->FloatArray(9) { .001161f }
                 ImprintTone.DARK->floatArrayOf(.001548f,.001161f,.000774f,.001548f,.001161f,.000774f,.001548f,.001161f,.000774f)
             }
             for(i in 0..2) {

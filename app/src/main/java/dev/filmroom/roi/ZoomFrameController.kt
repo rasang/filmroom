@@ -20,7 +20,8 @@ object ZoomFramePolicy {
      * Post-imaging borders/crops/imprints are composed by the editor, not renderZoom;
      * they must keep their existing detail route until that composition is shared. */
     fun supportsPresentation(parameters:EditorState):Boolean = parameters.preImagingBorder ||
-        (!parameters.filmBorder && parameters.crop==dev.filmroom.model.CropSettings() && !parameters.imprint.enabled)
+        (!parameters.filmBorder && parameters.activeIndependentBorder == null &&
+            parameters.crop==dev.filmroom.model.CropSettings() && !parameters.imprint.enabled)
     fun usesWholeFrame(parameters:EditorState):Boolean = parameters.useGpu && supportsPresentation(parameters)
     const val FIRST_EDGE=2048
     const val MAX_EDGE=3072

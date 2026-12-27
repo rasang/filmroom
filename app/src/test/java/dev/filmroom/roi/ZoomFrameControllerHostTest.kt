@@ -70,6 +70,8 @@ class ZoomFrameControllerHostTest {
         val unsupported=listOf(
             plain.copy(useGpu=false),
             plain.copy(filmBorder=true,filmBorderStage=0),
+            plain.copy(outputRoute="direct", independentBorder=dev.filmroom.border.IndependentBorderSelection.Template(
+                dev.filmroom.border.IndependentBorderTemplate.BARCODE_135)),
             plain.copy(crop=dev.filmroom.model.CropSettings(dev.filmroom.model.CropMode.SQUARE)),
             plain.copy(imprint=plain.imprint.copy(dateEnabled=true))
         )
