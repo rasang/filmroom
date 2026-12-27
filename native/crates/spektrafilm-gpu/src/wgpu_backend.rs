@@ -231,7 +231,8 @@ fn fir_blur_radius(sigma: f32) -> u32 {
     ((3.0_f32 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS)
 }
 
-/// DIR and the optional negative thumbnail consume the whole input tile.
+/// DIR reads the whole input. Only the finish window and any density taps
+/// need its corrected output.
 /// The remaining local blur is the grain FIR. Keep its complete support and
 /// the same two-pixel rounding margin as the tile planner.
 #[derive(Clone, Copy, Debug)]
@@ -2238,11 +2239,19 @@ impl WgpuBackend {
         // reused as blur mid since density_cmy is no longer needed once
         // the matmul has consumed it (the final density_curve_interp
         // overwrites buf_a anyway).
+        // A density tap can request pixels outside the final crop. In that
+        // case preserve the full corrected plane, including its halo.
+        let dir_window = compact.map(|r| r.window)
+            .filter(|&[x, y, w, h]| u16::try_from(x).is_ok() && u16::try_from(y).is_ok() &&
+                capture.as_deref().is_none_or(|tap| tap.samples.iter().all(|s|
+                    s.x >= x && s.x < x + w && s.y >= y && s.y < y + h)))
+            .unwrap_or([0, 0, image.width, image.height]);
         let make_phase_dir_state = || if runs_density {
             p.dir_couplers.as_ref().map(|dp| {
                 build_dir_state(
                     &self.device,
                     dp,
+                    dir_window,
                     image.width,
                     image.height,
                     &buf_a,
@@ -3707,7 +3716,7 @@ fn build_halation_state(
                 crate::optical_blur_factor(sigma)
             } else { 1 };
             let resampling = origin.filter(|_| factor > 1).map(|origin|
-                OpticalResampling::new(backend, [width, height], origin, factor, channel, src, buf_a, out));
+                OpticalResampling::new(backend, [width, height], origin, factor, [0, 0, width, height], channel, src, buf_a, out));
             let radius = radius.div_ceil(factor);
             let kernel_f32 = physical_fir_kernel(sigma / factor as f32, radius);
             let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
@@ -4162,7 +4171,7 @@ impl HalationState {
                 pass.set_bind_group(0, &job.bg_v, &[]);
                 pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
-            job.expand(enc, wg_xy, n_pixels, mid, &self.buf_c);
+            job.expand(enc, mid, &self.buf_c);
         };
         let dispatch_linear = |enc: &mut AuditCommandEncoder, job: &DispatchJob| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -5366,6 +5375,37 @@ fn build_post_scan_state(
     }
 }
 
+/// Compute only the part of a separable blur needed by the retained
+/// density. Do not change the sampling phase, kernel or clamp coordinates.
+#[cfg(feature = "wgpu-backend")]
+struct DirBlur {
+    job: BlurJob,
+    horizontal: (u32, u32),
+    vertical: (u32, u32),
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn dir_blur_grid(
+    window: [u32; 4], grid: [u32; 2], origin: [u32; 2], factor: u32, radius: u32,
+) -> (u32, (u32, u32), (u32, u32)) {
+    // Bilinear expansion reads the containing cell and at most one
+    // neighbour on each side. The reduction still reads the original tile.
+    let axis = |start: u32, size: u32, offset: u32, limit: u32| {
+        if factor == 1 { return (start, start + size); }
+        let first = start + offset % factor;
+        ((first / factor).saturating_sub(1), ((first + size).div_ceil(factor) + 1).min(limit))
+    };
+    let (x, right) = axis(window[0], window[2], origin[0], grid[0]);
+    let (y, bottom) = axis(window[1], window[3], origin[1], grid[1]);
+    // The H pass must supply every row used by V, including the rounded-up
+    // last workgroup. The shader subtracts the same clamped radius from y.
+    let cols = (right - x).div_ceil(16);
+    let rows = (bottom - y).div_ceil(16);
+    let top = y.saturating_sub(radius);
+    let end = (y + rows * 16 + radius).min(grid[1]);
+    (x | (y << 16), (cols, (end - top).div_ceil(16)), (cols, rows))
+}
+
 /// Pre-built DIR coupler passes — owns scratch buffers, kernel buffers,
 /// and bind groups so they live for the encoder.
 ///
@@ -5382,9 +5422,9 @@ struct DirState {
     /// Exponential tail as a sum of 3 Gaussians (the CPU
     /// `exponential_filter_channel` fit). Each blurs buf_correction into
     /// buf_gaussian (a temp), then is folded into buf_mix with its amplitude.
-    blur_tail: [BlurJob; 3],
+    blur_tail: [DirBlur; 3],
     tail_accumulate: [DispatchJob; 3], // buf_mix (+)= amp_i * buf_gaussian
-    blur_gaussian: BlurJob,            // core Gaussian → buf_gaussian
+    blur_gaussian: DirBlur,            // core Gaussian → buf_gaussian
     lerp_clear: DispatchJob,      // buf_correction = (1-w) * buf_gaussian
     lerp_accumulate: DispatchJob, // buf_correction += w * buf_mix (tail)
     subtract: DispatchJob,        // buf_b -= buf_correction
@@ -5400,6 +5440,7 @@ struct DirState {
 fn build_dir_state(
     device: &wgpu::Device,
     dp: &crate::DirCouplersGpuParams<'_>,
+    window: [u32; 4],
     width: u32,
     height: u32,
     buf_a: &AuditBuffer,
@@ -5518,11 +5559,11 @@ fn build_dir_state(
     //   * buf_a         — separable-blur mid scratch (density_cmy is dead
     //     once the matmul consumed it; the final density_curve_0 rewrites it).
     let make_blur_job =
-        |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str| -> BlurJob {
+        |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str| -> DirBlur {
             let sigma = sigma.max(0.01);
             let factor = if origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
             let resampling = origin.filter(|_| factor > 1).map(|origin|
-                OpticalResampling::new(backend, [width, height], origin, factor, 3, src, buf_a, out));
+                OpticalResampling::new(backend, [width, height], origin, factor, window, 3, src, buf_a, out));
             // Include the farthest box cell read by the two bilinear taps
             // in the original FIR halo. The largest offset for an even
             // factor is factor + factor / 2 - 1 original pixels.
@@ -5530,6 +5571,9 @@ fn build_dir_state(
             let radius = fir_blur_radius(sigma).saturating_sub(resample_halo) / factor;
             let sigma = sigma / factor as f32;
             let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
+            let (origin_xy, horizontal, vertical) = dir_blur_grid(
+                window, [width, height], origin.unwrap_or_default(), factor, radius,
+            );
             let blur_src = if resampling.is_some() { out } else { src };
             let kernel_size = (2 * radius + 1) as usize;
             let sigma_f64 = sigma as f64;
@@ -5554,13 +5598,13 @@ fn build_dir_state(
                 width: u32,
                 height: u32,
                 radius: u32,
-                _pad: u32,
+                origin_xy: u32,
             }
             let params = BlurParams {
                 width,
                 height,
                 radius,
-                _pad: 0,
+                origin_xy,
             };
             let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("dir_blur_params_{label}")),
@@ -5611,13 +5655,14 @@ fn build_dir_state(
                     },
                 ],
             });
-            BlurJob {
+            let job = BlurJob {
                 resampling,
                 _kernel_buf: kernel_buf,
                 _params_buf: params_buf,
                 bg_h,
                 bg_v,
-            }
+            };
+            DirBlur { job, horizontal, vertical }
         };
     // ── 2. Exponential tail as a sum of 3 Gaussians ───────────────────
     // CPU `exponential_filter_channel` (spektrafilm-math/gaussian.rs)
@@ -5859,9 +5904,10 @@ impl DirState {
             pass.set_bind_group(0, &job.bg, &[]);
             pass.dispatch_workgroups(n_pixels.div_ceil(workgroup_size), 1, 1);
         };
-        let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob,
+        let dispatch_blur = |enc: &mut AuditCommandEncoder, blur: &DirBlur,
             finish_batch: &mut dyn FnMut(&mut AuditCommandEncoder) -> bool| -> bool {
-            let groups = job.reduce(enc, wg_xy);
+            let job = &blur.job;
+            job.reduce(enc, wg_xy);
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("dir_blur_h"),
@@ -5869,7 +5915,7 @@ impl DirState {
                 });
                 pass.set_pipeline(&self.blur_pipe_h.pipeline);
                 pass.set_bind_group(0, &job.bg_h, &[]);
-                pass.dispatch_workgroups(groups.0, groups.1, 1);
+                pass.dispatch_workgroups(blur.horizontal.0, blur.horizontal.1, 1);
             }
             // Full-resolution DIR can exceed the map deadline when both
             // FIR axes share a batch. Preserve the intermediate on GPU and
@@ -5882,9 +5928,9 @@ impl DirState {
                 });
                 pass.set_pipeline(&self.blur_pipe_v.pipeline);
                 pass.set_bind_group(0, &job.bg_v, &[]);
-                pass.dispatch_workgroups(groups.0, groups.1, 1);
+                pass.dispatch_workgroups(blur.vertical.0, blur.vertical.1, 1);
             }
-            job.expand(enc, wg_xy, n_pixels, mid, &self._buf_gaussian);
+            job.expand(enc, mid, &self._buf_gaussian);
             true
         };
 
@@ -7208,6 +7254,78 @@ mod resident_dispatch_tests {
         p.defer_gamut_to_cpu = true;
         p.stop_after = crate::ChainStop::FilmLog;
         assert!(FinishRegion::plan(&p, core).is_none());
+    }
+
+    #[test]
+    fn dir_grid_keeps_both_bilinear_taps_and_vertical_support() {
+        for factor in [1, 2, 4] {
+            for phase in 0..factor {
+                for start in [0, 1, 16, 37, 96, 126] {
+                    for len in [1, 7, 16, 31, 72] {
+                        let len = len.min(127 - start);
+                        let grid = (127u32 + phase).div_ceil(factor);
+                        for radius in [0, 3, 19, 256] {
+                            let (packed, h, v) = dir_blur_grid(
+                                [start, start, len, len], [grid; 2], [phase; 2], factor, radius,
+                            );
+                            let x = packed & 65535;
+                            let y = packed >> 16;
+                            let top = y.saturating_sub(radius);
+                            for pos in start..start + len {
+                                let cell = ((pos + phase) as f32 + 0.5) / factor as f32 - 0.5;
+                                for target in [cell.floor(), cell.ceil()] {
+                                    let tap = (target as u32).min(grid - 1);
+                                    assert!((x..x + v.0 * 16).contains(&tap));
+                                    assert!((y..y + v.1 * 16).contains(&tap));
+                                    assert!(tap.saturating_sub(radius) >= top);
+                                    assert!((tap + radius).min(grid - 1) < top + h.1 * 16);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dir_window_matches_uncropped_render_and_density_samples() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let (w, h) = (173, 137);
+        let input: Vec<_> = (0..w*h*3).map(|i| ((i * 89) % 401) as f32 / 100. - 2.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        p.start_at = crate::ChainStart::FilmLog;
+        p.grain = None;
+        for (origin, sigma) in [(None, 2.7), (Some([5, 11]), 13.0), (Some([11, 6]), 24.0)] {
+            p.multiscale_origin = origin;
+            let dir = p.dir_couplers.as_mut().unwrap();
+            dir.diffusion_size_px = sigma;
+            dir.diffusion_tail_px = sigma;
+            for core in [[0, 0, 35, 25], [71, 65, 17, 19], [144, 117, 29, 20], [96, 93, 1, 1]] {
+                let [x, y, width, height] = core;
+                let mut tap = crate::FilmDensityCapture {
+                    samples: vec![
+                        crate::FilmDensitySample { index: 0, x, y },
+                        crate::FilmDensitySample { index: 1, x: x + width - 1, y: y + height - 1 },
+                    ], result: None,
+                };
+                let full = gpu.run_film_chain_capture_controlled(&p, Some(&mut tap), &mut || true).unwrap();
+                let expected = tap.result.take().unwrap();
+                let crop = gpu.try_run_export_tile_controlled(
+                    &p, core, Some(&mut tap), &mut || true,
+                ).unwrap();
+                assert_eq!(tap.result.take().unwrap(), expected);
+                for row in 0..height {
+                    for col in 0..width {
+                        assert_eq!(crop.get(col, row).map(|v| v.to_bits()),
+                            full.get(x + col, y + row).map(|v| v.to_bits()));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,6 +4,8 @@ use super::{AuditBindGroupDescriptor, AuditBindGroupEntry, AuditBuffer, AuditCom
 pub(super) struct OpticalResampling {
     reduce: DispatchJob,
     expand: DispatchJob,
+    expand_window: [u32; 4],
+    stride: u32,
     pub(super) width: u32,
     pub(super) height: u32,
 }
@@ -11,7 +13,7 @@ pub(super) struct OpticalResampling {
 impl OpticalResampling {
     pub(super) fn new(
         backend: &WgpuBackend, size: [u32; 2], origin: [u32; 2], factor: u32,
-        channel: u32, source: &AuditBuffer, mid: &AuditBuffer, out: &AuditBuffer,
+        expand_window: [u32; 4], channel: u32, source: &AuditBuffer, mid: &AuditBuffer, out: &AuditBuffer,
     ) -> Self {
         let [width, height] = size;
         let [phase_x, phase_y] = origin.map(|value| value % factor);
@@ -28,7 +30,7 @@ impl OpticalResampling {
         let job = |expand, input: &AuditBuffer, output: &AuditBuffer| {
             let params = [
                 width, height, small_width, small_height, phase_x, phase_y,
-                factor, channel, expand, 0, 0, 0,
+                factor, channel, expand, expand * expand_window[0], expand * expand_window[1], 0,
             ];
             let uniform = backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("optical_resampling_params"),
@@ -49,6 +51,8 @@ impl OpticalResampling {
         // Downsample and both FIR axes reuse the start of the two full-size
         // scratch buffers. Reconstruct into mid and copy out before accumulation.
         Self {
+            expand_window,
+            stride: width,
             reduce: job(0, source, out),
             expand: job(1, out, mid),
             width: small_width,
@@ -82,12 +86,15 @@ impl BlurJob {
     }
 
     pub(super) fn expand(
-        &self, encoder: &mut AuditCommandEncoder, full_groups: (u32, u32),
-        n_pixels: u32, mid: &AuditBuffer, out: &AuditBuffer,
+        &self, encoder: &mut AuditCommandEncoder, mid: &AuditBuffer, out: &AuditBuffer,
     ) {
         if let Some(r) = &self.resampling {
-            encode(encoder, &r.expand, full_groups);
-            encoder.copy_buffer_to_buffer(mid, 0, out, 0, u64::from(n_pixels) * 12);
+            let [_, y, width, height] = r.expand_window;
+            encode(encoder, &r.expand, (width.div_ceil(16), height.div_ceil(16)));
+            // A single contiguous copy keeps the original row pitch for accumulation.
+            let row_bytes = u64::from(r.stride) * 12;
+            let start = u64::from(y) * row_bytes;
+            encoder.copy_buffer_to_buffer(mid, start, out, start, u64::from(height) * row_bytes);
         }
     }
 }

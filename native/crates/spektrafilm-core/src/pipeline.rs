@@ -439,6 +439,37 @@ pub struct TileCore {
     pub height: u32,
 }
 
+#[derive(Clone, Copy)]
+enum ExportCrop {
+    Complete(TileCore),
+    BeforeGamut(TileCore),
+}
+
+impl ExportCrop {
+    fn rect(self) -> TileCore {
+        match self { Self::Complete(c) | Self::BeforeGamut(c) => c }
+    }
+}
+
+/// Linear scan output. Keep the data private so the writer cannot accidentally
+/// publish an uncompressed tile. Finishing it requires no GPU or tile context.
+pub struct PendingGamut<'a> {
+    pipeline: &'a Pipeline,
+    rgb: ImageBuf,
+}
+
+impl PendingGamut<'_> {
+    pub fn storage_bytes(&self) -> u64 {
+        (self.rgb.data.capacity() * std::mem::size_of::<spektrafilm_math::precision::Scalar>()) as u64
+    }
+
+    pub fn finish(mut self) -> Option<ImageBuf> {
+        self.pipeline.compress_scan_gamut(&mut self.rgb);
+        if self.rgb.data.iter().any(|v| !v.is_finite()) { return None; }
+        Some(self.pipeline.apply_post_scan(self.rgb))
+    }
+}
+
 impl TileCore {
     fn fits(self, width: u32, height: u32) -> bool {
         self.width > 0
@@ -1222,10 +1253,11 @@ impl Pipeline {
         band: Option<BandContext>,
         chain_start: spektrafilm_gpu::ChainStart,
         diffusion_fields: Option<&DiffusionScatteredFields>,
-        core: Option<TileCore>,
+        crop: Option<ExportCrop>,
         capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
+        let core = crop.map(ExportCrop::rect);
         backend.reset_thread_resident_progress();
         if !checkpoint() { return None; }
         if self.spectral.tc_lut.is_none() && self.spectral.mallett_core.is_none() {
@@ -1271,18 +1303,10 @@ impl Pipeline {
         if let Some(core) = core.filter(|_| !spatial_scan && expanded) {
             core.retain(&mut rgb)?;
         }
-        // Exact f64 output gamut compression (mirrors the CPU scanning stage).
-        if self.output_gamut.is_active() {
-            use rayon::prelude::*;
-            use spektrafilm_math::precision::from_f64;
-            let gamut = &self.output_gamut;
-            rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-                let out = gamut.compress([px[0] as f64, px[1] as f64, px[2] as f64]);
-                px[0] = from_f64(out[0]);
-                px[1] = from_f64(out[1]);
-                px[2] = from_f64(out[2]);
-            });
+        if matches!(crop, Some(ExportCrop::BeforeGamut(_))) {
+            return (!spatial_scan).then_some(rgb);
         }
+        self.compress_scan_gamut(&mut rgb);
         if !checkpoint() { return None; }
         if scan_blur > 0.0 {
             rgb = backend.gaussian_blur(&rgb, scan_blur);
@@ -1305,6 +1329,21 @@ impl Pipeline {
         let rgb = self.apply_post_scan(rgb);
         if !checkpoint() { return None; }
         Some(rgb)
+    }
+
+    fn compress_scan_gamut(&self, rgb: &mut ImageBuf) {
+        // Exact f64 output gamut compression (mirrors the CPU scanning stage).
+        if self.output_gamut.is_active() {
+            use rayon::prelude::*;
+            use spektrafilm_math::precision::from_f64;
+            let gamut = &self.output_gamut;
+            rgb.data.par_chunks_exact_mut(3).for_each(|px| {
+                let out = gamut.compress([px[0] as f64, px[1] as f64, px[2] as f64]);
+                px[0] = from_f64(out[0]);
+                px[1] = from_f64(out[1]);
+                px[2] = from_f64(out[2]);
+            });
+        }
     }
 
     /// Banded (tiled) variant of [`Self::process_gpu_resident_cpu_gamut_f32`]
@@ -1964,24 +2003,53 @@ impl Pipeline {
             return None;
         }
         let result = self.process_gpu_tile_range(data, width, height, tile, backend, fields,
-            start, spektrafilm_gpu::ChainStop::Full, Some(core), capture.as_deref_mut(), &mut checkpoint);
+            start, spektrafilm_gpu::ChainStop::Full, Some(ExportCrop::Complete(core)), capture.as_deref_mut(), &mut checkpoint);
         if result.is_none() {
             if let Some(tap) = capture { tap.result = None; }
         }
         result
     }
 
+    /// Only the pointwise suffix can be moved across a tile boundary.
+    /// Scanner optics require the neighbouring pixels after gamut compression.
+    pub fn can_defer_gpu_gamut(&self) -> bool {
+        let scanner = &self.params.scanner;
+        let [radius, amount] = scanner.unsharp_mask;
+        self.output_gamut.is_active() && scanner.lens_blur <= 0.0
+            && !(radius > 0.0 && amount > 0.0)
+            && !self.params.gpu_render_mode.is_reference()
+    }
+
+    /// The same FilmLog tile render, with CPU-only work left to the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_gpu_film_log_output(
+        &self, data: &[f32], width: u32, height: u32, tile: TileContext, core: TileCore,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<PendingGamut<'_>> {
+        if let Some(tap) = capture.as_deref_mut() { tap.result = None; }
+        if !self.can_defer_gpu_gamut() { return None; }
+        let result = self.process_gpu_tile_range(data, width, height, tile, backend, fields,
+            spektrafilm_gpu::ChainStart::FilmLog, spektrafilm_gpu::ChainStop::Full,
+            Some(ExportCrop::BeforeGamut(core)), capture.as_deref_mut(), &mut checkpoint);
+        if result.is_none() {
+            if let Some(tap) = capture { tap.result = None; }
+        }
+        result.map(|rgb| PendingGamut { pipeline: self, rgb })
+    }
+
     fn process_gpu_tile_range(
         &self, data: &[f32], width: u32, height: u32, tile: TileContext,
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
         start: spektrafilm_gpu::ChainStart, stop: spektrafilm_gpu::ChainStop,
-        core: Option<TileCore>,
+        core: Option<ExportCrop>,
         capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
         backend.reset_thread_resident_progress();
         if !checkpoint() { return None; }
-        if core.is_some_and(|rect| !rect.fits(width, height)) { return None; }
+        if core.is_some_and(|rect| !rect.rect().fits(width, height)) { return None; }
         self.validate_gpu_tile_range(data, width, height, tile, fields, stop, start)?;
         let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
         let owned;
@@ -3356,6 +3424,42 @@ mod resident_contract_tests {
                     let expected: f64 = (0..3).map(|k| matrix[i][k] * adapt[k][j]).sum();
                     assert!((scan[i][j] - expected).abs() < 1e-12, "{space} [{i}][{j}]");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_gamut_preserves_bits_and_respects_scanner_order() {
+        let base = pipe();
+        let gpu = Probe::default();
+        let (width, height) = (13, 9);
+        let tile = TileContext { full_width: 40, full_height: 30, x: 3, y: 4 };
+        let core = TileCore { x: 2, y: 1, width: 7, height: 6 };
+        let pixels: Vec<_> = (0..width * height * 3)
+            .map(|i| ((i * 89) % 127) as f32 / 60.0).collect();
+        for encode in [false, true] {
+            let mut params = base.params.clone();
+            params.gpu_render_mode = crate::params::GpuRenderMode::Optimized;
+            params.io.output_gamut_compress.algorithm = "cam16ucs".into();
+            params.io.output_cctf_encoding = encode;
+            params.scanner.lens_blur = 0.;
+            let pipe = base.clone().with_params(params);
+            assert!(pipe.can_defer_gpu_gamut());
+            let run = |ok| pipe.begin_gpu_film_log_output(
+                &pixels, width, height, tile, core, &gpu, None, None, || ok);
+            assert!(run(false).is_none());
+            let deferred = run(true).unwrap().finish().unwrap();
+            let expected = pipe.process_gpu_export_tile_core_f32_controlled(
+                &pixels, width, height, tile, core, &gpu, None,
+                spektrafilm_gpu::ChainStart::FilmLog, None, || true,
+            ).unwrap();
+            assert_eq!(deferred.data.len(), expected.data.len());
+            assert!(deferred.data.iter().zip(expected.data).all(|(a, b)| a.to_bits() == b.to_bits()));
+            for (blur, sharpen) in [(0.7, 0.), (0., 0.4)] {
+                let mut params = pipe.params.clone();
+                params.scanner.lens_blur = blur;
+                params.scanner.unsharp_mask = [0.8, sharpen];
+                assert!(!base.clone().with_params(params).can_defer_gpu_gamut());
             }
         }
     }

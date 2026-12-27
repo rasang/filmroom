@@ -11,8 +11,8 @@ struct Params {
     factor: u32,
     channel: u32, // 3 selects all three channels
     expand: u32,
-    _p0: u32,
-    _p1: u32,
+    offset_x: u32,
+    offset_y: u32,
     _p2: u32,
 }
 
@@ -22,8 +22,8 @@ struct Params {
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
+    let x = id.x + params.offset_x;
+    let y = id.y + params.offset_y;
     let first_channel = select(params.channel, 0u, params.channel == 3u);
     let last_channel = min(params.channel + 1u, 3u);
     if params.expand != 0u {

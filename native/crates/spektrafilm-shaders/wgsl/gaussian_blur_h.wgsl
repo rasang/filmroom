@@ -10,7 +10,7 @@ struct Params {
     width: u32,
     height: u32,
     radius: u32,
-    _pad: u32,
+    origin_xy: u32, // DIR output offset, 16 bits per axis. Zero for full images.
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -20,8 +20,9 @@ struct Params {
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
+    let x = gid.x + (params.origin_xy & 65535u);
+    let first_y = params.origin_xy >> 16u;
+    let y = gid.y + (first_y - min(first_y, params.radius));
     if x >= params.width || y >= params.height {
         return;
     }

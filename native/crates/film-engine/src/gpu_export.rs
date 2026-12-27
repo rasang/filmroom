@@ -18,7 +18,8 @@ const LEGACY_MULTISCALE_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-
 thread_local!{static FORCE_DISK_DIFFUSION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 const FIXED_BYTES:u64=96*1024*1024;
 // Includes 12 B/pixel saved log RGB for no-film donor grain, rounded up.
-const BAND_BYTES_PER_PIXEL:u64=272;
+const DONOR_SLOT_BYTES_PER_PIXEL: u64 = 16;
+const BAND_BYTES_PER_PIXEL: u64 = 256 + DONOR_SLOT_BYTES_PER_PIXEL;
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct BandPlan {pub rows:u32,pub expanded_rows:u32,pub estimated_bytes:u64,pub whole:bool}
 fn err(code:&'static str)->EngineError {EngineError::new(code,"GPU export could not complete within its validated contract")}
@@ -230,6 +231,22 @@ fn report_main_tile(progress:&mut impl ProgressSink,stage:&'static str,done:u64,
     *fraction=(*fraction).max(current);
     progress.pass_fraction(stage,done,total,*fraction,SCALE);
 }
+enum TileResult<'a> {
+    Ready(spektrafilm_math::image::ImageBuf),
+    Linear(spektrafilm_core::pipeline::PendingGamut<'a>),
+}
+
+/// At most one linear tile can be live alongside the next submission. Use
+/// only the existing donor-grain allowance on jobs that cannot use a donor.
+/// Check capacity (not length), since an in-place crop can retain a larger Vec.
+struct GamutTile<'a> {
+    work: spektrafilm_core::pipeline::PendingGamut<'a>,
+    x: u32,
+    y: u32,
+    right: u32,
+    end: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     fields:Option<&spektrafilm_core::pipeline::DiffusionScatteredFields>,input:&Path,output:&Path,
@@ -241,6 +258,12 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         || tile_cost(width,height,halo,plan.width,plan.rows).expanded_pixels,
         |e| e.expanded_pixels,
     );
+    let overlap = phase == TilePhase::FromFilmLog && !plan.whole
+        && pipe.donor_grain.is_none() && pipe.can_defer_gpu_gamut()
+        && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
+    let allowance = u64::from(plan.expanded_width) * u64::from(plan.expanded_rows)
+        * DONOR_SLOT_BYTES_PER_PIXEL;
+    let mut pending: Option<GamutTile<'_>> = None;
     let mut row = 0;
     let output_core = phase == TilePhase::FromFilmLog || (phase == TilePhase::Full && !plan.whole);
     let geometry=GpuWorkProgress {
@@ -302,20 +325,43 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             let core = TileCore { x: x - left, y: y - top, width: right - x, height: end - y };
             let request=negative.as_ref().filter(|_|phase!=TilePhase::FilmLog).map(|a|a.samples_for_core(left,top,x,y,right,end)).unwrap_or_default();
             let mut capture=(!request.is_empty()).then(||spektrafilm_gpu::FilmDensityCapture{samples:request,result:None});
-            let rendered=match (phase,capture.as_mut()) {
-                (TilePhase::ScatteredRaw,_)=>pipe.process_gpu_spatial_endpoint_controlled(&values,ew,eh,tile,gpu,fields,false,&mut checkpoint),
-                (TilePhase::PostHalationRaw,_)=>pipe.process_gpu_spatial_endpoint_controlled(&values,ew,eh,tile,gpu,fields,true,&mut checkpoint),
-                (TilePhase::FilmLog,_)=>pipe.tap_gpu_film_log_tile_f32_controlled(&values,ew,eh,tile,gpu,fields,&mut checkpoint),
-                (TilePhase::FromFilmLog, c) => pipe.process_gpu_export_tile_core_f32_controlled(
-                    &values, ew, eh, tile, core, gpu, fields,
-                    spektrafilm_gpu::ChainStart::FilmLog, c, &mut checkpoint),
-                (TilePhase::Full, c) if !plan.whole => pipe.process_gpu_export_tile_core_f32_controlled(
-                    &values, ew, eh, tile, core, gpu, fields,
-                    spektrafilm_gpu::ChainStart::Rgb, c, &mut checkpoint),
-                (TilePhase::Full, Some(c)) => pipe.process_gpu_resident_cpu_gamut_f32_capture_controlled(
-                    &values, width, height, gpu, c, &mut checkpoint),
-                (TilePhase::Full, None) => pipe.process_gpu_resident_cpu_gamut_f32_controlled(
-                    &values, width, height, gpu, &mut checkpoint),
+            let mut render = || {
+                if overlap {
+                    return pipe.begin_gpu_film_log_output(
+                        &values, ew, eh, tile, core, gpu, fields, capture.as_mut(), &mut checkpoint,
+                    ).map(TileResult::Linear);
+                }
+                match (phase,capture.as_mut()) {
+                    (TilePhase::ScatteredRaw,_)=>pipe.process_gpu_spatial_endpoint_controlled(&values,ew,eh,tile,gpu,fields,false,&mut checkpoint),
+                    (TilePhase::PostHalationRaw,_)=>pipe.process_gpu_spatial_endpoint_controlled(&values,ew,eh,tile,gpu,fields,true,&mut checkpoint),
+                    (TilePhase::FilmLog,_)=>pipe.tap_gpu_film_log_tile_f32_controlled(&values,ew,eh,tile,gpu,fields,&mut checkpoint),
+                    (TilePhase::FromFilmLog, c) => pipe.process_gpu_export_tile_core_f32_controlled(
+                        &values, ew, eh, tile, core, gpu, fields,
+                        spektrafilm_gpu::ChainStart::FilmLog, c, &mut checkpoint),
+                    (TilePhase::Full, c) if !plan.whole => pipe.process_gpu_export_tile_core_f32_controlled(
+                        &values, ew, eh, tile, core, gpu, fields,
+                        spektrafilm_gpu::ChainStart::Rgb, c, &mut checkpoint),
+                    (TilePhase::Full, Some(c)) => pipe.process_gpu_resident_cpu_gamut_f32_capture_controlled(
+                        &values, width, height, gpu, c, &mut checkpoint),
+                    (TilePhase::Full, None) => pipe.process_gpu_resident_cpu_gamut_f32_controlled(
+                        &values, width, height, gpu, &mut checkpoint),
+                }.map(TileResult::Ready)
+            };
+            // Keep GPU submission, progress, all file I/O and cancellation on
+            // the calling thread. The scoped worker only touches the last RGB tile.
+            let rendered = if let Some(previous) = pending.take() {
+                let mut finished = None;
+                let current = rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| finished = previous.work.finish());
+                    render()
+                });
+                cancel(cancelled)?;
+                let rgb = finished.ok_or_else(|| err("NONFINITE_OUTPUT"))?;
+                written += write_core(&mut out, &rgb, width, previous.x, previous.y,
+                    previous.x, previous.y, previous.right, previous.end, exposure, cancelled, None)?;
+                current
+            } else {
+                render()
             };
             if let Some(c)=capture {
                 let accepted=negative.as_mut().is_some_and(|a|c.result.as_ref().is_some_and(|v|a.add(&c.samples,v)));
@@ -323,17 +369,31 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             }
 
             drop(values);cancel(cancelled)?;
-            let rendered=rendered.ok_or_else(||err(if fields.is_some_and(|f|f.has_disk_backing()){"IO_ERROR"}else{"GPU_EXECUTION_FAILED"}))?;
-            let (out_x, out_y, out_w, out_h) = if output_core {
-                (x, y, core.width, core.height)
+            let rendered = rendered.ok_or_else(|| err(if fields.is_some_and(|f| f.has_disk_backing()) {
+                "IO_ERROR"
             } else {
-                (left, top, ew, eh)
+                "GPU_EXECUTION_FAILED"
+            }))?;
+            let ready = match rendered {
+                TileResult::Linear(work) if work.storage_bytes() <= allowance && (right < width || end < height) => {
+                    pending = Some(GamutTile { work, x, y, right, end });
+                    None
+                }
+                TileResult::Linear(work) => Some(work.finish().ok_or_else(|| err("NONFINITE_OUTPUT"))?),
+                TileResult::Ready(rgb) => Some(rgb),
             };
-            if rendered.width!=out_w||rendered.height!=out_h||rendered.data.len()!=out_w as usize*out_h as usize*3{return Err(err("INVALID_OUTPUT_SHAPE"));}
-            if rendered.data.iter().any(|v|!v.is_finite()){return Err(err("NONFINITE_OUTPUT"));}
-            #[cfg(test)]
-            if std::env::var("FILMROOM_LARGE_GPU_SMOKE").as_deref()==Ok("1"){eprintln!("GPU_TILE_COMPLETE x={x} y={y} completedSubmits={} elapsedSeconds={}",gpu.thread_submits(),start.elapsed().as_secs_f64());}
-            written+=write_core(&mut out,&rendered,width,out_x,out_y,x,y,right,end,exposure,cancelled,if matches!(phase,TilePhase::FilmLog|TilePhase::PostHalationRaw){log_cache.as_deref_mut()}else{None})?;
+            if let Some(rendered) = ready {
+                let (out_x, out_y, out_w, out_h) = if output_core {
+                    (x, y, core.width, core.height)
+                } else {
+                    (left, top, ew, eh)
+                };
+                if rendered.width!=out_w||rendered.height!=out_h||rendered.data.len()!=out_w as usize*out_h as usize*3{return Err(err("INVALID_OUTPUT_SHAPE"));}
+                if rendered.data.iter().any(|v|!v.is_finite()){return Err(err("NONFINITE_OUTPUT"));}
+                #[cfg(test)]
+                if std::env::var("FILMROOM_LARGE_GPU_SMOKE").as_deref()==Ok("1"){eprintln!("GPU_TILE_COMPLETE x={x} y={y} completedSubmits={} elapsedSeconds={}",gpu.thread_submits(),start.elapsed().as_secs_f64());}
+                written+=write_core(&mut out,&rendered,width,out_x,out_y,x,y,right,end,exposure,cancelled,if matches!(phase,TilePhase::FilmLog|TilePhase::PostHalationRaw){log_cache.as_deref_mut()}else{None})?;
+            }
             report_main_tile(progress,stage,y as u64*width as u64+(end-y)as u64*right as u64,height as u64*width as u64,*tile_index,tile_total,main_fraction);
             x=right;
         }
@@ -904,6 +964,68 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
 
 #[cfg(test)]mod tests {
  use super::*;
+    #[test]
+    fn overlapping_gamut_matches_serial_output_and_cancels_before_publication() {
+        let Some(gpu) = crate::mobile::full_chain_gpu() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let load = |name| spektrafilm_core::profile::load_profile_by_name(&data, name).unwrap();
+        let mut params = RuntimeParams::default();
+        params.camera.auto_exposure = false;
+        params.gpu_render_mode = GpuRenderMode::Optimized;
+        params.camera.diffusion_filter.active = false;
+        params.enlarger.diffusion_filter.active = false;
+        params.scanner.unsharp_mask = [0., 0.];
+        params.scanner.lens_blur = 0.;
+        params.film_render.grain.active = false;
+        params.film_render.dir_couplers.active = true;
+        params.io.output_gamut_compress.algorithm = "cam16ucs".into();
+        let pipe = Pipeline::new_with_spectral(
+            load("kodak_portra_400"), load("kodak_portra_endura"), params, &data,
+        ).unwrap();
+        assert!(pipe.can_defer_gpu_gamut());
+        let dir = std::env::temp_dir().join(format!("filmroom-overlap-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let (w, h) = (445, 363);
+        let input = dir.join("exposures.f32");
+        fs::write(&input, (0..w*h*3).flat_map(|i| {
+            ((i * 89 % 401) as f32 / 100. - 2.).to_le_bytes()
+        }).collect::<Vec<_>>()).unwrap();
+        // Six tiles including a one-column edge. The first two expanded
+        // tiles exceed 256² pixels, so the second has a DIR checkpoint
+        // while completing the first tile's deferred gamut conversion.
+        let plan = TilePlan { width: 222, rows: 200, expanded_width: 368, expanded_rows: 346,
+            estimated_bytes: FIXED_BYTES + 368 * 346 * BAND_BYTES_PER_PIXEL, whole: false };
+        let run = |workers, output: &Path, interrupt| {
+            rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+                let stop = std::cell::Cell::new(false);
+                let mut progress = crate::streamed_progress::Reporter::new(|e| {
+                    if interrupt && e.gpu.is_some_and(|g| g.tile_index == 2 && g.phase == Some("dir")) {
+                        stop.set(true);
+                    }
+                });
+                render_tiles(&pipe, gpu, None, &input, output, w, h, 73, plan, None,
+                    TilePhase::FromFilmLog, 1., &mut 0, tile_count(w, h, plan), &mut 0,
+                    gpu.thread_submits(), Instant::now(), &mut || stop.get(), &mut progress,
+                    &mut None, &mut "not_applicable", None)
+            })
+        };
+        let serial = dir.join("serial.rgb");
+        let parallel = dir.join("overlap.rgb");
+        let cancelled = dir.join("cancelled.rgb");
+        assert_eq!(run(1, &serial, false).unwrap(), run(3, &parallel, false).unwrap());
+        assert_eq!(fs::read(serial).unwrap(), fs::read(parallel).unwrap());
+        assert_eq!(run(3, &cancelled, true).unwrap_err().code, "CANCELLED");
+        assert!(!cancelled.exists());
+    }
+
  #[test]
  fn old_gpu_checkpoints_restore_only_matching_completed_exports() {
     let root=std::env::temp_dir().join(format!("gpu-checkpoint-upgrade-{}",std::process::id()));
