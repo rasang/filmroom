@@ -13,7 +13,7 @@ android {
     namespace = "dev.filmroom"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
-    defaultConfig { applicationId = "dev.filmroom"; minSdk = 29; targetSdk = 35; versionCode = 121; versionName = "0.1.24"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    defaultConfig { applicationId = "dev.filmroom"; minSdk = 29; targetSdk = 35; versionCode = 122; versionName = "1.0.24.1"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     // Opt-in side-by-side installation for UI QA. Regular builds keep the release identity.
     val previewInstall = providers.gradleProperty("filmroomUiReview").orNull == "true"
     if (previewInstall) defaultConfig.applicationId = "dev.filmroom.review2"
