@@ -402,22 +402,29 @@ class PhotoEffectActivity : ComponentActivity() {
         return "\n$pixels"
     }
     private fun button(label:String,action:()->Unit)=Button(this).apply{text=label;isAllCaps=false;textSize=14f;minWidth=dp(64);setPadding(dp(20),0,dp(20),0);setTextColor(Palette.ink);setOnClickListener{action()}}
-    private suspend fun decode(uri:String,maxEdge:Int=1600,diagnosticId:Long=correlationId,allowRawFallback:Boolean=true,sourceRecord:dev.filmroom.export.ExportJob?=null):Bitmap =
+    private suspend fun decode(uri:String,maxEdge:Int=1600,diagnosticId:Long=correlationId,allowRawFallback:Boolean=true,sourceRecord:dev.filmroom.export.ExportJob?=null,
+                               onSize:(EffectExportSize)->Unit={}):Bitmap =
         EffectInputFormat.decode(diagnosticId) { report ->
-            EffectImageDecoder(this,diagnosticId,sourceRecord=sourceRecord,preferNativeRaw=true).use { it.read(uri,maxEdge,allowRawFallback=allowRawFallback,report=report) }
+            EffectImageDecoder(this,diagnosticId,sourceRecord=sourceRecord,preferNativeRaw=true).use { it.read(uri,maxEdge,allowRawFallback=allowRawFallback,report=report,onSize=onSize) }
         }
     private fun selectPhoto(original:Boolean,uri:Uri){
         selectionJob?.cancel();loadJob?.cancel()
         stage.findViewWithTag<Button>("motion-reselect")?.isEnabled=false
         val expected=if(original)recordSourceUri else recordResultUri
         status.visibility=android.view.View.VISIBLE;status.text=t("正在保留照片访问权限…","Remembering photo access…")
+        val id=jobId
+        val flow=correlationId
+        val viewfinder=kind==EffectKind.OPTICAL_LEAK
         selectionJob=lifecycleScope.launch {
-            val readable=withContext(Dispatchers.IO){runCatching{decode(uri.toString(),allowRawFallback=original).recycle();true}.getOrDefault(false)}
-            if(!readable){missing(original,R.string.review_missing_bad);return@launch}
             val saved=withContext(Dispatchers.IO){
-                runCatching{EffectPhotoAccess.remember(this@PhotoEffectActivity,dev.filmroom.export.ExportQueue.get(this@PhotoEffectActivity).store,jobId,original,expected,uri)}
-                    .getOrDefault(EffectPhotoAccess.Status.SAVE_FAILED)
+                EffectPhotoAccess.select(uri,original,viewfinder,flow,
+                    decode={onSize->decode(uri.toString(),diagnosticId=flow,allowRawFallback=original,onSize=onSize).recycle()},
+                    remember={info->
+                        val store=dev.filmroom.export.ExportQueue.get(this@PhotoEffectActivity).store
+                        EffectPhotoAccess.remember(this@PhotoEffectActivity,store,id,expected,uri,info)
+                    })
             }
+            if(saved==EffectPhotoAccess.Status.DECODE_FAILED){missing(original,R.string.review_missing_bad);return@launch}
             if(saved==EffectPhotoAccess.Status.INVALID_RESULT){
                 missing(false,R.string.review_missing_wrong);return@launch
             }

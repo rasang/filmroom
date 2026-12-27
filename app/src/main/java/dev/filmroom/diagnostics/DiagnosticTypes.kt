@@ -343,6 +343,7 @@ data class SafeInfo(
     val motionPreview: MotionPreviewDiagnosticInfo? = null,
     val motionInput: MotionInputDiagnosticInfo? = null,
     val homeMotion: HomeMotionDiagnosticInfo? = null,
+    val photoRelink: PhotoRelinkDiagnosticInfo? = null,
 ) {
     internal fun fields(): Map<String, String> = typedFields().mapValues { it.value.toString() }
 
@@ -372,6 +373,7 @@ data class SafeInfo(
         motionPreview?.fields()?.let { putAll(it) }
         motionInput?.fields()?.let { putAll(it) }
         homeMotion?.fields()?.let { putAll(it) }
+        photoRelink?.fields()?.let { putAll(it) }
         previewTiming?.fields()?.let { putAll(it) }
         detailTiming?.fields()?.let { putAll(it) }
         previewFailureStage?.let { put("previewFailureStage",it.name) }
@@ -595,6 +597,7 @@ data class SafeInfo(
             motionPreview=MotionPreviewDiagnosticInfo.parse(fields),
             motionInput=MotionInputDiagnosticInfo.parse(fields),
             homeMotion=HomeMotionDiagnosticInfo.parse(fields),
+            photoRelink=PhotoRelinkDiagnosticInfo.parse(fields),
             previewTiming=PreviewTimingSnapshot.parse(fields),
             detailTiming=DetailTimingSnapshot.parse(fields),
             previewFailureStage=PreviewFailureStage.entries.firstOrNull { it.name==fields["previewFailureStage"] },

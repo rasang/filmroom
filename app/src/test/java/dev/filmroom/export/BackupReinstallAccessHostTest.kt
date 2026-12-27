@@ -9,6 +9,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.io.ExportFormat
+import dev.filmroom.diagnostics.*
+import dev.filmroom.effects.EffectExportSize
+import dev.filmroom.effects.EffectPhotoAccess
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import dev.filmroom.model.EditorState
 import org.junit.Assert.*
 import org.junit.Test
@@ -73,6 +79,104 @@ class BackupReinstallAccessHostTest {
         assertTrue("legacy record may be explicitly confirmed without an old filename",BackupMediaLink.selectedMatches(app,row.copy(outputName=null),document))
         app.contentResolver.releasePersistableUriPermission(document,Intent.FLAG_GRANT_READ_URI_PERMISSION)
         assertFalse(BackupMediaLink.readable(app,row))
+    }
+    @Test fun pickerFailuresReachSharedReportWithoutNamesOrUris() = runBlocking {
+        Diagnostics.initialize(app)
+        val p = provider("docs", document)
+        val row = job()
+        val store = ExportJobStore(File(app.cacheDir, "picker-${System.nanoTime()}"))
+        store.update(row)
+        val secret = "PRIVATE-PICKER-NAME.jpg"
+        val attempts = linkedMapOf<Long, RelinkReason>()
+        suspend fun pick(reason: RelinkReason, uri: Uri = document,
+                         grant: OriginalPhotoGrant = OriginalPhotoGrant.PERSISTED) {
+            val flow = 7000L + attempts.size
+            attempts[flow] = reason
+            val status = try {
+                EffectPhotoAccess.select(uri, original = false, viewfinder = true, correlationId = flow,
+                    decode = { onSize ->
+                        if (reason == RelinkReason.DECODE_FAILED) throw java.io.IOException(secret)
+                        if (reason == RelinkReason.CANCELLED) throw CancellationException(secret)
+                        onSize(EffectExportSize(32, 24))
+                    },
+                    remember = { info ->
+                        EffectPhotoAccess.remember(app, store, row.id, row.mediaUri, uri, info, retain = { grant })
+                    })
+            } catch (e: CancellationException) {
+                assertEquals(RelinkReason.CANCELLED, reason)
+                return
+            }
+            val expected = when (reason) {
+                RelinkReason.DECODE_FAILED -> EffectPhotoAccess.Status.DECODE_FAILED
+                RelinkReason.PERMISSION_NOT_RETAINED -> EffectPhotoAccess.Status.TEMPORARY_PERMISSION
+                RelinkReason.SAVED -> EffectPhotoAccess.Status.SAVED
+                else -> EffectPhotoAccess.Status.INVALID_RESULT
+            }
+            assertEquals(reason.name, expected, status)
+            if (reason != RelinkReason.SAVED) assertEquals(row, store.get(row.id))
+        }
+
+        pick(RelinkReason.DECODE_FAILED)
+        pick(RelinkReason.CANCELLED)
+        pick(RelinkReason.INVALID_URI, Uri.parse("content://media/external/images/media"))
+        pick(RelinkReason.PERMISSION_NOT_RETAINED, grant = OriginalPhotoGrant.TEMPORARY_ONLY)
+        pick(RelinkReason.PERMISSION_LOST)
+        app.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            p.permitted = false
+            pick(RelinkReason.NAME_UNAVAILABLE)
+            p.permitted = true
+            p.name = secret
+            pick(RelinkReason.NAME_MISMATCH)
+            p.name = row.outputName!!
+            shadowOf(app.contentResolver).registerInputStreamSupplier(document) { byteArrayOf(1, 2).inputStream() }
+            pick(RelinkReason.SIZE_UNAVAILABLE)
+            val wrong = png(40, 30)
+            shadowOf(app.contentResolver).registerInputStreamSupplier(document) { wrong.inputStream() }
+            pick(RelinkReason.SIZE_MISMATCH)
+            val right = png()
+            shadowOf(app.contentResolver).registerInputStreamSupplier(document) { right.inputStream() }
+            pick(RelinkReason.SAVED)
+            assertEquals(document.toString(), store.get(row.id)!!.mediaUri)
+        } finally {
+            app.contentResolver.releasePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val log = Diagnostics.prepareShare(5).file.readText()
+        assertFalse(log.contains(secret))
+        assertFalse(log.contains(document.toString()))
+        assertFalse(log.contains(row.outputName!!))
+        val events = JSONObject(log.substringAfter("=== BEGIN DIAGNOSTICS JSON V1 ===")
+            .substringBefore("=== END DIAGNOSTICS JSON V1 ===")).getJSONArray("events")
+        val ends = (0 until events.length()).map { events.getJSONObject(it) }.filter {
+            it.getString("stage") == "END" && it.getJSONObject("info").has("relinkCorrelationId")
+        }
+        for ((flow, reason) in attempts) {
+            val event = ends.single { it.getJSONObject("info").getLong("relinkCorrelationId") == flow }
+            val info = event.getJSONObject("info")
+            assertEquals(reason.name, info.getString("relinkReason"))
+            assertEquals("OUTPUT", info.getString("relinkTarget"))
+            assertTrue(info.getBoolean("relinkViewfinder"))
+            when (reason) {
+                RelinkReason.INVALID_URI -> assertFalse(info.getBoolean("relinkUriValid"))
+                RelinkReason.PERMISSION_NOT_RETAINED -> assertEquals("TEMPORARY_ONLY", info.getString("relinkGrant"))
+                RelinkReason.PERMISSION_LOST -> assertFalse(info.getBoolean("relinkPersistedRead"))
+                RelinkReason.NAME_MISMATCH -> assertFalse(info.getBoolean("relinkNameMatches"))
+                RelinkReason.SIZE_UNAVAILABLE -> {
+                    assertEquals(32, info.getInt("relinkDecodedWidth"))
+                    assertFalse(info.has("relinkActualWidth"))
+                }
+                RelinkReason.SIZE_MISMATCH -> {
+                    assertTrue(info.getBoolean("relinkNameMatches"))
+                    assertEquals(32, info.getInt("relinkExpectedWidth"))
+                    assertEquals(24, info.getInt("relinkExpectedHeight"))
+                    assertEquals(40, info.getInt("relinkActualWidth"))
+                    assertEquals(30, info.getInt("relinkActualHeight"))
+                }
+                RelinkReason.CANCELLED -> assertEquals("CANCELLED", event.getString("outcome"))
+                RelinkReason.SAVED -> assertEquals("SUCCESS", event.getString("outcome"))
+                else -> assertEquals("FAILED", event.getString("outcome"))
+            }
+        }
     }
     @Test fun relinkIsAtomicArchiveOnlyPreservesSourceAndRejectsStaleCallback() {
         val source=job();val root=File(app.cacheDir,"relink-${System.nanoTime()}");val store=ExportJobStore(root)

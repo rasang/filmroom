@@ -3,6 +3,7 @@ package dev.filmroom.effects
 import android.app.Application
 import android.net.Uri
 import dev.filmroom.export.*
+import dev.filmroom.diagnostics.*
 import dev.filmroom.io.ExportFormat
 import dev.filmroom.model.EditorState
 import java.io.File
@@ -22,7 +23,10 @@ class EffectPhotoAccessHostTest {
  private fun row(original:String?="content://docs/original")=ExportJob(UUID.randomUUID().toString(),1,EditorState(),20,30,ExportFormat.PNG,95,
     state=ExportJobState.COMPLETED,mediaUri="content://docs/exported",outputName="out.png",originalUri=original)
  private fun remember(s:ExportJobStore,j:ExportJob,original:Boolean=true,expected:String?=if(original)j.originalUri else j.mediaUri,grant:Boolean=true,name:String?="out.png")=
-    EffectPhotoAccess.remember(context,s,j.id,original,expected,Uri.parse("content://docs/reselected"),retain={grant},outputName={name})
+    EffectPhotoAccess.remember(context,s,j.id,expected,Uri.parse("content://docs/reselected"),
+        PhotoRelinkDiagnosticInfo(if(original)RelinkTarget.ORIGINAL else RelinkTarget.OUTPUT),
+        retain={if(grant)OriginalPhotoGrant.PERSISTED else OriginalPhotoGrant.TEMPORARY_ONLY},
+        checkOutput={BackupMediaLink.Selection(if(name==null)RelinkReason.NAME_UNAVAILABLE else null,verifiedName=name)}).status
  @Test fun sourceRelinkSurvivesFreshStoreAndNeverTouchesOutput(){
   val s=store();val j=row();s.update(j)
   assertEquals(EffectPhotoAccess.Status.SAVED,remember(s,j))

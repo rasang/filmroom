@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import dev.filmroom.diagnostics.RelinkReason
 
 /** A stored URI is an address, never a restored permission grant. */
 internal object BackupMediaLink {
@@ -81,11 +82,30 @@ internal object BackupMediaLink {
         context.contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{c->if(c.moveToFirst())c.getString(0)else null}
             ?.takeIf{it.isNotBlank() && it.length<=255 && !it.contains('/') && !it.contains('\\')}
     }catch(_:Exception){null}
-    fun selectedMatches(context:Context,job:ExportJob,uri:Uri):Boolean {
-        if(!validOutput(uri.toString()) || !granted(context,uri))return false
-        return try {
-            val name=selectedName(context,uri) ?: return false
-            (job.outputName==null || name==job.outputName) && dimensions(context,uri)?.let{sameSize(job,it)}==true
-        }catch(_:Exception){false}
+    /** Only the store receives the verified name. Never pass it to diagnostics. */
+    class Selection(
+        val failure: RelinkReason?,
+        val persistedRead: Boolean? = null,
+        val nameMatches: Boolean? = null,
+        val size: Pair<Int, Int>? = null,
+        val verifiedName: String? = null,
+    )
+
+    fun checkSelection(context: Context, job: ExportJob, uri: Uri): Selection {
+        if (!validOutput(uri.toString())) return Selection(RelinkReason.INVALID_URI)
+        val persisted = try { granted(context, uri) }
+            catch (_: Exception) { return Selection(RelinkReason.PERMISSION_CHECK_FAILED) }
+        if (!persisted) return Selection(RelinkReason.PERMISSION_LOST, persistedRead = false)
+        val name = selectedName(context, uri)
+            ?: return Selection(RelinkReason.NAME_UNAVAILABLE, persistedRead = true)
+        val matches = job.outputName?.let { it == name }
+        if (matches == false) return Selection(RelinkReason.NAME_MISMATCH, true, false)
+        val size = try { dimensions(context, uri) } catch (_: Exception) { null }
+            ?: return Selection(RelinkReason.SIZE_UNAVAILABLE, true, matches)
+        if (!sameSize(job, size)) return Selection(RelinkReason.SIZE_MISMATCH, true, matches, size)
+        return Selection(null, true, matches, size, verifiedName = name)
     }
+
+    fun selectedMatches(context: Context, job: ExportJob, uri: Uri) =
+        checkSelection(context, job, uri).verifiedName != null
 }
