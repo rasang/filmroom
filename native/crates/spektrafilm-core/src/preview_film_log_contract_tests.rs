@@ -55,6 +55,7 @@ fn whole_preview_validation_cancellation_and_source_shape_do_not_submit() {
 fn exact_prefix_key_covers_every_camera_and_halation_field_and_rejects_nonfinite() {
     let p=pipe();let key=p.gpu_film_log_prefix_key("verified-data-a").unwrap();
     assert_ne!(Some(key.clone()),p.gpu_film_log_prefix_key("verified-data-b"));
+    assert_ne!(key,p.clone().with_export_optics().gpu_film_log_prefix_key("verified-data-a").unwrap());
     assert!(p.gpu_film_log_prefix_key("").is_none());
     fn change(value:&mut serde_json::Value) {
         match value {

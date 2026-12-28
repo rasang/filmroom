@@ -2191,11 +2191,20 @@ impl WgpuBackend {
         // buffers `buf_a` / `buf_b` are reused as blur input/mid; the new
         // `buf_c` and `buf_d` hold the scatter outputs and the halation
         // accumulator. None of this is touched when `p.halation` is `None`.
-        let fast_prefix = matches!(partial,Some(ExportReadback::Log(_))) && p.multiscale_origin.is_some()
-            && p.image.f32_data().is_some() && stop == crate::ChainStop::FilmLog
-            && p.start_at == crate::ChainStart::Rgb
-            && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_none())
-            && p.diffusion.is_none() && p.camera_lens_blur_px.is_none();
+        // Changing the export tile plan must not change the halation model.
+        // A tiny exposure difference can change an individual grain count.
+        // Keep fence coalescing and scratch recycling local to the log pass.
+        let log_tile = matches!(partial, Some(ExportReadback::Log(_)))
+            && stop == crate::ChainStop::FilmLog;
+        // ScatteredRaw feeds a separate physical back-reflection pass. Its
+        // partial parameters do not carry the physical kernels yet.
+        let export_optics = matches!(stop, crate::ChainStop::FilmLog
+                | crate::ChainStop::Full | crate::ChainStop::PrintLinear)
+            && p.multiscale_origin.is_some() && p.image.f32_data().is_some()
+            && p.start_at == crate::ChainStart::Rgb && p.camera_lens_blur_px.is_none()
+            && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_none()
+                && (log_tile || h.export_optics));
+        let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
             && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
             && p.start_at == crate::ChainStart::FilmLog && !p.defer_gamut_to_cpu
@@ -2212,7 +2221,7 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
-                    p.multiscale_origin, fast_prefix, fast_prefix && upload.is_some(),
+                    p.multiscale_origin, export_optics, fast_prefix && upload.is_some(),
                 )
             })
         } else {
@@ -7554,7 +7563,7 @@ mod resident_dispatch_tests {
             print_density_curves:&CURVES,print_gamma:1.,print_channel_density:&SPECTRAL,
             print_base_density:&BASE,preflash:[0.01;3],viewing_illuminant:&LIGHT,
             scan_normalization:10.,scan_xyz_to_rgb:&MATRIX,bw_xyz_remap:None,scan_film:false,
-            halation:Some(crate::HalationGpuParams{back_reflection:None,scatter_amount:0.25,scatter_core_px:0.6,
+            halation:Some(crate::HalationGpuParams{export_optics:false,back_reflection:None,scatter_amount:0.25,scatter_core_px:0.6,
                 scatter_tail_px:1.2,scatter_tail_weight:[0.2,0.3,0.4],halation_amount:0.3,
                 halation_strength_avg:0.1,halation_a_tot:[0.03;3],halation_first_sigma_px:0.7,
                 halation_n_bounces:3,halation_bounce_decay:0.5,halation_renormalize:true}),

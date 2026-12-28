@@ -831,6 +831,8 @@ pub struct HalationComponentGpu {
 /// reflection keeps all four fitted components and their per-channel widths.
 #[derive(Debug, Clone, Copy)]
 pub struct HalationGpuParams {
+    /// Explicit export scope, including the print diffusion prepass.
+    pub export_optics: bool,
     /// Four physical PSF components, with independently calibrated RGB widths.
     pub back_reflection: Option<[HalationComponentGpu; 4]>,
     pub scatter_amount: f32,

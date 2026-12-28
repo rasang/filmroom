@@ -9,8 +9,8 @@ mod combo;
 
 // Export ownership semantics are independent of the preview/detail protocol.
 // Every export checkpoint, global-field/FilmLog reuse key, and reuse probe uses this ID.
-pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v4";
-pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v8";
+pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v5";
+pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v9";
 const PREVIOUS_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v6";
 const PREVIOUS_GPU_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v2";
 const LEGACY_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v4";
@@ -810,7 +810,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         progress.end_work();progress.finish_stage();stages.push(StageMetrics{stage:"auto_exposure",elapsed_ms:at.elapsed().as_secs_f64()*1000.});Some(ev)
     }else{None};
     cancel(cancelled)?;
-    let pipe=std::sync::Arc::new(Pipeline::new_with_spectral(film.clone(),paper.clone(),p,data_dir).map_err(|_|err("PIPELINE_ERROR"))?);
+    let pipe=std::sync::Arc::new(Pipeline::new_with_spectral(film.clone(),paper.clone(),p,data_dir).map_err(|_|err("PIPELINE_ERROR"))?.with_export_optics());
     let pitch=params.camera.pixel_size_um_override.unwrap_or(params.camera.film_format_mm*1000./width.max(height)as f32);
     let halo=pipe.banded_halo_pixels(pitch);
     let resident_fields=pipe.gpu_diffusion_working_bytes(width,height).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
@@ -1844,13 +1844,26 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
  #[test]
  #[ignore = "Controlled multi-megapixel GPU comparison; explicit resource window required"]
  fn film_log_same_input_benchmark(){
+  compare_film_log_split(1536,2048,"glimmerglass");
+ }
+
+ #[test]
+ fn grain_and_wide_halation_match_both_export_plans(){
+  if crate::mobile::full_chain_gpu().is_none() {
+   assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(),Ok("1"));return;
+  }
+  // Keep grain enabled so small exposure changes that alter particle counts
+  // are observable. Odd dimensions also exercise the last reduced cell.
+  compare_film_log_split(257,263,"off");
+ }
+
+ fn compare_film_log_split(w:u32,h:u32,filter:&str){
   let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-  let mut m=crate::mobile::MobileParams::default();m.mode="export".into();m.diffusion_filter="glimmerglass".into();
-  // Synthetic 3MP field at the recorded 50MP pixel pitch. Not the user's photo,
-  // not a smaller-resolution export of it, and not a physical-device timing.
-  let(w,h)=(1536u32,2048u32);m.film_format_mm=35.*h as f64/8192.;
+  let mut m=crate::mobile::MobileParams::default();m.mode="export".into();m.diffusion_filter=filter.into();
+  // Synthetic field at the recorded 50MP pixel pitch.
+  m.film_format_mm=35.*h as f64/8192.;
   let film=spektrafilm_core::profile::load_profile_by_name(&data,&m.film_stock).unwrap();let paper=spektrafilm_core::profile::load_profile_by_name(&data,&m.paper_stock).unwrap();
-  let params=m.runtime_for_film(&film);let root=std::env::temp_dir().join(format!("filmlog-benchmark-{}",std::process::id()));fs::create_dir(&root).unwrap();
+  let params=m.runtime_for_film(&film);let root=std::env::temp_dir().join(format!("filmlog-benchmark-{w}x{h}-{}",std::process::id()));fs::create_dir(&root).unwrap();
   struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}let _cleanup=Cleanup(root.clone());
   let input=root.join("input.rgb");let mut file=File::create(&input).unwrap();
   for y in 0..h {let row:Vec<u8>=(0..w*3).flat_map(|i|(0.03f32+((i*17+y*23)%997)as f32/1100.).to_le_bytes()).collect();file.write_all(&row).unwrap();}drop(file);
@@ -1952,6 +1965,9 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
   let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
   let mut m=crate::mobile::MobileParams::default();m.mode="export".into();m.film_stock="cinestill_800t".into();m.paper_stock="kodak_2383".into();m.grain_amount=0.;m.diffusion_filter="black_pro_mist".into();m.print_diffusion_filter="glimmerglass".into();
   let film=spektrafilm_core::profile::load_profile_by_name(&data,&m.film_stock).unwrap();let paper=spektrafilm_core::profile::load_profile_by_name(&data,&m.paper_stock).unwrap();
+  // Exercise a scatter tail wide enough to trigger reduced sampling if
+  // the physical ScatteredRaw stage ever opts into export halation.
+  m.scatter_size=3.;
   let mut params=m.runtime_for_film(&film);params.camera.pixel_size_um_override=Some(35_000./6000.);let(w,h)=(257u32,263u32);
   assert!(Pipeline::new(film.clone(),paper.clone(),params.clone()).gpu_physical_components(w,h).is_some());
   let root=std::env::temp_dir().join(format!("gpu-cinestill-staged-{}",std::process::id()));fs::create_dir(&root).unwrap();

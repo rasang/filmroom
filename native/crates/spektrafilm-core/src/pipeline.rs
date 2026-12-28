@@ -154,6 +154,8 @@ pub struct Pipeline {
     spectral: Arc<crate::prepared_spectral::PreparedSpectral>,
     /// Constructor-captured provenance survives with_params without pretending to rebuild front assets.
     film_log_front_identity: Option<String>,
+    // Explicit scope: detail and preview also use the F32 resident chain.
+    export_optics: bool,
     /// Print exposure normalization factor (1/geomean of midgray raw through enlarger).
     print_exposure_factor: f64,
     /// Filtered enlarger illuminant for printing stage (f64 for Python parity).
@@ -320,6 +322,13 @@ impl Pipeline {
     /// Accessor for the constant preflash raw vector (parity tests / debug).
     pub fn preflash_raw(&self) -> [f64; 3] {
         self.preflash_raw
+    }
+
+    /// Use a common halation model across the export prepass and both tile plans.
+    /// Reference renders always retain the full kernel.
+    pub fn with_export_optics(mut self) -> Self {
+        self.export_optics = true;
+        self
     }
 
     /// Return a copy of this calibrated pipeline with updated runtime params.
@@ -701,6 +710,7 @@ impl Pipeline {
             donor_grain: None,
             spectral: Arc::new(crate::prepared_spectral::PreparedSpectral::without_lut(front_illuminant)),
             film_log_front_identity: None,
+            export_optics: false,
             print_exposure_factor: 1.0,
             print_illuminant,
             preflash_raw: [0.0; 3],
@@ -970,6 +980,7 @@ impl Pipeline {
             donor_grain: None,
             spectral,
             film_log_front_identity,
+            export_optics: false,
             print_exposure_factor: calibration.print_exposure_factor,
             print_illuminant: calibration.print_illuminant,
             preflash_raw: calibration.preflash_raw,
@@ -1840,6 +1851,7 @@ impl Pipeline {
             "version": 1, "data": scientific_data_revision, "front": front,
             "camera": camera,
             "multiscaleOptics": !self.params.gpu_render_mode.is_reference(),
+            "exportOptics": self.export_optics,
             "pitch": self.params.camera.pixel_size_um_override.into_iter().collect::<Vec<_>>(),
             "meteredEv": self.params.camera.preview_metered_ev.into_iter().collect::<Vec<_>>(),
             "halation": self.params.film_render.halation,
@@ -2980,6 +2992,7 @@ impl Pipeline {
                 (h.halation_strength[2] * h.halation_amount) as f32,
             ];
             Some(spektrafilm_gpu::HalationGpuParams {
+                export_optics: self.export_optics,
                 back_reflection: if reflect && h.back_reflection && h.base_thickness_um > 0.0 {
                     Some(spektrafilm_math::halation::back_reflection_components(
                         h.base_thickness_um, h.halation_spatial_scale, h.halation_amount, pix_um as f64,

@@ -313,7 +313,7 @@ class EncodedExportQueueHostTest {
         val gpu = File(dir, "checkpoint/gpu-v41-approx-filmlog-ae-v7").apply { check(mkdirs()) }
         val link = File(gpu, "staging-output.tmp")
         java.nio.file.Files.createLink(link.toPath(), result.toPath())
-        val copy = File(dir, "checkpoint/gpu-v41-approx-filmlog-ae-v8/staging-output.tmp")
+        val copy = File(dir, "checkpoint/gpu-v41-approx-filmlog-ae-v9/staging-output.tmp")
         check(copy.parentFile!!.mkdirs())
         copy.writeText("private pending copy")
         val pending = File(copy.parentFile, "pending/0.bin")
