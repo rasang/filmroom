@@ -257,7 +257,7 @@ struct PackedCore {
 
 impl PackedCore {
     fn write(mut self, out: &mut File, stride: u32, exposure: f64,
-             mut proof: Option<&mut crate::film_log_reuse::Lease<'_>>) -> Result<u64> {
+             mut proof: Option<crate::film_log_reuse::RowProof<'_>>) -> Result<u64> {
         let data = &mut self.rgb.data;
         if exposure != 1.0 {
             for v in data.iter_mut() { *v = (f64::from(*v) * exposure) as f32; }
@@ -275,7 +275,7 @@ impl PackedCore {
             std::os::unix::fs::FileExt::write_all_at(out, line, offset).map_err(io)?;
             #[cfg(not(unix))]
             { out.seek(SeekFrom::Start(offset)).map_err(io)?; out.write_all(line).map_err(io)?; }
-            if let Some(lease) = proof.as_deref_mut() { lease.record(self.x, y, line); }
+            if let Some(proof) = proof.as_mut() { proof.record(self.x, y, line); }
         }
         Ok(bytes.len() as u64)
     }
@@ -334,8 +334,14 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     // On f64 builds the removed widening allocation accounted for 24 bytes
     // per expanded pixel. Use 12 for the next input and 12 for its upload. Use the free
     // donor slot for a previous readback, without changing the tile plan.
+    // A cold lease reads ordinary input / freshly written FilmLog. The
+    // prefix writer can generate its row proofs in the same scoped task.
+    // Cache hits must still verify *every* prefetched row before use, so
+    // keep their authenticated reads and corruption replay synchronous.
+    let verified_read = phase == TilePhase::FromFilmLog
+        && log_cache.as_ref().is_some_and(|cache| cache.is_hit());
     let parallel_io = compact_io && cfg!(feature="precision-f64")
-        && pipe.donor_grain.is_none() && log_cache.is_none()
+        && pipe.donor_grain.is_none() && !verified_read
         && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 3;
     #[cfg(not(feature = "resource-audit"))]
     let _tile_scope = compact_io.then(|| gpu.export_tile_scope(u64::from(plan.expanded_width) * u64::from(plan.expanded_rows)));
@@ -386,14 +392,13 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             if ew>plan.expanded_width||eh>plan.expanded_rows{return Err(err("GPU_MEMORY_BUDGET"));}
             *tile_index+=1;
             progress.gpu_event(GpuWorkProgress{tile_index:*tile_index,tile_total,completed_submits:gpu.thread_submits().saturating_sub(submits_before),..geometry});
-            let cached=phase==TilePhase::FromFilmLog&&log_cache.as_ref().is_some_and(|cache|cache.is_hit());
             let read_start=Instant::now();
             let values=if let Some((rect,values))=prefetched.take() {
                 if rect != [left,top,ew,eh] { return Err(err("INVALID_OUTPUT_SHAPE")); }
                 bytes_read+=values.len() as u64*4;
                 TILE_IO_MS.with(|c|{let mut t=c.get();t[3]+=values.upload_ms;c.set(t);});
                 values
-            } else if cached {
+            } else if verified_read {
                 log_cache.as_deref_mut().unwrap().read_rect(left,top,ew,eh,cancelled)
                     .map_err(|e|if e.kind()==std::io::ErrorKind::Interrupted{io(e)}else{err("FILMLOG_CACHE_CORRUPT")})?.into()
             }else{let values=read_rect(input,width,height,left,top,ew,eh)?;bytes_read+=values.len()as u64*4;values.into()};
@@ -466,6 +471,11 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                 let completed=prev.as_ref().filter(|p|p.x+p.rgb.width==width)
                     .map(|p|p.y+p.rgb.height);
                 let mut progress_io=Ok(());
+                // Exactly one previous core can be outstanding. The scope
+                // joins before the next borrow or the final synchronous tile.
+                let proof = if phase == TilePhase::FilmLog {
+                    log_cache.as_deref_mut().and_then(|c| c.row_proof())
+                } else { None };
                 let (current, done) = rayon::in_place_scope(|scope| {
                     if let Some(rect @ [l,t,w,h]) = next {
                         let dest = &mut read;
@@ -488,7 +498,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                     if let Some(tile) = prev {
                         let dest=&mut write;
                         let writer=&mut out;
-                        scope.spawn(move |_| { *dest = tile.write(writer, width, exposure, None); });
+                        scope.spawn(move |_| { *dest = tile.write(writer, width, exposure, proof); });
                     }
                     (render(), Instant::now())
                 });
@@ -532,7 +542,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                         previous_core=Some(tile);
                     } else {
                         let at = Instant::now();
-                        let proof=if phase==TilePhase::FilmLog {log_cache.as_deref_mut()} else {None};
+                        let proof=if phase==TilePhase::FilmLog {log_cache.as_deref_mut().and_then(|c|c.row_proof())} else {None};
                         written+=tile.write(&mut out, width, exposure, proof)?;
                         if right==width {complete_rows=end;}
                         record_io(1, at);
@@ -1131,7 +1141,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             if let Some(cache)=film_log_cache.as_mut(){cache.begin_prefix(cancelled);}
             progress.begin_work("gpu_tiled_chain");let at=Instant::now();
             let before_wait=gpu.thread_batch_ms()[0];
-            let overlap_log_sync = !spatial && film_log_cache.is_none()
+            let overlap_log_sync = !spatial
                 && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 4;
             let (r,w)=render_prefix(&pipe,gpu,fields.as_ref(),input,&log_path,width,height,prefix_halo,prefix,spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,film_log_cache.as_mut(),overlap_log_sync.then_some(&mut log_writer))?;
             film_log_guard=Some(OutputGuard{path:log_path.clone(),keep:false});
@@ -1146,9 +1156,9 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         let capture_edge=negative.as_ref().map(|a|a.edge());
         let at=Instant::now();
         let before_wait=gpu.thread_batch_ms();
-        // A fresh non-reusable FilmLog is a read-only scratch plane. Its
+        // A fresh FilmLog is read-only until the suffix joins. Its
         // flush may overlap the suffix, but even a late I/O failure aborts
-        // the export and cannot leave an apparently valid checkpoint.
+        // the export before checkpoint or FilmLog cache publication.
         let mut suffix_pass = || render_tiles(&pipe,gpu,fields.as_ref(),&log_path,output,width,height,suffix_halo,suffix,edge.as_ref(),TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,film_log_cache.as_mut(),checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))));
         let suffix_result = if let Some(writer)=log_writer.take() {
             let mut synced=Ok(());
@@ -1841,6 +1851,80 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
    eprintln!("ADAPTIVE_PLAN {w}x{h} halo={halo} core={}x{} cost={chosen:?}",p.width,p.rows);
   }
  }
+ #[cfg(unix)]
+ #[test]
+ #[ignore = "Serial GPU export with the Android worker pool, scratch files and a live FilmLog lease"]
+ fn pooled_film_log_repeatability() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data").canonicalize().unwrap();
+    let root = std::env::temp_dir().join(format!("pooled-filmlog-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let _cleanup = Cleanup(root.clone());
+    fs::create_dir(root.join("files")).unwrap();
+    fs::create_dir(root.join("cache")).unwrap();
+    let local = root.join("files/data");
+    std::os::unix::fs::symlink(data, &local).unwrap();
+    let (w, h) = (1536u32, 2048u32);
+    let mut m = crate::mobile::MobileParams::default();
+    m.mode = "export".into();
+    m.film_stock = "kodak_portra_400".into();
+    m.paper_stock = "kodak_portra_endura".into();
+    m.auto_exposure = true;
+    m.diffusion_filter = "off".into();
+    m.film_format_mm = 35. * h as f64 / 8192.;
+    let film = spektrafilm_core::profile::load_profile_by_name(&local, &m.film_stock).unwrap();
+    let paper = spektrafilm_core::profile::load_profile_by_name(&local, &m.paper_stock).unwrap();
+    let mut params = m.runtime_for_film(&film);
+    params.camera.pixel_size_um_override = Some(35000. / 8192.);
+    let input = root.join("input.rgb");
+    let mut file = File::create(&input).unwrap();
+    for y in 0..h {
+        let row: Vec<u8> = (0..w*3).flat_map(|i| (0.03f32 + ((i*17+y*23)%997) as f32 / 1100.).to_le_bytes()).collect();
+        file.write_all(&row).unwrap();
+    }
+    drop(file);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let mut reference = None;
+    for (i, mode) in ["cold", "hit", "serial"].into_iter().enumerate() {
+        let job = root.join(mode);
+        fs::create_dir(&job).unwrap();
+        let output = job.join("output.rgb");
+        let run = || {
+            // Hold the grid fixed across cache admission. Without the cap
+            // the extra 5 MiB would cost a tile on this small fixture and
+            // the production planner would correctly decline the lease.
+            struct Reset(Option<u32>);
+            impl Drop for Reset {
+                fn drop(&mut self) { FILMLOG_TEST_CORE_ROWS.set(self.0); }
+            }
+            let _reset = Reset(FILMLOG_TEST_CORE_ROWS.replace(Some(448)));
+            let mut reporter = crate::streamed_progress::Reporter::new(|_| {});
+            crate::export_reuse::with_disk_reserve((i != 2).then_some(64*1024*1024), || {
+                export_with_split(&params, &m.film_stock, &m.paper_stock, &film, &paper, &local,
+                    &input, &output, Some(&job.join("checkpoint")), w, h, 512, 0.5, &mut || false,
+                    &mut reporter, Some(true))
+            }).unwrap()
+        };
+        let metrics = if i == 2 { run() } else { pool.install(run) };
+        assert!(metrics.gpu.active && metrics.gpu.gpu_batches > 0);
+        eprintln!("POOL mode={mode} ms={:.1} submits={} {:?}", metrics.elapsed_ms, metrics.gpu.gpu_batches,
+            metrics.stages.iter().map(|s| (s.stage, s.elapsed_ms.round() as u64)).collect::<Vec<_>>());
+        let expected = ["gpu_film_log_cache_committed", "gpu_film_log_cache_hit", "gpu_film_log_cache_unavailable"];
+        assert!(metrics.stages.iter().any(|s| s.stage == expected[i]));
+        #[cfg(feature="precision-f64")]
+        if mode == "cold" {
+            assert!(metrics.stages.iter().any(|s| s.stage == "in_backup_worker"));
+            assert!(metrics.stages.iter().any(|s| s.stage == "in_log_sync"));
+        }
+        let bytes = fs::read(&output).unwrap();
+        assert_eq!(bytes.len(), w as usize * h as usize * 12);
+        if let Some(original) = &reference {
+            assert!(original == &bytes, "f32 output changed on {mode}");
+        } else { reference = Some(bytes); }
+    }
+ }
+
  #[test]
  #[ignore = "Controlled multi-megapixel GPU comparison; explicit resource window required"]
  fn film_log_same_input_benchmark(){

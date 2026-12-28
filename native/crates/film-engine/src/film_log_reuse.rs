@@ -66,7 +66,36 @@ fn cache_root(data:&Path)->Option<PathBuf>{let app=data.parent()?.parent()?;let 
 /// actual free space; normal admission remains authoritative.
 pub(crate) fn trim_for_reserve(data:&Path,reserve:u64){let Some(root)=cache_root(data)else{return};trim_in(global(),&root,reserve);}
 fn trim_in(state:&Mutex<State>,root:&Path,reserve:u64){let Ok(mut s)=state.try_lock()else{return};if !fs::symlink_metadata(&root).is_ok_and(|m|m.is_dir()){return;}let Ok(_lock)=process_lock(&root)else{return};if s.root.as_ref().is_some_and(|old|old!=root){return;}s.root=Some(root.to_owned());if s.entry.is_none()||!admitted(free(&root),reserve,0){let _=retire(&mut s);}}
-struct Writer {file:File,hash:Sha256,count:u64,failed:bool}
+struct Writer {file:io::BufWriter<File>,hash:Sha256,count:u64,failed:bool}
+
+/// Only the ordered proof stream may travel with a scoped row writer. Cache
+/// admission, validation and publication stay on the thread holding the lease.
+pub(crate) struct RowProof<'a> {
+    writer: &'a mut Writer,
+    shape: Shape,
+    bytes_written: &'a mut u64,
+}
+impl RowProof<'_> {
+    pub(crate) fn record(&mut self, x: u32, y: u32, bytes: &[u8]) {
+        let w = &mut self.writer;
+        if w.failed { return; }
+        if x >= self.shape.width || y >= self.shape.height || x % self.shape.core_width != 0
+            || self.shape.index(x, y) != w.count
+            || bytes.len() != self.shape.core_width.min(self.shape.width - x) as usize * 12
+        {
+            w.failed = true;
+            return;
+        }
+        let digest = digest(bytes);
+        if w.file.write_all(&digest).is_err() {
+            w.failed = true;
+            return;
+        }
+        w.hash.update(&digest);
+        w.count += 1;
+        *self.bytes_written += 32;
+    }
+}
 struct Reader {file:File,proofs:Vec<u8>,row:Vec<u8>}
 pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Identity,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
 impl Lease<'static>{
@@ -114,19 +143,32 @@ impl<'a> Lease<'a>{
     pub(crate) fn invalidate(&mut self){self.reader=None;self.writer=None;self.pending=None;let _=retire(&mut self.state);}
     pub(crate) fn begin_prefix(&mut self,c:&mut impl FnMut()->bool){
         if self.reader.is_some(){return;}
-        let result:io::Result<Writer>=(||{check(c)?;retire(&mut self.state)?;let bytes=self.shape.proof_bytes().ok_or_else(invalid)?;if !admitted(free(self.root()),self.reserve,bytes){return Err(io::ErrorKind::StorageFull.into());}let file=owned_open(&self.root().join("pending.proof"),true,true)?;Ok(Writer{file,hash:Sha256::new(),count:0,failed:false})})();
+        let result:io::Result<Writer>=(||{check(c)?;retire(&mut self.state)?;let bytes=self.shape.proof_bytes().ok_or_else(invalid)?;if !admitted(free(self.root()),self.reserve,bytes){return Err(io::ErrorKind::StorageFull.into());}let file=owned_open(&self.root().join("pending.proof"),true,true)?;Ok(Writer{file:io::BufWriter::with_capacity(32*1024,file),hash:Sha256::new(),count:0,failed:false})})();
         self.writer=result.ok();
     }
-    /// Called only after the exact little-endian finite core bytes were written.
-    /// An optional proof write failure never fails the user's cold export.
-    pub(crate) fn record(&mut self,x:u32,y:u32,bytes:&[u8]){
-        let Some(w)=self.writer.as_mut().filter(|w|!w.failed)else{return};
-        if x%self.shape.core_width!=0||x>=self.shape.width||y>=self.shape.height||self.shape.index(x,y)!=w.count||bytes.len()!=(self.shape.core_width.min(self.shape.width-x)as usize*12){w.failed=true;return;}
-        let digest=digest(bytes);if w.file.write_all(&digest).is_err(){w.failed=true;return;}w.hash.update(&digest);w.count+=1;self.write_bytes+=32;
+    pub(crate) fn row_proof(&mut self) -> Option<RowProof<'_>> {
+        Some(RowProof {
+            writer: self.writer.as_mut()?,
+            shape: self.shape,
+            bytes_written: &mut self.write_bytes,
+        })
     }
-    pub(crate) fn finish_prefix(&mut self,c:&mut impl FnMut()->bool){
-        if let Some(w)=self.writer.take(){if !w.failed&&Some(w.count*32)==self.shape.proof_bytes()&&check(c).is_ok()&&w.file.sync_all().is_ok()&&check(c).is_ok(){self.pending=Some(w.hash.finish());return;}}
-        let _=remove(&self.root().join("pending.proof"));
+    /// Called only after the exact little-endian finite core bytes were written.
+    pub(crate) fn record(&mut self, x: u32, y: u32, bytes: &[u8]) {
+        if let Some(mut proof) = self.row_proof() { proof.record(x, y, bytes); }
+    }
+    pub(crate) fn finish_prefix(&mut self, c: &mut impl FnMut() -> bool) {
+        if let Some(mut w) = self.writer.take() {
+            // A failed write, including a deferred error on flush, discards
+            // only this optional cache. No digest is published before sync.
+            if !w.failed && Some(w.count * 32) == self.shape.proof_bytes() && check(c).is_ok()
+                && w.file.flush().is_ok() && w.file.get_ref().sync_all().is_ok() && check(c).is_ok()
+            {
+                self.pending = Some(w.hash.finish());
+                return;
+            }
+        }
+        let _ = remove(&self.root().join("pending.proof"));
     }
     pub(crate) fn read_rect(&mut self,x:u32,y:u32,width:u32,height:u32,c:&mut impl FnMut()->bool)->io::Result<Vec<f32>>{
         OWNER.validate(self.root())?;
@@ -166,7 +208,10 @@ impl<'a> Lease<'a>{
     pub(crate) fn disk_io(&self)->(u64,u64){(self.read_bytes,self.write_bytes)}
 }
 impl Drop for Lease<'_>{fn drop(&mut self){self.reader=None;self.writer=None;if !self.complete{let _=retire(&mut self.state);}let _=remove(&self.root().join("pending.proof"));}}
-fn digest(bytes:&[u8])->[u8;32]{let mut hash=Sha256::new();hash.update(bytes);let hex=hash.finish();let mut result=[0;32];for (i,pair)in hex.as_bytes().chunks_exact(2).enumerate(){fn digit(v:u8)->u8{match v{b'0'..=b'9'=>v-b'0',b'a'..=b'f'=>v-b'a'+10,_=>unreachable!("SHA-256 hex")}}result[i]=digit(pair[0])*16+digit(pair[1]);}result}
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
 
 #[cfg(test)] mod tests {
     use super::*;
@@ -181,9 +226,12 @@ fn digest(bytes:&[u8])->[u8;32]{let mut hash=Sha256::new();hash.update(bytes);le
     impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn shape()->Shape{Shape{width:13,height:11,core_width:5,core_rows:4}}
     fn bytes()->Vec<u8>{(0..13*11*3).flat_map(|i|{let v=if i==0{-0.0}else{(i as f32-200.)/17.};v.to_le_bytes()}).collect()}
-    fn stage(lease:&mut Lease<'_>,t:&Temp){
+    fn record_fixture(lease:&mut Lease<'_>,t:&Temp){
         let bytes=bytes();fs::write(t.spool(),&bytes).unwrap();lease.begin_prefix(&mut||false);
         for y in(0..11).step_by(4){for x in(0..13).step_by(5){for row in y..(y+4).min(11){lease.record(x,row,&bytes[(row*13+x)as usize*12..(row*13+(x+5).min(13))as usize*12]);}}}
+    }
+    fn stage(lease:&mut Lease<'_>,t:&Temp){
+        record_fixture(lease,t);
         lease.finish_prefix(&mut||false);assert!(lease.has_pending());
     }
     fn publish(state:&Mutex<State>,t:&Temp){let mut lease=Lease::open_in(state,&t.root(),t.key("prefix"),shape(),1).unwrap();stage(&mut lease,t);assert!(lease.complete(Some(&t.spool()),&mut||false));}
@@ -216,6 +264,23 @@ fn digest(bytes:&[u8])->[u8;32]{let mut hash=Sha256::new();hash.update(bytes);le
     #[test] fn cancellation_during_verified_read_stops_without_returning_pixels(){let t=Temp::new();let state=Mutex::new(State::default());publish(&state,&t);let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();assert!(lease.load(&mut||false));assert_eq!(lease.read_rect(0,0,13,11,&mut||true).unwrap_err().kind(),io::ErrorKind::Interrupted);}
     #[test] fn cancellation_after_rename_never_publishes(){let t=Temp::new();let state=Mutex::new(State::default());let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();stage(&mut lease,&t);let mut n=0;assert!(!lease.complete(Some(&t.spool()),&mut||{n+=1;n==2}));assert!(lease.state.entry.is_none());assert!(!lease.path().exists());assert!(!t.root().join("proof.bin").exists());}
     #[test] fn incomplete_or_out_of_order_prefix_cannot_publish(){for wrong in[false,true]{let t=Temp::new();let state=Mutex::new(State::default());let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();lease.begin_prefix(&mut||false);lease.record(if wrong{5}else{0},0,&bytes()[..60]);lease.finish_prefix(&mut||false);assert!(!lease.has_pending());assert!(!lease.complete(Some(&t.spool()),&mut||false));assert!(!lease.path().exists());}}
+    #[test]
+    fn buffered_proof_flush_failure_preserves_the_cold_spool() {
+        let t = Temp::new();
+        let state = Mutex::new(State::default());
+        let mut lease = Lease::open_in(&state, &t.root(), t.key("prefix"), shape(), 1).unwrap();
+        record_fixture(&mut lease, &t);
+        // The small fixture fits in the writer. Force the deferred write
+        // to fail by substituting a read-only handle before the flush.
+        let writer = lease.writer.as_mut().unwrap();
+        assert!(!writer.file.buffer().is_empty());
+        *writer.file.get_mut() = File::open(t.spool()).unwrap();
+        lease.finish_prefix(&mut || false);
+        assert!(!lease.has_pending());
+        assert!(!lease.complete(Some(&t.spool()), &mut || false));
+        assert!(!t.root().join("pending.proof").exists());
+        assert_eq!(fs::read(t.spool()).unwrap(), bytes());
+    }
     #[test] fn proof_io_failure_does_not_fail_or_consume_cold_spool(){let t=Temp::new();let state=Mutex::new(State::default());let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();fs::create_dir(t.root().join("pending.proof")).unwrap();fs::write(t.spool(),bytes()).unwrap();lease.begin_prefix(&mut||false);assert!(lease.writer.is_none());lease.finish_prefix(&mut||false);assert!(!lease.complete(Some(&t.spool()),&mut||false));assert_eq!(fs::read(t.spool()).unwrap(),bytes());}
     #[test] fn dropping_failed_or_quarantined_attempt_retires_entry(){let t=Temp::new();let state=Mutex::new(State::default());publish(&state,&t);{let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();assert!(lease.load(&mut||false));/* no healthy completion */}assert!(state.lock().unwrap().entry.is_none());assert!(!t.root().join("image.bin").exists());}
     #[test] fn process_restart_discards_untrusted_leftovers(){let t=Temp::new();let state=Mutex::new(State::default());publish(&state,&t);drop(state);let state=Mutex::new(State::default());let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();assert!(!lease.load(&mut||false));assert!(!lease.path().exists());assert_eq!(fs::read(t.root().join("owner-v1")).unwrap(),OWNER.marker);}

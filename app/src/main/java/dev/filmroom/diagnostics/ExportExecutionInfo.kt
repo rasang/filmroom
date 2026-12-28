@@ -8,10 +8,42 @@ enum class ExportPoolStatus(val id: String) {
     LOW_OR_UNKNOWN_CPU_SERIAL("low_or_unknown_cpu_serial_sampling"),
     POOL_UNAVAILABLE_SERIAL("pool_unavailable_serial_sampling")
 }
+/** Wall times and nested worker times overlap. Never add the two groups. */
+enum class ExportStageTime(val stage: String, val field: String) {
+    HASH("in_input_hash", "exportInputHashMs"),
+    DIFFUSION("gpu_diffusion_prepass", "exportDiffusionMs"),
+    PREFIX("gpu_film_log", "exportFilmLogMs"),
+    SUFFIX("gpu_from_film_log", "exportFromFilmLogMs"),
+    COMMIT("gpu_output_commit", "exportOutputCommitMs"),
+    READ("in_io_read", "exportReadMs"),
+    TAIL("in_io_tail", "exportIoTailMs"),
+    UPLOAD("in_upload_worker", "exportUploadWorkerMs"),
+    BACKUP("in_backup_worker", "exportBackupWorkerMs"),
+    LOG_WAIT("in_log_wait", "exportLogWaitMs"),
+    FINISH_WAIT("in_finish_wait", "exportFinishWaitMs"),
+    CACHE_HIT("gpu_film_log_cache_hit", "exportFilmLogHitMs"),
+    CACHE_MISS("gpu_film_log_cache_miss", "exportFilmLogMissMs");
+
+    companion object {
+        fun fromNative(metrics: JSONObject): Map<ExportStageTime, Double> {
+            val stages = metrics.optJSONArray("stages") ?: return emptyMap()
+            return buildMap {
+                for (i in 0 until minOf(stages.length(), 128)) {
+                    val row = stages.optJSONObject(i) ?: continue
+                    val key = ExportStageTime.entries.firstOrNull { it.stage == row.opt("stage") } ?: continue
+                    val ms = (row.opt("elapsedMs") as? Number)?.toDouble() ?: continue
+                    if (ms.isFinite() && ms in 0.0..604_800_000.0) put(key, ms)
+                }
+            }
+        }
+    }
+}
+
 object ExportExecutionInfo {
     fun fromNativeResult(result: JSONObject): SafeInfo {
         val base = GpuRuntimeInfo.fromNativeResult(result)
-        val execution = result.optJSONObject("metrics")?.optJSONObject("exportExecution") ?: return base
+        val metrics = result.optJSONObject("metrics") ?: return base
+        val execution = metrics.optJSONObject("exportExecution") ?: return base
         fun count(key: String, max: Long = 1_800_000_000L): Long? {
             val raw = execution.opt(key)
             val value = when (raw) { is Int -> raw.toLong(); is Long -> raw; else -> return null }
@@ -20,6 +52,7 @@ object ExportExecutionInfo {
         fun duration(key: String) = (execution.opt(key) as? Number)?.toDouble()
             ?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }
         return base.copy(
+            exportStageTimes = ExportStageTime.fromNative(metrics),
             exportPoolStatus = ExportPoolStatus.entries.firstOrNull { it.id == execution.opt("poolStatus") },
             exportWorkers = count("activePoolWorkers", 4),
             exportParallelChunks = count("parallelParticleChunks"),

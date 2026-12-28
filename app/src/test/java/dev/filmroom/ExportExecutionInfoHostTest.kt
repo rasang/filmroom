@@ -41,6 +41,30 @@ class ExportExecutionInfoHostTest {
             assertTrue(SafeInfo.parse(mapOf("exportAdmissionWaitMs" to value)).typedFields().isEmpty())
         }
     }
+    @Test fun stageTimingsAreNumericBoundedAndAllowlisted() {
+        val native = result(JSONObject())
+        val rows = org.json.JSONArray()
+        fun stage(name: String, value: Any) {
+            rows.put(JSONObject().put("stage", name).put("elapsedMs", value))
+        }
+        stage("gpu_film_log", 452.5)
+        stage("gpu_from_film_log", 1225)
+        stage("in_backup_worker", 134.0)
+        stage("gpu_film_log_cache_miss", 0)
+        stage("/private/path", 9)
+        stage("in_upload_worker", "42")
+        stage("in_io_tail", -1)
+        stage("gpu_output_commit", 604800001)
+        native.getJSONObject("metrics").put("stages", rows)
+        val info = ExportExecutionInfo.fromNativeResult(native)
+        assertEquals(4, info.exportStageTimes.size)
+        assertEquals(452.5, info.typedFields()["exportFilmLogMs"])
+        assertEquals(1225.0, info.typedFields()["exportFromFilmLogMs"])
+        assertEquals(0.0, info.typedFields()["exportFilmLogMissMs"])
+        assertFalse(info.fields().toString().contains("/private/path"))
+        assertEquals(info.typedFields(), SafeInfo.parse(info.fields()).typedFields())
+        assertTrue(SafeInfo.parse(mapOf("exportReadMs" to "Infinity")).typedFields().isEmpty())
+    }
     @Test fun missingExecutionNeverInventsParallelUse() {
         val info=ExportExecutionInfo.fromNativeResult(JSONObject().put("gpu",JSONObject().put("active",false)))
         assertNull(info.exportPoolStatus);assertNull(info.exportWorkers);assertEquals(false,info.gpuActive)
