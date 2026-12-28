@@ -4009,7 +4009,10 @@ fn build_halation_state(
             let blur_pipe_v = if full_support { physical_blur_pipe_v.as_ref().unwrap() } else { &blur_pipe_v };
             let sigma = sigma.max(0.01);
             let radius = if full_support { crate::back_reflection_fir_radius(sigma).expect("validated physical PSF") } else { fir_blur_radius(sigma) };
-            let (factor,radius,grid_sigma) = if fast && !full_support {
+            // The reduced image and its two guard cells must still fit in
+            // each original axis, including a partial cell at either end.
+            let tent = fast && !full_support && width >= 5 && height >= 5;
+            let (factor,radius,grid_sigma) = if tent {
                 export_gaussian(sigma, radius)
             } else {
                 let d = if full_support && origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
@@ -4017,7 +4020,7 @@ fn build_halation_state(
             };
             let resampling = origin.filter(|_| factor > 1).map(|origin|
                 OpticalResampling::new(backend, [width, height], origin, factor, [0, 0, width, height],
-                    if full_support {channel} else {3}, src, buf_a, out, fast, mix));
+                    if full_support {channel} else {3}, src, buf_a, out, tent, mix));
             let kernel_f32 = physical_fir_kernel(grid_sigma, radius);
             let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
             let blur_src = if resampling.is_some() { out } else { src };
@@ -7566,6 +7569,59 @@ mod resident_dispatch_tests {
             highlight_boost:None,diffusion:None,enlarger_diffusion:None,diffusion_scattered:None,
             enlarger_scattered:None,stop_after:crate::ChainStop::Full,print_exposure_scale:1.,
             output_cctf_encoding:false,defer_gamut_to_cpu:true,
+        }
+    }
+
+    #[test]
+    fn export_scatter_extends_original_edges_and_matches_offset_tiles() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        // The right and bottom cells are partial at both 2x and 4x.
+        let (w, h) = (257, 259);
+        let sample = |x: u32, y: u32| [
+            if x == 0 || x + 1 == w { 1. } else { 0.01 },
+            if y == 0 || y + 1 == h { 1. } else { 0.01 },
+            ((x * 37 + y * 89) % 251) as f32 / 251.,
+        ];
+        for sigma in [9.5915, 19.183] {
+            let render = |ox: u32, oy: u32, fast: bool| {
+                let (tw, th) = (w - ox, h - oy);
+                let data: Vec<f32> = (oy..h).flat_map(|y| (ox..w).flat_map(move |x| sample(x, y))).collect();
+                let mut p = glare_fence_fixture(&data, tw, th);
+                p.stop_after = crate::ChainStop::FilmLog;
+                p.multiscale_origin = Some([ox, oy]);
+                p.camera_lens_blur_px = None;
+                let hp = p.halation.as_mut().unwrap();
+                hp.scatter_amount = 1.;
+                hp.scatter_core_px = 1.98;
+                hp.scatter_tail_px = sigma;
+                hp.scatter_tail_weight = [0.78; 3];
+                hp.halation_amount = 0.;
+                let partial = fast.then_some(ExportReadback::Log([0, 0, tw, th]));
+                gpu.run_film_chain_capture_controlled_impl::<false>(
+                    &p, None, partial, None, &mut || true,
+                ).unwrap()
+            };
+            let reference = render(0, 0, false);
+            let fast = render(0, 0, true);
+            for (x, y, c) in [(0, 99, 0), (4, 99, 0), (w-5, 99, 0), (w-1, 99, 0),
+                              (99, 0, 1), (99, 4, 1), (99, h-5, 1), (99, h-1, 1)] {
+                let linear = |img: &ImageBuf| 10f64.powf(img.get(x, y)[c] as f64);
+                let (actual, expected) = (linear(&fast), linear(&reference));
+                assert!((actual - expected).abs() < 0.01, "sigma={sigma} ({x},{y}): {actual} vs {expected}");
+            }
+            let (ox, oy) = (61, 63);
+            let tile = render(ox, oy, true);
+            let halo = fir_blur_radius(sigma);
+            for y in oy + halo..h {
+                for x in ox + halo..w {
+                    for (v, expected) in tile.get(x-ox, y-oy).into_iter().zip(fast.get(x, y)) {
+                        assert!((v - expected).abs() < 1e-5, "tile mismatch at ({x},{y}), sigma={sigma}");
+                    }
+                }
+            }
         }
     }
 

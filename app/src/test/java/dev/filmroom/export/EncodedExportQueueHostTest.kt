@@ -303,6 +303,44 @@ class EncodedExportQueueHostTest {
             run(f,format);assertEquals(2,f.processor.renders);assertSettled(f,3)
         }
     }
+    @Test fun retryReleasesAbandonedGpuOutputBeforeStorageAdmission() = runBlocking {
+        val f = setup()
+        val job = f.queue.enqueue(f.source, EditorState(), ExportFormat.JPEG, null, 95)
+        val dir = f.queue.store.directory(job.id)
+        val stem = "film-result-${java.util.UUID.randomUUID()}"
+        val result = File(dir, "$stem.rgb").apply { writeText("incomplete RGB") }
+        val log = File(dir, "$stem.gpu-film-log-123-456-0.rgb").apply { writeText("log") }
+        val gpu = File(dir, "checkpoint/gpu-v41-approx-filmlog-ae-v7").apply { check(mkdirs()) }
+        val link = File(gpu, "staging-output.tmp")
+        java.nio.file.Files.createLink(link.toPath(), result.toPath())
+        val copy = File(dir, "checkpoint/gpu-v41-approx-filmlog-ae-v8/staging-output.tmp")
+        check(copy.parentFile!!.mkdirs())
+        copy.writeText("private pending copy")
+        val pending = File(copy.parentFile, "pending/0.bin")
+        val unpublished = File(copy.parentFile, "stage-6/0.bin")
+        for (path in listOf(pending, unpublished)) {
+            check(path.parentFile!!.mkdirs())
+            path.writeText("unfinished")
+        }
+        val stage = File(gpu, "stage-6/0.bin")
+        check(stage.parentFile!!.mkdirs())
+        stage.writeText("verified")
+        val manifest = File(gpu, "manifest.json").apply { writeText("valid manifest") }
+        val foreign = File(dir, "$stem.gpu-film-log-foreign.rgb").apply { writeText("other") }
+        var checked = false
+        f.processor.onPlan = {
+            for (stale in listOf(result, log, link, copy, pending, unpublished)) assertFalse(stale.name, stale.exists())
+            assertEquals("verified", stage.readText())
+            assertEquals("valid manifest", manifest.readText())
+            assertEquals("other", foreign.readText())
+            assertTrue(File(dir, "input.rgb").isFile)
+            checked = true
+        }
+        f.queue.runPending {}
+        assertTrue(checked)
+        assertEquals(ExportJobState.COMPLETED, f.queue.store.get(job.id)?.state)
+    }
+
     @Test fun largeColdSnapshotPlansOnceAndWaitsForTheCompleteDigest()=runBlocking {
         val digestStarted = CompletableDeferred<Unit>()
         val f = setup { digestStarted.complete(Unit); 0L }
@@ -315,12 +353,14 @@ class EncodedExportQueueHostTest {
         File(dir, "input.rgb").writeBytes(ByteArray(48))
         f.queue.store.update(job)
         var plans = 0
-        f.processor.onLookup = { error("cold job with a pre-existing prepared spool cannot reuse a payload") }
+        var lookups = 0
+        f.processor.onLookup = { lookups++ }
         f.processor.onPlan = { plans++; withTimeout(5000) { digestStarted.await() } }
         f.queue.runPending {}
         val result = checkNotNull(f.queue.store.get(job.id))
         assertEquals(result.message, ExportJobState.COMPLETED, result.state)
         assertEquals(1, plans)
+        assertEquals(0, lookups)
         assertEquals(1, f.processor.renders)
         assertSettled(f, 1)
     }

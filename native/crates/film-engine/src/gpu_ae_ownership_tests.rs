@@ -17,7 +17,7 @@ fn gpu_export_ae_is_separate_from_manual_print_compensation(){
  // then optical-model and donor-grain revisions which invalidate older payloads.
  let resident_and_optics=crate::gpu_export::ALGORITHM.strip_prefix("export-ae-owned-v2-")
   .expect("GPU export must retain the AE-owned v2 identity");
- let resident=resident_and_optics.strip_suffix("-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v3")
+ let resident=resident_and_optics.strip_suffix("-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v4")
   .expect("GPU export must invalidate payloads from older optical and grain algorithms");
  assert_eq!(resident,spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,
   "The complete resident approximation identity must remain unchanged");

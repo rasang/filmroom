@@ -5,9 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.AtomicFile
 import dev.filmroom.engine.NativeFilmBridge
+import dev.filmroom.engine.NativeMemorySnapshot
+import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.io.PhotoLimits
 import dev.filmroom.io.LinearSpool
 import dev.filmroom.io.decodeFile
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.io.File
@@ -34,14 +37,41 @@ internal object RawSourcePreviewStore {
      * converts to sRGB and composites transparency on white exactly like normal import.
      * Only the static image is retained here: original Live video access is unchanged.
      */
-    fun writeSource(dir: File, job: ExportJob, snapshot: File, isLinear: Boolean, coroutine: CoroutineContext) {
+    fun writeSource(dir: File, job: ExportJob, snapshot: File, isLinear: Boolean, coroutine: CoroutineContext,
+                    memory: (() -> NativeMemorySnapshot)? = null) {
         coroutine.ensureActive()
         clear(dir)
+        if (isLinear && memory != null && maxOf(job.sourceWidth, job.sourceHeight) > 480) {
+            // Intake holds the storage lock. A refused preview can be made
+            // later from the same immutable snapshot, outside the lock.
+            NativeWorkReservations.tryRunOptional(LINEAR_WORK_BYTES, memory()) {
+                writeLinear(dir, job, snapshot, coroutine)
+            }
+            coroutine.ensureActive()
+            return
+        }
         val bitmap = if (isLinear) {
-            nativePreview(snapshot, job.sourceWidth, job.sourceHeight, coroutine)
-                ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
+            LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
         } else decodeFile(snapshot, MAX_EDGE, coroutine)
         writeBitmap(dir, job, bitmap, coroutine)
+    }
+
+    // 2560² RGBA bitmap, two source rows and the JPEG writer.
+    private const val LINEAR_WORK_BYTES = 32L * 1024 * 1024
+
+    private fun writeLinear(dir: File, job: ExportJob, snapshot: File, coroutine: CoroutineContext) {
+        val bitmap = nativePreview(snapshot, job.sourceWidth, job.sourceHeight, coroutine)
+            ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
+        writeBitmap(dir, job, bitmap, coroutine)
+    }
+
+    /** Live effects also consume this image. Never publish the 480px editor
+     * thumbnail as a substitute for the full source preview. */
+    suspend fun completeLinearPreview(dir: File, job: ExportJob, snapshot: File, memory: () -> NativeMemorySnapshot) {
+        if (File(dir, META).isFile && File(dir, IMAGE).isFile) return
+        NativeWorkReservations.run(LINEAR_WORK_BYTES, memory) {
+            writeLinear(dir, job, snapshot, currentCoroutineContext())
+        }
     }
 
     private fun nativePreview(source: File, width: Int, height: Int, job: CoroutineContext): Bitmap? {

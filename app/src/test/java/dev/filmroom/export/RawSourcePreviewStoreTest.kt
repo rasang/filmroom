@@ -40,6 +40,27 @@ class RawSourcePreviewStoreTest {
             raw.writeBytes(data.array());block(dir,raw,job)
         } finally {dir.deleteRecursively()}
     }
+    @Test fun refusedPreviewDefersTheFullEffectSourceWithoutPublishingAThumbnail() = withSource { dir, raw, original ->
+        val job = original.copy(sourceWidth = 640, sourceHeight = 320)
+        val input = ByteArray(640 * 320 * 12)
+        raw.writeBytes(input)
+        RawSourcePreviewStore.writeSource(dir, job, raw, true, Job()) {
+            dev.filmroom.engine.NativeMemorySnapshot(1024L * 1024 * 1024, 0, true)
+        }
+        assertNull(RawSourcePreviewStore.readDirectory(dir, job, 2560))
+        runBlocking {
+            RawSourcePreviewStore.completeLinearPreview(dir, job, raw) {
+                dev.filmroom.engine.NativeMemorySnapshot(1024L * 1024 * 1024, 0, false)
+            }
+            RawSourcePreviewStore.completeLinearPreview(dir, job, raw) { error("already complete") }
+        }
+        val preview = checkNotNull(RawSourcePreviewStore.readDirectory(dir, job, 2560))
+        assertEquals(640, preview.width)
+        assertEquals(320, preview.height)
+        preview.recycle()
+        assertArrayEquals(input, raw.readBytes())
+    }
+
     @Test fun canonicalUncomposedPixelsSurvivePersistenceAndBoundedReads()=withSource { dir,raw,job ->
         RawSourcePreviewStore.write(dir,job,raw,Job())
         raw.delete() // completion removes the large source; persistent preview remains usable

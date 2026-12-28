@@ -737,14 +737,9 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                     if(checkNotNull(temporary).length()!=expected)throw IOException("Incomplete linear original spool")
                     PhotoLimits.Dimensions(source.originalWidth,source.originalHeight)
                 } else {
-                    val reservation = try {
-                        dev.filmroom.engine.NativeWorkReservations.retain(OriginalSpool.FAST_STRIP_BYTES, importMemorySnapshot)
-                    } catch (_: dev.filmroom.engine.NativeWorkUnavailable) {
-                        null
-                    }
-                    reservation.use {
+                    OriginalSpool.withStripAdmission(importMemorySnapshot) { admitted ->
                         OriginalSpool.write(source.localFile, source.originalWidth, source.originalHeight,
-                            checkNotNull(temporary), job, reserved = reservation != null
+                            checkNotNull(temporary), job, reserved = admitted
                         ) { done, total -> onProgress(done.toLong(), total.toLong()) }
                     }
                 }

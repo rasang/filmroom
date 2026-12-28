@@ -36,6 +36,8 @@ object NativeWorkReservations {
         return NativeMemorySnapshot(info.availMem,info.threshold,info.lowMemory)
     }
     suspend fun <T> run(estimatedBytes:Long,memory:()->NativeMemorySnapshot,work:suspend ()->T):T = limiter.run(estimatedBytes,memory,work)
+    internal fun <T : Any> tryRunOptional(estimatedBytes: Long, memory: NativeMemorySnapshot, work: () -> T): T? =
+        limiter.tryRunOptional(estimatedBytes, memory, work)
     /** Passive contexts consume bytes, never worker slots. Admission fails instead of waiting on itself. */
     fun retainForDetail(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPressure:(()->Unit)?=null):RetainedNativeWork = limiter.retainForWork(estimatedBytes,memory(),onPressure)
     fun retain(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPressure:(()->Unit)?=null):AutoCloseable = limiter.retain(estimatedBytes,memory(),onPressure)
@@ -159,8 +161,9 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             }
         }
     }
-    private fun acquire(estimate:Long,memory:NativeMemorySnapshot):Attempt=synchronized(lock) {
+    private fun acquire(estimate:Long,memory:NativeMemorySnapshot,optional:Boolean=false):Attempt=synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
+        if (optional && (foregroundWaiters != 0 || idlePreempt != null || evicting.isNotEmpty())) return@synchronized Attempt.Reject
         val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
         val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)
             memory.availableBytes-memory.thresholdBytes else 0L
@@ -169,6 +172,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         // RSS may already reduce availMem: counting reservations too is conservative.
         val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
         if(memory.lowMemory || count>=2 || charge>capacity || reserved>capacity-charge) {
+            if (optional) return@synchronized Attempt.Reject
             val callbacks=passive.filterKeys { it !in evicting }
             if(callbacks.isNotEmpty()){evicting.addAll(callbacks.keys);return@synchronized Attempt.Evict(callbacks.values.toList())}
             if(count==0 && evicting.isEmpty())dev.filmroom.diagnostics.ImportObservation.current()?.admission(estimate,memory,capacity,reserved,count,true)
@@ -177,6 +181,11 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         dev.filmroom.diagnostics.ImportObservation.current()?.admission(estimate,memory,capacity,reserved,count,false)
         count++;reserved+=charge
         Attempt.Ready(Lease {release {count--;reserved-=charge;check(count>=0&&reserved>=0)}})
+    }
+    /** Intake holds the storage lock. Never queue or evict a cache for a history thumbnail. */
+    fun <T : Any> tryRunOptional(estimate: Long, memory: NativeMemorySnapshot, work: () -> T): T? {
+        val grant = acquire(estimate, memory, optional = true) as? Attempt.Ready ?: return null
+        return grant.lease.use { work() }
     }
     suspend fun <T> run(estimate:Long,memory:()->NativeMemorySnapshot,work:suspend ()->T):T=withContext(Dispatchers.IO) {
         var lease:Lease?=null

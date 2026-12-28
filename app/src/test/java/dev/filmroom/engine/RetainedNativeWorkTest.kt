@@ -43,4 +43,22 @@ class RetainedNativeWorkTest {
         delay(150);assertFalse(started.isCompleted);assertEquals(2,limiter.activeCount());release.complete(Unit)
         joinAll(first,second,detail);assertTrue(started.isCompleted);owner.close();assertEquals(0,limiter.reservedBytes())
     }
+    @Test fun optionalPreviewRespectsHeadroomAndNeverEvictsOrLeaks() {
+        val limiter = NativeWorkLimiter()
+        val pressure = AtomicInteger()
+        val retained = limiter.retain(50*mib, memory(128)) { pressure.incrementAndGet() }
+        assertNull(limiter.tryRunOptional(32*mib, memory(97)) { true })
+        assertEquals(0, pressure.get())
+        assertThrows(IllegalStateException::class.java) {
+            limiter.tryRunOptional(32*mib, memory(98)) {
+                assertEquals(98*mib, limiter.reservedBytes())
+                assertEquals(1, limiter.activeCount())
+                error("failed preview")
+            }
+        }
+        assertEquals(0, limiter.activeCount())
+        assertEquals(50*mib, limiter.reservedBytes())
+        retained.close()
+        assertEquals(0, limiter.reservedBytes())
+    }
 }

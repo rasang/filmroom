@@ -9,8 +9,8 @@ mod combo;
 
 // Export ownership semantics are independent of the preview/detail protocol.
 // Every export checkpoint, global-field/FilmLog reuse key, and reuse probe uses this ID.
-pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v3";
-pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v7";
+pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v4";
+pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v8";
 const PREVIOUS_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v6";
 const PREVIOUS_GPU_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v2";
 const LEGACY_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v4";
@@ -91,28 +91,23 @@ pub(crate) fn tile_plan(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64
 }
 struct OutputGuard {path:PathBuf,keep:bool}
 impl Drop for OutputGuard {fn drop(&mut self){if !self.keep {let _=fs::remove_file(&self.path);if let Some(path)=crate::scan_preview::path(&self.path){let _=fs::remove_file(&path);let _=fs::remove_file(path.with_extension("png.tmp"));}}}}
-/// Restore into an exclusively owned directory, then atomically create the
-/// destination link. A failed restore or destination collision never owns the
-/// caller's path; partial copies are cleaned with their private directory.
-fn restore_output(checkpoint:&crate::checkpoint::Checkpoints,output:&Path,cancelled:&mut impl FnMut()->bool)->Result<()> {
-    use std::sync::atomic::{AtomicU64,Ordering};
-    static NEXT:AtomicU64=AtomicU64::new(0);
-    struct Directory(PathBuf);
-    impl Drop for Directory {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-    let parent=output.parent().ok_or_else(||err("IO_ERROR"))?;
-    let directory=loop {
-        cancel(cancelled)?;
-        let path=parent.join(format!(".gpu-restore-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
-        match fs::create_dir(&path) {
-            Ok(())=>break Directory(path),
-            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
-            Err(e)=>return Err(io(e)),
-        }
-    };
-    let temporary=directory.0.join("output");
-    checkpoint.restore(&[temporary.clone()],cancelled).map_err(io)?;
+/// Like a normal tiled render, this writes one private, exclusive job file.
+/// It is handed to the encoder only after sync and verification. Requiring a
+/// second hard link here would make copy-only filesystems unable to resume.
+fn restore_output(checkpoint:&Checkpoints, output:&Path, cancelled:&mut impl FnMut()->bool)->Result<()> {
     cancel(cancelled)?;
-    fs::hard_link(&temporary,output).map_err(io)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(output).map_err(io)?;
+    // Never unlink an existing destination or an unrelated preview on error.
+    struct Pending<'a>(Option<&'a Path>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = self.0 { let _ = fs::remove_file(path); }
+        }
+    }
+    let mut owned = Pending(Some(output));
+    checkpoint.restore_output_into(&mut file, cancelled).map_err(io)?;
+    cancel(cancelled)?;
+    owned.0 = None;
     Ok(())
 }
 /// Optional work must not make the authoritative cold render more expensive.
@@ -1571,6 +1566,11 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
   assert!(!output.exists());
   assert!(!fs::read_dir(&root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".gpu-restore-")));
   restore_output(&checkpoint,&output,&mut||false).unwrap();assert_eq!(fs::read(&output).unwrap(),[0u8;12]);
+  fs::remove_file(&output).unwrap();
+  // Refuse a changed checkpoint even if it had passed validation on open.
+  fs::write(root.join("checkpoint/stage-6/0.bin"), [1u8;12]).unwrap();
+  assert!(restore_output(&checkpoint,&output,&mut||false).is_err());
+  assert!(!output.exists());
  }
  #[test]
  fn cinestill_non_split_tiled_prepass_reserves_physical_kernels() {

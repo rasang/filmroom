@@ -126,7 +126,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 // Preserve every source format from our immutable input, not an edited thumbnail.
                 // A missing optional preview must not prevent the original photo export.
-                try { RawSourcePreviewStore.writeSource(dir,draft,snapshot,source.linearFile!=null,currentCoroutineContext()) }
+                try {
+                    RawSourcePreviewStore.writeSource(dir, draft, snapshot, source.linearFile != null,
+                        currentCoroutineContext()) { NativeWorkReservations.snapshot(context) }
+                }
                 catch(c:CancellationException){throw c}
                 catch(_:Exception){RawSourcePreviewStore.clear(dir)}
                 catch(_:OutOfMemoryError){RawSourcePreviewStore.clear(dir)}
@@ -288,10 +291,23 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val stale=File(dir,name);check(!stale.exists() || stale.delete())
                 }
                 initial.border?.let{BorderExportPolicy.validate(it,initial.format);borderProvider.verifySnapshot(it)}
-                dir.listFiles()?.filter{it.isFile && it.name.matches(Regex("film-result-[0-9a-f-]{36}\\.rgb(\\.part)?"))}?.forEach{check(it.delete()){ dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_29367795aabb) }}
+                ExportAttemptFiles.clear(dir)
                 if(ultraHdr)dir.listFiles()?.filter{it.isFile && it.name.matches(Regex("(hdr-gain|codec-output)-[0-9a-f-]{36}\\.jpg"))}?.forEach{it.delete()}
                 val captureMetadata=initial.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
                 val sourceSnapshot=File(dir,when(initial.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
+                if (initial.inputKind in setOf("LINEAR", "LINEAR_SOURCE", "RAW")) {
+                    try {
+                        RawSourcePreviewStore.completeLinearPreview(dir, initial, sourceSnapshot) {
+                            NativeWorkReservations.snapshot(context)
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
+                        RawSourcePreviewStore.clear(dir)
+                    } catch (_: OutOfMemoryError) {
+                        RawSourcePreviewStore.clear(dir)
+                    }
+                }
                 val cacheJob=currentCoroutineContext()
                 val cameraGain=if(ultraHdr && initial.inputKind=="ENCODED")withContext(Dispatchers.IO) {
                     CameraHdrJpeg.read(sourceSnapshot,initial.sourceWidth,initial.sourceHeight){cacheJob.ensureActive()}

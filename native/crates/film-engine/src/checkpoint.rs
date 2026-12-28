@@ -372,6 +372,21 @@ impl Checkpoints {
         }
         Ok(())
     }
+    /// The caller exclusively owns the destination and removes it on failure.
+    #[cfg(feature = "adreno-gpu")]
+    pub(crate) fn restore_output_into(
+        &self, output: &mut File, c: &mut impl FnMut() -> bool,
+    ) -> io::Result<()> {
+        let manifest = self.manifest.as_ref().ok_or_else(invalid)?;
+        if self.commit_failed || manifest.stage != 6 || manifest.planes.len() != 1 {
+            return Err(invalid());
+        }
+        let input = File::open(self.root.join("stage-6/0.bin"))?;
+        if copy_into_synced(input, output, c)? != manifest.planes[0].sha256 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     pub fn commit(
         &mut self,
         stage: u8,
@@ -527,8 +542,14 @@ fn copy_synced(
     dst: &Path,
     c: &mut (impl FnMut() -> bool + ?Sized),
 ) -> io::Result<String> {
-    let mut input = File::open(src)?;
+    let input = File::open(src)?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    copy_into_synced(input, &mut output, c)
+}
+
+fn copy_into_synced(
+    mut input: File, output: &mut File, c: &mut (impl FnMut() -> bool + ?Sized),
+) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buf = vec![0; BUFFER];
     loop {

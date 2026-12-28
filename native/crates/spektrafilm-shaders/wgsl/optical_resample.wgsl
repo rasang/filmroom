@@ -24,6 +24,14 @@ struct Params {
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
 
+// Extra cells on the tent grid replicate the raw first/last sample, so
+// the following Gaussian clamp cannot extend the mixed edge cell.
+fn tent_start(i: u32, n: u32, extent: u32, phase: u32, d: u32) -> i32 {
+    if i == 0u { return -2 * i32(d); }
+    if i + 1u == n { return i32(extent); }
+    return i32((i - 1u) * d) - i32(phase) - i32(d / 2u);
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x + params.offset_x;
@@ -33,9 +41,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if params.expand != 0u {
         if x >= params.width || y >= params.height { return; }
         let d = f32(params.factor);
-        let fx = clamp((f32(x + params.phase_x) + 0.5) / d - 0.5,
+        let fx = clamp((f32(x + params.phase_x) + 0.5) / d - 0.5 + f32(params.tent),
                        0.0, f32(params.small_width - 1u));
-        let fy = clamp((f32(y + params.phase_y) + 0.5) / d - 0.5,
+        let fy = clamp((f32(y + params.phase_y) + 0.5) / d - 0.5 + f32(params.tent),
                        0.0, f32(params.small_height - 1u));
         let x0 = u32(floor(fx));
         let y0 = u32(floor(fy));
@@ -64,8 +72,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if x >= params.small_width || y >= params.small_height { return; }
     let d = params.factor;
     if params.tent != 0u {
-        let sx = i32(x * d) - i32(params.phase_x) - i32(d / 2u);
-        let sy = i32(y * d) - i32(params.phase_y) - i32(d / 2u);
+        let sx = tent_start(x, params.small_width, params.width, params.phase_x, d);
+        let sy = tent_start(y, params.small_height, params.height, params.phase_y, d);
         var weighted = vec3<f32>(0.0);
         for (var j = 0u; j < 2u * d; j++) {
             let py = u32(clamp(sy + i32(j), 0, i32(params.height) - 1));

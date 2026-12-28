@@ -19,8 +19,12 @@ impl OpticalResampling {
     ) -> Self {
         let [width, height] = size;
         let [phase_x, phase_y] = origin.map(|value| value % factor);
-        let small_width = (width + phase_x).div_ceil(factor);
-        let small_height = (height + phase_y).div_ceil(factor);
+        // Extend the original edge, before reduction. Clamping a filtered
+        // cell instead darkens thin bright edges, especially on partial cells.
+        let guards = 2 * u32::from(tent);
+        let small_width = (width + phase_x).div_ceil(factor) + guards;
+        let small_height = (height + phase_y).div_ceil(factor) + guards;
+        debug_assert!(small_width <= width && small_height <= height);
         let pipeline = backend.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/optical_resample.wgsl"),
             &[

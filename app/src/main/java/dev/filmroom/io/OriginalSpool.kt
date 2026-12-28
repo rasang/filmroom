@@ -7,6 +7,9 @@ import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.media.ExifInterface
 import dev.filmroom.engine.NativeFilmBridge
+import dev.filmroom.engine.NativeMemorySnapshot
+import dev.filmroom.engine.NativeWorkReservations
+import dev.filmroom.engine.NativeWorkUnavailable
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -15,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 
 /** Region-decoded RGB spool. Never decodes the complete original into a Bitmap. */
 internal object OriginalSpool {
@@ -24,6 +28,21 @@ internal object OriginalSpool {
     // for the row batches and decoder overhead in the shared memory ledger.
     const val FAST_STRIP_BYTES = 64L * 1024 * 1024
     private const val FAST_STRIP_PIXELS = 4 * 1024 * 1024
+
+    /** Large stripes are active work. Fall back only if admission itself was refused. */
+    internal suspend fun <T> withStripAdmission(memory: () -> NativeMemorySnapshot, write: (Boolean) -> T): T {
+        var started = false
+        return try {
+            NativeWorkReservations.run(FAST_STRIP_BYTES, memory) {
+                started = true
+                write(true)
+            }
+        } catch (failure: NativeWorkUnavailable) {
+            if (started) throw failure
+            currentCoroutineContext().ensureActive()
+            write(false)
+        }
+    }
 
     internal fun stripRows(width: Int, height: Int, heapFree: Long, reserved: Boolean): Int {
         val small = minOf(height, 64, maxOf(1, MAX_STRIP_PIXELS / width))
