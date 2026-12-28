@@ -150,20 +150,36 @@ impl ImageBuffer for JpegRows<'_> {
         }
         let count_clipping = self.last_counted_y.replace(Some(y)) != Some(y);
         let mut clipped = 0u64;
-        for pix in row.chunks_exact(12) {
+        // The encoder can append multiple scanlines to one MCU band. Grow
+        // each plane once and only fill its new suffix, keeping prior rows.
+        let [luma, blue, red, _] = buffers;
+        let n = usize::from(self.width);
+        let (a, b, d) = (luma.len(), blue.len(), red.len());
+        luma.resize(a + n, 0);
+        blue.resize(b + n, 0);
+        red.resize(d + n, 0);
+        for (((pix, y_out), cb_out), cr_out) in row.chunks_exact(12)
+            .zip(&mut luma[a..])
+            .zip(&mut blue[b..])
+            .zip(&mut red[d..])
+        {
             let mut c = [0u8; 3];
             for i in 0..3 {
                 let v = f32::from_le_bytes(pix[i * 4..i * 4 + 4].try_into().unwrap());
-                if !v.is_finite() {
-                    *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
+                // Positive IEEE 754 bits are ordered. Negative values (including
+                // -0), infinities and NaNs also enter the exceptional path.
+                if v.to_bits() > 1f32.to_bits() {
+                    if !v.is_finite() {
+                        *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
+                    }
+                    clipped += u64::from(v != 0.);
                 }
-                clipped += u64::from(!(0. ..=1.).contains(&v));
                 c[i] = self.quantizer.byte(v);
             }
             let (y, cb, cr) = rgb_to_ycbcr(c[0], c[1], c[2]);
-            buffers[0].push(y);
-            buffers[1].push(cb);
-            buffers[2].push(cr);
+            *y_out = y;
+            *cb_out = cb;
+            *cr_out = cr;
         }
         if count_clipping { *self.clipped.borrow_mut() += clipped; }
         if self.reason.borrow().is_none() && count_clipping {

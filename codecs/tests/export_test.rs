@@ -51,6 +51,35 @@ fn tiff16_numeric_roundtrip_and_icc() {
     fs::remove_file(o).unwrap();
 }
 #[test]
+fn jpeg_signed_zero_clipping_and_invalid_samples() {
+    let input = temp("edge-channels.rgb");
+    let output = temp("edge-channels.jpg");
+    let p = params("JPEG");
+    let cancel = AtomicBool::new(false);
+    let mut samples = vec![0f32; (p.width * p.height * 3) as usize];
+    samples[..9].copy_from_slice(&[
+        0., -0., 1.,
+        f32::from_bits(1), -f32::from_bits(1), f32::from_bits(1f32.to_bits() + 1),
+        -0.5, 0.0031308, 2.,
+    ]);
+    let write = |values: &[f32]| {
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(&input, bytes).unwrap();
+    };
+    write(&samples);
+    let report = encode(&input, &output, &p, &cancel).unwrap();
+    assert_eq!(report.clipped_samples, 4);
+    fs::remove_file(&output).unwrap();
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN] {
+        *samples.last_mut().unwrap() = bad;
+        write(&samples);
+        assert_eq!(encode(&input, &output, &p, &cancel).unwrap_err().code, "INVALID_INPUT");
+        assert!(!output.exists());
+    }
+    fs::remove_file(input).unwrap();
+}
+
+#[test]
 fn jpeg_is_baseline_dimensions_color_and_icc() {
     let i = input("jpeg-input");
     let o = temp("out.jpg");
