@@ -109,6 +109,9 @@ fn read_at_all(f: &File, mut b: &mut [u8], mut offset: u64) -> io::Result<()> {
 }
 /// Rows consumed is work progress, not a promise that entropy coding/sync finished.
 pub type EncodeProgress<'a> = &'a dyn Fn(u32, u32, bool);
+#[path = "jpeg_quantizer.rs"]
+mod jpeg_quantizer;
+
 struct JpegRows<'a> {
     file: &'a File,
     width: u16,
@@ -119,7 +122,7 @@ struct JpegRows<'a> {
     reason: Reason,
     clipped: Rc<RefCell<u64>>,
     last_counted_y: RefCell<Option<u16>>,
-    color_space: crate::output_color::OutputColorSpace,
+    quantizer: jpeg_quantizer::Quantizer,
     progress: EncodeProgress<'a>,
 }
 impl ImageBuffer for JpegRows<'_> {
@@ -146,6 +149,7 @@ impl ImageBuffer for JpegRows<'_> {
             return;
         }
         let count_clipping = self.last_counted_y.replace(Some(y)) != Some(y);
+        let mut clipped = 0u64;
         for pix in row.chunks_exact(12) {
             let mut c = [0u8; 3];
             for i in 0..3 {
@@ -153,16 +157,15 @@ impl ImageBuffer for JpegRows<'_> {
                 if !v.is_finite() {
                     *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
                 }
-                if count_clipping && !(0. ..=1.).contains(&v) {
-                    *self.clipped.borrow_mut() += 1;
-                }
-                c[i] = (self.color_space.encode(v) * 255.).round() as u8;
+                clipped += u64::from(!(0. ..=1.).contains(&v));
+                c[i] = self.quantizer.byte(v);
             }
             let (y, cb, cr) = rgb_to_ycbcr(c[0], c[1], c[2]);
             buffers[0].push(y);
             buffers[1].push(cb);
             buffers[2].push(cr);
         }
+        if count_clipping { *self.clipped.borrow_mut() += clipped; }
         if self.reason.borrow().is_none() && count_clipping {
             (self.progress)(u32::from(y) + 1, u32::from(self.height), false);
         }
@@ -216,7 +219,9 @@ fn encode_rows(
         clipped: clipped.clone(),
         last_counted_y: RefCell::new(None),
         progress,
-        color_space: crate::output_color::OutputColorSpace::parse(&p.output_color_space)?,
+        quantizer: jpeg_quantizer::Quantizer::new(
+            crate::output_color::OutputColorSpace::parse(&p.output_color_space)?,
+        ),
     };
     let mut encoder = Encoder::new(writer, p.quality.unwrap_or(95));
     encoder.set_restart_interval(restart);
