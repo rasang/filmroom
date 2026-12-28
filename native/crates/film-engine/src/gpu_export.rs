@@ -120,32 +120,55 @@ fn optional_plan_admitted(width:u32,height:u32,halo:u32,base:TilePlan,candidate:
 }
 /// Explicit source row stride; only the requested rectangle is materialized.
 fn read_rect(path:&Path,full_width:u32,full_height:u32,x:u32,y:u32,width:u32,height:u32)->Result<Vec<f32>> {
+    Ok(read_tile(path, full_width, full_height, [x,y,width,height], Vec::new())?.into_pixels())
+}
+
+fn cache_read_error(e: std::io::Error) -> EngineError {
+    if e.kind() == std::io::ErrorKind::Interrupted { io(e) } else { err("FILMLOG_CACHE_CORRUPT") }
+}
+
+fn read_tile(path: &Path, full_width: u32, full_height: u32, rect: [u32; 4],
+             mut values: Vec<f32>) -> Result<spektrafilm_gpu::ExportInput> {
+    let [x,y,width,height] = rect;
     if width==0||height==0||x.checked_add(width).is_none_or(|n|n>full_width)||y.checked_add(height).is_none_or(|n|n>full_height){return Err(err("INVALID_OUTPUT_SHAPE"));}
     let len=(width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(3)).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
-    let mut values=Vec::new();values.try_reserve_exact(len).map_err(|_|err("GPU_MEMORY_BUDGET"))?;values.resize(len,0f32);
+    // Keep two bounded allocations in rotation. Every byte is overwritten
+    // before use. On growth, release the old allocation before reserving.
+    if values.capacity() < len {
+        values = Vec::new();
+        values.try_reserve_exact(len).map_err(|_|err("GPU_MEMORY_BUDGET"))?;
+    }
+    values.resize(len, 0.);
     let mut file=File::open(path).map_err(io)?;
-    if file.metadata().map_err(io)?.len()!=full_width as u64*full_height as u64*12{return Err(err("INVALID_PIXELS"));}
-    if width == full_width {
-        file.seek(SeekFrom::Start(y as u64 * full_width as u64 * 12)).map_err(io)?;
-        file.read_exact(bytemuck::cast_slice_mut(&mut values)).map_err(io)?;
-    } else {
-    for row in 0..height {
-        let pos=((y+row)as u64*full_width as u64+x as u64)*12;
-        let offset=row as usize*width as usize*3;
-        let dst=bytemuck::cast_slice_mut(&mut values[offset..offset+width as usize*3]);
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&file,dst,pos).map_err(io)?;
-        #[cfg(not(unix))]
-        {file.seek(SeekFrom::Start(pos)).map_err(io)?;file.read_exact(dst).map_err(io)?;}
-    }
-    }
-    if cfg!(target_endian="big"){for value in &mut values {*value=f32::from_bits(value.to_bits().swap_bytes());}}
-    if !spektrafilm_gpu::finite_f32(&values) { return Err(err("INVALID_PIXELS")); }
+    let expected = (u64::from(full_width)*u64::from(full_height)).checked_mul(12)
+        .ok_or_else(||err("INVALID_OUTPUT_SHAPE"))?;
+    if file.metadata().map_err(io)?.len()!=expected{return Err(err("INVALID_PIXELS"));}
     // RESOURCE_PROBE_BEGIN
     #[cfg(feature="resource-audit")]
     crate::resource_probe::observe_vec("export_read_rect_f32", &values);
     // RESOURCE_PROBE_END
-    Ok(values)
+    let input = if width == full_width {
+        file.seek(SeekFrom::Start(y as u64 * full_width as u64 * 12)).map_err(io)?;
+        file.read_exact(bytemuck::cast_slice_mut(&mut values)).map_err(io)?;
+        #[cfg(target_endian="big")]
+        for v in &mut values { *v = f32::from_bits(v.to_bits().swap_bytes()); }
+        spektrafilm_gpu::ExportInput::from(values)
+    } else {
+        let stride = std::num::NonZeroUsize::new(width as usize * 3).ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
+        spektrafilm_gpu::ExportInput::try_fill_rows(values, stride, |i, row| {
+            let pos = ((u64::from(y) + i as u64) * u64::from(full_width) + u64::from(x)) * 12;
+            let dst = bytemuck::cast_slice_mut(row);
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::read_exact_at(&file, dst, pos).map_err(io)?;
+            #[cfg(not(unix))]
+            { file.seek(SeekFrom::Start(pos)).map_err(io)?; file.read_exact(dst).map_err(io)?; }
+            #[cfg(target_endian="big")]
+            for v in row { *v = f32::from_bits(v.to_bits().swap_bytes()); }
+            Ok::<_, EngineError>(())
+        })?
+    };
+    if !input.all_finite() { return Err(err("INVALID_PIXELS")); }
+    Ok(input)
 }
 #[allow(clippy::too_many_arguments)]
 fn write_core(out:&mut File,rendered:&spektrafilm_math::image::ImageBuf,full_width:u32,left:u32,top:u32,x:u32,y:u32,right:u32,end:u32,exposure:f64,cancelled:&mut impl FnMut()->bool,mut proof:Option<&mut crate::film_log_reuse::Lease<'_>>)->Result<u64>{
@@ -267,7 +290,7 @@ impl PackedCore {
         for v in data.iter_mut() { *v = f32::from_bits(v.to_bits().swap_bytes()); }
         let bytes: &[u8] = bytemuck::cast_slice(data);
         let row_len = self.rgb.width as usize * 12;
-        let batch = if self.rgb.width == stride && proof.is_none() { bytes.len() } else { row_len };
+        let batch = if self.rgb.width == stride { bytes.len() } else { row_len };
         for (i, line) in bytes.chunks_exact(batch).enumerate() {
             let y = self.y + i as u32;
             let offset = (u64::from(y) * u64::from(stride) + u64::from(self.x)) * 12;
@@ -275,23 +298,79 @@ impl PackedCore {
             std::os::unix::fs::FileExt::write_all_at(out, line, offset).map_err(io)?;
             #[cfg(not(unix))]
             { out.seek(SeekFrom::Start(offset)).map_err(io)?; out.write_all(line).map_err(io)?; }
-            if let Some(proof) = proof.as_mut() { proof.record(self.x, y, line); }
+            if let Some(proof) = proof.as_mut() {
+                for (dy, row) in line.chunks_exact(row_len).enumerate() {
+                    proof.record(self.x, y + dy as u32, row);
+                }
+            }
         }
         Ok(bytes.len() as u64)
     }
 }
 
-// Diagnostic wall times include overlapped reads/writes. Record only the
-// caller's wait after the GPU has finished, not the sum of worker times.
+const IO_STAGES: [&str; 12] = [
+    "in_io_read", "in_io_tail", "in_io_sync", "in_upload_worker",
+    "in_read_worker", "in_write_worker", "in_wait_read", "in_wait_upload",
+    "in_wait_write", "in_wait_backup", "in_wait_join", "in_wait_final",
+];
 thread_local! {
-    static TILE_IO_MS: std::cell::Cell<[f64;4]> = const { std::cell::Cell::new([0.;4]) };
+    static TILE_IO_MS: std::cell::Cell<[f64;IO_STAGES.len()]> =
+        const { std::cell::Cell::new([0.;IO_STAGES.len()]) };
+}
+fn ms(start: Instant, end: Instant) -> f64 {
+    end.saturating_duration_since(start).as_secs_f64()*1000.
 }
 fn record_io(slot: usize, start: Instant) {
     TILE_IO_MS.with(|c| {
         let mut v=c.get();
-        v[slot]+=start.elapsed().as_secs_f64()*1000.;
+        let elapsed=ms(start, Instant::now());
+        v[slot]+=elapsed;
+        if slot==1 { v[11]+=elapsed; }
         c.set(v);
     });
+}
+
+// Worker durations overlap. Attribute only the exposed wait to the worker
+// that finished last. Queue delay before that worker ran belongs to join.
+#[derive(Default)]
+struct TileWorkers {
+    read: Option<(Instant, Instant, Instant)>,
+    write: Option<(Instant, Instant)>,
+    backup: Option<(Instant, Instant)>,
+}
+impl TileWorkers {
+    fn record(self, rendered: Instant, joined: Instant) {
+        TILE_IO_MS.with(|c| {
+            let mut v = c.get();
+            let mut last = rendered;
+            let mut exposed = [0.; 4];
+            if let Some((start, read, uploaded)) = self.read {
+                v[4] += ms(start, read);
+                if uploaded > last {
+                    last = uploaded;
+                    exposed[0] = ms(rendered.max(start), read);
+                    exposed[1] = ms(rendered.max(read), uploaded);
+                }
+            }
+            if let Some((start, end)) = self.write {
+                v[5] += ms(start, end);
+                if end > last {
+                    last = end;
+                    exposed = [0., 0., ms(rendered.max(start), end), 0.];
+                }
+            }
+            if let Some((start, end)) = self.backup {
+                if end > last {
+                    exposed = [0., 0., 0., ms(rendered.max(start), end)];
+                }
+            }
+            let tail = ms(rendered, joined);
+            v[1] += tail;
+            v[10] += (tail - exposed.iter().sum::<f64>()).max(0.);
+            for (slot, value) in v[6..10].iter_mut().zip(exposed) { *slot += value; }
+            c.set(v);
+        });
+    }
 }
 
 enum TileResult<'a> {
@@ -336,15 +415,18 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     // donor slot for a previous readback, without changing the tile plan.
     // A cold lease reads ordinary input / freshly written FilmLog. The
     // prefix writer can generate its row proofs in the same scoped task.
-    // Cache hits must still verify *every* prefetched row before use, so
-    // keep their authenticated reads and corruption replay synchronous.
+    // On a hit, only VerifiedRows may prefetch. Corruption replay, like
+    // cache publication, remains on the calling thread.
     let verified_read = phase == TilePhase::FromFilmLog
         && log_cache.as_ref().is_some_and(|cache| cache.is_hit());
     let parallel_io = compact_io && cfg!(feature="precision-f64")
-        && pipe.donor_grain.is_none() && !verified_read
+        && pipe.donor_grain.is_none()
         && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 3;
     #[cfg(not(feature = "resource-audit"))]
     let _tile_scope = compact_io.then(|| gpu.export_tile_scope(u64::from(plan.expanded_width) * u64::from(plan.expanded_rows)));
+    let pinned = if compact_io { pipe.pinned_export_pipeline(width, height) } else { None };
+    let pipe = pinned.as_ref().unwrap_or(pipe);
+    let mut spare = Vec::new();
     let mut prefetched: Option<([u32;4], spektrafilm_gpu::ExportInput)> = None;
     let mut previous_core: Option<PackedCore> = None;
     let mut pending: Option<GamutTile<'_>> = None;
@@ -368,6 +450,13 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     let mut out=OpenOptions::new().write(true).create_new(true).open(output).map_err(io)?;
     // Ownership starts only after create_new succeeds; never remove a foreign collision.
     let mut owned=OutputGuard{path:output.to_owned(),keep:false};
+    if parallel_io {
+        out.set_len((u64::from(width)*u64::from(height)).checked_mul(12)
+            .ok_or_else(||err("INVALID_OUTPUT_SHAPE"))?).map_err(io)?;
+    }
+    // Spread checkpoint work over the next band rather than hashing
+    // 16 MiB in a burst. Leave 25% headroom to catch up at clipped edges.
+    let quota = (u64::from(plan.width) * u64::from(plan.rows) * 15).max(2*1024*1024);
     let mut written=0u64;let mut bytes_read=0u64;let mut y=0u32;
     let mut rolling=if parallel_io && phase==TilePhase::FromFilmLog {
         deferred.as_ref().and_then(|(_,cp)|cp.as_deref()?.prepare_output(output))
@@ -395,13 +484,19 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             let read_start=Instant::now();
             let values=if let Some((rect,values))=prefetched.take() {
                 if rect != [left,top,ew,eh] { return Err(err("INVALID_OUTPUT_SHAPE")); }
-                bytes_read+=values.len() as u64*4;
+                // Authenticated reader bytes are accounted for by the lease.
+                if !verified_read { bytes_read+=values.len() as u64*4; }
                 TILE_IO_MS.with(|c|{let mut t=c.get();t[3]+=values.upload_ms;c.set(t);});
                 values
             } else if verified_read {
-                log_cache.as_deref_mut().unwrap().read_rect(left,top,ew,eh,cancelled)
-                    .map_err(|e|if e.kind()==std::io::ErrorKind::Interrupted{io(e)}else{err("FILMLOG_CACHE_CORRUPT")})?.into()
-            }else{let values=read_rect(input,width,height,left,top,ew,eh)?;bytes_read+=values.len()as u64*4;values.into()};
+                log_cache.as_deref_mut().ok_or_else(||err("FILMLOG_CACHE_CORRUPT"))?
+                    .verified_rows().and_then(|r| r.read([left,top,ew,eh], Vec::new(), cancelled))
+                    .map_err(cache_read_error)?
+            } else {
+                let values = read_tile(input, width, height, [left,top,ew,eh], Vec::new())?;
+                bytes_read += values.len() as u64*4;
+                values
+            };
             record_io(0, read_start);
             cancel(cancelled)?;
             #[cfg(test)]
@@ -473,36 +568,58 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                 let mut progress_io=Ok(());
                 // Exactly one previous core can be outstanding. The scope
                 // joins before the next borrow or the final synchronous tile.
-                let proof = if phase == TilePhase::FilmLog {
-                    log_cache.as_deref_mut().and_then(|c| c.row_proof())
-                } else { None };
+                let (proof, reader) = if phase == TilePhase::FilmLog {
+                    (log_cache.as_deref_mut().and_then(|c| c.row_proof()), None)
+                } else if verified_read && next.is_some() {
+                    let cache = log_cache.as_deref_mut().ok_or_else(||err("FILMLOG_CACHE_CORRUPT"))?;
+                    (None, Some(cache.verified_rows().map_err(cache_read_error)?))
+                } else { (None, None) };
+                let mut workers = TileWorkers::default();
                 let (current, done) = rayon::in_place_scope(|scope| {
-                    if let Some(rect @ [l,t,w,h]) = next {
+                    if let Some(rect) = next {
                         let dest = &mut read;
+                        let timing = &mut workers.read;
+                        let storage = std::mem::take(&mut spare);
                         scope.spawn(move |_| {
-                            *dest=read_rect(input,width,height,l,t,w,h).map(|data| {
-                                let next=if data.capacity() as u64 <= 3*u64::from(plan.expanded_width)*u64::from(plan.expanded_rows) {
+                            let at = Instant::now();
+                            let data = match reader {
+                                Some(rows) => rows.read(rect, storage, &mut || false).map_err(cache_read_error),
+                                None => read_tile(input, width, height, rect, storage),
+                            };
+                            let fetched = Instant::now();
+                            *dest = data.map(|data| {
+                                let next = if data.capacity() as u64 <= 3*u64::from(plan.expanded_width)*u64::from(plan.expanded_rows) {
                                     gpu.preupload_export(data)
-                                }else{data.into()};
+                                } else { data };
                                 Some((rect,next))
                             });
+                            *timing = Some((at, fetched, Instant::now()));
                         });
                     }
-                    // Consume only rows retired BEFORE this iteration. The
-                    // parallel writer may still be filling the following row.
-                    if let Some(stream)=rolling.as_mut().filter(|_|complete_rows>0) {
-                        let ready=u64::from(complete_rows)*u64::from(width)*12;
-                        let dest=&mut progress_io;
-                        scope.spawn(move |_| *dest=stream.step(ready).map_err(io));
+                    // The parallel writer may still be filling the following row.
+                    let ready = u64::from(complete_rows)*u64::from(width)*12;
+                    if let Some(stream) = rolling.as_mut().filter(|s| s.pending(ready)) {
+                        let dest = &mut progress_io;
+                        let timing = &mut workers.backup;
+                        scope.spawn(move |_| {
+                            let at = Instant::now();
+                            *dest = stream.step(ready, quota).map_err(io);
+                            *timing = Some((at, Instant::now()));
+                        });
                     }
                     if let Some(tile) = prev {
-                        let dest=&mut write;
-                        let writer=&mut out;
-                        scope.spawn(move |_| { *dest = tile.write(writer, width, exposure, proof); });
+                        let dest = &mut write;
+                        let timing = &mut workers.write;
+                        let writer = &mut out;
+                        scope.spawn(move |_| {
+                            let at = Instant::now();
+                            *dest = tile.write(writer, width, exposure, proof);
+                            *timing = Some((at, Instant::now()));
+                        });
                     }
                     (render(), Instant::now())
                 });
-                record_io(1, done);
+                workers.record(done, Instant::now());
                 cancel(cancelled)?;
                 written += write?;
                 progress_io?;
@@ -528,7 +645,9 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                 if !accepted {*negative=None;*exact_unavailable="failed";}
             }
 
-            drop(values);cancel(cancelled)?;
+            if parallel_io && prefetched.is_some() { spare = values.into_pixels(); }
+            else { drop(values); }
+            cancel(cancelled)?;
             let rendered = rendered.ok_or_else(|| err(if fields.is_some_and(|f| f.has_disk_backing()) {
                 "IO_ERROR"
             } else {
@@ -749,6 +868,29 @@ pub(crate) fn export(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film
 fn export_with_split(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,budget:u32,brightness:f64,cancelled:&mut impl FnMut()->bool,progress:&mut impl ProgressSink,force_split:Option<bool>)->Result<StreamedMetrics> {
     export_impl(params,film_stock,paper_stock,film,paper,data_dir,input,output,checkpoint_dir,width,height,budget,brightness,cancelled,progress,force_split,&mut None)
 }
+/// Only called on a fresh checkpoint directory. No Android callbacks, cache
+/// lookups or mutable output can escape to the identity worker.
+fn with_input_identity<T>(
+    data: &Path, input: &Path, width: u32, height: u32, configuration: String,
+    run: impl FnOnce() -> T, failed: impl FnOnce(&T) -> bool,
+) -> (T, std::io::Result<(Identity, f64)>, Instant) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = AtomicBool::new(false);
+    let mut result = None;
+    let (work, finished) = rayon::in_place_scope(|scope| {
+        let dest = &mut result;
+        let abort = &stop;
+        scope.spawn(move |_| {
+            *dest = Some(Identity::new_timed(data, input, width, height, configuration,
+                &mut || abort.load(Ordering::Relaxed)));
+        });
+        let work = run();
+        if failed(&work) { stop.store(true, Ordering::Relaxed); }
+        (work, Instant::now())
+    });
+    (work, result.unwrap_or_else(|| Err(std::io::ErrorKind::Other.into())), finished)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,budget:u32,brightness:f64,cancelled:&mut impl FnMut()->bool,progress:&mut impl ProgressSink,force_split:Option<bool>,early_preview:&mut Option<crate::early_negative_preview::PreviewHandle>)->Result<StreamedMetrics> {
     let start=Instant::now();cancel(cancelled)?;
@@ -763,11 +905,13 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         if !root.exists(){fs::create_dir(root).map_err(io)?;}
         if !fs::symlink_metadata(root).map_err(io)?.is_dir(){return Err(err("CHECKPOINT_INVALID"));}
         let config=checkpoint_configuration(ALGORITHM,film_stock,paper_stock,params,brightness)?;
-        // A new, large diffused job must run the prepass regardless of the
-        // identity. Never delay lookup on restore or when a cache could hit.
-        let cold = params.camera.diffusion_filter.active && force_split.is_none()
+        // A prepass can hide the source hash. Without a prepass, require
+        // a free fourth worker and an empty FilmLog cache as well.
+        let cold = force_split.is_none()
             && u64::from(width) * u64::from(height) >= 2_097_152
             && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 3
+            && (params.camera.diffusion_filter.active ||
+                (rayon::current_num_threads() >= 4 && crate::film_log_reuse::definitely_empty()))
             && fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none())
             && crate::export_reuse::definitely_empty();
         if cold {
@@ -885,8 +1029,12 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),prepass_fields)?
     }else{front_plan};
     let prepass_peak=if prepass{prepass_plan.estimated_bytes.max(front_plan.estimated_bytes).max(disk_peak)}else{0};
-    // Always complete the identity before any cache or checkpoint use, even
-    // if a future planner can avoid the prepass for one of these inputs.
+    // A GPU diffusion prepass consumes fresh_job below. For ordinary prints
+    // keep it until we know whether there will be a tiled FilmLog prefix.
+    let mut prefix_job = if fresh_job.is_some() && !prepass && !disk_diffusion
+        && rayon::current_num_threads() >= 4 && crate::film_log_reuse::definitely_empty() {
+        fresh_job.take()
+    } else { None };
     if !prepass || disk_diffusion {
         if let Some((root, config)) = fresh_job.take() {
             let at = Instant::now();
@@ -898,7 +1046,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             stages[1].elapsed_ms = ms;
         }
     }
-    let setup_ms=start.elapsed().as_secs_f64()*1000.;let submits_before=gpu.thread_submits();
+    let mut setup_ms=start.elapsed().as_secs_f64()*1000.;let submits_before=gpu.thread_submits();
     let mut bytes_read=0u64;
     // Prefix/suffix share one main-render work unit. Split is selected only
     // after construction scratch is gone and retained fields can be charged.
@@ -937,25 +1085,11 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                     ||!cancelled(),gpu,|done,total|progress.pass("gpu_diffusion_prepass",done,total))
             };
             if let Some((root, config)) = fresh_job.take() {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                let stop = AtomicBool::new(false);
-                let mut identity_result = None;
-                // Use an existing private worker. It only reads immutable
-                // source/profile files. JNI callbacks stay on the caller.
-                let (fields, finished) = rayon::in_place_scope(|scope| {
-                    let result = &mut identity_result;
-                    let abort = &stop;
-                    scope.spawn(move |_| {
-                        *result = Some(Identity::new_timed(data_dir,input,width,height,config,
-                            &mut || abort.load(Ordering::Relaxed)));
-                    });
-                    let fields = build();
-                    if fields.is_none() { stop.store(true, Ordering::Relaxed); }
-                    (fields, Instant::now())
-                });
+                let (fields, identity_result, finished) = with_input_identity(
+                    data_dir, input, width, height, config, build, Option::is_none);
                 if fields.is_some() {
                     cancel(cancelled)?;
-                    let (identity, ms) = identity_result.ok_or_else(||err("IO_ERROR"))?.map_err(io)?;
+                    let (identity, ms) = identity_result.map_err(io)?;
                     let (cp, _) = open_gpu_checkpoint(root,identity.clone(),film_stock,paper_stock,
                         params,brightness,cancelled)?;
                     if cp.stage()!=0 {return Err(err("CHECKPOINT_INVALID"));}
@@ -1012,6 +1146,21 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     } else { None };
     let split = original_split || added_split.is_some();
     let spatial=split && pipe.gpu_physical_components(width,height).is_some();
+    if !split || !adaptive || spatial {
+        if let Some((root, config)) = prefix_job.take() {
+            let at = Instant::now();
+            let (identity, ms) = Identity::new_timed(data_dir,input,width,height,config,cancelled).map_err(io)?;
+            let (cp, _) = open_gpu_checkpoint(root,identity.clone(),film_stock,paper_stock,
+                params,brightness,cancelled)?;
+            if cp.stage() != 0 { return Err(err("CHECKPOINT_INVALID")); }
+            checkpoints = Some(cp);
+            current_identity = Some(identity);
+            let elapsed = at.elapsed().as_secs_f64()*1000.;
+            setup_ms += elapsed;
+            stages[0].elapsed_ms += elapsed;
+            stages[1].elapsed_ms = ms;
+        }
+    }
     // For split rendering this is a real prefix plan, not a dummy full plan.
     // Both phases are checked again below with exact optional reservations.
     let mut plan=if split {
@@ -1093,7 +1242,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         // Cache admission cannot displace either negative producer. Try a fully
         // prepaid proof/read workspace; otherwise retain the original cold plan.
         let mut cache_prepaid=false;
-        if current_identity.is_some()&&crate::export_reuse::disk_reserve().is_some() {
+        if (current_identity.is_some() || prefix_job.is_some()) && crate::export_reuse::disk_reserve().is_some() {
             // Keep camera fields prepaid through a hit suffix, so a corrupt
             // cached read can safely replay without reallocation or cloning.
             let extra=crate::film_log_reuse::WORKING_BYTES.checked_add(retained.saturating_sub(suffix_retained)).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
@@ -1107,11 +1256,19 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 if actual<=reserve{if physical_capacity(cold_prefix,a)&&optional_plan_admitted(width,height,prefix_halo,cold_prefix,a)&&optional_plan_admitted(width,height,suffix_halo,cold_suffix,b){prefix=a;suffix=b;cache_prepaid=true;}break;}reserve=actual;
             }
         }
+        let mut pending_config = None;
         if cache_prepaid {
-            film_log_cache=current_identity.as_ref().and_then(|identity|{
-                let config=film_log_configuration(&pipe,fields.as_ref(),ev,pitch,gpu as *const _ as usize,gpu.adapter_name(),prefix,prepass_plan,prefix_halo,cancelled)?;
-                crate::film_log_reuse::Lease::open(data_dir,identity.with_configuration(config).ok()?,crate::film_log_reuse::Shape{width,height,core_width:prefix.width,core_rows:prefix.rows})
-            });
+            let shape = crate::film_log_reuse::Shape { width, height, core_width: prefix.width, core_rows: prefix.rows };
+            if let Some(config) = film_log_configuration(&pipe,fields.as_ref(),ev,pitch,gpu as *const _ as usize,
+                    gpu.adapter_name(),prefix,prepass_plan,prefix_halo,cancelled) {
+                if let Some(identity) = current_identity.as_ref() {
+                    film_log_cache = identity.with_configuration(config).ok()
+                        .and_then(|key| crate::film_log_reuse::Lease::open(data_dir, key, shape));
+                } else if prefix_job.is_some() {
+                    film_log_cache = crate::film_log_reuse::Lease::open_cold(data_dir, shape);
+                    pending_config = Some(config);
+                }
+            }
         }
         if film_log_cache.is_none(){prefix=cold_prefix;suffix=cold_suffix;}
         let old_prefix=negative.as_ref().and_then(|a|a.peak_reservation(prefix.width,prefix.rows)).unwrap_or(0);
@@ -1143,8 +1300,36 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             let before_wait=gpu.thread_batch_ms()[0];
             let overlap_log_sync = !spatial
                 && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 4;
-            let (r,w)=render_prefix(&pipe,gpu,fields.as_ref(),input,&log_path,width,height,prefix_halo,prefix,spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,film_log_cache.as_mut(),overlap_log_sync.then_some(&mut log_writer))?;
-            film_log_guard=Some(OutputGuard{path:log_path.clone(),keep:false});
+            let mut build = || render_prefix(&pipe,gpu,fields.as_ref(),input,&log_path,width,height,
+                prefix_halo,prefix,spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,
+                cancelled,progress,film_log_cache.as_mut(),overlap_log_sync.then_some(&mut log_writer));
+            let (r,w) = if let Some((root, config)) = prefix_job.take() {
+                let (rendered, identity_result, finished) = with_input_identity(
+                    data_dir, input, width, height, config, build, Result::is_err);
+                let counts = rendered?;
+                // Acquire cleanup ownership before any fallible operation.
+                film_log_guard = Some(OutputGuard { path: log_path.clone(), keep: false });
+                cancel(cancelled)?;
+                let (identity, ms) = identity_result.map_err(io)?;
+                let (cp, _) = open_gpu_checkpoint(root,identity.clone(),film_stock,paper_stock,
+                    params,brightness,cancelled)?;
+                if cp.stage() != 0 { return Err(err("CHECKPOINT_INVALID")); }
+                checkpoints = Some(cp);
+                if let (Some(cache), Some(config)) = (film_log_cache.as_mut(), pending_config) {
+                    // The checkpoint is mandatory. A cache key is optional,
+                    // just as for a synchronous lookup or a failed proof writer.
+                    if identity.with_configuration(config).and_then(|key| cache.bind_cold(key)).is_err() {
+                        film_log_cache = None;
+                    }
+                }
+                stages.push(StageMetrics{stage:"in_input_worker",elapsed_ms:ms});
+                stages.push(StageMetrics{stage:"in_input_tail",elapsed_ms:finished.elapsed().as_secs_f64()*1000.});
+                counts
+            } else {
+                let counts = build()?;
+                film_log_guard = Some(OutputGuard { path: log_path.clone(), keep: false });
+                counts
+            };
             if let Some(cache)=film_log_cache.as_mut(){cache.finish_prefix(cancelled);}
             bytes_read+=r;written+=w;scratch_peak=if spatial{u64::from(width)*u64::from(height)*52}else{w};
             stages.push(StageMetrics{stage:"gpu_film_log",elapsed_ms:at.elapsed().as_secs_f64()*1000.});
@@ -1227,7 +1412,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         stages.push(StageMetrics{stage,elapsed_ms:transfer_end[i]-transfer_start[i]});
     }
     let io_end=TILE_IO_MS.with(|c|c.get());
-    for (i,stage) in ["in_io_read","in_io_tail","in_io_sync","in_upload_worker"].into_iter().enumerate(){
+    for (i,stage) in IO_STAGES.into_iter().enumerate(){
         stages.push(StageMetrics{stage,elapsed_ms:io_end[i]-io_start[i]});
     }
     let batches=gpu.thread_submits().saturating_sub(submits_before);
@@ -1803,6 +1988,54 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
   assert_eq!(tile_plan(3072,4096,244,512,1024,0).unwrap_err().code,"GPU_BINDING_LIMIT");
   let p=tile_plan(32,16,2000,128,128*1024*1024,0).unwrap();assert!(p.whole);assert_eq!((p.expanded_width,p.expanded_rows),(32,16));
  }
+ #[test]
+ fn io_wait_is_partitioned_without_double_counting_workers() {
+    let t = Instant::now();
+    let at = |n| t + std::time::Duration::from_millis(n);
+    let original = TILE_IO_MS.with(|c| c.replace([0.;IO_STAGES.len()]));
+    TileWorkers {
+        read: Some((t, at(10), at(15))),
+        write: Some((t, at(12))),
+        backup: Some((t, at(13))),
+    }.record(at(8), at(16));
+    TileWorkers {
+        read: None,
+        write: Some((at(21), at(22))),
+        backup: Some((at(23), at(27))),
+    }.record(at(20), at(28));
+    TileWorkers {
+        read: None, write: Some((t, at(31))), backup: None,
+    }.record(at(30), at(32));
+    let v = TILE_IO_MS.with(|c| c.replace(original));
+    assert_eq!(v[1], 18.);
+    assert_eq!(&v[6..], &[2., 5., 1., 4., 6., 0.]);
+ }
+
+ #[test]
+ fn recycled_tile_rejects_nonfinite_short_and_oversized_sources() {
+    let path = std::env::temp_dir().join(format!("gpu-read-recycle-{}.rgb", std::process::id()));
+    let mut v: Vec<f32> = (0..11*13*3).map(|i| i as f32 - 211.).collect();
+    let write = |a: &[f32]| fs::write(&path, a.iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    write(&v);
+    let mut storage = read_tile(&path,13,11,[0,0,13,11],Vec::new()).unwrap().into_pixels();
+    let address = storage.as_ptr();
+    for rect @ [x,y,w,h] in [[10,9,3,2], [1,1,11,9], [0,0,13,11]] {
+        let tile = read_tile(&path,13,11,rect,storage).unwrap();
+        assert_eq!(tile.as_ptr(), address);
+        let expected = (y..y+h).flat_map(|r| v[((r*13+x)*3) as usize..((r*13+x+w)*3) as usize].iter().copied()).collect::<Vec<_>>();
+        assert_eq!(&tile[..], &expected[..]);
+        storage = tile.into_pixels();
+    }
+    *v.last_mut().unwrap() = f32::NAN;
+    write(&v);
+    assert!(read_tile(&path,13,11,[10,9,3,2],storage).is_err());
+    assert!(read_tile(&path,13,11,[0,0,13,11],Vec::new()).is_err());
+    write(&v[..v.len()-1]);
+    assert!(read_tile(&path,13,11,[0,0,1,1],Vec::new()).is_err());
+    assert!(read_tile(&path,u32::MAX,u32::MAX,[0,0,1,1],Vec::new()).is_err());
+    fs::remove_file(path).unwrap();
+ }
+
  #[test]fn rectangular_spool_strides_short_tails_and_exposure_preserve_order(){
   let root=std::env::temp_dir().join(format!("gpu-tile-io-{}",std::process::id()));fs::create_dir_all(&root).unwrap();
   let input=root.join("in.rgb");let output=root.join("out.rgb");let _=fs::remove_file(&output);
@@ -1886,7 +2119,16 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     drop(file);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     let mut reference = None;
-    for (i, mode) in ["cold", "hit", "serial"].into_iter().enumerate() {
+    for (i, mode) in ["cold", "hit", "corrupt_tail", "serial"].into_iter().enumerate() {
+        if mode == "corrupt_tail" {
+            // Corrupt only the last segment. Several earlier output tiles
+            // (and possibly a partial rolling checkpoint) already exist
+            // when the prefetch fails. No such output may survive replay.
+            let path = root.join("cache/film-export-filmlog-reuse-v1/image.bin");
+            let mut image = OpenOptions::new().write(true).open(path).unwrap();
+            image.seek(SeekFrom::End(-4)).unwrap();
+            image.write_all(&123.5f32.to_le_bytes()).unwrap();
+        }
         let job = root.join(mode);
         fs::create_dir(&job).unwrap();
         let output = job.join("output.rgb");
@@ -1900,21 +2142,28 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             }
             let _reset = Reset(FILMLOG_TEST_CORE_ROWS.replace(Some(448)));
             let mut reporter = crate::streamed_progress::Reporter::new(|_| {});
-            crate::export_reuse::with_disk_reserve((i != 2).then_some(64*1024*1024), || {
+            crate::export_reuse::with_disk_reserve((mode != "serial").then_some(64*1024*1024), || {
                 export_with_split(&params, &m.film_stock, &m.paper_stock, &film, &paper, &local,
                     &input, &output, Some(&job.join("checkpoint")), w, h, 512, 0.5, &mut || false,
                     &mut reporter, Some(true))
             }).unwrap()
         };
-        let metrics = if i == 2 { run() } else { pool.install(run) };
+        let metrics = if mode == "serial" { run() } else { pool.install(run) };
         assert!(metrics.gpu.active && metrics.gpu.gpu_batches > 0);
         eprintln!("POOL mode={mode} ms={:.1} submits={} {:?}", metrics.elapsed_ms, metrics.gpu.gpu_batches,
             metrics.stages.iter().map(|s| (s.stage, s.elapsed_ms.round() as u64)).collect::<Vec<_>>());
-        let expected = ["gpu_film_log_cache_committed", "gpu_film_log_cache_hit", "gpu_film_log_cache_unavailable"];
+        let expected = ["gpu_film_log_cache_committed", "gpu_film_log_cache_hit",
+            "gpu_film_log_cache_corrupt_replayed", "gpu_film_log_cache_unavailable"];
         assert!(metrics.stages.iter().any(|s| s.stage == expected[i]));
         #[cfg(feature="precision-f64")]
-        if mode == "cold" {
+        if matches!(mode, "cold" | "hit") {
             assert!(metrics.stages.iter().any(|s| s.stage == "in_backup_worker"));
+            assert!(metrics.stages.iter().any(|s| s.stage == "in_read_worker" && s.elapsed_ms > 0.));
+            let ms = |name: &str| metrics.stages.iter().find(|s| s.stage == name).unwrap().elapsed_ms;
+            let parts = IO_STAGES[6..].iter().map(|&name| ms(name)).sum::<f64>();
+            assert!((ms("in_io_tail") - parts).abs() < 0.001);
+        }
+        if mode == "cold" {
             assert!(metrics.stages.iter().any(|s| s.stage == "in_log_sync"));
         }
         let bytes = fs::read(&output).unwrap();

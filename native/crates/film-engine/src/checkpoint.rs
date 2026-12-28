@@ -196,11 +196,13 @@ impl RollingOutput {
         Ok(())
     }
 
+    pub(crate) fn pending(&self, ready: u64) -> bool { self.done != ready }
+
     /// Bound the amount of non-interruptible work to at most one small
     /// chunk group per dispatch, irrespective of the full image size.
-    pub(crate) fn step(&mut self, ready:u64)->io::Result<()> {
+    pub(crate) fn step(&mut self, ready:u64, quota:u64)->io::Result<()> {
         let t=std::time::Instant::now();
-        let end=ready.min(self.done+16*1024*1024);
+        let end=ready.min(self.done.saturating_add(quota.clamp(BUFFER as u64, 16*1024*1024)));
         self.advance(end,&mut ||false)?;
         self.worker_ms+=t.elapsed().as_secs_f64()*1000.;
         Ok(())
@@ -635,10 +637,14 @@ mod tests {
         let mut cp = Checkpoints::open(&dir, identity.clone(), &mut || false).unwrap();
         let start = || RollingOutput::open(&dir, &src, total as u64, false).unwrap();
         let mut prefix = start();
-        prefix.step(half as u64).unwrap();
-        prefix.step(half as u64).unwrap();
+        assert!(!prefix.pending(0));
+        prefix.step(half as u64, BUFFER as u64).unwrap();
+        assert_eq!(prefix.done, BUFFER as u64);
+        assert!(prefix.pending(half as u64));
+        prefix.step(half as u64, half as u64).unwrap();
+        assert!(!prefix.pending(half as u64));
         assert_eq!(fs::read(&temp).unwrap(), &bytes[..half]);
-        assert_eq!(prefix.step(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(prefix.step(0, half as u64).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!dir.join("manifest.json").exists());
         cp.rolling = Some(prefix);
         writer.write_all(&bytes[half..]).unwrap();
@@ -656,7 +662,7 @@ mod tests {
         assert_eq!(cp.stage(), 0);
         assert!(!temp.exists());
         let mut retry = start();
-        retry.step(half as u64).unwrap();
+        retry.step(half as u64, half as u64).unwrap();
         cp.rolling = Some(retry);
         let (mode, _, _) = cp.commit_frozen_output(&src, Some(0.25),
             &mut || false, Some(&writer)).unwrap();

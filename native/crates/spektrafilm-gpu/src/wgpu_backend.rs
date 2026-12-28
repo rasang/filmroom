@@ -596,13 +596,14 @@ impl WgpuBackend {
     /// Fill an independent mapped buffer while another tile is running.
     /// This does not touch the queue, encode commands, poll the device or
     /// borrow a resident buffer. Only the export thread submits GPU work.
-    pub fn preupload_export(&self, values:Vec<f32>) -> crate::ExportInput {
+    pub fn preupload_export(&self, values: impl Into<crate::ExportInput>) -> crate::ExportInput {
         #[cfg(feature="resource-audit")]
         { values.into() }
         #[cfg(not(feature="resource-audit"))]
         {
             use wgpu::BufferUsages as Usage;
-            let mut input = crate::ExportInput::from(values);
+            let mut input = values.into();
+            if !input.all_finite() || input.ready.get_mut().is_some() { return input; }
             let n = input.len() as u64 * 4;
             if n==0 || n>self.max_storage_buffer_binding_size() || !self.is_healthy() {
                 return input;
@@ -1626,7 +1627,12 @@ impl WgpuBackend {
         };
         assert!(p.grain.as_ref().is_none_or(|g| coordinate_valid(g.pixel_offset, g.full_width))
             && p.glare.as_ref().is_none_or(|g| coordinate_valid(g.pixel_offset, g.full_width)), "GPU_INVALID_TILE_COORDINATES");
-        assert!(crate::finite_f32(&input_f32), "GPU_INVALID_INPUT");
+        // The cached finite result and optional GPU upload belong to the
+        // exact same immutable slice, including its length. Keep validating
+        // borrowed, converted or unrelated images independently.
+        let upload = upload.filter(|input| std::ptr::eq(input.as_ref(), input_f32.as_ref()));
+        assert!(upload.map_or_else(|| crate::finite_f32(&input_f32),
+            crate::ExportInput::all_finite), "GPU_INVALID_INPUT");
         let film_log_exposure = p.film_log_exposure;
         let film_density_curves_normalized = p.film_density_curves_normalized;
         let film_gamma = p.film_gamma;
@@ -1713,7 +1719,6 @@ impl WgpuBackend {
         let upload_start = std::time::Instant::now();
         #[cfg(not(feature="resource-audit"))]
         let mut prepared = upload.and_then(|input| {
-            if !std::ptr::eq(input.as_ref(),input_f32.as_ref()) {return None;}
             let (device,buf) = input.ready.take()?;
             (device==self.device && buf.size()==img_bytes as u64).then_some(buf)
         });
@@ -3767,7 +3772,9 @@ impl ComputeBackend for WgpuBackend {
         let compact = FinishRegion::plan(params, core);
         let mut rgb = self.run_chain_f32::<false>(
             params, compact, partial, capture, checkpoint, Some(input))?;
-        if !crate::finite_f32(&rgb.data) { return None; }
+        // A compact pass already checked the whole mapped window before
+        // trimming. The other paths still need their output check here.
+        if compact.is_none() && !crate::finite_f32(&rgb.data) { return None; }
         if (rgb.width,rgb.height) == (iw,ih) && (w,h) != (iw,ih) {
             let region = FinishRegion { window: [0,0,iw,ih], core };
             (rgb.width, rgb.height) = region.trim(&mut rgb.data);

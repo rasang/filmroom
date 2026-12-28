@@ -4,7 +4,8 @@
 //! Proofs are SHA-256 of each prefix core row, generated from existing writes.
 //! Every cached suffix read verifies the complete intersecting row segments.
 use crate::checkpoint::{Identity, Sha256};
-use std::{fs::{self, File, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path,PathBuf}, sync::{Mutex,MutexGuard,OnceLock}};
+use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path,PathBuf}, sync::{Mutex,MutexGuard,OnceLock}};
+#[cfg(not(unix))] use std::io::{Seek, SeekFrom};
 #[cfg(unix)] use std::os::unix::{ffi::OsStrExt,fs::OpenOptionsExt};
 
 const OWNER:crate::cache_root_owner::Layout=crate::cache_root_owner::Layout{marker:b"Filmroom owned split FilmLog cache v1\n",files:&["image.bin","proof.bin","pending.proof"]};
@@ -42,6 +43,9 @@ impl Shape {
 #[derive(Clone)] struct Entry {key:Identity,shape:Shape,proof_digest:String}
 #[derive(Default)] struct State {root:Option<PathBuf>,entry:Option<Entry>}
 fn global()->&'static Mutex<State>{static CACHE:OnceLock<Mutex<State>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(State::default()))}
+pub(crate) fn definitely_empty() -> bool {
+    global().try_lock().is_ok_and(|state| state.entry.is_none())
+}
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"Invalid reusable FilmLog")}
 fn check(c:&mut impl FnMut()->bool)->io::Result<()>{if c(){Err(io::ErrorKind::Interrupted.into())}else{Ok(())}}
 fn regular(path:&Path,bytes:u64)->io::Result<()>{let m=fs::symlink_metadata(path)?;if !m.is_file()||m.len()!=bytes{return Err(invalid());}Ok(())}
@@ -97,14 +101,79 @@ impl RowProof<'_> {
     }
 }
 struct Reader {file:File,proofs:Vec<u8>,row:Vec<u8>}
-pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Identity,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
+/// A scoped task borrows only the verified descriptor, row scratch and
+/// byte counter. The lease, cache lock and invalidation stay with the caller.
+pub(crate) struct VerifiedRows<'a> {
+    shape: Shape,
+    reader: &'a mut Reader,
+    read_bytes: &'a mut u64,
+}
+impl VerifiedRows<'_> {
+    pub(crate) fn read(self, rect: [u32; 4], mut values: Vec<f32>, c: &mut impl FnMut() -> bool)
+        -> io::Result<spektrafilm_gpu::ExportInput> {
+        let [x, y, width, height] = rect;
+        let Self { shape, reader, read_bytes } = self;
+        if width == 0 || height == 0 || x.checked_add(width).is_none_or(|n| n > shape.width)
+            || y.checked_add(height).is_none_or(|n| n > shape.height) { return Err(invalid()); }
+        let n = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3)).ok_or_else(invalid)?;
+        if values.capacity() < n {
+            values = Vec::new();
+            values.try_reserve_exact(n).map_err(|_| invalid())?;
+        }
+        values.resize(n, 0.);
+        #[cfg(feature="resource-audit")]
+        crate::resource_probe::observe_vec("export_cached_filmlog_f32", &values);
+        let stride = std::num::NonZeroUsize::new(width as usize * 3).ok_or_else(invalid)?;
+        let input = spektrafilm_gpu::ExportInput::try_fill_rows(values, stride, |i, dst| {
+            let row = y + i as u32;
+            let first = x / shape.core_width * shape.core_width;
+            for left in (first..x+width).step_by(shape.core_width as usize) {
+                check(c)?;
+                let right = (left + shape.core_width).min(shape.width);
+                let bytes = &mut reader.row[..(right-left) as usize * 12];
+                let pos = (u64::from(row)*u64::from(shape.width) + u64::from(left))*12;
+                #[cfg(unix)]
+                std::os::unix::fs::FileExt::read_exact_at(&reader.file, bytes, pos)?;
+                #[cfg(not(unix))]
+                { reader.file.seek(SeekFrom::Start(pos))?; reader.file.read_exact(bytes)?; }
+                *read_bytes += bytes.len() as u64;
+                let index = shape.index(left, row) as usize * 32;
+                if digest(bytes).as_slice() != &reader.proofs[index..index+32] { return Err(invalid()); }
+                // Check the entire segment before exposing its intersection.
+                let begin = x.max(left);
+                let end = (x + width).min(right);
+                let source = &bytes[(begin-left) as usize*12..(end-left) as usize*12];
+                let offset = (begin-x) as usize * 12;
+                bytemuck::cast_slice_mut::<f32, u8>(dst)[offset..offset+source.len()].copy_from_slice(source);
+            }
+            #[cfg(target_endian="big")]
+            for v in dst { *v = f32::from_bits(v.to_bits().swap_bytes()); }
+            Ok(())
+        })?;
+        check(c)?;
+        if !input.all_finite() { return Err(invalid()); }
+        Ok(input)
+    }
+}
+
+pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Option<Identity>,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
 impl Lease<'static>{
+    // A fresh job may produce proofs while its source hash is still running.
+    // Never serve a hit or publish an image until the real identity is bound.
+    pub(crate) fn open_cold(data: &Path, shape: Shape) -> Option<Self> {
+        Self::acquire(global(), &cache_root(data)?, None, shape, crate::export_reuse::disk_reserve()?).ok()
+    }
     pub(crate) fn open(data:&Path,key:Identity,shape:Shape)->Option<Self>{let reserve=crate::export_reuse::disk_reserve()?;Self::open_in(global(),&cache_root(data)?,key,shape,reserve).ok()}
 }
 impl<'a> Lease<'a>{
     fn open_in(state:&'a Mutex<State>,root:&Path,key:Identity,shape:Shape,reserve:u64)->io::Result<Self>{
+        Self::acquire(state, root, Some(key), shape, reserve)
+    }
+    fn acquire(state: &'a Mutex<State>, root: &Path, key: Option<Identity>, shape: Shape, reserve: u64) -> io::Result<Self> {
         shape.proof_bytes().ok_or_else(invalid)?;
         let mut state=state.try_lock().map_err(|_|io::Error::from(io::ErrorKind::WouldBlock))?;
+        // Recheck under the lock. Losing a race only disables optional reuse.
+        if key.is_none() && state.entry.is_some() { return Err(io::ErrorKind::WouldBlock.into()); }
         let lock=OWNER.open(root,true)?;
         if state.root.as_deref()!=Some(root){
             // Switching test/app roots must not delete another process's lease.
@@ -115,15 +184,23 @@ impl<'a> Lease<'a>{
             }}
             state.root=Some(root.to_owned());state.entry=None;
         }
-        if state.entry.as_ref().is_none_or(|e|e.key!=key||e.shape!=shape){retire(&mut state)?;}
+        if state.entry.as_ref().is_none_or(|e|Some(&e.key)!=key.as_ref()||e.shape!=shape){retire(&mut state)?;}
         if !admitted(free(root),reserve,0){retire(&mut state)?;return Err(io::ErrorKind::StorageFull.into());}
         Ok(Self{state,_lock:lock,key,shape,reserve,writer:None,reader:None,pending:None,complete:false,read_bytes:0,write_bytes:0})
+    }
+    pub(crate) fn bind_cold(&mut self, key: Identity) -> io::Result<()> {
+        if self.key.is_some() || self.reader.is_some() || self.state.entry.is_some() {
+            return Err(invalid());
+        }
+        self.key = Some(key);
+        Ok(())
     }
     fn root(&self)->&Path{self.state.root.as_deref().expect("owned cache root")}
     pub(crate) fn path(&self)->PathBuf{self.root().join("image.bin")}
     pub(crate) fn is_hit(&self)->bool{self.reader.is_some()}
     pub(crate) fn has_pending(&self)->bool{self.pending.is_some()}
     pub(crate) fn load(&mut self,c:&mut impl FnMut()->bool)->bool{
+        if self.key.is_none() { return false; }
         let Some(entry)=self.state.entry.clone()else{return false};
         let result:io::Result<Reader>=(||{
             check(c)?;OWNER.validate(self.root())?;let n=self.shape.proof_bytes().ok_or_else(invalid)?;regular(&self.path(),self.shape.image_bytes().ok_or_else(invalid)?)?;
@@ -170,22 +247,16 @@ impl<'a> Lease<'a>{
         }
         let _ = remove(&self.root().join("pending.proof"));
     }
-    pub(crate) fn read_rect(&mut self,x:u32,y:u32,width:u32,height:u32,c:&mut impl FnMut()->bool)->io::Result<Vec<f32>>{
+    pub(crate) fn verified_rows(&mut self) -> io::Result<VerifiedRows<'_>> {
         OWNER.validate(self.root())?;
-        if width==0||height==0||x.checked_add(width).is_none_or(|n|n>self.shape.width)||y.checked_add(height).is_none_or(|n|n>self.shape.height){return Err(invalid());}
-        let reader=self.reader.as_mut().ok_or_else(invalid)?;
-        let n=(width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(3)).ok_or_else(invalid)?;
-        let mut values=Vec::new();values.try_reserve_exact(n).map_err(|_|invalid())?;values.resize(n,0f32);
-        for row in y..y+height {for left in (x/self.shape.core_width*self.shape.core_width..x+width).step_by(self.shape.core_width as usize){
-            check(c)?;let right=(left+self.shape.core_width).min(self.shape.width);let size=(right-left)as usize*12;let bytes=&mut reader.row[..size];
-            reader.file.seek(SeekFrom::Start((u64::from(row)*u64::from(self.shape.width)+u64::from(left))*12))?;reader.file.read_exact(bytes)?;self.read_bytes+=size as u64;
-            let index=self.shape.index(left,row)as usize*32;
-            if digest(bytes).as_slice()!=&reader.proofs[index..index+32]{return Err(invalid());}
-            let begin=x.max(left);let end=(x+width).min(right);let source=&bytes[(begin-left)as usize*12..(end-left)as usize*12];let offset=((row-y)as usize*width as usize+(begin-x)as usize)*3;
-            for (destination,chunk) in values[offset..offset+source.len()/4].iter_mut().zip(source.chunks_exact(4)){let v=f32::from_le_bytes(chunk.try_into().unwrap());if !v.is_finite(){return Err(invalid());}*destination=v;}
-        }}check(c)?;
-        #[cfg(feature="resource-audit")] crate::resource_probe::observe_vec("export_cached_filmlog_f32",&values);
-        Ok(values)
+        Ok(VerifiedRows {
+            shape: self.shape, reader: self.reader.as_mut().ok_or_else(invalid)?,
+            read_bytes: &mut self.read_bytes,
+        })
+    }
+    #[cfg(test)]
+    fn read_rect(&mut self,x:u32,y:u32,width:u32,height:u32,c:&mut impl FnMut()->bool)->io::Result<Vec<f32>> {
+        Ok(self.verified_rows()?.read([x,y,width,height], Vec::new(), c)?.into_pixels())
     }
     /// After successful output/checkpoint completion and a live healthy backend.
     /// The caller still owns/removes `spool` on every unsuccessful promotion.
@@ -194,6 +265,7 @@ impl<'a> Lease<'a>{
             check(c)?;OWNER.validate(self.root())?;
             if self.reader.is_some(){self.complete=true;return Ok(false);}
             let Some(digest)=self.pending.take()else{self.complete=true;return Ok(false)};
+            let key=self.key.as_ref().ok_or_else(invalid)?.clone();
             let source=spool.ok_or_else(invalid)?;regular(source,self.shape.image_bytes().ok_or_else(invalid)?)?;
             regular(&self.root().join("pending.proof"),self.shape.proof_bytes().ok_or_else(invalid)?)?;
             // These bytes already exist within the active cold export reservation.
@@ -201,7 +273,7 @@ impl<'a> Lease<'a>{
             if !admitted(free(self.root()),self.reserve,0){return Err(io::ErrorKind::StorageFull.into());}
             fs::rename(source,self.path())?;fs::rename(self.root().join("pending.proof"),self.root().join("proof.bin"))?;
             File::open(self.root())?.sync_all()?;check(c)?;
-            self.state.entry=Some(Entry{key:self.key.clone(),shape:self.shape,proof_digest:digest});self.complete=true;Ok(true)
+            self.state.entry=Some(Entry{key,shape:self.shape,proof_digest:digest});self.complete=true;Ok(true)
         })();
         match result{Ok(value)=>value,Err(_)=>{self.invalidate();false}}
     }
@@ -242,6 +314,30 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         for bad in[Shape{core_width:0,..shape()},Shape{core_rows:0,..shape()},Shape{width:0,..shape()},Shape{height:40_001,..shape()}]{assert!(bad.proof_bytes().is_none());}
     }
     #[test] fn proof_indices_cover_short_tails_exactly_once(){let s=shape();let mut indices=Vec::new();for y in(0..s.height).step_by(s.core_rows as usize){for x in(0..s.width).step_by(s.core_width as usize){for row in y..(y+s.core_rows).min(s.height){indices.push(s.index(x,row));}}}assert_eq!(indices,(0..s.proof_bytes().unwrap()/32).collect::<Vec<_>>());}
+    #[test]
+    fn cold_proofs_require_a_verified_identity_and_never_evict_a_hit() {
+        let t = Temp::new();
+        let state = Mutex::new(State::default());
+        let cold = || Lease::acquire(&state, &t.root(), None, shape(), 1);
+        {
+            let mut lease = cold().unwrap();
+            assert!(!lease.load(&mut || false));
+            stage(&mut lease, &t);
+            assert!(!lease.complete(Some(&t.spool()), &mut || false));
+            assert!(t.spool().exists());
+        }
+        assert!(!t.root().join("pending.proof").exists());
+        {
+            let mut lease = cold().unwrap();
+            stage(&mut lease, &t);
+            lease.bind_cold(t.key("prefix")).unwrap();
+            assert!(lease.bind_cold(t.key("other")).is_err());
+            assert!(lease.complete(Some(&t.spool()), &mut || false));
+        }
+        assert!(cold().is_err());
+        let mut hit = Lease::open_in(&state, &t.root(), t.key("prefix"), shape(), 1).unwrap();
+        assert!(hit.load(&mut || false));
+    }
     #[test] fn fresh_job_lease_reads_exact_signed_finite_regions(){
         let t=Temp::new();let state=Mutex::new(State::default());publish(&state,&t);
         let mut lease=Lease::open_in(&state,&t.root(),t.key("prefix"),shape(),1).unwrap();assert!(lease.load(&mut||false));

@@ -51,17 +51,73 @@ impl FilmDensityCapture {
 /// after taking it out of this object.
 pub struct ExportInput {
     pixels: Vec<f32>,
+    finite: bool,
     #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
     ready: std::cell::Cell<Option<(wgpu::Device, wgpu::Buffer)>>,
     pub upload_ms: f64,
 }
 impl From<Vec<f32>> for ExportInput {
     fn from(pixels: Vec<f32>) -> Self {
-        Self { pixels, upload_ms: 0.,
+        let finite = finite_f32(&pixels);
+        Self::seal(pixels, finite)
+    }
+}
+impl ExportInput {
+    fn seal(pixels: Vec<f32>, finite: bool) -> Self {
+        Self { pixels, finite, upload_ms: 0.,
             #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
             ready: std::cell::Cell::new(None) }
     }
+
+    /// Validate each filled row while it is still hot. The callback cannot
+    /// retain a mutable reference or turn a failed read into a valid upload.
+    pub fn try_fill_rows<E>(mut pixels: Vec<f32>, row_len: std::num::NonZeroUsize,
+        mut fill: impl FnMut(usize, &mut [f32]) -> Result<(), E>) -> Result<Self, E> {
+        let mut finite = true;
+        for (i, row) in pixels.chunks_mut(row_len.get()).enumerate() {
+            fill(i, row)?;
+            finite &= finite_f32(row);
+        }
+        Ok(Self::seal(pixels, finite))
+    }
+
+    // All observers borrow immutable pixels. Recovering a writable Vec consumes
+    // the owner (including any unconsumed GPU buffer and the validation bit).
+    pub fn all_finite(&self) -> bool { self.finite }
+    pub fn into_pixels(self) -> Vec<f32> { self.pixels }
+    pub fn capacity(&self) -> usize { self.pixels.capacity() }
 }
+
+#[cfg(test)]
+#[test]
+fn filled_rows_check_every_tail_and_propagate_errors() {
+    let stride = std::num::NonZeroUsize::new(7).unwrap();
+    for i in 0..17 {
+        let input = ExportInput::try_fill_rows(vec![0.; 17], stride, |row, dst| {
+            if i / 7 == row { dst[i % 7] = f32::INFINITY; }
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert!(!input.all_finite());
+    }
+    assert!(ExportInput::try_fill_rows(vec![0.; 17], stride, |row, _| {
+        if row == 1 { Err(()) } else { Ok(()) }
+    }).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn recycled_export_input_is_revalidated() {
+    let input = ExportInput::from(vec![1.; 7]);
+    assert!(input.all_finite());
+    let mut storage = input.into_pixels();
+    storage[6] = f32::NAN;
+    let input = ExportInput::from(storage);
+    assert!(!input.all_finite());
+    let mut storage = input.into_pixels();
+    storage[6] = 0.;
+    assert!(ExportInput::from(storage).all_finite());
+}
+
 impl std::ops::Deref for ExportInput {
     type Target = [f32];
     fn deref(&self) -> &Self::Target { &self.pixels }

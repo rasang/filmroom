@@ -2044,6 +2044,15 @@ impl Pipeline {
         result
     }
 
+    /// Share the same full-frame pitch and output gamut across compact tiles.
+    /// A caller-supplied pitch is already pinned.
+    pub fn pinned_export_pipeline(&self, width: u32, height: u32) -> Option<Self> {
+        if self.params.camera.pixel_size_um_override.is_some() { return None; }
+        let mut params = self.params.clone();
+        params.camera.pixel_size_um_override = Some(self.full_image_pitch(width, height));
+        Some(self.clone().with_params(params))
+    }
+
     /// Preserve the native GPU format between a tiled pass and its f32
     /// file. All GPU parameters use the same builder as the scalar API.
     #[allow(clippy::too_many_arguments)]
@@ -2064,15 +2073,10 @@ impl Pipeline {
                 && (self.spectral.tc_lut.is_some() || self.spectral.mallett_core.is_some()) => ChainStop::Full,
             _ => return None,
         };
-        self.validate_gpu_tile_range(data, width, height, tile, fields, stop, start)?;
-        let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
-        let owned;
-        let pipe = if self.params.camera.pixel_size_um_override == Some(pitch) { self } else {
-            let mut params = self.params.clone();
-            params.camera.pixel_size_um_override = Some(pitch);
-            owned = self.clone().with_params(params);
-            &owned
-        };
+        if !data.all_finite() { return None; }
+        self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start)?;
+        let owned = self.pinned_export_pipeline(tile.full_width, tile.full_height);
+        let pipe = owned.as_ref().unwrap_or(self);
         let band = BandContext { full_width: tile.full_width,
             pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None };
         let color = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
@@ -2278,11 +2282,19 @@ impl Pipeline {
         tile: TileContext, fields: Option<&DiffusionScatteredFields>, stop: spektrafilm_gpu::ChainStop,
         start: spektrafilm_gpu::ChainStart,
     ) -> Option<()> {
+        self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start)?;
+        spektrafilm_gpu::finite_f32(data).then_some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_gpu_tile_shape(&self, len: usize, width: u32, height: u32,
+        tile: TileContext, fields: Option<&DiffusionScatteredFields>, stop: spektrafilm_gpu::ChainStop,
+        start: spektrafilm_gpu::ChainStart,
+    ) -> Option<()> {
         if width == 0 || height == 0 || tile.full_width == 0 || tile.full_height == 0
             || tile.full_width.checked_mul(tile.full_height).is_none()
             || tile.x.checked_add(width)? > tile.full_width || tile.y.checked_add(height)? > tile.full_height
-            || data.len() != (width as usize).checked_mul(height as usize)?.checked_mul(3)?
-            || !spektrafilm_gpu::finite_f32(data)
+            || len != (width as usize).checked_mul(height as usize)?.checked_mul(3)?
             || (self.params.camera.auto_exposure && !self.params.camera.preview_metered_ev
                 .is_some_and(|ev|ev.is_finite() && 2.0f32.powf(ev).is_finite()))
             || (self.spectral.tc_lut.is_none() && self.spectral.mallett_core.is_none()) { return None; }
