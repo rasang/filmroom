@@ -309,7 +309,7 @@ fn planned_gpu_field_bytes(config: &DetailConfig) -> Option<usize> {
     Some(bytes)
 }
 /// Prepay an honest GPU execution envelope, bounded by the request cap. The
-/// whole-grid 256*n bound covers every possible composed halo; actual execution
+/// whole-grid expanded tile bound covers every possible composed halo; actual execution
 /// still selects budget/binding-admissible tiles. A low-cap request retains the
 /// ORIGINAL CPU plan, rather than failing merely because GPU was requested.
 fn planned_execution_reservation(config: &DetailConfig, cpu_peak: usize)
@@ -330,7 +330,7 @@ fn planned_execution_reservation(config: &DetailConfig, cpu_peak: usize)
     // DOWN the cap and UP the requested bound, never borrow unreserved fractions.
     let available_mib=(available/MIB).min(512);
     let n=config.width as usize*config.height as usize;
-    let whole=96usize.checked_mul(MIB).and_then(|v|v.checked_add(n.checked_mul(256)?))
+    let whole=96usize.checked_mul(MIB).and_then(|v|v.checked_add(n.checked_mul(crate::adreno::BAND_BYTES_PER_PIXEL as usize)?))
         .and_then(|v|v.checked_add(field_bytes)).ok_or_else(overflow)?;
     let desired_mib=whole.checked_add(MIB-1).ok_or_else(overflow)?.checked_div(MIB).unwrap().max(128);
     let execution=desired_mib.min(available_mib)*MIB;

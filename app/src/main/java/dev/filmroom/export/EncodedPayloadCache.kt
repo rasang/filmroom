@@ -51,6 +51,8 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
         if(!enabled || required<0 || available()>=required)return
         if(readers==0){streaming?.close();retire();pending=null;generation++;part.delete()}
     }
+    // A scheduling hint only. Any actual hit still requires the full key and lease checks.
+    @Synchronized fun hasEntry(): Boolean = entry != null
     @Synchronized fun acquire(key:Key):Lease? {
         val found=entry?.takeIf{it.key==key} ?: return null
         if(found.completeIdentity!=EncodedPayloadCache.key("completed-encoded-payload-v1",found.key.digest,found.receipt,found.bytes.toString(),found.hash).digest || !regular(payload) || payload.length()!=found.bytes){if(readers==0)retire();return null}

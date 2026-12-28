@@ -440,14 +440,18 @@ pub struct TileCore {
 }
 
 #[derive(Clone, Copy)]
+enum Readback { Region(TileCore), CameraBoxes(u32) }
+
+#[derive(Clone, Copy)]
 enum ExportCrop {
     Complete(TileCore),
     BeforeGamut(TileCore),
+    ResidentSdr(TileCore),
 }
 
 impl ExportCrop {
     fn rect(self) -> TileCore {
-        match self { Self::Complete(c) | Self::BeforeGamut(c) => c }
+        match self { Self::Complete(c) | Self::BeforeGamut(c) | Self::ResidentSdr(c) => c }
     }
 }
 
@@ -1278,17 +1282,22 @@ impl Pipeline {
         // CPU scanner optics still consume the surrounding pixels after gamut.
         // Only offer the core to a backend when all remaining work is pointwise.
         let export_core = core.filter(|_| !spatial_scan && !self.params.gpu_render_mode.is_reference());
-        // Unclamped linear RGB — gamut + encode deferred to the CPU below.
+        // In the explicitly admitted SDR path, run the same CAM16-UCS pass
+        // and final clamp once on device before readback.
+        let resident_sdr = matches!(crop, Some(ExportCrop::ResidentSdr(_)));
+        if resident_sdr && !(self.can_finish_export_on_device()
+            && chain_start == spektrafilm_gpu::ChainStart::FilmLog
+            && backend.resident_chain_applies_post_scan()) { return None; }
         let mut rgb = self.try_gpu_resident_range_controlled(
             input,
             backend,
             &color_ref,
-            true,
+            !resident_sdr,
             band,
             spektrafilm_gpu::ChainStop::Full,
             chain_start,
             diffusion_fields,
-            export_core,
+            export_core.map(Readback::Region),
             capture,
             checkpoint,
         )?;
@@ -1303,6 +1312,7 @@ impl Pipeline {
         if let Some(core) = core.filter(|_| !spatial_scan && expanded) {
             core.retain(&mut rgb)?;
         }
+        if resident_sdr { return Some(rgb); }
         if matches!(crop, Some(ExportCrop::BeforeGamut(_))) {
             return (!spatial_scan).then_some(rgb);
         }
@@ -1961,6 +1971,18 @@ impl Pipeline {
             None, None, &mut checkpoint)
     }
 
+    /// Only the core of the film log is consumed by the temporary spool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tap_export_log_core(
+        &self, data: &[f32], width: u32, height: u32, tile: TileContext, core: TileCore,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<ImageBuf> {
+        self.process_gpu_tile_range(data, width, height, tile, backend, fields,
+            spektrafilm_gpu::ChainStart::Rgb, spektrafilm_gpu::ChainStop::FilmLog,
+            Some(ExportCrop::Complete(core)), None, &mut checkpoint)
+    }
+
     /// Resume from f32 film log exposure with unchanged global pitch and RNG.
     pub fn process_gpu_from_film_log_tile_f32_controlled(
         &self, data: &[f32], width: u32, height: u32, tile: TileContext,
@@ -2004,6 +2026,80 @@ impl Pipeline {
         }
         let result = self.process_gpu_tile_range(data, width, height, tile, backend, fields,
             start, spektrafilm_gpu::ChainStop::Full, Some(ExportCrop::Complete(core)), capture.as_deref_mut(), &mut checkpoint);
+        if result.is_none() {
+            if let Some(tap) = capture { tap.result = None; }
+        }
+        result
+    }
+
+    /// Preserve the native GPU format between a tiled pass and its f32
+    /// file. All GPU parameters use the same builder as the scalar API.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_rgb_tile(
+        &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext, core: TileCore,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        start: spektrafilm_gpu::ChainStart, mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<spektrafilm_gpu::ExportRgb> {
+        use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
+        if let Some(tap) = capture.as_deref_mut() { tap.result = None; }
+        backend.reset_thread_resident_progress();
+        if !checkpoint() || !core.fits(width, height) { return None; }
+        let stop = match start {
+            ChainStart::Rgb if capture.is_none() => ChainStop::FilmLog,
+            ChainStart::FilmLog if self.can_finish_export_on_device()
+                && backend.resident_chain_applies_post_scan()
+                && (self.spectral.tc_lut.is_some() || self.spectral.mallett_core.is_some()) => ChainStop::Full,
+            _ => return None,
+        };
+        self.validate_gpu_tile_range(data, width, height, tile, fields, stop, start)?;
+        let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
+        let owned;
+        let pipe = if self.params.camera.pixel_size_um_override == Some(pitch) { self } else {
+            let mut params = self.params.clone();
+            params.camera.pixel_size_um_override = Some(pitch);
+            owned = self.clone().with_params(params);
+            &owned
+        };
+        let band = BandContext { full_width: tile.full_width,
+            pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None };
+        let color = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
+            &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
+        if !checkpoint() { return None; }
+        let out = pipe.with_resident_params(
+            ChainImage::F32(data,width,height), &color, stop == ChainStop::FilmLog,
+            Some(band), stop, start, fields, checkpoint,
+            |p, check| backend.try_export_rgb(p, [core.x,core.y,core.width,core.height], data,
+                capture.as_deref_mut(), check),
+        );
+        let result = out.filter(|v| checkpoint() && v.width == core.width && v.height == core.height
+            && v.data.len() == core.width as usize * core.height as usize * 3);
+        if result.is_none() {
+            if let Some(tap) = capture { tap.result = None; }
+        }
+        result
+    }
+
+    /// Opt in only for ordinary linear sRGB exports. Retain the CPU f64 path
+    /// for highlight-preserving output, reference mode and scanner optics.
+    pub fn can_finish_export_on_device(&self) -> bool {
+        self.can_defer_gpu_gamut() && !self.params.io.preserve_output_highlights
+            && !self.params.io.output_cctf_encoding && self.params.io.output_color_space == "sRGB"
+            && self.output_gamut.gpu_params().is_some_and(|p| p.mode == 3)
+            && !self.params.io.scan_film && self.donor_grain.is_none()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_export_tile_on_device(
+        &self, data: &[f32], width: u32, height: u32, tile: TileContext, core: TileCore,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<ImageBuf> {
+        if let Some(tap) = capture.as_deref_mut() { tap.result = None; }
+        let result = self.process_gpu_tile_range(data, width, height, tile, backend, fields,
+            spektrafilm_gpu::ChainStart::FilmLog, spektrafilm_gpu::ChainStop::Full,
+            Some(ExportCrop::ResidentSdr(core)), capture.as_deref_mut(), &mut checkpoint);
         if result.is_none() {
             if let Some(tap) = capture { tap.result = None; }
         }
@@ -2069,9 +2165,14 @@ impl Pipeline {
         let color_ref = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
             &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
         let out = pipe.try_gpu_resident_range_controlled(image, backend, &color_ref, true,
-            band, stop, start, fields, None, capture, checkpoint)?;
-        if !checkpoint() || out.width != width || out.height != height
-            || out.data.len() != data.len() || out.data.iter().any(|v| !v.is_finite()) { return None; }
+            band, stop, start, fields, core.map(|c| Readback::Region(c.rect())), capture, checkpoint)?;
+        if !checkpoint() || out.data.len() != out.width as usize * out.height as usize * 3
+            || out.data.iter().any(|v| !v.is_finite()) { return None; }
+        let mut out = out;
+        if let Some(c) = core.map(ExportCrop::rect) {
+            if (out.width, out.height)==(width,height) { c.retain(&mut out)?; }
+            if (out.width,out.height)!=(c.width,c.height) { return None; }
+        } else if (out.width,out.height)!=(width,height) { return None; }
         Some(out)
     }
 
@@ -2169,7 +2270,7 @@ impl Pipeline {
             || tile.full_width.checked_mul(tile.full_height).is_none()
             || tile.x.checked_add(width)? > tile.full_width || tile.y.checked_add(height)? > tile.full_height
             || data.len() != (width as usize).checked_mul(height as usize)?.checked_mul(3)?
-            || data.iter().any(|v| !v.is_finite())
+            || !spektrafilm_gpu::finite_f32(data)
             || (self.params.camera.auto_exposure && !self.params.camera.preview_metered_ev
                 .is_some_and(|ev|ev.is_finite() && 2.0f32.powf(ev).is_finite()))
             || (self.spectral.tc_lut.is_none() && self.spectral.mallett_core.is_none()) { return None; }
@@ -2225,6 +2326,33 @@ impl Pipeline {
             core_width, core_height, read_rect, checkpoint, backend, |_, _| {})
     }
 
+    fn camera_box_tap(
+        &self, data: &[f32], extent: [u32; 2], tile: TileContext, backend: &dyn ComputeBackend,
+        factor: u32, checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ImageBuf> {
+        use spektrafilm_gpu::{ChainImage, ChainStop, ChainStart};
+        backend.reset_thread_resident_progress();
+        let [w,h]=extent;
+        if !checkpoint() || factor<2 || tile.x % factor != 0 || tile.y % factor != 0
+            || (w % factor != 0 && tile.x.checked_add(w)? != tile.full_width)
+            || (h % factor != 0 && tile.y.checked_add(h)? != tile.full_height) { return None; }
+        self.validate_gpu_tile(data,w,h,tile,None,ChainStop::Front)?;
+        let mut params=self.params.clone();
+        params.camera.pixel_size_um_override=Some(self.full_image_pitch(tile.full_width,tile.full_height));
+        let pipe=self.clone().with_params(params);
+        let color=crate::color_reference::ColorReference::compute(&pipe.film,&pipe.print,
+            &pipe.params,&pipe.print_illuminant,pipe.print_exposure_factor);
+        let band=BandContext{ full_width:tile.full_width,
+            pixel_offset:tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev:None };
+        let out=pipe.try_gpu_resident_range_controlled(ChainImage::F32(data,w,h),backend,
+            &color,true,Some(band),ChainStop::Front,ChainStart::Rgb,None,
+            Some(Readback::CameraBoxes(factor)),None,checkpoint)?;
+        if !checkpoint() || out.width != w.div_ceil(factor) || out.height != h.div_ceil(factor)
+            || out.data.len()!=out.width as usize*out.height as usize*3
+            || out.data.iter().any(|v|!v.is_finite()) { return None; }
+        Some(out)
+    }
+
     /// Front is pointwise and uses its own cores; PrintLinear retains spatial halo.
     pub fn diffusion_scattered_fields_gpu_tiled_progress(
         &self, width: u32, height: u32, core_width: u32, core_height: u32,
@@ -2240,6 +2368,12 @@ impl Pipeline {
         let (cam_plan, enl_plan) = self.gpu_diffusion_plans(width, height);
         let highlight = (self.params.film_render.halation.boost_ev != 0.0 || self.params.film_render.halation.headroom_active());
         let halo = self.banded_halo_pixels(self.full_image_pitch(width, height));
+        let boxes = cam_plan.as_ref().map(|p| p.d).filter(|d|
+            (2..=32).contains(d) && !highlight && backend.supports_front_boxes()
+            && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
+            && *d<=front_width && *d<=front_height);
+        let (front_width,front_height)=boxes.map_or((front_width,front_height),
+            |d| (front_width/d*d,front_height/d*d));
         let tiles = |w: u32, h: u32| u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h));
         let total = if highlight { tiles(front_width, front_height) } else { 0 }
             + cam_plan.as_ref().map_or(0, |p| tiles(front_width, front_height) + p.sigmas.len() as u64)
@@ -2273,8 +2407,12 @@ impl Pipeline {
         } else { None };
         let mut run = |stop: spektrafilm_gpu::ChainStop, plan: &spektrafilm_gpu::DiffusionGpuPlan,
                        camera: Option<&DiffusionScattered>| -> Option<DiffusionScattered> {
-            let mut acc = spektrafilm_model::diffusion::DownsampleAccumulator::new(
-                width as usize, height as usize, plan.d as usize);
+            let reduced = boxes.filter(|_| stop==spektrafilm_gpu::ChainStop::Front);
+            let mut acc = if reduced.is_some() {
+                spektrafilm_model::diffusion::DownsampleAccumulator::new(plan.small_w as usize,plan.small_h as usize,1)
+            } else {
+                spektrafilm_model::diffusion::DownsampleAccumulator::new(width as usize,height as usize,plan.d as usize)
+            };
             let fields = DiffusionScatteredFields { camera: camera.cloned(), enlarger: None, highlight_max_raw };
             let margin = if stop == spektrafilm_gpu::ChainStop::Front { 0 } else { halo };
             let (tap_width, tap_height) = if stop == spektrafilm_gpu::ChainStop::Front {
@@ -2292,11 +2430,16 @@ impl Pipeline {
                     let tw = x1.saturating_add(margin).min(width) - tx;
                     let th = y1.saturating_add(margin).min(height) - ty;
                     let data = read_rect(tx, ty, tw, th)?;
-                    let tap = self.tap_gpu_resident_tile_f32_controlled(&data, tw, th,
-                        TileContext { full_width: width, full_height: height, x: tx, y: ty },
-                        backend, Some(&fields), stop, &mut checkpoint)?;
-                    acc.add_tile(&tap, tx as usize, ty as usize,
-                        [x as usize, y as usize, x1 as usize, y1 as usize])?;
+                    let tile=TileContext {full_width:width,full_height:height,x:tx,y:ty};
+                    if let Some(d) = reduced {
+                        let tap=self.camera_box_tap(&data,[tw,th],tile,backend,d,&mut checkpoint)?;
+                        let (sx,sy)=((tx/d) as usize,(ty/d) as usize);
+                        acc.add_tile(&tap,sx,sy,[sx,sy,x1.div_ceil(d) as usize,y1.div_ceil(d) as usize])?;
+                    } else {
+                        let tap=self.tap_gpu_resident_tile_f32_controlled(&data,tw,th,tile,backend,
+                            Some(&fields),stop,&mut checkpoint)?;
+                        acc.add_tile(&tap,tx as usize,ty as usize,[x as usize,y as usize,x1 as usize,y1 as usize])?;
+                    }
                     completed += 1; progress(completed, total);
                     x = x1;
                 }
@@ -2526,10 +2669,43 @@ impl Pipeline {
         chain_stop: spektrafilm_gpu::ChainStop,
         chain_start: spektrafilm_gpu::ChainStart,
         diffusion_fields: Option<&DiffusionScatteredFields>,
-        export_core: Option<TileCore>,
+        export_core: Option<Readback>,
         capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
+        self.with_resident_params(
+            image, color_ref, defer_gamut_to_cpu, band, chain_stop, chain_start,
+            diffusion_fields, checkpoint, |params, checkpoint| {
+                if let Some(Readback::CameraBoxes(factor)) = export_core {
+                    return backend.try_front_boxes(params, factor, checkpoint);
+                }
+                if let Some(Readback::Region(c)) = export_core {
+                    return backend.try_run_export_tile_controlled(
+                        params, [c.x, c.y, c.width, c.height], capture, checkpoint,
+                    );
+                }
+                if let Some(capture) = capture {
+                    backend.try_run_film_chain_capture_controlled(params, capture, checkpoint)
+                } else {
+                    backend.try_run_film_chain_controlled(params, checkpoint)
+                }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_resident_params<R>(
+        &self,
+        image: spektrafilm_gpu::ChainImage<'_>,
+        color_ref: &crate::color_reference::ColorReference,
+        defer_gamut_to_cpu: bool,
+        band: Option<BandContext>,
+        chain_stop: spektrafilm_gpu::ChainStop,
+        chain_start: spektrafilm_gpu::ChainStart,
+        diffusion_fields: Option<&DiffusionScatteredFields>,
+        checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
         // The post-boost maximum shortcut assumes monotonic nonnegative boost.
         // Mobile controls enforce that domain; bare runtime callers may not.
         if chain_start == spektrafilm_gpu::ChainStart::Rgb
@@ -3220,16 +3396,7 @@ impl Pipeline {
             params.enlarger_diffusion = None;
             params.enlarger_scattered = None;
         }
-        if let Some(c) = export_core {
-            return backend.try_run_export_tile_controlled(
-                &params, [c.x, c.y, c.width, c.height], capture, checkpoint,
-            );
-        }
-        if let Some(capture) = capture {
-            backend.try_run_film_chain_capture_controlled(&params, capture, checkpoint)
-        } else {
-            backend.try_run_film_chain_controlled(&params, checkpoint)
-        }
+        run(&params, checkpoint)
     }
 
     /// After the GPU fast path returns linear RGB, apply sRGB encoding + clip

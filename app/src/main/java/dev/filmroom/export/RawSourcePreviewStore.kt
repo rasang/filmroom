@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.AtomicFile
+import dev.filmroom.engine.NativeFilmBridge
+import dev.filmroom.io.PhotoLimits
 import dev.filmroom.io.LinearSpool
 import dev.filmroom.io.decodeFile
 import kotlinx.coroutines.ensureActive
@@ -35,9 +37,33 @@ internal object RawSourcePreviewStore {
     fun writeSource(dir: File, job: ExportJob, snapshot: File, isLinear: Boolean, coroutine: CoroutineContext) {
         coroutine.ensureActive()
         clear(dir)
-        val bitmap = if (isLinear) LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
-            else decodeFile(snapshot, MAX_EDGE, coroutine)
+        val bitmap = if (isLinear) {
+            nativePreview(snapshot, job.sourceWidth, job.sourceHeight, coroutine)
+                ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
+        } else decodeFile(snapshot, MAX_EDGE, coroutine)
         writeBitmap(dir, job, bitmap, coroutine)
+    }
+
+    private fun nativePreview(source: File, width: Int, height: Int, job: CoroutineContext): Bitmap? {
+        if (NativeFilmBridge.loadError != null) return null
+        val size = PhotoLimits.fit(width, height, MAX_EDGE)
+        val dest = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
+        var complete = false
+        try {
+            for (y in 0 until size.height step 128) {
+                job.ensureActive()
+                if (!NativeFilmBridge.nativeExportSourcePreview(
+                    source.absolutePath, width, height, dest, y, minOf(128, size.height - y)
+                )) return null
+            }
+            job.ensureActive()
+            complete = true
+            return dest
+        } catch (_: UnsatisfiedLinkError) {
+            return null
+        } finally {
+            if (!complete) dest.recycle()
+        }
     }
 
     fun write(dir: File, job: ExportJob, linear: File, coroutine: CoroutineContext) =

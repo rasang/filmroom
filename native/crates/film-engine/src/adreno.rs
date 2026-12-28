@@ -12,6 +12,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+// Expanded GPU pixels include the saved donor FilmLog slot, including
+// when the detail preflight must reserve before the concrete route is known.
+pub(crate) const DONOR_SLOT_BYTES_PER_PIXEL: u64 = 16;
+pub(crate) const BAND_BYTES_PER_PIXEL: u64 = 256 + DONOR_SLOT_BYTES_PER_PIXEL;
 pub const MAX_BATCH_PIXELS: usize = 32768;
 pub const MAX_KNOTS: usize = 4096;
 pub const ABS_TOLERANCE: f64 = 2e-5;

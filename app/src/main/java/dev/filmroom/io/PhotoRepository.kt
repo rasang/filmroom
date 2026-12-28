@@ -736,7 +736,18 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                     }
                     if(checkNotNull(temporary).length()!=expected)throw IOException("Incomplete linear original spool")
                     PhotoLimits.Dimensions(source.originalWidth,source.originalHeight)
-                }else OriginalSpool.write(source.localFile, source.originalWidth, source.originalHeight, checkNotNull(temporary), job){done,total->onProgress(done.toLong(),total.toLong())}
+                } else {
+                    val reservation = try {
+                        dev.filmroom.engine.NativeWorkReservations.retain(OriginalSpool.FAST_STRIP_BYTES, importMemorySnapshot)
+                    } catch (_: dev.filmroom.engine.NativeWorkUnavailable) {
+                        null
+                    }
+                    reservation.use {
+                        OriginalSpool.write(source.localFile, source.originalWidth, source.originalHeight,
+                            checkNotNull(temporary), job, reserved = reservation != null
+                        ) { done, total -> onProgress(done.toLong(), total.toLong()) }
+                    }
+                }
                 job.ensureActive()
                 java.nio.file.Files.move(checkNotNull(temporary).toPath(), target.toPath())
                 installed = true

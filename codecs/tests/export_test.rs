@@ -284,3 +284,31 @@ fn cancelled_progress_never_reports_finished_and_removes_partial() {
         fs::remove_file(i).unwrap();
     }
 }
+
+#[test]
+fn large_jpeg_cancel_and_invalid_late_row_leave_no_partial() {
+    use std::sync::atomic::Ordering;
+    let i = temp("restart.rgb");
+    let o = temp("restart.jpg");
+    let mut p = params("JPEG");
+    p.width = 1025;
+    p.height = 1027;
+    let mut bytes = vec![0; p.width as usize * p.height as usize * 12];
+    fs::write(&i, &bytes).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = film_codecs::export::encode_with_progress(&i, &o, &p, &cancel, &|y, _, done| {
+        assert!(!done);
+        if y > 0 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(result.unwrap_err().code, "CANCELLED");
+    assert!(!o.exists());
+    let last = bytes.len() - 4;
+    bytes[last..].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(&i, &bytes).unwrap();
+    assert_eq!(encode(&i, &o, &p, &AtomicBool::new(false)).unwrap_err().code, "INVALID_INPUT");
+    assert!(!o.exists());
+    assert_eq!(fs::read(&i).unwrap(), bytes);
+    fs::remove_file(i).unwrap();
+}

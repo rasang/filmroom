@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 jni = { version = "0.21.1", default-features = false }
 rustfft.workspace = true
+sha2 = "=0.10.9"
 rayon.workspace = true
 
 
@@ -35,3 +36,8 @@ libc = { version = "=0.2.186", optional = true }
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
+
+# RustCrypto 0.10 selects the ARMv8 implementation only with its asm
+# feature. Dispatch remains guarded by the CPU capability check.
+[target.'cfg(all(target_arch = "aarch64", target_os = "android"))'.dependencies]
+sha2 = { version = "=0.10.9", features = ["asm"] }

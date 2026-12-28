@@ -6,6 +6,7 @@ pub(super) struct OpticalResampling {
     expand: DispatchJob,
     expand_window: [u32; 4],
     stride: u32,
+    pub(super) accumulated: bool,
     pub(super) width: u32,
     pub(super) height: u32,
 }
@@ -14,6 +15,7 @@ impl OpticalResampling {
     pub(super) fn new(
         backend: &WgpuBackend, size: [u32; 2], origin: [u32; 2], factor: u32,
         expand_window: [u32; 4], channel: u32, source: &AuditBuffer, mid: &AuditBuffer, out: &AuditBuffer,
+        tent: bool, mix: Option<(&AuditBuffer, bool, f32)>,
     ) -> Self {
         let [width, height] = size;
         let [phase_x, phase_y] = origin.map(|value| value % factor);
@@ -30,7 +32,9 @@ impl OpticalResampling {
         let job = |expand, input: &AuditBuffer, output: &AuditBuffer| {
             let params = [
                 width, height, small_width, small_height, phase_x, phase_y,
-                factor, channel, expand, expand * expand_window[0], expand * expand_window[1], 0,
+                factor, channel, expand, expand * expand_window[0], expand * expand_window[1], tent as u32,
+                mix.map_or(0, |(_, first, _)| if first { 1 } else { 2 }),
+                mix.map_or(1.0, |(_, _, weight)| weight).to_bits(), 0, 0,
             ];
             let uniform = backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("optical_resampling_params"),
@@ -54,7 +58,8 @@ impl OpticalResampling {
             expand_window,
             stride: width,
             reduce: job(0, source, out),
-            expand: job(1, out, mid),
+            expand: job(1, out, mix.map_or(mid, |(dst,_,_)| dst)),
+            accumulated: mix.is_some(),
             width: small_width,
             height: small_height,
         }
@@ -91,6 +96,7 @@ impl BlurJob {
         if let Some(r) = &self.resampling {
             let [_, y, width, height] = r.expand_window;
             encode(encoder, &r.expand, (width.div_ceil(16), height.div_ceil(16)));
+            if r.accumulated { return; }
             // A single contiguous copy keeps the original row pitch for accumulation.
             let row_bytes = u64::from(r.stride) * 12;
             let start = u64::from(y) * row_bytes;

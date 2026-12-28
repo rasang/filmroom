@@ -46,6 +46,55 @@ impl FilmDensityCapture {
     }
 }
 
+/// The CPU image and its one-shot upload travel as a single owner.
+/// Contents are immutable. The device may overwrite the upload only
+/// after taking it out of this object.
+pub struct ExportInput {
+    pixels: Vec<f32>,
+    #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
+    ready: std::cell::Cell<Option<(wgpu::Device, wgpu::Buffer)>>,
+    pub upload_ms: f64,
+}
+impl From<Vec<f32>> for ExportInput {
+    fn from(pixels: Vec<f32>) -> Self {
+        Self { pixels, upload_ms: 0.,
+            #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
+            ready: std::cell::Cell::new(None) }
+    }
+}
+impl std::ops::Deref for ExportInput {
+    type Target = [f32];
+    fn deref(&self) -> &Self::Target { &self.pixels }
+}
+
+/// A native float GPU result headed directly to a linear RGB spool.
+/// Avoid widening an entire export tile to f64 and immediately rounding it back.
+pub struct ExportRgb {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
+}
+
+/// Aggregate failed tests without a branch per channel. The reduction is
+/// vectorizable, including tails on rows whose widths aren't multiples of 4.
+#[inline]
+pub fn finite_f32(values: &[f32]) -> bool {
+    values.iter().fold(0u32, |bad, v| bad | u32::from(!v.is_finite())) == 0
+}
+
+#[cfg(test)]
+#[test]
+fn finite_rgb_includes_tail() {
+    for n in 1..68 {
+        let mut a = vec![f32::MAX; n];
+        assert!(finite_f32(&a));
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            a[n-1] = v;
+            assert!(!finite_f32(&a));
+        }
+    }
+}
+
 /// Compute backend abstraction. Each method corresponds to a GPU-friendly
 /// operation in the film simulation pipeline.
 ///
@@ -198,6 +247,20 @@ pub trait ComputeBackend: Send + Sync {
     /// A tiled export may discard its halo once every spatial stage consuming
     /// it has finished. Return either the full image or exactly the requested
     /// [x, y, width, height] core. Density samples always use the full tile.
+    fn supports_front_boxes(&self) -> bool { false }
+
+    fn try_front_boxes(
+        &self, _params: &FilmChainParams<'_>, _factor: u32,
+        _checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ImageBuf> { None }
+
+    /// Only for FilmLog and an admitted on-device SDR finish. An
+    /// implementation must return precisely the requested core or fail.
+    fn try_export_rgb(
+        &self, _params: &FilmChainParams<'_>, _core: [u32; 4], _input: &ExportInput,
+        _capture: Option<&mut FilmDensityCapture>, _checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ExportRgb> { None }
+
     fn try_run_export_tile_controlled(
         &self,
         params: &FilmChainParams<'_>,

@@ -277,7 +277,7 @@ fn digest(bytes:&[u8])->[u8;32]{let mut hash=Sha256::new();hash.update(bytes);le
         let optional_growth=crate::export_reuse::MAX_DISK_BYTES.checked_add(MAX_PROOF_BYTES).unwrap();
         assert_eq!(optional_growth,20*1024*1024);assert!(optional_growth<64*1024*1024);
         let n=6144u64*8192;let scratch=crate::streamed::estimated_scratch_bytes(6144,8192).unwrap();
-        assert_eq!(scratch,n*128+64*1024*1024);assert!(n*12+optional_growth<=scratch);
+        assert_eq!(scratch,n*152+64*1024*1024);assert!(n*12+optional_growth<=scratch);
         let plan=crate::mobile::plan_export(6144,8192,&crate::mobile::MobileParams::default()).unwrap();
         assert_eq!(plan.checkpoint_reserve_bytes,n*48+1024*1024);
     }

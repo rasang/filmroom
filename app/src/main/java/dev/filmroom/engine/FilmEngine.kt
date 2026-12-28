@@ -26,6 +26,7 @@ internal class PreviewPresentationContext : kotlin.coroutines.AbstractCoroutineC
 object NativeFilmBridge {
     val loadError: String? = try { System.loadLibrary("film_engine"); null } catch (e: LinkageError) { e.message ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6c9f62a53f72) }
     external fun nativeMeasurePreview(input:ByteBuffer,width:Int,height:Int,method:String):String
+    external fun nativeExportSourcePreview(path: String, width: Int, height: Int, dest: Bitmap, firstRow: Int, rows: Int): Boolean
     external fun nativeEncodedReuseProbe(paramsJson:String):String
     external fun nativeSetPreviewCacheBudget(handle:Long,bytes:Long)
     external fun nativeCapabilities(): String

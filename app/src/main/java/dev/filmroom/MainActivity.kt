@@ -2442,7 +2442,9 @@ class MainActivity:ComponentActivity() {
                         "licenses/spektralab/ATTRIBUTION.txt",file,
                         "licenses/spektralab/EXPANSION-ATTRIBUTION.txt",
                         "licenses/spektralab/EXPANSION-PROFILES-NOTICE.md",
-                    ) else listOf(file)
+                    ) else if (file == "licenses/THIRD_PARTY_RUST_NOTICES.txt") {
+                        listOf(file, "licenses/EXPORT_VERIFICATION.txt")
+                    } else listOf(file)
                     files.joinToString("\n\n"){path->assets.open(path).bufferedReader().use{it.readText()}}
                 }.getOrDefault(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_200ae4c1c12e))
                 val label=text(legal,14f).apply{setPadding(dp(24),dp(16),dp(24),dp(16));setTextIsSelectable(true)}

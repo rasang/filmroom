@@ -51,25 +51,15 @@ fn mitchell(t: f32) -> f32 {
 }
 
 // Reflected index for bicubic boundary handling.
-fn reflect_index(i: i32, n: i32) -> u32 {
-    var idx = i;
-    if idx < 0 {
-        idx = -idx;
-    }
-    let period = 2 * (n - 1);
-    if period > 0 {
-        idx = idx % period;
-        if idx >= n {
-            idx = period - idx;
-        }
-    } else {
-        idx = 0;
-    }
-    return u32(clamp(idx, 0, n - 1));
+fn add_tap(x: u32, y: u32, w: f32, sum: ptr<function,vec3<f32>>, weight: ptr<function,f32>) {
+    let index = (y * params.lut_size + x) * 3u;
+    *weight += w;
+    *sum += w * vec3<f32>(tc_lut[index], tc_lut[index + 1u], tc_lut[index + 2u]);
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let size_i = i32(params.lut_size);
+    if size_i < 2 { return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]); }
     let max_xy = f32(size_i - 1);
     let xf = clamp(lut_x, 0.0, max_xy);
     let yf = clamp(lut_y, 0.0, max_xy);
@@ -92,22 +82,33 @@ fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     var weight_sum = 0.0;
 
-    for (var dy = 0i; dy < 4i; dy++) {
-        let sy = reflect_index(yi + dy - 1i, size_i);
-        var wy: f32;
-        if dy == 0 { wy = wy0; } else if dy == 1 { wy = wy1; } else if dy == 2 { wy = wy2; } else { wy = wy3; }
-        for (var dx = 0i; dx < 4i; dx++) {
-            let sx = reflect_index(xi + dx - 1i, size_i);
-            var wx: f32;
-            if dx == 0 { wx = wx0; } else if dx == 1 { wx = wx1; } else if dx == 2 { wx = wx2; } else { wx = wx3; }
-            let w = wx * wy;
-            weight_sum += w;
-            let lut_base = (sy * u32(size_i) + sx) * 3u;
-            sum.x += w * tc_lut[lut_base];
-            sum.y += w * tc_lut[lut_base + 1u];
-            sum.z += w * tc_lut[lut_base + 2u];
-        }
-    }
+    // The same four reflected columns and rows are used by every tap.
+    // Keep the 16 additions in their original order, without variable
+    // vector indexing and a signed remainder for each sample.
+    let x0 = u32(abs(xi - 1i));
+    let x1 = u32(xi);
+    let x2 = u32(xi + 1i);
+    let x3 = u32(select(xi + 2i, size_i - 2i, xi + 2i >= size_i));
+    let y0 = u32(abs(yi - 1i));
+    let y1 = u32(yi);
+    let y2 = u32(yi + 1i);
+    let y3 = u32(select(yi + 2i, size_i - 2i, yi + 2i >= size_i));
+    add_tap(x0, y0, wx0 * wy0, &sum, &weight_sum);
+    add_tap(x1, y0, wx1 * wy0, &sum, &weight_sum);
+    add_tap(x2, y0, wx2 * wy0, &sum, &weight_sum);
+    add_tap(x3, y0, wx3 * wy0, &sum, &weight_sum);
+    add_tap(x0, y1, wx0 * wy1, &sum, &weight_sum);
+    add_tap(x1, y1, wx1 * wy1, &sum, &weight_sum);
+    add_tap(x2, y1, wx2 * wy1, &sum, &weight_sum);
+    add_tap(x3, y1, wx3 * wy1, &sum, &weight_sum);
+    add_tap(x0, y2, wx0 * wy2, &sum, &weight_sum);
+    add_tap(x1, y2, wx1 * wy2, &sum, &weight_sum);
+    add_tap(x2, y2, wx2 * wy2, &sum, &weight_sum);
+    add_tap(x3, y2, wx3 * wy2, &sum, &weight_sum);
+    add_tap(x0, y3, wx0 * wy3, &sum, &weight_sum);
+    add_tap(x1, y3, wx1 * wy3, &sum, &weight_sum);
+    add_tap(x2, y3, wx2 * wy3, &sum, &weight_sum);
+    add_tap(x3, y3, wx3 * wy3, &sum, &weight_sum);
     if weight_sum != 0.0 {
         sum /= weight_sum;
     }

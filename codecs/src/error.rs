@@ -50,7 +50,7 @@ pub(crate) fn source(file: &str) -> &'static str {
         "dng_cfa_color.rs" => "DNG_CFA_COLOR", "dng_color_spec.rs" => "DNG_COLOR_SPEC",
         "profile_develop.rs" => "PROFILE_DEVELOP", "profile_gain_table.rs" => "PROFILE_GAIN_TABLE",
         "raw.rs" => "RAW", "camera_raw.rs" => "CAMERA_RAW",
-        "develop.rs" => "DEVELOP", "export.rs" => "EXPORT", "jni_bridge.rs" => "JNI",
+        "develop.rs" => "DEVELOP", "export.rs" | "parallel_jpeg.rs" => "EXPORT", "jni_bridge.rs" => "JNI",
         "lossless.rs" => "LOSSLESS",
         "linear_jpeg.rs" => "LINEAR_JPEG",
         "jxl.rs" => "JXL",

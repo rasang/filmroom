@@ -39,6 +39,10 @@ for abi in "${abis[@]}"; do
     target=x86_64-linux-android
     export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$bin/x86_64-linux-android26-clang"
   fi
+  # cc-rs also compiles the ARMv8 SHA instructions for the export file checks.
+  # Cargo's Rust linker setting alone does not select the NDK assembler.
+  export "CC_${target//-/_}=$bin/${target}26-clang"
+  export "AR_${target//-/_}=$bin/llvm-ar"
   # V5 stage-separated physical engine uses these exact features/link flags; --locked enforces the supplied lockfile.
   # No global RUSTFLAGS were set in the verified V5 build.
   cargo rustc --locked -p film-engine --features precision-f64,adreno-gpu --lib --target "$target" --release -- \

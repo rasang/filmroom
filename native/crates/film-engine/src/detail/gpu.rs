@@ -65,7 +65,7 @@ fn read_rect(source: &Path, full_width: usize, full_height: usize, rect: Rect,
 }
 
 /// Output and both persistent cache capacities stay outside the existing
-/// 256 B/pixel + 96 MiB tile envelope. Unused CPU FFT cache stays reserved,
+/// 272 B/pixel + 96 MiB tile envelope. Unused CPU FFT cache stays reserved,
 /// so a completed failed setup may retire before entering the CPU fallback.
 fn execution_budget(config: &DetailConfig, plan: &ResourcePlan) -> Option<u32> {
     if !config.gpu_attempt || !plan.gpu_attempt {return None;}
@@ -400,7 +400,7 @@ mod tests {
             assert!(execution_budget(&c,&tight).is_none());
             let admitted=crate::gpu_export::tile_plan(w,h,13,b,128*MIB as u64,7*MIB as u64).unwrap();
             assert!(admitted.estimated_bytes>=96*MIB as u64+7*MIB as u64+
-                admitted.expanded_width as u64*admitted.expanded_rows as u64*256);
+                admitted.expanded_width as u64*admitted.expanded_rows as u64*crate::adreno::BAND_BYTES_PER_PIXEL);
         }}
     }
     #[test]
@@ -412,7 +412,7 @@ mod tests {
         assert!(plan.gpu_attempt);let budget=execution_budget(&c,&plan).unwrap();
         assert!(budget>128,"dual global fields cannot fit the old 128 MiB envelope");
         let fields=super::super::planned_gpu_field_bytes(&c).unwrap();
-        let full_bound=96*MIB+383*271*256+fields;
+        let full_bound=96*MIB+383*271*crate::adreno::BAND_BYTES_PER_PIXEL as usize+fields;
         assert!(plan.gpu_execution_budget_bytes>=full_bound);
         assert!(plan.peak_reserved_bytes<c.memory_budget_bytes,"do not prepay the whole 512 MiB cap blindly");
         // A full-grid expanded allocation bounds every possible halo, so this

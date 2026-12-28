@@ -303,6 +303,28 @@ class EncodedExportQueueHostTest {
             run(f,format);assertEquals(2,f.processor.renders);assertSettled(f,3)
         }
     }
+    @Test fun largeColdSnapshotPlansOnceAndWaitsForTheCompleteDigest()=runBlocking {
+        val digestStarted = CompletableDeferred<Unit>()
+        val f = setup { digestStarted.complete(Unit); 0L }
+        val job = ExportJob(ExportJobStore.newId(), System.currentTimeMillis(), EditorState(), 2, 2,
+            ExportFormat.JPEG, 95, inputKind = "LINEAR_SOURCE", sourceWidth = 1024, sourceHeight = 1024,
+            maxEdge = 2, requestGeneration = ExportQueue.currentGeneration(), photoMetadata = f.source.photoMetadata.toJson())
+        val dir = f.queue.store.directory(job.id)
+        check(dir.mkdirs())
+        RandomAccessFile(File(dir, "source.rgb"), "rw").use { it.setLength(1024L * 1024 * 12) }
+        File(dir, "input.rgb").writeBytes(ByteArray(48))
+        f.queue.store.update(job)
+        var plans = 0
+        f.processor.onLookup = { error("cold job with a pre-existing prepared spool cannot reuse a payload") }
+        f.processor.onPlan = { plans++; withTimeout(5000) { digestStarted.await() } }
+        f.queue.runPending {}
+        val result = checkNotNull(f.queue.store.get(job.id))
+        assertEquals(result.message, ExportJobState.COMPLETED, result.state)
+        assertEquals(1, plans)
+        assertEquals(1, f.processor.renders)
+        assertSettled(f, 1)
+    }
+
     @Test fun sparseLargeResizedLinearSourceUsesFullSourceIdentityBeforePreparedInput()=runBlocking {
         val f=setup{0}
         val sourceBytes=2560L*2560*12

@@ -565,3 +565,31 @@ mod prepared_asset_preview_metrics_tests {
         assert_eq!(refined["refinedPlan"]["coreWidth"],512);
     }
 }
+
+#[cfg(any(test,target_os="android"))]
+#[path="source_preview.rs"]
+mod source_preview;
+
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeExportSourcePreview(
+    mut env:JNIEnv<'_>,_this:JObject<'_>,path:JString<'_>,w:jint,h:jint,dst:JObject<'_>,y:jint,n:jint
+) -> jni::sys::jboolean {
+    let ok=catch_unwind(AssertUnwindSafe(||->Result<()> {
+        let source=string(&mut env,&path)?;
+        let info=bitmap_info(&mut env,&dst,true)?;
+        let (ptr,guard)=bitmap_lock(&mut env,&dst)?;
+        source_preview::rows(std::path::Path::new(&source),[w as usize,h as usize],
+            [info.width as usize, info.height as usize],y as usize,n as usize,|row,rgba|{
+            // bitmap_info proved stride >= width * 4. The bitmap remains
+            // locked and rows only yields indices below info.height.
+            unsafe{std::ptr::copy_nonoverlapping(rgba.as_ptr(),ptr.add(row*info.stride as usize),rgba.len());}
+        }).map_err(|_|EngineError::new("IO_ERROR","Preview unavailable"))?;
+        guard.finish()
+    }));
+    u8::from(matches!(ok,Ok(Ok(()))))
+}
+
+#[cfg(feature = "adreno-gpu")]
+#[path = "input_stripe.rs"]
+mod input_stripe;

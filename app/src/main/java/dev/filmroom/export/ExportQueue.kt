@@ -115,9 +115,11 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 processing.trimCacheForReserve(captureReserve)
                 if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw EngineException(EngineFailure.STORAGE)
                 val linked=runCatching{Files.createLink(snapshot.toPath(),sourceFile.toPath());true}.getOrDefault(false)
-                if(!linked)FileOutputStream(snapshot).use{out->val buffer=ByteArray(256*1024);while(true){currentCoroutineContext().ensureActive();val n=opened.read(buffer);if(n<0)break;out.write(buffer,0,n)};out.fd.sync()}
+                if (linked) FileOutputStream(snapshot, true).use { it.fd.sync() }
+                else FileOutputStream(snapshot).use { out ->
+                    ExportSnapshotCopy.copy(opened, out, bytes, currentCoroutineContext())
+                }
                 currentCoroutineContext().ensureActive();check(snapshot.length()==bytes);if(kind!="ENCODED")check(bytes==source.originalWidth.toLong()*source.originalHeight*12)
-                FileOutputStream(snapshot,true).use{it.fd.sync()}
                 preview?.let { bitmap ->
                     val scale=minOf(1.0,480.0/maxOf(bitmap.width,bitmap.height));val small=Bitmap.createScaledBitmap(bitmap,(bitmap.width*scale).toInt().coerceAtLeast(1),(bitmap.height*scale).toInt().coerceAtLeast(1),true)
                     try {FileOutputStream(File(dir,"original-preview.jpg")).use{check(small.compress(Bitmap.CompressFormat.JPEG,85,it));it.fd.sync()}}finally{if(small!==bitmap)small.recycle()}
@@ -302,8 +304,21 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val sourceHasher=EncodedSourceHash(initial.inputKind,
                     if(initial.inputKind=="LINEAR")initial.width else initial.sourceWidth,
                     if(initial.inputKind=="LINEAR")initial.height else initial.sourceHeight,sourceHashNanoTime)
-                val sourceDigest=optionalCache { if(initial.liveEffect==null && EncodedExportIdentity.supported(initial))sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()} else null }
-                val lookupIdentity=if(sourceDigest!=null && !initial.parameters.preImagingBorder)optionalCache {processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)}else null
+                val eligible = initial.liveEffect == null && EncodedExportIdentity.supported(initial)
+                // On a cold cache, plan while reading the large immutable source. Finish the
+                // digest before rendering and recheck the bytes before publishing a cache entry.
+                val (sourceDigest, coldPlan) = if (eligible && sourceSnapshot.length() >= 8L * 1024 * 1024 &&
+                    !encodedCache.hasEntry()) coroutineScope {
+                    val digest = async(Dispatchers.IO) {
+                        val worker = currentCoroutineContext()
+                        optionalCache { sourceHasher.hash(sourceSnapshot) { worker.ensureActive() } }
+                    }
+                    val plan = storageLock.withLock { processing.plan(initial.width, initial.height, initial.parameters) }
+                    digest.await() to plan
+                } else {
+                    optionalCache { if (eligible) sourceHasher.hash(sourceSnapshot) { cacheJob.ensureActive() } else null } to null
+                }
+                val lookupIdentity=if(sourceDigest!=null && coldPlan==null)optionalCache {processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)}else null
                 if(lookupIdentity!=null)optionalCache {
                     val key=EncodedExportIdentity.key(initial,checkNotNull(sourceDigest),lookupIdentity,captureMetadata)
                     storageLock.withLock {
@@ -327,7 +342,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 if(reusedPayload==null) {
                 storageLock.withLock {
                     val pre=initial.border?.takeIf{initial.parameters.preImagingBorder}
-                    val plan=if(pre==null)processing.plan(initial.width,initial.height,initial.parameters)
+                    val plan=if(pre==null)coldPlan ?: processing.plan(initial.width,initial.height,initial.parameters)
                         else processing.planPreImaging(pre.outputWidth,pre.outputHeight,initial.parameters,PreImagingInput.nativeJson(pre,input))
                     val sourceReady=input.length()==initial.width.toLong()*initial.height*12
                     val inputAndNative=if(pre!=null)PreImagingInput.nativeAndPendingSourceDiskBytes(plan,pre,sourceReady)

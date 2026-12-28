@@ -13,7 +13,11 @@ struct Params {
     expand: u32,
     offset_x: u32,
     offset_y: u32,
-    _p2: u32,
+    tent: u32,
+    mode: u32, // 0 reconstruct, 1 start a mixture, 2 add to it
+    scale: f32,
+    input_offset: u32, // reduced source retained across taps of the same mixture
+    pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -44,13 +48,44 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     + src[(y0 * params.small_width + x1) * 3u + c] * wx;
             let bottom = src[(y1 * params.small_width + x0) * 3u + c] * (1.0 - wx)
                        + src[(y1 * params.small_width + x1) * 3u + c] * wx;
-            dst[(y * params.width + x) * 3u + c] = top * (1.0 - wy) + bottom * wy;
+            let i = (y * params.width + x) * 3u + c;
+            let value = top * (1.0 - wy) + bottom * wy;
+            if params.mode == 2u {
+                dst[i] += params.scale * value;
+            } else if params.mode == 1u {
+                dst[i] = params.scale * value;
+            } else {
+                dst[i] = value;
+            }
         }
         return;
     }
 
     if x >= params.small_width || y >= params.small_height { return; }
     let d = params.factor;
+    if params.tent != 0u {
+        let sx = i32(x * d) - i32(params.phase_x) - i32(d / 2u);
+        let sy = i32(y * d) - i32(params.phase_y) - i32(d / 2u);
+        var weighted = vec3<f32>(0.0);
+        for (var j = 0u; j < 2u * d; j++) {
+            let py = u32(clamp(sy + i32(j), 0, i32(params.height) - 1));
+            let wy = f32(min(j, 2u * d - 1u - j)) + 0.5;
+            var row_sum = vec3<f32>(0.0);
+            for (var i = 0u; i < 2u * d; i++) {
+                let px = u32(clamp(sx + i32(i), 0, i32(params.width) - 1));
+                let k = (py * params.width + px) * 3u;
+                let wx = f32(min(i, 2u * d - 1u - i)) + 0.5;
+                row_sum += vec3<f32>(src[k], src[k+1u], src[k+2u]) * wx;
+            }
+            weighted += row_sum * wy;
+        }
+        let idx = params.input_offset + (y * params.small_width + x) * 3u;
+        let out_rgb = weighted / f32(d * d * d * d);
+        dst[idx] = out_rgb.x;
+        dst[idx + 1u] = out_rgb.y;
+        dst[idx + 2u] = out_rgb.z;
+        return;
+    }
     let x0 = max(x * d, params.phase_x) - params.phase_x;
     let y0 = max(y * d, params.phase_y) - params.phase_y;
     let x1 = min((x + 1u) * d, params.width + params.phase_x) - params.phase_x;
@@ -63,6 +98,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 sum += src[(row * params.width + col) * 3u + c];
             }
         }
-        dst[(y * params.small_width + x) * 3u + c] = sum * scale;
+        dst[params.input_offset + (y * params.small_width + x) * 3u + c] = sum * scale;
     }
 }

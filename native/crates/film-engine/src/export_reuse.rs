@@ -26,6 +26,11 @@ struct Entry {key:Identity, bytes:u64, digest:String}
 #[derive(Default)]
 struct State {root:Option<PathBuf>, entry:Option<Entry>}
 fn global()->&'static Mutex<State> {static CACHE:OnceLock<Mutex<State>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(State::default()))}
+/// Only a hint for scheduling the cold prepass. A contended cache might
+/// contain a hit, so resolve the full identity first in that case.
+pub(crate) fn definitely_empty() -> bool {
+    global().try_lock().is_ok_and(|state| state.entry.is_none())
+}
 fn invalid()->io::Error {io::Error::new(io::ErrorKind::InvalidData,"Invalid reusable global fields")}
 fn check(c:&mut impl FnMut()->bool)->io::Result<()> {if c(){Err(io::ErrorKind::Interrupted.into())}else{Ok(())}}
 fn regular(path:&Path,bytes:u64)->io::Result<()> {let m=fs::symlink_metadata(path)?;if !m.is_file()||m.len()!=bytes {return Err(invalid());}Ok(())}

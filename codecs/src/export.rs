@@ -113,6 +113,7 @@ struct JpegRows<'a> {
     file: &'a File,
     width: u16,
     height: u16,
+    first_row: u16,
     row: RefCell<Vec<u8>>,
     cancel: &'a AtomicBool,
     reason: Reason,
@@ -134,7 +135,7 @@ impl ImageBuffer for JpegRows<'_> {
     fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
         let mut row = self.row.borrow_mut();
         let good = check(self.cancel, &self.reason)
-            .and_then(|_| read_at_all(self.file, &mut row, y as u64 * self.width as u64 * 12));
+            .and_then(|_| read_at_all(self.file, &mut row, u64::from(self.first_row + y) * u64::from(self.width) * 12));
         if let Err(e) = good {
             if self.reason.borrow().is_none() {
                 *self.reason.borrow_mut() = Some(io_error(e, "encode"));
@@ -176,11 +177,39 @@ fn jpeg(
     icc: &[u8],
     progress: EncodeProgress<'_>,
 ) -> Result<u64> {
+    if let Some(result) = parallel::try_encode(input, out, p, cancel, icc, progress) {
+        return result;
+    }
+    let writer = CheckedWriter { file: out, cancel, reason: reason.clone() };
+    let mut writer = BufWriter::with_capacity(65536, writer);
+    let clipped = encode_rows(input, &mut writer, p, 0..p.height as u16, 0, cancel, reason, icc, progress)?;
+    writer.flush().map_err(|e| io_error(e, "encode"))?;
+    Ok(clipped)
+}
+
+#[path = "parallel_jpeg.rs"]
+mod parallel;
+
+// Both serial and parallel output use these exact transfer curves, quantization,
+// fixed Huffman tables and interleaved 4:4:4 scan. Offsets refer to the RGB file.
+#[allow(clippy::too_many_arguments)]
+fn encode_rows(
+    input: &File,
+    writer: &mut impl Write,
+    p: &ExportParams,
+    range: std::ops::Range<u16>,
+    restart: u16,
+    cancel: &AtomicBool,
+    reason: Reason,
+    icc: &[u8],
+    progress: EncodeProgress<'_>,
+) -> Result<u64> {
     let clipped = Rc::new(RefCell::new(0));
     let rows = JpegRows {
         file: input,
         width: p.width as u16,
-        height: p.height as u16,
+        first_row: range.start,
+        height: range.end - range.start,
         row: RefCell::new(vec![0; p.width as usize * 12]),
         cancel,
         reason: reason.clone(),
@@ -189,13 +218,8 @@ fn jpeg(
         progress,
         color_space: crate::output_color::OutputColorSpace::parse(&p.output_color_space)?,
     };
-    let writer = CheckedWriter {
-        file: out,
-        cancel,
-        reason: reason.clone(),
-    };
-    let mut writer = BufWriter::with_capacity(65536, writer);
-    let mut encoder = Encoder::new(&mut writer, p.quality.unwrap_or(95));
+    let mut encoder = Encoder::new(writer, p.quality.unwrap_or(95));
+    encoder.set_restart_interval(restart);
     encoder.set_progressive(false);
     encoder.set_optimized_huffman_tables(false);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
@@ -210,7 +234,6 @@ fn jpeg(
         jpeg_encoder::EncodingError::IoError(e) => io_error(e, "encode"),
         _ => err("ENCODE_FAILED", "encode"),
     })?;
-    writer.flush().map_err(|e| io_error(e, "encode"))?;
     let count = *clipped.borrow();
     Ok(count)
 }

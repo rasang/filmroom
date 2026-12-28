@@ -60,24 +60,41 @@ impl Identity {
         configuration: String,
         c: &mut impl FnMut() -> bool,
     ) -> io::Result<Self> {
+        Self::new_timed(data, input, width, height, configuration, c).map(|v| v.0)
+    }
+
+    pub(crate) fn validate_source(input: &Path, width: u32, height: u32, configuration: &str) -> io::Result<()> {
         if !(1..=40_000).contains(&width)
             || !(1..=40_000).contains(&height)
             || configuration.len() > 64 * 1024
         {
             return Err(invalid());
         }
-        regular(input, width as u64 * height as u64 * 12)?;
+        regular(input, width as u64 * height as u64 * 12)
+    }
+
+    pub(crate) fn new_timed(
+        data: &Path,
+        input: &Path,
+        width: u32,
+        height: u32,
+        configuration: String,
+        c: &mut impl FnMut() -> bool,
+    ) -> io::Result<(Self, f64)> {
+        Self::validate_source(input, width, height, &configuration)?;
+        let start = std::time::Instant::now();
         let source = hash_file(input, c)?;
+        let input_ms = start.elapsed().as_secs_f64()*1000.;
         let mut hash = Sha256::new();
         hash_tree(data, data, &mut hash, c)?;
-        Ok(Self {
+        Ok((Self {
             version: VERSION.into(),
             width,
             height,
             configuration,
             source,
             profiles: hash.finish(),
-        })
+        }, input_ms))
     }
 }
 fn hash_tree(
@@ -128,11 +145,86 @@ struct Manifest {
     metered_ev: Option<f32>,
     planes: Vec<Plane>,
 }
+/// A private, uncommitted prefix of the finished RGB rows. Its range
+/// ends before any tile still owned by a writer. Filesystem support
+/// decides whether a second inode is needed. The manifest is unchanged.
+#[cfg(feature="adreno-gpu")]
+pub(crate) struct RollingOutput {
+    staging: PathBuf,
+    src: PathBuf,
+    reader: File,
+    copy: Option<File>,
+    digest: Sha256,
+    buf: Vec<u8>,
+    done: u64,
+    total: u64,
+    pub(crate) worker_ms: f64,
+}
+
+#[cfg(feature="adreno-gpu")]
+impl Drop for RollingOutput {
+    fn drop(&mut self) {
+        if !self.staging.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.staging);
+        }
+    }
+}
+
+#[cfg(feature="adreno-gpu")]
+impl RollingOutput {
+    fn open(root: &Path, src: &Path, total: u64, allow_link: bool) -> io::Result<Self> {
+        let reader=File::open(src)?;
+        let staging=root.join("staging-output.tmp");
+        let buf=vec![0; BUFFER];
+        let copy=if allow_link && fs::hard_link(src,&staging).is_ok() {None}
+            else {Some(OpenOptions::new().create_new(true).write(true).open(&staging)?)};
+        Ok(Self { staging, src:src.to_path_buf(), reader, copy, digest:Sha256::new(),
+            buf, done:0, total, worker_ms:0. })
+    }
+
+    fn advance(&mut self, to:u64, cancel:&mut dyn FnMut()->bool) -> io::Result<()> {
+        if to>self.total || to<self.done {return Err(invalid());}
+        while self.done<to {
+            cancelled(cancel)?;
+            let n=(to-self.done).min(BUFFER as u64) as usize;
+            let chunk=&mut self.buf[..n];
+            self.reader.read_exact(chunk)?;
+            self.digest.update(chunk);
+            if let Some(dst)=self.copy.as_mut(){dst.write_all(chunk)?;}
+            self.done+=n as u64;
+        }
+        Ok(())
+    }
+
+    /// Bound the amount of non-interruptible work to at most one small
+    /// chunk group per dispatch, irrespective of the full image size.
+    pub(crate) fn step(&mut self, ready:u64)->io::Result<()> {
+        let t=std::time::Instant::now();
+        let end=ready.min(self.done+16*1024*1024);
+        self.advance(end,&mut ||false)?;
+        self.worker_ms+=t.elapsed().as_secs_f64()*1000.;
+        Ok(())
+    }
+
+    fn finish(mut self, src:&Path, dst:&Path, check:&mut dyn FnMut()->bool)->io::Result<String> {
+        if self.src!=src {return Err(invalid());}
+        self.advance(self.total, check)?;
+        if let Some(f)=self.copy.take(){f.sync_all()?;}
+        regular(&self.staging, self.total)?;
+        cancelled(check)?;
+        fs::rename(&self.staging,dst)?;
+        self.staging.clear();
+        Ok(std::mem::replace(&mut self.digest, Sha256::new()).finish())
+    }
+}
+
 pub struct Checkpoints {
     root: PathBuf,
     identity: Identity,
     manifest: Option<Manifest>,
     commit_failed: bool,
+    #[cfg(feature="adreno-gpu")]
+    pub(crate) rolling: Option<RollingOutput>,
 }
 impl Checkpoints {
     pub fn open(root: &Path, identity: Identity, c: &mut impl FnMut() -> bool) -> io::Result<Self> {
@@ -218,7 +310,16 @@ impl Checkpoints {
             identity,
             manifest,
             commit_failed: false,
+            #[cfg(feature="adreno-gpu")]
+            rolling: None,
         };
+        // A killed worker can leave only this unreferenced scratch file.
+        #[cfg(feature="adreno-gpu")]
+        match fs::remove_file(root.join("staging-output.tmp")) {
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e),
+        }
         result.remove_obsolete()?;
         Ok(result)
     }
@@ -281,6 +382,66 @@ impl Checkpoints {
         self.commit_using(stage, sources, metered_ev, c, |src, dst, cancel| {
             copy_synced(src, dst, cancel)
         })
+    }
+    #[cfg(feature="adreno-gpu")]
+    pub(crate) fn prepare_output(&self, src:&Path) -> Option<RollingOutput> {
+        let total=u64::from(self.identity.width)*u64::from(self.identity.height)*12;
+        RollingOutput::open(&self.root,src,total,true).ok()
+    }
+    /// The only writer has finished. A scoped worker may sync the original
+    /// descriptor while we verify the immutable file. Both operations must
+    /// succeed before commit_using can publish a manifest. On a filesystem
+    /// without hard links we retain the synced-copy path.
+    #[cfg(feature = "adreno-gpu")]
+    pub(crate) fn commit_frozen_output(
+        &mut self, src: &Path, ev: Option<f32>, c: &mut impl FnMut() -> bool,
+        writer: Option<&File>,
+    ) -> io::Result<(&'static str, f64, f64)> {
+        let mut rolling=self.rolling.take();
+        let mut mode = "in_result_hash";
+        let mut digest_ms = 0.;
+        let mut sync_ms = 0.;
+        self.commit_using(6, &[src.to_owned()], ev, c, |src, dst, mut check| {
+            cancelled(check)?;
+            let mut sync = || {
+                if let Some(f) = writer {
+                    let at = std::time::Instant::now();
+                    f.sync_all()?;
+                    sync_ms = at.elapsed().as_secs_f64()*1000.;
+                }
+                Ok::<(), io::Error>(())
+            };
+            let staged=rolling.is_some();
+            let linked = !staged && fs::hard_link(src, dst).is_ok();
+            let mut verify = || {
+                let at = std::time::Instant::now();
+                let digest = if let Some(stage)=rolling.take() {
+                    mode=if stage.copy.is_some() {"in_copy_tail"} else {"in_hash_tail"};
+                    stage.finish(src,dst,check)?
+                } else if linked {
+                    hash_file(dst, &mut check)?
+                } else {
+                    mode = "in_result_copy";
+                    copy_synced(src, dst, check)?
+                };
+                digest_ms = at.elapsed().as_secs_f64()*1000.;
+                Ok(digest)
+            };
+            if writer.is_some() && (linked || staged) && rayon::current_thread_index().is_some()
+                && rayon::current_num_threads() > 1 {
+                let mut completed = Ok(());
+                let digest = rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| completed = sync());
+                    verify()
+                });
+                completed?;
+                digest
+            } else {
+                sync()?;
+                verify()
+            }
+        })?;
+        Ok((mode, digest_ms, sync_ms))
     }
     fn commit_using(
         &mut self,
@@ -396,99 +557,16 @@ pub fn hash_file(path: &Path, c: &mut impl FnMut() -> bool) -> io::Result<String
     }
     Ok(h.finish())
 }
-// SHA-256 (FIPS 180-4), incremental and bounded. Used for corruption/configuration
-// integrity, not authenticity: app-private files remain the trust boundary.
-pub(crate) struct Sha256 {
-    state: [u32; 8],
-    block: [u8; 64],
-    used: usize,
-    len: u64,
-}
+// Preserve the checkpoint and cache format byte for byte. RustCrypto uses
+// SHA-2 instructions on supported ARM64 CPUs and a portable fallback elsewhere.
+pub(crate) struct Sha256(sha2::Sha256);
 impl Sha256 {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            block: [0; 64],
-            used: 0,
-            len: 0,
-        }
+    pub(crate) fn new() -> Self { Self(Default::default()) }
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        sha2::Digest::update(&mut self.0, bytes);
     }
-    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
-        self.len += bytes.len() as u64;
-        while !bytes.is_empty() {
-            let n = (64 - self.used).min(bytes.len());
-            self.block[self.used..self.used + n].copy_from_slice(&bytes[..n]);
-            self.used += n;
-            bytes = &bytes[n..];
-            if self.used == 64 {
-                self.compress();
-                self.used = 0;
-            }
-        }
-    }
-    fn compress(&mut self) {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut w = [0u32; 64];
-        for (i, b) in self.block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(b.try_into().unwrap());
-        }
-        for i in 16..64 {
-            let a = w[i - 15];
-            let b = w[i - 2];
-            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
-            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (s, v) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *s = s.wrapping_add(v);
-        }
-    }
-    pub(crate) fn finish(mut self) -> String {
-        let bits = self.len * 8;
-        self.update(&[0x80]);
-        while self.used != 56 {
-            self.update(&[0]);
-        }
-        self.update(&bits.to_be_bytes());
-        self.state.iter().map(|x| format!("{x:08x}")).collect()
+    pub(crate) fn finish(self) -> String {
+        format!("{:x}", sha2::Digest::finalize(self.0))
     }
 }
 // Fault controls exist only in the Rust unit-test binary, never Android builds.
@@ -511,6 +589,104 @@ fn test_commit_fault(phase: &str, root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "adreno-gpu")]
+    #[test]
+    fn rolling_copy_cancels_and_reopens_only_completed_rows() {
+        let root = std::env::temp_dir().join(format!("rolling-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let identity = Identity {
+            version: VERSION.into(), width: 512, height: 128,
+            configuration: "copy".into(), source: "rgb".into(), profiles: "profiles".into(),
+        };
+        let dir = root.join("cp");
+        let src = root.join("final.rgb");
+        let temp = dir.join("staging-output.tmp");
+        let mut writer = File::create(&src).unwrap();
+        let total = 512 * 128 * 12;
+        let half = total / 2;
+        let bytes: Vec<_> = (0..total).map(|i| ((i * 17) % 251) as u8).collect();
+        writer.write_all(&bytes[..half]).unwrap();
+        let mut cp = Checkpoints::open(&dir, identity.clone(), &mut || false).unwrap();
+        let start = || RollingOutput::open(&dir, &src, total as u64, false).unwrap();
+        let mut prefix = start();
+        prefix.step(half as u64).unwrap();
+        prefix.step(half as u64).unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), &bytes[..half]);
+        assert_eq!(prefix.step(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!dir.join("manifest.json").exists());
+        cp.rolling = Some(prefix);
+        writer.write_all(&bytes[half..]).unwrap();
+        let mut calls = 0;
+        let err = cp.commit_frozen_output(&src, None, &mut || {
+            calls += 1;
+            calls == 2
+        }, Some(&writer)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!temp.exists());
+        assert!(!dir.join("manifest.json").exists());
+        // Simulate an interrupted process leaving an unreferenced temporary file.
+        fs::write(&temp, b"partial").unwrap();
+        let mut cp = Checkpoints::open(&dir, identity.clone(), &mut || false).unwrap();
+        assert_eq!(cp.stage(), 0);
+        assert!(!temp.exists());
+        let mut retry = start();
+        retry.step(half as u64).unwrap();
+        cp.rolling = Some(retry);
+        let (mode, _, _) = cp.commit_frozen_output(&src, Some(0.25),
+            &mut || false, Some(&writer)).unwrap();
+        assert_eq!(mode, "in_copy_tail");
+        assert!(!temp.exists());
+        drop(writer);
+        fs::remove_file(src).unwrap();
+        let cp = Checkpoints::open(&dir, identity, &mut || false).unwrap();
+        assert_eq!(cp.stage(), 6);
+        let restored = root.join("restored.rgb");
+        cp.restore(std::slice::from_ref(&restored), &mut || false).unwrap();
+        assert_eq!(fs::read(restored).unwrap(), bytes);
+    }
+
+    #[cfg(feature="adreno-gpu")]
+    #[test]
+    fn immutable_output_parallel_digest_reopens_and_rejects_corruption() {
+        let root=std::env::temp_dir().join(format!("final-gpu-hash-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+        let _cleanup=Cleanup(root.clone());
+        let identity = Identity { version:VERSION.into(), width:127, height:129,
+            configuration:"v4".into(), source:"input".into(), profiles:"profiles".into() };
+        let dir=root.join("cp");
+        let src=root.join("final.rgb");
+        let mut writer=File::create(&src).unwrap();
+        let bytes=vec![42u8;127*129*12];
+        writer.write_all(&bytes).unwrap();
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let initial=Checkpoints::open(&dir,identity.clone(),&mut ||false).unwrap();
+        pool.install(||{
+            let mut cancelled=initial;
+            let mut calls=0;
+            let e=cancelled.commit_frozen_output(&src,None,&mut ||{calls+=1;calls==2},Some(&writer)).unwrap_err();
+            assert_eq!(e.kind(),io::ErrorKind::Interrupted);
+            assert!(!dir.join("manifest.json").exists());
+            let mut retry=Checkpoints::open(&dir,identity.clone(),&mut ||false).unwrap();
+            retry.commit_frozen_output(&src,Some(1.),&mut ||false,Some(&writer)).unwrap();
+        });
+        drop(writer);
+        fs::remove_file(&src).unwrap();
+        let restored=Checkpoints::open(&dir,identity.clone(),&mut ||false).unwrap();
+        assert_eq!(restored.stage(),6);
+        assert_eq!(restored.metered_ev(),Some(1.));
+        let file=dir.join("stage-6/0.bin");
+        assert_eq!(fs::read(&file).unwrap(),bytes);
+        OpenOptions::new().write(true).open(&file).unwrap().write_all(&[0]).unwrap();
+        assert!(Checkpoints::open(&dir,identity,&mut ||false).is_err());
+    }
+
     #[test]
     fn sha256_vectors() {
         for (input, expected) in [
