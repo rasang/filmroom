@@ -217,6 +217,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private var lastX=0f; private var lastY=0f
     private var moving=false
+    internal val zoomViewportMoving get()=moving
     private var pendingTransform: FloatArray?=null
     private var detail: EditorDetailController?=null
     private var detailSource:PhotoSource?=null

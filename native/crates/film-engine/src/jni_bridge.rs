@@ -76,6 +76,27 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeSetRefine
     let result=catch_unwind(AssertUnwindSafe(||if bytes<0 {Err(EngineError::new("INVALID_BUDGET","Negative preview cache budget"))}else{mobile::set_refined_cache_budget(handle,bytes as u64)}));
     if !matches!(result,Ok(Ok(()))) {let _=env.throw_new("java/lang/IllegalStateException","Refined cache ownership unavailable");}
 }
+/// Advisory and allocation-free with respect to the image. Only reject a
+/// proven lower-bound violation, never an unknown engine/metadata condition.
+#[cfg(feature="adreno-gpu")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeZoomFrameFits(
+    mut env:JNIEnv<'_>, _this:JObject<'_>, handle:jlong, width:jint, height:jint,
+    external:jlong, params:JString<'_>) -> jni::sys::jboolean {
+    let result=catch_unwind(AssertUnwindSafe(||->Result<()> {
+        let params=mobile::MobileParams::parse(&string(&mut env,&params)?)?;
+        let bytes=u64::try_from(external).map_err(|_|EngineError::new("INVALID_PARAMS","Invalid external size"))?;
+        let engine=mobile::get(handle)?;
+        let _guard=engine.render_lock.try_lock().map_err(|_|EngineError::new("ENGINE_BUSY","Render already active"))?;
+        let generation=engine.cancel_generation.load(Ordering::Acquire);
+        mobile::refined::zoom_frame_fits(&engine,generation,width,height,bytes,&params)
+    }));
+    match result {
+        Ok(Err(e)) if matches!(e.code,"MEMORY_BUDGET_TOO_SMALL"|"GPU_BINDING_LIMIT")=>jni::sys::JNI_FALSE,
+        _=>jni::sys::JNI_TRUE,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeDestroy(_env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong) {let _=catch_unwind(AssertUnwindSafe(||mobile::destroy(handle)));}
 
@@ -395,6 +416,26 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRenderPic
 #[derive(Clone, Copy)]
 enum LinearPreview { Editor, Refined, Picker }
 
+#[cfg(any(target_os="android",test))]
+fn linear_pixels(bytes:&[u8],borrow:bool)->Result<std::borrow::Cow<'_,[f32]>> {
+    let values:&[f32]=bytemuck::try_cast_slice(bytes)
+        .map_err(|_|EngineError::new("INVALID_BUFFER","Expected whole, aligned native-order RGB floats"))?;
+    Ok(if borrow { std::borrow::Cow::Borrowed(values) } else { std::borrow::Cow::Owned(values.to_vec()) })
+}
+
+#[test]
+fn only_sealed_refined_buffers_borrow_native_order_pixels() {
+    let values=[-0.0f32, -0.13, 1.7, f32::from_bits(1), 0.8, 0.9];
+    let bytes=bytemuck::cast_slice(&values);
+    for borrow in [false,true] {
+        let result=linear_pixels(bytes,borrow).unwrap();
+        assert_eq!(result.as_ptr()==values.as_ptr(),borrow);
+        assert_eq!(bytemuck::cast_slice::<_,u8>(&result),bytes);
+        assert!(linear_pixels(&bytes[1..5],borrow).is_err());
+        assert!(linear_pixels(&bytes[..5],borrow).is_err());
+    }
+}
+
 #[cfg(target_os="android")]
 fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst:JObject<'_>,width:jint,height:jint,params:JString<'_>,tier:LinearPreview)->jstring {
     let refined = matches!(tier, LinearPreview::Refined);
@@ -422,13 +463,20 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
             .checked_add(dst_info.stride as u64*dst_info.height as u64)
             .ok_or_else(||EngineError::new("MEMORY_BUDGET_TOO_SMALL","External buffer size overflow"))?}else{0};
         if refined {mobile::refined::preflight(width,height,&params,external)?;}
-        let input_bytes=unsafe{std::slice::from_raw_parts(input_ptr,required)};
+        // The Kotlin owner pins a sealed LinearPreview through synchronous
+        // JNI return. No writer or recycling is allowed during that borrow.
+        // The direct buffer is still fully charged. Do not borrow editor,
+        // picker or mutable inputs. End the borrow before touching dst.
+        let borrow=refined && env.call_method(&input,"isReadOnly","()Z",&[]).map_err(jerr)?.z().map_err(jerr)?;
         let copy=Instant::now();
-        let pixels:Vec<f32>=input_bytes.chunks_exact(4).map(|v|f32::from_ne_bytes(v.try_into().unwrap())).collect();
-        let mut io=PreviewIo{preview_copy_us:Some(copy.elapsed().as_micros() as u64),..Default::default()};
+        let pixels=linear_pixels(unsafe{std::slice::from_raw_parts(input_ptr,required)},borrow)?;
+        let copy_us=if borrow {0} else {copy.elapsed().as_micros() as u64};
+        let mut io=PreviewIo{preview_copy_us:Some(copy_us),..Default::default()};
         // RESOURCE_PROBE_BEGIN
         #[cfg(feature="resource-audit")]
-        crate::resource_probe::observe_vec("jni_preview_input_f32", &pixels);
+        if let std::borrow::Cow::Owned(owned)=&pixels {
+            crate::resource_probe::observe_vec("jni_preview_input_f32", owned);
+        }
         // RESOURCE_PROBE_END
         stage="render_pipeline";
         let rendered = match tier {
@@ -436,6 +484,7 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
             LinearPreview::Editor => mobile::render(&engine,generation,&pixels,width as u32,height as u32,&params)?,
             LinearPreview::Picker => mobile::render_picker(&engine,generation,&pixels,width as u32,height as u32,&params)?,
         };
+        drop(pixels);
         mobile::check_cancellation(&engine,generation)?;
         stage="commit_output";
         write_preview_bitmap(&mut env,&dst,&dst_info,&rendered.pixels,Some((input_ptr as usize,required)),&mut io)?;
@@ -520,7 +569,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeGetProgre
 }
 
 fn native_capabilities_json()->String {
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
 }
 #[cfg(test)]
 #[test]

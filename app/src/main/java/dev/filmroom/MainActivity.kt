@@ -525,6 +525,7 @@ class MainActivity:ComponentActivity() {
             override suspend fun render(source:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int)=
                 zoomEngine.renderZoom(baseBitmap,source,parameters,edge)
             override fun cancel()=zoomEngine.cancel()
+            override fun trimCaches()=zoomEngine.trimRefinedCache()
             override fun close()=zoomEngine.close()
         },lifecycleScope,changed={
             photo.zoomFrame=zoomFrames?.bitmap
@@ -909,7 +910,14 @@ class MainActivity:ComponentActivity() {
         val allowed=model.localDetailEnabled && s.startupReady && s.busy==null && !s.updating && !s.previewRefining &&
             !s.compositionEditing && s.rendered!=null && s.parameters==s.renderedParameters
         zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed,s.compare,s.exporting || zoomExporting)
-        if(::photo.isInitialized){zoomFrames?.viewport(if(liveOwnsViewport())homeMotion!!.viewportScale.toDouble() else photo.viewport.zoom,liveOwnsViewport() && homeMotionViewportMoving);photo.zoomFrame=zoomFrames?.bitmap;photo.setWholeFrameDetailActive(zoomFrames?.ownsDetail==true)}
+        if(::photo.isInitialized) {
+            // A state rebind during a pinch must not tell the zoom worker
+            // that the gesture settled before ACTION_UP / ACTION_CANCEL.
+            if(liveOwnsViewport())zoomFrames?.viewport(homeMotion!!.viewportScale.toDouble(),homeMotionViewportMoving)
+            else zoomFrames?.viewport(photo.viewport.zoom,photo.zoomViewportMoving)
+            photo.zoomFrame=zoomFrames?.bitmap
+            photo.setWholeFrameDetailActive(zoomFrames?.ownsDetail==true)
+        }
         refreshHomeMotionDetail()
     }
     private fun refreshHomeMotionDetail(){

@@ -15,11 +15,20 @@ object NativeMemoryPolicy {
     const val REFINED_PREVIEW_EDGE=1536
     /** Explicit zoom-only tier. Does not alter ordinary previews or admission budgets. */
     const val ZOOM_REFINED_MAX_EDGE=3072
-    /** Necessary lower bound only. Native still admits halo/global-field/tile allocations. */
-    fun zoomFrameFloorFits(width:Int,height:Int,budgetMiB:Int):Boolean {
+    /** Both JNI paths write RGBA. Input is either a second RGBA bitmap or
+     * RGB f32 (including every pre-imaging composite). Native rechecks real
+     * strides and buffer capacities once those allocations exist. */
+    internal fun zoomExternalFloorBytes(width:Int,height:Int,linearInput:Boolean):Long {
         require(width in 1..ZOOM_REFINED_MAX_EDGE && height in 1..ZOOM_REFINED_MAX_EDGE)
+        return width.toLong()*height*(if(linearInput)16L else 8L)
+    }
+    /** Necessary bound only. Even a one-pixel GPU tile needs 272 B, in
+     * addition to the 60 B/px full-frame working set and external buffers.
+     * The native planner also admits the actual halo, field and tile sizes. */
+    fun zoomFrameFloorFits(width:Int,height:Int,budgetMiB:Int,linearInput:Boolean=true):Boolean {
         require(budgetMiB in 128..512)
-        return 96L*MIB+width.toLong()*height*76L<budgetMiB.toLong()*MIB
+        val external=zoomExternalFloorBytes(width,height,linearInput)
+        return 96L*MIB+width.toLong()*height*60L+external+272L<=budgetMiB.toLong()*MIB
     }
     // The GPU whole-photo route still needs its original working budget.
     const val REFINED_MIN_BUDGET_MIB=416

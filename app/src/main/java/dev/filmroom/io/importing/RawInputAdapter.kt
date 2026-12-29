@@ -18,6 +18,7 @@ internal class RawInputAdapter(private val codecs: RawSourceDecoder): PhotoInput
         var migrating=false
         try {
             job.ensureActive()
+            val observation=job[dev.filmroom.diagnostics.ImportObservation]
             val cached=existingRaw?.takeIf { Files.isRegularFile(it.toPath(),NOFOLLOW_LINKS)
                 && it.canonicalFile.parentFile==sourceDirectory.canonicalFile }
             val probed=cached?.let { RawMetadata.parse(codecs.probe(file,profileCorrections)) }
@@ -32,15 +33,25 @@ internal class RawInputAdapter(private val codecs: RawSourceDecoder): PhotoInput
                 migrating=cached!=null
                 raw=File(sourceDirectory,"raw-source-${UUID.randomUUID()}.rgb")
                 onNewRaw(raw)
-                parsed=RawMetadata.parse(codecs.decode(file,raw,profileCorrections))
+                val decodeStart=System.nanoTime()
+                val result=codecs.decode(file,raw,profileCorrections)
+                parsed=RawMetadata.parse(result)
                 if(raw.length()!=parsed.bytes)throw PhotoException(PhotoException.Reason.UNREADABLE,dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_52dca03550a9))
                 RawDevelopmentCache.write(raw,file,parsed)
+                observation?.rawDecodeMs=(System.nanoTime()-decodeStart)/1_000_000L
+                observation?.rawNativeMs=when(val elapsed=result.opt("elapsedMs")){
+                    is Long->elapsed
+                    is Int->elapsed.toLong()
+                    else->null
+                }
             }
             val width=parsed.width;val height=parsed.height
-            job[dev.filmroom.diagnostics.ImportObservation]?.apply { rawFormat=parsed.format;dimensions(width,height);memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.RAW_PREVIEW }
+            observation?.apply { rawFormat=parsed.format;dimensions(width,height);memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.RAW_PREVIEW }
             job.ensureActive()
+            val previewStart=System.nanoTime()
             val bitmap=LinearSpool.preview(raw,width,height,maxEdge,job)
             preview=bitmap
+            observation?.rawPreviewMs=(System.nanoTime()-previewStart)/1_000_000L
             val loaded=LoadedPhoto(PhotoSource(file,name,parsed.format.mimeType,width,height,file.length(),false,raw,photoMetadata=captureMetadata,developmentMessages=parsed.displayMessages,rawProfileCorrections=profileCorrections),bitmap)
             completed=true
             loaded

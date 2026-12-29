@@ -272,7 +272,8 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             format, route, failure?.let(::classifyImportCause),suffix,sourceBytes,sizeHintBytes,
             observation.width,observation.height,observation.memoryStage,
             if(failure?.let(::classifyImportCause)==dev.filmroom.diagnostics.ImportFailure.MEMORY_ALLOCATION && observation.memory?.failure==null)
-                (observation.memory?:dev.filmroom.diagnostics.ImportMemoryInfo()).copy(failure=dev.filmroom.diagnostics.ImportMemoryFailure.JVM_ALLOCATION) else observation.memory,observation.rawFormat,gps=gps)
+                (observation.memory?:dev.filmroom.diagnostics.ImportMemoryInfo()).copy(failure=dev.filmroom.diagnostics.ImportMemoryFailure.JVM_ALLOCATION) else observation.memory,observation.rawFormat,gps=gps,
+            rawDecodeMs=observation.rawDecodeMs,rawNativeMs=observation.rawNativeMs,rawPreviewMs=observation.rawPreviewMs)
         fun enrich(error: PhotoException):PhotoException = try {
             // Best-effort terminal observation, separately named from decision-time facts.
             runCatching { importMemorySnapshot() }.getOrNull()?.let { snapshot ->

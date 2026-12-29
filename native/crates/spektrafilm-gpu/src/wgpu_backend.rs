@@ -2244,6 +2244,9 @@ impl WgpuBackend {
             && p.start_at == crate::ChainStart::Rgb && p.camera_lens_blur_px.is_none()
             && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_none()
                 && (log_tile || h.export_optics));
+        let preview_batches = if preview_readback {
+            preview_tiles::Batches::for_tile(p, n_pixels)
+        } else { preview_tiles::Batches::default() };
         let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
             && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
@@ -2644,7 +2647,7 @@ impl WgpuBackend {
             let mut optical_steps = 0;
             if !hs.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy, stop == crate::ChainStop::ScatteredRaw,
                 &mut |enc| {
-                    if fast_prefix {
+                    if fast_prefix || preview_batches.optics {
                         optical_steps += 1;
                         if optical_steps % 3 != 0 { return true; }
                     }
@@ -2697,7 +2700,7 @@ impl WgpuBackend {
         if let Some(ds) = dir_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
             if !ds.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy,
-                &mut |enc| if fast_finish { true } else { finish_batch(enc, ResidentStage::Dir) }) { return None; }
+                &mut |enc| if fast_finish || preview_batches.dir { true } else { finish_batch(enc, ResidentStage::Dir) }) { return None; }
         }
         // Preserve the CPU stage-4 preview semantics: corrected density,
         // BEFORE grain and before print overwrites buf_a.
@@ -2765,6 +2768,9 @@ impl WgpuBackend {
         if p.stage_batched { drop(grain_state.take()); drop(neutral_grain_state.take()); }
         }
         if runs_finish {
+        // Join only two confirmed spectral lookup passes with the final
+        // map. No enlarger or glare owner can exist along this path.
+        let mut join_preview_tail = preview_batches.tail;
         // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
         //     scan pass consumes the film density already in buf_a.
@@ -2840,7 +2846,8 @@ impl WgpuBackend {
             if let Some(l2l) = enlarger_log_to_linear_state.as_ref() {
                 l2l.encode_passes(&mut encoder, n_pixels);
             }
-            if past_print && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
+            join_preview_tail &= used_grid;
+            if past_print && !join_preview_tail && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
             // ChainStop::PrintLinear taps the linear print light here (the
             // enlarger-diffusion input) — nothing later is encoded.
             if past_print {
@@ -2880,6 +2887,9 @@ impl WgpuBackend {
                 },
             }, &buf_a, &buf_b, n_pixels));
         if !used_grid {
+            // LUT eligibility can fail late. Drain the pending print work
+            // before encoding the heavier full spectral fallback.
+            if join_preview_tail && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
             let scan_cd_buf = mk_storage("scan_cd", bytemuck::cast_slice(&scan_cd_f32));
             let scan_bd_buf = mk_storage("scan_bd", bytemuck::cast_slice(&scan_bd_f32));
 
@@ -2958,7 +2968,8 @@ impl WgpuBackend {
             });
             dispatch(&mut encoder, &scan_pipe.pipeline, &bg_scan, n_pixels);
         }
-        if !finish_batch(&mut encoder, ResidentStage::Scan) { return None; }
+        join_preview_tail &= used_grid;
+        if !join_preview_tail && !finish_batch(&mut encoder, ResidentStage::Scan) { return None; }
         // Print's outer fence is BEFORE enlarger work. Scan is the first
         // existing outer boundary covering its final mix/log/density passes.
         if p.stage_batched {
@@ -2970,7 +2981,7 @@ impl WgpuBackend {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
             gs.encode_passes(&mut encoder, n_pixels, workgroup_size, wg_xy);
         }
-        if !finish_batch(&mut encoder, ResidentStage::Glare) { return None; }
+        if !join_preview_tail && !finish_batch(&mut encoder, ResidentStage::Glare) { return None; }
         // 6c. Output gamut compression (in place on buf_b) — after glare,
         //     before unsharp, mirroring the CPU scanning order.
         if let Some(gs) = gamut_state.as_ref() {
@@ -8025,6 +8036,68 @@ mod resident_dispatch_tests {
         let scope = gpu.preview_tile_scope(1, 0, None);
         assert_eq!(render(&first), full);
         assert!(scope.finish().is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    fn preview_batch_limits_preserve_long_and_physical_kernels() {
+        use preview_tiles::Batches;
+        let mut p = glare_fence_fixture(&[0.1; 3], 1, 1);
+        p.multiscale_origin = Some([0, 0]);
+        assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+        p.camera_lens_blur_px = None;
+        let bounded = Batches::for_tile(&p, 1024 * 1024);
+        assert!(bounded.dir && bounded.optics && !bounded.tail);
+        assert_eq!(Batches::for_tile(&p, 1024 * 1024 + 1), Batches::default());
+        p.dir_couplers.as_mut().unwrap().diffusion_tail_px = 12.1;
+        assert!(!Batches::for_tile(&p, 1).dir);
+        p.halation.as_mut().unwrap().scatter_tail_px = 9.0;
+        assert!(!Batches::for_tile(&p, 1).optics);
+        p.halation.as_mut().unwrap().back_reflection = Some([crate::HalationComponentGpu {
+            sigma_px: [0.5; 3], weight: [0.25; 3],
+        }; 4]);
+        assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_bounded_preview_batches_match_every_bit_and_cancel_at_dir() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (w, h) = (103, 61);
+        let input: Vec<f32> = (0..w*h*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        p.defer_gamut_to_cpu = false;
+        p.camera_lens_blur_px = None;
+        p.multiscale_origin = Some([0, 0]);
+        let grid = crate::SpectralGrid {size: 17, low:[0.;3], high:[2.;3]};
+        p.print_grid = Some(grid);
+        p.scan_grid = Some(grid);
+        assert!(preview_tiles::Batches::for_tile(&p, w*h).tail);
+        let before = gpu.thread_submits();
+        let expected = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
+        let reference = gpu.thread_submits() - before;
+        assert!(gpu.try_preview_rgb(&p, &mut || {
+            assert!(gpu.execution.try_lock().is_ok());
+            !gpu.thread_resident_progress().is_some_and(|s| s.stage == ResidentStage::Dir)
+        }).is_none());
+        assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+        let before = gpu.thread_submits();
+        let rgb = gpu.try_preview_rgb(&p, &mut || {
+            assert!(gpu.execution.try_lock().is_ok());
+            true
+        }).unwrap();
+        assert!(gpu.thread_submits() - before < reference);
+        assert_eq!(rgb.data.len(), expected.data.len());
+        assert!(rgb.data.iter().zip(&expected.data).all(|(a,b)| a.to_bits()==(*b as f32).to_bits()));
+        // The optional scan grid can fail validation after a valid print LUT.
+        // A cancellation at this restored boundary cannot run spectral scan.
+        p.scan_grid = Some(crate::SpectralGrid { size: 129, ..grid });
+        assert!(gpu.try_preview_rgb(&p, &mut || {
+            assert!(gpu.execution.try_lock().is_ok());
+            !gpu.thread_resident_progress().is_some_and(|s| s.stage == ResidentStage::Print)
+        }).is_none());
+        assert!(gpu.is_healthy() && !gpu.completion_uncertain());
     }
 
     #[test]

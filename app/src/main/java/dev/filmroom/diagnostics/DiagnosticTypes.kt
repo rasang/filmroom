@@ -1,5 +1,7 @@
 package dev.filmroom.diagnostics
 
+import dev.filmroom.engine.PreviewStageCacheOwner
+
 /** No arbitrary messages, exceptions, filenames, URIs, or string key/value maps. */
 enum class Operation { FINAL_PREVIEW, SESSION, RESTORE, IMPORT, PREVIEW_RENDER, PREVIEW_PRESENTATION, ORIGINAL_SPOOL, EXPORT_PLAN, EXPORT_RENDER, EXPORT_ENCODE, SHARE_DIAGNOSTICS, CLEANUP, ARCHIVED_PHOTO_ACCESS, RECIPE, BACKUP, HOME_MOTION }
 enum class Stage { START, IMPORT_INPUT, DECODE_HEADER, DECODE_STRIPE, NATIVE_ENTER, NATIVE_PROGRESS, NATIVE_EXIT, ENCODE_START, ENCODE_PROGRESS, MEDIA_INSERTED, MEDIA_COMMITTED, CANCEL_REQUESTED, CLEANUP, ERROR, PREVIOUS_UNFINISHED, END }
@@ -417,7 +419,7 @@ data class SafeInfo(
         integer("previewFilmLogPrefixMs",previewFilmLogPrefixMs,604_800_000)
         integer("previewFilmLogSuffixMs",previewFilmLogSuffixMs,604_800_000)
         previewScienceCacheHit?.let{put("previewScienceCacheHit",it)}
-        integer("previewScienceCacheBytes",previewScienceCacheBytes,64L*1024*1024)
+        integer("previewScienceCacheBytes",previewScienceCacheBytes,previewCacheLimit(get(REFINED_RESERVE) as? Long))
         integer("previewNativePrepareMs",previewNativePrepareMs,604_800_000)
         integer("previewNativeScienceMs",previewNativeScienceMs,604_800_000)
         integer("previewNativeFinishMs",previewNativeFinishMs,604_800_000)
@@ -571,6 +573,11 @@ data class SafeInfo(
     }
 
     internal companion object {
+        // QUICK and older records lack a staged reserve and retain their 64 MiB cap.
+        private const val REFINED_RESERVE="previewRefinedCacheReserveBytes"
+        private fun previewCacheLimit(reserve:Long?)=
+            reserve?.takeIf{it in 0..PreviewStageCacheOwner.ZOOM_MAX_BYTES} ?: PreviewStageCacheOwner.MAX_BYTES
+
         /** Disk input is untrusted too: revalidate every key/value against the same typed schema. */
         fun parse(fields: Map<String, String>): SafeInfo = SafeInfo(
             nativeEngineCode = fields["nativeEngineCode"]?.let(NativeEngineCode::fromId),
@@ -644,7 +651,8 @@ data class SafeInfo(
             previewFilmLogPrefixMs=fields["previewFilmLogPrefixMs"]?.toLongOrNull(),
             previewFilmLogSuffixMs=fields["previewFilmLogSuffixMs"]?.toLongOrNull(),
             previewScienceCacheHit=fields["previewScienceCacheHit"]?.toBooleanStrictOrNull(),
-            previewScienceCacheBytes=fields["previewScienceCacheBytes"]?.toLongOrNull(),
+            previewScienceCacheBytes=fields["previewScienceCacheBytes"]?.toLongOrNull()
+                ?.takeIf{it in 0..previewCacheLimit(fields[REFINED_RESERVE]?.toLongOrNull())},
             previewNativePrepareMs=fields["previewNativePrepareMs"]?.toLongOrNull(),
             previewNativeScienceMs=fields["previewNativeScienceMs"]?.toLongOrNull(),
             previewNativeFinishMs=fields["previewNativeFinishMs"]?.toLongOrNull(),

@@ -36,11 +36,51 @@ class PreviewFilmLogDiagnosticsTest {
         assertEquals(info,SafeInfo.parse(info.fields()))
     }
     @Test fun refinedPlanDiagnosticsRejectUntrustedFieldsAndDoNotCoerceNativeNumbers() {
-        val plan=JSONObject().put("cacheMode","unknown").put("cacheReserveBytes",28L*1024*1024)
+        val plan=JSONObject().put("cacheMode","unknown").put("cacheReserveBytes",105L*1024*1024)
             .put("frontUs","100").put("grainUs",1.5).put("dirUs",-1).put("printUs",Long.MAX_VALUE)
         assertNull(RefinedPreviewDiagnostics.fromNative(plan))
         assertNull(RefinedPreviewDiagnostics.parse(mapOf("previewRefinedCacheMode" to "source",
-            "previewRefinedKeyUs" to "-1","previewRefinedCacheReserveBytes" to "28311553")))
+            "previewRefinedKeyUs" to "-1","previewRefinedCacheReserveBytes" to "109051905")))
+    }
+
+    @Test fun stagedZoomReportsActualRetentionSeparatelyFromItsLargerReservation() {
+        val mib=1024L*1024
+        val plan=JSONObject().put("abi",3).put("cacheMode","optics").put("cacheReserveBytes",104*mib).put("prepassUs",0)
+        val cache=JSONObject().put("retainedBytes",90*mib)
+        val result=JSONObject().put("gpu",JSONObject().put("backend","wgpu")).put("refinedPlan",plan)
+            .put("maxPixels",2048*2048).put("previewCache",cache).put("previewIo",JSONObject().put("previewCopyUs",0))
+        val info=GpuRuntimeInfo.fromNativeResult(result)
+        assertEquals(90*mib,info.previewScienceCacheBytes)
+        assertEquals(90*mib,GpuRuntimeInfo.withPreviewCache(result,info).previewScienceCacheBytes)
+        assertEquals(90*mib,info.typedFields()["previewScienceCacheBytes"])
+        assertEquals(104*mib,info.typedFields()["previewRefinedCacheReserveBytes"])
+        assertEquals(0L,info.typedFields()["previewCopyUs"])
+        assertEquals(0L,info.typedFields()["previewRefinedPrepassUs"])
+        assertEquals(info,SafeInfo.parse(info.fields()))
+        assertNull(SafeInfo.parse(info.fields()-"previewRefinedCacheReserveBytes").previewScienceCacheBytes)
+        assertNull(SafeInfo.parse(info.fields()+("previewScienceCacheBytes" to (104*mib+1).toString())).previewScienceCacheBytes)
+        assertFalse(SafeInfo(previewScienceCacheBytes=90*mib).fields().containsKey("previewScienceCacheBytes"))
+        for(bad in listOf(104*mib+1,(90*mib).toString(),90.0*mib,-1)) {
+            cache.put("retainedBytes",bad)
+            assertNull(GpuRuntimeInfo.fromNativeResult(result).previewScienceCacheBytes)
+        }
+        cache.put("retainedBytes",90*mib)
+        plan.put("cacheReserveBytes",89*mib)
+        assertNull(GpuRuntimeInfo.fromNativeResult(result).previewScienceCacheBytes)
+        plan.put("cacheReserveBytes",104*mib)
+        for(edge in listOf(1536,3072)) {
+            result.put("maxPixels",edge*edge)
+            assertNull(GpuRuntimeInfo.fromNativeResult(result).previewScienceCacheBytes)
+        }
+        result.put("maxPixels",2048*2048)
+        plan.put("abi",2)
+        assertNull(GpuRuntimeInfo.fromNativeResult(result).previewScienceCacheBytes)
+        result.remove("refinedPlan")
+        assertNull(GpuRuntimeInfo.withPreviewCache(result,SafeInfo()).previewScienceCacheBytes)
+        cache.put("retainedBytes",64*mib)
+        val quick=GpuRuntimeInfo.withPreviewCache(result,SafeInfo())
+        assertEquals(64*mib,quick.previewScienceCacheBytes)
+        assertEquals(quick,SafeInfo.parse(quick.fields()))
     }
 
     @Test fun bitmapTimingsSurviveQuickAndRefinedResultsWithoutInventingColdBuilds() {

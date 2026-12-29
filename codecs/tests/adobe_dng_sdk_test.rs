@@ -19,6 +19,41 @@ fn temp(name: &str) -> PathBuf {
 }
 
 #[test]
+fn final_rgb_uses_the_reserved_output_even_when_a_second_frame_cannot_fit() {
+    // U16 Bayer and all intermediate SDK images are below the 4 MiB
+    // spill threshold. The final f32 RGB image is larger than it. With
+    // only BASE and the exact output file admitted, a copy would fail.
+    let (w, h) = (800u32, 512u32);
+    let mut image = fs::read(fixture("RGGB.dng")).unwrap();
+    let data_offset = image.len() as u32;
+    for i in 0..w * h {
+        image.extend_from_slice(&((i % 4096) as u16).to_le_bytes());
+    }
+    for (tag, n) in [(256, w), (257, h), (273, data_offset), (278, h), (279, w * h * 2)] {
+        image = scale::replace(image, tag, 4, 1, n.to_le_bytes().to_vec());
+    }
+    let budget = Budget {
+        memory_budget_mi_b: 32,
+        disk_budget_bytes: u64::from(w * h) * 12,
+        ..Budget::default()
+    };
+    let input = temp("mapped.dng");
+    let output = temp("mapped.f32");
+    let _ = fs::remove_file(&output);
+    for orientation in [1u16, 6, 8] {
+        let bytes = scale::replace(image.clone(), 274, 3, 1, orientation.to_le_bytes().to_vec());
+        fs::write(&input, bytes).unwrap();
+        let (p, a) = decode(&input, &output, &budget, &AtomicBool::new(false)).unwrap();
+        assert_eq!(a.required_disk_bytes, budget.disk_budget_bytes);
+        assert_eq!(p.output_bytes, fs::metadata(&output).unwrap().len());
+        assert!(fs::read(&output).unwrap().chunks_exact(4)
+            .any(|b| f32::from_le_bytes(b.try_into().unwrap()) > 0.0));
+        fs::remove_file(&output).unwrap();
+    }
+    fs::remove_file(input).unwrap();
+}
+
+#[test]
 fn valid_dng_fixtures_decode_via_adobe_sdk() {
     let valid = [
         "RGGB.dng",

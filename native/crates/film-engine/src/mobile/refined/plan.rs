@@ -60,6 +60,56 @@ impl Layout {
     }
 }
 
+/// The prepass owns construction buffers. Only the finished fields survive
+/// into the bounded tile loop. The two scanner RGB planes are tile-local.
+/// The output copy for repeated brightness edits is made after the last
+/// fence and after all tile scratch is retired.
+pub(super) struct Stages {
+    pub halo: u32,
+    pub prepass: Layout,
+    pub main: Layout,
+    pub prepass_fields: u64,
+    pub main_fields: u64,
+    pub main_base: u64,
+    pub finish_base: u64,
+}
+
+impl Stages {
+    pub fn new(pipe: &super::Pipeline, width:u32, height:u32, halo:u32,
+        params:&super::MobileParams, binding:u64, external:u64) -> super::Result<Self> {
+        use spektrafilm_core::pipeline::DiffusionScatteredFields;
+        let budget_err=||super::error("MEMORY_BUDGET_TOO_SMALL");
+        let outside=super::outside_bytes(width,height,external)?;
+        let metadata=std::mem::size_of::<DiffusionScatteredFields>() as u64;
+        let prepass_fields=pipe.gpu_diffusion_working_bytes(width,height)
+            .and_then(|v|v.checked_add(metadata)).ok_or_else(budget_err)?;
+        let main_fields=pipe.gpu_diffusion_retained_bytes(width,height)
+            .and_then(|v|v.checked_add(metadata)).ok_or_else(budget_err)?;
+        if main_fields>prepass_fields {return Err(budget_err());}
+        let tile=|fields:u64|crate::gpu_export::tile_plan(width,height,halo,params.memory_budget_mi_b,
+            binding,outside.checked_add(fields).ok_or_else(budget_err)?)
+            .map_err(|e|if e.code=="GPU_MEMORY_BUDGET"{budget_err()}else{e});
+        let initial=tile(prepass_fields)?;
+        // The prepass reduction order is part of its identity. Keep its
+        // original geometry even when the main stage can use a larger tile.
+        let prepass=Layout::choose(initial,width,height,halo,params.zoom_refinement_edge.is_none());
+        let later=if prepass_fields==main_fields {initial} else {tile(main_fields)?};
+        let main=Layout::choose(later,width,height,halo,true);
+        let full=u64::from(width)*u64::from(height);
+        let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
+        let main_base=main.tile.estimated_bytes-24*(full-expanded);
+        let finish_base=super::MEMORY_FIXED_ESTIMATE_BYTES+outside;
+        Ok(Self{halo,prepass,main,prepass_fields,main_fields,main_base,finish_base})
+    }
+
+    pub fn peak(&self,ticket:&super::cache::Ticket)->u64 {
+        let overhead=if ticket.reserve==0{0}else{super::cache::OVERHEAD};
+        self.prepass.tile.estimated_bytes
+            .max(self.main_base+ticket.negative_bytes+overhead)
+            .max(self.finish_base+ticket.reserve)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

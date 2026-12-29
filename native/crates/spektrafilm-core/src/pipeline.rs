@@ -2387,6 +2387,17 @@ impl Pipeline {
             core_width, core_height, read_rect, checkpoint, backend, |_, _| {})
     }
 
+    /// Use the same support for PrintLinear as the refined preview tile
+    /// planner. The camera tap remains pointwise even with a DIR tail.
+    pub fn diffusion_scattered_fields_gpu_preview_controlled(
+        &self, width: u32, height: u32, core_width: u32, core_height: u32,
+        read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
+        checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
+    ) -> Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
+            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, true)
+    }
+
     fn camera_box_tap(
         &self, data: &[f32], extent: [u32; 2], tile: TileContext, backend: &dyn ComputeBackend,
         factor: u32, checkpoint: &mut dyn FnMut() -> bool,
@@ -2418,9 +2429,21 @@ impl Pipeline {
     pub fn diffusion_scattered_fields_gpu_tiled_progress(
         &self, width: u32, height: u32, core_width: u32, core_height: u32,
         front_width: u32, front_height: u32,
+        read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
+        checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
+        progress: impl FnMut(u64, u64),
+    ) -> Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
+            front_width, front_height, read_rect, checkpoint, backend, progress, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diffusion_scattered_fields_gpu_tiled_impl(
+        &self, width: u32, height: u32, core_width: u32, core_height: u32,
+        front_width: u32, front_height: u32,
         mut read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
         mut checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
-        mut progress: impl FnMut(u64, u64),
+        mut progress: impl FnMut(u64, u64), preview: bool,
     ) -> Option<DiffusionScatteredFields> {
         backend.reset_thread_resident_progress();
         if width == 0 || height == 0 || core_width == 0 || core_height == 0
@@ -2428,7 +2451,8 @@ impl Pipeline {
             || width.checked_mul(height).is_none() || !checkpoint() { return None; }
         let (cam_plan, enl_plan) = self.gpu_diffusion_plans(width, height);
         let highlight = (self.params.film_render.halation.boost_ev != 0.0 || self.params.film_render.halation.headroom_active());
-        let halo = self.banded_halo_pixels(self.full_image_pitch(width, height));
+        let pitch = self.full_image_pitch(width, height);
+        let halo = if preview { self.gpu_preview_halo_pixels(pitch) } else { self.banded_halo_pixels(pitch) };
         let boxes = cam_plan.as_ref().map(|p| p.d).filter(|d|
             (2..=32).contains(d) && !highlight && backend.supports_front_boxes()
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
@@ -2540,6 +2564,25 @@ impl Pipeline {
         bytes.checked_add(self.gpu_halation_working_bytes(width,height)?)
     }
 
+    /// Main-pass estimate for in-memory global fields, excluding the inline
+    /// DiffusionScatteredFields value. Use only after the prepass returns:
+    /// its accumulator, small input and per-component Gaussian scratch are
+    /// charged by gpu_diffusion_working_bytes until then. The resident mix
+    /// borrows host rows and uploads at most one full RGB crop per filter.
+    /// Charge 12 B each for host, GPU storage and staging per small pixel.
+    /// The tile's readback fence completes before the next tile is submitted.
+    /// Callers must also verify the actual retained_working_bytes (including
+    /// any excess Vec capacity and inline metadata) plus the halation PSF.
+    pub fn gpu_diffusion_retained_bytes(&self, width: u32, height: u32) -> Option<u64> {
+        let mut bytes = self.gpu_halation_working_bytes(width, height)?;
+        let (camera, enlarger) = self.gpu_diffusion_plans(width, height);
+        for plan in [camera, enlarger].into_iter().flatten() {
+            let len = u64::from(plan.small_w).checked_mul(u64::from(plan.small_h))?.checked_mul(3)?;
+            bytes = bytes.checked_add(DiffusionScatteredFields::field_working_bytes(len, len)?)?;
+        }
+        Some(bytes)
+    }
+
     /// Physical kernel reserve is needed during RGB-to-FilmLog, but not when
     /// resuming a cached FilmLog suffix. Keep this separate from global fields.
     pub fn gpu_halation_working_bytes(&self, width:u32, height:u32) -> Option<u64> {
@@ -2562,8 +2605,20 @@ impl Pipeline {
         prefix.saturating_add(suffix).saturating_sub(2)
     }
 
+    /// Refined preview's DIR shader still mixes the exponential tail when
+    /// the user sets the core radius to zero. Keep the export and detail
+    /// planning contracts independent of this preview-specific boundary.
+    pub fn gpu_preview_halo_pixels(&self, pitch_um: f32) -> u32 {
+        let (prefix, suffix) = self.gpu_split_halo_pixels_impl(pitch_um, true);
+        prefix.saturating_add(suffix).saturating_sub(2)
+    }
+
     /// Independent supports for RGB-to-film-log and film-log-to-output passes.
     pub fn gpu_split_halo_pixels(&self, pitch_um: f32) -> (u32, u32) {
+        self.gpu_split_halo_pixels_impl(pitch_um, false)
+    }
+
+    fn gpu_split_halo_pixels_impl(&self, pitch_um: f32, preview: bool) -> (u32, u32) {
         let p = &self.params;
         let pitch = pitch_um as f64;
         let support = |radius, sigma| {
@@ -2608,7 +2663,7 @@ impl Pipeline {
         // DIR coupler diffusion (film density): core Gaussian vs the
         // 3-Gaussian exponential tail (widest component ratio 2.7684).
         let d = &p.film_render.dir_couplers;
-        if d.active && d.diffusion_size_um > 0.0 {
+        if d.active && (preview || d.diffusion_size_um > 0.0) {
             let core_px = d.diffusion_size_um / pitch;
             let tail_px = if d.diffusion_tail_weight > 0.0 {
                 2.7684 * d.diffusion_tail_um / pitch
@@ -4034,6 +4089,39 @@ mod resident_contract_tests {
     }
 
     #[test]
+    fn retained_field_estimate_matches_main_pass_fields_and_physical_psf() {
+        let mut pipe = pipe();
+        let (width, height) = (113, 87);
+        pipe.params.film_render.halation.back_reflection = true;
+        let psf = pipe.gpu_halation_working_bytes(width, height).unwrap();
+        assert!(psf > 0);
+        assert_eq!(pipe.gpu_diffusion_retained_bytes(0, height), None);
+        assert_eq!(pipe.gpu_diffusion_retained_bytes(width, 0), None);
+        assert_eq!(pipe.gpu_diffusion_retained_bytes(width, height), Some(psf));
+        pipe.params.camera.diffusion_filter.active = true;
+        pipe.params.enlarger.diffusion_filter.active = true;
+        pipe.params.io.scan_film = false;
+        let (camera, enlarger) = pipe.gpu_diffusion_plans(width, height);
+        let make = |plan: spektrafilm_gpu::DiffusionGpuPlan| DiffusionScattered {
+            disk: None, crop: None, p_s: plan.p_s, d: plan.d,
+            field: vec![0.0; (plan.small_w * plan.small_h * 3) as usize],
+            small_w: plan.small_w, small_h: plan.small_h,
+        };
+        let mut fields = DiffusionScatteredFields {
+            camera: Some(make(camera.unwrap())), enlarger: Some(make(enlarger.unwrap())),
+            highlight_max_raw: Some(0.3),
+        };
+        for scan in [false, true] {
+            pipe.params.io.scan_film = scan;
+            if scan { fields.enlarger = None; }
+            let main = pipe.gpu_diffusion_retained_bytes(width, height).unwrap();
+            assert_eq!(main + std::mem::size_of_val(&fields) as u64,
+                fields.retained_working_bytes().unwrap() + psf);
+            assert!(pipe.gpu_diffusion_working_bytes(width, height).unwrap() > main);
+        }
+    }
+
+    #[test]
     fn retained_field_reservation_counts_capacity_both_fields_and_gpu_crops() {
         assert_eq!(DiffusionScatteredFields::field_working_bytes(u64::MAX, 0), None);
         assert_eq!(DiffusionScatteredFields::field_working_bytes(0, u64::MAX), None);
@@ -4085,6 +4173,42 @@ mod resident_contract_tests {
         pipe.params.film_render.halation.back_reflection=false;
         pipe.params.film_render.halation.boost_ev=-1.;
         assert!(pipe.tap_gpu_film_log_preview_controlled(&image,&backend,||true).is_some(),"legacy behavior changed");
+    }
+
+    #[test]
+    fn preview_zero_dir_core_still_reserves_tail_for_main_and_print_prepass() {
+        let mut pipe = pipe();
+        let pitch = 35000.0 / 768.0;
+        pipe.params.camera.pixel_size_um_override = Some(pitch);
+        pipe.params.film_render.halation.active = false;
+        pipe.params.film_render.grain.active = false;
+        pipe.params.enlarger.diffusion_filter.active = true;
+        pipe.params.io.scan_film = false;
+        let dir = &mut pipe.params.film_render.dir_couplers;
+        dir.active = true;
+        dir.diffusion_tail_weight = 0.06;
+        dir.diffusion_tail_um = 200.;
+        dir.diffusion_size_um = 0.;
+        let legacy = pipe.banded_halo_pixels(pitch);
+        let halo = pipe.gpu_preview_halo_pixels(pitch);
+        assert_eq!(halo, legacy + 37);
+
+        let backend = Probe::default();
+        let mut taps = Vec::new();
+        let fields = pipe.diffusion_scattered_fields_gpu_preview_controlled(256, 17, 128, 17,
+            |x, y, w, h| {
+                taps.push((x, y, w, h));
+                Some(vec![0.125; (w*h*3) as usize])
+            }, || true, &backend).unwrap();
+        assert!(fields.enlarger.is_some());
+        assert_eq!(taps, [(0, 0, 128 + halo, 17), (128 - halo, 0, 128 + halo, 17)]);
+        pipe.params.film_render.dir_couplers.diffusion_tail_weight = 0.;
+        assert_eq!(pipe.gpu_preview_halo_pixels(pitch), legacy);
+        pipe.params.film_render.dir_couplers.diffusion_tail_weight = 0.06;
+        pipe.params.film_render.dir_couplers.diffusion_size_um = 20.;
+        assert_eq!(pipe.gpu_preview_halo_pixels(pitch), pipe.banded_halo_pixels(pitch));
+        pipe.params.film_render.dir_couplers.active = false;
+        assert_eq!(pipe.gpu_preview_halo_pixels(pitch), legacy);
     }
 
     #[test]

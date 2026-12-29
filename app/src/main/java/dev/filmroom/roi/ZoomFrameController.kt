@@ -1,6 +1,8 @@
 package dev.filmroom.roi
 
 import android.graphics.Bitmap
+import dev.filmroom.engine.NativeMemoryPolicy
+import dev.filmroom.io.PhotoLimits
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
@@ -12,9 +14,11 @@ import kotlin.math.abs
 interface ZoomFrameProvider : AutoCloseable {
     suspend fun render(photo:PhotoSource, parameters:EditorState, baseBitmap:Bitmap, edge:Int):Bitmap
     fun cancel()
+    /** Drop decoded input and native stage leases after any pending read drains. */
+    fun trimCaches() {}
 }
 
-/** Geometry-only policy. This does not claim that the native memory planner will admit a level. */
+/** Reject only tiers known to be redundant or impossible before entering the renderer. */
 object ZoomFramePolicy {
     /** The engine returns a complete frame for pre-imaging, or a bare uncropped photo.
      * Post-imaging borders/crops/imprints are composed by the editor, not renderZoom;
@@ -30,6 +34,19 @@ object ZoomFramePolicy {
         if(!zoom.isFinite() || zoom<MIN_ZOOM || originalEdge<=1536 || baseEdge<=0)return null
         val target=if(zoom>=2.0)MAX_EDGE else FIRST_EDGE
         return target.takeIf{it>baseEdge}
+    }
+    internal fun target(zoom:Double,photo:PhotoSource,parameters:EditorState,baseEdge:Int):Int? {
+        val original=maxOf(photo.originalWidth,photo.originalHeight)
+        val requested=target(zoom,original,baseEdge) ?: return null
+        // Its aperture and rails need the actual pre-imaging snapshot on the worker.
+        if(parameters.preImagingBorder)return requested
+        if(original<=baseEdge)return null
+        if(requested==FIRST_EDGE)return FIRST_EDGE
+        if(original>FIRST_EDGE) {
+            val grid=PhotoLimits.fit(photo.originalWidth,photo.originalHeight,MAX_EDGE)
+            if(NativeMemoryPolicy.zoomFrameFloorFits(grid.width,grid.height,512,photo.linearFile!=null))return MAX_EDGE
+        }
+        return FIRST_EDGE.takeIf{it>baseEdge}
     }
     fun next(target:Int, readyEdge:Int, baseEdge:Int):Int? {
         if(readyEdge>=target)return null
@@ -53,10 +70,12 @@ class ZoomFrameController(
     private val retain:(Bitmap,()->Unit)->AutoCloseable,
     private val settleMillis:Long=250,
     private val refinementTimeoutMillis:Long=8_000,
+    private val keepWarmMillis:Long=3_000,
 ) : AutoCloseable {
     private class Key(val photo:PhotoSource,val parameters:EditorState) {
         val revision:String=photo.previewSourceRevision()
-        fun same(other:Key?)=other!=null && photo===other.photo && revision==other.revision && parameters==other.parameters
+        fun samePhoto(other:Key?)=other!=null && photo===other.photo && revision==other.revision
+        fun same(other:Key?)=samePhoto(other) && parameters==other?.parameters
     }
     private var key:Key?=null
     private var base:Bitmap?=null
@@ -68,6 +87,8 @@ class ZoomFrameController(
     private var closed=false
     private var generation=0L
     private var job:Job?=null
+    private var expiry:Job?=null
+    private var cachesInUse=false
     private var started=false
     private var inFlight=0
     private var ready:Bitmap?=null
@@ -89,16 +110,36 @@ class ZoomFrameController(
     fun bind(photo:PhotoSource?,parameters:EditorState,baseBitmap:Bitmap?,eligible:Boolean,compareOriginal:Boolean=false,exporting:Boolean=false) {
         if(closed)return
         val next=photo?.let{Key(it,parameters)}
-        if(key?.same(next)!=true)pressureBlocked=false
+        val same=key?.same(next)==true
+        val newSource=key!=null && key?.samePhoto(next)!=true
+        if(!same)pressureBlocked=false
         val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters) && baseBitmap?.isRecycled==false
-        if(key?.same(next)!=true || next==null || base!==baseBitmap || (allowed && !nextAllowed)) {
+        if(!same || (allowed && !nextAllowed)) {
             invalidate(clear=true)
+        } else if(base!==baseBitmap) {
+            // A replacement base may be a second delivery of the same render.
+            // A full zoom frame is sampled from the original, never from the base.
+            val current=ready
+            val reusable=nextAllowed && current!=null && !current.isRecycled && next?.same(readyKey)==true &&
+                ZoomFramePolicy.matchesFrame(current.width,current.height,baseBitmap!!.width,baseBitmap.height,readyTier)
+            if(!reusable || attemptEdge!=null)invalidate(clear=!reusable,resetFailure=!reusable)
         }
+        if(newSource || exporting)trimCaches()
         key=next;base=baseBitmap;allowed=nextAllowed
         demand()
     }
     fun viewport(zoom:Double,moving:Boolean=false) {
         if(closed)return
+        // Do not stat the source on every pan. Recheck its revision once
+        // before reviving a hidden frame, even if no editor rebind occurred.
+        if(ready!=null && this.zoom<ZoomFramePolicy.MIN_ZOOM && zoom>=ZoomFramePolicy.MIN_ZOOM) {
+            val source=key
+            if(source!=null && source.revision!=source.photo.previewSourceRevision()) {
+                invalidate(clear=true)
+                trimCaches()
+                key=Key(source.photo,source.parameters)
+            }
+        }
         this.zoom=zoom;this.moving=moving
         if(zoom.isFinite() && zoom<ZoomFramePolicy.MIN_ZOOM)pressureBlocked=false
         demand()
@@ -107,7 +148,7 @@ class ZoomFrameController(
         if(closed || front==value)return
         front=value
         if(value)pressureBlocked=false
-        if(!value)invalidate(clear=true)
+        if(!value){invalidate(clear=true);trimCaches()}
         demand()
     }
     /** The picker folds over the current frame. Keep its evictable lease, but
@@ -124,18 +165,39 @@ class ZoomFrameController(
         if(closed)return
         pressureBlocked=true
         invalidate(clear=true)
+        trimCaches()
     }
     private fun demand() {
         val source=key;val input=base
         val target=if(!closed && front && allowed && source!=null && input!=null && !input.isRecycled)
-            ZoomFramePolicy.target(zoom,maxOf(source.photo.originalWidth,source.photo.originalHeight),maxOf(input.width,input.height)) else null
+            ZoomFramePolicy.target(zoom,source.photo,source.parameters,maxOf(input.width,input.height)) else null
         val previousDesired=desired
         desired=target
         if(previousDesired!=desired)changed()
         if(pressureBlocked)return
-        if(target==null){if(job!=null || ready!=null || failedEdge!=null)invalidate(clear=true);return}
+        if(target==null) {
+            if(front && allowed && zoom.isFinite() && zoom<ZoomFramePolicy.MIN_ZOOM && input?.isRecycled==false) {
+                // Hide immediately, but allow a quick zoom-out / zoom-in to use
+                // the same charged, evictable frame. Rebinds don't extend its life.
+                if(attemptEdge!=null)invalidate(clear=false,resetFailure=ready==null)
+                if(ready==null)failedEdge=null
+                if(expiry==null && (ready!=null || cachesInUse)) {
+                    val token=generation
+                    expiry=scope.launch {
+                        delay(keepWarmMillis)
+                        if(token!=generation || closed || desired!=null)return@launch
+                        expiry=null
+                        invalidate(clear=true)
+                        trimCaches()
+                    }
+                }
+            } else if(attemptEdge!=null || ready!=null || failedEdge!=null)invalidate(clear=true)
+            return
+        }
+        cancelExpiry()
+        if((attemptEdge ?: 0)>target)invalidate(clear=false,resetFailure=false)
         if(coveredByPicker)return
-        if(moving){if(job!=null && !started)invalidate(clear=false,resetFailure=false);return}
+        if(moving){if(attemptEdge!=null && !started)invalidate(clear=false,resetFailure=false);return}
         if(job?.isActive==true)return
         val edge=ZoomFramePolicy.next(target,readyTier,maxOf(input!!.width,input.height)) ?: return
         if(failedEdge==edge)return
@@ -170,7 +232,7 @@ class ZoomFrameController(
                         changed()
                     }
                 }
-                inFlight++;enteredProvider=true
+                inFlight++;enteredProvider=true;cachesInUse=true
                 val result=provider.render(request.photo,request.parameters,input,edge)
                 produced=result
                 ensureActive()
@@ -206,6 +268,7 @@ class ZoomFrameController(
         }
     }
     private fun invalidate(clear:Boolean,resetFailure:Boolean=true) {
+        cancelExpiry()
         generation++
         if(job?.isActive==true){if(started)provider.cancel();job?.cancel()}
         // Keep the old job reference: the next request must join its native drain.
@@ -213,6 +276,12 @@ class ZoomFrameController(
         if(resetFailure)failedEdge=null
         if(clear)clearReady()
         changed()
+    }
+    private fun cancelExpiry(){expiry?.cancel();expiry=null}
+    private fun trimCaches() {
+        if(!cachesInUse)return
+        cachesInUse=false
+        provider.trimCaches()
     }
     private fun clearReady() {
         val old=ready;val oldLease=lease

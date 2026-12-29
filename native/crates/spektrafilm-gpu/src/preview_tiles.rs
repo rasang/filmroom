@@ -182,3 +182,44 @@ impl Tile {
         });
     }
 }
+
+
+/// Only the waits change. Leave the full-resolution, physical PSF,
+/// long FIR and reference schedules alone. All scratch retirement fences
+/// remain in place. In particular, never enable the export optical kernels.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(super) struct Batches {
+    pub optics: bool,
+    pub dir: bool,
+    pub tail: bool,
+}
+
+impl Batches {
+    pub fn for_tile(p: &crate::FilmChainParams<'_>, pixels: u32) -> Self {
+        if cfg!(feature = "resource-audit") || !p.stage_batched || p.multiscale_origin.is_none()
+            || pixels > 1024 * 1024 || p.camera_lens_blur_px.is_some()
+            || p.halation.as_ref().is_some_and(|h| h.back_reflection.is_some())
+        {
+            return Self::default();
+        }
+        let optics = p.halation.as_ref().is_some_and(|h| {
+            h.halation_n_bounces <= 4
+                && (0.0..=8.0).contains(&h.scatter_core_px)
+                && (0.0..=8.0).contains(&h.scatter_tail_px)
+                && (0.0..=8.0).contains(&(h.halation_first_sigma_px * (h.halation_n_bounces as f32).sqrt()))
+        });
+        // The three tail sigmas extend to 2.7684 * tail_px. Require
+        // multiscale sampling and keep a separate exit fence after DIR.
+        let dir = p.dir_couplers.as_ref().is_some_and(|d| {
+            (0.0..=4.0).contains(&d.diffusion_size_px)
+                && (0.0..=12.0).contains(&d.diffusion_tail_px)
+        });
+        let tail = p.print_grid.is_some() && p.scan_grid.is_some() && !p.scan_film
+            && p.gamut.as_ref().is_none_or(|g| g.mode == 3)
+            && p.enlarger_diffusion.is_none() && p.enlarger_scattered.is_none()
+            && p.neutral_media.is_none() && p.glare.is_none()
+            && p.scanner_lens_blur_px.is_none_or(|s| (0.0..=2.0).contains(&s))
+            && p.unsharp.is_none_or(|u| (0.0..=2.0).contains(&u.sigma_px));
+        Self { optics, dir, tail }
+    }
+}

@@ -581,10 +581,12 @@ public:
 		fDirectH = outH;
 		fDirectOrientation = orientation;
 		fDirectSkip = skipCalls;
-		fDirectUsed = false;
+		fDirectImage = nullptr;
 	}
 
-	bool DirectOutputUsed() const { return fDirectUsed; }
+	bool DirectOutputUsed(const dng_image *image) const {
+		return fDirectImage && fDirectImage == image;
+	}
 
 	void ApplyOpcodeList(dng_opcode_list &list, dng_negative &negative,
 						 AutoPtr<dng_image> &image) override {
@@ -648,7 +650,7 @@ public:
 				AutoPtr<dng_simple_image> view(new dng_simple_image(finalBuf, Allocator()));
 				view->Rotate(-fDirectOrientation);
 				if (view->Bounds().Size() == bounds.Size()) {
-					fDirectUsed = true;
+					fDirectImage = view.Get();
 					return view.Release();
 				}
 			}
@@ -704,7 +706,7 @@ private:
 	uint32 fDirectH = 0;
 	dng_orientation fDirectOrientation;
 	uint32 fDirectSkip = 0;
-	bool fDirectUsed = false;
+	const dng_image *fDirectImage = nullptr;
 };
 
 void SetMessage(FilmDngInfo *info, const char *text) {
@@ -1043,6 +1045,16 @@ int32_t Run(const char *path, int outFd, const char *scratchDir, uint64_t heapBu
 			return kOk;  // metadata-only probe
 		}
 
+		// A second parse must still match the exact preallocated RGB extent.
+		// Writing a shared mapping past EOF can raise SIGBUS instead of an I/O error.
+		struct stat outputStat {};
+		if (fstat(outFd, &outputStat) != 0 || outputStat.st_size <= 0 ||
+			outputStat.st_size % 12 != 0 ||
+			(uint64_t) outputStat.st_size / 12 != (uint64_t) out->width * out->height ||
+			(uint64_t) outputStat.st_size > std::numeric_limits<size_t>::max()) {
+			return kIoError;
+		}
+
 		host.ArmLensfun(applyProfileCorrections ? lensfun : nullptr);
 		negative->ReadStage1Image(host, stream, info);
 		negative->ClearRawImage();
@@ -1079,7 +1091,7 @@ int32_t Run(const char *path, int outFd, const char *scratchDir, uint64_t heapBu
 		AutoPtr<dng_image> image(render.Render());
 		negative.Reset();  // release stage 3 before any fallback write
 
-		if (host.DirectOutputUsed()) {
+		if (host.DirectOutputUsed(image.Get())) {
 			image.Reset();
 			outMap.Reset();
 			out->heap_peak_bytes = allocator.heapPeak();

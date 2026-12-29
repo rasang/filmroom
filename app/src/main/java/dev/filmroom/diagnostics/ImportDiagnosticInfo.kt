@@ -46,6 +46,11 @@ data class ImportDiagnosticInfo(
     val decodedRawFormat:dev.filmroom.codec.RawFormat?=null,
     val originalPhotoGrant:OriginalPhotoGrant?=null,
     val gps:GpsDiagnosticInfo?=null,
+    /** Decode includes admission, native work and committing the spool record.
+     * Native is a subset of decode. Preview starts after the spool is ready. */
+    val rawDecodeMs:Long?=null,
+    val rawNativeMs:Long?=null,
+    val rawPreviewMs:Long?=null,
 ) {
     internal fun fields(): Map<String, Any> = buildMap {
         if(origin!=null || phase!=null){
@@ -59,6 +64,9 @@ data class ImportDiagnosticInfo(
         copiedBytes?.takeIf { it in 0..MAX_BYTES }?.let { put("importCopiedBytes", it) }
         format?.let { put("importFormat", it.name);put("importFormatBasis","HEADER_SIGNATURE") }
         decodedRawFormat?.let{put("importDecodedRawFormat",it.name)}
+        rawDecodeMs?.takeIf{it in 0..MAX_DURATION_MS}?.let{put("importRawDecodeMs",it)}
+        rawNativeMs?.takeIf{it in 0..MAX_DURATION_MS}?.let{put("importRawNativeMs",it)}
+        rawPreviewMs?.takeIf{it in 0..MAX_DURATION_MS}?.let{put("importRawPreviewMs",it)}
         route?.let { put("importRoute", it.name) }
         failure?.let { put("importFailure", it.name) }
         suffix?.let{put("importSuffix",it.name)}
@@ -73,6 +81,7 @@ data class ImportDiagnosticInfo(
 
     internal companion object {
         private const val MAX_BYTES = 512L * 1024 * 1024
+        private const val MAX_DURATION_MS = 86_400_000L
         fun fromFields(fields: Map<String, String>): ImportDiagnosticInfo? {
             fun n(k:String,max:Long,min:Long=0):Long?=fields[k]?.takeIf{it.length<=13 && it.isNotEmpty() && it.all{c->c in '0'..'9'}}?.toLongOrNull()?.takeIf{it in min..max}
             val value = ImportDiagnosticInfo(
@@ -90,6 +99,7 @@ data class ImportDiagnosticInfo(
                 dev.filmroom.codec.RawFormat.entries.firstOrNull{it.name==fields["importDecodedRawFormat"]},
                 OriginalPhotoGrant.entries.firstOrNull{it.name==fields["importOriginalPhotoGrant"]},
                 GpsDiagnosticInfo.fromFields(fields.filterKeys{it.startsWith("importGps")}.mapKeys{it.key.removePrefix("import").replaceFirstChar(Char::lowercaseChar)}),
+                n("importRawDecodeMs",MAX_DURATION_MS),n("importRawNativeMs",MAX_DURATION_MS),n("importRawPreviewMs",MAX_DURATION_MS),
             )
             return value.takeIf { it.fields().isNotEmpty() }
         }

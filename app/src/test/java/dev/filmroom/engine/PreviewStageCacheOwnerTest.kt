@@ -91,14 +91,16 @@ class PreviewStageCacheOwnerTest {
             assertTrue(refined.owner.prepareRefined(1,"a",1152,1536))
         }
         assertEquals(2,refined.events.size)
-        assertEquals(27L*1024*1024,refined.reserved)
+        assertEquals(52L*1024*1024,refined.reserved)
         refined.owner.retireUnlessSource("b")
         assertEquals(0L,refined.reserved)
-        assertFalse(refined.owner.prepareRefined(1,"square",1536,1536))
+        assertTrue(refined.owner.prepareRefined(1,"square",1536,1536))
+        assertEquals(52L*1024*1024,refined.owner.reservedFor(1))
+        refined.owner.retire()
         assertEquals(0L,refined.reserved)
         assertTrue(refined.owner.prepareRefined(1,"b",1152,1536))
         old()
-        assertEquals(27L*1024*1024,refined.reserved)
+        assertEquals(52L*1024*1024,refined.reserved)
         refined.pressure.last()()
         assertEquals(0L,refined.reserved)
         assertEquals("native:1:0",refined.events[refined.events.lastIndex-1])
@@ -135,5 +137,23 @@ class PreviewStageCacheOwnerTest {
         }
         owner.close()
         assertEquals(0L,limiter.reservedBytes())
+    }
+    @Test fun samePhotoCanUpgradeAndDowngradeBetweenRefinedAndZoomTiers() {
+        val h=Harness()
+        val mib=NativeMemoryPolicy.MIB
+        assertTrue(h.owner.prepareRefined(1,"photo",1152,1536))
+        val ordinaryPressure=h.pressure.last()
+        assertEquals(52*mib,h.reserved)
+        assertTrue(h.owner.prepareRefined(1,"photo",1536,2048,2048))
+        ordinaryPressure()
+        assertEquals(104*mib,h.owner.reservedFor(1))
+        assertEquals(0L,h.owner.reservedFor(2))
+        val zoomPressure=h.pressure.last()
+        assertTrue(h.owner.prepareRefined(1,"photo",1152,1536))
+        zoomPressure()
+        assertEquals(52*mib,h.reserved)
+        h.pressure.last()()
+        assertEquals(0L,h.owner.reservedFor(1))
+        h.owner.close()
     }
 }

@@ -630,6 +630,9 @@ pub fn decode(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let out: File = OpenOptions::new()
+        // FilmHost renders into a writable shared mapping. mmap requires
+        // O_RDWR even if the SDK only writes the destination pixels.
+        .read(true)
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)

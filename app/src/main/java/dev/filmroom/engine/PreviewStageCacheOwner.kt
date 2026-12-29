@@ -10,7 +10,7 @@ internal class PreviewStageCacheOwner(
     private val reserve:(Long,()->Unit)->AutoCloseable,
 ) : AutoCloseable {
     private val lock=Any()
-    private data class Owned(val handle:Long,val identity:String,val bytes:Long,val serial:Long,val lease:AutoCloseable)
+    private data class Owned(val handle:Long,val identity:String,val bytes:Long,val serial:Long,val lease:AutoCloseable,val maxEdge:Int)
     private var current:Owned?=null
     private var serial=0L
     private var closed=false
@@ -19,24 +19,35 @@ internal class PreviewStageCacheOwner(
 
     /** The actual tile overlap is known only to the native planner. Prepay a
      * bounded ceiling here. Its active allocations must also fit the frame plan. */
-    fun prepareRefined(handle:Long,sourceRevision:String,width:Int,height:Int):Boolean {
-        require(width in 1..NativeMemoryPolicy.REFINED_PREVIEW_EDGE && height in 1..NativeMemoryPolicy.REFINED_PREVIEW_EDGE)
-        if(refinedBytes(width.toLong()*height)>REFINED_MAX_BYTES) {
-            retire()
-            return false
-        }
-        return prepareBytes(handle,sourceRevision,REFINED_MAX_BYTES)
+    fun prepareRefined(handle:Long,sourceRevision:String,width:Int,height:Int,
+        maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Boolean=synchronized(lock) {
+        require(maxEdge==NativeMemoryPolicy.REFINED_PREVIEW_EDGE || maxEdge==2048)
+        require(width in 1..maxEdge && height in 1..maxEdge)
+        val full=refinedBytes(width.toLong()*height)
+        val ceiling=if(maxEdge==2048)ZOOM_MAX_BYTES else REFINED_MAX_BYTES
+        // A smaller lease remains useful. Don't drop a warm surface just
+        // because an earlier full reservation did not fit alongside exports.
+        current?.takeIf{it.handle==handle && it.identity==sourceRevision &&
+            it.maxEdge==maxEdge && it.bytes in full..ceiling}?.let{return@synchronized true}
+        val single=if(maxEdge==2048)64L*NativeMemoryPolicy.MIB else LEGACY_MAX_BYTES
+        val target=minOf(ceiling,Math.multiplyExact(full,3L))
+        prepareBytes(handle,sourceRevision,target,maxEdge) ||
+            (single in full until target && prepareBytes(handle,sourceRevision,single,maxEdge)) ||
+            (full<target && prepareBytes(handle,sourceRevision,full,maxEdge))
+    }
+    fun reservedFor(handle:Long):Long=synchronized(lock) {
+        current?.takeIf{it.handle==handle}?.bytes ?: 0L
     }
     fun retireUnlessSource(sourceRevision:String?)=synchronized(lock){
         if(current?.identity!=sourceRevision)retireLocked()
     }
-    private fun prepareBytes(handle:Long,identity:String,bytes:Long):Boolean=synchronized(lock) {
+    private fun prepareBytes(handle:Long,identity:String,bytes:Long,maxEdge:Int=0):Boolean=synchronized(lock) {
         check(!closed){"Preview cache owner closed"}
-        current?.takeIf{it.handle==handle && it.identity==identity && it.bytes==bytes}?.let{return true}
+        current?.takeIf{it.handle==handle && it.identity==identity && it.bytes==bytes && it.maxEdge==maxEdge}?.let{return true}
         retireLocked()
         val token=++serial
         val lease=try {reserve(bytes){retire(token)}} catch(_:NativeWorkUnavailable){return false}
-        val owned=Owned(handle,identity,bytes,token,lease)
+        val owned=Owned(handle,identity,bytes,token,lease,maxEdge)
         current=owned
         try {configureNative(handle,bytes)} catch(t:Throwable) {
             // Configuration failed: clear must succeed before the charge may go.
@@ -57,9 +68,12 @@ internal class PreviewStageCacheOwner(
     override fun close()=synchronized(lock){closed=true;retireLocked()}
     companion object {
         const val MAX_BYTES=64L*1024*1024
-        const val REFINED_MAX_BYTES=27L*NativeMemoryPolicy.MIB
+        const val LEGACY_MAX_BYTES=27L*NativeMemoryPolicy.MIB
+        const val REFINED_MAX_BYTES=52L*NativeMemoryPolicy.MIB
+        const val ZOOM_MAX_BYTES=104L*NativeMemoryPolicy.MIB
+        const val METADATA_BYTES=64L*1024
         // One RGB f32 per stored pixel and native cache::OVERHEAD.
-        fun refinedBytes(pixels:Long)=Math.addExact(Math.multiplyExact(pixels,12L),64L*1024)
+        fun refinedBytes(pixels:Long)=Math.addExact(Math.multiplyExact(pixels,12L),METADATA_BYTES)
         fun candidateBytes(width:Int,height:Int)=Math.multiplyExact(Math.multiplyExact(width.toLong(),height.toLong()),48L)
         fun candidateFits(width:Int,height:Int,budgetMiB:Int):Boolean =
             runCatching { bytesFor(width,height) }.isSuccess && 96L*1024*1024+width.toLong()*height*512+candidateBytes(width,height)<=budgetMiB.toLong()*1024*1024

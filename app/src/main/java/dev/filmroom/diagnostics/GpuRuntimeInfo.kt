@@ -1,5 +1,6 @@
 package dev.filmroom.diagnostics
 
+import dev.filmroom.engine.PreviewStageCacheOwner
 import org.json.JSONObject
 
 /** Canonical diagnostics values only: never serialize native driver names or error text. */
@@ -108,6 +109,17 @@ object GpuRuntimeInfo {
             gpuMapTimeoutElapsedMs=work.mapTimeoutElapsedMs, gpuMapPollCount=work.mapPollCount, gpuMapMaxPollMs=work.mapMaxPollMs, gpuMapMaxSleepMs=work.mapMaxSleepMs, gpuMapCompletedMaps=work.mapCompletedMaps, gpuMapExpectedMaps=work.mapExpectedMaps, gpuHalationComponent=work.halationComponent, gpuHalationChannel=work.halationChannel, gpuHalationRadius=work.halationRadius, gpuHalationTileWidth=work.halationTileWidth, gpuHalationTileHeight=work.halationTileHeight)
     }
 
+    /** Only the bounded 2048 staged plan may retain more than the ordinary
+     * cache. A reservation is a ceiling, never evidence of retained bytes. */
+    private fun retainedPreviewBytes(result:JSONObject,cache:JSONObject):Long? {
+        val bytes=strictCount(cache,"retainedBytes") ?: return null
+        val plan=result.optJSONObject("refinedPlan") ?: return bytes.takeIf{it<=PreviewStageCacheOwner.MAX_BYTES}
+        val zoom=strictCount(plan,"abi")==3L && strictCount(result,"maxPixels")==2048L*2048
+        val limit=if(zoom)PreviewStageCacheOwner.ZOOM_MAX_BYTES else PreviewStageCacheOwner.REFINED_MAX_BYTES
+        if(!plan.has("cacheReserveBytes"))return bytes.takeIf{it<=PreviewStageCacheOwner.REFINED_MAX_BYTES}
+        val reserve=strictCount(plan,"cacheReserveBytes") ?: return null
+        return bytes.takeIf{reserve in it..limit}
+    }
     fun withPreviewCache(result:JSONObject,info:SafeInfo):SafeInfo {
         val cache=result.optJSONObject("previewCache") ?: return info
         fun millis(key:String):Long?=(cache.opt(key) as? Number)?.toDouble()?.takeIf{it.isFinite() && it in 0.0..604_800_000.0}?.toLong()
@@ -117,7 +129,7 @@ object GpuRuntimeInfo {
             previewCorrectedDensityCacheHit=cache.opt("correctedDensityHit") as? Boolean,
             previewCorrectedDensityRetained=cache.opt("correctedDensityRetained") as? Boolean,
             previewFilmLogPrefixMs=millis("filmLogPrefixMs"),previewFilmLogSuffixMs=millis("filmLogSuffixMs"),
-            previewScienceCacheBytes=strictCount(cache,"retainedBytes")?.takeIf{it<=64L*1024*1024},
+            previewScienceCacheBytes=retainedPreviewBytes(result,cache),
             previewNativePrepareMs=millis("prepareMs"),previewNativeScienceMs=millis("scienceMs"),previewNativeFinishMs=millis("finishMs"))
     }
     private fun prewarmInfo(result:JSONObject,info:SafeInfo):SafeInfo {
@@ -186,8 +198,7 @@ object GpuRuntimeInfo {
         return prewarmInfo(result,SafeInfo(durationMs=duration(result),meteredEv=meteredEv,gpuRequested=requested,gpuActive=active,
             gpuBackend=backend,gpuStage=stage,gpuAdapterModel=adapter,gpuBatches=batches,
             previewRefined=RefinedPreviewDiagnostics.fromNative(refined),
-            previewScienceCacheBytes=refined?.let{result.optJSONObject("previewCache")}
-                ?.let{strictCount(it,"retainedBytes")}?.takeIf{it<=dev.filmroom.engine.PreviewStageCacheOwner.REFINED_MAX_BYTES},
+            previewScienceCacheBytes=refined?.let{result.optJSONObject("previewCache")}?.let{retainedPreviewBytes(result,it)},
             gpuHalo=refined?.let{strictCount(it,"halo")}?.takeIf{it<=40000},
             gpuPlanBytes=refined?.let{strictCount(it,"estimatedPeakBytes")},
             gpuTileCoreWidth=tileDimension("coreWidth"),gpuTileCoreHeight=tileDimension("coreHeight"),

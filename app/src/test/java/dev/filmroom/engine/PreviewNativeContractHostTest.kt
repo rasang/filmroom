@@ -20,7 +20,8 @@ class PreviewNativeContractHostTest {
         assertFalse(PreviewNativeContract.supportsRefinedCache(caps()))
         assertFalse(PreviewNativeContract.supportsRefinedCache(caps().put("refinedPreviewCacheAbi","1")))
         assertFalse(PreviewNativeContract.supportsRefinedCache(caps(0).put("refinedPreviewCacheAbi",1)))
-        assertTrue(PreviewNativeContract.supportsRefinedCache(caps().put("refinedPreviewCacheAbi",1)))
+        assertFalse(PreviewNativeContract.supportsRefinedCache(caps().put("refinedPreviewCacheAbi",1)))
+        assertTrue(PreviewNativeContract.supportsRefinedCache(caps().put("refinedPreviewCacheAbi",2)))
         for(c in listOf(JSONObject(),caps(0),caps(2),caps("1"),caps(1,768),caps(1,"1536"),caps().put("bitmapPreview",false)))assertFalse(PreviewNativeContract.supportsRefinedBitmap(c))
     }
     @Test fun zoomRequiresExplicitCapabilityAndExactRequestedTier() {
@@ -175,6 +176,38 @@ class PreviewNativeContractHostTest {
         assertTrue(PreviewNativeContract.outputMatches(valid,512,384))
         for((key,value) in listOf("ok" to false,"outputValid" to false,"width" to 511,"height" to "384","outputEncoding" to "linear-rgb-f32")) {
             assertFalse(PreviewNativeContract.outputMatches(JSONObject(valid.toString()).put(key,value),512,384))
+        }
+    }
+
+    @Test fun stagedPlanVerifiesBothGridsOwnershipAndPeakBeforePublish() {
+        val metadata=PreviewStageCacheOwner.METADATA_BYTES
+        val amount=negative+preBrightness-metadata+128
+        fun staged(mode:String="optics",edge:Int=1536):JSONObject {
+            val result=frame(mode,amount,if(mode=="brightness")0 else 38,mode!="brightness",edge)
+            val base=96L*NativeMemoryPolicy.MIB+outside
+            val pixels=w.toLong()*h
+            val peak=maxOf(base+pixels*60+1024+w.toLong()*700*272,
+                base+pixels*36+152+w.toLong()*862*296+negative,base+pixels*60+amount)
+            result.getJSONObject("refinedPlan").put("abi",3)
+                .put("prepassWidth",w).put("prepassHeight",512).put("prepassFieldBytes",1024)
+                .put("negativeBytes",negative-metadata).put("linearBytes",preBrightness-metadata)
+                .put("opticsBytes",128).put("estimatedPeakBytes",peak)
+            return result.put("estimatedPeakNativeBytes",peak)
+        }
+        for(mode in listOf("miss","negative","optics","brightness")) {
+            assertTrue(mode,accepts(staged(mode)))
+            assertTrue(mode,accepts(staged(mode,2048),true,2048))
+            assertFalse(accepts(staged(mode,3072),true,3072))
+            assertFalse(accepts(staged(mode),false))
+            assertFalse(PreviewNativeContract.refinedOutputMatches(staged(mode),w,h,508,outside,1536,true,amount-1))
+        }
+        for((key,value) in listOf("prepassWidth" to 0,"prepassHeight" to h,"prepassFieldBytes" to 151,
+            "linearBytes" to 1,"negativeBytes" to Long.MAX_VALUE,"cacheReserveBytes" to (amount+1),
+            "cacheMode" to "unknown","cacheMode" to "brightness","opticsBytes" to 153,
+            "estimatedPeakBytes" to -1,"expandedHeight" to 863)) {
+            val invalid=staged()
+            invalid.getJSONObject("refinedPlan").put(key,value)
+            assertFalse(key,accepts(invalid))
         }
     }
 }

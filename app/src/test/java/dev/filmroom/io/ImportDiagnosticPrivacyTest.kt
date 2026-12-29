@@ -8,6 +8,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ImportDiagnosticPrivacyTest {
+    @Test fun rawTimesRoundTripAsBoundedDurationsOnly() {
+        val value=ImportDiagnosticInfo(rawDecodeMs=4800,rawNativeMs=4300,rawPreviewMs=85)
+        assertEquals(value,SafeInfo.parse(SafeInfo(importDiagnostic=value).fields()).importDiagnostic)
+        assertTrue(SafeInfo.parse(mapOf("importRawDecodeMs" to "secret.dng","importRawNativeMs" to "-1",
+            "importRawPreviewMs" to "86400001")).fields().isEmpty())
+        assertTrue(ImportDiagnosticInfo(rawDecodeMs=Long.MAX_VALUE,rawNativeMs=-1).fields().isEmpty())
+    }
     @Test fun causeCategoriesAreBoundedAndDoNotExposeMessages() {
         assertEquals(ImportFailure.PERMISSION_DENIED, classifyImportCause(SecurityException("content://secret/private.ARW")))
         assertEquals(ImportFailure.FILE_NOT_FOUND, classifyImportCause(FileNotFoundException("secret")))

@@ -3,6 +3,9 @@ package dev.filmroom.roi
 import android.app.Application
 import android.graphics.Bitmap
 import android.os.Looper
+import dev.filmroom.engine.EngineException
+import dev.filmroom.engine.EngineFailure
+import dev.filmroom.engine.ZoomPlanProbe
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
@@ -24,21 +27,24 @@ class ZoomFrameControllerHostTest {
         var gate:CompletableDeferred<Unit>?=null
         var failEdge:Int?=null
         var cancelled=0
+        var trims=0
         @Volatile var closed=false
         override suspend fun render(photo:PhotoSource,parameters:EditorState,baseBitmap:Bitmap,edge:Int):Bitmap {
             calls+=edge
             gate?.let{withContext(NonCancellable){it.await()}}
             if(edge==failEdge)error("budget")
-            return Bitmap.createBitmap(edge,edge*3/4,Bitmap.Config.ARGB_8888).also{results+=it}
+            val size=dev.filmroom.io.PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
+            return Bitmap.createBitmap(size.width,size.height,Bitmap.Config.ARGB_8888).also{results+=it}
         }
         override fun cancel(){cancelled++}
+        override fun trimCaches(){trims++}
         override fun close(){closed=true}
     }
-    private class Fixture(timeout:Long=8_000) {
+    private class Fixture(timeout:Long=8_000,width:Int=4000,height:Int=3000) {
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
         val provider=Provider()
-        val base=Bitmap.createBitmap(64,48,Bitmap.Config.ARGB_8888)
-        val photo=PhotoSource(File("zoom"),"zoom","image/jpeg",4000,3000,0)
+        val base=Bitmap.createBitmap(64,(64*height+width/2)/width,Bitmap.Config.ARGB_8888)
+        val photo=PhotoSource(File("zoom"),"zoom","image/jpeg",width,height,0)
         val params=EditorState(filmBorder=true,filmBorderStage=1,useGpu=true)
         var leases=0
         var pressure:(()->Unit)?=null
@@ -50,7 +56,7 @@ class ZoomFrameControllerHostTest {
     private fun pump(ms:Long=300){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))}
     private fun await(test:()->Boolean){repeat(500){pump(10);if(test())return;Thread.sleep(1)};error("Timed out")}
     @Test fun plainPhotoRefinesBeforeAnyExportAndPresentationChangesRetireFrame(){
-        val f=Fixture()
+        val f=Fixture(width=4096,height=2048)
         val plain=EditorState(useGpu=true,filmBorder=false)
         try {
             f.controller.bind(f.photo,plain,f.base,true)
@@ -166,6 +172,134 @@ class ZoomFrameControllerHostTest {
             pump(1000);assertEquals(listOf(2048),f.provider.calls);assertSame(ready,f.controller.bitmap);assertEquals(1,f.leases)
         }finally{f.close()}
         assertEquals(0,f.leases)
+    }
+    @Test fun maximumTierRejectsOnlyKnownImpossibleGridsAndUsesActualInputType(){
+        val rgba=PhotoSource(File("r"),"r","image/jpeg",6000,4000,0)
+        val linear=PhotoSource(File("l"),"l","image/heic",6000,4000,0,linearFile=File("spool"))
+        val plain=EditorState(useGpu=true)
+        assertEquals(3072,ZoomFramePolicy.target(3.0,rgba,plain,1536))
+        assertEquals(2048,ZoomFramePolicy.target(3.0,linear,plain,1536))
+        assertEquals(3072,ZoomFramePolicy.target(3.0,linear,plain.copy(filmBorder=true,filmBorderStage=1),1536))
+        val policy=dev.filmroom.engine.NativeMemoryPolicy
+        assertEquals(8L*3072*2048,policy.zoomExternalFloorBytes(3072,2048,false))
+        assertEquals(16L*3072*2048,policy.zoomExternalFloorBytes(3072,2048,true))
+        // 96 MiB + 68 B/pixel is exactly 504 MiB, still missing at least one tile.
+        assertFalse(policy.zoomFrameFloorFits(3072,2048,504,false))
+        assertTrue(policy.zoomFrameFloorFits(3072,2048,505,false))
+        assertFalse(policy.zoomFrameFloorFits(3072,2048,512,true))
+        assertTrue(policy.zoomFrameFloorFits(3072,1728,512,true))
+        assertTrue(policy.zoomFrameFloorFits(1728,3072,512,true))
+        assertFalse(policy.zoomFrameFloorFits(3072,2304,512,false))
+        assertEquals(2048,ZoomFramePolicy.target(3.0,PhotoSource(File("s"),"s","image/jpeg",1744,1308,0),plain,1536))
+        assertNull(ZoomFramePolicy.target(3.0,PhotoSource(File("s"),"s","image/jpeg",1744,1308,0),plain,1744))
+    }
+    @Test fun impossibleOrSourceLimitedMaximumDoesNotStartOrAdvertiseAFailedTier(){
+        for(f in listOf(Fixture(),Fixture(width=1800,height=1350)))try {
+            f.controller.bind(f.photo,EditorState(useGpu=true),f.base,true)
+            f.controller.viewport(3.0);await{f.controller.bitmap!=null}
+            repeat(10){f.controller.viewport(3.0);pump(300)}
+            assertEquals(listOf(2048),f.provider.calls)
+            assertEquals(minOf(2048,f.photo.originalWidth),f.controller.bitmap!!.width)
+            assertFalse(f.controller.loading);assertFalse(f.controller.failed)
+        }finally{f.close()}
+    }
+    @Test fun cleanZoomPlanCancellationPreservesTheLowerTierOnlyBeforeHandoff(){
+        val waiting=ZoomPlanProbe()
+        val before=Job().apply{cancel()}
+        val early=assertThrows(CancellationException::class.java){waiting.requireFit(before){error("unexpected probe")}}
+        assertTrue(waiting.canKeepHandle(before,early))
+        for(result in listOf(true,false)){
+            val probe=ZoomPlanProbe()
+            val running=Job()
+            val stopped=assertThrows(CancellationException::class.java){
+                probe.requireFit(running){running.cancel();result}
+            }
+            assertTrue(probe.canKeepHandle(running,stopped))
+            stopped.addSuppressed(IllegalStateException("cleanup"))
+            assertFalse(probe.canKeepHandle(running,stopped))
+        }
+        val handedOff=ZoomPlanProbe()
+        val job=Job()
+        handedOff.requireFit(job){true}
+        job.cancel()
+        assertFalse(handedOff.canKeepHandle(job,CancellationException()))
+    }
+    @Test fun rejectedZoomPlanKeepsTheLowerTierButUnknownNativeErrorsDoNot(){
+        val denied=ZoomPlanProbe()
+        val job=Job()
+        val budget=assertThrows(EngineException::class.java){denied.requireFit(job){false}}
+        assertEquals(EngineFailure.BUDGET,budget.failure)
+        assertTrue(denied.canKeepHandle(job,budget))
+        val failed=ZoomPlanProbe()
+        val error=assertThrows(CancellationException::class.java){
+            failed.requireFit(job){job.cancel();throw CancellationException("no native acknowledgement")}
+        }
+        assertFalse(failed.canKeepHandle(job,error))
+    }
+    @Test fun zoomOutHidesButKeepsOneChargedFrameUntilExpiryAndRebindDoesNotExtendIt(){
+        val f=Fixture()
+        try {
+            f.bind();f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            val frame=f.controller.bitmap!!
+            f.controller.viewport(1.0)
+            assertNull(f.controller.bitmap);assertFalse(f.controller.ownsDetail);assertEquals(1,f.leases)
+            pump(1200);f.controller.viewport(1.5);pump(3500)
+            assertSame(frame,f.controller.bitmap);assertEquals(listOf(2048),f.provider.calls)
+            assertEquals(0,f.provider.trims)
+            f.controller.viewport(1.0)
+            repeat(4){pump(800);f.bind()}
+            assertTrue(frame.isRecycled);assertEquals(0,f.leases);assertEquals(1,f.provider.trims)
+            f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            assertEquals(listOf(2048,2048),f.provider.calls)
+        }finally{f.close()}
+    }
+    @Test fun replacementBaseReusesValidSamplingButSourceAndPressureRetireHiddenFrames(){
+        val f=Fixture()
+        val replacement=Bitmap.createBitmap(128,96,Bitmap.Config.ARGB_8888)
+        try {
+            f.bind();f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            val frame=f.controller.bitmap!!
+            f.controller.bind(f.photo,f.params,replacement,true);pump(500)
+            assertSame(frame,f.controller.bitmap);assertEquals(listOf(2048),f.provider.calls)
+            f.controller.viewport(1.0)
+            val next=PhotoSource(File("zoom"),"zoom","image/jpeg",4000,3000,0)
+            f.controller.bind(next,f.params,replacement,true)
+            assertTrue(frame.isRecycled);assertEquals(1,f.provider.trims)
+            f.controller.viewport(1.5);await{f.controller.bitmap!=null};pump(3200)
+            val latest=f.controller.bitmap!!
+            f.controller.viewport(1.0);f.pressure!!.invoke();pump()
+            assertTrue(latest.isRecycled);assertEquals(0,f.leases);assertEquals(2,f.provider.trims)
+        }finally{f.close();replacement.recycle()}
+    }
+    @Test fun hiddenFrameCannotReviveAfterSourceRevisionChangesWithoutRebind(){
+        val f=Fixture()
+        val file=File.createTempFile("zoom-revision",".jpg")
+        try {
+            val source=PhotoSource(file,"zoom","image/jpeg",4000,3000,0)
+            f.controller.bind(source,f.params,f.base,true);f.controller.viewport(1.5)
+            await{f.controller.bitmap!=null}
+            val stale=f.controller.bitmap!!
+            f.controller.viewport(1.0)
+            file.writeBytes(byteArrayOf(1))
+            f.controller.viewport(1.5)
+            assertNull(f.controller.bitmap);assertTrue(stale.isRecycled)
+            await{f.controller.bitmap!=null}
+            assertEquals(listOf(2048,2048),f.provider.calls)
+        }finally{f.close();file.delete()}
+    }
+    @Test fun reducingZoomCancelsOnlyUnneededMaximumAndDiscardsLatePixels(){
+        val f=Fixture();val gate=CompletableDeferred<Unit>()
+        try {
+            f.bind();f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            val first=f.controller.bitmap!!
+            f.provider.gate=gate;f.controller.viewport(3.0);await{f.controller.loading}
+            f.controller.viewport(1.5,true)
+            assertEquals(1,f.provider.cancelled);assertSame(first,f.controller.bitmap)
+            assertFalse(f.controller.loading);assertFalse(f.controller.failed)
+            gate.complete(Unit);f.controller.viewport(1.5)
+            await{f.provider.results.size==2 && f.provider.results.last().isRecycled}
+            assertSame(first,f.controller.bitmap);assertEquals(listOf(2048,3072),f.provider.calls)
+        }finally{gate.complete(Unit);f.close()}
     }
     @Test fun pickerKeepsReadyFrameAndCancelsOnlyOutstandingTier(){
         val f=Fixture()

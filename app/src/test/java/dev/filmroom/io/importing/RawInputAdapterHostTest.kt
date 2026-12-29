@@ -32,6 +32,18 @@ class RawInputAdapterHostTest {
         override suspend fun probe(file:File):JSONObject { probes++;return result() }
         override suspend fun decode(file:File,target:File):JSONObject { decodes++;write(target);return result() }
     }
+    @Test fun rawTimingsAreScopedToTheImportAndDoNotCoerceNativeStrings()=runBlocking {
+        for(native in listOf(2,"2")){
+            val observation=dev.filmroom.diagnostics.ImportObservation()
+            val decoder=Decoder{metadata().put("elapsedMs",native)}
+            val loaded=RawInputAdapter(decoder).load(request(temp.newFolder()).copy(job=coroutineContext+observation),header)
+            try {
+                assertTrue(checkNotNull(observation.rawDecodeMs)>=0)
+                assertTrue(checkNotNull(observation.rawPreviewMs)>=0)
+                if(native is Int)assertEquals(2L,observation.rawNativeMs)else assertNull(observation.rawNativeMs)
+            } finally {loaded.preview.recycle()}
+        }
+    }
     @Test fun cachedPrivateSpoolProbesWithoutDecodeAndPreservesCaptureMetadata()=runBlocking {
         val dir=temp.newFolder();val cached=File(dir,"cached.rgb").apply{writeBytes(ByteArray(768))}
         val decoder=Decoder{metadata()}

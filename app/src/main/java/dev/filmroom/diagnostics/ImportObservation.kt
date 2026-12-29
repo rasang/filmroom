@@ -14,6 +14,9 @@ internal class ImportObservation : ThreadContextElement<ImportObservation?>, Abs
     override fun updateThreadContext(context:CoroutineContext):ImportObservation?=local.get().also{local.set(this)}
     override fun restoreThreadContext(context:CoroutineContext,oldState:ImportObservation?){if(oldState==null)local.remove()else local.set(oldState)}
     var rawFormat:dev.filmroom.codec.RawFormat?=null
+    var rawDecodeMs:Long?=null
+    var rawNativeMs:Long?=null
+    var rawPreviewMs:Long?=null
     var width:Int?=null
     var height:Int?=null
     var memoryStage=ImportMemoryStage.UNKNOWN
