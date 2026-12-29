@@ -10,4 +10,8 @@ NEXT_DRAW is observed immediately after drawing the matching base bitmap in Phot
 
 Stage marks stay in a small synchronized EnumMap. Only one terminal snapshot is submitted per accumulator, via the existing bounded 16-record nonblocking queue and background diagnostic writer. Timing has a separate eight-record/second quota so ordinary adoption records do not consume its quota; suppression/drop counts remain reported. No disk write or GPU query is added to onDraw or per-stage marks. Existing native trace events are unchanged.
 
-Validation authored: PreviewTimingHostTest covers offsets/idempotence, adoption vs display, cancellation after adoption, typed roundtrip, unknown enums and invalid numeric ranges. Not executed in this worktree: builds/tests intentionally deferred due shared disk/resource constraints. Integrator should run these plus diagnostic JSON/store tests and compile. Device checks: rapid slider edits, cancel before debounce, slow in-flight render, QUICK then REFINED, bitmap replacement/compare, background before draw, cached border edits, RAW cold/warm source. Verify terminal records correlate and contain no free text.
+## Scheduling checks
+
+A newly loaded source can start QUICK on the next scheduler turn. The time spent rendering that QUICK counts toward the 50 ms settling interval. The first eligible black mist strength sample has a 16 ms window measured from the parameter callback. A superseding MOVE keeps the original 64 ms deadline. Release can wake either wait. A committed film selection retains its 24 ms window.
+
+Use `PreviewSchedulingHostTest` for delayed dispatch, superseding edits, interrupted drags and first render. Use `PreviewTimingHostTest` for offsets, adoption, draw callbacks, cancellation and diagnostic round trips. For device comparisons, group by source, film, print, resolution and cache mode. Report `previewReleaseToDrawMs` separately from render duration. Count only matched draws for that measure.

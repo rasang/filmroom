@@ -14,6 +14,7 @@ class LinearSpoolTest {
         val random=kotlin.random.Random(471)
         try {
             val cases=listOf(Triple(1,1,1),Triple(1,13,11),Triple(13,1,7),Triple(8,6,8),
+                Triple(513,661,256),Triple(793,533,512),Triple(889,831,768),
                 Triple(11,13,7),Triple(33,20,11),Triple(19,17,1),Triple(30000,1,511),Triple(1,30000,512))+
                 List(32){Triple(random.nextInt(1,60),random.nextInt(1,60),random.nextInt(1,65))}
             for((width,height,edge) in cases) {

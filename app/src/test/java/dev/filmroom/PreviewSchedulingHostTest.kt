@@ -38,6 +38,30 @@ class PreviewSchedulingHostTest {
     private fun seed(s:MutableStateFlow<EditorUiState>){
         s.value=EditorUiState(photo=PhotoSource(File("unused"),"test","image/jpeg",6000,4000,0),original=Bitmap.createBitmap(768,512,Bitmap.Config.ARGB_8888))
     }
+    @Test fun newlyLoadedPhotoStartsImmediatelyAndCountsQuickTimeTowardSettling()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(cost in listOf(8L,300L)){
+                val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val calls=mutableListOf<Pair<Long,Boolean>>()
+                val start=testScheduler.currentTime
+                vm.renderPreview={_,_,_,detail->
+                    calls+=(testScheduler.currentTime-start) to detail
+                    if(!detail){
+                        delay(cost)
+                        org.robolectric.shadows.ShadowSystemClock.advanceBy(cost,java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                    Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                }
+                vm.renderLoadedPhoto();runCurrent()
+                assertEquals(listOf(0L to false),calls)
+                advanceUntilIdle()
+                assertEquals(listOf(0L to false,maxOf(cost,EditorViewModel.REFINEMENT_SETTLE_MS) to true),calls)
+                assertTrue(s.value.canExport)
+                vm.cancel()
+            }
+        } finally {Dispatchers.resetMain()}
+    }
     @Test fun filmSwitchStartsEarlyAndCountsQuickTimeTowardSettling()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
@@ -127,12 +151,61 @@ class PreviewSchedulingHostTest {
             val drag=vm.beginParameterDrag()
             val latest=first.copy(diffusionStrength=1.18f)
             vm.moveParameterDrag(drag,latest)
-            advanceTimeBy(23);runCurrent();assertTrue(calls.isEmpty())
+            advanceTimeBy(15);runCurrent();assertTrue(calls.isEmpty())
             advanceTimeBy(1);runCurrent();assertEquals(listOf(1.18f to false),calls)
             advanceTimeBy(22);vm.finishParameterDrag(drag,touchUp=true)
             advanceTimeBy(68);runCurrent()
             assertEquals(listOf(1.18f to false,1.18f to true),calls)
             assertEquals(latest,s.value.renderedParameters);assertTrue(s.value.canExport)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun overdueFirstMistSampleRunsImmediatelyAndReleaseRefinesItOnlyOnce()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Float,Boolean>>()
+            vm.renderPreview={_,p,_,detail->
+                calls+=p.diffusionStrength to detail
+                if(!detail)delay(70)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val first=EditorState(diffusionFilter="black_pro_mist")
+            vm.parameters(first);advanceUntilIdle();calls.clear()
+            val drag=vm.beginParameterDrag()
+            val latest=first.copy(diffusionStrength=1.2f)
+            vm.moveParameterDrag(drag,latest)
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(22,java.util.concurrent.TimeUnit.MILLISECONDS)
+            runCurrent() // dispatch after the 16ms window, with no further virtual time
+            assertEquals(listOf(1.2f to false),calls)
+            vm.finishParameterDrag(drag,touchUp=true)
+            advanceTimeBy(70);runCurrent()
+            assertEquals(listOf(1.2f to false,1.2f to true),calls)
+            assertEquals(latest,s.value.renderedParameters);assertTrue(s.value.canExport)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun delayedMainDoesNotChargeAnotherFullMistWindowOrReviveAnOldSource()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Float,Boolean>>()
+            vm.renderPreview={_,p,_,detail->
+                calls+=p.diffusionStrength to detail
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val first=EditorState(diffusionFilter="black_pro_mist")
+            vm.parameters(first);advanceUntilIdle();calls.clear()
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,first.copy(diffusionStrength=.8f))
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(12,java.util.concurrent.TimeUnit.MILLISECONDS)
+            advanceTimeBy(3);runCurrent();assertTrue(calls.isEmpty())
+            advanceTimeBy(1);runCurrent();assertEquals(listOf(.8f to false),calls)
+            vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.2f))
+            seed(s)
+            vm.renderLoadedPhoto();advanceUntilIdle()
+            assertEquals(listOf(.8f to false,.5f to false,.5f to true),calls)
+            assertEquals(EditorState(),s.value.renderedParameters)
             vm.cancel()
         } finally {Dispatchers.resetMain()}
     }
@@ -155,7 +228,7 @@ class PreviewSchedulingHostTest {
             vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.2f))
             vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.6f))
             vm.finishParameterDrag(drag,touchUp=true)
-            advanceTimeBy(81);runCurrent()
+            advanceTimeBy(73);runCurrent()
             assertEquals(listOf(.8f to false),calls)
             assertEquals(first,s.value.renderedParameters);assertFalse(s.value.canExport)
             advanceTimeBy(1);runCurrent()
@@ -168,7 +241,7 @@ class PreviewSchedulingHostTest {
     @Test fun movingOrInterruptedMistKeepsNormalDeadlineAndOnlyLatestQuick()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
-            for(scenario in listOf("moving","interrupted","released","replaced","busyMain")){
+            for(scenario in listOf("moving","interrupted","released","replaced","busyMain","delayedMove")){
                 val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
                 val calls=mutableListOf<Pair<Float,Boolean>>()
                 vm.renderPreview={_,p,_,detail->
@@ -178,12 +251,18 @@ class PreviewSchedulingHostTest {
                 val first=EditorState(diffusionFilter="black_pro_mist")
                 vm.parameters(first);advanceUntilIdle();calls.clear()
                 val drag=vm.beginParameterDrag()
-                vm.moveParameterDrag(drag,first.copy(diffusionStrength=.8f));advanceTimeBy(16)
+                vm.moveParameterDrag(drag,first.copy(diffusionStrength=.8f))
+                // A superseding MOVE at t=15ms must still use the original
+                // 64ms deadline, even if Main did not start work until t=12.
+                val dispatchDelay=if(scenario=="delayedMove")12L else 0L
+                org.robolectric.shadows.ShadowSystemClock.advanceBy(dispatchDelay,java.util.concurrent.TimeUnit.MILLISECONDS)
+                advanceTimeBy(15L-dispatchDelay)
                 when(scenario){
                     "interrupted"->vm.finishParameterDrag(drag,touchUp=false)
                     "replaced"->vm.moveParameterDrag(vm.beginParameterDrag(),first.copy(diffusionStrength=1.2f))
                     else->vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.2f))
                 }
+                advanceTimeBy(1)
                 if(scenario=="busyMain"){
                     org.robolectric.shadows.ShadowSystemClock.advanceBy(80,java.util.concurrent.TimeUnit.MILLISECONDS)
                     advanceTimeBy(8);runCurrent()

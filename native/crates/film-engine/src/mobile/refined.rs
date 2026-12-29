@@ -131,6 +131,70 @@ pub(crate) fn zoom_frame_fits(engine:&Engine,generation:u64,width:i32,height:i32
 pub fn render(_engine:&Engine,_generation:u64,_input:&[f32],_width:u32,_height:u32,_params:&MobileParams,_external:u64)->Result<RenderOutput> {Err(error("GPU_UNAVAILABLE"))}
 #[cfg(feature="adreno-gpu")]
 pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,params:&MobileParams,external:u64)->Result<RenderOutput> {
+    // The public linear API always returns independent, owned pixels.
+    let (output, pending)=render_frame(engine,generation,input,width,height,params,external,false)?;
+    debug_assert!(pending.is_none());
+    Ok(output)
+}
+
+/// Bitmap callers consume the pixels synchronously. The returned output is
+/// for diagnostics only: its vector may already belong to the passive lease.
+#[cfg(any(target_os="android", all(test, feature="adreno-gpu")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_for_bitmap(
+    engine:&Engine, generation:u64, input:std::borrow::Cow<'_,[f32]>, width:u32, height:u32,
+    params:&MobileParams, external:u64, write:impl FnOnce(&[f32])->Result<()>,
+) -> Result<RenderOutput> {
+    #[cfg(not(feature="adreno-gpu"))]
+    {
+        let _=(engine,generation,input,width,height,params,external,write);
+        Err(error("GPU_UNAVAILABLE"))
+    }
+    #[cfg(feature="adreno-gpu")]
+    {
+        let (mut output,pending)=render_frame(engine,generation,&input,width,height,params,external,true)?;
+        // End the sealed direct-buffer borrow before locking the destination.
+        // JNI also checks the address range before writing any pixels.
+        drop(input);
+        if let Some((bytes,elapsed))=commit_bitmap(engine,generation,params,&mut output.pixels,pending,write)? {
+            output.preview_cache.retained_bytes=bytes;
+            if let Some(plan)=&mut output.refined_plan { plan.publish_us=elapsed.as_micros() as u64; }
+            // Bitmap encoding and lock time belong only to the JNI counters.
+            output.elapsed_ms+=elapsed.as_secs_f64()*1000.;
+            output.preview_cache.science_ms+=elapsed.as_secs_f64()*1000.;
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(feature="adreno-gpu")]
+type Pending = Option<(cache::Ticket,cache::Surfaces)>;
+
+#[cfg(all(feature="adreno-gpu", any(target_os="android",test)))]
+fn commit_bitmap(
+    engine:&Engine, generation:u64, params:&MobileParams, pixels:&mut Vec<f32>,
+    pending:Pending, write:impl FnOnce(&[f32])->Result<()>,
+) -> Result<Option<(u64,std::time::Duration)>> {
+    check_cancellation(engine,generation)?;
+    write(pixels)?;
+    check_cancellation(engine,generation)?;
+    let Some((ticket,mut surfaces))=pending else { return Ok(None) };
+    // Only the checked, unmodified linear surface can change hands.
+    // A failed write/unlock, cancellation or panic drops the candidate.
+    // publish also rechecks the epoch after a possible trim/regrant.
+    let start=Instant::now();
+    if pixels.capacity()==pixels.len() {
+        surfaces.linear=Some(std::mem::take(pixels));
+    }
+    let bytes=ticket.publish(engine,generation,params,surfaces);
+    check_cancellation(engine,generation)?;
+    Ok(Some((bytes,start.elapsed())))
+}
+
+#[cfg(feature="adreno-gpu")]
+#[allow(clippy::too_many_arguments)]
+fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,params:&MobileParams,
+    external:u64,bitmap:bool)->Result<(RenderOutput,Pending)> {
     use spektrafilm_core::pipeline::DiffusionScatteredFields;
     preflight(width as i32,height as i32,params,external)?;
     let source=spektrafilm_gpu::PreviewSource::new(input,width,height).ok_or_else(||error("INVALID_PIXELS"))?;
@@ -175,6 +239,9 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     let timings=gpu.thread_preview_ms();
     let transfer=gpu.thread_transfer_ms();
     let exposure=2f64.powf(params.brightness_ev);
+    // Match the exact identity branch of finish_linear. No exposure,
+    // gamut conversion, clamping or rounding may enter the cache.
+    let direct=bitmap && ticket.linear_bytes!=0 && exposure==1. && params.output_color_space=="sRGB";
     let mut prepass_us=0;
     let (mut allocate_us,mut finish_us,mut tiles_us)=(0,0,0);
     let mut tile_transfer=[0u64;3];
@@ -182,6 +249,9 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     check_cancellation(engine,generation)?;
     let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         let mut surfaces=std::mem::take(&mut ticket.prior);
+        if direct {
+            if let Some(linear)=surfaces.linear.take() { return Ok((linear,surfaces)); }
+        }
         let allocate=Instant::now();
         let mut pixels=ticket.workspace.take().unwrap_or_default();
         let stride=width as usize*3;
@@ -226,6 +296,12 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         // No cache scope in the diffusion prepass. A replay must be confirmed
         // before the first tile so missing camera data cannot reach cold RGB.
         let tile_start=Instant::now();
+        // The immutable camera scatter is shared by all main tiles. Keep
+        // checking each footprint, without rescanning an entire field per tile.
+        let source=match fields.camera.as_ref().filter(|f|f.disk.is_none()) {
+            Some(f)=>source.with_camera_field(&f.field).ok_or_else(||error("GPU_EXECUTION_FAILED"))?,
+            None=>source,
+        };
         let before_transfer=gpu.thread_transfer_ms();
         let before_wait=gpu.thread_batch_ms()[0];
         let scope=gpu.preview_tile_scope(layout.count,ticket.negative_bytes,previous);
@@ -256,6 +332,10 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
             surfaces.optics=ticket.optics_key.and_then(|key|optics::Optics::capture(key,fields))
                 .filter(|o|o.bytes()<=ticket.optics_bytes);
         } else {drop(fields);}
+        if direct {
+            finish_us=finish.elapsed().as_micros() as u64;
+            return Ok((pixels,surfaces));
+        }
         // Only allocate the second full frame after retiring all tile scratch.
         // Retain the tiled output as-is. A failed optional reserve must not
         // fail the render or allow a partially filled cache entry.
@@ -280,13 +360,9 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     let (pixels, candidate)=attempt.map_err(|_|error("GPU_EXECUTION_FAILED"))??;
     let batches=gpu.thread_submits().saturating_sub(submits);
     if (batches==0) != (mode=="brightness") {return Err(error("GPU_EXECUTION_FAILED"));}
-    let publishing=Instant::now();
-    let retained_bytes = ticket.publish(engine,generation,params,candidate);
-    let publish_us=publishing.elapsed().as_micros() as u64;
-    check_cancellation(engine,generation)?;
     let after = gpu.thread_preview_ms();
     let us = |i: usize| ((after[i] - timings[i])*1000.).round() as u64;
-    let plan_metrics=PlanMetrics {
+    let mut plan_metrics=PlanMetrics {
         abi:3, estimated_peak_bytes:estimated_peak, external_bytes:external,
         full_frame_reserve_bytes:width as u64*height as u64*FULL_FRAME_BYTES_PER_PIXEL,
         prepass_width:prepass.width,prepass_height:prepass.rows,prepass_field_bytes:stages.prepass_fields,
@@ -295,21 +371,30 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         expanded_width:plan.expanded_width,expanded_height:plan.expanded_rows,
         cache_mode:mode,cache_reserve_bytes:ticket.reserve,key_us,
         plan_us,allocate_us,tiles_us,tile_setup_us:tile_transfer[0],tile_upload_us:tile_transfer[1],
-        tile_readback_us:tile_transfer[2],tile_wait_us,finish_us,publish_us,
+        tile_readback_us:tile_transfer[2],tile_wait_us,finish_us,publish_us:0,
         front_us:us(0),halation_us:us(1),film_density_us:us(2),dir_us:us(3),grain_us:us(4),
         print_us:us(5),scan_us:us(6),output_us:us(7),
         readback_us:((gpu.thread_transfer_ms()[2]-transfer[2])*1000.).round() as u64,
+    };
+    let (retained_bytes,pending)=if direct {
+        (0,Some((ticket,candidate)))
+    } else {
+        let publishing=Instant::now();
+        let bytes=ticket.publish(engine,generation,params,candidate);
+        plan_metrics.publish_us=publishing.elapsed().as_micros() as u64;
+        check_cancellation(engine,generation)?;
+        (bytes,None)
     };
     let mut diagnostics=resident_diagnostics(gpu,batches,"tiled-chain");
     if mode=="brightness" {
         diagnostics.accelerated_stage="refined-linear-cache";
         diagnostics.reason="refined_linear_cache".into();
     }
-    Ok(RenderOutput{refined_plan:Some(plan_metrics),prepared_spectral,
+    Ok((RenderOutput{refined_plan:Some(plan_metrics),prepared_spectral,
         preview_cache:PreviewStageMetrics{hit:mode=="brightness",retained_bytes,prepare_ms,
             science_ms:science.elapsed().as_secs_f64()*1000.,..PreviewStageMetrics::default()},
         metered_ev:params.preview_metering.as_ref().map(|m|m.ev),gpu:diagnostics,pixels,
-        elapsed_ms:start.elapsed().as_secs_f64()*1000.,warnings:preview_warnings()})
+        elapsed_ms:start.elapsed().as_secs_f64()*1000.,warnings:preview_warnings()},pending))
 }
 #[cfg(test)] mod tests {
     use super::*;

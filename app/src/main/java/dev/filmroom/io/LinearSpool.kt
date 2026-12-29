@@ -26,20 +26,22 @@ object LinearSpool {
     /** The independent refinement source leaves the ordinary 768 preview cache untouched. */
     internal fun refinedPreview(file:File,width:Int,height:Int,job:CoroutineContext,maxEdge:Int=dev.filmroom.engine.NativeMemoryPolicy.REFINED_PREVIEW_EDGE):LinearPreview {
         require(maxEdge in 1..dev.filmroom.engine.NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE)
-        return boundedLinearPreview(file,width,height,maxEdge,job,refined=true)
+        return boundedLinearPreview(file,width,height,maxEdge,job)
     }
     private fun validateSource(file:File,width:Int,height:Int,job:CoroutineContext) {
         job.ensureActive()
         // Reject a stale or truncated spool before allocating a full zoom frame.
         require(file.length()==LinearRgb.byteCount(width,height))
     }
-    private fun boundedLinearPreview(file:File,width:Int,height:Int,maxEdge:Int,job:CoroutineContext,refined:Boolean=false):LinearPreview {
+    private fun boundedLinearPreview(file:File,width:Int,height:Int,maxEdge:Int,job:CoroutineContext):LinearPreview {
         validateSource(file,width,height,job)
         val size=PhotoLimits.fit(width,height,maxEdge)
         val data=ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(size.width,size.height),12)).order(ByteOrder.nativeOrder())
         // Only an unavailable native entry can select the old reader. Never
         // publish, retry or cache a partial, invalid or cancelled native frame.
-        val native=if(refined && size.width*size.height>=512*1024 && NativeFilmBridge.loadError==null) {
+        // The same two-row reader can fill ordinary 256 metering and 512
+        // preview grids directly. Keep tiny grids (including picker) on JVM.
+        val native=if(maxEdge>=256 && size.width*size.height>=32*1024 && NativeFilmBridge.loadError==null) {
             try {
                 NativeFilmBridge.nativeRefinedSource(file.absolutePath,width,height,size.width,size.height,data){job.isActive}
             } catch(_:UnsatisfiedLinkError) { null }

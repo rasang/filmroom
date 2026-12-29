@@ -12,8 +12,7 @@ use std::{collections::HashMap, path::{Path,PathBuf}, sync::{Arc, Mutex, OnceLoc
 // streamed path instead, so they are not limited by this.
 pub mod refined;
 mod preview_color;
-mod preview_bands;
-pub(crate) use preview_bands::Bands;
+pub(crate) use spektrafilm_gpu::PreviewBands as Bands;
 pub(crate) use preview_color::PreviewEncoder;
 mod pre_imaging;
 pub use pre_imaging::PreImaging;

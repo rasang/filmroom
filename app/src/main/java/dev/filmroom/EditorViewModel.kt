@@ -65,7 +65,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         const val ENGINE_EDGE=dev.filmroom.engine.NativeMemoryPolicy.DETAIL_PREVIEW_EDGE
         internal const val SCIENCE_DEBOUNCE_MS=64L
         internal const val REFINEMENT_SETTLE_MS=50L
-        private const val FIRST_EDIT_MS=24L
+        private const val STOCK_LEAD_MS=24L
+        private const val MIST_LEAD_MS=16L
     }
     // Enabled only in this isolated integration candidate; not merged or published.
     internal var localDetailEnabled=true
@@ -220,7 +221,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,borderDrafts=drafts,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
                 // A changed RAW development policy may have produced a new owned spool.
                 saveSession()
-                scheduleRender()
+                renderLoadedPhoto()
             } catch(c: CancellationException) { throw c }
             catch(e: Exception) {
                 val retryable=RawRestoreSession.retainAfterFailure(preferences,e)
@@ -291,7 +292,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 }
                 filmGuide.startOnce()
                 mutable.value=mutable.value.copy(busyUi=null,busy=null)
-                scheduleRender()
+                renderLoadedPhoto()
             } catch(c: CancellationException) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(if(adopted)dev.filmroom.R.string.text_2416623f6d39 else dev.filmroom.R.string.text_d630bd89f6dd),message=if(adopted)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2416623f6d39)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d630bd89f6dd));throw c }
             catch(e: OutOfMemoryError) {
                 val reason=dev.filmroom.i18n.UiMessage.of(R.string.text_3052d04d78c2)
@@ -523,8 +524,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             .putString("inactive135",s.borderDrafts.inactive135?.name)
             .putString("inactive120",s.borderDrafts.inactive120?.name).apply()
     }
-    /** In pre-imaging mode geometry, artwork and imprints are scientific input, not overlays. */
-    private fun previewScience(parameters:EditorState)="${parameters.json(includePresentation=parameters.filmBorder && parameters.filmBorderStage==1)}|profileCorrections=${parameters.profileCorrections}"
+    // The main-thread scheduler checks the same immutable snapshot at edit,
+    // dispatch and adoption. Serialize only once, including pre-imaging artwork.
+    private var lastScience:Pair<EditorState,String>?=null
+    private fun previewScience(parameters:EditorState):String {
+        lastScience?.let { if(it.first===parameters)return it.second }
+        val key="${parameters.json(includePresentation=parameters.preImagingBorder)}|profileCorrections=${parameters.profileCorrections}"
+        lastScience=parameters to key
+        return key
+    }
     private fun clearProcessedCache(){
         // Published bitmaps are never recycled or pooled here: PhotoView / a pending StateFlow
         // delivery can still own them. Dropping our bounded cache reference lets Android reclaim
@@ -612,7 +620,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         try { return withTimeoutOrNull(ms){wake.await()}==null }
         finally { if(previewDelay===wake)previewDelay=null }
     }
-    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false) {
+    // Import and restore have already selected a new source. There is no
+    // stream of slider values to debounce while the first bitmap is missing.
+    internal fun renderLoadedPhoto()=scheduleRender(initialSource=true)
+    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false,initialSource:Boolean=false) {
         idlePrewarmer.stop()
         if(previewSchedulerClosed || !mutable.value.startupReady)return
         val s=mutable.value;var source=s.original ?: return
@@ -664,7 +675,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(diagnosticSourceToken==0L || diagnosticPhoto?.get()!==activePhoto){diagnosticPhoto=activePhoto?.let{java.lang.ref.WeakReference(it)};diagnosticSourceToken=PreviewDiagnosticContext.nextSourceToken()}
         val diagnosticToken=diagnosticSourceToken
         val diagnosticFingerprint=PreviewDiagnosticContext.fingerprint(params)
-        renderingScience=previewScience(params);renderingPhoto=activePhoto
+        renderingScience=scienceKey;renderingPhoto=activePhoto
         activePresentationRequest=if(cachedPresentation)request else null
         pendingPresentationSettled=false
         // A new operation attempt is a new message event, even if it fails with the same text.
@@ -675,21 +686,28 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // never classify this replacement QUICK as optional refinement.
         activeRefinementRequest=null
         activeRedevelopRequest=null
+        val startImmediately=initialSource && !needsRawRedevelop && !cachedPresentation && s.rendered==null
         renderJob=viewModelScope.launch {
             try {
                 val debounceMs=if(cachedPresentation || effectivePresentationOnly)16L else if(skipScienceDebounce)0L else SCIENCE_DEBOUNCE_MS
-                var overlapFilmSettle=false
-                if(earlyStart && debounceMs==SCIENCE_DEBOUNCE_MS && !needsRawRedevelop) {
+                var overlapFilmSettle=startImmediately
+                if(overlapFilmSettle) {
+                    yield() // allow the job owner to attach before launching QUICK
+                } else if(earlyStart && debounceMs==SCIENCE_DEBOUNCE_MS && !needsRawRedevelop) {
                     // A fresh MOVE, another gesture or an interception during this
                     // short window keeps the original deadline. Only a full deadline
                     // may be carried through the mailbox. UP can wake either wait.
                     val started=android.os.SystemClock.elapsedRealtime()
-                    if(waitForPreviewDeadline(FIRST_EDIT_MS,activePhoto)){
+                    // Both mist deadlines include Main-thread dispatch time.
+                    // A stock change keeps its original dispatch-relative clock.
+                    val origin=if(settled)started else requestStarted
+                    val lead=if(settled)STOCK_LEAD_MS else MIST_LEAD_MS
+                    if(waitForPreviewDeadline((lead-(started-origin)).coerceAtLeast(0L),activePhoto)){
                         if(request==generation && (settled || parameterDrag===drag) && canLeadQuick(stockChange=settled)) {
                             overlapFilmSettle=settled
                         } else {
                             // Main may have been busy beyond the first timeout.
-                            val spent=maxOf(FIRST_EDIT_MS,android.os.SystemClock.elapsedRealtime()-started)
+                            val spent=maxOf(lead,android.os.SystemClock.elapsedRealtime()-origin)
                             debounceElapsed=waitForPreviewDeadline((SCIENCE_DEBOUNCE_MS-spent).coerceAtLeast(0L),activePhoto)
                         }
                     }
@@ -727,7 +745,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     }
                 }
                 var responsivePhotoEdge=0
-                val science=previewScience(params)
+                val science=scienceKey
                 val cached=processedBitmap?.takeIf { !it.isRecycled && processedPhoto===activePhoto && processedScience==science }
                 if(effectivePresentationOnly && cached==null)return@launch
                 val cachedDetailed=cached!=null && processedDetailed
@@ -900,7 +918,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     // do not create new requests. During export QUICK stays usable and edits remain
                     // light; completion/cancel/failure resumes only the latest photo+science.
                     if(!canRefinePreview || exportRenderingActive)return@launch
-                    // A committed stock has already been settling while QUICK rendered.
+                    // A new source or committed stock has already been settling while QUICK rendered.
                     // Still let Main publish it and process a new choice before refinement.
                     val elapsed=filmQuickStart?.let{android.os.SystemClock.elapsedRealtime()-it} ?: 0L
                     if(elapsed>=REFINEMENT_SETTLE_MS)yield()

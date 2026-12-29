@@ -1,12 +1,13 @@
 //! Fixed, disjoint strips for large preview-only CPU passes. The calling
-//! thread handles one strip. Workers never see JNI objects or GPU state.
+//! thread handles one strip. Workers only borrow disjoint slices. The caller owns the JNI and GPU
+//! objects through the join, and alone maps, submits or releases them.
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Bands(Option<&'static rayon::ThreadPool>);
+pub struct Bands(Option<&'static rayon::ThreadPool>);
 
 impl Bands {
-    pub(crate) fn for_pixels(pixels: usize) -> Self {
+    pub fn for_pixels(pixels: usize) -> Self {
         static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
         if pixels < 512 * 1024 || cfg!(feature = "resource-audit") {
             return Self::default();
@@ -24,7 +25,7 @@ impl Bands {
     }
 
     /// The caller owns all memory until the join, including on unwind.
-    pub(crate) fn run<T: Send>(self, [a,b,c]: [T;3], work: impl Fn(T) + Sync) {
+    pub fn run<T: Send>(self, [a,b,c]: [T;3], work: impl Fn(T) + Sync) {
         if let Some(pool) = self.0 {
             let f = &work;
             pool.in_place_scope(|scope| {

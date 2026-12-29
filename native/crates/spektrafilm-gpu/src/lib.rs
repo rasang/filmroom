@@ -2,6 +2,8 @@
 pub const RESIDENT_APPROXIMATION_VERSION: &str = "resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1";
 
 pub mod cpu_backend;
+mod preview_bands;
+pub use preview_bands::Bands as PreviewBands;
 mod preview_io;
 pub use preview_io::{PreviewInput, PreviewOutput, PreviewSource};
 #[cfg(feature = "resource-audit")]
@@ -721,6 +723,12 @@ impl DiffusionScatteredGpu<'_> {
     }
 
     pub fn valid_for(&self, width: u32, height: u32) -> bool {
+        self.valid_for_input(width, height, None)
+    }
+
+    /// Geometry and mix strength belong to each tile. Only a finite-value
+    /// scan of the exact same immutable preview allocation is reusable.
+    pub fn valid_for_input(&self, width: u32, height: u32, input: Option<PreviewInput<'_>>) -> bool {
         let Some([x, y, w, h]) = Self::required_crop(self.small_w, self.small_h, self.d,
             self.band_x0, self.band_y0, width, height) else { return false; };
         let [cx, cy, cw, ch] = self.crop;
@@ -730,7 +738,7 @@ impl DiffusionScatteredGpu<'_> {
         cw > 0 && ch > 0 && ex <= self.small_w && ey <= self.small_h
             && cx <= x && cy <= y && ex >= x + w && ey >= y + h
             && self.field.len() == len && self.p_s.is_finite()
-            && finite_f32(self.field)
+            && (input.is_some_and(|tile| tile.checked_field(self.field)) || finite_f32(self.field))
     }
 }
 

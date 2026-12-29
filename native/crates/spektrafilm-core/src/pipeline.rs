@@ -583,8 +583,9 @@ impl DiffusionScattered {
             small_w, small_h, d, p_s, crop: None })
     }
 
-    fn valid_for_tile(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
-        let Some(disk) = &self.disk else { return self.to_gpu(x, y).valid_for(width, height); };
+    fn valid_for_tile(&self, x: u32, y: u32, width: u32, height: u32,
+        preview: Option<spektrafilm_gpu::PreviewInput<'_>>) -> bool {
+        let Some(disk) = &self.disk else { return self.to_gpu(x, y).valid_for_input(width, height, preview); };
         let Some([_, _, w, h]) = spektrafilm_gpu::DiffusionScatteredGpu::required_crop(
             self.small_w, self.small_h, self.d, x, y, width, height) else { return false; };
         self.field.is_empty() && self.crop.is_none() && self.p_s.is_finite()
@@ -595,8 +596,14 @@ impl DiffusionScattered {
     /// and coordinates remain unchanged. Resident fields are borrowed, not copied.
     pub fn window_for_tile(&self, x: u32, y: u32, width: u32, height: u32,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<std::borrow::Cow<'_, Self>> {
+        self.window_for_input(x, y, width, height, None, checkpoint)
+    }
+
+    fn window_for_input(&self, x: u32, y: u32, width: u32, height: u32,
+        preview: Option<spektrafilm_gpu::PreviewInput<'_>>,
+        checkpoint: &mut dyn FnMut() -> bool) -> Option<std::borrow::Cow<'_, Self>> {
         use std::io::{Read, Seek, SeekFrom};
-        if !checkpoint() || !self.valid_for_tile(x, y, width, height) { return None; }
+        if !checkpoint() || !self.valid_for_tile(x, y, width, height, preview) { return None; }
         let Some(disk) = &self.disk else { return Some(std::borrow::Cow::Borrowed(self)); };
         let crop = spektrafilm_gpu::DiffusionScatteredGpu::required_crop(
             self.small_w, self.small_h, self.d, x, y, width, height)?;
@@ -1877,7 +1884,7 @@ impl Pipeline {
             spektrafilm_gpu::ChainImage::F32(data, w, h) =>
                 self.validate_gpu_tile_range(data, w, h, tile, fields, stop, start)?,
             spektrafilm_gpu::ChainImage::Preview(input) =>
-                self.validate_gpu_tile_shape(input.sample_count(), image.width(), image.height(), tile, fields, stop, start)?,
+                self.validate_gpu_tile_shape(input.sample_count(), image.width(), image.height(), tile, fields, stop, start, Some(input))?,
             spektrafilm_gpu::ChainImage::F64(_) => return None,
         }
         let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
@@ -2185,7 +2192,7 @@ impl Pipeline {
             _ => return None,
         };
         if !data.all_finite() { return None; }
-        self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start)?;
+        self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start, None)?;
         let owned = self.pinned_export_pipeline(tile.full_width, tile.full_height);
         let pipe = owned.as_ref().unwrap_or(self);
         let band = BandContext { full_width: tile.full_width,
@@ -2393,14 +2400,14 @@ impl Pipeline {
         tile: TileContext, fields: Option<&DiffusionScatteredFields>, stop: spektrafilm_gpu::ChainStop,
         start: spektrafilm_gpu::ChainStart,
     ) -> Option<()> {
-        self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start)?;
+        self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start, None)?;
         spektrafilm_gpu::finite_f32(data).then_some(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn validate_gpu_tile_shape(&self, len: usize, width: u32, height: u32,
         tile: TileContext, fields: Option<&DiffusionScatteredFields>, stop: spektrafilm_gpu::ChainStop,
-        start: spektrafilm_gpu::ChainStart,
+        start: spektrafilm_gpu::ChainStart, preview: Option<spektrafilm_gpu::PreviewInput<'_>>,
     ) -> Option<()> {
         if width == 0 || height == 0 || tile.full_width == 0 || tile.full_height == 0
             || tile.full_width.checked_mul(tile.full_height).is_none()
@@ -2420,7 +2427,7 @@ impl Pipeline {
             && fields.and_then(|f| f.enlarger.as_ref()).is_none() { return None; }
         if let Some(fields) = fields {
             for field in [&fields.camera, &fields.enlarger].into_iter().flatten() {
-                if !field.valid_for_tile(tile.x, tile.y, width, height) { return None; }
+                if !field.valid_for_tile(tile.x, tile.y, width, height, preview) { return None; }
             }
         }
         Some(())
@@ -3505,9 +3512,13 @@ impl Pipeline {
         // band's first (halo) row.
         let band_y0 = pixel_offset / full_width;
         let band_x0 = pixel_offset % full_width;
+        let preview = match image {
+            spektrafilm_gpu::ChainImage::Preview(input) => Some(input),
+            _ => None,
+        };
         let camera_window = if chain_stop != spektrafilm_gpu::ChainStop::Front {
             match diffusion_fields.and_then(|f| f.camera.as_ref()) {
-                Some(field) => Some(field.window_for_tile(band_x0, band_y0, image.width(), image.height(), checkpoint)?),
+                Some(field) => Some(field.window_for_input(band_x0, band_y0, image.width(), image.height(), preview, checkpoint)?),
                 None => None,
             }
         } else { None };

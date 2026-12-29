@@ -312,6 +312,97 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_handoff_moves_checked_storage_only_after_successful_unlock() {
+        let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let id=create(data.to_str().unwrap()).unwrap();
+        let engine=get(id).unwrap();
+        set_refined_cache_budget(id,MAX_CACHE_BYTES).unwrap();
+        let pending=||Some((Ticket {epoch:engine.refined_cache.lock().unwrap().epoch,
+            reserve:OVERHEAD+24,linear_bytes:24,..Default::default()},Surfaces::default()));
+        let mut pixels=vec![-0.,-0.25,3.5,0.2,0.3,1.];
+        let ptr=pixels.as_ptr();
+        let (bytes,_)=commit_bitmap(&engine,0,&params(),&mut pixels,pending(),|rgb|{
+            assert!(engine.refined_cache.lock().unwrap().entry.is_none());
+            assert_eq!(rgb.as_ptr(),ptr);
+            assert_eq!(rgb[0].to_bits(),(-0f32).to_bits());
+            Ok(())
+        }).unwrap().unwrap();
+        assert_eq!(bytes,OVERHEAD+24);
+        assert!(pixels.is_empty());
+        pixels=engine.refined_cache.lock().unwrap().entry.take().unwrap().value.linear.unwrap();
+        assert_eq!(pixels.as_ptr(),ptr);
+        let failure=commit_bitmap(&engine,0,&params(),&mut pixels,pending(),|_|Err(error("JNI_ERROR")));
+        assert_eq!(failure.unwrap_err().code,"JNI_ERROR");
+        assert!(engine.refined_cache.lock().unwrap().entry.is_none());
+        let trim=commit_bitmap(&engine,0,&params(),&mut pixels,pending(),|_|{
+            set_refined_cache_budget(id,0)?;
+            set_refined_cache_budget(id,MAX_CACHE_BYTES)
+        }).unwrap().unwrap();
+        assert_eq!(trim.0,0);
+        assert!(engine.refined_cache.lock().unwrap().entry.is_none());
+        let cancelled=commit_bitmap(&engine,0,&params(),&mut vec![0.;6],pending(),|_|{cancel(id);Ok(())});
+        assert_eq!(cancelled.unwrap_err().code,"CANCELLED");
+        assert!(engine.refined_cache.lock().unwrap().entry.is_none());
+        destroy(id);
+    }
+
+    #[test]
+    #[cfg(not(feature="resource-audit"))]
+    #[ignore="Explicit Vulkan bitmap handoff and X-TRA 400 replay"]
+    fn actual_refined_bitmap_xtra_mist_matches_uncached_pixels() {
+        assert_eq!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(),Ok("1"));
+        let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let id=create(data.to_str().unwrap()).unwrap();
+        let engine=get(id).unwrap();
+        let lock=engine.render_lock.lock().unwrap();
+        let (w,h)=(1152,1536);
+        let external=u64::from(w)*u64::from(h)*16;
+        let input:Vec<_>=(0..w*h*3).map(|i|match i%503 {
+            17=>-0.4, 3=>3.2, 42=>-0., _=>0.001+((i*17+i/w)%691) as f32/675.
+        }).collect();
+        let mut p=params();
+        p.film_stock="fujifilm_xtra_400".into();
+        p.paper_stock="fujifilm_crystal_archive_typeii".into();
+        p.diffusion_filter="black_pro_mist".into();
+        p.print_exposure_ev=-0.12;
+        p.metering="average".into();
+        p.auto_exposure=true;
+        p.preview_metering=Some(PreviewMetering {
+            algorithm:PREVIEW_METERING_ALGORITHM.into(),source_revision:"fixture".into(),
+            mapping_revision:"meter".into(),data_revision:"v1".into(),owner:"test".into(),
+            method:p.metering.clone(),width:192,height:256,ev:2.12539,
+        });
+        set_refined_cache_budget(id,MAX_CACHE_BYTES).unwrap();
+        let mut pointer=None;
+        let mut captured=Vec::new();
+        for (strength,mode) in [(0.04,"miss"),(1.94,"optics"),(1.94,"brightness")] {
+            p.diffusion_strength=strength;
+            let frame=render_for_bitmap(&engine,0,input.as_slice().into(),w,h,&p,external,|rgb|{
+                // Same allocation from tile workspace to bitmap to passive lease.
+                assert_eq!(*pointer.get_or_insert(rgb.as_ptr()),rgb.as_ptr());
+                if mode=="brightness" {
+                    assert!(bytemuck::cast_slice::<f32,u8>(rgb)==bytemuck::cast_slice::<f32,u8>(&captured));
+                } else if mode=="optics" { captured.extend_from_slice(rgb); }
+                Ok(())
+            }).unwrap();
+            let plan=frame.refined_plan.unwrap();
+            assert_eq!(plan.cache_mode,mode);
+            assert!(frame.pixels.is_empty() && frame.preview_cache.retained_bytes>0);
+            assert!(frame.preview_cache.retained_bytes<=plan.cache_reserve_bytes);
+            assert!(plan.estimated_peak_bytes<=512<<20);
+            assert_eq!(frame.gpu.cpu_fallbacks,0);
+            eprintln!("bitmap X-TRA {mode} batches={} finishUs={} peak={} ms={:.1}",
+                frame.gpu.gpu_batches,plan.finish_us,plan.estimated_peak_bytes,frame.elapsed_ms);
+        }
+        set_refined_cache_budget(id,0).unwrap();
+        let cold=render(&engine,0,&input,w,h,&p,external).unwrap();
+        assert!(bytemuck::cast_slice::<f32,u8>(&cold.pixels)==bytemuck::cast_slice::<f32,u8>(&captured));
+        assert!(linear_srgb_to_rgba8(&cold.pixels)==linear_srgb_to_rgba8(&captured));
+        drop(lock);
+        destroy(id);
+    }
+
+    #[test]
     #[ignore="Explicit Vulkan replay, run with FILMROOM_REQUIRE_GPU_SMOKE=1"]
     fn actual_refined_replay_matches_cold_with_camera_diffusion_and_hdr() {
         compare_replay_to_cold(1152,1536,&[false,true]);
@@ -389,6 +480,13 @@ mod tests {
             let bright=draw(&p);
             assert_eq!(bright.refined_plan.unwrap().cache_mode,"brightness");
             assert_eq!(bright.gpu.gpu_batches,0);
+            // Non-identity display transforms must not move transformed
+            // values back into the pre-brightness linear cache.
+            let bitmap=render_for_bitmap(&engine,0,input.clone().into(),w,h,&p,u64::from(w)*u64::from(h)*16,
+                |rgb|{assert!(bytemuck::cast_slice::<f32,u8>(rgb)==bytemuck::cast_slice::<f32,u8>(&bright.pixels));Ok(())}).unwrap();
+            assert_eq!(bitmap.gpu.gpu_batches,0);
+            equal(&bitmap,&bright);
+            drop(bitmap);
             // A brightness edit cannot evict the post-grain negative when
             // the multi-level lease fits. Only print and scan have to rerun.
             let before=p.clone();

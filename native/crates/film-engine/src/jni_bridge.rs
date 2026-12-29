@@ -317,6 +317,28 @@ fn write_preview_bitmap(
     Ok(())
 }
 
+/// The two bitmap entry points share the same write/commit boundary. In
+/// particular, a borrowed RAW buffer must be released before writing dst.
+#[cfg(target_os="android")]
+#[allow(clippy::too_many_arguments)]
+fn render_to_bitmap(
+    engine:&mobile::Engine, generation:u64, input:std::borrow::Cow<'_,[f32]>,
+    width:u32, height:u32, params:&mobile::MobileParams, external:u64,
+    tier:LinearPreview, write:impl FnOnce(&[f32])->Result<()>,
+) -> Result<mobile::RenderOutput> {
+    let output=match tier {
+        LinearPreview::Refined => return mobile::refined::render_for_bitmap(
+            engine,generation,input,width,height,params,external,write),
+        LinearPreview::Editor => mobile::render(engine,generation,&input,width,height,params)?,
+        LinearPreview::Picker => mobile::render_picker(engine,generation,&input,width,height,params)?,
+    };
+    drop(input);
+    mobile::check_cancellation(engine,generation)?;
+    write(&output.pixels)?;
+    mobile::check_cancellation(engine,generation)?;
+    Ok(output)
+}
+
 /// Bitmap-direct preview: reads the source `Bitmap` (any size), box-averages it
 /// down to `width*height`, linearizes, renders, and writes the sRGB result straight
 /// into the destination `Bitmap`. Replaces the Kotlin `getPixels`/`putFloat` loop,
@@ -377,11 +399,12 @@ fn render_bitmap(mut env:JNIEnv<'_>,handle:jlong,src:JObject<'_>,dst:JObject<'_>
         // RESOURCE_PROBE_END
         src_guard.finish()?;
         mobile::check_cancellation(&engine,generation)?;
-        stage="render_pipeline";let rendered=if refined {mobile::refined::render(&engine,generation,&input,width as u32,height as u32,&params,external)?} else {mobile::render(&engine,generation,&input,width as u32,height as u32,&params)?};
-        mobile::check_cancellation(&engine,generation)?;
-        stage="commit_output";
-        write_preview_bitmap(&mut env,&dst,&dst_info,&rendered.pixels,None,&mut io)?;
-        mobile::check_cancellation(&engine,generation)?;
+        stage="render_pipeline";
+        let tier=if refined {LinearPreview::Refined} else {LinearPreview::Editor};
+        let rendered=render_to_bitmap(&engine,generation,input.into(),width as u32,height as u32,&params,external,tier,|pixels|{
+            stage="commit_output";
+            write_preview_bitmap(&mut env,&dst,&dst_info,pixels,None,&mut io)
+        })?;
         Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8",Some(io)))
     }));
     if let Some(job_id)=progress_job {if let Ok(engine)=mobile::get(handle){let _=mobile::progress_finish(&engine,job_id,match &result{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e.code),Err(_)=>Some("ENGINE_PANIC")});}}
@@ -480,16 +503,10 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
         }
         // RESOURCE_PROBE_END
         stage="render_pipeline";
-        let rendered = match tier {
-            LinearPreview::Refined => mobile::refined::render(&engine,generation,&pixels,width as u32,height as u32,&params,external)?,
-            LinearPreview::Editor => mobile::render(&engine,generation,&pixels,width as u32,height as u32,&params)?,
-            LinearPreview::Picker => mobile::render_picker(&engine,generation,&pixels,width as u32,height as u32,&params)?,
-        };
-        drop(pixels);
-        mobile::check_cancellation(&engine,generation)?;
-        stage="commit_output";
-        write_preview_bitmap(&mut env,&dst,&dst_info,&rendered.pixels,Some((input_ptr as usize,required)),&mut io)?;
-        mobile::check_cancellation(&engine,generation)?;
+        let rendered=render_to_bitmap(&engine,generation,pixels,width as u32,height as u32,&params,external,tier,|out|{
+            stage="commit_output";
+            write_preview_bitmap(&mut env,&dst,&dst_info,out,Some((input_ptr as usize,required)),&mut io)
+        })?;
         Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8",Some(io)))
     }));
     if let Some(job_id)=progress_job {if let Ok(engine)=mobile::get(handle){let _=mobile::progress_finish(&engine,job_id,match &result{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e.code),Err(_)=>Some("ENGINE_PANIC")});}}

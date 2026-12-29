@@ -193,6 +193,8 @@ pub(super) struct Batches {
     pub optics: bool,
     pub dir: bool,
     pub tail: bool,
+    pub optics_to_density: bool,
+    pub grain_to_tail: bool,
 }
 
 impl Batches {
@@ -225,6 +227,26 @@ impl Batches {
             && p.neutral_media.is_none() && p.glare.is_none()
             && p.scanner_lens_blur_px.is_none_or(|s| (0.0..=2.0).contains(&s))
             && p.unsharp.is_none_or(|u| (0.0..=2.0).contains(&u.sigma_px));
-        Self { camera_mix, optics, dir, tail }
+        // Only the checked, strided preview can use these shorter schedules.
+        // Keep packed preview as the independent reference and leave export,
+        // the unbounded physical path and all scratch retirement fences alone.
+        let strided = matches!(p.image, crate::ChainImage::Preview(_));
+        // At most two scatter and three reflection blurs. With ceil(3*sigma)
+        // the five radii are at most 3, 3, 12, 17, 21, or 117 taps per axis:
+        // less than the previous 3 * (2 * 24 + 1) bound. FilmDensity is the
+        // existing completion point for both optical scratch buffers.
+        let optics_to_density = strided && optics && p.halation.as_ref().is_some_and(|h| {
+            h.halation_n_bounces <= 3 && h.scatter_core_px <= 1.0
+                && h.scatter_tail_px <= 1.0 && (0.0..=4.0).contains(&h.halation_first_sigma_px)
+        });
+        // This grain variant only uses the existing A/B planes. In particular
+        // microstructure would keep a third image alive during the final map.
+        // Bound the extra work and never delay full spectral fallback.
+        let grain_to_tail = strided && tail && p.scanner_lens_blur_px.is_none()
+            && p.unsharp.is_none() && p.grain.as_ref().is_none_or(|g| {
+                g.microstructure.is_none() && (0.0..=1.5).contains(&g.grain_blur)
+                    && g.n_sub_layers <= 4 && g.sublayers.as_ref().is_none_or(|sl| sl.n_points <= 256)
+            });
+        Self { camera_mix, optics, dir, tail, optics_to_density, grain_to_tail }
     }
 }

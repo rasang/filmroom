@@ -1683,7 +1683,7 @@ impl WgpuBackend {
         }
         // RESOURCE_AUDIT_END
         for field in [p.diffusion_scattered.as_ref(), p.enlarger_scattered.as_ref()].into_iter().flatten() {
-            assert!(field.valid_for(image.width, image.height), "GPU_INVALID_FIELD_CROP");
+            assert!(field.valid_for_input(image.width, image.height, preview_in), "GPU_INVALID_FIELD_CROP");
             // RESOURCE_AUDIT_BEGIN
             #[cfg(feature = "resource-audit")]
             {
@@ -2720,6 +2720,7 @@ impl WgpuBackend {
             let mut optical_steps = 0;
             if !hs.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy, stop == crate::ChainStop::ScatteredRaw,
                 &mut |enc| {
+                    if preview_batches.optics_to_density { return true; }
                     if fast_prefix || preview_batches.optics {
                         optical_steps += 1;
                         if optical_steps % 3 != 0 { return true; }
@@ -2827,6 +2828,10 @@ impl WgpuBackend {
         let image = ChainDims { width: cw, height: ch };
         let n_pixels = cw * ch;
         let img_bytes = final_bytes;
+        // Only join the bounded A/B-only grain variant. The tap remains
+        // before print/scan; the owner lives through the final map. Never
+        // synthesize a grain fence when replaying an existing negative.
+        let join_grain = preview_batches.grain_to_tail && !replay;
         // Corrected-density input already resides in buf_a. No density or DIR
         // operation is repeated, and grain keeps the original f32 boundary.
         if runs_finish && !replay {
@@ -2845,8 +2850,10 @@ impl WgpuBackend {
         if let Some(tile) = preview {
             tile.tap(&self.device, &mut encoder, &buf_a, img_bytes as u64);
         }
-        if !finish_batch(&mut encoder, ResidentStage::Grain) { return None; }
-        if p.stage_batched { drop(grain_state.take()); drop(neutral_grain_state.take()); }
+        if !join_grain {
+            if !finish_batch(&mut encoder, ResidentStage::Grain) { return None; }
+            if p.stage_batched { drop(grain_state.take()); drop(neutral_grain_state.take()); }
+        }
         }
         if runs_finish {
         // Join only confirmed spectral lookups with the final map.
@@ -2864,6 +2871,9 @@ impl WgpuBackend {
                     projection: Projection::Print { sensitivity: &print_sens_f32, preflash: print_params.preflash },
                 }, &buf_a, &buf_b, n_pixels));
             if !used_grid {
+                // Restore the original cancellation boundary before full
+                // spectral work if the predicted grid failed validation.
+                if join_grain && !finish_batch(&mut encoder, ResidentStage::Grain) { return None; }
                 let film_cd_buf = mk_storage("film_cd", bytemuck::cast_slice(&film_cd_f32));
                 let film_bd_buf = mk_storage("film_bd", bytemuck::cast_slice(&film_bd_f32));
 
@@ -2968,9 +2978,10 @@ impl WgpuBackend {
                 },
             }, &buf_a, &buf_b, n_pixels));
         if !used_grid {
-            // LUT eligibility can fail late. Drain the pending print work
-            // before encoding the heavier full spectral fallback.
+            // LUT eligibility can fail late. Drain the pending print (or
+            // direct-scan grain) before the heavier full spectral fallback.
             if join_preview_tail && !p.scan_film && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
+            if join_grain && p.scan_film && !finish_batch(&mut encoder, ResidentStage::Grain) { return None; }
             let scan_cd_buf = mk_storage("scan_cd", bytemuck::cast_slice(&scan_cd_f32));
             let scan_bd_buf = mk_storage("scan_bd", bytemuck::cast_slice(&scan_bd_f32));
 
@@ -8254,6 +8265,123 @@ mod resident_dispatch_tests {
             sigma_px: [0.5; 3], weight: [0.25; 3],
         }; 4]);
         assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    fn preview_join_limits_cover_35mm_mist_but_keep_heavy_work_separate() {
+        use preview_tiles::Batches;
+        let data = [0.1; 3];
+        let source = crate::PreviewSource::new(&data, 1, 1).unwrap();
+        let mut dst = [0.; 3];
+        let tile = source.tile([0, 0, 1, 1], [0, 0, 1, 1], &mut dst).unwrap();
+        let mut p = glare_fence_fixture(&data, 1, 1);
+        p.camera_lens_blur_px = None;
+        p.defer_gamut_to_cpu = false;
+        p.multiscale_origin = Some([0, 0]);
+        p.print_grid = Some(crate::SpectralGrid { size: 33, low: [0.; 3], high: [2.; 3] });
+        p.scan_grid = p.print_grid;
+        let packed = Batches::for_tile(&p, 1);
+        assert!(!packed.optics_to_density && !packed.grain_to_tail);
+        p.image = crate::ChainImage::Preview(tile.input());
+        for (edge, pixels) in [(1536, 1152 * 862), (2048, (768 + 124) * (512 + 248))] {
+            let h = p.halation.as_mut().unwrap();
+            h.scatter_core_px = 2.2 * edge as f32 / 35000.;
+            h.scatter_tail_px = 9.7 * edge as f32 / 35000.;
+            h.halation_first_sigma_px = 65. * edge as f32 / 35000.;
+            let plan = Batches::for_tile(&p, pixels);
+            assert!(plan.optics_to_density && plan.grain_to_tail);
+        }
+        let plan = Batches::for_tile(&p, 1024 * 1024 + 1);
+        assert!(!plan.optics_to_density && !plan.grain_to_tail);
+        p.halation.as_mut().unwrap().halation_n_bounces = 4;
+        assert!(!Batches::for_tile(&p, 1).optics_to_density);
+        p.halation.as_mut().unwrap().halation_n_bounces = 3;
+        p.halation.as_mut().unwrap().halation_first_sigma_px = 4.01;
+        assert!(!Batches::for_tile(&p, 1).optics_to_density);
+        p.grain.as_mut().unwrap().microstructure = Some([0.1, 0.2]);
+        assert!(!Batches::for_tile(&p, 1).grain_to_tail);
+        p.grain.as_mut().unwrap().microstructure = None;
+        p.grain.as_mut().unwrap().grain_blur = 1.51;
+        assert!(!Batches::for_tile(&p, 1).grain_to_tail);
+        p.grain = None;
+        p.scanner_lens_blur_px = Some(1.);
+        assert!(!Batches::for_tile(&p, 1).grain_to_tail);
+        p.scanner_lens_blur_px = None;
+        p.scan_grid = None;
+        assert!(!Batches::for_tile(&p, 1).grain_to_tail);
+        p.multiscale_origin = None;
+        assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_preview_four_submits_match_packed_mist_and_restore_fallback_fences() {
+        use ResidentStage::{CameraOptics, FilmDensity, Dir, Grain, Print, Output};
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (w, h) = (83, 59);
+        let rect = [0, 0, w, h];
+        let input: Vec<f32> = (0..w*h*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let source = crate::PreviewSource::new(&input, w, h).unwrap();
+        let mut dst = vec![0.; input.len()];
+        let field: Vec<f32> = (0..42*30*3).map(|i| (i%37) as f32/27.).collect();
+        let bytes = u64::from(w*h)*12;
+        let grid = crate::SpectralGrid { size: 17, low: [0.; 3], high: [2.; 3] };
+        let invalid = crate::SpectralGrid { size: 129, ..grid };
+        for (direct, print, scan, fallback) in [
+            (false, grid, grid, None), (true, grid, grid, None),
+            (false, invalid, grid, Some(Grain)), (false, grid, invalid, Some(Print)),
+            (true, grid, invalid, Some(Grain)),
+        ] {
+            let mut p = glare_fence_fixture(&input, w, h);
+            p.camera_lens_blur_px = None;
+            p.defer_gamut_to_cpu = false;
+            p.multiscale_origin = Some([0, 0]);
+            p.halation.as_mut().unwrap().scatter_tail_px = 0.5;
+            p.diffusion_scattered = Some(crate::DiffusionScatteredGpu {
+                field: &field, crop: [0, 0, 42, 30], small_w: 42, small_h: 30,
+                band_x0: 0, band_y0: 0, d: 2, p_s: 0.25,
+            });
+            p.scan_film = direct;
+            p.print_grid = (!direct).then_some(print);
+            p.scan_grid = Some(scan);
+            let before = gpu.thread_submits();
+            let expected = gpu.try_preview_rgb(&p, &mut || true).unwrap();
+            if fallback.is_none() { assert_eq!(gpu.thread_submits() - before, 6); }
+            // A tap in an uncommitted or cancelled tile can never be replayed.
+            for stop in [CameraOptics, FilmDensity, Dir, Output].into_iter().chain(fallback) {
+                let mut tile = source.tile(rect, rect, &mut dst).unwrap();
+                let mut strided = p.clone();
+                strided.image = crate::ChainImage::Preview(tile.input());
+                let scope = gpu.preview_tile_scope(1, bytes, None);
+                let mut cancelled = false;
+                assert!(gpu.try_preview_into(&strided, &mut tile, &mut || {
+                    assert!(gpu.execution.try_lock().is_ok());
+                    cancelled = gpu.thread_resident_progress().is_some_and(|s| s.stage == stop);
+                    !cancelled
+                }).is_none());
+                assert!(cancelled && scope.finish().is_none());
+                assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+            }
+            let mut old = None;
+            for replay in [false, true] {
+                dst.fill(f32::NAN);
+                let mut tile = source.tile(rect, rect, &mut dst).unwrap();
+                let mut strided = p.clone();
+                strided.image = crate::ChainImage::Preview(tile.input());
+                let scope = gpu.preview_tile_scope(1, bytes, old.take());
+                assert_eq!(scope.replaying(), replay);
+                let before = gpu.thread_submits();
+                gpu.try_preview_into(&strided, &mut tile, &mut || true).unwrap();
+                if fallback.is_none() {
+                    assert_eq!(gpu.thread_submits() - before, if replay { 1 } else { 4 });
+                }
+                old = scope.finish();
+                assert!(old.is_some());
+                assert!(dst.iter().zip(&expected.data).all(|(a,b)| a.to_bits() == b.to_bits()));
+            }
+        }
     }
 
     #[test]

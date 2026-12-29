@@ -34,8 +34,9 @@ float rows into that private buffer. It uses the same clamped sample centres,
 float operation order and finite-output checks as LinearSpool. It polls the
 job every eight output rows and before handoff. Only missing native support
 selects the previous Kotlin path. A read error or cancellation discards the
-unpublished destination. Ordinary import, export and history decoding are
-unchanged.
+unpublished destination. The same reader serves metering and interactive
+linear grids with a requested edge of at least 256 and at least 32,768
+output pixels. Export and history decoding are unchanged.
 
 When a zoom gesture reaches the first eligible scale, the independent zoom
 engine may use the gesture and the 250 ms settle interval to read the 2048
@@ -123,6 +124,13 @@ the existing outer DIR fence. A bounded camera scatter mix can share the
 front submission. The camera completion fence still precedes retirement.
 Simple print and scan lookups or a direct film scan can share the final
 map when no intervening owner needs retirement.
+
+For the strided main pass, a short optical sequence of at most three
+reflections can end at the film density fence. The bounded grain path
+using just the two image planes can run with the print/scan lookup and
+final map. The negative tap remains between grain and printing. If a
+lookup is rejected, pending work drains before the full spectral path.
+The camera, film density and DIR completion points are retained.
 Physical reflections, large kernels and incompatible settings retain their
 original boundaries. The shader order and scratch retirement points are
 unchanged. Export retains its existing schedule.
@@ -141,17 +149,28 @@ whole science duration. The 1536 grid still samples the original source.
 The main refined pass validates a borrowed input once. Each checked tile
 uploads only its expanded rectangle. Mapped output is validated through
 the entire halo and only the core is copied into the private whole image.
+Large transfers use the same two workers as preview hashing and RGBA
+conversion. Each worker gets disjoint rows and joins before unmapping.
+A resident camera field can share one finite-sample check across tiles
+while its entire slice is immutably borrowed. Every tile still checks
+the geometry, crop, sampling factor and strength. A different slice or
+length requires its own finite check.
+
 A discarded linear cache entry of exactly the right capacity can supply
 this workspace. Its contents have no cache-hit status. Every core has to
-complete before publication. After the scratch pool drains, a linear cache
-capture keeps the original allocation and builds the display surface with
-the original f64 exposure calculation. All error paths discard partial work.
+complete before publication. For sRGB with unit exposure, the bitmap
+writer can read this same allocation. After a successful unlock, the
+allocation can move into the linear cache if the generation and lease
+are still valid. Other color spaces and exposure changes retain the f64
+conversion. The public linear API still returns an independent image.
 
 ## Timing
 
 The `refinedPlan` stage counters are per-frame deltas of worker-local
 submit-to-map wall times in microseconds. Each batch is attributed to the
-stage that ends it. These timings include synchronization and driver time.
+stage that ends it. A joined optical pass is timed under FilmDensity,
+and joined grain under Output. A zero for Halation or Grain can mean
+that its work shared a batch. Timings include synchronization and driver time.
 `readbackUs` covers host-side readback and cleanup. `keyUs` covers cache
 admission and identity work. `prepassUs` measures field construction or reuse.
 It overlaps the stage counters. On an explicit slider release the editor records

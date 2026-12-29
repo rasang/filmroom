@@ -1,9 +1,26 @@
 //! Typed views for one refined frame. The only constructor checks the entire
 //! immutable source before any tile can use it. Its rows can be copied straight
 //! into a GPU upload, including narrow windows that used to need packing.
+use crate::PreviewBands;
+
+// The host can reuse the same two bounded workers for hashing, upload,
+// mapped readback and RGBA. No driver handle leaves the submitting thread.
+fn finite_source(data: &[f32]) -> bool {
+    let n = data.len() / 3;
+    let (a, rest) = data.split_at(n);
+    let (b, c) = rest.split_at(n);
+    let mut valid = [false; 3];
+    let [x, y, z] = &mut valid;
+    PreviewBands::for_pixels(n).run([(a, x), (b, y), (c, z)], |(src, ok)| {
+        *ok = crate::finite_f32(src);
+    });
+    valid.into_iter().all(|v| v)
+}
+
 #[derive(Clone, Copy)]
 pub struct PreviewSource<'a> {
     data: &'a [f32],
+    camera_field: Option<&'a [f32]>,
     size: [u32; 2],
 }
 
@@ -29,8 +46,15 @@ fn contains([x, y, w, h]: [u32; 4], [l, t, cw, ch]: [u32; 4]) -> bool {
 impl<'a> PreviewSource<'a> {
     pub fn new(data: &'a [f32], width: u32, height: u32) -> Option<Self> {
         let len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
-        (len != 0 && data.len() == len && crate::finite_f32(data))
-            .then_some(Self { data, size: [width, height] })
+        (len != 0 && data.len() == len && finite_source(data))
+            .then_some(Self { data, size: [width, height], camera_field: None })
+    }
+
+    /// Retain the checked slice, never just its address. The immutable borrow
+    /// lasts through the last tile using this view and cannot cross an edit.
+    pub fn with_camera_field<'b>(&'b self, field: &'b [f32]) -> Option<PreviewSource<'b>> {
+        if field.is_empty() || !finite_source(field) { return None; }
+        Some(PreviewSource { data: self.data, size: self.size, camera_field: Some(field) })
     }
 
     /// Both rectangles are in absolute frame coordinates. Only the core is
@@ -45,6 +69,10 @@ impl<'a> PreviewSource<'a> {
 }
 
 impl PreviewInput<'_> {
+    pub(crate) fn checked_field(&self, values: &[f32]) -> bool {
+        self.source.camera_field.is_some_and(|field| std::ptr::eq(field, values))
+    }
+
     pub fn rect(&self) -> [u32; 4] { self.rect }
     pub fn size(&self) -> [u32; 2] { self.source.size }
     pub fn sample_count(&self) -> usize { self.rect[2] as usize * self.rect[3] as usize * 3 }
@@ -55,13 +83,20 @@ impl PreviewInput<'_> {
         let stride = self.source.size[0] as usize * 3;
         let rows = &self.source.data[y * stride..(y + h) * stride];
         assert_eq!(dest.len(), w * h * 12);
-        if w * 3 == stride {
-            dest.copy_from_slice(bytemuck::cast_slice(rows));
-        } else {
-            for (src, dst) in rows.chunks_exact(stride).zip(dest.chunks_exact_mut(w * 12)) {
-                dst.copy_from_slice(bytemuck::cast_slice(&src[x * 3..(x+w) * 3]));
+        let n = h / 3;
+        let (a, rest) = rows.split_at(n * stride);
+        let (b, c) = rest.split_at(n * stride);
+        let (i, rest) = dest.split_at_mut(n * w * 12);
+        let (j, k) = rest.split_at_mut(n * w * 12);
+        PreviewBands::for_pixels(w * h).run([(a, i), (b, j), (c, k)], |(src, out)| {
+            if w * 3 == stride {
+                out.copy_from_slice(bytemuck::cast_slice(src));
+            } else {
+                for (row, dst) in src.chunks_exact(stride).zip(out.chunks_exact_mut(w * 12)) {
+                    dst.copy_from_slice(bytemuck::cast_slice(&row[x * 3..(x+w) * 3]));
+                }
             }
-        }
+        });
     }
 }
 
@@ -86,16 +121,34 @@ impl<'a> PreviewOutput<'a> {
         let count = cw * 3;
         let (before, rest) = mapped.split_at((y - top) * w * 3);
         let (body, after) = rest.split_at(ch * w * 3);
-        if !crate::finite_f32(before) { return false; }
-        for (row, src) in body.chunks_exact(w * 3).enumerate() {
-            let start = (y + row) * stride + x * 3;
-            let dst = &mut self.pixels[start..start + count];
-            let (l, tail) = src.split_at(offset);
-            let (core, r) = tail.split_at(count);
-            dst.copy_from_slice(core);
-            if !crate::finite_f32(dst) || !crate::finite_f32(l) || !crate::finite_f32(r) { return false; }
-        }
-        crate::finite_f32(after)
+        // Split only whole rows. The outer workers also validate the top
+        // and bottom halos, which never enter the destination. All three
+        // results must be available before the caller can unmap or publish.
+        let n = ch / 3;
+        let (a, rest) = body.split_at(n * w * 3);
+        let (b, c) = rest.split_at(n * w * 3);
+        let rows = &mut self.pixels[y * stride..(y + ch) * stride];
+        let (i, rest) = rows.split_at_mut(n * stride);
+        let (j, k) = rest.split_at_mut(n * stride);
+        let mut valid = [false; 3];
+        let [u, v, z] = &mut valid;
+        PreviewBands::for_pixels(mapped.len() / 3).run(
+            [(a, i, before, u), (b, j, &[][..], v), (c, k, after, z)],
+            |(src, out, halo, ok)| {
+                if !crate::finite_f32(halo) { return; }
+                for (row, dst) in src.chunks_exact(w * 3).zip(out.chunks_exact_mut(stride)) {
+                    let dst = &mut dst[x * 3..x * 3 + count];
+                    let (l, tail) = row.split_at(offset);
+                    let (core, r) = tail.split_at(count);
+                    dst.copy_from_slice(core);
+                    if !crate::finite_f32(dst) || !crate::finite_f32(l) || !crate::finite_f32(r) {
+                        return;
+                    }
+                }
+                *ok = true;
+            },
+        );
+        valid.into_iter().all(|v| v)
     }
 }
 
@@ -127,6 +180,79 @@ mod tests {
             for (i, &v) in out.iter().enumerate() {
                 let inside = (l..l+cw).contains(&(i/3%7)) && (t..t+ch).contains(&(i/21));
                 assert_eq!(v.to_bits(), if inside { src[i] } else { -200. }.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn field_borrow_requires_the_same_entire_finite_slice_and_never_skips_shape_checks() {
+        let src = [1.; 12];
+        let frame = PreviewSource::new(&src, 2, 2).unwrap();
+        let mut bad = src;
+        bad[11] = f32::NAN;
+        assert!(frame.with_camera_field(&bad).is_none());
+        let values = [0.5; 12];
+        let view = frame.with_camera_field(&values).unwrap();
+        let mut dst = [0.; 12];
+        let tile = view.tile([0,0,2,2], [0,0,2,2], &mut dst).unwrap();
+        let input = tile.input();
+        assert!(input.checked_field(&values));
+        assert!(!input.checked_field(&values[..9]));
+        assert!(!input.checked_field(&values[3..]));
+        let copy = values;
+        assert!(!input.checked_field(&copy));
+        let mut field = crate::DiffusionScatteredGpu {
+            field: &values, crop: [0,0,2,2], small_w: 2, small_h: 2,
+            d: 1, band_x0: 0, band_y0: 0, p_s: 0.6,
+        };
+        assert!(field.valid_for_input(2, 2, Some(input)));
+        field.p_s = f32::INFINITY;
+        assert!(!field.valid_for_input(2, 2, Some(input)));
+        field.p_s = 0.6;
+        field.crop[2] = 1;
+        assert!(!field.valid_for_input(2, 2, Some(input)));
+        field.crop[2] = 2;
+        field.field = &bad;
+        assert!(!field.valid_for_input(2, 2, Some(input)));
+    }
+
+    #[test]
+    fn large_odd_tiles_preserve_core_bits_and_check_every_strip_and_halo() {
+        let (w, h) = (903usize, 651usize);
+        let mut src: Vec<_> = (0..w*h*3).map(|i| match i % 13 {
+            0 => -0.0, 1 => -0.015, 2 => 5.25, _ => i as f32,
+        }).collect();
+        for index in [0, w*h, w*h*2, w*h*3-1] {
+            let saved = src[index];
+            src[index] = f32::NAN;
+            assert!(PreviewSource::new(&src, w as u32, h as u32).is_none());
+            src[index] = saved;
+        }
+        let frame = PreviewSource::new(&src, w as u32, h as u32).unwrap();
+        for (x, y, tw, th) in [(0, 0, w, h), (2, 3, w-5, h-7)] {
+            let rect = [x, y, tw, th].map(|v| v as u32);
+            let core = [x+1, y+4, tw-4, th-9].map(|v| v as u32);
+            let mut output = vec![-10.; src.len()];
+            let mut tile = frame.tile(rect, core, &mut output).unwrap();
+            let mut data = vec![0f32; tw*th*3];
+            tile.input().write_upload(bytemuck::cast_slice_mut(&mut data));
+            for j in 0..th {
+                let i = ((y+j)*w+x)*3;
+                assert!(data[j*tw*3..(j+1)*tw*3].iter().zip(&src[i..]).all(|(a,b)| a.to_bits()==b.to_bits()));
+            }
+            for row in [0, 4, 4+(th-9)/3, 4+2*((th-9)/3), th-6, th-1] {
+                for col in [0, 1, tw-4, tw-1] {
+                    let i = (row*tw+col)*3+2;
+                    let v = data[i];
+                    data[i] = f32::INFINITY;
+                    assert!(!tile.read_mapped(&data));
+                    data[i] = v;
+                }
+            }
+            assert!(tile.read_mapped(&data));
+            for (i, &v) in output.iter().enumerate() {
+                let inside = (x+1..x+tw-3).contains(&(i/3%w)) && (y+4..y+th-5).contains(&(i/3/w));
+                assert_eq!(v.to_bits(), if inside { src[i].to_bits() } else { (-10f32).to_bits() });
             }
         }
     }
