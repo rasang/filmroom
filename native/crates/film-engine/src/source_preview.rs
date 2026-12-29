@@ -13,7 +13,7 @@ fn srgb8(v: f32) -> u8 {
     edges.partition_point(|&x| x <= f64::from(v)) as u8
 }
 
-fn coord(i: usize, src: usize, dst: usize) -> (usize,usize,f32) {
+pub(super) fn coord(i: usize, src: usize, dst: usize) -> (usize,usize,f32) {
     let x = ((i as f64 + 0.5) * src as f64 / dst as f64 - 0.5).clamp(0., (src-1) as f64);
     let a = x as usize;
     (a, (a+1).min(src-1), (x-a as f64) as f32)

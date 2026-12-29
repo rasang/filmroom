@@ -91,7 +91,28 @@ impl Ticket {
 #[cfg(feature="adreno-gpu")]
 fn input_digest(input:&[f32])->[u8;32] {
     use sha2::{Digest,Sha256};
-    Sha256::digest(bytemuck::cast_slice::<f32,u8>(input)).into()
+    let bytes = bytemuck::cast_slice::<f32,u8>(input);
+    if input.len() < 3 * 512 * 1024 { return Sha256::digest(bytes).into(); }
+    image_identity(bytes, Bands::for_pixels(input.len()/3))
+}
+
+// Process-local preview cache only. Bind every input byte, including signed
+// zeros, without relying on the lifetime of a Kotlin token or native pointer.
+// The three ordered partitions are identical even on the serial fallback.
+#[cfg(feature="adreno-gpu")]
+fn image_identity(bytes:&[u8], bands:Bands)->[u8;32] {
+    use sha2::{Digest,Sha256};
+    let size=bytes.len()/3;
+    let (a,rest)=bytes.split_at(size);
+    let (b,c)=rest.split_at(size);
+    let mut hashes=[[0u8;32];3];
+    let [x,y,z]=&mut hashes;
+    bands.run([(a,x),(b,y),(c,z)], |(src,dst)| *dst=Sha256::digest(src).into());
+    let mut key=Sha256::new();
+    key.update(b"refined-image-strips-v1");
+    key.update((bytes.len() as u64).to_le_bytes());
+    key.update(hashes.as_flattened());
+    key.finalize().into()
 }
 
 #[cfg(feature="adreno-gpu")]
@@ -108,6 +129,24 @@ fn key(digest:[u8;32], width:u32, height:u32, params:&MobileParams,
         spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,width,height,halo,
         t.width,t.rows,prepass.tile.width,prepass.tile.rows,&prefix,digest)).ok()?;
     Some(Sha256::digest(settings).into())
+}
+
+// A new grid can make a previously skipped plane just small enough to
+// fit. Claim it only if it does not crowd out a formerly available hit.
+#[cfg(feature="adreno-gpu")]
+fn replay_sizes(room:u64, original:Option<u64>, planes:u64, full:u64, optics:u64)->[u64;3] {
+    let fit=|bytes:u64| {
+        let negative=if bytes<=room {bytes} else {0};
+        let left=room-negative;
+        let linear=if full<=left {full} else {0};
+        [negative,linear,if optics<=left-linear {optics} else {0}]
+    };
+    let next=fit(planes);
+    let prior=fit(original.unwrap_or(0));
+    if next[1]<prior[1] || next[2]<prior[2] {
+        // The alternative never has more expanded pixels than the original.
+        [next[0].min(prior[0]),prior[1],prior[2]]
+    } else {next}
 }
 
 #[cfg(feature="adreno-gpu")]
@@ -132,23 +171,22 @@ pub(super) fn acquire(engine:&Engine, gpu:&WgpuBackend, params:&MobileParams,
     // final fence and destruction of the scratch scope.
     let room = lease.min(cap).min(budget.saturating_sub(plan.finish_base));
     if room <= OVERHEAD || budget.saturating_sub(plan.main_base)<OVERHEAD {return Ticket::default();}
-    let mut left = room - OVERHEAD;
+    let left = room - OVERHEAD;
     let layout = &plan.main;
     let planes = layout.expanded_pixels * 12;
-    let negative_bytes = if allow_negative && layout.count<=256 && planes<=left
-        && planes+OVERHEAD<=budget-plan.main_base {planes} else {0};
-    left-=negative_bytes;
-    let linear_bytes = input.len() as u64*4;
-    let linear_bytes = if linear_bytes<=left {linear_bytes} else {0};
-    left-=linear_bytes;
-    if negative_bytes==0 && linear_bytes==0 {return Ticket::default();}
+    let full = input.len() as u64*4;
+    let can_capture=allow_negative && layout.count<=256 && planes<=left
+        && planes+OVERHEAD<=budget-plan.main_base;
+    if !can_capture && full>left {return Ticket::default();}
     let digest = input_digest(input);
     let Some(key)=key(digest,width,height,params,layout,&plan.prepass,plan.halo,gpu.adapter_name())
         else {return Ticket::default()};
-    let optics_key = if left>0 {
-        Optics::key(pipe,digest,width,height,params,&plan.prepass,plan.halo,gpu.adapter_name())
-    } else {None}.filter(|k|k.bytes()<=left && k.bytes()<=plan.main_fields);
-    let optics_bytes=optics_key.map_or(0,OpticsKey::bytes);
+    let optics=Optics::key(pipe,digest,width,height,params,&plan.prepass,plan.halo,gpu.adapter_name())
+        .filter(|k|k.bytes()<=plan.main_fields);
+    let [negative_bytes,linear_bytes,optics_bytes]=replay_sizes(left,
+        plan.original_negative.filter(|_|allow_negative),if can_capture {planes}else{0},
+        full,optics.map_or(0,OpticsKey::bytes));
+    let optics_key=optics.filter(|_|optics_bytes!=0);
     let mut ticket = Ticket {epoch,key,reserve:negative_bytes+linear_bytes+optics_bytes+OVERHEAD,
         negative_bytes,linear_bytes,optics_bytes,optics_key,prior:Surfaces::default()};
     // The old lease owns the entire entry throughout hashing and planning.
@@ -184,6 +222,34 @@ mod tests {
         });
         p
     }
+    #[test]
+    fn smaller_zoom_grid_never_evicts_a_previous_brightness_or_camera_hit() {
+        // A previously unaffordable negative would crowd out linear RGB.
+        assert_eq!(replay_sizes((104<<20)-OVERHEAD,None,70_342_464,39_419_904,4_384_000),
+            [0,39_419_904,4_384_000]);
+        assert_eq!(replay_sizes((64<<20)-OVERHEAD,Some(72_012_672),65_474_208,38_682_624,0),
+            [0,38_682_624,0]);
+        // A newly fitting linear plane must not crowd out camera scatter.
+        assert_eq!(replay_sizes((64<<20)-OVERHEAD,Some(41_041_152),37_823_472,27_721_728,1_732_816),
+            [37_823_472,0,1_732_816]);
+        assert_eq!(replay_sizes(100,None,57,40,4),[0,40,4]);
+        assert_eq!(replay_sizes(100,None,56,40,4),[56,40,4]);
+        assert_eq!(replay_sizes(100,Some(80),70,40,4),[70,0,4]);
+    }
+
+    #[test]
+    fn large_input_identity_covers_every_strip_and_is_worker_independent() {
+        let mut input=vec![0.125f32; 3*512*1024+3];
+        let original=input_digest(&input);
+        assert_eq!(original,image_identity(bytemuck::cast_slice(&input),Bands::default()));
+        let n=input.len()/3;
+        for i in [0,n-1,n,n*2-1,n*2,n*3-1] {
+            input[i]=f32::from_bits(0.125f32.to_bits()+1);
+            assert_ne!(original,input_digest(&input));
+            input[i]=0.125;
+        }
+    }
+
     #[test]
     fn negative_identity_is_conservative_except_print_and_display_exposure() {
         let p = params();

@@ -2540,7 +2540,10 @@ impl WgpuBackend {
             && p.camera_lens_blur_px.is_none();
         let mut finish_batch = |encoder: &mut AuditCommandEncoder, stage: ResidentStage| -> bool {
             let Some(fence) = fence.as_ref() else { return true; };
-            if fast_prefix && matches!(stage, ResidentStage::Front) { return true; }
+            // Front retires no owners. One bounded scatter mix can share
+            // this submission. Keep its outer CameraOptics fence and
+            // cancellation check before allocating halation scratch.
+            if (fast_prefix || preview_batches.camera_mix) && stage == ResidentStage::Front { return true; }
             // A FilmLog-start tile has no front or halation owners to retire.
             // Submit density and DIR together, retaining the fence after DIR.
             if fast_finish && matches!(stage, ResidentStage::FilmDensity | ResidentStage::Print | ResidentStage::Scan) { return true; }
@@ -2768,8 +2771,8 @@ impl WgpuBackend {
         if p.stage_batched { drop(grain_state.take()); drop(neutral_grain_state.take()); }
         }
         if runs_finish {
-        // Join only two confirmed spectral lookup passes with the final
-        // map. No enlarger or glare owner can exist along this path.
+        // Join only confirmed spectral lookups with the final map.
+        // Direct scan bypasses print. Neither path has an enlarger or glare owner.
         let mut join_preview_tail = preview_batches.tail;
         // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
@@ -2889,7 +2892,7 @@ impl WgpuBackend {
         if !used_grid {
             // LUT eligibility can fail late. Drain the pending print work
             // before encoding the heavier full spectral fallback.
-            if join_preview_tail && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
+            if join_preview_tail && !p.scan_film && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
             let scan_cd_buf = mk_storage("scan_cd", bytemuck::cast_slice(&scan_cd_f32));
             let scan_bd_buf = mk_storage("scan_bd", bytemuck::cast_slice(&scan_bd_f32));
 
@@ -8049,6 +8052,20 @@ mod resident_dispatch_tests {
         let bounded = Batches::for_tile(&p, 1024 * 1024);
         assert!(bounded.dir && bounded.optics && !bounded.tail);
         assert_eq!(Batches::for_tile(&p, 1024 * 1024 + 1), Batches::default());
+        p.scan_film = true;
+        p.scan_grid = Some(crate::SpectralGrid { size: 17, low: [0.;3], high: [2.;3] });
+        p.diffusion_scattered = Some(crate::DiffusionScatteredGpu {
+            field: &[0.2; 3], crop: [0, 0, 1, 1], small_w: 1, small_h: 1,
+            band_x0: 0, band_y0: 0, d: 1, p_s: 0.25,
+        });
+        let direct = Batches::for_tile(&p, 1);
+        assert!(direct.camera_mix && direct.tail);
+        p.camera_lens_blur_px = Some(0.5);
+        assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+        p.camera_lens_blur_px = None;
+        p.enlarger_scattered = p.diffusion_scattered;
+        assert!(!Batches::for_tile(&p, 1).tail);
+        p.enlarger_scattered = None;
         p.dir_couplers.as_mut().unwrap().diffusion_tail_px = 12.1;
         assert!(!Batches::for_tile(&p, 1).dir);
         p.halation.as_mut().unwrap().scatter_tail_px = 9.0;
@@ -8098,6 +8115,60 @@ mod resident_dispatch_tests {
             !gpu.thread_resident_progress().is_some_and(|s| s.stage == ResidentStage::Print)
         }).is_none());
         assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_preview_camera_mix_and_direct_scan_match_separate_fences() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (w, h) = (73, 55);
+        let input: Vec<f32> = (0..w*h*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        // The tile borrows an offset crop of the full scatter field.
+        let field: Vec<f32> = (0..41*33*3).map(|i| (i%37) as f32/27.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        p.defer_gamut_to_cpu = false;
+        p.camera_lens_blur_px = None;
+        p.multiscale_origin = Some([3, 5]);
+        p.diffusion_scattered = Some(crate::DiffusionScatteredGpu {
+            field: &field, crop: [0, 0, 41, 33], small_w: 41, small_h: 33,
+            band_x0: 3, band_y0: 5, d: 2, p_s: 0.25,
+        });
+        let grid = crate::SpectralGrid { size: 17, low: [0.; 3], high: [2.; 3] };
+        p.scan_film = true;
+        p.scan_grid = Some(grid);
+        let bytes = u64::from(w*h)*12;
+        let scope = gpu.preview_tile_scope(1, bytes, None);
+        let before = gpu.thread_submits();
+        assert!(gpu.try_preview_rgb(&p, &mut || {
+            assert!(gpu.execution.try_lock().is_ok());
+            !gpu.thread_resident_progress().is_some_and(|s| s.stage == ResidentStage::CameraOptics)
+        }).is_none());
+        assert_eq!(gpu.thread_submits() - before, 1);
+        assert!(scope.finish().is_none());
+        assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+
+        for (direct, valid_grid) in [(true, true), (true, false), (false, true)] {
+            p.scan_film = direct;
+            p.print_grid = (!direct).then_some(grid);
+            p.scan_grid = Some(if valid_grid { grid } else { crate::SpectralGrid { size: 129, ..grid } });
+            let expected = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
+            let scope = gpu.preview_tile_scope(1, bytes, None);
+            let before = gpu.thread_submits();
+            let mut stages = Vec::new();
+            let rgb = gpu.try_preview_rgb(&p, &mut || {
+                assert!(gpu.execution.try_lock().is_ok());
+                if let Some(progress) = gpu.thread_resident_progress() { stages.push(progress.stage); }
+                true
+            }).unwrap();
+            assert!(scope.finish().is_some());
+            assert_eq!(gpu.thread_submits() - before, if valid_grid { 6 } else { 7 });
+            assert_eq!(stages.first(), Some(&ResidentStage::CameraOptics));
+            assert!(!stages.contains(&ResidentStage::Print));
+            assert_eq!(stages.contains(&ResidentStage::Scan), !valid_grid);
+            assert_eq!(rgb.data.len(), expected.data.len());
+            assert!(rgb.data.iter().zip(&expected.data).all(|(a,b)| a.to_bits()==(*b as f32).to_bits()));
+        }
     }
 
     #[test]

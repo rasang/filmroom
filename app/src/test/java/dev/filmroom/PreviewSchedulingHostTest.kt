@@ -38,6 +38,173 @@ class PreviewSchedulingHostTest {
     private fun seed(s:MutableStateFlow<EditorUiState>){
         s.value=EditorUiState(photo=PhotoSource(File("unused"),"test","image/jpeg",6000,4000,0),original=Bitmap.createBitmap(768,512,Bitmap.Config.ARGB_8888))
     }
+    @Test fun filmSwitchStartsEarlyAndCountsQuickTimeTowardSettling()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Long,Boolean>>()
+            var cost=0L
+            vm.renderPreview={_,_,_,detail->
+                calls+=testScheduler.currentTime to detail
+                if(!detail && cost>0){
+                    delay(cost)
+                    org.robolectric.shadows.ShadowSystemClock.advanceBy(cost,java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            vm.parameters(EditorState());advanceUntilIdle()
+            for((stock,ms) in listOf("kodak_ektar_100" to 140L,"kodak_portra_400" to 10L)){
+                calls.clear();cost=ms
+                val start=testScheduler.currentTime
+                vm.parameters(s.value.parameters.copy(filmStock=stock));advanceUntilIdle()
+                assertEquals(listOf(false,true),calls.map{it.second})
+                assertEquals(24L,calls.first().first-start)
+                assertEquals(maxOf(ms,EditorViewModel.REFINEMENT_SETTLE_MS),calls.last().first-calls.first().first)
+                assertEquals(stock,s.value.renderedParameters?.filmStock);assertTrue(s.value.canExport)
+            }
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun pickerStockQuickRunsDuringFoldButOnlyCurrentVisibleStockCanRefine()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(scenario in listOf("fold","background","superseded")){
+                val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val calls=mutableListOf<Pair<EditorState,Boolean>>()
+                val initial=EditorState()
+                val choice=initial.copy(filmStock="kodak_ektar_100")
+                vm.renderPreview={_,p,_,detail->
+                    calls+=p to detail
+                    if(!detail && p==choice){
+                        delay(140)
+                        org.robolectric.shadows.ShadowSystemClock.advanceBy(140,java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                    Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                }
+                vm.parameters(initial);advanceUntilIdle();calls.clear()
+                vm.filmPickerExpanded=true
+                vm.parameters(choice)
+                advanceTimeBy(24);runCurrent()
+                assertEquals(listOf(choice to false),calls)
+                advanceTimeBy(140);runCurrent()
+                assertEquals(choice,s.value.renderedParameters);assertTrue(s.value.canExport)
+                advanceTimeBy(80);runCurrent()
+                assertEquals(listOf(choice to false),calls)
+                val latest=choice.copy(brightness=.6f)
+                if(scenario=="superseded")vm.parameters(latest)
+                if(scenario=="background")vm.setPreviewForeground(false)
+                advanceTimeBy(1);runCurrent() // 245 ms picker fold
+                vm.filmPickerExpanded=false;runCurrent()
+                if(scenario=="superseded"){
+                    assertEquals(listOf(choice to false),calls)
+                    advanceUntilIdle()
+                    assertEquals(listOf(choice to false,latest to false,latest to true),calls)
+                    assertEquals(latest,s.value.renderedParameters)
+                }else{
+                    if(scenario=="background"){
+                        advanceUntilIdle();assertEquals(listOf(choice to false),calls)
+                        vm.setPreviewForeground(true);runCurrent()
+                    }
+                    assertEquals(listOf(choice to false,choice to true),calls)
+                    assertEquals(choice,s.value.renderedParameters);assertEquals(768,s.value.rendered!!.width)
+                }
+                vm.cancel()
+            }
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun stableFirstMistMoveStartsEarlyAndUpUsesTheInFlightQuick()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Float,Boolean>>()
+            vm.renderPreview={_,p,_,detail->
+                calls+=p.diffusionStrength to detail
+                if(!detail)delay(90)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val first=EditorState(diffusionFilter="black_pro_mist")
+            vm.parameters(first);advanceUntilIdle();calls.clear()
+            val drag=vm.beginParameterDrag()
+            val latest=first.copy(diffusionStrength=1.18f)
+            vm.moveParameterDrag(drag,latest)
+            advanceTimeBy(23);runCurrent();assertTrue(calls.isEmpty())
+            advanceTimeBy(1);runCurrent();assertEquals(listOf(1.18f to false),calls)
+            advanceTimeBy(22);vm.finishParameterDrag(drag,touchUp=true)
+            advanceTimeBy(68);runCurrent()
+            assertEquals(listOf(1.18f to false,1.18f to true),calls)
+            assertEquals(latest,s.value.renderedParameters);assertTrue(s.value.canExport)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun releaseAfterOvertakingAnEarlyMistQuickDrainsItAndSkipsTheNextTimer()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Float,Boolean>>()
+            var late:Bitmap?=null
+            vm.renderPreview={_,p,_,detail->
+                calls+=p.diffusionStrength to detail
+                if(p.diffusionStrength==.8f)delay(90)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                    .also{if(p.diffusionStrength==.8f)late=it}
+            }
+            val first=EditorState(diffusionFilter="black_pro_mist")
+            vm.parameters(first);advanceUntilIdle();calls.clear()
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,first.copy(diffusionStrength=.8f));advanceTimeBy(32)
+            vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.2f))
+            vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.6f))
+            vm.finishParameterDrag(drag,touchUp=true)
+            advanceTimeBy(81);runCurrent()
+            assertEquals(listOf(.8f to false),calls)
+            assertEquals(first,s.value.renderedParameters);assertFalse(s.value.canExport)
+            advanceTimeBy(1);runCurrent()
+            assertTrue(checkNotNull(late).isRecycled)
+            assertEquals(listOf(.8f to false,1.6f to false,1.6f to true),calls)
+            assertEquals(first.copy(diffusionStrength=1.6f),s.value.renderedParameters);assertTrue(s.value.canExport)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun movingOrInterruptedMistKeepsNormalDeadlineAndOnlyLatestQuick()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(scenario in listOf("moving","interrupted","released","replaced","busyMain")){
+                val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val calls=mutableListOf<Pair<Float,Boolean>>()
+                vm.renderPreview={_,p,_,detail->
+                    calls+=p.diffusionStrength to detail
+                    Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                }
+                val first=EditorState(diffusionFilter="black_pro_mist")
+                vm.parameters(first);advanceUntilIdle();calls.clear()
+                val drag=vm.beginParameterDrag()
+                vm.moveParameterDrag(drag,first.copy(diffusionStrength=.8f));advanceTimeBy(16)
+                when(scenario){
+                    "interrupted"->vm.finishParameterDrag(drag,touchUp=false)
+                    "replaced"->vm.moveParameterDrag(vm.beginParameterDrag(),first.copy(diffusionStrength=1.2f))
+                    else->vm.moveParameterDrag(drag,first.copy(diffusionStrength=1.2f))
+                }
+                if(scenario=="busyMain"){
+                    org.robolectric.shadows.ShadowSystemClock.advanceBy(80,java.util.concurrent.TimeUnit.MILLISECONDS)
+                    advanceTimeBy(8);runCurrent()
+                    assertEquals(listOf(1.2f to false),calls)
+                    vm.cancel();continue
+                }
+                advanceTimeBy(20);runCurrent()
+                assertTrue(calls.isEmpty())
+                if(scenario=="released"){
+                    vm.finishParameterDrag(drag,touchUp=true);runCurrent()
+                    assertEquals(listOf(1.2f to false,1.2f to true),calls)
+                }else{
+                    advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS-37);runCurrent()
+                    assertTrue(calls.isEmpty())
+                    advanceTimeBy(1);runCurrent()
+                    assertEquals(listOf((if(scenario=="interrupted").8f else 1.2f) to false),calls)
+                }
+                vm.cancel()
+            }
+        } finally {Dispatchers.resetMain()}
+    }
     @Test fun liveDisabledIdlePrewarmStillRefinesFilmAndParameterChanges()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

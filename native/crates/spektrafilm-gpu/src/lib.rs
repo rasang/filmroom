@@ -697,7 +697,7 @@ impl DiffusionScatteredGpu<'_> {
         cw > 0 && ch > 0 && ex <= self.small_w && ey <= self.small_h
             && cx <= x && cy <= y && ex >= x + w && ey >= y + h
             && self.field.len() == len && self.p_s.is_finite()
-            && self.field.iter().all(|v| v.is_finite())
+            && finite_f32(self.field)
     }
 }
 
@@ -986,6 +986,25 @@ mod rectangular_field_tests {
         view.crop = crop;
         view.d = 0;
         assert!(!view.valid_for(7, 5));
+    }
+    #[test]
+    fn scatter_rejects_nonfinite_values_across_rows_and_outside_the_tile() {
+        // Uneven RGB rows cross vector boundaries. An early tile samples
+        // only part of the global field, but validation must cover it all.
+        let valid = |field: &[f32]| DiffusionScatteredGpu {
+            field, small_w: 11, small_h: 5, d: 3, p_s: 0.5,
+            band_x0: 3, band_y0: 3, crop: [0, 0, 11, 5],
+        }.valid_for(3, 4);
+        let mut values = [f32::MAX; 11 * 5 * 3];
+        assert!(valid(&values));
+        for i in 0..values.len() {
+            for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                values[i] = v;
+                assert!(!valid(&values), "invalid component {i}");
+            }
+            values[i] = f32::MAX;
+        }
+        assert!(valid(&values));
     }
     #[test]
     fn edge_crop_clamps_at_global_image_not_tile_boundary() {

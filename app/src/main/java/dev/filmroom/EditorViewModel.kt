@@ -61,7 +61,12 @@ data class EditorUiState(
 }
 
 class EditorViewModel(application: Application): AndroidViewModel(application) {
-    companion object { const val ENGINE_EDGE=dev.filmroom.engine.NativeMemoryPolicy.DETAIL_PREVIEW_EDGE; internal const val SCIENCE_DEBOUNCE_MS=64L; internal const val REFINEMENT_SETTLE_MS=50L }
+    companion object {
+        const val ENGINE_EDGE=dev.filmroom.engine.NativeMemoryPolicy.DETAIL_PREVIEW_EDGE
+        internal const val SCIENCE_DEBOUNCE_MS=64L
+        internal const val REFINEMENT_SETTLE_MS=50L
+        private const val FIRST_EDIT_MS=24L
+    }
     // Enabled only in this isolated integration candidate; not merged or published.
     internal var localDetailEnabled=true
     internal var detailInvalidator:(()->Unit)?=null
@@ -85,7 +90,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private var renderJob: Job?=null
     private var operationJob: Job?=null
     private var generation=0L
-    private data class RefinementTarget(val photo:PhotoSource?,val science:String,val sliderReleasedAt:Long?=null)
+    private data class RefinementTarget(
+        val photo:PhotoSource?,val science:String,val sliderReleasedAt:Long?=null,val filmQuickStartedAt:Long?=null
+    )
     private var pendingRefinement:RefinementTarget?=null
     // Only successive uncommitted slider edits share this identity. A detached
     // control may never receive UP, so a new DOWN also ends the prior gesture.
@@ -130,6 +137,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             updateRefinementVisibility()
         }
     private val canRefinePreview get() = previewForeground && !filmPickerExpanded
+    // A picker click commits the stock before the fold animation starts.
+    // Its QUICK may run under the fold. REFINED still requires canRefinePreview.
+    private fun canLeadQuick(stockChange:Boolean)=previewForeground && (stockChange || !filmPickerExpanded) &&
+        !mutable.value.exporting && !exportRenderingActive
     /** Speculative idle work is separate from the visible preview's refinement. */
     fun setPrewarmForeground(foreground:Boolean) { idlePrewarmer.setForeground(foreground) }
     /** Both the ordinary photo and the Live cover consume whole-photo REFINED frames. */
@@ -405,7 +416,17 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(commit)parameterDrag=null
         if(!mutable.value.editable) return
         compositionGestureActive=false
-        val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(next)
+        val before=mutable.value
+        val scienceChanged=previewScience(before.parameters)!=previewScience(next)
+        // Only an explicit stock change or the first strength sample can lead.
+        // Keep the usual cadence for subsequent moves, interrupted edits and cold photos.
+        val earlyStart=(
+            (commit && before.parameters.filmStock!=next.filmStock) ||
+            (!commit && drag?.edited==false && next.diffusionFilter=="black_pro_mist" &&
+                before.parameters.diffusionFilter==next.diffusionFilter && before.parameters.diffusionStrength!=next.diffusionStrength)
+        ) && before.canExport && !before.compare && canLeadQuick(stockChange=commit) &&
+            before.photo===processedPhoto && before.compositionSource===processedBitmap && processedBitmap?.isRecycled==false &&
+            before.rendered?.isRecycled==false && before.parameters.profileCorrections==next.profileCorrections
         val refineOnCommit=commit && (scienceChanged || (drag?.edited==true && mutable.value.parameters==next))
         if(scienceChanged && !commit){
             if(drag==null)parameterDrag=ParameterDrag(true) else drag.edited=true
@@ -427,7 +448,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             pendingPresentationSettled=true;return
         }
         // Exact final presentation is scheduled only for committed crop edits.
-        if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted,drag=parameterDrag)
+        if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted,drag=parameterDrag,earlyStart=earlyStart)
         else if(processedPhoto===mutable.value.photo && processedScience==previewScience(next))scheduleRender(settled=false,presentationOnly=true,requestRefinement=false,inputStarted=inputStarted)
     }
     fun undo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.undo();applyHistory() }
@@ -591,7 +612,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         try { return withTimeoutOrNull(ms){wake.await()}==null }
         finally { if(previewDelay===wake)previewDelay=null }
     }
-    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null) {
+    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false) {
         idlePrewarmer.stop()
         if(previewSchedulerClosed || !mutable.value.startupReady)return
         val s=mutable.value;var source=s.original ?: return
@@ -634,6 +655,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val requestStarted=inputStarted
         val requestTiming=PreviewTiming(requestStarted).also{it.mark(PreviewTimingPoint.SCHEDULED)}
         val request=++generation
+        // Resume only the exact QUICK that was adopted before the picker closed.
+        // A replacement photo, generation, or presentation must use the normal path.
+        val resumedFilmStart=if(settled && effectivePresentationOnly && cachedPresentation && !processedDetailed &&
+            canRefinePreview && !exportRenderingActive)
+            pendingRefinement?.filmQuickStartedAt?.takeIf{stillShowingQuick(checkNotNull(processedBitmap),params,request)}
+        else null
         if(diagnosticSourceToken==0L || diagnosticPhoto?.get()!==activePhoto){diagnosticPhoto=activePhoto?.let{java.lang.ref.WeakReference(it)};diagnosticSourceToken=PreviewDiagnosticContext.nextSourceToken()}
         val diagnosticToken=diagnosticSourceToken
         val diagnosticFingerprint=PreviewDiagnosticContext.fingerprint(params)
@@ -651,7 +678,22 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         renderJob=viewModelScope.launch {
             try {
                 val debounceMs=if(cachedPresentation || effectivePresentationOnly)16L else if(skipScienceDebounce)0L else SCIENCE_DEBOUNCE_MS
-                debounceElapsed=waitForPreviewDeadline(debounceMs,activePhoto)
+                var overlapFilmSettle=false
+                if(earlyStart && debounceMs==SCIENCE_DEBOUNCE_MS && !needsRawRedevelop) {
+                    // A fresh MOVE, another gesture or an interception during this
+                    // short window keeps the original deadline. Only a full deadline
+                    // may be carried through the mailbox. UP can wake either wait.
+                    val started=android.os.SystemClock.elapsedRealtime()
+                    if(waitForPreviewDeadline(FIRST_EDIT_MS,activePhoto)){
+                        if(request==generation && (settled || parameterDrag===drag) && canLeadQuick(stockChange=settled)) {
+                            overlapFilmSettle=settled
+                        } else {
+                            // Main may have been busy beyond the first timeout.
+                            val spent=maxOf(FIRST_EDIT_MS,android.os.SystemClock.elapsedRealtime()-started)
+                            debounceElapsed=waitForPreviewDeadline((SCIENCE_DEBOUNCE_MS-spent).coerceAtLeast(0L),activePhoto)
+                        }
+                    }
+                } else if(resumedFilmStart==null)debounceElapsed=waitForPreviewDeadline(debounceMs,activePhoto)
                 requestTiming.mark(PreviewTimingPoint.DEBOUNCE_END)
                 if(request!=generation || mutable.value.photo!==activePhoto)return@launch
                 if(activePhoto?.rawProfileCorrections!=null && activePhoto!!.rawProfileCorrections!=params.profileCorrections){
@@ -816,9 +858,16 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                             when(disposition){PreviewDisposition.CANCELLED->PreviewTimingTerminal.CANCELLED;PreviewDisposition.STALE_SOURCE->PreviewTimingTerminal.STALE_SOURCE;PreviewDisposition.STALE_GENERATION->PreviewTimingTerminal.STALE_GENERATION;PreviewDisposition.CACHE_ONLY->PreviewTimingTerminal.CACHE_ONLY;else->PreviewTimingTerminal.FAILED},disposition)
                     }
                 }
-                var refineRequested=pendingRefinement?.let{it.photo===activePhoto && it.science==science}==true
-                if(cached!=null && !cachedDetailed && settled && requestRefinement && !effectivePresentationOnly &&
-                    refineRequested && pendingRefinement?.sliderReleasedAt!=null && canRefinePreview &&
+                val targetRequest=pendingRefinement?.takeIf{it.photo===activePhoto && it.science==science}
+                val filmQuickStart=if(overlapFilmSettle && cached==null && targetRequest!=null) {
+                    val now=android.os.SystemClock.elapsedRealtime()
+                    pendingRefinement=targetRequest.copy(filmQuickStartedAt=now)
+                    now
+                } else resumedFilmStart
+                var refineRequested=targetRequest!=null
+                val releasedQuick=requestRefinement && !effectivePresentationOnly && targetRequest?.sliderReleasedAt!=null
+                if(cached!=null && !cachedDetailed && settled && (releasedQuick || resumedFilmStart!=null) &&
+                    refineRequested && canRefinePreview &&
                     !exportRenderingActive && stillShowingQuick(cached,params,request)) {
                     responsivePhotoEdge=maxOf(cached.width,cached.height)
                 }else if(cached!=null){
@@ -851,7 +900,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     // do not create new requests. During export QUICK stays usable and edits remain
                     // light; completion/cancel/failure resumes only the latest photo+science.
                     if(!canRefinePreview || exportRenderingActive)return@launch
-                    waitForPreviewDeadline(REFINEMENT_SETTLE_MS,activePhoto)
+                    // A committed stock has already been settling while QUICK rendered.
+                    // Still let Main publish it and process a new choice before refinement.
+                    val elapsed=filmQuickStart?.let{android.os.SystemClock.elapsedRealtime()-it} ?: 0L
+                    if(elapsed>=REFINEMENT_SETTLE_MS)yield()
+                    else waitForPreviewDeadline(REFINEMENT_SETTLE_MS-elapsed,activePhoto)
                     if(!canRefinePreview || exportRenderingActive || compositionGestureActive || request!=generation || mutable.value.photo!==activePhoto)return@launch
                     try {
                         val target=minOf(detailPreviewEdge(source),maxOf(source.width,source.height))

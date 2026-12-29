@@ -194,8 +194,9 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         }
         let previous=surfaces.negative.take();
         let replay=previous.is_some();
+        let limit=u64::from(prepass.expanded_width)*u64::from(prepass.expanded_rows);
         let read=|x:u32,y:u32,w:u32,h:u32|->Option<Vec<f32>> {
-            if check_cancellation(engine,generation).is_err(){return None;}
+            if u64::from(w)*u64::from(h)>limit || check_cancellation(engine,generation).is_err(){return None;}
             let mut out=Vec::new();out.try_reserve_exact(w as usize*h as usize*3).ok()?;
             for yy in y..y+h {let begin=((yy*width+x)*3)as usize;out.extend_from_slice(&input[begin..begin+w as usize*3]);}
             Some(out)
@@ -208,8 +209,8 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
             mode="optics";
             reused
         } else {
-            pipe.diffusion_scattered_fields_gpu_preview_controlled(width,height,prepass.width,prepass.rows,read,
-                ||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(||error("GPU_EXECUTION_FAILED"))?
+            pipe.diffusion_scattered_fields_gpu_preview_bounded([width,height],[prepass.width,prepass.rows],limit,
+                read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(||error("GPU_EXECUTION_FAILED"))?
         };
         prepass_us=field_start.elapsed().as_micros() as u64;
         check_cancellation(engine,generation)?;

@@ -8,6 +8,8 @@ import java.nio.ByteOrder
 import kotlin.math.floor
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import dev.filmroom.engine.NativeFilmBridge
 
 /** Immutable, bounded linear-sRGB engine input. Display encoding must never feed RAW effects. */
 class LinearPreview internal constructor(val width:Int,val height:Int,private val storage:ByteBuffer) {
@@ -24,19 +26,29 @@ object LinearSpool {
     /** The independent refinement source leaves the ordinary 768 preview cache untouched. */
     internal fun refinedPreview(file:File,width:Int,height:Int,job:CoroutineContext,maxEdge:Int=dev.filmroom.engine.NativeMemoryPolicy.REFINED_PREVIEW_EDGE):LinearPreview {
         require(maxEdge in 1..dev.filmroom.engine.NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE)
-        return boundedLinearPreview(file,width,height,maxEdge,job)
+        return boundedLinearPreview(file,width,height,maxEdge,job,refined=true)
     }
     private fun validateSource(file:File,width:Int,height:Int,job:CoroutineContext) {
         job.ensureActive()
         // Reject a stale or truncated spool before allocating a full zoom frame.
         require(file.length()==LinearRgb.byteCount(width,height))
     }
-    private fun boundedLinearPreview(file:File,width:Int,height:Int,maxEdge:Int,job:CoroutineContext):LinearPreview {
+    private fun boundedLinearPreview(file:File,width:Int,height:Int,maxEdge:Int,job:CoroutineContext,refined:Boolean=false):LinearPreview {
         validateSource(file,width,height,job)
         val size=PhotoLimits.fit(width,height,maxEdge)
         val data=ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(size.width,size.height),12)).order(ByteOrder.nativeOrder())
-        val floats=data.asFloatBuffer()
-        rows(file,width,height,size.width,size.height,job){_,row->floats.put(row)}
+        // Only an unavailable native entry can select the old reader. Never
+        // publish, retry or cache a partial, invalid or cancelled native frame.
+        val native=if(refined && size.width*size.height>=512*1024 && NativeFilmBridge.loadError==null) {
+            try {
+                NativeFilmBridge.nativeRefinedSource(file.absolutePath,width,height,size.width,size.height,data){job.isActive}
+            } catch(_:UnsatisfiedLinkError) { null }
+        } else null
+        job.ensureActive()
+        if(native==null) {
+            val floats=data.asFloatBuffer()
+            rows(file,width,height,size.width,size.height,job){_,row->floats.put(row)}
+        } else require(native){"Invalid linear preview source"}
         job.ensureActive()
         return LinearPreview(size.width,size.height,data)
     }

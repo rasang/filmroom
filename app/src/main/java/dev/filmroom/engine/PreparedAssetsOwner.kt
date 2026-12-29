@@ -13,19 +13,37 @@ internal class PreparedAssetsOwner(
     private val reserve:(Long,()->Unit)->AutoCloseable,
 ) : AutoCloseable {
     private val lock=Any()
-    private data class Owned(val handle:Long,val serial:Long,val lease:AutoCloseable)
+    private data class Owned(val handle:Long,val serial:Long,val lease:AutoCloseable,var zoomOnly:Boolean)
     private var current:Owned?=null
     private var serial=0L
     private var closed=false
 
-    fun prepare(handle:Long):Boolean=synchronized(lock) {
+    fun prepare(handle:Long):Boolean=prepare(handle,zoomOnly=false)
+
+    /** Last priority. The active frame, decoded source and full stage cache
+     * have first refusal. The passive limiter never waits or evicts to admit us. */
+    fun prepareZoom(handle:Long,edge:Int,pixels:Long,stageBytes:Long,allowed:Boolean):Boolean {
+        if(!allowed || edge!=2048 || stageBytes<PreviewStageCacheOwner.refinedTargetBytes(pixels,edge)) {
+            retireZoom()
+            return false
+        }
+        return prepare(handle,zoomOnly=true)
+    }
+    fun retireZoom()=synchronized(lock) {
+        if(current?.zoomOnly==true)retireLocked()
+    }
+    private fun prepare(handle:Long,zoomOnly:Boolean):Boolean=synchronized(lock) {
         check(!closed){"Prepared asset owner closed"}
         require(handle>0)
-        if(current?.handle==handle)return true
+        current?.takeIf{it.handle==handle}?.let {
+            // A shared handle must keep ordinary preview/prewarm ownership.
+            if(!zoomOnly)it.zoomOnly=false
+            return true
+        }
         retireLocked()
         val token=++serial
         val lease=try {reserve(BYTES){retire(token)}} catch(_:NativeWorkUnavailable){return false}
-        current=Owned(handle,token,lease)
+        current=Owned(handle,token,lease,zoomOnly)
         try {configureNative(handle,BYTES)} catch(t:Throwable) {
             try {retireLocked()} catch(retirement:Throwable) {t.addSuppressed(retirement)}
             throw t

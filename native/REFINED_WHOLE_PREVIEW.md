@@ -29,11 +29,24 @@ and alignment. The scoped f32 borrow ends before writing the destination.
 Writable input, editor and picker calls still make their own copy. Every
 route charges the full external buffer and validates all input samples.
 
+On a large linear source the native reader interpolates two little-endian
+float rows into that private buffer. It uses the same clamped sample centres,
+float operation order and finite-output checks as LinearSpool. It polls the
+job every eight output rows and before handoff. Only missing native support
+selects the previous Kotlin path. A read error or cancellation discards the
+unpublished destination. Ordinary import, export and history decoding are
+unchanged.
+
 The active budget remains 128–512 MiB. The initial admission uses
 `gpu_export::tile_plan`. Plan ABI 3 gives the prepass and main grids separately.
 Both Rust and Kotlin count the largest clipped expansion and actual overlap of
-each grid. The prepass retains its reduction order. Only completed fields enter
-the main pass, which may rebalance the grid within its admitted tile bound.
+each grid. The pointwise camera prepass can regroup independent, complete
+GPU boxes within that pixel limit. It keeps the summation order inside each
+box and clips only at image edges. Highlight and print prepasses keep the
+original grid. Only completed fields enter the main pass. At 2048 the planner
+also checks the transposed grid under the same binding and memory limits. It
+uses it only for strictly fewer tiles without additional expanded work or
+loss of an existing cache level. Image coordinates never transpose.
 Absolute grain coordinates, pitch, full-image metering, highlight maximum and
 spatial support always refer to the whole grid.
 
@@ -57,7 +70,10 @@ a grid that failed the original preflight.
 Both include the relevant PSF and field metadata. The second full-image
 surface can be captured only after the final fence and tile-pool drop.
 The quick preview, decoded source, displayed bitmap and prepared assets
-retain their own separate charges.
+retain their own separate charges. After the full stage lease succeeds,
+the zoom engine may request a revocable 8 MiB lease for prepared spectral
+data at 2048. It can reuse that preparation from a successful 3072 probe
+through the matching render. A rejected probe leaves the 2048 result intact.
 
 ## Reusing completed stages
 
@@ -80,6 +96,11 @@ including 64 KiB per entry for bookkeeping.
 
 The key includes actual input bits, mapping and data revision, camera
 metering and settings, media, seed, profile, driver and both tile grids.
+Large frames use three ordered SHA-256 digests over all input bytes and a
+length-bound digest of those parts for the in-process lookup. The same
+partitioning applies on single-threaded devices. Two shared CPU helpers
+with 512 KiB stacks inside the fixed reserve can assist that pass and the
+strided display conversion. All work joins before the buffer is released.
 The camera field additionally checks the exact blur grid, sigmas and
 coefficients. A changed asset revision clears the entry. Post-grain replay
 requires matching GPU device and tile rectangles. The owner rechecks the
@@ -90,8 +111,10 @@ passive ownership while an in-flight frame remains fully charged.
 
 For multiscale preview tiles of at most 1,048,576 pixels, short optical
 kernels can share a fence every three blur jobs. Bounded DIR work can share
-the existing outer DIR fence. Simple print and scan lookups can share the
-final map when both grids are used and no intervening owner needs retirement.
+the existing outer DIR fence. A bounded camera scatter mix can share the
+front submission. The camera completion fence still precedes retirement.
+Simple print and scan lookups or a direct film scan can share the final
+map when no intervening owner needs retirement.
 Physical reflections, large kernels and incompatible settings retain their
 original boundaries. The shader order and scratch retirement points are
 unchanged. Export and quick preview use their existing schedules.

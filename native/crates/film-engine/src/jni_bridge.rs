@@ -297,6 +297,7 @@ fn write_preview_bitmap(
 ) -> Result<()> {
     let (encoder, build_us) = mobile::PreviewEncoder::prepare();
     io.preview_lut_build_us = build_us;
+    let bands = mobile::Bands::for_pixels(pixels.len()/3);
     let access = Instant::now();
     let (ptr, guard) = bitmap_lock(env, dst)?;
     let (width, height, stride) = (info.width as usize, info.height as usize, info.stride as usize);
@@ -308,7 +309,7 @@ fn write_preview_bitmap(
     let out = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
     let lock_time = access.elapsed();
     let write = Instant::now();
-    encoder.write(pixels, out, stride, width, height);
+    encoder.write_rows(pixels, out, stride, width, height, bands);
     io.preview_rgba_us = write.elapsed().as_micros() as u64;
     let unlock = Instant::now();
     guard.finish()?;
@@ -666,6 +667,30 @@ mod prepared_asset_preview_metrics_tests {
 #[cfg(any(test,target_os="android"))]
 #[path="source_preview.rs"]
 mod source_preview;
+
+#[cfg(any(test,target_os="android"))]
+#[path="refined_source.rs"]
+mod refined_source;
+
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRefinedSource(
+    mut env:JNIEnv<'_>, _this:JObject<'_>, path:JString<'_>, w:jint, h:jint, tw:jint, th:jint,
+    dst:JByteBuffer<'_>, active:JObject<'_>,
+) -> jni::sys::jboolean {
+    let ok=catch_unwind(AssertUnwindSafe(||->Result<()> {
+        let count=refined_source::samples([w,h],[tw,th]).map_err(jerr)?;
+        let source=string(&mut env,&path)?;
+        let ptr=buffer(&mut env,&dst,count*4,true)?;
+        // The Kotlin caller owns this fresh writable allocation exclusively
+        // until JNI returns. The cancellation callback only reads the job.
+        let pixels=unsafe{std::slice::from_raw_parts_mut(ptr.cast::<f32>(),count)};
+        refined_source::resample(std::path::Path::new(&source),[w,h],[tw,th],pixels,||
+            env.call_method(&active,"getAsBoolean","()Z",&[]).and_then(|v|v.z()).unwrap_or(false)
+        ).map_err(jerr)
+    }));
+    u8::from(matches!(ok,Ok(Ok(()))))
+}
 
 #[cfg(target_os="android")]
 #[unsafe(no_mangle)]

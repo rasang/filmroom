@@ -189,6 +189,7 @@ impl Tile {
 /// remain in place. In particular, never enable the export optical kernels.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub(super) struct Batches {
+    pub camera_mix: bool,
     pub optics: bool,
     pub dir: bool,
     pub tail: bool,
@@ -202,6 +203,10 @@ impl Batches {
         {
             return Self::default();
         }
+        // A precomputed field needs a single pointwise bilinear mix. Its
+        // upload and GPU crop are both reserved during the main tile phase.
+        let camera_mix = p.diffusion_scattered.is_some() && p.diffusion.is_none()
+            && p.neutral_media.is_none();
         let optics = p.halation.as_ref().is_some_and(|h| {
             h.halation_n_bounces <= 4
                 && (0.0..=8.0).contains(&h.scatter_core_px)
@@ -214,12 +219,12 @@ impl Batches {
             (0.0..=4.0).contains(&d.diffusion_size_px)
                 && (0.0..=12.0).contains(&d.diffusion_tail_px)
         });
-        let tail = p.print_grid.is_some() && p.scan_grid.is_some() && !p.scan_film
+        let tail = (p.scan_film || p.print_grid.is_some()) && p.scan_grid.is_some()
             && p.gamut.as_ref().is_none_or(|g| g.mode == 3)
             && p.enlarger_diffusion.is_none() && p.enlarger_scattered.is_none()
             && p.neutral_media.is_none() && p.glare.is_none()
             && p.scanner_lens_blur_px.is_none_or(|s| (0.0..=2.0).contains(&s))
             && p.unsharp.is_none_or(|u| (0.0..=2.0).contains(&u.sigma_px));
-        Self { optics, dir, tail }
+        Self { camera_mix, optics, dir, tail }
     }
 }

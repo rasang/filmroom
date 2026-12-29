@@ -1,6 +1,7 @@
 //! The JPEG quantizer's interval lookup, with the *preview* f64 transfer and rounding.
 //! A bucket never interpolates. Near a half-code or transfer break use the old formula.
 use std::{sync::OnceLock, time::Instant};
+use super::Bands;
 
 const SHIFT: u32 = 12;
 const FIRST: u32 = (127 - 16) << (23 - SHIFT);
@@ -58,10 +59,30 @@ impl PreviewEncoder {
     }
 
     pub(crate) fn write(self, pixels: &[f32], out: &mut [u8], stride: usize, width: usize, height: usize) {
+        self.write_rows(pixels, out, stride, width, height, Bands::for_pixels(pixels.len()/3));
+    }
+
+    pub(crate) fn write_rows(self, pixels: &[f32], out: &mut [u8], stride: usize, width: usize, height: usize, bands: Bands) {
         if width == 0 || height == 0 { return; }
         assert_eq!(width.checked_mul(height).and_then(|n| n.checked_mul(3)), Some(pixels.len()));
         let row_bytes = width.checked_mul(4).expect("preview row overflow");
         assert!(stride >= row_bytes && out.len().checked_sub(row_bytes).is_some_and(|n| n / stride >= height - 1));
+        // Only split at row boundaries. Padding after the last row can be
+        // absent, and any extra bytes after the last pixel remain untouched.
+        if height < 3 {
+            self.encode(pixels, out, stride, width);
+            return;
+        }
+        let rows = height / 3;
+        let (a, rest) = pixels.split_at(rows * width * 3);
+        let (b, c) = rest.split_at(rows * width * 3);
+        let (x, rest) = out.split_at_mut(rows * stride);
+        let (y, z) = rest.split_at_mut(rows * stride);
+        bands.run([(a,x), (b,y), (c,z)], |(src,dst)| self.encode(src, dst, stride, width));
+    }
+
+    fn encode(self, pixels: &[f32], out: &mut [u8], stride: usize, width: usize) {
+        let row_bytes = width * 4;
         for (src, row) in pixels.chunks_exact(width * 3).zip(out.chunks_mut(stride)) {
             for (rgb, dst) in src.chunks_exact(3).zip(row[..row_bytes].chunks_exact_mut(4)) {
                 dst.copy_from_slice(&[self.byte(rgb[0]), self.byte(rgb[1]), self.byte(rgb[2]), 255]);
@@ -127,4 +148,18 @@ mod tests {
         assert_eq!(&padded[..out.len()], out);
         assert!(padded[out.len()..].iter().all(|&b| b == 0xab));
     }
+
+    #[test]
+    fn long_strided_preview_matches_serial_including_padding_and_final_row() {
+        let (w,h) = (769, 1025);
+        let stride = w*4+7;
+        let data: Vec<_> = (0..w*h*3).map(|i| (i%1275) as f32/1024. - 0.1).collect();
+        let mut expected = vec![0xa7; stride*h-7];
+        let mut actual = expected.clone();
+        let encoder = PreviewEncoder::prepare().0;
+        encoder.encode(&data,&mut expected,stride,w);
+        encoder.write(&data,&mut actual,stride,w,h);
+        assert!(actual==expected);
+    }
+
 }

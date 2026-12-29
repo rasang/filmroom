@@ -2,11 +2,72 @@ package dev.filmroom.engine
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class PreparedAssetsOwnerTest {
+    @Test fun zoomOnlyBorrowsSpareCapacityAfterTheSourceAndFullStageLease()=runBlocking {
+        val mib=NativeMemoryPolicy.MIB
+        val limiter=NativeWorkLimiter()
+        // 512 active + 16 safety + 36 source + 104 stage, no room for spectral reuse yet.
+        var headroom=(64+2*(512+16+36+104))*mib
+        val memory={NativeMemorySnapshot(headroom,0,false)}
+        val reserve={bytes:Long,pressure:()->Unit -> limiter.retain(bytes,memory(),pressure)}
+        val stage=PreviewStageCacheOwner({_,_->},reserve)
+        val calls=mutableListOf<Long>()
+        val owner=PreparedAssetsOwner({_,b->calls+=b},reserve)
+        limiter.run(512*mib,memory) {
+            val source=limiter.retain(36*mib,memory()){fail("source evicted")}
+            assertTrue(stage.prepareRefined(9,"same",1536,2048,2048))
+            fun admit()=owner.prepareZoom(9,2048,1536L*2048,stage.reservedFor(9),true)
+            assertFalse(admit())
+            assertTrue(calls.isEmpty())
+            assertEquals(668*mib,limiter.reservedBytes())
+            headroom+=2*PreparedAssetsOwner.BYTES
+            repeat(4){assertTrue(admit())}
+            assertEquals(listOf(PreparedAssetsOwner.BYTES),calls)
+            assertEquals(668*mib+PreparedAssetsOwner.BYTES,limiter.reservedBytes())
+            owner.retireZoom()
+            assertEquals(listOf(PreparedAssetsOwner.BYTES,0L),calls)
+            assertEquals(104*mib,stage.reservedFor(9))
+            assertEquals(668*mib,limiter.reservedBytes())
+            owner.close();stage.close();source.close()
+        }
+        assertEquals(0L,limiter.reservedBytes())
+    }
+    @Test fun twoByThreeZoomFitsItsFullTargetBelowTheCeiling() {
+        val stage=PreviewStageCacheOwner({_,_->},{_,_->AutoCloseable{}})
+        val owner=PreparedAssetsOwner({_,_->},{_,_->AutoCloseable{}})
+        assertTrue(stage.prepareRefined(9,"portrait",1365,2048,2048))
+        val target=stage.reservedFor(9)
+        assertTrue(target in (64L*NativeMemoryPolicy.MIB+1) until PreviewStageCacheOwner.ZOOM_MAX_BYTES)
+        assertFalse(owner.prepareZoom(9,2048,1365L*2048,target-1,true))
+        assertTrue(owner.prepareZoom(9,2048,1365L*2048,target,true))
+        owner.close();stage.close()
+    }
+    @Test fun zoomTrimCannotRetireOrdinaryOrReplacementPreparedAssets() {
+        val full=PreviewStageCacheOwner.ZOOM_MAX_BYTES
+        val pixels=1536L*2048
+        val callbacks=mutableListOf<()->Unit>()
+        val calls=mutableListOf<Long>()
+        val owner=PreparedAssetsOwner({_,b->calls+=b},{_,p->callbacks+=p;AutoCloseable{}})
+        assertFalse(owner.prepareZoom(9,3072,pixels,full,true))
+        assertFalse(owner.prepareZoom(9,2048,pixels,full,false))
+        assertFalse(owner.prepareZoom(9,2048,pixels,64L*NativeMemoryPolicy.MIB,true))
+        assertTrue(calls.isEmpty())
+        assertTrue(owner.prepareZoom(9,2048,pixels,full,true))
+        assertFalse(owner.prepareZoom(9,2048,pixels,0L,true))
+        assertEquals(listOf(PreparedAssetsOwner.BYTES,0L),calls)
+        assertTrue(owner.prepareZoom(9,2048,pixels,full,true))
+        callbacks.first()()
+        assertTrue(owner.prepare(9))
+        owner.retireZoom()
+        assertEquals(listOf(PreparedAssetsOwner.BYTES,0L,PreparedAssetsOwner.BYTES),calls)
+        owner.close()
+        assertEquals(0L,calls.last())
+    }
     @Test fun oneLeasePerHandleAcrossAllParameterAndSizeChanges() {
         val calls=mutableListOf<Pair<Long,Long>>();var reserved=0L;var closes=0
         val owner=PreparedAssetsOwner({h,b->calls+=h to b},{b,_->reserved+=b;AutoCloseable{reserved-=b;closes++}})

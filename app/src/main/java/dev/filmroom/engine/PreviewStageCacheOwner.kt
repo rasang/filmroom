@@ -23,14 +23,15 @@ internal class PreviewStageCacheOwner(
         maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Boolean=synchronized(lock) {
         require(maxEdge==NativeMemoryPolicy.REFINED_PREVIEW_EDGE || maxEdge==2048)
         require(width in 1..maxEdge && height in 1..maxEdge)
-        val full=refinedBytes(width.toLong()*height)
+        val pixels=width.toLong()*height
+        val full=refinedBytes(pixels)
         val ceiling=if(maxEdge==2048)ZOOM_MAX_BYTES else REFINED_MAX_BYTES
         // A smaller lease remains useful. Don't drop a warm surface just
         // because an earlier full reservation did not fit alongside exports.
         current?.takeIf{it.handle==handle && it.identity==sourceRevision &&
             it.maxEdge==maxEdge && it.bytes in full..ceiling}?.let{return@synchronized true}
         val single=if(maxEdge==2048)64L*NativeMemoryPolicy.MIB else LEGACY_MAX_BYTES
-        val target=minOf(ceiling,Math.multiplyExact(full,3L))
+        val target=refinedTargetBytes(pixels,maxEdge)
         prepareBytes(handle,sourceRevision,target,maxEdge) ||
             (single in full until target && prepareBytes(handle,sourceRevision,single,maxEdge)) ||
             (full<target && prepareBytes(handle,sourceRevision,full,maxEdge))
@@ -74,6 +75,10 @@ internal class PreviewStageCacheOwner(
         const val METADATA_BYTES=64L*1024
         // One RGB f32 per stored pixel and native cache::OVERHEAD.
         fun refinedBytes(pixels:Long)=Math.addExact(Math.multiplyExact(pixels,12L),METADATA_BYTES)
+        fun refinedTargetBytes(pixels:Long,maxEdge:Int):Long {
+            val ceiling=if(maxEdge==2048)ZOOM_MAX_BYTES else REFINED_MAX_BYTES
+            return minOf(ceiling,Math.multiplyExact(refinedBytes(pixels),3L))
+        }
         fun candidateBytes(width:Int,height:Int)=Math.multiplyExact(Math.multiplyExact(width.toLong(),height.toLong()),48L)
         fun candidateFits(width:Int,height:Int,budgetMiB:Int):Boolean =
             runCatching { bytesFor(width,height) }.isSuccess && 96L*1024*1024+width.toLong()*height*512+candidateBytes(width,height)<=budgetMiB.toLong()*1024*1024

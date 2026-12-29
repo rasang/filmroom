@@ -29,6 +29,8 @@ internal class PreviewPresentationContext : kotlin.coroutines.AbstractCoroutineC
 object NativeFilmBridge {
     val loadError: String? = try { System.loadLibrary("film_engine"); null } catch (e: LinkageError) { e.message ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6c9f62a53f72) }
     external fun nativeMeasurePreview(input:ByteBuffer,width:Int,height:Int,method:String):String
+    external fun nativeRefinedSource(path:String,width:Int,height:Int,outWidth:Int,outHeight:Int,
+        dest:ByteBuffer,active:java.util.function.BooleanSupplier):Boolean
     external fun nativeExportSourcePreview(path: String, width: Int, height: Int, dest: Bitmap, firstRow: Int, rows: Int): Boolean
     external fun nativeEncodedReuseProbe(paramsJson:String):String
     external fun nativeSetPreviewCacheBudget(handle:Long,bytes:Long)
@@ -130,6 +132,8 @@ class FilmEngine(private val context: Context) {
         configureNative={ owner,bytes -> checkNativeResult(JSONObject(NativeFilmBridge.nativeSetPreparedAssetsBudget(owner,bytes))) },
         reserve={ bytes,onPressure -> NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},onPressure) },
     )
+    private fun supportsPreparedAssets(caps:JSONObject)=caps.opt("preparedSpectralCacheAbi")==1 &&
+        caps.opt("preparedSpectralCacheBudgetBytes").let { it==PreparedAssetsOwner.BYTES || it==PreparedAssetsOwner.BYTES.toInt() }
     private val refinedSources=dev.filmroom.io.RefinedPreviewSourceOwner(
         reserve={bytes,onPressure->NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},onPressure)},
     )
@@ -151,6 +155,7 @@ class FilmEngine(private val context: Context) {
                 refinedSources.retire()
                 // The owner keeps its charge if native retirement fails.
                 runCatching { refinedStageCache.retire() }
+                runCatching { preparedAssets.retireZoom() }
             }
         }
     }
@@ -264,7 +269,8 @@ class FilmEngine(private val context: Context) {
                 try {
                     val allowCache=!preImaging && refinementEdge<=2048 && PreviewNativeContract.supportsRefinedCache(capabilities)
                     val probeZoom=refinementEdge==NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE && capabilities.opt("zoomPlanAbi")==1
-                    return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge,allowCache,probeZoom)
+                    return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge,
+                        allowCache,probeZoom,supportsPreparedAssets(capabilities))
                 } catch(e:EngineException) {
                     // A large halo or other resident work can prevent the 1536 plan.
                     // Its leases have unwound. Allow one genuine 768 render, never a zoom substitute.
@@ -358,7 +364,7 @@ class FilmEngine(private val context: Context) {
         if(!PreviewNativeContract.supportsBitmap(caps))throw EngineException(EngineFailure.UNAVAILABLE)
         if(preImaging && caps.optInt("preImagingAbi")!=1)throw EngineException(EngineFailure.UNAVAILABLE)
         trace.previewStage(PreviewFailureStage.PREPARED_CACHE)
-        if(caps.optInt("preparedSpectralCacheAbi")==1 && caps.optLong("preparedSpectralCacheBudgetBytes")==PreparedAssetsOwner.BYTES) {
+        if(supportsPreparedAssets(caps)) {
             // Passive prepared bytes remain charged between renders, separately
             // from active preview scratch. Pressure can disable reuse safely.
             preparedAssets.prepare(created)
@@ -450,7 +456,8 @@ class FilmEngine(private val context: Context) {
      * result and tile working memory inside the SAME budget used by ordinary work.
      * Budget rejection may use the ordinary settled tier. Other failures keep QUICK. */
     private suspend fun renderRefined(photo:PhotoSource,parameters:EditorState,budget:Int,trace:OperationTrace,
-        timing:PreviewTiming?,capture:(Bitmap)->Unit,frameEdge:Int,allowCache:Boolean,probeZoom:Boolean):Bitmap {
+        timing:PreviewTiming?,capture:(Bitmap)->Unit,frameEdge:Int,allowCache:Boolean,probeZoom:Boolean,
+        preparedSupported:Boolean):Bitmap {
         val job=currentCoroutineContext()
         val sourceRevision=photo.previewSourceRevision()
         val zoom=frameEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE
@@ -469,6 +476,7 @@ class FilmEngine(private val context: Context) {
         val metering=if(parameters.autoExposure)PreviewMetering.resolve(photo,context.applicationContext.dataDir,parameters.metering){NativeWorkReservations.snapshot(context)}else null
         trace.previewStage(PreviewFailureStage.CREATE_HANDLE)
         val created=ensureHandle(data)
+        if(zoom && refinedStageCache.reservedFor(created)==0L)preparedAssets.retireZoom()
         fun parametersForFrame(border:BorderSnapshot?,identity:JSONObject?)=JSONObject(nativeParameters(parameters,"preview",budget)).apply {
             if(zoom)put("zoomRefinementEdge",frameEdge)
             identity?.let{put("previewSource",it)}
@@ -526,6 +534,18 @@ class FilmEngine(private val context: Context) {
                         refinedStageCache.prepareRefined(created,sourceRevision,width,height,frameEdge)
                     else { refinedStageCache.retire();false }
                     val cacheLimit=if(cacheAuthorized)refinedStageCache.reservedFor(created)else 0L
+                    // Zoom has its own engine, so it never passes through QUICK's
+                    // spectral admission. Reuse the same pressure-revocable owner.
+                    if(zoom) {
+                        job.ensureActive()
+                        trace.previewStage(PreviewFailureStage.PREPARED_CACHE)
+                        val allowed=preparedSupported && !ExportWorkAdmissions.prewarmBlocked
+                        // A successful 3072 probe built the same pipeline needed
+                        // by the real render. Keep only an existing, evictable
+                        // lease until JNI drains. Do not admit a new lease.
+                        if(plannedParams==null)preparedAssets.prepareZoom(created,frameEdge,width.toLong()*height,cacheLimit,allowed)
+                        else if(!allowed)preparedAssets.retireZoom()
+                    }
                     val identity=if(cacheAuthorized) {
                         trace.previewStage(PreviewFailureStage.CACHE_IDENTITY)
                         val mapping="refined-v1:${borrowed.sourceToken}:${sourceEdge}:${width}x${height}:linear=${input.linear!=null}"
@@ -556,17 +576,22 @@ class FilmEngine(private val context: Context) {
                     trace.previewStage(PreviewFailureStage.NATIVE_RESULT)
                     val result=JSONObject(native)
                     if(!job.isActive && PreviewNativeContract.confirmedRefinedCancellation(result)) {
+                        if(plannedParams!=null)preparedAssets.retireZoom()
                         confirmedDrain=true
                         job.ensureActive()
                     }
                     trace.mark(Stage.NATIVE_EXIT,GpuRuntimeInfo.fromNativeResult(result).copy(previewJniWallMs=jniMs))
                     checkNativeResult(result)
+                    if(plannedParams!=null)preparedAssets.retireZoom()
                     trace.previewStage(PreviewFailureStage.SOURCE_VALIDATION)
                     check(photo.previewSourceRevision()==sourceRevision){"Source changed during refinement"}
                     trace.previewStage(PreviewFailureStage.OUTPUT_VALIDATION)
                     val externalBytes=(composite?.buffer()?.capacity()?.toLong() ?: input.bitmap?.let{it.rowBytes.toLong()*it.height} ?: checkNotNull(input.linear).buffer().capacity().toLong())+destination.rowBytes.toLong()*height
                     check(PreviewNativeContract.refinedOutputMatches(result,width,height,budget,externalBytes,frameEdge,cacheAuthorized,cacheLimit)){"Invalid native refined-preview result/plan"}
-                    if(cacheAuthorized && result.getJSONObject("refinedPlan").opt("cacheMode")=="off")refinedStageCache.retire()
+                    if(cacheAuthorized && result.getJSONObject("refinedPlan").opt("cacheMode")=="off") {
+                        refinedStageCache.retire()
+                        if(zoom)preparedAssets.retireZoom()
+                    }
                     confirmedDrain=true
                     job.ensureActive()
                     if(border!=null) {

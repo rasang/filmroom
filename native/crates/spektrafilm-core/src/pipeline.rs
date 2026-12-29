@@ -681,6 +681,29 @@ impl DiffusionScatteredFields {
     }
 }
 
+/// Front is pointwise. When each complete d×d box is reduced by the
+/// GPU, regroup whole boxes within the preflighted pixel ceiling. Keep the
+/// original order of summation inside every box, including clipped edges.
+fn preview_box_grid([w,h]:[u32;2], old:[u32;2], d:u32, limit:u64) -> [u32;2] {
+    if limit==0 || w.max(h)>3072 {return old;}
+    let limit=limit.min(1024*1024);
+    let cost=|[x,y]:[u32;2]| (w.div_ceil(x)*h.div_ceil(y),u64::from(x.min(w))*u64::from(y.min(h)));
+    // As in tile_plan, only an entire axis may exceed 1024. The clipped
+    // pixel ceiling still applies to each job, including the last one.
+    let mut best=old;
+    for nx in 1..=16 {
+        let x=w.div_ceil(nx).div_ceil(d)*d;
+        if x>1024 && x<w {continue;}
+        for ny in 1..=16 {
+            let y=h.div_ceil(ny).div_ceil(d)*d;
+            if y>1024 && y<h {continue;}
+            let candidate=cost([x,y]);
+            if candidate.1<=limit && candidate<cost(best) {best=[x,y];}
+        }
+    }
+    if cost(best).0<cost(old).0 {best} else {old}
+}
+
 impl Pipeline {
     /// Create pipeline without spectral LUT (simplified path).
     pub fn new(film: Profile, print: Profile, mut params: RuntimeParams) -> Self {
@@ -2395,12 +2418,23 @@ impl Pipeline {
         checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, true)
+            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, Some(0))
+    }
+
+    /// Only the pointwise camera pass may use the space already charged
+    /// for clipped halos. Print, highlight and full spatial grids are fixed.
+    pub fn diffusion_scattered_fields_gpu_preview_bounded(
+        &self, [width,height]:[u32;2], [w,h]:[u32;2], expanded_pixels:u64,
+        read_rect: impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,
+        checkpoint: impl FnMut()->bool, backend:&dyn ComputeBackend,
+    )->Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_tiled_impl(width,height,w,h,w,h,
+            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels))
     }
 
     fn camera_box_tap(
         &self, data: &[f32], extent: [u32; 2], tile: TileContext, backend: &dyn ComputeBackend,
-        factor: u32, checkpoint: &mut dyn FnMut() -> bool,
+        factor: u32, preview: bool, checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
         use spektrafilm_gpu::{ChainImage, ChainStop, ChainStart};
         backend.reset_thread_resident_progress();
@@ -2409,9 +2443,16 @@ impl Pipeline {
             || (w % factor != 0 && tile.x.checked_add(w)? != tile.full_width)
             || (h % factor != 0 && tile.y.checked_add(h)? != tile.full_height) { return None; }
         self.validate_gpu_tile(data,w,h,tile,None,ChainStop::Front)?;
-        let mut params=self.params.clone();
-        params.camera.pixel_size_um_override=Some(self.full_image_pitch(tile.full_width,tile.full_height));
-        let pipe=self.clone().with_params(params);
+        let pitch=self.full_image_pitch(tile.full_width,tile.full_height);
+        let owned;
+        let pipe=if preview && self.params.camera.pixel_size_um_override==Some(pitch) {
+            self
+        } else {
+            let mut params=self.params.clone();
+            params.camera.pixel_size_um_override=Some(pitch);
+            owned=self.clone().with_params(params);
+            &owned
+        };
         let color=crate::color_reference::ColorReference::compute(&pipe.film,&pipe.print,
             &pipe.params,&pipe.print_illuminant,pipe.print_exposure_factor);
         let band=BandContext{ full_width:tile.full_width,
@@ -2434,7 +2475,7 @@ impl Pipeline {
         progress: impl FnMut(u64, u64),
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            front_width, front_height, read_rect, checkpoint, backend, progress, false)
+            front_width, front_height, read_rect, checkpoint, backend, progress, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2443,12 +2484,13 @@ impl Pipeline {
         front_width: u32, front_height: u32,
         mut read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
         mut checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
-        mut progress: impl FnMut(u64, u64), preview: bool,
+        mut progress: impl FnMut(u64, u64), preview_limit: Option<u64>,
     ) -> Option<DiffusionScatteredFields> {
         backend.reset_thread_resident_progress();
         if width == 0 || height == 0 || core_width == 0 || core_height == 0
             || front_width == 0 || front_height == 0
             || width.checked_mul(height).is_none() || !checkpoint() { return None; }
+        let preview=preview_limit.is_some();
         let (cam_plan, enl_plan) = self.gpu_diffusion_plans(width, height);
         let highlight = (self.params.film_render.halation.boost_ev != 0.0 || self.params.film_render.halation.headroom_active());
         let pitch = self.full_image_pitch(width, height);
@@ -2457,8 +2499,10 @@ impl Pipeline {
             (2..=32).contains(d) && !highlight && backend.supports_front_boxes()
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
             && *d<=front_width && *d<=front_height);
-        let (front_width,front_height)=boxes.map_or((front_width,front_height),
-            |d| (front_width/d*d,front_height/d*d));
+        let [front_width,front_height]=boxes.map_or([front_width,front_height],|d| {
+            let aligned=[front_width/d*d,front_height/d*d];
+            preview_box_grid([width,height],aligned,d,preview_limit.unwrap_or(0))
+        });
         let tiles = |w: u32, h: u32| u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h));
         let total = if highlight { tiles(front_width, front_height) } else { 0 }
             + cam_plan.as_ref().map_or(0, |p| tiles(front_width, front_height) + p.sigmas.len() as u64)
@@ -2517,7 +2561,7 @@ impl Pipeline {
                     let data = read_rect(tx, ty, tw, th)?;
                     let tile=TileContext {full_width:width,full_height:height,x:tx,y:ty};
                     if let Some(d) = reduced {
-                        let tap=self.camera_box_tap(&data,[tw,th],tile,backend,d,&mut checkpoint)?;
+                        let tap=self.camera_box_tap(&data,[tw,th],tile,backend,d,preview,&mut checkpoint)?;
                         let (sx,sy)=((tx/d) as usize,(ty/d) as usize);
                         acc.add_tile(&tap,sx,sy,[sx,sy,x1.div_ceil(d) as usize,y1.div_ceil(d) as usize])?;
                     } else {
@@ -4173,6 +4217,49 @@ mod resident_contract_tests {
         pipe.params.film_render.halation.back_reflection=false;
         pipe.params.film_render.halation.boost_ev=-1.;
         assert!(pipe.tap_gpu_film_log_preview_controlled(&image,&backend,||true).is_some(),"legacy behavior changed");
+    }
+
+    #[test]
+    fn preview_camera_boxes_cover_every_pixel_once_within_clipped_budget() {
+        for (w,h,old,limit,count) in [
+            (1536,2048,[510,378],760*628,7),
+            (1152,1536,[1152,510],1152*700,3),
+            (2047,1535,[342,561],590*810,7),
+        ] {
+            assert_eq!(preview_box_grid([w,h],old,3,0),old);
+            let [x,y]=preview_box_grid([w,h],old,3,limit);
+            assert_eq!(w.div_ceil(x)*h.div_ceil(y),count);
+            assert_eq!([x%3,y%3],[0,0]);
+            assert!((x<=1024 || x>=w) && (y<=1024 || y>=h));
+            let mut boxes=vec![0u8;(w.div_ceil(3)*h.div_ceil(3)) as usize];
+            for top in (0..h).step_by(y as usize) {
+                for left in (0..w).step_by(x as usize) {
+                    let (right,bottom)=((left+x).min(w),(top+y).min(h));
+                    assert!(u64::from(right-left)*u64::from(bottom-top)<=limit);
+                    for j in top/3..bottom.div_ceil(3) {
+                        for i in left/3..right.div_ceil(3) {
+                            boxes[(j*w.div_ceil(3)+i) as usize]+=1;
+                        }
+                    }
+                }
+            }
+            assert!(boxes.iter().all(|n|*n==1));
+        }
+    }
+
+    #[test]
+    fn preview_boxes_keep_factor_alignment_and_job_limits() {
+        for d in [2,3,4,5,8,16,32] {
+            for (w,h) in [(1535,2047),(2048,1536),(1979,743),(309,21)] {
+                let old=[512/d*d,380/d*d];
+                let limit=760*628;
+                let [x,y]=preview_box_grid([w,h],old,d,limit);
+                assert_eq!((x%d,y%d),(0,0));
+                assert!(u64::from(x.min(w))*u64::from(y.min(h))<=limit);
+                assert!(w.div_ceil(x)*h.div_ceil(y)<=w.div_ceil(old[0])*h.div_ceil(old[1]));
+                assert!((x<=1024 || x>=w) && (y<=1024 || y>=h));
+            }
+        }
     }
 
     #[test]

@@ -61,6 +61,27 @@ impl Layout {
 }
 
 
+/// tile_plan limits interior jobs to 1024 on each axis and searches by row.
+/// On a portrait grid a wide clipped border can leave an extra row of tiles.
+/// Try its transposed *plan* under the identical limits, without transposing
+/// the data, changing the field prepass, or rotating any image coordinates.
+fn zoom_alternative(
+    original: Layout, width: u32, height: u32, halo: u32, budget: u32,
+    binding: u64, reserved: u64,
+) -> Option<Layout> {
+    if original.count < 2 { return None; }
+    let base = crate::gpu_export::tile_plan(height, width, halo, budget, binding, reserved).ok()?;
+    let mut alt = Layout::choose(base, height, width, halo, true);
+    if alt.count >= original.count || alt.expanded_pixels > original.expanded_pixels {
+        return None;
+    }
+    let t = &mut alt.tile;
+    std::mem::swap(&mut t.width, &mut t.rows);
+    std::mem::swap(&mut t.expanded_width, &mut t.expanded_rows);
+    Some(alt)
+}
+
+
 /// The camera field stays whole on the host. The GPU and upload staging each
 /// hold only the current bilinear footprint. Use the exact same rectangles
 /// and clamping as the shader upload, after the grids have been fixed.
@@ -109,6 +130,9 @@ pub(super) struct Stages {
     pub main_fields: u64,
     camera_upload: Option<CameraUpload>,
     pub main_base: u64,
+    // Required passive space for a negative on the original grid, or None
+    // if the original active budget could not support density capture.
+    pub original_negative: Option<u64>,
     pub finish_base: u64,
 }
 
@@ -128,26 +152,48 @@ impl Stages {
             binding,outside.checked_add(fields).ok_or_else(budget_err)?)
             .map_err(|e|if e.code=="GPU_MEMORY_BUDGET"{budget_err()}else{e});
         let initial=tile(prepass_fields)?;
-        // The prepass reduction order is part of its identity. Keep its
-        // original geometry even when the main stage can use a larger tile.
+        // This is the charged prepass grid, independent of the main pass.
+        // Pointwise camera work can regroup complete boxes under its limit.
+        // Each box and every spatial pass preserve their reduction order.
         let prepass=Layout::choose(initial,width,height,halo,params.zoom_refinement_edge.is_none());
         let later=if prepass_fields==main_fields {initial} else {tile(main_fields)?};
-        let main=Layout::choose(later,width,height,halo,true);
+        let original=Layout::choose(later,width,height,halo,true);
         let full=u64::from(width)*u64::from(height);
-        let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
-        // Retain the original preflight, binding limit and geometry. Narrow
-        // only the active main-pass charge for one in-memory camera field.
-        let camera_upload=if params.zoom_refinement_edge==Some(2048) && main_fields>metadata {
+        let zoom=params.zoom_refinement_edge==Some(2048);
+        let camera_grid=if zoom && main_fields>metadata {
             match pipe.gpu_diffusion_plans(width,height) {
-                (Some(c),None)=>CameraUpload::for_layout([c.small_w,c.small_h,c.d],width,height,halo,&main),
+                (Some(c),None)=>Some([c.small_w,c.small_h,c.d]),
                 _=>None,
             }
         } else {None};
-        let saved=camera_upload.map_or(0,|c|c.saved);
-        let main_fields=main_fields.checked_sub(saved).ok_or_else(budget_err)?;
-        let main_base=(main.tile.estimated_bytes-24*(full-expanded)).checked_sub(saved).ok_or_else(budget_err)?;
+        let account=|main:&Layout| {
+            let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
+            let upload=camera_grid.and_then(|grid|CameraUpload::for_layout(grid,width,height,halo,main));
+            let saved=upload.map_or(0,|c|c.saved);
+            let base=(main.tile.estimated_bytes-24*(full-expanded)).checked_sub(saved)?;
+            Some((base,upload,main_fields.checked_sub(saved)?))
+        };
+        let mut main=original;
+        let mut charges=account(&main).ok_or_else(budget_err)?;
+        let budget=u64::from(params.memory_budget_mi_b)<<20;
+        let old_bytes=original.expanded_pixels*12;
+        let original_negative=(original.count<=256 && charges.0+old_bytes+super::cache::OVERHEAD<=budget)
+            .then_some(old_bytes);
+        // Require room for the complete post-grain planes even when the
+        // current call did not obtain a lease. Never trade a warm negative
+        // or linear replay for fewer cold tiles.
+        if zoom {
+            let reserved=outside.checked_add(main_fields).ok_or_else(budget_err)?;
+            if let Some(alt)=zoom_alternative(original,width,height,halo,params.memory_budget_mi_b,binding,reserved) {
+                if let Some(candidate)=account(&alt).filter(|c|c.0+alt.expanded_pixels*12+super::cache::OVERHEAD<=budget) {
+                    main=alt;
+                    charges=candidate;
+                }
+            }
+        }
+        let (main_base,camera_upload,main_fields)=charges;
         let finish_base=super::MEMORY_FIXED_ESTIMATE_BYTES+outside;
-        Ok(Self{halo,prepass,main,prepass_fields,main_fields,main_base,finish_base,camera_upload})
+        Ok(Self{halo,prepass,main,prepass_fields,main_fields,main_base,finish_base,camera_upload,original_negative})
     }
 
     pub fn fields_fit(&self,fields:&spektrafilm_core::pipeline::DiffusionScatteredFields,psf:u64)->bool {
@@ -193,7 +239,7 @@ mod tests {
             +main.expanded_pixels*12+super::super::cache::OVERHEAD;
         assert!(live>512<<20 && live-upload.saved<=512<<20);
         let plan=Stages{halo,prepass:main,main,prepass_fields:fields,main_fields:fields-upload.saved,
-            camera_upload:Some(upload),main_base:0,finish_base:0};
+            camera_upload:Some(upload),main_base:0,finish_base:0,original_negative:None};
         let mut rendered=DiffusionScatteredFields{
             camera:Some(DiffusionScattered{small_w:sw,small_h:sh,d,field:vec![0.;(sw*sh*3) as usize],
                 crop:None,disk:None,p_s:0.5}),..Default::default()};
@@ -204,6 +250,29 @@ mod tests {
         rendered.camera.as_mut().unwrap().d=d;
         rendered.camera.as_mut().unwrap().field.reserve_exact(1);
         assert!(!plan.fields_fit(&rendered,0));
+    }
+
+    #[test]
+    fn portrait_zoom_uses_same_number_of_tiles_as_landscape_with_room_for_replay() {
+        use spektrafilm_core::pipeline::DiffusionScatteredFields;
+        let (w, h, halo) = (1536, 2048, 124);
+        let outside = 76 * 1536 * 2048;
+        let fields = 36 * 512 * 683 + std::mem::size_of::<DiffusionScatteredFields>() as u64;
+        let reserved = outside + fields;
+        let original = Layout::choose(tile_plan(w,h,halo,512,128<<20,reserved).unwrap(),w,h,halo,true);
+        let alt = zoom_alternative(original,w,h,halo,512,128<<20,reserved).unwrap();
+        assert_eq!((original.count, alt.count), (10, 8));
+        assert_eq!((alt.tile.width, alt.tile.rows), (768, 512));
+        let (ew, sx) = extent(w, alt.tile.width, halo);
+        let (eh, sy) = extent(h, alt.tile.rows, halo);
+        assert_eq!((alt.tile.expanded_width, alt.tile.expanded_rows), (ew, eh));
+        assert_eq!(alt.expanded_pixels, sx*sy);
+        let upload = CameraUpload::for_layout([512,683,3],w,h,halo,&alt).unwrap();
+        let peak = alt.tile.estimated_bytes - 24*(1536*2048-u64::from(ew)*u64::from(eh))
+            - upload.saved + alt.expanded_pixels*12 + super::super::cache::OVERHEAD;
+        assert!(peak <= 512<<20 && alt.expanded_pixels < original.expanded_pixels);
+        assert!(zoom_alternative(original,w,h,halo,512,1<<20,reserved).is_none());
+        assert!(zoom_alternative(original,w,h,halo,256,128<<20,reserved).is_none());
     }
 
     #[test]
