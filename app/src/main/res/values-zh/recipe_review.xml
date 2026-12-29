@@ -1,4 +1,14 @@
 <resources>
+    <string name="recipe_scan_title">扫码导入配方</string>
+    <string name="recipe_scan_hint">对准 Filmroom 配方二维码</string>
+    <string name="recipe_scan_light_on">打开补光灯</string>
+    <string name="recipe_scan_light_off">关闭补光灯</string>
+    <string name="recipe_scan_retry">重新扫描</string>
+    <string name="recipe_scan_album_hint">可以从相册选择配方二维码。</string>
+    <string name="recipe_scan_picker_error">无法打开相册</string>
+    <string name="recipe_scan_choose_again">重新选图</string>
+    <string name="recipe_scan_bad_image">请换一张包含完整二维码的图片。</string>
+    <string name="recipe_scan_incompatible">当前版本不支持此配方，请更新 Filmroom</string>
     <string name="recipe_camera_off">相机不可用</string>
     <string name="recipe_more">%1$s 的更多操作</string>
     <string name="recipe_direct">直扫</string>

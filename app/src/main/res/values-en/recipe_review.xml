@@ -1,4 +1,14 @@
 <resources>
+    <string name="recipe_scan_title">Scan recipe</string>
+    <string name="recipe_scan_hint">Point at a Filmroom recipe QR code</string>
+    <string name="recipe_scan_light_on">Turn on flashlight</string>
+    <string name="recipe_scan_light_off">Turn off flashlight</string>
+    <string name="recipe_scan_retry">Scan again</string>
+    <string name="recipe_scan_album_hint">Choose a recipe QR code from your photos.</string>
+    <string name="recipe_scan_picker_error">Could not open the photo picker</string>
+    <string name="recipe_scan_choose_again">Choose another</string>
+    <string name="recipe_scan_bad_image">Choose an image that shows the entire QR code.</string>
+    <string name="recipe_scan_incompatible">Update Filmroom to read this recipe.</string>
     <string name="recipe_camera_off">Camera unavailable</string>
     <string name="recipe_more">More actions for %1$s</string>
     <string name="recipe_direct">Direct scan</string>

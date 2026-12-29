@@ -1,4 +1,14 @@
 <resources>
+    <string name="recipe_scan_title">レシピを読み取る</string>
+    <string name="recipe_scan_hint">Filmroom のレシピ QR コードを枠内に合わせてください</string>
+    <string name="recipe_scan_light_on">ライトを点ける</string>
+    <string name="recipe_scan_light_off">ライトを消す</string>
+    <string name="recipe_scan_retry">再スキャン</string>
+    <string name="recipe_scan_album_hint">写真からレシピの QR コードを選べます。</string>
+    <string name="recipe_scan_picker_error">写真の選択画面を開けませんでした</string>
+    <string name="recipe_scan_choose_again">画像を選び直す</string>
+    <string name="recipe_scan_bad_image">QR コード全体が写った画像を選んでください。</string>
+    <string name="recipe_scan_incompatible">このレシピを読み取るには Filmroom を更新してください。</string>
     <string name="recipe_camera_off">カメラを使用できません</string>
     <string name="recipe_more">%1$s のその他の操作</string>
     <string name="recipe_direct">直接スキャン</string>

@@ -49,7 +49,7 @@ class PresetQrActivity : ComponentActivity() {
             result.resultCode != RESULT_OK -> finish()
             data?.data != null -> model.read(data.data!!, data.getLongExtra(RecipeScannerActivity.EXTRA_CORRELATION, 0))
             data?.getStringExtra(RecipeScannerActivity.EXTRA_QR_TEXT) != null ->
-                model.read(data.getStringExtra(RecipeScannerActivity.EXTRA_QR_TEXT)!!, dev.filmroom.diagnostics.RecipeInput.CAMERA, data.getLongExtra(RecipeScannerActivity.EXTRA_CORRELATION, 0))
+                model.read(data.getStringExtra(RecipeScannerActivity.EXTRA_QR_TEXT)!!, RecipeScannerActivity.input(data), data.getLongExtra(RecipeScannerActivity.EXTRA_CORRELATION, 0))
             else -> finish()
         }
     }
