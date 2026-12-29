@@ -29,6 +29,7 @@ object NativeFilmBridge {
     external fun nativeExportSourcePreview(path: String, width: Int, height: Int, dest: Bitmap, firstRow: Int, rows: Int): Boolean
     external fun nativeEncodedReuseProbe(paramsJson:String):String
     external fun nativeSetPreviewCacheBudget(handle:Long,bytes:Long)
+    external fun nativeSetRefinedCacheBudget(handle:Long,bytes:Long)
     external fun nativeCapabilities(): String
     external fun nativeRenderBitmap(handle: Long, source: Bitmap, dest: Bitmap, width: Int, height: Int, paramsJson: String): String
     external fun nativeRenderLinearBitmap(handle: Long, input: ByteBuffer, dest: Bitmap, width: Int, height: Int, paramsJson: String): String
@@ -108,6 +109,21 @@ class FilmEngine(private val context: Context) {
         { id,bytes->NativeFilmBridge.nativeSetPreviewCacheBudget(id,bytes) },
         { bytes,pressure->NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},pressure) },
     )
+    private val refinedStageCache=PreviewStageCacheOwner(
+        { id,bytes->NativeFilmBridge.nativeSetRefinedCacheBudget(id,bytes) },
+        { bytes,pressure->NativeWorkReservations.retain(bytes,{NativeWorkReservations.snapshot(context)},pressure) },
+    )
+    /** Native retirement may wait for the current render. Never block the UI,
+     * destroy an active handle or invalidate QUICK when refinement yields. */
+    internal fun trimRefinedCache() {
+        CoroutineScope(Dispatchers.IO).launch {
+            renderMutex.withLock {
+                refinedSources.retire()
+                // The owner keeps its charge if native retirement fails.
+                runCatching { refinedStageCache.retire() }
+            }
+        }
+    }
     private val prewarmGeneration=java.util.concurrent.atomic.AtomicLong()
     private var prewarmOwner=0L
     fun cancelPrewarm() { synchronized(handleLock) {
@@ -130,6 +146,7 @@ class FilmEngine(private val context: Context) {
     }
     private fun resetHandle()=synchronized(handleLock) {
         previewStageCache.retire()
+        refinedStageCache.retire()
         // Native zero-budget acknowledgement waits for render_lock and all front
         // leases to drain. Never destroy the registry entry before retirement.
         preparedAssets.retire()
@@ -140,7 +157,7 @@ class FilmEngine(private val context: Context) {
     fun close() {
         cancelPrewarm()
         synchronized(handleLock){if(closed)return;closed=true;if(handle!=0L)NativeFilmBridge.nativeCancel(handle)}
-        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();preparedAssets.close();refinedSources.close() } }
+        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();refinedStageCache.close();preparedAssets.close();refinedSources.close() } }
     }
     private suspend fun copyData():File=VersionedEngineAssets.prepare(context)
     /** Only verified local assets and source-independent front data. Holding
@@ -215,7 +232,8 @@ class FilmEngine(private val context: Context) {
             val capabilities=try{JSONObject(NativeFilmBridge.nativeCapabilities())}catch(_:UnsatisfiedLinkError){JSONObject()}
             if((if(zoomRequested)PreviewNativeContract.supportsZoomRefinedBitmap(capabilities,refinementEdge)else PreviewNativeContract.supportsRefinedBitmap(capabilities)) && (!preImaging || capabilities.optInt("preImagingAbi")==1)) {
                 try {
-                    return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge)
+                    val allowCache=!zoomRequested && !preImaging && PreviewNativeContract.supportsRefinedCache(capabilities)
+                    return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge,allowCache)
                 } catch(e:EngineException) {
                     // A large halo or other resident work can prevent the 1536 plan.
                     // Its leases have unwound. Allow one genuine 768 render, never a zoom substitute.
@@ -245,6 +263,7 @@ class FilmEngine(private val context: Context) {
             candidate
         }else frameEdge
         val sourceRevision=photo?.previewSourceRevision()
+        refinedStageCache.retireUnlessSource(sourceRevision)
         val raw=photo?.linearPreview(edge)
         val scale=if(raw==null && maxOf(source.width,source.height)>edge)edge.toDouble()/maxOf(source.width,source.height) else 1.0
         val sourceWidth=raw?.width ?: (source.width*scale).toInt().coerceAtLeast(1)
@@ -381,9 +400,10 @@ class FilmEngine(private val context: Context) {
      * result and tile working memory inside the SAME budget used by ordinary work.
      * Budget rejection may use the ordinary settled tier. Other failures keep QUICK. */
     private suspend fun renderRefined(photo:PhotoSource,parameters:EditorState,budget:Int,trace:OperationTrace,
-        timing:PreviewTiming?,capture:(Bitmap)->Unit,frameEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Bitmap {
+        timing:PreviewTiming?,capture:(Bitmap)->Unit,frameEdge:Int,allowCache:Boolean):Bitmap {
         val job=currentCoroutineContext()
         val sourceRevision=photo.previewSourceRevision()
+        if(allowCache)refinedStageCache.retireUnlessSource(sourceRevision) else refinedStageCache.retire()
         trace.previewStage(PreviewFailureStage.ASSET_PREPARATION)
         val data=copyData();job.ensureActive()
         timing?.handle(synchronized(handleLock){handle==0L})
@@ -409,6 +429,7 @@ class FilmEngine(private val context: Context) {
         }
         var rendered:Bitmap?=null
         var delivered=false
+        var confirmedDrain=false
         try {
             timing?.mark(PreviewTimingPoint.RESERVATION_REQUESTED)
             trace.previewStage(PreviewFailureStage.RESERVATION)
@@ -436,8 +457,23 @@ class FilmEngine(private val context: Context) {
                             dev.filmroom.border.PreImagingInput.zoomPreview(input.bitmap,input.linear,border,checkNotNull(raster),imprint,frameEdge){job.ensureActive()}
                         else dev.filmroom.border.PreImagingInput.refinedPreview(input.bitmap,input.linear,border,checkNotNull(raster),imprint){job.ensureActive()}
                     }else null
+                    trace.previewStage(PreviewFailureStage.PREVIEW_CACHE)
+                    // Admission is optional and follows the active reservation. Neither
+                    // eviction nor a denied lease may reduce the working frame budget.
+                    val cacheAuthorized=if(allowCache && !ExportWorkAdmissions.prewarmBlocked)
+                        refinedStageCache.prepareRefined(created,sourceRevision,width,height)
+                    else { refinedStageCache.retire();false }
+                    val identity=if(cacheAuthorized) {
+                        trace.previewStage(PreviewFailureStage.CACHE_IDENTITY)
+                        val mapping="refined-v1:${borrowed.sourceToken}:${sourceEdge}:${width}x${height}:linear=${input.linear!=null}"
+                        JSONObject().put("sourceRevision",sourceRevision)
+                            .put("mappingRevision",mapping)
+                            .put("dataRevision",PreviewAssetIdentity.revision(data,job))
+                    }else null
+                    trace.previewStage(PreviewFailureStage.PARAMETERS)
                     val params=JSONObject(nativeParameters(parameters,"preview",budget)).apply {
                         if(frameEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE)put("zoomRefinementEdge",frameEdge)
+                        identity?.let{put("previewSource",it)}
                         metering?.let{put("previewMetering",it.json())}
                         border?.let{put("preImaging",dev.filmroom.border.PreImagingInput.nativeJson(it))}
                     }.toString()
@@ -459,16 +495,22 @@ class FilmEngine(private val context: Context) {
                             ?: NativeFilmBridge.nativeRenderRefinedLinearBitmap(created,checkNotNull(input.linear).buffer(),destination,width,height,params)
                     } catch(_:LinkageError) {throw EngineException(EngineFailure.UNAVAILABLE)}
                     finally {jniMs=(System.nanoTime()-started)/1_000_000;timing?.mark(PreviewTimingPoint.JNI_EXIT)}
-                    job.ensureActive()
                     trace.previewStage(PreviewFailureStage.NATIVE_RESULT)
                     val result=JSONObject(native)
+                    if(!job.isActive && PreviewNativeContract.confirmedRefinedCancellation(result)) {
+                        confirmedDrain=true
+                        job.ensureActive()
+                    }
                     trace.mark(Stage.NATIVE_EXIT,GpuRuntimeInfo.fromNativeResult(result).copy(previewJniWallMs=jniMs))
                     checkNativeResult(result)
                     trace.previewStage(PreviewFailureStage.SOURCE_VALIDATION)
                     check(photo.previewSourceRevision()==sourceRevision){"Source changed during refinement"}
                     trace.previewStage(PreviewFailureStage.OUTPUT_VALIDATION)
                     val externalBytes=(composite?.buffer()?.capacity()?.toLong() ?: input.bitmap?.let{it.rowBytes.toLong()*it.height} ?: checkNotNull(input.linear).buffer().capacity().toLong())+destination.rowBytes.toLong()*height
-                    check(PreviewNativeContract.refinedOutputMatches(result,width,height,budget,externalBytes,frameEdge)){"Invalid native refined-preview result/plan"}
+                    check(PreviewNativeContract.refinedOutputMatches(result,width,height,budget,externalBytes,frameEdge,cacheAuthorized)){"Invalid native refined-preview result/plan"}
+                    if(cacheAuthorized && result.getJSONObject("refinedPlan").opt("cacheMode")=="off")refinedStageCache.retire()
+                    confirmedDrain=true
+                    job.ensureActive()
                     if(border!=null) {
                         dev.filmroom.border.PreImagingInput.restoreHoles(destination,border,checkNotNull(raster)){job.ensureActive()}
                         job[PreviewPresentationContext]?.border=border
@@ -478,7 +520,11 @@ class FilmEngine(private val context: Context) {
                 }
             }
         } catch(t:Throwable) {
-            try{resetHandle()}catch(cleanup:Throwable){if(cleanup!==t)t.addSuppressed(cleanup)}
+            // A newer edit often preempts refinement. Preserve QUICK's prepared
+            // state only if JNI returned a known terminal result and cleanup ran.
+            if(!(confirmedDrain && t is CancellationException && !job.isActive && t.suppressed.isEmpty())) {
+                try{resetHandle()}catch(cleanup:Throwable){if(cleanup!==t)t.addSuppressed(cleanup)}
+            }
             throw t
         } finally {if(!delivered)rendered?.takeUnless{it.isRecycled}?.recycle()}
     }

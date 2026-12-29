@@ -110,6 +110,218 @@ class PreviewSchedulingHostTest {
             vm.cancel()
         }finally{Dispatchers.resetMain()}
     }
+    @Test fun interruptedSeekBarCommitsTheEditAndKeepsTheOrdinaryDeadlines()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Boolean>()
+            vm.renderPreview={_,_,_,detail->
+                calls+=detail
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,EditorState(brightness=.4f));runCurrent()
+            vm.finishParameterDrag(drag,touchUp=false)
+            vm.finishParameterDrag(drag,touchUp=true)
+            assertTrue(s.value.canUndo)
+            advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS-1);runCurrent()
+            assertTrue(calls.isEmpty())
+            advanceTimeBy(1);runCurrent()
+            assertEquals(listOf(false),calls)
+            advanceTimeBy(EditorViewModel.REFINEMENT_SETTLE_MS-1);runCurrent()
+            assertEquals(listOf(false),calls)
+            advanceTimeBy(1);runCurrent()
+            assertEquals(listOf(false,true),calls)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun releaseWhileDebouncingRunsOnlyLatestQuickThenRefinedWithoutAnotherTimer()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Float,Boolean>>()
+            vm.renderPreview={_,p,_,detail->
+                calls+=p.printExposureEv to detail
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,EditorState(printExposureEv=.2f))
+            advanceTimeBy(10);runCurrent()
+            vm.moveParameterDrag(drag,EditorState(printExposureEv=.6f))
+            advanceTimeBy(10);runCurrent()
+            assertTrue(calls.isEmpty())
+            vm.finishParameterDrag(drag,touchUp=true);runCurrent()
+            assertEquals(listOf(.6f to false,.6f to true),calls)
+            assertEquals(768,s.value.rendered!!.width)
+            assertTrue(s.value.canExport)
+            vm.finishParameterDrag(drag,touchUp=true)
+            vm.finishParameterDrag(vm.beginParameterDrag(),touchUp=true)
+            advanceUntilIdle()
+            assertEquals(2,calls.size)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun releaseUsesAlreadyRunningOrCompletedQuickAndWaitsForStaleNativeWork()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(scenario in listOf("running","complete","queued")) {
+                val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val calls=mutableListOf<Pair<Float,Boolean>>()
+                val gate=CompletableDeferred<Unit>()
+                var first:Bitmap?=null
+                var active=0
+                vm.renderPreview={_,p,_,detail->
+                    assertEquals(0,active++)
+                    try {
+                        calls+=p.brightness to detail
+                        if(calls.size==1 && scenario!="complete")gate.await()
+                        Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                            .also{if(first==null)first=it}
+                    } finally {active--}
+                }
+                val drag=vm.beginParameterDrag()
+                vm.moveParameterDrag(drag,EditorState(brightness=.2f))
+                advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS);runCurrent()
+                assertEquals(listOf(.2f to false),calls)
+                if(scenario=="queued")vm.moveParameterDrag(drag,EditorState(brightness=.5f))
+                vm.finishParameterDrag(drag,touchUp=true);runCurrent()
+                if(scenario!="complete")assertEquals(1,calls.size)
+                gate.complete(Unit);runCurrent()
+                val expected=if(scenario=="queued")listOf(.2f to false,.5f to false,.5f to true)
+                    else listOf(.2f to false,.2f to true)
+                assertEquals(scenario,expected,calls)
+                assertEquals(scenario=="queued",checkNotNull(first).isRecycled)
+                assertTrue(s.value.canExport)
+                assertEquals(768,s.value.rendered!!.width)
+                vm.cancel()
+            }
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun exactQuickWithBorderIsNotRecomposedOrRelabeledOnRelease()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val gate=CompletableDeferred<Unit>()
+        try {
+            val (vm,s)=setup();seed(s);vm.detailPreviewEdge={192}
+            val calls=mutableListOf<Boolean>()
+            val raster=object:dev.filmroom.border.BorderRaster {
+                override val stock="kodak_portra_400";override val version="release-fixture"
+                override val railRatio=.2;override val endRatio=.03;override val residentBytes=12L;override val featherTotalAt3072=4.0
+                override fun sample(snapshot:dev.filmroom.border.BorderSnapshot,x:Double,y:Double,rgb:FloatArray){rgb.fill(.25f)}
+            }
+            vm.borderProvider=object:dev.filmroom.border.BorderProvider {
+                override fun snapshot(stock:String,width:Int,height:Int)=dev.filmroom.border.BorderSnapshot.create(stock,raster.version,width,height,.2,.03,4.0)
+                override fun resolve(snapshot:dev.filmroom.border.BorderSnapshot)=raster
+            }
+            vm.renderPreview={_,_,_,detail->
+                calls+=detail
+                if(detail)gate.await()
+                Bitmap.createBitmap(if(detail)192 else 96,if(detail)128 else 64,Bitmap.Config.ARGB_8888)
+            }
+            fun awaitFrame(width:Int) {
+                repeat(500) {
+                    advanceUntilIdle();runCurrent()
+                    if(s.value.compositionSource?.width==width && !s.value.previewRefining)return
+                    Thread.sleep(5)
+                }
+                error("No frame of width $width")
+            }
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,EditorState(brightness=.2f,filmBorder=true,filmBorderStage=0))
+            awaitFrame(96)
+            val quick=s.value
+            assertEquals(1,vm.exactBorderCompositionCalls)
+            assertNotSame(quick.rendered,quick.compositionSource)
+            assertEquals(dev.filmroom.diagnostics.PreviewFrameKind.QUICK,quick.renderedDiagnosticContext?.kind)
+            vm.finishParameterDrag(drag,touchUp=true);runCurrent()
+            assertEquals(listOf(false,true),calls)
+            assertSame(quick.rendered,s.value.rendered)
+            assertSame(quick.renderedDiagnosticContext,s.value.renderedDiagnosticContext)
+            assertEquals(1,vm.exactBorderCompositionCalls)
+            gate.complete(Unit);awaitFrame(192)
+            assertEquals(2,vm.exactBorderCompositionCalls)
+            assertTrue(s.value.canExport)
+            vm.cancel()
+        } finally {gate.complete(Unit);Dispatchers.resetMain()}
+    }
+    @Test fun presentationEditAfterReleaseMustCatchUpBeforeRefining()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val gate=CompletableDeferred<Unit>()
+        try {
+            val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<EditorState,Boolean>>()
+            vm.renderPreview={_,p,_,detail->
+                calls+=p to detail
+                if(detail)gate.await()
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val drag=vm.beginParameterDrag()
+            val quick=EditorState(brightness=.3f)
+            vm.moveParameterDrag(drag,quick);advanceUntilIdle()
+            vm.finishParameterDrag(drag,touchUp=true)
+            val latest=quick.copy(negativeWhiteHoles=!quick.negativeWhiteHoles)
+            vm.parameters(latest);runCurrent()
+            assertEquals(listOf(quick to false,latest to true),calls)
+            assertEquals(latest,s.value.renderedParameters)
+            assertEquals(dev.filmroom.diagnostics.PreviewFrameKind.CACHED,s.value.renderedDiagnosticContext?.kind)
+            gate.complete(Unit);advanceUntilIdle()
+            assertEquals(latest,s.value.renderedParameters)
+            assertEquals(768,s.value.rendered!!.width)
+            vm.cancel()
+        } finally {gate.complete(Unit);Dispatchers.resetMain()}
+    }
+    @Test fun oldSliderReleaseCannotCommitOrRemoveTheNextSlidersDebounce()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Pair<Float,Boolean>>()
+            vm.renderPreview={_,p,_,detail->
+                calls+=p.brightness to detail
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val first=vm.beginParameterDrag()
+            vm.moveParameterDrag(first,EditorState(brightness=.1f));advanceTimeBy(10);runCurrent()
+            vm.finishParameterDrag(first,touchUp=true)
+            val second=vm.beginParameterDrag()
+            vm.moveParameterDrag(second,EditorState(brightness=.5f))
+            vm.moveParameterDrag(first,EditorState(brightness=.9f))
+            vm.finishParameterDrag(first,touchUp=true)
+            advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS-1);runCurrent()
+            assertTrue(calls.isEmpty())
+            advanceTimeBy(1);runCurrent()
+            assertEquals(listOf(.5f to false),calls)
+            val third=vm.beginParameterDrag()
+            vm.moveParameterDrag(third,EditorState(brightness=.7f))
+            vm.finishParameterDrag(second,touchUp=true);advanceUntilIdle()
+            assertEquals(listOf(.5f to false,.7f to false),calls)
+            vm.finishParameterDrag(third,touchUp=true);runCurrent()
+            assertEquals(listOf(.5f to false,.7f to false,.7f to true),calls)
+            assertEquals(.7f,s.value.parameters.brightness,0f)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
+    @Test fun releaseCannotRefineInBackgroundAndCancelCannotRearmIt()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val calls=mutableListOf<Boolean>()
+            vm.renderPreview={_,_,_,detail->
+                calls+=detail
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            vm.setPreviewForeground(false)
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,EditorState(brightness=.4f));vm.finishParameterDrag(drag,touchUp=true)
+            advanceUntilIdle()
+            assertEquals(listOf(false),calls)
+            assertTrue(s.value.canExport)
+            vm.setPreviewForeground(true);runCurrent()
+            assertEquals(listOf(false,true),calls)
+            val cancelled=vm.beginParameterDrag()
+            vm.moveParameterDrag(cancelled,EditorState(brightness=.8f));runCurrent()
+            vm.cancel();vm.finishParameterDrag(cancelled,touchUp=true);advanceUntilIdle()
+            assertEquals(listOf(false,true),calls)
+        } finally {Dispatchers.resetMain()}
+    }
     @Test fun continuousInputKeepsFirstDeadlineAndOnlyLatestEntersScience()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
@@ -546,9 +758,12 @@ class PreviewSchedulingHostTest {
         try {
             val(vm,s)=setup();seed(s);var calls=0;var stale:Bitmap?=null
             vm.renderPreview={_,_,_,_->calls++;withContext(NonCancellable){delay(200)};Bitmap.createBitmap(512,1,Bitmap.Config.ARGB_8888).also{stale=it}}
-            vm.parameters(EditorState(brightness=.1f),commit=false);advanceTimeBy(65);runCurrent()
-            vm.parameters(EditorState(brightness=.7f),commit=false)
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,EditorState(brightness=.1f));advanceTimeBy(65);runCurrent()
+            vm.moveParameterDrag(drag,EditorState(brightness=.7f))
             EditorViewModel::class.java.getDeclaredMethod("onCleared").apply{isAccessible=true}.invoke(vm)
+            vm.moveParameterDrag(drag,EditorState(brightness=.8f));vm.finishParameterDrag(drag,touchUp=true)
+            assertEquals(.7f,s.value.parameters.brightness,0f)
             advanceUntilIdle();assertEquals(1,calls);assertTrue(stale!!.isRecycled);assertNull(s.value.rendered)
             vm.retry();advanceUntilIdle();assertEquals(1,calls)
         }finally{Dispatchers.resetMain()}

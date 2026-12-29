@@ -17,6 +17,10 @@ class PreviewNativeContractHostTest {
     @Test fun refinedPreviewRequiresExactSeparateCapability() {
         fun caps(abi:Any=1,edge:Any=1536)=JSONObject().put("nativeAbiRevision",2).put("bitmapPreview",true).put("refinedPreviewAbi",abi).put("refinedPreviewMaxEdge",edge)
         assertTrue(PreviewNativeContract.supportsRefinedBitmap(caps()))
+        assertFalse(PreviewNativeContract.supportsRefinedCache(caps()))
+        assertFalse(PreviewNativeContract.supportsRefinedCache(caps().put("refinedPreviewCacheAbi","1")))
+        assertFalse(PreviewNativeContract.supportsRefinedCache(caps(0).put("refinedPreviewCacheAbi",1)))
+        assertTrue(PreviewNativeContract.supportsRefinedCache(caps().put("refinedPreviewCacheAbi",1)))
         for(c in listOf(JSONObject(),caps(0),caps(2),caps("1"),caps(1,768),caps(1,"1536"),caps().put("bitmapPreview",false)))assertFalse(PreviewNativeContract.supportsRefinedBitmap(c))
     }
     @Test fun zoomRequiresExplicitCapabilityAndExactRequestedTier() {
@@ -29,6 +33,16 @@ class PreviewNativeContractHostTest {
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(c,4096))
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(JSONObject(c.toString()).put("zoomRefinedPreviewAbi","1"),2048))
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(JSONObject(c.toString()).put("refinedPreviewMaxEdge",3072),2048))
+    }
+    @Test fun onlyConfirmedTerminalNativeCancellationCanKeepQuickState() {
+        val cancelled=JSONObject().put("schemaVersion",1).put("operation","preview")
+            .put("ok",false).put("outputValid",false).put("code","CANCELLED").put("stage","render_pipeline")
+        assertTrue(PreviewNativeContract.confirmedRefinedCancellation(cancelled))
+        for((key,value) in listOf("schemaVersion" to "1","operation" to "export","ok" to true,
+            "outputValid" to "false","code" to "GPU_COMPLETION_UNCERTAIN","code" to "ENGINE_BUSY",
+            "stage" to "scientific_pipeline","stage" to "unknown")) {
+            assertFalse(key,PreviewNativeContract.confirmedRefinedCancellation(JSONObject(cancelled.toString()).put(key,value)))
+        }
     }
     @Test fun impossibleZoomFramesAreRejectedBeforeDecodeWithoutRaisingBudget() {
         assertTrue(NativeMemoryPolicy.zoomFrameFloorFits(2048,1365,512))
@@ -86,6 +100,73 @@ class PreviewNativeContractHostTest {
             val stalePeak=peak-192L*192*16
             result.put("estimatedPeakNativeBytes",stalePeak);plan.put("estimatedPeakBytes",stalePeak)
             assertFalse("Reject stale 256 B/pixel at $edge",PreviewNativeContract.refinedOutputMatches(result,width,height,512,external,edge))
+        }
+    }
+
+    // Two 768-row tiles. Each has one 94-row overlap. At 508 MiB a
+    // fictitious second overlap per tile would force a third tile.
+    private val w=1152
+    private val h=1536
+    private val outside=w.toLong()*h*16
+    private val preBrightness=w.toLong()*h*12+65536
+    private val negative=w.toLong()*862*2*12+65536
+    private fun frame(mode:String,bytes:Long,batches:Int=38,active:Boolean=true,edge:Int=1536):JSONObject {
+        val full=w.toLong()*h*60
+        val peak=96L*NativeMemoryPolicy.MIB+outside+full+152L+w.toLong()*862*272+bytes
+        val plan=JSONObject().put("abi",2).put("estimatedPeakBytes",peak).put("externalBytes",outside)
+            .put("fullFrameReserveBytes",full).put("globalFieldReserveBytes",152).put("coreWidth",w).put("coreHeight",768)
+            .put("halo",94).put("expandedWidth",w).put("expandedHeight",862)
+            .put("cacheMode",mode).put("cacheReserveBytes",bytes)
+        val gpu=JSONObject().put("backend","wgpu").put("requested",true).put("active",active)
+            .put("numericGuardPassed",true).put("cpuFallbacks",0).put("gpuBatches",batches)
+        return JSONObject().put("ok",true).put("outputValid",true).put("width",w).put("height",h).put("outputEncoding","srgb-rgba8")
+            .put("refinedPlan",plan).put("gpu",gpu).put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",508).put("maxPixels",edge*edge)
+    }
+    private fun accepts(result:JSONObject,authorized:Boolean=true,edge:Int=1536)=
+        PreviewNativeContract.refinedOutputMatches(result,w,h,508,outside,edge,authorized)
+
+    @Test fun clippedTilesAndCacheAreAccountedIndependentlyOfCapability() {
+        assertTrue(accepts(frame("off",0),false))
+        assertTrue(accepts(frame("off",0,edge=2048),false,2048))
+        assertTrue(accepts(frame("miss",preBrightness)))
+        assertTrue(accepts(frame("miss",negative)))
+        assertTrue(accepts(frame("negative",negative,6)))
+        assertFalse(accepts(frame("negative",negative+1,6)))
+        assertFalse(accepts(frame("negative",negative-1,6)))
+        assertFalse(accepts(frame("negative",preBrightness,6)))
+        assertFalse(accepts(frame("miss",preBrightness-1)))
+        assertFalse(accepts(frame("miss",preBrightness),false))
+        assertFalse(accepts(frame("off",1)))
+        assertFalse(accepts(frame("unknown",0)))
+        assertFalse(accepts(frame("negative",negative,6,edge=2048),true,2048))
+        // Both totals omit cache bytes, even though individually within the budget.
+        val invalid=frame("negative",negative)
+        val uncharged=invalid.getLong("estimatedPeakNativeBytes")-negative
+        invalid.getJSONObject("refinedPlan").put("estimatedPeakBytes",uncharged)
+        invalid.put("estimatedPeakNativeBytes",uncharged)
+        assertFalse(accepts(invalid))
+        for((key,value) in listOf("coreHeight" to 0,"expandedHeight" to 861,"expandedHeight" to 956,
+            "cacheReserveBytes" to Long.MAX_VALUE,"cacheMode" to true,"globalFieldReserveBytes" to Long.MAX_VALUE)) {
+            val bad=frame("negative",negative)
+            bad.getJSONObject("refinedPlan").put(key,value)
+            assertFalse(key,accepts(bad))
+        }
+    }
+
+    @Test fun zeroBatchesRequireExplicitAuthorizedBrightnessHitAndNoFallback() {
+        assertTrue(accepts(frame("brightness",preBrightness,0,false)))
+        assertFalse(accepts(frame("brightness",preBrightness,0,false),false))
+        assertFalse(accepts(frame("brightness",preBrightness-1,0,false)))
+        assertFalse(accepts(frame("brightness",negative,0,false)))
+        assertFalse(accepts(frame("brightness",preBrightness,0,true)))
+        assertFalse(accepts(frame("brightness",preBrightness,1,false)))
+        for(mode in listOf("off","miss","negative")) {
+            assertFalse(accepts(frame(mode,if(mode=="off")0L else negative,0,false)))
+        }
+        for((key,value) in listOf("backend" to "cpu","numericGuardPassed" to false,"requested" to false,"cpuFallbacks" to 1,"gpuBatches" to "0")) {
+            val bad=frame("brightness",preBrightness,0,false)
+            bad.getJSONObject("gpu").put(key,value)
+            assertFalse(key,accepts(bad))
         }
     }
 

@@ -1,16 +1,23 @@
-//! Bounded ordinary whole-photo preview. No high-resolution CPU fallback and no
-//! stage-cache candidates. JNI-owned full-frame buffers are charged explicitly.
+//! Bounded whole-photo GPU preview. Charge external buffers and one optional
+//! reusable stage explicitly. No high-resolution CPU renderer fallback.
+mod cache;
+#[cfg(feature="adreno-gpu")]
+mod plan;
+pub(crate) use cache::{Cache, MAX_CACHE_BYTES};
 use super::*;
 pub const MAX_EDGE:u32=1536;
 pub const ZOOM_MAX_EDGE:u32=3072;
 const FULL_FRAME_BYTES_PER_PIXEL:u64=60;
-#[derive(Clone,Copy,Debug,Serialize)]
+#[derive(Clone,Copy,Debug,Default,Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct PlanMetrics {
     pub abi:u32,pub estimated_peak_bytes:u64,pub external_bytes:u64,
     pub full_frame_reserve_bytes:u64,pub global_field_reserve_bytes:u64,
     pub core_width:u32,pub core_height:u32,pub halo:u32,
     pub expanded_width:u32,pub expanded_height:u32,
+    pub cache_mode:&'static str, pub cache_reserve_bytes:u64, pub key_us:u64,
+    pub front_us:u64, pub halation_us:u64, pub film_density_us:u64, pub dir_us:u64,
+    pub grain_us:u64, pub print_us:u64, pub scan_us:u64, pub output_us:u64, pub readback_us:u64,
 }
 fn error(code:&'static str)->EngineError {EngineError::new(code,"Refined preview unavailable within the bounded GPU contract; retain the lower-resolution preview")}
 pub fn required_bytes(width:i32,height:i32)->Result<usize> {
@@ -28,7 +35,7 @@ pub fn required_bytes_for_params(width:i32,height:i32,params:&MobileParams)->Res
 /// GPU-preview-only scanner/unsharp scratch and conversion/lifecycle allowance
 /// (bounded above by the full frame even when tiles are much smaller). Actual external source/input and
 /// destination allocations are charged additionally, including stride/capacity.
-/// No full-frame f64 ImageBuf or cache candidate is created in this path.
+/// The optional cache is added separately after tile admission.
 fn outside_bytes(width:u32,height:u32,external:u64)->Result<u64> {
     required_bytes_at_edge(width as i32,height as i32,ZOOM_MAX_EDGE)?;
     (width as u64*height as u64).checked_mul(FULL_FRAME_BYTES_PER_PIXEL)
@@ -122,21 +129,59 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         .and_then(|n|n.checked_add(std::mem::size_of::<DiffusionScatteredFields>()as u64)).ok_or_else(||error("MEMORY_BUDGET_TOO_SMALL"))?;
     let reserve=outside_bytes(width,height,external)?.checked_add(field_bytes).ok_or_else(||error("MEMORY_BUDGET_TOO_SMALL"))?;
     let plan=crate::gpu_export::tile_plan(width,height,halo,params.memory_budget_mi_b,gpu.max_storage_buffer_binding_size(),reserve).map_err(|e|if e.code=="GPU_MEMORY_BUDGET"{error("MEMORY_BUDGET_TOO_SMALL")}else{e})?;
-    let prepare_ms=start.elapsed().as_secs_f64()*1000.;let science=Instant::now();
-    let read=|x:u32,y:u32,w:u32,h:u32|->Option<Vec<f32>> {
-        if check_cancellation(engine,generation).is_err(){return None;}
-        let mut out=Vec::new();out.try_reserve_exact(w as usize*h as usize*3).ok()?;
-        for yy in y..y+h {let begin=((yy*width+x)*3)as usize;out.extend_from_slice(&input[begin..begin+w as usize*3]);}
-        Some(out)
-    };
-    let submits=gpu.thread_submits();
-    let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Result<Vec<f32>> {
-        let fields=pipe.diffusion_scattered_fields_gpu_tiled_controlled(width,height,plan.width,plan.rows,read,
-            ||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(||error("GPU_EXECUTION_FAILED"))?;
+    let layout = plan::Layout::choose(plan, width, height, halo, params.zoom_refinement_edge.is_none());
+    let plan = layout.tile;
+    let key_start = Instant::now();
+    // A changed enlarger field would require the complete print-light
+    // prepass. Allow only the final linear cache for this path.
+    let allow_negative = pipe.gpu_diffusion_plans(width,height).1.is_none()
+        && !pipe.params.gpu_render_mode.is_reference();
+    let mut ticket = cache::acquire(engine,gpu,params,input,width,height,&layout,halo,allow_negative);
+    let key_us = key_start.elapsed().as_micros() as u64;
+    let mode = ticket.mode();
+    let prepare_ms = start.elapsed().as_secs_f64()*1000.;
+    let science = Instant::now();
+    let submits = gpu.thread_submits();
+    let timings = gpu.thread_preview_ms();
+    let transfer = gpu.thread_transfer_ms();
+    let exposure = 2f64.powf(params.brightness_ev);
+    let replay = matches!(ticket.prior, Some(cache::Value::Negative(_)));
+    check_cancellation(engine,generation)?;
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+        let prior = ticket.prior.take();
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
+        pixels.resize(input.len(),0.);
+        let previous = match prior {
+            Some(cache::Value::Linear(linear)) => {
+                let stride = width as usize * 3;
+                for (src,dst) in linear.chunks_exact(stride).zip(pixels.chunks_exact_mut(stride)) {
+                    check_cancellation(engine,generation)?;
+                    finish_row(src,dst,&params.output_color_space,exposure)?;
+                }
+                return Ok((pixels, Some(cache::Value::Linear(linear))));
+            }
+            Some(cache::Value::Negative(negative)) => Some(negative),
+            None => None,
+        };
+        let read=|x:u32,y:u32,w:u32,h:u32|->Option<Vec<f32>> {
+            if check_cancellation(engine,generation).is_err(){return None;}
+            let mut out=Vec::new();out.try_reserve_exact(w as usize*h as usize*3).ok()?;
+            for yy in y..y+h {let begin=((yy*width+x)*3)as usize;out.extend_from_slice(&input[begin..begin+w as usize*3]);}
+            Some(out)
+        };
+        let fields = if replay {
+            DiffusionScatteredFields::default()
+        } else {
+            pipe.diffusion_scattered_fields_gpu_tiled_controlled(width,height,plan.width,plan.rows,read,
+                ||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(||error("GPU_EXECUTION_FAILED"))?
+        };
         check_cancellation(engine,generation)?;
         if fields.retained_working_bytes().is_none_or(|n|n>field_bytes){return Err(error("MEMORY_BUDGET_TOO_SMALL"));}
-        let mut pixels=Vec::new();pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;pixels.resize(input.len(),0.);
-        let exposure=2f64.powf(params.brightness_ev);
+        // No cache scope in the diffusion prepass. A replay must be confirmed
+        // before the first tile so missing camera data cannot reach cold RGB.
+        let scope = gpu.preview_tile_scope(layout.count, ticket.negative_bytes, previous);
+        if scope.replaying() != replay {return Err(error("GPU_EXECUTION_FAILED"));}
         let mut scratch=Vec::new();
         for y in (0..height).step_by(plan.rows as usize) {for x in (0..width).step_by(plan.width as usize) {
             check_cancellation(engine,generation)?;
@@ -144,29 +189,70 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
             let left=x.saturating_sub(halo);let top=y.saturating_sub(halo);
             let w=endx.saturating_add(halo).min(width)-left;let h=endy.saturating_add(halo).min(height)-top;
             if w>plan.expanded_width||h>plan.expanded_rows{return Err(error("MEMORY_BUDGET_TOO_SMALL"));}
-            check_cancellation(engine,generation)?;
             let data=tile_input(input,width,[left,top,w,h],&mut scratch)?;
+            check_cancellation(engine,generation)?;
             let out=pipe.process_gpu_preview_rgb(data,w,h,TileContext{full_width:width,full_height:height,x:left,y:top},gpu,Some(&fields),
                 ||check_cancellation(engine,generation).is_ok()).ok_or_else(||error("GPU_EXECUTION_FAILED"))?;
             check_cancellation(engine,generation)?;
             let count=(endx-x) as usize*3;
             for yy in y..endy {
                 let src=(((yy-top)*w+x-left)*3)as usize;let dst=((yy*width+x)*3)as usize;
-                finish_row(&out.data[src..src+count],&mut pixels[dst..dst+count],&params.output_color_space,exposure)?;
+                let src=&out.data[src..src+count];
+                let dst=&mut pixels[dst..dst+count];
+                if ticket.prefer_linear {dst.copy_from_slice(src);}
+                else {finish_row(src,dst,&params.output_color_space,exposure)?;}
             }
         }}
-        Ok(pixels)
+        check_cancellation(engine,generation)?;
+        let negative = scope.finish();
+        if !ticket.prefer_linear {
+            return Ok((pixels, negative.map(cache::Value::Negative)));
+        }
+        drop(negative);
+        // The two cache levels never coexist. A refused optional allocation
+        // still returns the correct image using one row of temporary storage.
+        let mut linear = Vec::new();
+        let save = linear.try_reserve_exact(pixels.len()).is_ok()
+            && linear.capacity() == pixels.len();
+        if save {linear.extend_from_slice(&pixels);}
+        let mut row = [0.0f32; MAX_EDGE as usize * 3];
+        let stride = width as usize * 3;
+        for dst in pixels.chunks_exact_mut(stride) {
+            check_cancellation(engine,generation)?;
+            row[..stride].copy_from_slice(dst);
+            finish_row(&row[..stride],dst,&params.output_color_space,exposure)?;
+        }
+        Ok((pixels, save.then_some(cache::Value::Linear(linear))))
     }));
     // Quarantine and cancellation take precedence over any rendering error or
     // caught panic. Never start a CPU fallback or a second high-res GPU attempt.
     check_cancellation(engine,generation)?;
-    let pixels=attempt.map_err(|_|error("GPU_EXECUTION_FAILED"))??;
+    let (pixels, candidate)=attempt.map_err(|_|error("GPU_EXECUTION_FAILED"))??;
     let batches=gpu.thread_submits().saturating_sub(submits);
-    if batches==0{return Err(error("GPU_EXECUTION_FAILED"));}
-    Ok(RenderOutput{refined_plan:Some(PlanMetrics{abi:1,estimated_peak_bytes:plan.estimated_bytes,external_bytes:external,
-        full_frame_reserve_bytes:width as u64*height as u64*FULL_FRAME_BYTES_PER_PIXEL,global_field_reserve_bytes:field_bytes,
-        core_width:plan.width,core_height:plan.rows,halo,expanded_width:plan.expanded_width,expanded_height:plan.expanded_rows}),prepared_spectral,preview_cache:PreviewStageMetrics{prepare_ms,science_ms:science.elapsed().as_secs_f64()*1000.,..PreviewStageMetrics::default()},
-        metered_ev:params.preview_metering.as_ref().map(|m|m.ev),gpu:resident_diagnostics(gpu,batches,"tiled-chain"),pixels,
+    if (batches==0) != (mode=="brightness") {return Err(error("GPU_EXECUTION_FAILED"));}
+    let retained_bytes = ticket.publish(engine,generation,params,candidate);
+    check_cancellation(engine,generation)?;
+    let after = gpu.thread_preview_ms();
+    let us = |i: usize| ((after[i] - timings[i])*1000.).round() as u64;
+    let plan_metrics=PlanMetrics {
+        abi:2, estimated_peak_bytes:plan.estimated_bytes + ticket.reserve, external_bytes:external,
+        full_frame_reserve_bytes:width as u64*height as u64*FULL_FRAME_BYTES_PER_PIXEL,
+        global_field_reserve_bytes:field_bytes,core_width:plan.width,core_height:plan.rows,halo,
+        expanded_width:plan.expanded_width,expanded_height:plan.expanded_rows,
+        cache_mode:mode,cache_reserve_bytes:ticket.reserve,key_us,
+        front_us:us(0),halation_us:us(1),film_density_us:us(2),dir_us:us(3),grain_us:us(4),
+        print_us:us(5),scan_us:us(6),output_us:us(7),
+        readback_us:((gpu.thread_transfer_ms()[2]-transfer[2])*1000.).round() as u64,
+    };
+    let mut diagnostics=resident_diagnostics(gpu,batches,"tiled-chain");
+    if mode=="brightness" {
+        diagnostics.accelerated_stage="refined-linear-cache";
+        diagnostics.reason="refined_linear_cache".into();
+    }
+    Ok(RenderOutput{refined_plan:Some(plan_metrics),prepared_spectral,
+        preview_cache:PreviewStageMetrics{hit:mode=="brightness",retained_bytes,prepare_ms,
+            science_ms:science.elapsed().as_secs_f64()*1000.,..PreviewStageMetrics::default()},
+        metered_ev:params.preview_metering.as_ref().map(|m|m.ev),gpu:diagnostics,pixels,
         elapsed_ms:start.elapsed().as_secs_f64()*1000.,warnings:preview_warnings()})
 }
 #[cfg(test)] mod tests {

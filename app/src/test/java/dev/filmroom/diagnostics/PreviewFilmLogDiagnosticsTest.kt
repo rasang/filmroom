@@ -10,6 +10,39 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29])
 class PreviewFilmLogDiagnosticsTest {
+    @Test fun refinedStagesRoundTripAsNumbersWithoutExposingSourceOrInventingGpuWork() {
+        val plan=JSONObject().put("cacheMode","brightness").put("cacheReserveBytes",21233664)
+            .put("sourceRevision","private").put("coreWidth",1152).put("coreHeight",768).put("expandedHeight",862)
+            .put("halo",94).put("estimatedPeakBytes",505245848)
+        val times=listOf("frontUs","halationUs","filmDensityUs","dirUs","grainUs","printUs","scanUs","outputUs","readbackUs","keyUs")
+        times.forEachIndexed { index,key -> plan.put(key,index*7) }
+        val gpu=JSONObject().put("backend","wgpu").put("requested",true).put("active",false).put("gpuBatches",0)
+        gpu.put("acceleratedStage","refined-linear-cache").put("reason","refined_linear_cache")
+        val info=GpuRuntimeInfo.fromNativeResult(JSONObject().put("gpu",gpu).put("refinedPlan",plan)
+            .put("previewCache",JSONObject().put("retainedBytes",21233664)))
+        val fields=info.typedFields()
+        assertEquals("brightness",fields["previewRefinedCacheMode"])
+        assertEquals(21233664L,fields["previewRefinedCacheReserveBytes"])
+        times.forEachIndexed { index,key ->
+            assertEquals(index*7L,fields["previewRefined"+key.replaceFirstChar(Char::uppercaseChar)])
+        }
+        assertEquals(false,info.gpuActive)
+        assertEquals(GpuStage.REFINED_LINEAR_CACHE,info.gpuStage)
+        assertEquals(GpuReason.REFINED_LINEAR_CACHE,info.gpuReason)
+        assertEquals(21233664L,info.previewScienceCacheBytes)
+        assertEquals(862L,info.gpuTileExpandedHeight)
+        assertEquals(94L,info.gpuHalo)
+        assertFalse(fields.values.contains("private"))
+        assertEquals(info,SafeInfo.parse(info.fields()))
+    }
+    @Test fun refinedPlanDiagnosticsRejectUntrustedFieldsAndDoNotCoerceNativeNumbers() {
+        val plan=JSONObject().put("cacheMode","unknown").put("cacheReserveBytes",28L*1024*1024)
+            .put("frontUs","100").put("grainUs",1.5).put("dirUs",-1).put("printUs",Long.MAX_VALUE)
+        assertNull(RefinedPreviewDiagnostics.fromNative(plan))
+        assertNull(RefinedPreviewDiagnostics.parse(mapOf("previewRefinedCacheMode" to "source",
+            "previewRefinedKeyUs" to "-1","previewRefinedCacheReserveBytes" to "28311553")))
+    }
+
     @Test fun bitmapTimingsSurviveQuickAndRefinedResultsWithoutInventingColdBuilds() {
         for (quick in listOf(true, false)) {
             val io=JSONObject().put("previewRgbaUs",7521).put("previewBitmapAccessUs",14)

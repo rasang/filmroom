@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.SeekBar
@@ -19,6 +20,30 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],qualifiers="mdpi")
 class RulerSeekBarHostTest {
+    @Test fun onlyAnActualUpQualifiesTheSynchronousStopCallback() {
+        val view = RulerSeekBar(ApplicationProvider.getApplicationContext()).apply { max = 200 }
+        view.measure(View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(48,View.MeasureSpec.EXACTLY))
+        view.layout(0,0,320,48)
+        val releases = mutableListOf<Boolean>()
+        view.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar:SeekBar) = Unit
+            override fun onProgressChanged(bar:SeekBar,value:Int,user:Boolean) = Unit
+            override fun onStopTrackingTouch(bar:SeekBar) { releases += view.handlingTouchUp }
+        })
+        fun touch(action:Int,x:Float) {
+            val event = MotionEvent.obtain(0L,0L,action,x,24f,0)
+            try { assertTrue(view.onTouchEvent(event)) } finally { event.recycle() }
+            assertFalse(view.handlingTouchUp)
+        }
+        for (finish in listOf(MotionEvent.ACTION_CANCEL,MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL)) {
+            touch(MotionEvent.ACTION_DOWN,40f)
+            touch(MotionEvent.ACTION_MOVE,175f)
+            touch(finish,240f)
+        }
+        assertEquals(listOf(false,true,false),releases)
+    }
+
     @Test fun rulerDrawsAcrossRangeWithoutChangingValueOrNativeThumb() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val view = RulerSeekBar(context).apply { max = 200 }

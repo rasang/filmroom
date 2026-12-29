@@ -85,16 +85,38 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private var renderJob: Job?=null
     private var operationJob: Job?=null
     private var generation=0L
-    private data class RefinementTarget(val photo:PhotoSource?,val science:String)
+    private data class RefinementTarget(val photo:PhotoSource?,val science:String,val sliderReleasedAt:Long?=null)
     private var pendingRefinement:RefinementTarget?=null
     // Only successive uncommitted slider edits share this identity. A detached
     // control may never receive UP, so a new DOWN also ends the prior gesture.
-    private class ParameterDrag
+    internal class ParameterDrag internal constructor(internal var edited:Boolean)
     private var parameterDrag:ParameterDrag?=null
-    // Preserve a pending refinement if the next gesture is just a tap.
-    internal fun beginParameterDrag() { parameterDrag=parameterDrag?.let { ParameterDrag() } }
+    // Carry only the need to commit an interrupted edit, never its sample identity.
+    internal fun beginParameterDrag()=ParameterDrag(parameterDrag?.edited==true).also{parameterDrag=it}
+    internal fun moveParameterDrag(drag:ParameterDrag,next:EditorState) {
+        if(parameterDrag===drag)parameters(next,commit=false)
+    }
+    internal fun finishParameterDrag(drag:ParameterDrag,touchUp:Boolean) {
+        if(parameterDrag!==drag)return
+        if(!drag.edited){parameterDrag=null;return}
+        // A parent can intercept the gesture. Commit its last edit with the
+        // ordinary deadlines, without attributing a release-to-draw sample.
+        if(!touchUp){parameters(mutable.value.parameters,commit=true);return}
+        // SeekBar already sent the final value. A tap must not quantize the
+        // selected recipe to the nearest slider tick.
+        val releasedAt=android.os.SystemClock.elapsedRealtime()
+        val state=mutable.value
+        if(!state.editable){parameterDrag=null;return}
+        val waiting=previewDelay
+        pendingRefinement=RefinementTarget(state.photo,previewScience(state.parameters),releasedAt)
+        parameters(state.parameters,commit=true)
+        // Wake the previous deadline only after committing the latest value.
+        // Work already inside the engine still drains in the usual order.
+        waiting?.complete(Unit)
+    }
     private val exportRenderingActive get()=dev.filmroom.engine.ExportWorkAdmissions.active.value
     internal var cancelPreviewEngine:()->Unit = { engine.cancel() }
+    internal fun trimRefinedCache()=engine.trimRefinedCache()
     private val idlePrewarmer=dev.filmroom.engine.IdlePreviewPrewarmer(application,viewModelScope,
         prepare={parameters,allowed->engine.prewarmFront(parameters,allowed)},cancelNative=engine::cancelPrewarm,
         interactiveIdle={renderJob?.isActive!=true && !mutable.value.exporting && !mutable.value.updating && !mutable.value.previewRefining})
@@ -137,7 +159,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // Queue work continues after the editor is destroyed; its collector does not.
         viewModelScope.launch {
             dev.filmroom.engine.ExportWorkAdmissions.active.collect { active ->
-                if(active)idlePrewarmer.stop()else resumeDeferredRefinement()
+                if(active){idlePrewarmer.stop();trimRefinedCache()}else resumeDeferredRefinement()
             }
         }
         viewModelScope.launch {
@@ -242,7 +264,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 idlePrewarmer.end()
                 trace.mark(Stage.DECODE_HEADER,SafeInfo(width=newPhoto.source.originalWidth,height=newPhoto.source.originalHeight,metadataIssues=newPhoto.source.photoMetadata.issues,metadataPhase=dev.filmroom.diagnostics.MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=newPhoto.source.photoMetadata.diagnosticDateBasis))
                 pendingScientificRender=null;pendingRefinement=null;parameterDrag=null
-                cancelPreviewEngine();renderJob?.cancelAndJoin();clearProcessedCache()
+                cancelPreviewEngine();renderJob?.cancelAndJoin();clearProcessedCache();trimRefinedCache()
                 val old=mutable.value.photo
                 generation++;compositionBaseline=null;history=EditHistory(importParameters,drafts)
                 mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,borderDrafts=drafts,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
@@ -384,8 +406,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(!mutable.value.editable) return
         compositionGestureActive=false
         val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(next)
-        val refineOnCommit=commit && (scienceChanged || (drag!=null && mutable.value.parameters==next))
-        if(scienceChanged && !commit && drag==null)parameterDrag=ParameterDrag()
+        val refineOnCommit=commit && (scienceChanged || (drag?.edited==true && mutable.value.parameters==next))
+        if(scienceChanged && !commit){
+            if(drag==null)parameterDrag=ParameterDrag(true) else drag.edited=true
+        }
         if(scienceChanged)detailInvalidator?.invoke()
         val drafts = mutable.value.draftsFor(next)
         if(commit && !mutable.value.compositionEditing) history.update(next,drafts)
@@ -399,7 +423,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // A crop commit during an in-flight scientific render must not restart that render.
         // Its publication adopts the latest crop and catches up from the resulting photo cache.
         if(!scienceChanged && sameScienceAwaitingResult()){
-            if(refineOnCommit)pendingRefinement=RefinementTarget(mutable.value.photo,previewScience(next))
+            if(refineOnCommit && pendingRefinement==null)pendingRefinement=RefinementTarget(mutable.value.photo,previewScience(next))
             pendingPresentationSettled=true;return
         }
         // Exact final presentation is scheduled only for committed crop edits.
@@ -499,6 +523,16 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val result = if (state.pickerFrameCropped) state.rendered else state.compositionSource
         return result?.takeUnless { it.isRecycled }
     }
+    // The compositor publishes its rendered bitmap and provenance together.
+    // Preserve an exact QUICK (and its pending draw observation) on release.
+    private fun stillShowingQuick(frame:Bitmap,params:EditorState,request:Long):Boolean {
+        val state=mutable.value
+        val shown=state.renderedDiagnosticContext ?: return false
+        return state.canExport && !state.compare && !compositionGestureActive &&
+            state.photo===processedPhoto && state.parameters==params && state.compositionSource===frame &&
+            state.rendered?.isRecycled==false && state.interactiveBorder?.isRecycled!=true &&
+            shown===processedDiagnosticContext && shown.kind==PreviewFrameKind.QUICK && shown.generation==request-1
+    }
     private fun resumeDeferredRefinement(){
         val pending=pendingRefinement ?: return
         val current=mutable.value
@@ -541,6 +575,22 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private var previewSchedulerClosed=false
     private var activePresentationRequest:Long?=null
     private var pendingPresentationSettled=false
+    // Only one preview owns a deadline. UP may shorten a debounce or the
+    // previous settle delay, but never cancels a running QUICK or compositor.
+    private var previewDelay:CompletableDeferred<Unit>?=null
+    // True only when the normal deadline elapsed. An early UP cannot pay
+    // for the next slider's debounce if its first MOVE has already arrived.
+    private suspend fun waitForPreviewDeadline(ms:Long,photo:PhotoSource?):Boolean {
+        if(pendingRefinement?.let{it.sliderReleasedAt!=null && it.photo===photo}==true) {
+            yield() // let Main publish the QUICK and service cancellation
+            return false
+        }
+        if(ms==0L)return true
+        val wake=CompletableDeferred<Unit>()
+        previewDelay=wake
+        try { return withTimeoutOrNull(ms){wake.await()}==null }
+        finally { if(previewDelay===wake)previewDelay=null }
+    }
     private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null) {
         idlePrewarmer.stop()
         if(previewSchedulerClosed || !mutable.value.startupReady)return
@@ -554,7 +604,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val cachedPresentation=!needsRawRedevelop && processedBitmap?.isRecycled==false && processedPhoto===activePhoto && processedScience==scienceKey
         if(pendingRefinement?.let{it.photo!==activePhoto || it.science!=scienceKey}==true)pendingRefinement=null
         // Whole-frame refinement preserves the pre-imaging canvas; only legacy ROI remains disabled.
-        if(settled && (requestRefinement || !cachedPresentation))pendingRefinement=RefinementTarget(activePhoto,scienceKey)
+        if(settled && pendingRefinement==null && (requestRefinement || !cachedPresentation))pendingRefinement=RefinementTarget(activePhoto,scienceKey)
         // Do not restart the initial deadline or cancel useful native work on every slider
         // event. Invalidate final publication immediately, retaining only the latest request.
         // The running coroutine drains this slot after its current stage has released ownership.
@@ -593,13 +643,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // A new operation attempt is a new message event, even if it fails with the same text.
         mutable.value=s.copy(updating=!cachedPresentation,previewRefining=!cachedPresentation,messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=s.messageAttempt+1)
         var enteredScience=false
+        var debounceElapsed=false
         // A cancelled prior-photo job may still be draining. Its marker must
         // never classify this replacement QUICK as optional refinement.
         activeRefinementRequest=null
         activeRedevelopRequest=null
         renderJob=viewModelScope.launch {
             try {
-                delay(if(cachedPresentation || effectivePresentationOnly)16 else if(skipScienceDebounce)0 else SCIENCE_DEBOUNCE_MS)
+                val debounceMs=if(cachedPresentation || effectivePresentationOnly)16L else if(skipScienceDebounce)0L else SCIENCE_DEBOUNCE_MS
+                debounceElapsed=waitForPreviewDeadline(debounceMs,activePhoto)
                 requestTiming.mark(PreviewTimingPoint.DEBOUNCE_END)
                 if(request!=generation || mutable.value.photo!==activePhoto)return@launch
                 if(activePhoto?.rawProfileCorrections!=null && activePhoto!!.rawProfileCorrections!=params.profileCorrections){
@@ -614,6 +666,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         if(request!=generation || mutable.value.photo!==oldPhoto)return@launch
                         detailInvalidator?.invoke()
                         clearProcessedCache()
+                        trimRefinedCache()
                         activePhoto=redeveloped.source
                         source=redeveloped.preview
                         renderingPhoto=activePhoto
@@ -655,6 +708,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         if(existing!=null)processedDiagnosticContext?.originGeneration ?: request else request,
                         if(existing!=null)processedDiagnosticContext?.originKind ?: PreviewFrameKind.CACHED else if(detail)PreviewFrameKind.REFINED else PreviewFrameKind.QUICK)
                     diagnostic.timing=if(!detail && existing==null)requestTiming else PreviewTiming(requestStarted).also{it.mark(PreviewTimingPoint.DEBOUNCE_END)}
+                    if(detail)pendingRefinement?.takeIf{it.photo===activePhoto && it.science==science}?.sliderReleasedAt?.let {
+                        diagnostic.timing?.sliderReleased(it)
+                    }
                     if(existing!=null)diagnostic.timing?.cached()
                     var disposition=PreviewDisposition.FAILED
                     var nativeCompleted=false
@@ -761,7 +817,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     }
                 }
                 var refineRequested=pendingRefinement?.let{it.photo===activePhoto && it.science==science}==true
-                if(cached!=null){
+                if(cached!=null && !cachedDetailed && settled && requestRefinement && !effectivePresentationOnly &&
+                    refineRequested && pendingRefinement?.sliderReleasedAt!=null && canRefinePreview &&
+                    !exportRenderingActive && stillShowingQuick(cached,params,request)) {
+                    responsivePhotoEdge=maxOf(cached.width,cached.height)
+                }else if(cached!=null){
                     while(true){
                         ensureActive()
                         val latest=mutable.value.parameters
@@ -791,8 +851,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     // do not create new requests. During export QUICK stays usable and edits remain
                     // light; completion/cancel/failure resumes only the latest photo+science.
                     if(!canRefinePreview || exportRenderingActive)return@launch
-                    delay(REFINEMENT_SETTLE_MS)
-                    if(!canRefinePreview || exportRenderingActive || request!=generation || mutable.value.photo!==activePhoto)return@launch
+                    waitForPreviewDeadline(REFINEMENT_SETTLE_MS,activePhoto)
+                    if(!canRefinePreview || exportRenderingActive || compositionGestureActive || request!=generation || mutable.value.photo!==activePhoto)return@launch
                     try {
                         val target=minOf(detailPreviewEdge(source),maxOf(source.width,source.height))
                         if(target>responsivePhotoEdge)publish(true)
@@ -842,7 +902,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 if(mutable.value.photo!==pending.photo)return@launch
                 // A second slider can start while the first slider's last edit is waiting.
                 scheduleRender(pending.settled,pending.presentationOnly,pending.requestRefinement,pending.inputStarted,
-                    skipScienceDebounce=!enteredScience,drag=pending.drag)
+                    skipScienceDebounce=debounceElapsed && !enteredScience,drag=pending.drag)
             }
         }
     }
@@ -905,7 +965,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             finally {intake?.close();if(intakeCancellation===cancellation)intakeCancellation=null;mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=resultUi,messageIsDiagnostic=resultDiagnostic,message=result,exporting=false,cancelling=false,exportProgress=null);resumeDeferredRefinement()}
         }
     }
-    override fun onCleared() { idlePrewarmer.close();previewSchedulerClosed=true;pendingScientificRender=null;pendingRefinement=null;generation++;renderJob?.cancel();engine.close();clearProcessedCache();mutable.value.photo?.clearLinearPreview();super.onCleared() }
+    override fun onCleared() { idlePrewarmer.close();previewSchedulerClosed=true;parameterDrag=null;pendingScientificRender=null;pendingRefinement=null;generation++;renderJob?.cancel();engine.close();clearProcessedCache();mutable.value.photo?.clearLinearPreview();super.onCleared() }
 }
 
 /** Count only actual cleanup targets; absence is successful, failed deletion never advances done. */

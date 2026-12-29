@@ -1,6 +1,7 @@
 package dev.filmroom.engine
 
-/** Passive byte ownership for one native source plus FilmLog and pre-brightness stages. The native clear
+/** Passive byte ownership for one native cache. QUICK and REFINED have separate
+ * owners, native setters and leases. The native clear
  * call is synchronous with borrowed readers, and disables late publication before
  * the ledger charge is released. Never owns a Bitmap or borrowed direct buffer.
  */
@@ -13,9 +14,24 @@ internal class PreviewStageCacheOwner(
     private var current:Owned?=null
     private var serial=0L
     private var closed=false
-    fun prepare(handle:Long,identity:String,width:Int,height:Int):Boolean=synchronized(lock) {
+    fun prepare(handle:Long,identity:String,width:Int,height:Int):Boolean =
+        prepareBytes(handle,identity,bytesFor(width,height))
+
+    /** The actual tile overlap is known only to the native planner. Prepay a
+     * bounded ceiling here. Its active allocations must also fit the frame plan. */
+    fun prepareRefined(handle:Long,sourceRevision:String,width:Int,height:Int):Boolean {
+        require(width in 1..NativeMemoryPolicy.REFINED_PREVIEW_EDGE && height in 1..NativeMemoryPolicy.REFINED_PREVIEW_EDGE)
+        if(refinedBytes(width.toLong()*height)>REFINED_MAX_BYTES) {
+            retire()
+            return false
+        }
+        return prepareBytes(handle,sourceRevision,REFINED_MAX_BYTES)
+    }
+    fun retireUnlessSource(sourceRevision:String?)=synchronized(lock){
+        if(current?.identity!=sourceRevision)retireLocked()
+    }
+    private fun prepareBytes(handle:Long,identity:String,bytes:Long):Boolean=synchronized(lock) {
         check(!closed){"Preview cache owner closed"}
-        val bytes=bytesFor(width,height)
         current?.takeIf{it.handle==handle && it.identity==identity && it.bytes==bytes}?.let{return true}
         retireLocked()
         val token=++serial
@@ -41,6 +57,9 @@ internal class PreviewStageCacheOwner(
     override fun close()=synchronized(lock){closed=true;retireLocked()}
     companion object {
         const val MAX_BYTES=64L*1024*1024
+        const val REFINED_MAX_BYTES=27L*NativeMemoryPolicy.MIB
+        // One RGB f32 per stored pixel and native cache::OVERHEAD.
+        fun refinedBytes(pixels:Long)=Math.addExact(Math.multiplyExact(pixels,12L),64L*1024)
         fun candidateBytes(width:Int,height:Int)=Math.multiplyExact(Math.multiplyExact(width.toLong(),height.toLong()),48L)
         fun candidateFits(width:Int,height:Int,budgetMiB:Int):Boolean =
             runCatching { bytesFor(width,height) }.isSuccess && 96L*1024*1024+width.toLong()*height*512+candidateBytes(width,height)<=budgetMiB.toLong()*1024*1024

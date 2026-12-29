@@ -1,0 +1,184 @@
+//! One refined frame, on one worker. This scope lives **only** around the main
+//! tile loop. Prepasses, quick previews and export never consume a negative.
+//! Caller owns the photographic key (source, transforms, film through grain,
+//! seed, sampling and tiling) and admits the sum of all expanded RGB planes.
+use super::WgpuBackend;
+use std::{cell::RefCell, marker::PhantomData, rc::Rc};
+use wgpu::{Buffer, Device};
+
+#[derive(Debug)]
+struct Plane {
+    rect: [u32; 4],
+    buffer: Buffer,
+}
+
+/// Independent, immutable copies of the post-grain f32 density tiles. This is
+/// moved into a scope and returned only on success, never shared across jobs.
+#[derive(Debug)]
+pub struct PreviewNegative {
+    device: Device,
+    bytes: u64,
+    planes: Vec<Plane>,
+}
+
+impl PreviewNegative {
+    pub fn bytes(&self) -> u64 { self.bytes }
+}
+
+struct Frame {
+    negative: PreviewNegative,
+    limit: u64,
+    expected: usize,
+    completed: usize,
+    in_flight: bool,
+    replaying: bool,
+}
+
+thread_local! {
+    static FRAME: RefCell<Option<Frame>> = const {RefCell::new(None)};
+}
+
+/// Dropping the scope discards all captures, including on cancellation or panic.
+/// Like the tile scratch pool, this guard cannot migrate between workers.
+#[must_use]
+pub struct PreviewTileScope {
+    #[cfg(not(feature = "resource-audit"))]
+    _scratch: super::export_tiles::Scope,
+    _worker: PhantomData<Rc<()>>,
+    replaying: bool,
+    active: bool,
+}
+
+impl PreviewTileScope {
+    pub fn replaying(&self) -> bool { self.replaying }
+
+    fn take(&mut self) -> Option<Frame> {
+        if !std::mem::take(&mut self.active) { return None; }
+        FRAME.with(|slot| slot.take())
+    }
+
+    /// Call only after all output tiles have been validated and the request
+    /// is still current. Partial, failed and under/over-budget taps are invalid.
+    pub fn finish(mut self) -> Option<PreviewNegative> {
+        let pass = self.take()?;
+        (pass.limit != 0 && !pass.in_flight && pass.completed == pass.expected
+            && pass.negative.planes.len() == pass.expected
+            && pass.negative.bytes == pass.limit).then_some(pass.negative)
+    }
+}
+
+impl Drop for PreviewTileScope {
+    fn drop(&mut self) { drop(self.take()); }
+}
+
+impl WgpuBackend {
+    pub fn can_replay_preview(&self, old: &PreviewNegative, count: usize, bytes: u64) -> bool {
+        !cfg!(feature = "resource-audit") && self.is_healthy() && self.device == old.device
+            && bytes != 0 && old.bytes == bytes && old.planes.len() == count
+    }
+
+    /// A zero byte allowance enables only scratch recycling. Both capture and
+    /// replay are optional; no portable snapshot exists across GPU devices.
+    pub fn preview_tile_scope(&self, count: usize, bytes: u64,
+        previous: Option<PreviewNegative>) -> PreviewTileScope {
+        let mut guard = PreviewTileScope {
+            #[cfg(not(feature = "resource-audit"))]
+            _scratch: super::export_tiles::begin(&self.device, 0),
+            _worker: PhantomData,
+            replaying: false,
+            active: false,
+        };
+        if cfg!(feature = "resource-audit") { return guard; }
+        let old = previous.filter(|n| self.can_replay_preview(n, count, bytes));
+        guard.replaying = old.is_some();
+        let mut negative = old.unwrap_or_else(|| PreviewNegative {
+            device: self.device.clone(), bytes: 0, planes: Vec::new(),
+        });
+        // Keep bookkeeping bounded independently of unusual image shapes.
+        let limit = if bytes > 0 && (1..=256).contains(&count)
+            && (guard.replaying || negative.planes.try_reserve_exact(count).is_ok()) {
+            bytes
+        } else { 0 };
+        FRAME.with(|slot| {
+            let mut frame = slot.borrow_mut();
+            assert!(frame.is_none(), "nested preview tile scope");
+            *frame = Some(Frame { negative, limit, expected: count, completed: 0,
+                in_flight: false, replaying: guard.replaying });
+        });
+        guard.active = true;
+        guard
+    }
+}
+
+pub(super) fn replaying(device: &Device) -> bool {
+    FRAME.with(|slot| slot.borrow().as_ref().is_some_and(|pass|
+        pass.replaying && !pass.in_flight && pass.negative.device == *device))
+}
+
+#[derive(Default)]
+pub(super) struct Tile {
+    pub(super) pool: bool,
+    pub(super) replay: Option<Buffer>,
+    capture: Option<[u32; 4]>,
+    snapshot: Option<Plane>,
+}
+
+impl Tile {
+    /// Claim the next tile before any checkpoint. A failed command leaves
+    /// in_flight set, so even an accidental finish() cannot publish the frame.
+    pub(super) fn begin(device: &Device, p: &crate::FilmChainParams<'_>) -> Option<Self> {
+        FRAME.with(|slot| {
+            let mut frame = slot.borrow_mut();
+            let Some(pass) = frame.as_mut() else { return Some(Self::default()); };
+            if std::mem::replace(&mut pass.in_flight, true)
+                || pass.negative.device != *device || pass.completed >= pass.expected {
+                return None;
+            }
+            let mut tile = Self { pool: true, ..Self::default() };
+            let (w, h) = (p.image.width(), p.image.height());
+            let bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(12)?;
+            let rect = p.multiscale_origin.map(|[x, y]| [x, y, w, h]);
+            if pass.replaying {
+                let old = pass.negative.planes.get(pass.completed)?;
+                if old.rect != rect? || old.buffer.size() != bytes { return None; }
+                tile.replay = Some(old.buffer.clone());
+            } else if pass.limit > 0 {
+                if rect.is_some() && pass.negative.bytes.checked_add(bytes)? <= pass.limit {
+                    tile.capture = rect;
+                } else {
+                    // A missed capture must not break an otherwise valid render.
+                    pass.limit = 0;
+                }
+            }
+            Some(tile)
+        })
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    pub(super) fn tap(&mut self, device: &Device, encoder: &mut wgpu::CommandEncoder,
+        source: &Buffer, size: u64) {
+        let Some(rect) = self.capture else { return; };
+        use super::CensusDeviceExt;
+        let buffer = device.census_create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview_post_grain"), size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(source, 0, &buffer, 0, size);
+        self.snapshot = Some(Plane { rect, buffer });
+    }
+
+    pub(super) fn complete(self) {
+        if !self.pool { return; }
+        FRAME.with(|slot| {
+            let mut frame = slot.borrow_mut();
+            let Some(pass) = frame.as_mut() else { return; };
+            if let Some(plane) = self.snapshot {
+                pass.negative.bytes += plane.buffer.size();
+                pass.negative.planes.push(plane);
+            }
+            pass.completed += 1;
+            pass.in_flight = false;
+        });
+    }
+}

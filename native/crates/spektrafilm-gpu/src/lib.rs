@@ -310,6 +310,10 @@ pub trait ComputeBackend: Send + Sync {
         _checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> { None }
 
+    /// True only for a refined tile using an already admitted post-grain
+    /// negative. Prepasses and other rendering entry points ignore this flag.
+    fn replaying_preview_negative(&self) -> bool { false }
+
     /// Whole-photo preview only. Includes the full halo and GPU post-scan,
     /// with no export readback window, checkpoint, or upload owner.
     fn try_preview_rgb(

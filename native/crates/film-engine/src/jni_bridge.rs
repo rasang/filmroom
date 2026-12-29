@@ -72,6 +72,11 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeSetPrevie
     if !matches!(result,Ok(Ok(()))) {let _=env.throw_new("java/lang/IllegalStateException","Preview cache ownership unavailable");}
 }
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeSetRefinedCacheBudget(mut env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong,bytes:jlong) {
+    let result=catch_unwind(AssertUnwindSafe(||if bytes<0 {Err(EngineError::new("INVALID_BUDGET","Negative preview cache budget"))}else{mobile::set_refined_cache_budget(handle,bytes as u64)}));
+    if !matches!(result,Ok(Ok(()))) {let _=env.throw_new("java/lang/IllegalStateException","Refined cache ownership unavailable");}
+}
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeDestroy(_env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong) {let _=catch_unwind(AssertUnwindSafe(||mobile::destroy(handle)));}
 
 #[unsafe(no_mangle)]
@@ -515,7 +520,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeGetProgre
 }
 
 fn native_capabilities_json()->String {
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
 }
 #[cfg(test)]
 #[test]
@@ -594,7 +599,7 @@ mod prepared_asset_preview_metrics_tests {
         assert!(result["refinedPlan"].is_null());
         output.refined_plan=Some(mobile::refined::PlanMetrics{abi:1,estimated_peak_bytes:300_000_000,external_bytes:16_000_000,
             full_frame_reserve_bytes:60_000_000,global_field_reserve_bytes:1024,core_width:512,core_height:256,
-            halo:32,expanded_width:576,expanded_height:320});
+            halo:32,expanded_width:576,expanded_height:320,..Default::default()});
         let refined:serde_json::Value=serde_json::from_str(&preview_ok_json(&output,&params,1536,1536,"srgb-rgba8",
             Some(PreviewIo { preview_copy_us:Some(45),preview_rgba_us:6543,..Default::default() }))).unwrap();
         assert_eq!(refined["previewIo"]["previewCopyUs"],45);

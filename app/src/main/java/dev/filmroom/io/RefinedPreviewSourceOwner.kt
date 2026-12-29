@@ -33,7 +33,8 @@ internal class RefinedPreviewSourceOwner(
         var lease:AutoCloseable?=null
         var disposed=false
     }
-    class Borrow internal constructor(val input:RefinedPreviewInput,private val release:()->Unit):AutoCloseable {
+    // A new decode always gets a new token, including the same photo after eviction.
+    class Borrow internal constructor(val input:RefinedPreviewInput,val sourceToken:Long,private val release:()->Unit):AutoCloseable {
         private var closed=false
         override fun close(){synchronized(this){if(!closed){closed=true;release()}}}
     }
@@ -46,7 +47,7 @@ internal class RefinedPreviewSourceOwner(
             try {entry.input.dispose()} finally {entry.lease?.close();entry.lease=null}
         }
     }
-    private fun borrow(entry:Entry)=Borrow(entry.input){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
+    private fun borrow(entry:Entry)=Borrow(entry.input,entry.token){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
     private fun retireLocked(){current?.let {current=null;it.retired=true;disposeIfUnused(it)}}
     private fun retire(token:Long){synchronized(lock){if(current?.token==token)retireLocked()}}
     suspend fun acquire(photo:PhotoSource,maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Borrow=mutex.withLock {

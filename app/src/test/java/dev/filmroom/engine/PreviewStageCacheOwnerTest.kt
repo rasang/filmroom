@@ -78,4 +78,62 @@ class PreviewStageCacheOwnerTest {
         assertEquals(1152L*1152*48+65536,PreviewStageCacheOwner.bytesFor(1152,1152))
         assertEquals(1280L*1280*36+65536,PreviewStageCacheOwner.bytesFor(1280,1280))
     }
+
+    @Test fun refinedLeaseIsSeparateAndPressureCannotClearTheNextPhoto() {
+        val quick=Harness()
+        val refined=Harness()
+        quick.owner.prepare(1,"quick",384,512)
+        val quickCharge=quick.reserved
+        assertTrue(refined.owner.prepareRefined(1,"a",1152,1536))
+        val old=refined.pressure.single()
+        repeat(5) {
+            refined.owner.retireUnlessSource("a")
+            assertTrue(refined.owner.prepareRefined(1,"a",1152,1536))
+        }
+        assertEquals(2,refined.events.size)
+        assertEquals(27L*1024*1024,refined.reserved)
+        refined.owner.retireUnlessSource("b")
+        assertEquals(0L,refined.reserved)
+        assertFalse(refined.owner.prepareRefined(1,"square",1536,1536))
+        assertEquals(0L,refined.reserved)
+        assertTrue(refined.owner.prepareRefined(1,"b",1152,1536))
+        old()
+        assertEquals(27L*1024*1024,refined.reserved)
+        refined.pressure.last()()
+        assertEquals(0L,refined.reserved)
+        assertEquals("native:1:0",refined.events[refined.events.lastIndex-1])
+        refined.reject=true
+        assertFalse(refined.owner.prepareRefined(1,"c",1152,1536))
+        assertEquals(0L,refined.reserved)
+        assertEquals(quickCharge,quick.reserved)
+        quick.owner.close();refined.owner.close()
+    }
+    @Test fun refinedNeverShrinksActiveReservationOrAccumulatesBetweenFrames()=runBlocking {
+        val mib=NativeMemoryPolicy.MIB
+        val limiter=NativeWorkLimiter()
+        // Exactly enough capacity for the 512 MiB plan and 16 MiB safety.
+        var available=1120*mib
+        val memory={NativeMemorySnapshot(available,0,false)}
+        var configured=0L
+        val owner=PreviewStageCacheOwner({_,bytes->configured=bytes},
+            {bytes,callback->limiter.retain(bytes,memory(),callback)})
+        limiter.run(512*mib,memory) {
+            assertFalse(owner.prepareRefined(2,"same",1152,1536))
+            assertEquals(0L,configured)
+            assertEquals(528*mib,limiter.reservedBytes())
+        }
+        // Leave room for exactly one passive lease, including later re-entry.
+        available+=54*mib
+        repeat(3) {
+            limiter.run(512*mib,memory) {
+                assertTrue(owner.prepareRefined(2,"same",1152,1536))
+                assertEquals(555*mib,limiter.reservedBytes())
+                assertEquals(1,limiter.activeCount())
+            }
+            assertEquals(27*mib,limiter.reservedBytes())
+            assertEquals(0,limiter.activeCount())
+        }
+        owner.close()
+        assertEquals(0L,limiter.reservedBytes())
+    }
 }

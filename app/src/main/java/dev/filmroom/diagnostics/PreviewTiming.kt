@@ -7,18 +7,23 @@ import kotlinx.coroutines.*
 enum class PreviewTimingPoint { SCHEDULED, DEBOUNCE_END, RENDER_QUEUED, MUTEX_ACQUIRED, WORKER_STARTED, PREPARED, RESERVATION_REQUESTED, JNI_ENTER, JNI_EXIT, COMPOSITION_START, ADOPTED, NEXT_DRAW }
 enum class PreviewTimingTerminal { DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE_SOURCE, STALE_GENERATION, CACHE_ONLY }
 enum class PreviewHandleState { COLD_HANDLE, WARM_HANDLE, CACHED, UNKNOWN }
-data class PreviewTimingSnapshot(val offsets:Map<PreviewTimingPoint,Long>,val terminal:PreviewTimingTerminal,val handle:PreviewHandleState,val renderOperation:Long?) {
+data class PreviewTimingSnapshot(val offsets:Map<PreviewTimingPoint,Long>,val terminal:PreviewTimingTerminal,val handle:PreviewHandleState,val renderOperation:Long?,val releaseToDrawMs:Long?=null) {
     fun fields():Map<String,Any> = buildMap {
         offsets.forEach { (k,v)->if(v in 0..604_800_000L)put("previewTiming"+k.name,v) }
         put("previewTimingTerminal",terminal.name);put("previewTimingHandle",handle.name)
         renderOperation?.takeIf{it>0}?.let{put("previewTimingOperation",it)}
+        if(terminal==PreviewTimingTerminal.DRAW_CALLBACK && PreviewTimingPoint.NEXT_DRAW in offsets)
+            releaseToDrawMs?.takeIf{it in 0..604_800_000L}?.let{put("previewReleaseToDrawMs",it)}
     }
     companion object {
         fun parse(fields:Map<String,String>):PreviewTimingSnapshot? {
             val terminal=PreviewTimingTerminal.entries.firstOrNull{it.name==fields["previewTimingTerminal"]} ?: return null
             val handle=PreviewHandleState.entries.firstOrNull{it.name==fields["previewTimingHandle"]} ?: PreviewHandleState.UNKNOWN
             val offsets=PreviewTimingPoint.entries.mapNotNull { k->fields["previewTiming"+k.name]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it} }.toMap()
-            return PreviewTimingSnapshot(offsets,terminal,handle,fields["previewTimingOperation"]?.toLongOrNull()?.takeIf{it>0})
+            val release=fields["previewReleaseToDrawMs"]?.toLongOrNull()?.takeIf {
+                terminal==PreviewTimingTerminal.DRAW_CALLBACK && PreviewTimingPoint.NEXT_DRAW in offsets && it in 0..604_800_000L
+            }
+            return PreviewTimingSnapshot(offsets,terminal,handle,fields["previewTimingOperation"]?.toLongOrNull()?.takeIf{it>0},release)
         }
     }
 }
@@ -30,6 +35,10 @@ class PreviewTiming(private val start:Long=SystemClock.elapsedRealtime(),private
     private var finished=false
     private var handle=PreviewHandleState.UNKNOWN
     private var operation:Long?=null
+    private var releasedAt:Long?=null
+    // A drag can end after QUICK starts or before its cached frame is reused.
+    // Keep the original request origin intact in either case.
+    @Synchronized fun sliderReleased(elapsedMs:Long){if(!finished && releasedAt==null)releasedAt=elapsedMs}
     @Synchronized fun mark(point:PreviewTimingPoint){if(!finished)points.putIfAbsent(point,(now()-start).coerceAtLeast(0))}
     @Synchronized fun handle(cold:Boolean){if(!finished)handle=if(cold)PreviewHandleState.COLD_HANDLE else PreviewHandleState.WARM_HANDLE}
     @Synchronized fun cached(){if(!finished)handle=PreviewHandleState.CACHED}
@@ -41,7 +50,10 @@ class PreviewTiming(private val start:Long=SystemClock.elapsedRealtime(),private
         if(points.containsKey(PreviewTimingPoint.ADOPTED) &&
             terminal!=PreviewTimingTerminal.DRAW_CALLBACK && terminal!=PreviewTimingTerminal.DRAW_NOT_OBSERVED)return null
         finished=true
-        return PreviewTimingSnapshot(points.toMap(),terminal,handle,operation)
+        val release=if(terminal==PreviewTimingTerminal.DRAW_CALLBACK)releasedAt?.let { up ->
+            points[PreviewTimingPoint.NEXT_DRAW]?.let { start+it-up }?.takeIf{it in 0..604_800_000L}
+        } else null
+        return PreviewTimingSnapshot(points.toMap(),terminal,handle,operation,release)
     }
     fun finish(context:PreviewDiagnosticContext,terminal:PreviewTimingTerminal,disposition:PreviewDisposition) {
         val data=snapshot(terminal) ?: return

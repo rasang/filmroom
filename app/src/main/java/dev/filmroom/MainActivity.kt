@@ -179,7 +179,9 @@ class MainActivity:ComponentActivity() {
     private var restoringPickerStock: String? = null
     private val lastTool=mutableMapOf<String,String>()
     private var toolPhoto:String?=null
-    private var group="film";private var selected="brightness";private var dragging=false
+    private var group="film";private var selected="brightness"
+    private var sliderDrag:EditorViewModel.ParameterDrag?=null
+    private val dragging get()=sliderDrag!=null
     private val landscapeEditor get()=dev.filmroom.ui.EditorLayoutPolicy.usesTwoPanes(resources.configuration.screenWidthDp,resources.configuration.screenHeightDp,isInMultiWindowMode)
     private var renderedTwoPane=false
     private var landscapeScroll:ScrollView?=null
@@ -319,7 +321,7 @@ class MainActivity:ComponentActivity() {
             }
         }
     }
-    override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){filmPickerCache.clear();zoomFrames?.releaseForPressure();dev.filmroom.border.BorderCatalog.clearCache();if(::photo.isInitialized)photo.releaseDetail()}}
+    override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){filmPickerCache.clear();zoomFrames?.releaseForPressure();dev.filmroom.border.BorderCatalog.clearCache();if(::photo.isInitialized){model.trimRefinedCache();photo.releaseDetail()}}}
     override fun onStart(){super.onStart();if(::photo.isInitialized)photo.setForeground(!model.filmPickerExpanded);if(::histogram.isInitialized)histogram.setForeground(true)}
     override fun onResume(){
         super.onResume()
@@ -2341,22 +2343,38 @@ class MainActivity:ComponentActivity() {
         val detents=HapticDetents(0,seek.max,seek.max/RulerSeekBar.DIVISIONS,neutralProgress)
         var previousProgress=seek.progress
         seek.setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
-            override fun onStartTrackingTouch(bar:SeekBar){finishCompositionForParameterEdit();model.beginParameterDrag();dragging=true}
+            private var gesture:EditorViewModel.ParameterDrag?=null
+            override fun onStartTrackingTouch(bar:SeekBar){
+                finishCompositionForParameterEdit()
+                gesture=model.beginParameterDrag()
+                sliderDrag=gesture
+            }
             override fun onProgressChanged(bar:SeekBar,n:Int,user:Boolean){
                 val previous=previousProgress
                 previousProgress=n
-                if(!user)return
+                if(!user || gesture!==sliderDrag)return
                 detents.move(bar,previous,n,discrete=!dragging)
                 finishCompositionForParameterEdit()
                 val value=control.min+(control.max-control.min)*n/seek.max
                 valueLabel.text=formatted(control,value)
                 bar.contentDescription="${control.label}，${formatted(control,value)}"
                 val current=control.write(model.state.value.parameters,value)
-                if(!dragging)builtParameters=current
-                model.parameters(current,!dragging)
-                if(!dragging && landscapeEditor)buildLandscapeTools(control.id)
+                val move=gesture
+                if(move!=null)model.moveParameterDrag(move,current)
+                else {
+                    builtParameters=current
+                    model.parameters(current)
+                    if(landscapeEditor)buildLandscapeTools(control.id)
+                }
             }
-            override fun onStopTrackingTouch(bar:SeekBar){dragging=false;model.parameters(control.write(model.state.value.parameters,control.min+(control.max-control.min)*bar.progress/200),true);buildTools()}
+            override fun onStopTrackingTouch(bar:SeekBar){
+                val released=gesture ?: return
+                gesture=null
+                if(sliderDrag!==released)return
+                sliderDrag=null
+                model.finishParameterDrag(released,touchUp=seek.handlingTouchUp)
+                buildTools()
+            }
         })
     }
     private fun confirmPresetReset(){

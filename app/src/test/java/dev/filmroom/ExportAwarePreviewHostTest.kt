@@ -66,6 +66,23 @@ class ExportAwarePreviewHostTest {
             assertEquals(h.state.value.parameters,h.state.value.renderedParameters)
         }finally{release.complete(Unit);export?.cancelAndJoin();f?.dispose();Dispatchers.resetMain()}
     }
+    @Test fun sliderReleaseDefersRefinementDuringExportAndResumesOnlyTheLatestValue()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler));var f:Fixture?=null
+        val release=CompletableDeferred<Unit>();var export:Job?=null
+        try {
+            f=fixture();val h=f
+            export=launch{ExportWorkAdmissions.run{release.await()}};runCurrent()
+            for(value in listOf(.1f,.7f)){
+                val drag=h.vm.beginParameterDrag()
+                h.vm.moveParameterDrag(drag,EditorState(brightness=value))
+                h.vm.finishParameterDrag(drag,touchUp=true);runCurrent()
+                assertTrue(h.state.value.canExport)
+            }
+            assertEquals(listOf(.1f to false,.7f to false),h.calls)
+            release.complete(Unit);export.join();advanceUntilIdle()
+            assertEquals(listOf(.1f to false,.7f to false,.7f to true),h.calls)
+        } finally {release.complete(Unit);export?.cancelAndJoin();f?.dispose();Dispatchers.resetMain()}
+    }
     @Test fun sourceReplacementCannotResumeOldDeferredRefinementAndCancellationClearsDemand()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler));var f:Fixture?=null
         val release=CompletableDeferred<Unit>();var export:Job?=null

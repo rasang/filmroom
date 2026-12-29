@@ -39,6 +39,24 @@ class PreviewTimingHostTest {
         assertTrue(result.fields()["previewTimingNEXT_DRAW"] is Long)
         assertNull(PreviewTimingSnapshot.parse(mapOf("previewTimingTerminal" to "untrusted")))
     }
+    @Test fun explicitReleaseKeepsOriginalOriginAndOnlyReportsMeasuredDraws() {
+        for(releaseAt in listOf(70L,140L)) {
+            val trace=PreviewTiming(100L){201L}
+            trace.sliderReleased(releaseAt)
+            trace.mark(PreviewTimingPoint.NEXT_DRAW)
+            val data=trace.snapshot(PreviewTimingTerminal.DRAW_CALLBACK)!!
+            assertEquals(101L,data.offsets[PreviewTimingPoint.NEXT_DRAW])
+            assertEquals(201L-releaseAt,data.releaseToDrawMs)
+            assertEquals(data,SafeInfo.parse(SafeInfo(previewTiming=data).fields()).previewTiming)
+        }
+        val trace=PreviewTiming(100L){201L}
+        trace.sliderReleased(105L)
+        val missing=trace.snapshot(PreviewTimingTerminal.DRAW_NOT_OBSERVED)!!
+        assertNull(missing.releaseToDrawMs)
+        assertFalse(missing.fields().containsKey("previewReleaseToDrawMs"))
+        val injected=missing.fields().mapValues{it.value.toString()}+("previewReleaseToDrawMs" to "123")
+        assertNull(PreviewTimingSnapshot.parse(injected)!!.releaseToDrawMs)
+    }
     @Test fun safeInfoRoundTripsTypedTiming() {
         val data=PreviewTimingSnapshot(mapOf(PreviewTimingPoint.JNI_EXIT to 123),PreviewTimingTerminal.DRAW_CALLBACK,PreviewHandleState.COLD_HANDLE,9)
         val info=SafeInfo(previewTiming=data)

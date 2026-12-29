@@ -175,6 +175,7 @@ data class SafeInfo(
     val durationMs: Long? = null,
     val previewTiming: PreviewTimingSnapshot? = null,
     val previewIo: PreviewIoTiming? = null,
+    val previewRefined: RefinedPreviewDiagnostics? = null,
     val detailTiming: DetailTimingSnapshot? = null,
     val previewFailureStage: PreviewFailureStage? = null,
     val previewExceptionType: PreviewExceptionType? = null,
@@ -378,6 +379,7 @@ data class SafeInfo(
         photoRelink?.fields()?.let { putAll(it) }
         previewTiming?.fields()?.let { putAll(it) }
         previewIo?.fields()?.let { putAll(it) }
+        previewRefined?.fields()?.let { putAll(it) }
         detailTiming?.fields()?.let { putAll(it) }
         previewFailureStage?.let { put("previewFailureStage",it.name) }
         previewExceptionType?.let { put("previewExceptionType",it.name) }
@@ -604,6 +606,7 @@ data class SafeInfo(
             photoRelink=PhotoRelinkDiagnosticInfo.parse(fields),
             previewTiming=PreviewTimingSnapshot.parse(fields),
             previewIo=PreviewIoTiming.parse(fields),
+            previewRefined=RefinedPreviewDiagnostics.parse(fields),
             detailTiming=DetailTimingSnapshot.parse(fields),
             previewFailureStage=PreviewFailureStage.entries.firstOrNull { it.name==fields["previewFailureStage"] },
             previewExceptionType=PreviewExceptionType.entries.firstOrNull { it.name==fields["previewExceptionType"] },

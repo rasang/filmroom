@@ -4,7 +4,7 @@ import org.json.JSONObject
 
 /** Canonical diagnostics values only: never serialize native driver names or error text. */
 enum class GpuBackend(val id:String) { CPU("cpu"), VULKAN_ADRENO_PARTIAL("vulkan-adreno-partial"), WGPU_CHAIN("wgpu") }
-enum class GpuStage(val id:String) { DENSITY_CURVE_INTERP("density_curve_interp"), FULL_RESIDENT_CHAIN("full-resident-chain"), BANDED_CHAIN("banded-chain"), TILED_CHAIN("tiled-chain") }
+enum class GpuStage(val id:String) { DENSITY_CURVE_INTERP("density_curve_interp"), FULL_RESIDENT_CHAIN("full-resident-chain"), BANDED_CHAIN("banded-chain"), TILED_CHAIN("tiled-chain"), REFINED_LINEAR_CACHE("refined-linear-cache") }
 enum class GpuReason(val id:String) {
     USER_DISABLED("user_disabled"), UNAVAILABLE("unavailable"), ACTIVE_PARTIAL("active_partial"),
     ELIGIBLE_UNUSED("eligible_unused"), PRIOR_FAILURE("prior_failure"), DEVICE_FAILURE("device_failure"),
@@ -17,7 +17,8 @@ enum class GpuReason(val id:String) {
     APPROXIMATE_BANDED_CHAIN("approximate_banded_chain"), APPROXIMATE_TILED_CHAIN("approximate_tiled_chain"), GPU_MEMORY_BUDGET_FALLBACK("gpu_memory_budget_fallback"),
     GPU_BINDING_LIMIT_FALLBACK("gpu_binding_limit_fallback"), GPU_UNAVAILABLE_FALLBACK("gpu_unavailable_fallback"),
     GPU_EXECUTION_FALLBACK("gpu_execution_fallback"), CPU_CHECKPOINT_RESUME("cpu_checkpoint_resume"),
-    PREVIEW_STAGE_CACHE_HIT("preview_stage_cache_hit"), GPU_CHECKPOINT_RESTORED("gpu_checkpoint_restored"), UNKNOWN("unknown");
+    PREVIEW_STAGE_CACHE_HIT("preview_stage_cache_hit"), REFINED_LINEAR_CACHE("refined_linear_cache"),
+    GPU_CHECKPOINT_RESTORED("gpu_checkpoint_restored"), UNKNOWN("unknown");
 }
 
 enum class GpuWorkPhase(val id:String,private val nativePhase:NativePhase) {
@@ -179,10 +180,16 @@ object GpuRuntimeInfo {
                 backend==GpuBackend.WGPU_CHAIN && stage in setOf(GpuStage.FULL_RESIDENT_CHAIN,GpuStage.BANDED_CHAIN,GpuStage.TILED_CHAIN)->true
             else->null
         }
-        val tiles=result.optJSONObject("metrics")?.optJSONObject("gpuTiles")
+        val refined=result.optJSONObject("refinedPlan")
+        val tiles=refined ?: result.optJSONObject("metrics")?.optJSONObject("gpuTiles")
         fun tileDimension(key:String)=tiles?.let{strictCount(it,key)}?.takeIf{it in 1L..40000L}
         return prewarmInfo(result,SafeInfo(durationMs=duration(result),meteredEv=meteredEv,gpuRequested=requested,gpuActive=active,
             gpuBackend=backend,gpuStage=stage,gpuAdapterModel=adapter,gpuBatches=batches,
+            previewRefined=RefinedPreviewDiagnostics.fromNative(refined),
+            previewScienceCacheBytes=refined?.let{result.optJSONObject("previewCache")}
+                ?.let{strictCount(it,"retainedBytes")}?.takeIf{it<=dev.filmroom.engine.PreviewStageCacheOwner.REFINED_MAX_BYTES},
+            gpuHalo=refined?.let{strictCount(it,"halo")}?.takeIf{it<=40000},
+            gpuPlanBytes=refined?.let{strictCount(it,"estimatedPeakBytes")},
             gpuTileCoreWidth=tileDimension("coreWidth"),gpuTileCoreHeight=tileDimension("coreHeight"),
             gpuTileExpandedWidth=tileDimension("expandedWidth"),gpuTileExpandedHeight=tileDimension("expandedHeight"),
             gpuFallbacks=strictCount(gpu,"cpuFallbacks"),gpuReason=reason(gpu.opt("reason")),gpuSelfTest=selfTest,gpuNumericGuard=numericGuard))

@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.ColorDrawable
+import android.view.MotionEvent
 import android.widget.SeekBar
 import kotlin.math.roundToInt
 
@@ -33,6 +34,16 @@ class RulerSeekBar(context: Context) : SeekBar(context) {
         progressDrawable = ColorDrawable(Color.TRANSPARENT)
         tickMark = null
         thumbTintList = ColorStateList.valueOf(FilmroomPalette.accent)
+    }
+
+    // SeekBar calls onStopTrackingTouch for both UP and CANCEL. Keep the
+    // framework's gesture handling and expose only the synchronous UP callback.
+    internal var handlingTouchUp = false
+        private set
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        handlingTouchUp = event.actionMasked == MotionEvent.ACTION_UP
+        return try { super.onTouchEvent(event) } finally { handlingTouchUp = false }
     }
 
     override fun onDraw(canvas: Canvas) {

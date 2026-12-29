@@ -455,6 +455,7 @@ pub struct Engine {
     prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache,
     pipeline_epoch:AtomicU64,
     preview_stage_cache:Mutex<StageCache<PreviewStageMetadata>>,
+    refined_cache:Mutex<refined::Cache>,
 }
 /// One most-recently-used pipeline plus the exact fingerprint that produced it.
 struct CachedPipeline { key:String, pipeline:Arc<Pipeline> }
@@ -470,16 +471,22 @@ pub fn create(data_dir: &str)->Result<i64> {
     let id=NEXT_HANDLE.fetch_add(1,Ordering::Relaxed);
     if id<=0 {return Err(EngineError::new("INTERNAL_ERROR","Handle space exhausted"));}
     let mut registry=engines().lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Handle registry unavailable"))?;
-    registry.insert(id,Arc::new(Engine {data_dir:path,cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()}));
+    registry.insert(id,Arc::new(Engine {data_dir:path,cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()}));
     Ok(id)
 }
 pub fn get(id:i64)->Result<Arc<Engine>> {
     engines().lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Handle registry unavailable"))?.get(&id).cloned().ok_or_else(||EngineError::new("INVALID_HANDLE","Engine handle is absent or already destroyed"))
 }
 pub fn cancel(id:i64) {if let Ok(engine)=get(id) {
-    // Serialize cancellation with hit readers and publication, never render_lock.
-    if let Ok(mut cache)=engine.preview_stage_cache.lock(){engine.cancel_generation.fetch_add(1,Ordering::AcqRel);cache.cancel_pending();}
-    else {engine.cancel_generation.fetch_add(1,Ordering::AcqRel);}
+    // Serialize generation changes with publication in both tiers. Neither
+    // lock is held across a GPU fence, and neither acquires render_lock.
+    {
+        let mut quick=engine.preview_stage_cache.lock().ok();
+        let mut refined=engine.refined_cache.lock().ok();
+        engine.cancel_generation.fetch_add(1,Ordering::AcqRel);
+        if let Some(cache)=quick.as_mut(){cache.cancel_pending();}
+        if let Some(cache)=refined.as_mut(){cache.cancel_pending();}
+    }
     engine.prepared_spectral_cache.cancel_pending();
 }}
 /// Independent token: stopping speculative work must never cancel a newer
@@ -529,8 +536,21 @@ pub fn set_preview_cache_budget(id:i64,bytes:u64)->Result<()> {
     if engine.destroyed.load(Ordering::Acquire){return Err(EngineError::new("INVALID_HANDLE","Engine owner closed"));}
     cache.configure(bytes);Ok(())
 }
+/// The lease charges idle storage. An in-flight candidate is also included
+/// in its active plan until it is published or discarded after a trim.
+pub fn set_refined_cache_budget(id:i64,bytes:u64)->Result<()> {
+    if bytes > refined::MAX_CACHE_BYTES {
+        return Err(EngineError::new("INVALID_BUDGET","Refined preview lease exceeds its limit"));
+    }
+    let engine=get(id)?;
+    let mut cache=engine.refined_cache.lock()
+        .map_err(|_|EngineError::new("INTERNAL_ERROR","Refined cache unavailable"))?;
+    if engine.destroyed.load(Ordering::Acquire) {return Err(EngineError::new("INVALID_HANDLE","Engine owner closed"));}
+    cache.configure(bytes);
+    Ok(())
+}
 pub fn destroy(id:i64) {
-    if let Ok(mut registry)=engines().lock() {if let Some(engine)=registry.remove(&id) {engine.destroyed.store(true,Ordering::Release);engine.cancel_generation.fetch_add(1,Ordering::AcqRel);engine.prepared_spectral_cache.clear();if let Ok(mut cache)=engine.preview_stage_cache.lock(){cache.configure(0);}}}
+    if let Ok(mut registry)=engines().lock() {if let Some(engine)=registry.remove(&id) {engine.destroyed.store(true,Ordering::Release);engine.cancel_generation.fetch_add(1,Ordering::AcqRel);engine.prepared_spectral_cache.clear();if let Ok(mut cache)=engine.preview_stage_cache.lock(){cache.configure(0);}if let Ok(mut cache)=engine.refined_cache.lock(){cache.configure(0);}}}
 }
 pub const PREPARED_ASSET_BUDGET_BYTES:u64=8*1024*1024;
 /// Must be called outside native render work: acquiring the same non-reentrant
@@ -685,6 +705,7 @@ fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<()> {
     let mut prior=engine.cache_revision.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Cache revision unavailable"))?;
     if prior.as_ref()!=Some(&revision) {
         engine.preview_stage_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Preview cache unavailable"))?.invalidate();
+        engine.refined_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Refined cache unavailable"))?.invalidate();
         engine.profile_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Profile cache unavailable"))?.clear();
         *engine.pipeline_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Pipeline cache unavailable"))?=None;
         *prior=Some(revision);
@@ -1392,7 +1413,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
     }
 
     #[test] fn accepts_documented_defaults() {let p=MobileParams::parse("{}").unwrap();assert_eq!(p.seed,42);assert_eq!(p.film_stock,"kodak_portra_400");}
-    #[test] fn cancelled_generation_does_not_poison_next_job() {let e=Engine {data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};let old=e.cancel_generation.load(Ordering::Acquire);e.cancel_generation.fetch_add(1,Ordering::AcqRel);assert!(check_cancellation(&e,old).is_err());let new=e.cancel_generation.load(Ordering::Acquire);assert!(check_cancellation(&e,new).is_ok());}
+    #[test] fn cancelled_generation_does_not_poison_next_job() {let e=Engine {data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};let old=e.cancel_generation.load(Ordering::Acquire);e.cancel_generation.fetch_add(1,Ordering::AcqRel);assert!(check_cancellation(&e,old).is_err());let new=e.cancel_generation.load(Ordering::Acquire);assert!(check_cancellation(&e,new).is_ok());}
     #[test] fn missing_data_cannot_create_engine() {assert!(create("/does/not/exist/film-engine-data").is_err());assert!(get(-1).is_err());destroy(-1);cancel(-1);}
     #[test] fn public_errors_do_not_leak_upstream_text() {
         let result=error_json(EngineError::new("INVALID_PARAMS","private-GPS-path-photo-sample"),"preview","validate_request",1.5);
@@ -1415,7 +1436,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         assert!(plan_export(i32::MAX,2,&p).is_err());assert!(plan_export(0,3000,&p).is_err());
     }
     #[test] fn export_progress_snapshot_is_coherent_under_concurrent_polling() {
-        let e=Arc::new(Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()});
+        let e=Arc::new(Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()});
         progress_begin(&e,"exportFile");let writer=e.clone();
         let thread=std::thread::spawn(move||for i in 1..=5000 {
             let cloud=i%2==0;
@@ -1427,7 +1448,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         thread.join().unwrap();progress_begin(&e,"preview");let value:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert_eq!(value["displayStage"],1);assert_eq!(value["stageDone"],0);assert_eq!(value["stageTotal"],0);
     }
     #[test] fn gpu_batch_metadata_preserves_overall_progress_and_failed_stage() {
-        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         let job=progress_begin(&e,"exportFile");let mut reporter=crate::streamed_progress::Reporter::new(|event|progress_update_export(&e,event));
         use crate::streamed_progress::{ProgressSink,GpuWorkProgress};reporter.begin_stage(6,2,"gpu_tiled_chain");reporter.begin_work("gpu_tiled_chain");reporter.pass("gpu_tiled_chain",50,100);
         reporter.gpu_event(GpuWorkProgress{phase:Some("grain"),tile_index:2,tile_total:4,batch_index:6,batch_elapsed_ms:1.25,chain_wait_ms:4.5,completed_submits:10,..GpuWorkProgress::default()});
@@ -1444,7 +1465,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         progress_begin(&e,"preview");let json:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert!(json["gpuPhase"].is_null());assert!(json["gpuFailedPhase"].is_null());
     }
     #[test] fn first_submit_failure_details_reset_before_cpu_or_unsupported_adapter_job() {
-        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         let job=progress_begin(&e,"exportFile");
         let mut reporter=crate::streamed_progress::Reporter::new(|v|progress_update_export(&e,v));
         reporter.gpu_failure("front",1.);
@@ -1462,7 +1483,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         }
     }
     #[test] fn fallback_reason_survives_cpu_progress_cancel_and_resets_next_job() {
-        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         let job=progress_begin(&e,"exportFile");
         progress_update_export(&e,crate::streamed_progress::ExportProgress{gpu:None,pass_updated:false,phase:"gpu_memory_budget_fallback",done:0,total:0,display_stage:1,stage_done:0,stage_total:0});
         progress_update(&e,"film_exposure",1,9);progress_update(&e,"camera_diffusion",3,9);
@@ -1471,7 +1492,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         progress_begin(&e,"preview");let json:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert!(json["gpuFallbackReason"].is_null());
     }
     #[test] fn unsupported_adapter_reason_survives_cpu_progress_cancel_and_resets_next_job() {
-        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         let job=progress_begin(&e,"exportFile");
         progress_update_export(&e,crate::streamed_progress::ExportProgress{gpu:None,pass_updated:false,phase:"unsupported_adapter",done:0,total:0,display_stage:1,stage_done:0,stage_total:0});
         progress_update(&e,"film_exposure",1,9);progress_update(&e,"camera_diffusion",3,9);
@@ -1480,7 +1501,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         progress_begin(&e,"preview");let json:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert!(json["gpuFallbackReason"].is_null());
     }
     #[test] fn progress_is_safe_and_resets_only_when_next_job_begins() {
-        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         let json:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert_eq!(json["jobId"],0);assert_eq!(json["status"],"idle");
         let job=progress_begin(&e,"exportFile");progress_update(&e,"private-path-secret",9,10);let j=progress_json(&e).unwrap();assert!(!j.contains("private-path-secret"));
         let before:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();progress_update(&e,"private-path-secret",1,10);let reset:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert!(reset["passId"].as_u64().unwrap()>before["passId"].as_u64().unwrap());let _=progress_finish(&e,job,Some("CANCELLED"));let json:serde_json::Value=serde_json::from_str(&progress_json(&e).unwrap()).unwrap();assert_eq!(json["status"],"cancelled");assert_eq!(json["active"],false);assert_eq!(json["jobId"],1);
@@ -1647,7 +1668,7 @@ mod bw_mobile_tests {
         assert!(!m.matches_detail_mapping(&m.mapping_revision));
     }
     #[test] fn direct_export_rejects_override_before_touching_files() {
-        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
+        let e=Engine{data_dir:PathBuf::new(),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()};
         match export(&e,0,"nonexistent-input","nonexistent-output",32,32,&params()) {
             Err(e)=>assert_eq!(e.code,"INVALID_PARAMS"),Ok(_)=>panic!("Preview override reached export"),
         }
@@ -1917,7 +1938,7 @@ mod prepared_asset_admission_tests {
     use super::*;
     fn owner()->Arc<Engine> {
         Arc::new(Engine {data_dir:Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"),cancel_generation:AtomicU64::new(0),prewarm_generation:AtomicU64::new(0),destroyed:AtomicBool::new(false),
-            render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),
+            render_lock:Mutex::new(()),progress:Mutex::new(ProgressState::default()),profile_cache:Mutex::new(HashMap::new()),cache_revision:Mutex::new(None),pipeline_cache:Mutex::new(None),pipeline_epoch:AtomicU64::new(0),preview_stage_cache:Mutex::new(StageCache::default()),refined_cache:Mutex::default(),
             prepared_spectral_cache:spektrafilm_core::prepared_spectral::PreparedSpectralCache::disabled()})
     }
     fn install_pipeline(engine:&Engine)->Arc<Pipeline> {

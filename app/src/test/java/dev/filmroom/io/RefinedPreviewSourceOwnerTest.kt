@@ -30,9 +30,9 @@ class RefinedPreviewSourceOwnerTest {
         val h=Harness();val photo=photo()
         val first=h.owner.acquire(photo);val image=first.input.bitmap!!;first.close()
         assertFalse(image.isRecycled);assertTrue(h.reserved>0)
-        h.owner.acquire(photo).use{assertSame(image,it.input.bitmap)}
+        h.owner.acquire(photo).use{assertSame(image,it.input.bitmap);assertEquals(first.sourceToken,it.sourceToken)}
         assertEquals(1,h.loads)
-        h.owner.acquire(photo()).use{assertNotSame(image,it.input.bitmap)}
+        h.owner.acquire(photo()).use{assertNotSame(image,it.input.bitmap);assertNotEquals(first.sourceToken,it.sourceToken)}
         assertTrue(image.isRecycled);assertEquals(2,h.loads)
         h.owner.close();assertEquals(0L,h.reserved)
     }
@@ -50,7 +50,7 @@ class RefinedPreviewSourceOwnerTest {
         val first=h.owner.acquire(photo);val image=first.input.bitmap!!
         assertFalse(image.isRecycled);assertEquals(0L,h.reserved)
         first.close();assertTrue(image.isRecycled)
-        h.owner.acquire(photo).close();assertEquals(2,h.loads);h.owner.close()
+        h.owner.acquire(photo).use{assertNotEquals(first.sourceToken,it.sourceToken)};assertEquals(2,h.loads);h.owner.close()
     }
     @Test fun closeWaitsForReaderAndPreventsNewAcquisition()=runBlocking {
         val h=Harness();val photo=photo();val first=h.owner.acquire(photo);val image=first.input.bitmap!!

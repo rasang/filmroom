@@ -90,12 +90,16 @@ impl CensusQueueExt for wgpu::Queue {
 }
 // RESOURCE_AUDIT_FORWARDERS_END
 
-// One export pass only. Never retain an image or its bindings across passes.
+// One tile pass only. Scratch images and bindings never outlive the pass.
 #[cfg(not(feature = "resource-audit"))]
 #[path = "export_tiles.rs"]
 mod export_tiles;
 #[cfg(not(feature = "resource-audit"))]
 use export_tiles::Slot as TileSlot;
+
+#[path = "preview_tiles.rs"]
+mod preview_tiles;
+pub use preview_tiles::{PreviewNegative, PreviewTileScope};
 
 trait TileConstant {
     fn tile_constant(&self, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer;
@@ -124,6 +128,7 @@ thread_local! {
     static THREAD_SUBMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static THREAD_TILE_MS: std::cell::Cell<[f64;3]> = const { std::cell::Cell::new([0.;3]) };
     static THREAD_TRANSFER_MS: std::cell::Cell<[f64;3]> = const { std::cell::Cell::new([0.0;3]) };
+    static THREAD_PREVIEW_MS: std::cell::Cell<[f64;8]> = const { std::cell::Cell::new([0.0;8]) };
     static THREAD_BATCH_MS: std::cell::Cell<[f64;5]> = const { std::cell::Cell::new([0.0;5]) };
     static THREAD_RESIDENT_PROGRESS: std::cell::Cell<Option<ResidentBatchProgress>> = const { std::cell::Cell::new(None) };
     static THREAD_BLUR_CONTEXT: std::cell::Cell<Option<BlurWaitContext>> = const { std::cell::Cell::new(None) };
@@ -681,7 +686,27 @@ impl WgpuBackend {
     /// Cumulative submit-to-map wall time on this calling thread.
     /// Category 0 is all submits and 1..4 are density, DIR, grain, output.
     pub fn thread_batch_ms(&self) -> [f64;5] { THREAD_BATCH_MS.with(|m|m.get()) }
+    /// Submit-to-map wall time by stage on this worker. Take deltas around
+    /// one frame; the waits include driver and host synchronization time.
+    /// Front + camera, halation, density, DIR, grain, print, scan + glare, output.
+    pub fn thread_preview_ms(&self) -> [f64;8] { THREAD_PREVIEW_MS.with(|m|m.get()) }
+
     fn record_batch(stage:ResidentStage, ms:f64) {
+        THREAD_PREVIEW_MS.with(|v| {
+            let mut totals = v.get();
+            let index = match stage {
+                ResidentStage::Front | ResidentStage::CameraOptics => 0,
+                ResidentStage::Halation => 1,
+                ResidentStage::FilmLog | ResidentStage::FilmDensity => 2,
+                ResidentStage::Dir => 3,
+                ResidentStage::Grain => 4,
+                ResidentStage::Print => 5,
+                ResidentStage::Scan | ResidentStage::Glare => 6,
+                ResidentStage::Output => 7,
+            };
+            totals[index] += ms;
+            v.set(totals);
+        });
         THREAD_BATCH_MS.with(|v|{
             let mut totals=v.get();
             totals[0]+=ms;
@@ -1508,7 +1533,7 @@ impl WgpuBackend {
         capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
         let rgb = self.run_chain_f32::<RETAIN_EMPTY_GLARE_FENCE>(
-            p, compact, partial, capture, checkpoint, None, false)?;
+            p, compact, partial, capture, checkpoint, None, None)?;
         Some(ImageBuf::from_data(rgb.width, rgb.height, f32_to_scalars(rgb.data)))
     }
 
@@ -1518,7 +1543,14 @@ impl WgpuBackend {
         partial: Option<ExportReadback>,
         mut capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool, upload:Option<&crate::ExportInput>,
-        preview_readback: bool) -> Option<crate::ExportRgb> {
+        preview: Option<&mut preview_tiles::Tile>) -> Option<crate::ExportRgb> {
+        let preview_readback = preview.is_some();
+        let pool = preview.as_ref().is_some_and(|t| t.pool);
+        let replay = preview.as_ref().is_some_and(|t| t.replay.is_some());
+        // Only a fenced phase may transfer a scratch owner to the next stage.
+        let phase_pool = pool && p.stage_batched;
+        #[cfg(not(feature = "resource-audit"))]
+        if pool && !p.stage_batched { export_tiles::discard_temps(&self.device); }
         if let Some(capture) = capture.as_deref_mut() { capture.result = None; }
         if let Some(media)=&p.neutral_media {
             if !media.valid() || p.scan_film!=media.paper_omitted {return None;}
@@ -1675,10 +1707,10 @@ impl WgpuBackend {
         // `past_print` is false except for ChainStop::Full, skipping the
         // stages downstream of the enlarger-diffusion point.
         let stop = p.stop_after;
-        let runs_front = p.start_at == crate::ChainStart::Rgb;
+        let runs_front = !replay && p.start_at == crate::ChainStart::Rgb;
         assert!(runs_front || (p.start_at == crate::ChainStart::PostHalationRaw && stop == crate::ChainStop::FilmLog) || stop == crate::ChainStop::Full || (p.start_at == crate::ChainStart::FilmLog && stop == crate::ChainStop::CorrectedDensity), "GPU_INVALID_CHAIN_RANGE");
         let past_front = stop != crate::ChainStop::Front;
-        let runs_density = past_front && stop != crate::ChainStop::ScatteredRaw && stop != crate::ChainStop::FilmLog
+        let runs_density = !replay && past_front && stop != crate::ChainStop::ScatteredRaw && stop != crate::ChainStop::FilmLog
             && p.start_at != crate::ChainStart::CorrectedDensity;
         let runs_finish = past_front && !matches!(stop, crate::ChainStop::ScatteredRaw | crate::ChainStop::FilmLog | crate::ChainStop::CorrectedDensity);
         let past_print = stop == crate::ChainStop::Full;
@@ -1702,7 +1734,7 @@ impl WgpuBackend {
                 mapped_at_creation: false,
             };
             #[cfg(not(feature="resource-audit"))]
-            if upload.is_some() {
+            if pool || upload.is_some() {
                 return export_tiles::acquire(&self.device, TileSlot::Input, &desc);
             }
             self.device.census_create_buffer(&desc)
@@ -1725,7 +1757,9 @@ impl WgpuBackend {
         });
         #[cfg(feature="resource-audit")]
         let mut prepared:Option<AuditBuffer> = {let _=upload; None};
-        let buf_a = if prepared.is_some() && mappable {
+        let buf_a = if replay {
+            make_img_buf("img_a")
+        } else if prepared.is_some() && mappable {
             prepared.take()?
         } else if prepared.is_some() {
             make_img_buf("img_a")
@@ -1774,7 +1808,7 @@ impl WgpuBackend {
                 mapped_at_creation: false,
             };
             #[cfg(not(feature = "resource-audit"))]
-            let recycled = upload.map(|_| export_tiles::acquire(&self.device, TileSlot::Output, &desc));
+            let recycled = (pool || upload.is_some()).then(|| export_tiles::acquire(&self.device, TileSlot::Output, &desc));
             #[cfg(feature = "resource-audit")]
             let recycled: Option<AuditBuffer> = None;
             recycled.unwrap_or_else(|| self.device.census_create_buffer(&desc))
@@ -2199,7 +2233,7 @@ impl WgpuBackend {
         // accumulator. None of this is touched when `p.halation` is `None`.
         // Changing the export tile plan must not change the halation model.
         // A tiny exposure difference can change an individual grain count.
-        // Keep fence coalescing and scratch recycling local to the log pass.
+        // Keep export fence coalescing local to the log pass.
         let log_tile = matches!(partial, Some(ExportReadback::Log(_)))
             && stop == crate::ChainStop::FilmLog;
         // ScatteredRaw feeds a separate physical back-reflection pass. Its
@@ -2227,7 +2261,7 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
-                    p.multiscale_origin, export_optics, fast_prefix && upload.is_some(),
+                    p.multiscale_origin, export_optics, phase_pool || fast_prefix && upload.is_some(),
                 )
             })
         } else {
@@ -2367,7 +2401,7 @@ impl WgpuBackend {
         // before print_spectral. Optionally followed by a Gaussian
         // post-blur (uses buf_b as mid, since log_raw_corrected in buf_b
         // is no longer needed after DIR's final density_curve_0).
-        let make_phase_grain_state = || if runs_finish {
+        let make_phase_grain_state = || if runs_finish && !replay {
             p.grain.as_ref().map(|gp| {
                 build_grain_state(
                     &self.device,
@@ -2382,7 +2416,7 @@ impl WgpuBackend {
             None
         };
         let mut grain_state = if p.stage_batched { None } else { make_phase_grain_state() };
-        let make_phase_neutral_grain_state = || if runs_finish {
+        let make_phase_neutral_grain_state = || if runs_finish && !replay {
             neutral_grain_reference.as_ref().map(|reference| build_neutral_grain_state(
                 &self.device, reference, image.width, image.height, &buf_a, self))
         } else { None };
@@ -2417,7 +2451,7 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
-                    p.multiscale_origin, fast_finish && upload.is_some(),
+                    p.multiscale_origin, phase_pool || fast_finish && upload.is_some(),
                 )
             })
         } else {
@@ -2487,6 +2521,11 @@ impl WgpuBackend {
         let mut encoder = self.device.audit_create_command_encoder(&Default::default());
         if let Some(staging) = prepared.as_ref() {
             encoder.copy_buffer_to_buffer(staging,0,&buf_a,0,img_bytes as u64);
+        }
+        #[cfg(not(feature = "resource-audit"))]
+        if let Some(density) = preview.as_ref().and_then(|t| t.replay.as_ref()) {
+            // Always copy into writable scratch: the suffix overwrites buf_a.
+            encoder.copy_buffer_to_buffer(density, 0, &buf_a, 0, img_bytes as u64);
         }
         let mut pending_grids = Vec::new();
         let mut batch_wait_ms = 0.0f32;
@@ -2643,6 +2682,11 @@ impl WgpuBackend {
         // This completed fence covers halation's final add/renormalize and
         // log10 too. FilmLog prefixes skip it and retain halation to readback.
         if p.stage_batched {
+            #[cfg(not(feature = "resource-audit"))]
+            if let Some(hs) = halation_state.as_ref().filter(|_| phase_pool) {
+                export_tiles::retire(&self.device, TileSlot::Temp0, &hs.buf_c);
+                export_tiles::retire(&self.device, TileSlot::Temp1, &hs.buf_d);
+            }
             drop(halation_state.take());
             let at = std::time::Instant::now();
             dir_state = make_phase_dir_state();
@@ -2663,7 +2707,7 @@ impl WgpuBackend {
         // The independent density_capture owner must survive through readback.
         if p.stage_batched {
             #[cfg(not(feature = "resource-audit"))]
-            if let Some(ds) = dir_state.as_ref().filter(|_| fast_finish && upload.is_some()) {
+            if let Some(ds) = dir_state.as_ref().filter(|_| phase_pool || fast_finish && upload.is_some()) {
                 // All three planes have finished their last use, including the
                 // corrected-density gather. DIR always fences this batch.
                 export_tiles::retire(&self.device, TileSlot::Temp0, &ds._buf_correction);
@@ -2701,7 +2745,7 @@ impl WgpuBackend {
         let img_bytes = final_bytes;
         // Corrected-density input already resides in buf_a. No density or DIR
         // operation is repeated, and grain keeps the original f32 boundary.
-        if runs_finish {
+        if runs_finish && !replay {
         if p.stage_batched {
             grain_state = make_phase_grain_state();
             neutral_grain_state = make_phase_neutral_grain_state();
@@ -2713,8 +2757,14 @@ impl WgpuBackend {
             gs.encode_passes(&mut encoder, n_pixels, workgroup_size, wg_xy);
         }
         if let Some(ng) = neutral_grain_state.as_ref() { ng.encode(&mut encoder, true, n_pixels); }
+        #[cfg(not(feature = "resource-audit"))]
+        if let Some(tile) = preview {
+            tile.tap(&self.device, &mut encoder, &buf_a, img_bytes as u64);
+        }
         if !finish_batch(&mut encoder, ResidentStage::Grain) { return None; }
         if p.stage_batched { drop(grain_state.take()); drop(neutral_grain_state.take()); }
+        }
+        if runs_finish {
         // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
         //     scan pass consumes the film density already in buf_a.
@@ -3061,10 +3111,10 @@ impl WgpuBackend {
         // groups still retain buf_a/b: keep ping-pong bytes charged through
         // conversion. Dropping local buffer handles alone is not release.
         #[cfg(not(feature = "resource-audit"))]
-        if upload.is_some() {
+        if pool || upload.is_some() {
             // These resources cannot be requested by a later tile until this
             // call returns. The queue completed, all map guards are gone.
-            if !mappable { export_tiles::retire(&self.device, TileSlot::Input, &buf_a); }
+            if !mappable || replay { export_tiles::retire(&self.device, TileSlot::Input, &buf_a); }
             export_tiles::retire(&self.device, TileSlot::Output, &buf_b);
             if let Some(hs) = halation_state.as_ref().filter(|_| fast_prefix) {
                 export_tiles::retire(&self.device, TileSlot::Temp0, &hs.buf_c);
@@ -3760,6 +3810,10 @@ impl ComputeBackend for WgpuBackend {
             p, None, Some(ExportReadback::Boxes(d)), None, checkpoint)
     }
 
+    fn replaying_preview_negative(&self) -> bool {
+        preview_tiles::replaying(&self.device)
+    }
+
     fn try_preview_rgb(
         &self, p: &crate::FilmChainParams<'_>, checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<crate::ExportRgb> {
@@ -3767,7 +3821,10 @@ impl ComputeBackend for WgpuBackend {
             || p.start_at != crate::ChainStart::Rgb || p.stop_after != crate::ChainStop::Full {
             return None;
         }
-        self.run_chain_f32::<false>(p, None, None, None, checkpoint, None, true)
+        let mut tile = preview_tiles::Tile::begin(&self.device, p)?;
+        let result = self.run_chain_f32::<false>(p, None, None, None, checkpoint, None, Some(&mut tile))?;
+        tile.complete();
+        Some(result)
     }
 
     fn try_export_rgb(
@@ -3789,7 +3846,7 @@ impl ComputeBackend for WgpuBackend {
         };
         let compact = FinishRegion::plan(params, core);
         let mut rgb = self.run_chain_f32::<false>(
-            params, compact, partial, capture, checkpoint, Some(input), false)?;
+            params, compact, partial, capture, checkpoint, Some(input), None)?;
         // A compact pass already checked the whole mapped window before
         // trimming. The other paths still need their output check here.
         if compact.is_none() && !crate::finite_f32(&rgb.data) { return None; }
@@ -7880,6 +7937,94 @@ mod resident_dispatch_tests {
         }
         let base = batches[0];
         assert_eq!(batches, [base, base+2, base+3, base+5]);
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
+    #[ignore = "requires serialized Vulkan execution window"]
+    fn real_gpu_preview_negative_restores_exact_density_only_on_completed_tiles() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (w, h) = (29, 17);
+        let input: Vec<f32> = (0..w*h*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let mut first = glare_fence_fixture(&input, w, h);
+        first.multiscale_origin = Some([0, 0]);
+        first.defer_gamut_to_cpu = false;
+        let mut edge = glare_fence_fixture(&input[..(w*9*3) as usize], w, 9);
+        edge.multiscale_origin = Some([0, h-2]);
+        edge.grain.as_mut().unwrap().pixel_offset = (h-2)*w;
+        edge.defer_gamut_to_cpu = false;
+        let size = u64::from(w*(h+9))*12;
+        let render = |p: &crate::FilmChainParams<'_>| {
+            gpu.try_preview_rgb(p, &mut || true).unwrap().data
+                .into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        for (batched, edge_batched) in [(true, true), (false, false), (true, false)] {
+            first.stage_batched = batched;
+            edge.stage_batched = edge_batched;
+            first.print_normalization_factor = 0.05;
+            edge.print_normalization_factor = 0.05;
+            let original = [render(&first), render(&edge)];
+            let scope = gpu.preview_tile_scope(2, size, None);
+            assert!(!scope.replaying());
+            assert_eq!([render(&first), render(&edge)], original);
+            let mut negative = scope.finish().unwrap();
+            assert_eq!(negative.bytes(), size);
+            assert!(gpu.can_replay_preview(&negative, 2, size));
+            assert!(!gpu.can_replay_preview(&negative, 1, size));
+            assert!(!gpu.can_replay_preview(&negative, 2, size - 4));
+            for scale in [1.5, 0.78] {
+                first.print_normalization_factor = 0.05 * scale;
+                edge.print_normalization_factor = 0.05 * scale;
+                let full = [render(&first), render(&edge)];
+                assert_ne!(full, original);
+                let scope = gpu.preview_tile_scope(2, size, Some(negative));
+                assert!(scope.replaying() && gpu.replaying_preview_negative());
+                let ms = gpu.thread_preview_ms();
+                let before = gpu.thread_submits();
+                assert_eq!([render(&first), render(&edge)], full);
+                let expected = 2 + 2 * u64::from(batched) + 2 * u64::from(edge_batched);
+                assert_eq!(gpu.thread_submits() - before, expected);
+                assert_eq!(&ms[..5], &gpu.thread_preview_ms()[..5]);
+                negative = scope.finish().unwrap();
+                assert!(!gpu.replaying_preview_negative());
+            }
+            let scope = gpu.preview_tile_scope(2, size, Some(negative));
+            let before = gpu.thread_submits();
+            // Reject a tile even if its size matches but its origin changed.
+            first.multiscale_origin = Some([0, 1]);
+            assert!(gpu.try_preview_rgb(&first, &mut || true).is_none());
+            first.multiscale_origin = Some([0, 0]);
+            assert_eq!(gpu.thread_submits(), before);
+            assert!(scope.finish().is_none());
+        }
+        first.stage_batched = true;
+        let full = render(&first);
+        let scope = gpu.preview_tile_scope(2, size, None);
+        assert_eq!(render(&first), full);
+        assert!(scope.finish().is_none());
+        let scope = gpu.preview_tile_scope(2, size - 4, None);
+        assert_eq!(render(&first), full);
+        render(&edge);
+        assert!(scope.finish().is_none());
+        let scope = gpu.preview_tile_scope(1, u64::from(w*h)*12, None);
+        assert!(gpu.try_preview_rgb(&first, &mut || {
+            gpu.thread_resident_progress().is_none_or(|v| v.stage != ResidentStage::Grain)
+        }).is_none());
+        assert!(scope.finish().is_none());
+        assert_eq!(render(&first), full);
+
+        // A dropped scope may not leak pixels or block later captures.
+        let bytes = u64::from(w*h)*12;
+        let scope = gpu.preview_tile_scope(1, bytes, None);
+        assert_eq!(render(&first), full);
+        let old = scope.finish().unwrap();
+        let scope = gpu.preview_tile_scope(1, bytes, Some(old));
+        assert!(gpu.replaying_preview_negative());
+        drop(scope);
+        assert!(!gpu.replaying_preview_negative());
+        let scope = gpu.preview_tile_scope(1, 0, None);
+        assert_eq!(render(&first), full);
+        assert!(scope.finish().is_none());
     }
 
     #[test]

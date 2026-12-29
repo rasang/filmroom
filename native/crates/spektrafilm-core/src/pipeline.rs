@@ -1788,7 +1788,7 @@ impl Pipeline {
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
         mut checkpoint: impl FnMut() -> bool,
     ) -> Option<ImageBuf> {
-        self.with_preview_tile(data, width, height, tile, backend, fields, &mut checkpoint,
+        self.with_preview_tile(data, width, height, tile, backend, fields, false, &mut checkpoint,
             |pipe, params, check| {
                 let out = backend.try_run_film_chain_controlled(params, check)?;
                 if !check() { return None; }
@@ -1808,7 +1808,7 @@ impl Pipeline {
         mut checkpoint: impl FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
         if !backend.resident_chain_applies_post_scan() { return None; }
-        self.with_preview_tile(data, width, height, tile, backend, fields, &mut checkpoint,
+        self.with_preview_tile(data, width, height, tile, backend, fields, backend.replaying_preview_negative(), &mut checkpoint,
             |_, params, check| {
                 let out = backend.try_preview_rgb(params, check)?;
                 if !check() || out.width != width || out.height != height
@@ -1818,15 +1818,21 @@ impl Pipeline {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_preview_tile<R>(
         &self, data: &[f32], width: u32, height: u32, tile: TileContext,
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
-        checkpoint: &mut dyn FnMut() -> bool,
+        replaying_negative: bool, checkpoint: &mut dyn FnMut() -> bool,
         run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
     ) -> Option<R> {
         backend.reset_thread_resident_progress();
         if !checkpoint() { return None; }
-        self.validate_gpu_tile(data, width, height, tile, fields, spektrafilm_gpu::ChainStop::Full)?;
+        // Only a device-bound, post-grain preview replay can omit the
+        // camera fields. Keep full RGB parameters for normal RGB execution.
+        // The print/enlarger side and the exact RGB input are still checked.
+        let start = if replaying_negative { spektrafilm_gpu::ChainStart::CorrectedDensity }
+            else { spektrafilm_gpu::ChainStart::Rgb };
+        self.validate_gpu_tile_range(data, width, height, tile, fields, spektrafilm_gpu::ChainStop::Full, start)?;
         let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
         let owned;
         let pipe = if self.params.camera.pixel_size_um_override == Some(pitch) { self } else {

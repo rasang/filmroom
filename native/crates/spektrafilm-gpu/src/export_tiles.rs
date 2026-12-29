@@ -1,4 +1,4 @@
-//! Scoped per-pass reuse for the compact RGB path. No queue, map, or
+//! Scoped per-pass reuse for export and tiled preview. No queue, map, or
 //! driver allocation is performed under a TLS borrow.
 use super::CensusDeviceExt;
 use std::{cell::RefCell, collections::HashMap, marker::PhantomData, rc::Rc};
@@ -9,7 +9,7 @@ struct Pass {
     params: [HashMap<Vec<u8>, Buffer>; 2],
     bytes: usize,
     // Slots A, B, and up to three temporary buffers are already charged
-    // for one expanded tile. Optical and DIR passes have distinct scopes.
+    // for one expanded tile. Preview recycles optical scratch after its fence.
     surfaces: [Option<Buffer>; 5],
     plane_bytes: u64,
 }
@@ -104,4 +104,13 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
 pub(super) fn retire(device: &Device, slot: Slot, buffer: &Buffer) {
     let old = with_pass(device, |pass| pass.surfaces[slot as usize].replace(buffer.clone()));
     drop(old);
+}
+
+/// A small edge tile may use the unbatched path, with separate live effect
+/// owners. Retire the prior batched tile's temporary planes before it starts.
+pub(super) fn discard_temps(device: &Device) {
+    let retired = with_pass(device, |pass| {
+        [Slot::Temp0, Slot::Temp1, Slot::Temp2].map(|slot| pass.surfaces[slot as usize].take())
+    });
+    drop(retired);
 }
