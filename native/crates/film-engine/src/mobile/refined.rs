@@ -214,7 +214,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         prepass_us=field_start.elapsed().as_micros() as u64;
         check_cancellation(engine,generation)?;
         let psf=pipe.gpu_halation_working_bytes(width,height).ok_or_else(||error("MEMORY_BUDGET_TOO_SMALL"))?;
-        if fields.retained_working_bytes().and_then(|n|n.checked_add(psf)).is_none_or(|n|n>stages.main_fields) {
+        if !stages.fields_fit(&fields,psf) {
             return Err(error("MEMORY_BUDGET_TOO_SMALL"));
         }
         // No cache scope in the diffusion prepass. A replay must be confirmed

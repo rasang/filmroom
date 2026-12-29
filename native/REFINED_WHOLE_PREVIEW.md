@@ -50,6 +50,10 @@ The 36 bytes cover native input and output plus allocation slack. Scanner
 blur and unsharp need two more RGB planes per expanded tile, included in
 296. Field construction reserves up to 192 bytes per small-grid pixel.
 The main stage reserves up to 36 for the retained field, upload and GPU copy.
+For a single in-memory camera field at 2048, the full host capacity remains
+charged. The upload and GPU buffer each use the largest bilinear crop of the
+already selected tiles. This adjustment cannot enlarge a tile or admit
+a grid that failed the original preflight.
 Both include the relevant PSF and field metadata. The second full-image
 surface can be captured only after the final fence and tile-pool drop.
 The quick preview, decoded source, displayed bitmap and prepared assets
