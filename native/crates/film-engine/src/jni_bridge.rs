@@ -21,13 +21,27 @@ fn buffer(env:&mut JNIEnv<'_>,b:&JByteBuffer<'_>,required:usize,output:bool)->Re
     Ok(ptr)
 }
 
+/// Successful bitmap operations only. All times are outside RenderOutput.elapsed_ms.
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewIo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_copy_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_linearize_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_lut_build_us: Option<u64>,
+    preview_rgba_us: u64,
+    preview_bitmap_access_us: u64,
+}
+
 /// Success payload shared by every preview entry point (ByteBuffer and Bitmap).
-fn preview_ok_json(rendered:&mobile::RenderOutput,params:&mobile::MobileParams,width:jint,height:jint,encoding:&str)->String {
+fn preview_ok_json(rendered:&mobile::RenderOutput,params:&mobile::MobileParams,width:jint,height:jint,encoding:&str,io:Option<PreviewIo>)->String {
     // RESOURCE_PROBE_BEGIN
     #[cfg(feature="resource-audit")]
     crate::resource_probe::observe_vec("jni_preview_output_f32", &rendered.pixels);
     // RESOURCE_PROBE_END
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"outputEncoding":encoding,"operation":"preview","stage":"complete","engine":"spektrafilm-rs-portable","backend":rendered.gpu.backend,"gpu":rendered.gpu,"precision":if rendered.gpu.backend=="wgpu" {"gpu-f32-cpu-f64-boundaries-f32-io"} else if cfg!(feature="precision-f64") {"f64-internal-f32-io"} else {"f32"},"width":width,"height":height,"elapsedMs":rendered.elapsed_ms,"previewCache":rendered.preview_cache,"meteredEv":rendered.metered_ev,"preparedSpectral":rendered.prepared_spectral,"warnings":rendered.warnings,"outputValid":true,"maxPixels":if rendered.refined_plan.is_some(){params.zoom_refinement_edge.unwrap_or(mobile::refined::MAX_EDGE) as usize*params.zoom_refinement_edge.unwrap_or(mobile::refined::MAX_EDGE) as usize}else{mobile::MAX_PIXELS},"refinedPlan":rendered.refined_plan,"memoryBudgetMiB":params.memory_budget_mi_b,"estimatedPeakNativeBytes":rendered.refined_plan.map(|p|p.estimated_peak_bytes).unwrap_or_else(||mobile::MEMORY_FIXED_ESTIMATE_BYTES+(width as u64)*(height as u64)*(mobile::MEMORY_ESTIMATE_BYTES_PER_PIXEL+if params.preview_source.is_some(){mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL}else{0})),"effectiveParams":params}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"outputEncoding":encoding,"operation":"preview","stage":"complete","engine":"spektrafilm-rs-portable","backend":rendered.gpu.backend,"gpu":rendered.gpu,"precision":if rendered.gpu.backend=="wgpu" {"gpu-f32-cpu-f64-boundaries-f32-io"} else if cfg!(feature="precision-f64") {"f64-internal-f32-io"} else {"f32"},"width":width,"height":height,"elapsedMs":rendered.elapsed_ms,"previewIo":io,"previewCache":rendered.preview_cache,"meteredEv":rendered.metered_ev,"preparedSpectral":rendered.prepared_spectral,"warnings":rendered.warnings,"outputValid":true,"maxPixels":if rendered.refined_plan.is_some(){params.zoom_refinement_edge.unwrap_or(mobile::refined::MAX_EDGE) as usize*params.zoom_refinement_edge.unwrap_or(mobile::refined::MAX_EDGE) as usize}else{mobile::MAX_PIXELS},"refinedPlan":rendered.refined_plan,"memoryBudgetMiB":params.memory_budget_mi_b,"estimatedPeakNativeBytes":rendered.refined_plan.map(|p|p.estimated_peak_bytes).unwrap_or_else(||mobile::MEMORY_FIXED_ESTIMATE_BYTES+(width as u64)*(height as u64)*(mobile::MEMORY_ESTIMATE_BYTES_PER_PIXEL+if params.preview_source.is_some(){mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL}else{0})),"effectiveParams":params}).to_string()
 }
 fn non_overlapping(a:usize,b:usize,n:usize)->bool {match (a.checked_add(n),b.checked_add(n)) {(Some(ae),Some(be))=>ae<=b || be<=a,_=>false}}
 /// True when `[a,a+a_len)` and `[b,b+b_len)` intersect. Unlike `non_overlapping`
@@ -127,7 +141,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRender(mu
         // check. A cancel racing this final copy may arrive after commit; callers
         // must also use their own job generation to discard a stale result.
         stage="commit_output";unsafe {std::ptr::copy_nonoverlapping(rendered.pixels.as_ptr() as *const u8,output_ptr,required);}
-        Ok(preview_ok_json(&rendered,&params,width,height,"linear-rgb-f32"))
+        Ok(preview_ok_json(&rendered,&params,width,height,"linear-rgb-f32",None))
     }));
     if let Some(job_id)=progress_job {if let Ok(engine)=mobile::get(handle){let _=mobile::progress_finish(&engine,job_id,match &result{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e.code),Err(_)=>Some("ENGINE_PANIC")});}}
     let json=match result {Ok(Ok(s))=>s,Ok(Err(e))=>mobile::error_json(e,"preview",stage,started.elapsed().as_secs_f64()*1000.),Err(_)=>mobile::error_json(EngineError::new("ENGINE_PANIC","Native render failed safely; output is invalid"),"preview",stage,started.elapsed().as_secs_f64()*1000.)};
@@ -175,7 +189,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeRenderRgb
         let rgba8=mobile::linear_srgb_to_rgba8(&rendered.pixels);
         if rgba8.len()!=output_required {return Err(EngineError::new("INVALID_OUTPUT_SHAPE","Rendered buffer length differs from requested byte count"));}
         stage="commit_output";unsafe {std::ptr::copy_nonoverlapping(rgba8.as_ptr(),output_ptr,output_required);}
-        Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8"))
+        Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8",None))
     }));
     if let Some(job_id)=progress_job {if let Ok(engine)=mobile::get(handle){let _=mobile::progress_finish(&engine,job_id,match &result{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e.code),Err(_)=>Some("ENGINE_PANIC")});}}
     let json=match result {Ok(Ok(s))=>s,Ok(Err(e))=>mobile::error_json(e,"preview",stage,started.elapsed().as_secs_f64()*1000.),Err(_)=>mobile::error_json(EngineError::new("ENGINE_PANIC","Native render failed safely; output is invalid"),"preview",stage,started.elapsed().as_secs_f64()*1000.)};
@@ -248,6 +262,34 @@ fn bitmap_lock(env:&mut JNIEnv<'_>,bitmap:&JObject<'_>)->Result<(*mut u8,Release
     Ok((ptr as *mut u8,guard))
 }
 
+/// Keep address/stride validation identical for RAW and bitmap sources.
+/// The output lock spans only the write, never cold LUT construction.
+#[cfg(target_os="android")]
+fn write_preview_bitmap(
+    env: &mut JNIEnv<'_>, dst: &JObject<'_>, info: &android_bitmap::AndroidBitmapInfo,
+    pixels: &[f32], input_range: Option<(usize, usize)>, io: &mut PreviewIo,
+) -> Result<()> {
+    let (encoder, build_us) = mobile::PreviewEncoder::prepare();
+    io.preview_lut_build_us = build_us;
+    let access = Instant::now();
+    let (ptr, guard) = bitmap_lock(env, dst)?;
+    let (width, height, stride) = (info.width as usize, info.height as usize, info.stride as usize);
+    let len = stride * (height - 1) + width * 4;
+    if input_range.is_some_and(|(start, size)| ranges_overlap(start, size, ptr as usize, len)) {
+        return Err(EngineError::new("INVALID_BUFFER","Input buffer overlaps destination bitmap"));
+    }
+    // bitmap_info checked the dimensions, row stride, format and mutability.
+    let out = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    let lock_time = access.elapsed();
+    let write = Instant::now();
+    encoder.write(pixels, out, stride, width, height);
+    io.preview_rgba_us = write.elapsed().as_micros() as u64;
+    let unlock = Instant::now();
+    guard.finish()?;
+    io.preview_bitmap_access_us = (lock_time + unlock.elapsed()).as_micros() as u64;
+    Ok(())
+}
+
 /// Bitmap-direct preview: reads the source `Bitmap` (any size), box-averages it
 /// down to `width*height`, linearizes, renders, and writes the sRGB result straight
 /// into the destination `Bitmap`. Replaces the Kotlin `getPixels`/`putFloat` loop,
@@ -299,7 +341,9 @@ fn render_bitmap(mut env:JNIEnv<'_>,handle:jlong,src:JObject<'_>,dst:JObject<'_>
         for row in src_pixels.chunks(src_info.stride as usize) {
             if row[..src_info.width as usize*4].chunks_exact(4).any(|p|p[3]!=255) {return Err(EngineError::new("INVALID_BUFFER","Source bitmap must already be alpha-composited"));}
         }
+        let linearize=Instant::now();
         let input=mobile::downsample_linearize_rgba8(src_pixels,src_info.width as usize,src_info.height as usize,src_info.stride as usize,width as usize,height as usize);
+        let mut io=PreviewIo{preview_linearize_us:Some(linearize.elapsed().as_micros() as u64),..Default::default()};
         // RESOURCE_PROBE_BEGIN
         #[cfg(feature="resource-audit")]
         crate::resource_probe::observe_vec("jni_bitmap_linear_input", &input);
@@ -309,13 +353,9 @@ fn render_bitmap(mut env:JNIEnv<'_>,handle:jlong,src:JObject<'_>,dst:JObject<'_>
         stage="render_pipeline";let rendered=if refined {mobile::refined::render(&engine,generation,&input,width as u32,height as u32,&params,external)?} else {mobile::render(&engine,generation,&input,width as u32,height as u32,&params)?};
         mobile::check_cancellation(&engine,generation)?;
         stage="commit_output";
-        let (dst_ptr,dst_guard)=bitmap_lock(&mut env,&dst)?;
-        let dst_len=dst_info.stride as usize*(dst_info.height as usize-1)+width as usize*4;
-        let dst_pixels=unsafe{std::slice::from_raw_parts_mut(dst_ptr,dst_len)};
-        mobile::linear_srgb_to_rgba8_into(&rendered.pixels,dst_pixels,dst_info.stride as usize,width as usize,height as usize);
-        dst_guard.finish()?;
+        write_preview_bitmap(&mut env,&dst,&dst_info,&rendered.pixels,None,&mut io)?;
         mobile::check_cancellation(&engine,generation)?;
-        Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8"))
+        Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8",Some(io)))
     }));
     if let Some(job_id)=progress_job {if let Ok(engine)=mobile::get(handle){let _=mobile::progress_finish(&engine,job_id,match &result{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e.code),Err(_)=>Some("ENGINE_PANIC")});}}
     let json=match result {Ok(Ok(s))=>s,Ok(Err(e))=>mobile::error_json(e,"preview",stage,started.elapsed().as_secs_f64()*1000.),Err(_)=>mobile::error_json(EngineError::new("ENGINE_PANIC","Native render failed safely; output is invalid"),"preview",stage,started.elapsed().as_secs_f64()*1000.)};
@@ -378,7 +418,9 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
             .ok_or_else(||EngineError::new("MEMORY_BUDGET_TOO_SMALL","External buffer size overflow"))?}else{0};
         if refined {mobile::refined::preflight(width,height,&params,external)?;}
         let input_bytes=unsafe{std::slice::from_raw_parts(input_ptr,required)};
+        let copy=Instant::now();
         let pixels:Vec<f32>=input_bytes.chunks_exact(4).map(|v|f32::from_ne_bytes(v.try_into().unwrap())).collect();
+        let mut io=PreviewIo{preview_copy_us:Some(copy.elapsed().as_micros() as u64),..Default::default()};
         // RESOURCE_PROBE_BEGIN
         #[cfg(feature="resource-audit")]
         crate::resource_probe::observe_vec("jni_preview_input_f32", &pixels);
@@ -391,14 +433,9 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
         };
         mobile::check_cancellation(&engine,generation)?;
         stage="commit_output";
-        let (dst_ptr,dst_guard)=bitmap_lock(&mut env,&dst)?;
-        let dst_len=dst_info.stride as usize*(dst_info.height as usize-1)+width as usize*4;
-        if ranges_overlap(input_ptr as usize,required,dst_ptr as usize,dst_len) {return Err(EngineError::new("INVALID_BUFFER","Input buffer overlaps destination bitmap"));}
-        let dst_pixels=unsafe{std::slice::from_raw_parts_mut(dst_ptr,dst_len)};
-        mobile::linear_srgb_to_rgba8_into(&rendered.pixels,dst_pixels,dst_info.stride as usize,width as usize,height as usize);
-        dst_guard.finish()?;
+        write_preview_bitmap(&mut env,&dst,&dst_info,&rendered.pixels,Some((input_ptr as usize,required)),&mut io)?;
         mobile::check_cancellation(&engine,generation)?;
-        Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8"))
+        Ok(preview_ok_json(&rendered,&params,width,height,"srgb-rgba8",Some(io)))
     }));
     if let Some(job_id)=progress_job {if let Ok(engine)=mobile::get(handle){let _=mobile::progress_finish(&engine,job_id,match &result{Ok(Ok(_))=>None,Ok(Err(e))=>Some(e.code),Err(_)=>Some("ENGINE_PANIC")});}}
     let json=match result {Ok(Ok(s))=>s,Ok(Err(e))=>mobile::error_json(e,"preview",stage,started.elapsed().as_secs_f64()*1000.),Err(_)=>mobile::error_json(EngineError::new("ENGINE_PANIC","Native render failed safely; output is invalid"),"preview",stage,started.elapsed().as_secs_f64()*1000.)};
@@ -543,7 +580,7 @@ mod prepared_asset_preview_metrics_tests {
                 cache:spektrafilm_core::prepared_spectral::PreparedSpectralStats {available:true,enabled:true,hits:7,calibration_hits:3,calibration_retained_bytes:512,retained_entries:1,retained_bytes:1024,live_bytes:2048,max_bytes:8*1024*1024,..Default::default()}},
             metered_ev:None,gpu:crate::adreno::AdrenoDensityBackend::with_enabled(false).diagnostics(),pixels:vec![0.;3],elapsed_ms:2.,warnings:vec![],
         };
-        let result:serde_json::Value=serde_json::from_str(&preview_ok_json(&output,&params,1,1,"linear-rgb-f32")).unwrap();
+        let result:serde_json::Value=serde_json::from_str(&preview_ok_json(&output,&params,1,1,"linear-rgb-f32",None)).unwrap();
         assert_eq!(result["preparedSpectral"]["frontHits"],1);
         assert_eq!(result["preparedSpectral"]["pipelinePrepareMs"],1.25);
         assert_eq!(result["preparedSpectral"]["calibrationHits"],1);
@@ -558,7 +595,13 @@ mod prepared_asset_preview_metrics_tests {
         output.refined_plan=Some(mobile::refined::PlanMetrics{abi:1,estimated_peak_bytes:300_000_000,external_bytes:16_000_000,
             full_frame_reserve_bytes:60_000_000,global_field_reserve_bytes:1024,core_width:512,core_height:256,
             halo:32,expanded_width:576,expanded_height:320});
-        let refined:serde_json::Value=serde_json::from_str(&preview_ok_json(&output,&params,1536,1536,"srgb-rgba8")).unwrap();
+        let refined:serde_json::Value=serde_json::from_str(&preview_ok_json(&output,&params,1536,1536,"srgb-rgba8",
+            Some(PreviewIo { preview_copy_us:Some(45),preview_rgba_us:6543,..Default::default() }))).unwrap();
+        assert_eq!(refined["previewIo"]["previewCopyUs"],45);
+        assert_eq!(refined["previewIo"]["previewRgbaUs"],6543);
+        assert!(refined["previewIo"].get("previewLutBuildUs").is_none());
+        assert!(refined["previewIo"].get("previewLinearizeUs").is_none());
+        assert_eq!(refined["elapsedMs"],2.);
         assert_eq!(refined["maxPixels"],1536*1536);
         assert_eq!(refined["estimatedPeakNativeBytes"],300_000_000);
         assert_eq!(refined["refinedPlan"]["abi"],1);

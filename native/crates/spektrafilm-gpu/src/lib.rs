@@ -123,8 +123,8 @@ impl std::ops::Deref for ExportInput {
     fn deref(&self) -> &Self::Target { &self.pixels }
 }
 
-/// A native float GPU result headed directly to a linear RGB spool.
-/// Avoid widening an entire export tile to f64 and immediately rounding it back.
+/// A native float GPU result for a linear RGB spool or a bounded preview.
+/// Avoid widening an entire tile to f64 and immediately rounding it back.
 pub struct ExportRgb {
     pub width: u32,
     pub height: u32,
@@ -309,6 +309,12 @@ pub trait ComputeBackend: Send + Sync {
         &self, _params: &FilmChainParams<'_>, _factor: u32,
         _checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> { None }
+
+    /// Whole-photo preview only. Includes the full halo and GPU post-scan,
+    /// with no export readback window, checkpoint, or upload owner.
+    fn try_preview_rgb(
+        &self, _params: &FilmChainParams<'_>, _checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ExportRgb> { None }
 
     /// Only for FilmLog and an admitted on-device SDR finish. An
     /// implementation must return precisely the requested core or fail.

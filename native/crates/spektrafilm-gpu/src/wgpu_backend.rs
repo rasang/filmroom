@@ -1508,7 +1508,7 @@ impl WgpuBackend {
         capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
         let rgb = self.run_chain_f32::<RETAIN_EMPTY_GLARE_FENCE>(
-            p, compact, partial, capture, checkpoint, None)?;
+            p, compact, partial, capture, checkpoint, None, false)?;
         Some(ImageBuf::from_data(rgb.width, rgb.height, f32_to_scalars(rgb.data)))
     }
 
@@ -1517,7 +1517,8 @@ impl WgpuBackend {
         compact: Option<FinishRegion>,
         partial: Option<ExportReadback>,
         mut capture: Option<&mut crate::FilmDensityCapture>,
-        checkpoint: &mut dyn FnMut() -> bool, upload:Option<&crate::ExportInput>) -> Option<crate::ExportRgb> {
+        checkpoint: &mut dyn FnMut() -> bool, upload:Option<&crate::ExportInput>,
+        preview_readback: bool) -> Option<crate::ExportRgb> {
         if let Some(capture) = capture.as_deref_mut() { capture.result = None; }
         if let Some(media)=&p.neutral_media {
             if !media.valid() || p.scan_film!=media.paper_omitted {return None;}
@@ -2490,6 +2491,11 @@ impl WgpuBackend {
         let mut pending_grids = Vec::new();
         let mut batch_wait_ms = 0.0f32;
         let mut completed_batches = 0u32;
+        // Only the tiled preview requests this readback. Front already waited
+        // for all writes. No dispatch or owner exists between the two fences.
+        let empty_camera = preview_readback && p.stage_batched && !fast_prefix
+            && p.diffusion.is_none() && p.diffusion_scattered.is_none()
+            && p.camera_lens_blur_px.is_none();
         let mut finish_batch = |encoder: &mut AuditCommandEncoder, stage: ResidentStage| -> bool {
             let Some(fence) = fence.as_ref() else { return true; };
             if fast_prefix && matches!(stage, ResidentStage::Front) { return true; }
@@ -2499,7 +2505,9 @@ impl WgpuBackend {
             // Scan already proved completion before retiring enlarger owners.
             // With no glare dispatch, preserve the unlocked cancellation checkpoint
             // below without an empty GPU submit/map or a fictitious progress stage.
-            if stage != ResidentStage::Glare || glare_state.is_some() || RETAIN_EMPTY_GLARE_FENCE {
+            let skip_empty = (stage == ResidentStage::Glare && glare_state.is_none() && !RETAIN_EMPTY_GLARE_FENCE)
+                || (stage == ResidentStage::CameraOptics && empty_camera);
+            if !skip_empty {
                 encoder.copy_buffer_to_buffer(&buf_b, 0, fence, 0, 4);
                 let submitted_encoder = std::mem::replace(encoder,
                     self.device.audit_create_command_encoder(&Default::default()));
@@ -3752,6 +3760,16 @@ impl ComputeBackend for WgpuBackend {
             p, None, Some(ExportReadback::Boxes(d)), None, checkpoint)
     }
 
+    fn try_preview_rgb(
+        &self, p: &crate::FilmChainParams<'_>, checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::ExportRgb> {
+        if !self.is_healthy() || p.image.f32_data().is_none() || p.defer_gamut_to_cpu
+            || p.start_at != crate::ChainStart::Rgb || p.stop_after != crate::ChainStop::Full {
+            return None;
+        }
+        self.run_chain_f32::<false>(p, None, None, None, checkpoint, None, true)
+    }
+
     fn try_export_rgb(
         &self, params: &crate::FilmChainParams<'_>, core: [u32; 4], input: &crate::ExportInput,
         mut capture: Option<&mut crate::FilmDensityCapture>,
@@ -3771,7 +3789,7 @@ impl ComputeBackend for WgpuBackend {
         };
         let compact = FinishRegion::plan(params, core);
         let mut rgb = self.run_chain_f32::<false>(
-            params, compact, partial, capture, checkpoint, Some(input))?;
+            params, compact, partial, capture, checkpoint, Some(input), false)?;
         // A compact pass already checked the whole mapped window before
         // trimming. The other paths still need their output check here.
         if compact.is_none() && !crate::finite_f32(&rgb.data) { return None; }
@@ -7862,6 +7880,58 @@ mod resident_dispatch_tests {
         }
         let base = batches[0];
         assert_eq!(batches, [base, base+2, base+3, base+5]);
+    }
+
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_empty_preview_camera_keeps_pixels_and_cancellation() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (w, h) = (19, 13);
+        let input: Vec<f32> = (0..w*h*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        assert!(gpu.try_preview_rgb(&p, &mut || true).is_none());
+        p.defer_gamut_to_cpu = false;
+        for lens in [None, Some(0.6)] {
+            p.camera_lens_blur_px = lens;
+            let before = gpu.thread_submits();
+            let mut checkpoints = 0;
+            let expected = gpu.run_film_chain_controlled(&p, &mut || {
+                assert!(gpu.execution.try_lock().is_ok());
+                checkpoints += 1;
+                true
+            }).unwrap();
+            let old_count = gpu.thread_submits() - before;
+            let before = gpu.thread_submits();
+            let mut stages = Vec::new();
+            let actual = gpu.try_preview_rgb(&p, &mut || {
+                assert!(gpu.execution.try_lock().is_ok());
+                stages.push(gpu.thread_resident_progress().map(|s| s.stage));
+                true
+            }).unwrap();
+            assert_eq!(gpu.thread_submits() - before, old_count - u64::from(lens.is_none()));
+            assert_eq!(stages.len(), checkpoints);
+            assert_eq!(stages.contains(&Some(ResidentStage::CameraOptics)), lens.is_some());
+            assert_eq!((actual.width, actual.height), (w, h));
+            assert_eq!(actual.data.len(), expected.data.len());
+            for (a, b) in actual.data.iter().zip(&expected.data) {
+                assert_eq!(a.to_bits(), (*b as f32).to_bits());
+            }
+            if lens.is_some() { continue; }
+            let before = gpu.thread_submits();
+            let mut fronts = 0;
+            let cancelled = gpu.try_preview_rgb(&p, &mut || {
+                assert!(gpu.execution.try_lock().is_ok());
+                if gpu.thread_resident_progress().is_some_and(|s| s.stage == ResidentStage::Front) {
+                    fronts += 1;
+                }
+                fronts < 2
+            });
+            assert!(cancelled.is_none());
+            assert_eq!(fronts, 2);
+            assert_eq!(gpu.thread_submits() - before, 1);
+            assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+            assert!(gpu.execution.try_lock().is_ok());
+        }
     }
 
     #[test]

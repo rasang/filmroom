@@ -48,13 +48,57 @@ pub fn preflight(width:i32,height:i32,params:&MobileParams,external:u64)->Result
         Ok(())
     }
 }
+/// The diffusion prepass needs owned tiles. The main pass only borrows one
+/// expanded rectangle at a time, within the existing tile reservation.
+#[cfg(any(feature="adreno-gpu", test))]
+fn tile_input<'a>(input: &'a [f32], width: u32, rect: [u32; 4], scratch: &'a mut Vec<f32>) -> Result<&'a [f32]> {
+    let [left, top, w, h] = rect;
+    let stride = width as usize * 3;
+    let start = top as usize * stride;
+    let rows = &input[start..start + h as usize * stride];
+    if left == 0 && w == width { return Ok(rows); }
+    let row_len = w as usize * 3;
+    let len = row_len * h as usize;
+    if scratch.capacity() < len {
+        // Drop the old allocation before growing, as on the bounded export path.
+        *scratch = Vec::new();
+        scratch.try_reserve_exact(len).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
+    }
+    scratch.clear();
+    let offset = left as usize * 3;
+    for row in rows.chunks_exact(stride) {
+        scratch.extend_from_slice(&row[offset..offset + row_len]);
+    }
+    Ok(scratch)
+}
+
+/// Source was checked for finiteness across the entire expanded tile.
+#[cfg(any(feature="adreno-gpu", test))]
+fn finish_row(src: &[f32], dst: &mut [f32], space: &str, exposure: f64) -> Result<()> {
+    debug_assert_eq!(src.len(), dst.len());
+    if space == "sRGB" {
+        if exposure == 1.0 {
+            dst.copy_from_slice(src);
+            return Ok(());
+        }
+        for (out, &v) in dst.iter_mut().zip(src) { *out = (v as f64 * exposure) as f32; }
+    } else {
+        for (out, v) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+            let rgb = spektrafilm_core::output_color::to_linear_srgb([v[0] as f64, v[1] as f64, v[2] as f64], space);
+            for c in 0..3 { out[c] = (rgb[c] * exposure) as f32; }
+        }
+    }
+    if !spektrafilm_gpu::finite_f32(dst) { return Err(error("NONFINITE_OUTPUT")); }
+    Ok(())
+}
+
 #[cfg(not(feature="adreno-gpu"))]
 pub fn render(_engine:&Engine,_generation:u64,_input:&[f32],_width:u32,_height:u32,_params:&MobileParams,_external:u64)->Result<RenderOutput> {Err(error("GPU_UNAVAILABLE"))}
 #[cfg(feature="adreno-gpu")]
 pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,params:&MobileParams,external:u64)->Result<RenderOutput> {
     use spektrafilm_core::pipeline::{DiffusionScatteredFields,TileContext};
     preflight(width as i32,height as i32,params,external)?;
-    if input.len()!=required_bytes_for_params(width as i32,height as i32,params)?/4 || input.iter().any(|v|!v.is_finite()) {return Err(error("INVALID_PIXELS"));}
+    if input.len()!=required_bytes_for_params(width as i32,height as i32,params)?/4 || !spektrafilm_gpu::finite_f32(input) {return Err(error("INVALID_PIXELS"));}
     check_cancellation(engine,generation)?;
     let _interactive=crate::export_execution::interactive_work();
     // The separately charged quick-frame cache is not borrowed or republished.
@@ -93,21 +137,23 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         if fields.retained_working_bytes().is_none_or(|n|n>field_bytes){return Err(error("MEMORY_BUDGET_TOO_SMALL"));}
         let mut pixels=Vec::new();pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;pixels.resize(input.len(),0.);
         let exposure=2f64.powf(params.brightness_ev);
+        let mut scratch=Vec::new();
         for y in (0..height).step_by(plan.rows as usize) {for x in (0..width).step_by(plan.width as usize) {
             check_cancellation(engine,generation)?;
             let endx=(x+plan.width).min(width);let endy=(y+plan.rows).min(height);
             let left=x.saturating_sub(halo);let top=y.saturating_sub(halo);
             let w=endx.saturating_add(halo).min(width)-left;let h=endy.saturating_add(halo).min(height)-top;
             if w>plan.expanded_width||h>plan.expanded_rows{return Err(error("MEMORY_BUDGET_TOO_SMALL"));}
-            let data=read(left,top,w,h).ok_or_else(||error("CANCELLED"))?;
-            let out=pipe.process_gpu_preview_tile_f32_controlled(&data,w,h,TileContext{full_width:width,full_height:height,x:left,y:top},gpu,Some(&fields),
+            check_cancellation(engine,generation)?;
+            let data=tile_input(input,width,[left,top,w,h],&mut scratch)?;
+            let out=pipe.process_gpu_preview_rgb(data,w,h,TileContext{full_width:width,full_height:height,x:left,y:top},gpu,Some(&fields),
                 ||check_cancellation(engine,generation).is_ok()).ok_or_else(||error("GPU_EXECUTION_FAILED"))?;
             check_cancellation(engine,generation)?;
-            for yy in y..endy {for xx in x..endx {
-                let src=(((yy-top)*w+xx-left)*3)as usize;let dst=((yy*width+xx)*3)as usize;
-                let rgb=spektrafilm_core::output_color::to_linear_srgb([out.data[src]as f64,out.data[src+1]as f64,out.data[src+2]as f64],&params.output_color_space);
-                for c in 0..3 {let value=(rgb[c]*exposure)as f32;if !value.is_finite(){return Err(error("NONFINITE_OUTPUT"));}pixels[dst+c]=value;}
-            }}
+            let count=(endx-x) as usize*3;
+            for yy in y..endy {
+                let src=(((yy-top)*w+x-left)*3)as usize;let dst=((yy*width+x)*3)as usize;
+                finish_row(&out.data[src..src+count],&mut pixels[dst..dst+count],&params.output_color_space,exposure)?;
+            }
         }}
         Ok(pixels)
     }));
@@ -125,6 +171,37 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[test] fn preview_tiles_borrow_full_rows_and_reuse_narrow_scratch() {
+        let src:Vec<_>=(0..7*5*3).map(|i|i as f32-42.).collect();
+        let mut buf=Vec::new();
+        let full=tile_input(&src,7,[0,1,7,3],&mut buf).unwrap();
+        assert_eq!(full.as_ptr(),src[21..].as_ptr());
+        assert_eq!(full,&src[21..84]);
+        assert_eq!(buf.capacity(),0);
+        let mut first=None;
+        for [x,y,w,h] in [[1,0,5,4],[3,3,4,2],[0,4,1,1],[0,0,6,5]] {
+            let actual=tile_input(&src,7,[x,y,w,h],&mut buf).unwrap();
+            if w*h<=20 { assert_eq!(actual.as_ptr(),*first.get_or_insert(actual.as_ptr())); }
+            let mut expected=Vec::new();
+            for yy in y..y+h { let i=((yy*7+x)*3)as usize;expected.extend_from_slice(&src[i..i+w as usize*3]); }
+            assert_eq!(actual,expected);
+        }
+    }
+    #[test] fn preview_row_preserves_f64_order_negative_values_and_highlights() {
+        let input=[-0.0f32,-0.45,3.2,0.0001,0.4,1.2,1.0,0.125,0.7];
+        let mut out=[0.;9];
+        for space in ["sRGB","Display P3","Adobe RGB (1998)"] {
+            for ev in [-2.,0.,0.75] {
+                let scale=2f64.powf(ev);
+                finish_row(&input,&mut out,space,scale).unwrap();
+                for (v,actual) in input.chunks_exact(3).zip(out.chunks_exact(3)) {
+                    let rgb=spektrafilm_core::output_color::to_linear_srgb([v[0] as f64,v[1] as f64,v[2] as f64],space);
+                    for c in 0..3 {assert_eq!(actual[c].to_bits(),((rgb[c]*scale)as f32).to_bits());}
+                }
+            }
+        }
+        assert_eq!(finish_row(&[f32::MAX;3],&mut out[..3],"sRGB",2.).unwrap_err().code,"NONFINITE_OUTPUT");
+    }
     #[test] fn explicit_zoom_keeps_legacy_cap_and_validates_mode() {
         let mut p=MobileParams::default();
         assert!(required_bytes_for_params(2048,1536,&p).is_err());

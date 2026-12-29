@@ -16,7 +16,7 @@ pub struct FilmLog { pub key: String, pub values: Vec<f32> }
 impl FilmLog {
     fn bytes(&self) -> u64 { self.values.capacity() as u64 * 4 }
     fn valid(&self, length: usize) -> bool {
-        self.values.len() == length && self.values.iter().all(|v| v.is_finite())
+        self.values.len() == length && spektrafilm_gpu::finite_f32(&self.values)
             && self.key.capacity() as u64 <= KEY_ALLOWANCE / 4
     }
 }
@@ -29,7 +29,7 @@ impl<T> Entry<T> {
     }
     fn valid(&self) -> bool {
         self.input.len() == self.linear_srgb.len() && self.input.len() % 3 == 0
-            && !self.input.is_empty() && self.input.iter().all(|v| v.is_finite())
+            && !self.input.is_empty() && spektrafilm_gpu::finite_f32(&self.input)
             && self.linear_srgb.iter().all(|v| v.is_finite())
             && self.key.capacity() as u64 <= KEY_ALLOWANCE / 2
             && self.film_log.as_ref().is_none_or(|log| log.valid(self.input.len()))
@@ -118,7 +118,7 @@ impl<T> StageCache<T> {
 pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
     let exposure = 2.0f64.powf(brightness_ev);
     let result: Vec<f32> = linear_srgb.iter().map(|v| (v * exposure) as f32).collect();
-    if result.iter().all(|v| v.is_finite()) { Some(result) } else { None }
+    if spektrafilm_gpu::finite_f32(&result) { Some(result) } else { None }
 }
 
 #[cfg(test)] mod tests {

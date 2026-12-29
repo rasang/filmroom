@@ -129,6 +129,7 @@ object GpuRuntimeInfo {
         val prepareMs=(prepared?.opt("pipelinePrepareMs") as? Number)?.toDouble()
             ?.takeIf{it.isFinite() && it in 0.0..604_800_000.0}?.toLong()
         return info.copy(
+            previewIo=PreviewIoTiming.fromNative(result.optJSONObject("previewIo")),
             preparedPipelinePrepareMs=prepareMs,
             preparedFrontHits=prepared?.let{strictCount(it,"frontHits")},
             preparedFrontMisses=prepared?.let{strictCount(it,"frontMisses")},

@@ -11,6 +11,8 @@ use std::{collections::HashMap, path::{Path,PathBuf}, sync::{Arc, Mutex, OnceLoc
 // to 1280x1280 for a square source). Original-size exports use the bounded-memory
 // streamed path instead, so they are not limited by this.
 pub mod refined;
+mod preview_color;
+pub(crate) use preview_color::PreviewEncoder;
 mod pre_imaging;
 pub use pre_imaging::PreImaging;
 pub const MAX_PIXELS: usize = 1280 * 1280;
@@ -820,7 +822,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     if let Some(p)=&params.pre_imaging {p.check_frame(width,height)?;}
     params.check_preview_budget(width as u64*height as u64)?;
     if input.len()!=bytes/4 {return Err(EngineError::new("INVALID_BUFFER","Input length mismatch"));}
-    if input.iter().any(|x|!x.is_finite()) {return Err(EngineError::new("INVALID_PIXELS","All input samples must be finite"));}
+    if !spektrafilm_gpu::finite_f32(input) {return Err(EngineError::new("INVALID_PIXELS","All input samples must be finite"));}
     check_cancellation(engine,generation)?;
     let _interactive=crate::export_execution::interactive_work();
     let start=Instant::now();
@@ -908,7 +910,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                         let at=Instant::now();
                         if let Some(log)=pipe.tap_gpu_film_log_preview_controlled(&image,gpu,||check_cancellation(engine,generation).is_ok()) {
                             let values:Vec<f32>=log.data.iter().map(|v|*v as f32).collect();
-                            if values.iter().all(|v|v.is_finite()) {
+                            if spektrafilm_gpu::finite_f32(&values) {
                                 film_log_candidate=Some(FilmLog{key:film_log_key.as_ref().unwrap().clone(),values});
                             }
                         }
@@ -921,7 +923,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                             if density_candidate.is_none() {
                                 if let Some(density)=pipe.tap_gpu_corrected_density_preview_controlled(&log.values,width,height,gpu,||check_cancellation(engine,generation).is_ok()) {
                                     let values:Vec<f32>=density.data.iter().map(|v|*v as f32).collect();
-                                    if values.iter().all(|v|v.is_finite()) {
+                                    if spektrafilm_gpu::finite_f32(&values) {
                                         density_candidate=Some(FilmLog{key:density_key.as_ref().unwrap().clone(),values});
                                         #[cfg(test)] density_candidate_test_checkpoint();
                                     }
@@ -991,7 +993,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
             let rgb=spektrafilm_core::output_color::to_linear_srgb([v[0]as f64,v[1]as f64,v[2]as f64],&params.output_color_space);
             rgb.into_iter().map(|x|(x*exposure)as f32)
         }).collect();
-        if pixels.iter().any(|v|!v.is_finite()){return Err(EngineError::new("NONFINITE_OUTPUT","Rendering produced a nonfinite sample"));}
+        if !spektrafilm_gpu::finite_f32(&pixels){return Err(EngineError::new("NONFINITE_OUTPUT","Rendering produced a nonfinite sample"));}
         (pixels,None)
     };
     check_cancellation(engine,generation)?;
@@ -1012,47 +1014,17 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     Ok(RenderOutput {refined_plan:None,prepared_spectral,preview_cache,metered_ev,gpu,pixels,elapsed_ms:start.elapsed().as_secs_f64()*1000.,warnings:preview_warnings()})
 }
 
-/// sRGB EOTF-encode one linear sample to an 8-bit channel, matching the Kotlin
-/// preview compositor's `encode()` exactly (`coerceIn(0,1)` -> EOTF ->
-/// `(x*255).roundToInt().coerceIn(0,255)`; `roundToInt` is `floor(x+0.5)`).
-fn encode_srgb8(v:f32)->u8 {
-    let x=(v as f64).clamp(0.0,1.0);
-    let s=if x<=0.0031308 {x*12.92} else {1.055*x.powf(1.0/2.4)-0.055};
-    ((s*255.0+0.5) as i32).clamp(0,255) as u8
-}
-/// sRGB-encode linear-sRGB preview pixels (already exposure-adjusted, in the
-/// requested output color space) to packed RGBA8, matching the Kotlin preview
-/// compositor's per-pixel `encode()` exactly. Doing this in native code lets
-/// the Java side hand the buffer straight to `Bitmap.copyPixelsFromBuffer`
-/// (a single JNI memcpy) instead of a per-pixel Kotlin `Double.pow` loop,
-/// without requiring a Kotlin per-pixel loop. Timings are device-dependent.
-pub fn linear_srgb_to_rgba8(pixels:&[f32])->Vec<u8> {
-    let mut out=Vec::with_capacity(pixels.len()/3*4);
-    for rgb in pixels.chunks_exact(3) {
-        out.push(encode_srgb8(rgb[0]));
-        out.push(encode_srgb8(rgb[1]));
-        out.push(encode_srgb8(rgb[2]));
-        out.push(0xff);
-    }
+/// Opaque sRGB preview bytes. The packed and strided paths share identical rounding.
+pub fn linear_srgb_to_rgba8(pixels: &[f32]) -> Vec<u8> {
+    let width = pixels.len() / 3;
+    let mut out = vec![0; width * 4];
+    linear_srgb_to_rgba8_into(&pixels[..width * 3], &mut out, width * 4, width, 1);
     out
 }
-/// Strided variant of [`linear_srgb_to_rgba8`] that writes directly into a locked
-/// `ANDROID_BITMAP_FORMAT_RGBA_8888` bitmap (R,G,B,A byte order, `out_stride`
-/// bytes per row). Writing straight into the destination `Bitmap` eliminates the
-/// per-frame direct output buffer and the `copyPixelsFromBuffer` full-image memcpy.
-pub fn linear_srgb_to_rgba8_into(pixels:&[f32],out:&mut [u8],out_stride:usize,width:usize,height:usize) {
-    debug_assert_eq!(pixels.len(),width*height*3);
-    debug_assert!(out_stride>=width*4 && out.len()>=out_stride*(height-1)+width*4);
-    for y in 0..height {
-        let row=&mut out[y*out_stride..y*out_stride+width*4];
-        for x in 0..width {
-            let i=(y*width+x)*3;
-            row[x*4]=encode_srgb8(pixels[i]);
-            row[x*4+1]=encode_srgb8(pixels[i+1]);
-            row[x*4+2]=encode_srgb8(pixels[i+2]);
-            row[x*4+3]=0xff;
-        }
-    }
+
+/// Row padding is never written. A locked bitmap may end at the last visible byte.
+pub fn linear_srgb_to_rgba8_into(pixels: &[f32], out: &mut [u8], stride: usize, width: usize, height: usize) {
+    PreviewEncoder::prepare().0.write(pixels, out, stride, width, height);
 }
 /// sRGB 8-bit -> linear-light, the continuous form of the Kotlin preview `linear[]`
 /// LUT (`v=i/255`: `v<=0.04045 ? v/12.92 : ((v+0.055)/1.055)^2.4`). Computed in f64
@@ -1077,13 +1049,11 @@ pub fn downsample_linearize_rgba8(src:&[u8],src_w:usize,src_h:usize,src_stride:u
     let mut out=vec![0f32;dst_w*dst_h*3];
     // Fast path: no resampling — linearize each pixel directly (exact LUT match).
     if src_w==dst_w && src_h==dst_h {
-        for y in 0..dst_h {
-            let row=&src[y*src_stride..y*src_stride+src_w*4];
-            for x in 0..dst_w {
-                let p=&row[x*4..x*4+4];let o=(y*dst_w+x)*3;
-                out[o]=srgb8_to_linear(p[0] as f64/255.0);
-                out[o+1]=srgb8_to_linear(p[1] as f64/255.0);
-                out[o+2]=srgb8_to_linear(p[2] as f64/255.0);
+        static LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
+        let lut = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb8_to_linear(i as f64 / 255.0)));
+        for (row, dst) in src.chunks(src_stride).zip(out.chunks_exact_mut(dst_w * 3)) {
+            for (rgba, rgb) in row[..src_w * 4].chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                rgb.copy_from_slice(&[lut[rgba[0] as usize], lut[rgba[1] as usize], lut[rgba[2] as usize]]);
             }
         }
         return out;
@@ -1330,6 +1300,20 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
         for y in 0..h {assert_eq!(&out[y*stride..y*stride+w*4],&vec[y*w*4..(y+1)*w*4],"row {y}");}
         // Padding bytes between rows must be untouched.
         for y in 0..h {assert!(out[y*stride+w*4..(y+1)*stride].iter().all(|&b|b==0xab),"padding row {y}");}
+    }
+    #[test] fn downsample_identity_covers_all_codes_and_unpadded_last_row() {
+        let (w,h,stride)=(128,2,128*4+13);
+        let mut src=vec![0xa5;stride+w*4];
+        for i in 0..256 {
+            let j=i/w*stride+i%w*4;
+            src[j..j+4].copy_from_slice(&[i as u8,(255-i) as u8,(i^0x55) as u8,255]);
+        }
+        let out=downsample_linearize_rgba8(&src,w,h,stride,w,h);
+        for i in 0..256 {
+            for (c,b) in [i,255-i,i^0x55].into_iter().enumerate() {
+                assert_eq!(out[3*i+c].to_bits(),srgb8_to_linear(b as f64 / 255.0).to_bits());
+            }
+        }
     }
     #[test] fn downsample_identity_is_exact_lut() {
         // No resampling: each output pixel is the linearized source byte.

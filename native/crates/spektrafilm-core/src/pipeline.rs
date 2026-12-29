@@ -1788,6 +1788,42 @@ impl Pipeline {
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
         mut checkpoint: impl FnMut() -> bool,
     ) -> Option<ImageBuf> {
+        self.with_preview_tile(data, width, height, tile, backend, fields, &mut checkpoint,
+            |pipe, params, check| {
+                let out = backend.try_run_film_chain_controlled(params, check)?;
+                if !check() { return None; }
+                let out = if backend.resident_chain_applies_post_scan() { out } else { pipe.apply_post_scan(out) };
+                if !check() || out.width != width || out.height != height
+                    || out.data.len() != width as usize * height as usize * 3
+                    || out.data.iter().any(|v| !v.is_finite()) { return None; }
+                Some(out)
+            })
+    }
+
+    /// Same preview contract with native f32 readback. Preserve GPU gamut and
+    /// post-scan; the caller widens only the core samples needed for display.
+    pub fn process_gpu_preview_rgb(
+        &self, data: &[f32], width: u32, height: u32, tile: TileContext,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<spektrafilm_gpu::ExportRgb> {
+        if !backend.resident_chain_applies_post_scan() { return None; }
+        self.with_preview_tile(data, width, height, tile, backend, fields, &mut checkpoint,
+            |_, params, check| {
+                let out = backend.try_preview_rgb(params, check)?;
+                if !check() || out.width != width || out.height != height
+                    || out.data.len() != width as usize * height as usize * 3
+                    || !spektrafilm_gpu::finite_f32(&out.data) || !check() { return None; }
+                Some(out)
+            })
+    }
+
+    fn with_preview_tile<R>(
+        &self, data: &[f32], width: u32, height: u32, tile: TileContext,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
         backend.reset_thread_resident_progress();
         if !checkpoint() { return None; }
         self.validate_gpu_tile(data, width, height, tile, fields, spektrafilm_gpu::ChainStop::Full)?;
@@ -1803,17 +1839,12 @@ impl Pipeline {
         let color_ref = crate::color_reference::ColorReference::compute(
             &pipe.film, &pipe.print, &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
         if !checkpoint() { return None; }
-        let out = pipe.try_gpu_resident_controlled(
-            spektrafilm_gpu::ChainImage::F32(data, width, height), backend, &color_ref,
+        pipe.with_resident_params(
+            spektrafilm_gpu::ChainImage::F32(data, width, height), &color_ref,
             false, Some(BandContext { full_width: tile.full_width,
                 pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None }),
-            spektrafilm_gpu::ChainStop::Full, fields, &mut checkpoint)?;
-        if !checkpoint() { return None; }
-        let out = if backend.resident_chain_applies_post_scan() { out } else { pipe.apply_post_scan(out) };
-        if !checkpoint() || out.width != width || out.height != height
-            || out.data.len() != width as usize * height as usize * 3
-            || out.data.iter().any(|v| !v.is_finite()) { return None; }
-        Some(out)
+            spektrafilm_gpu::ChainStop::Full, spektrafilm_gpu::ChainStart::Rgb, fields,
+            checkpoint, |params, check| run(pipe, params, check))
     }
 
     /// Tile export with a best-effort pre-grain density side channel.
@@ -3547,8 +3578,21 @@ mod resident_contract_tests {
     use spektrafilm_math::precision::from_f64;
     use std::sync::Mutex;
     #[derive(Default)]
-    struct Probe { scans: Mutex<Vec<[[f64;3];3]>>, ranges: Mutex<Vec<(spektrafilm_gpu::ChainStart, spektrafilm_gpu::ChainStop, bool)>>, deferred_gamut: Mutex<Vec<bool>>, calls: Mutex<Vec<(Option<u32>, Option<f32>)>>, blurs: std::sync::atomic::AtomicUsize, blur_sizes: Mutex<Vec<(u32, u32)>>, fronts: Mutex<Vec<[[f64;3];3]>> }
+    struct Probe {
+        post_scan: bool,
+        preview: Mutex<Option<spektrafilm_gpu::ExportRgb>>,
+        scans: Mutex<Vec<[[f64;3];3]>>, ranges: Mutex<Vec<(spektrafilm_gpu::ChainStart, spektrafilm_gpu::ChainStop, bool)>>,
+        deferred_gamut: Mutex<Vec<bool>>, calls: Mutex<Vec<(Option<u32>, Option<f32>)>>,
+        blurs: std::sync::atomic::AtomicUsize, blur_sizes: Mutex<Vec<(u32, u32)>>, fronts: Mutex<Vec<[[f64;3];3]>>,
+    }
     impl ComputeBackend for Probe {
+        fn resident_chain_applies_post_scan(&self) -> bool { self.post_scan }
+        fn try_preview_rgb(&self, p: &FilmChainParams<'_>, _: &mut dyn FnMut() -> bool) -> Option<spektrafilm_gpu::ExportRgb> {
+            assert!(!p.defer_gamut_to_cpu);
+            assert_eq!(p.start_at, spektrafilm_gpu::ChainStart::Rgb);
+            assert_eq!(p.stop_after, spektrafilm_gpu::ChainStop::Full);
+            self.preview.lock().unwrap().take()
+        }
         fn colorspace_convert(&self,i:&ImageBuf,_:&[[f32;3];3])->ImageBuf{i.clone()}
         fn cctf_encode_srgb(&self,i:&ImageBuf)->ImageBuf{i.clone()}
         fn cctf_decode_srgb(&self,i:&ImageBuf)->ImageBuf{i.clone()}
@@ -3720,6 +3764,30 @@ mod resident_contract_tests {
         assert_eq!(ranges.len(),2);
         assert_eq!((ranges[0].0,ranges[0].1),(ChainStart::Rgb,ChainStop::ScatteredRaw));
         assert_eq!(ranges[1],(ChainStart::PostHalationRaw,ChainStop::FilmLog,false));
+    }
+    #[test]
+    fn preview_tile_checks_full_readback_and_post_scan_before_display() {
+        use spektrafilm_gpu::ExportRgb;
+        let mut pipe = pipe();
+        pipe.params.camera.auto_exposure = false;
+        let tile = TileContext { full_width: 9, full_height: 7, x: 2, y: 3 };
+        let render = |gpu: &Probe| pipe.process_gpu_preview_rgb(&[0.2;12], 2, 2, tile, gpu, None, || true);
+        let mut gpu = Probe::default();
+        *gpu.preview.lock().unwrap() = Some(ExportRgb { width: 2, height: 2, data: vec![0.3;12] });
+        assert!(render(&gpu).is_none());
+        gpu.post_scan = true;
+        assert_eq!(render(&gpu).unwrap().data, vec![0.3;12]);
+        let mut invalid = vec![0.3;12];
+        invalid[11] = f32::NAN;
+        for (width, height, data) in [(4,1,vec![0.3;12]), (2,2,vec![0.3;11]), (2,2,invalid)] {
+            *gpu.preview.lock().unwrap() = Some(ExportRgb { width, height, data });
+            assert!(render(&gpu).is_none());
+            assert!(gpu.preview.lock().unwrap().is_none());
+        }
+        *gpu.preview.lock().unwrap() = Some(ExportRgb { width: 2, height: 2, data: vec![0.3;12] });
+        assert!(pipe.process_gpu_preview_rgb(&[0.2;12], 2, 2, tile, &gpu, None,
+            || gpu.preview.lock().unwrap().is_some()).is_none());
+        assert!(gpu.preview.lock().unwrap().is_none());
     }
     #[test]
     fn preview_tile_keeps_gpu_gamut_and_rejects_missing_ae_or_cancel() {
