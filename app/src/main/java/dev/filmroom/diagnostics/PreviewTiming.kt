@@ -35,7 +35,11 @@ class PreviewTiming(private val start:Long=SystemClock.elapsedRealtime(),private
     @Synchronized fun cached(){if(!finished)handle=PreviewHandleState.CACHED}
     @Synchronized fun operation(id:Long){if(!finished)operation=id}
     @Synchronized fun snapshot(terminal:PreviewTimingTerminal):PreviewTimingSnapshot? {
-        if(finished || (terminal==PreviewTimingTerminal.CANCELLED && points.containsKey(PreviewTimingPoint.ADOPTED)))return null
+        if(finished)return null
+        // A sampled drag frame may already be bound when its request drains.
+        // Only its matching draw or the observation timeout can close it.
+        if(points.containsKey(PreviewTimingPoint.ADOPTED) &&
+            terminal!=PreviewTimingTerminal.DRAW_CALLBACK && terminal!=PreviewTimingTerminal.DRAW_NOT_OBSERVED)return null
         finished=true
         return PreviewTimingSnapshot(points.toMap(),terminal,handle,operation)
     }

@@ -22,6 +22,8 @@ class PreviewTimingHostTest {
         val trace=PreviewTiming(100){120}
         trace.mark(PreviewTimingPoint.ADOPTED)
         assertNull(trace.snapshot(PreviewTimingTerminal.CANCELLED))
+        assertNull(trace.snapshot(PreviewTimingTerminal.STALE_GENERATION))
+        assertNull(trace.snapshot(PreviewTimingTerminal.STALE_SOURCE))
         val data=trace.snapshot(PreviewTimingTerminal.DRAW_NOT_OBSERVED)!!
         assertFalse(data.offsets.containsKey(PreviewTimingPoint.NEXT_DRAW))
         assertEquals(PreviewTimingTerminal.DRAW_NOT_OBSERVED,data.terminal)

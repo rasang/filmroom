@@ -2341,7 +2341,7 @@ class MainActivity:ComponentActivity() {
         val detents=HapticDetents(0,seek.max,seek.max/RulerSeekBar.DIVISIONS,neutralProgress)
         var previousProgress=seek.progress
         seek.setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
-            override fun onStartTrackingTouch(bar:SeekBar){finishCompositionForParameterEdit();dragging=true}
+            override fun onStartTrackingTouch(bar:SeekBar){finishCompositionForParameterEdit();model.beginParameterDrag();dragging=true}
             override fun onProgressChanged(bar:SeekBar,n:Int,user:Boolean){
                 val previous=previousProgress
                 previousProgress=n

@@ -135,6 +135,171 @@ class PreviewSchedulingHostTest {
             assertEquals(s.value.parameters,s.value.renderedParameters);vm.cancel()
         }finally{Dispatchers.resetMain()}
     }
+    @Test fun slowQuickFramesReachTheEditorWhilePrintExposureIsStillMoving()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(cost in listOf(20L,100L)) {
+                val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val frames=mutableMapOf<Bitmap,EditorState>()
+                val refined=mutableListOf<EditorState>()
+                val seen=mutableListOf<EditorState>()
+                val first=EditorState(printExposureEv=-1.6f)
+                var active=0
+                vm.renderPreview={_,p,_,detail->
+                    assertEquals(0,active++)
+                    try {
+                        if(detail)refined+=p
+                        delay(cost)
+                        Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888).also{frames[it]=p}
+                    } finally { active-- }
+                }
+                vm.parameters(first);advanceUntilIdle()
+                val initial=s.value.rendered
+                assertNotNull(initial)
+                refined.clear()
+                repeat(60){i->
+                    val wanted=first.copy(printExposureEv=-4f+8f*(61+i)/200)
+                    vm.parameters(wanted,commit=false)
+                    advanceTimeBy(16);runCurrent()
+                    val state=s.value
+                    assertEquals(wanted,state.parameters)
+                    val shown=checkNotNull(state.rendered)
+                    if(shown!==initial) {
+                        val actual=frames.getValue(shown)
+                        assertEquals(actual,state.renderedParameters)
+                        assertFalse(shown.isRecycled)
+                        if(seen.lastOrNull()!=actual)seen+=actual
+                        if(actual!=wanted) {
+                            assertTrue(state.updating)
+                            assertFalse(state.canExport)
+                            assertNull(vm.filmPickerFrame(state))
+                        }
+                    }
+                }
+                assertTrue("Frame time $cost ms, visible edits: $seen",seen.size>=2)
+                assertTrue(seen.zipWithNext().all{(a,b)->a.printExposureEv<b.printExposureEv})
+                assertTrue(refined.isEmpty())
+                val final=s.value.parameters
+                vm.parameters(final,true);advanceUntilIdle()
+                assertEquals(listOf(final),refined)
+                assertEquals(final,s.value.renderedParameters)
+                assertEquals(final,frames[s.value.rendered])
+                assertTrue(s.value.canExport)
+                vm.cancel()
+            }
+        }finally{Dispatchers.resetMain()}
+    }
+    @Test fun draggingBackToTheVisibleValueKeepsThePreciseFrame()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val a=EditorState(brightness=.2f)
+            var late:Bitmap?=null
+            var calls=0
+            vm.renderPreview={_,p,_,detail->
+                calls++
+                if(p!=a)delay(100)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                    .also{if(p!=a)late=it}
+            }
+            vm.parameters(a);advanceUntilIdle()
+            val precise=checkNotNull(s.value.rendered)
+            vm.parameters(a.copy(brightness=.4f),false)
+            advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS+1);runCurrent()
+            vm.parameters(a,false)
+            advanceUntilIdle()
+            assertTrue(checkNotNull(late).isRecycled)
+            assertSame(precise,s.value.rendered)
+            vm.parameters(a,true);advanceUntilIdle()
+            assertEquals(3,calls)
+            assertSame(precise,s.value.rendered)
+            assertTrue(s.value.canExport)
+            vm.cancel()
+        }finally{Dispatchers.resetMain()}
+    }
+    @Test fun tappingAnotherSliderCanCommitAnInterruptedDrag()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val a=EditorState(brightness=.2f)
+            val calls=mutableListOf<Boolean>()
+            vm.renderPreview={_,_,_,detail->
+                calls+=detail
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            vm.parameters(a,false);advanceUntilIdle()
+            vm.beginParameterDrag()
+            vm.parameters(a,true);advanceUntilIdle()
+            assertEquals(listOf(false,true),calls)
+            assertTrue(s.value.canExport)
+            vm.cancel()
+        }finally{Dispatchers.resetMain()}
+    }
+    @Test fun anotherSliderOrCommitEndsTheOldDragEvenWhenTheValueReturns()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(newSlider in listOf(false,true)) {
+                val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val a=EditorState(brightness=.2f)
+                val b=a.copy(brightness=.4f)
+                val final=if(newSlider)b.copy(printExposureEv=1f) else a
+                var late:Bitmap?=null
+                vm.renderPreview={_,_,_,detail->
+                    if(late==null)delay(100)
+                    Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                        .also{if(late==null)late=it}
+                }
+                vm.beginParameterDrag()
+                vm.parameters(a,false)
+                advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS+1);runCurrent()
+                vm.parameters(b,false)
+                if(newSlider)vm.beginParameterDrag()
+                vm.parameters(final,false)
+                if(!newSlider)vm.parameters(final,true)
+                advanceTimeBy(100);runCurrent()
+                assertTrue(checkNotNull(late).isRecycled)
+                assertNull(s.value.rendered)
+                if(newSlider)vm.parameters(final,true)
+                advanceUntilIdle()
+                assertEquals(final,s.value.renderedParameters)
+                assertEquals(768,s.value.rendered!!.width)
+                assertTrue(s.value.canExport)
+                vm.cancel()
+            }
+        }finally{Dispatchers.resetMain()}
+    }
+    @Test fun queuedEditCannotBorrowTheNextSlidersGestureWhileDraining()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            val a=EditorState(brightness=.2f)
+            val b=a.copy(brightness=.4f)
+            val c=b.copy(printExposureEv=1f)
+            val started=mutableListOf<EditorState>()
+            var queuedFrame:Bitmap?=null
+            vm.renderPreview={_,p,_,detail->
+                started+=p
+                delay(100)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                    .also{if(p==b)queuedFrame=it}
+            }
+            vm.parameters(a,false)
+            advanceTimeBy(EditorViewModel.SCIENCE_DEBOUNCE_MS+1);runCurrent()
+            vm.parameters(b,false)
+            vm.beginParameterDrag() // Second DOWN before the first slider's queued edit starts.
+            advanceTimeBy(100+EditorViewModel.SCIENCE_DEBOUNCE_MS);runCurrent()
+            assertEquals(listOf(a,b),started)
+            vm.parameters(c,false)
+            advanceTimeBy(100);runCurrent()
+            assertTrue(checkNotNull(queuedFrame).isRecycled)
+            assertNull(s.value.rendered)
+            vm.parameters(c,true);advanceUntilIdle()
+            assertEquals(c,s.value.renderedParameters)
+            assertEquals(768,s.value.rendered!!.width)
+            assertTrue(s.value.canExport)
+            vm.cancel()
+        }finally{Dispatchers.resetMain()}
+    }
     @Test fun slowFlightIsNotCancelledAndMailboxRetainsOnlyLatest()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
@@ -362,6 +527,8 @@ class PreviewSchedulingHostTest {
             vm.parameters(EditorState(brightness=.1f),commit=false);advanceTimeBy(65);runCurrent()
             vm.parameters(EditorState(brightness=.7f),commit=false);val before=cancels;vm.cancel();advanceUntilIdle()
             assertEquals(before+1,cancels);assertEquals(1,calls);assertTrue(stale!!.isRecycled);assertNull(s.value.rendered)
+            assertFalse(s.value.updating)
+            assertFalse(s.value.previewRefining)
         }finally{Dispatchers.resetMain()}
     }
     @Test fun replacingSourceNeverDrainsOldMailbox()=runTest {

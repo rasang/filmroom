@@ -87,7 +87,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private var generation=0L
     private data class RefinementTarget(val photo:PhotoSource?,val science:String)
     private var pendingRefinement:RefinementTarget?=null
-    private var scientificGestureAwaitingCommit=false
+    // Only successive uncommitted slider edits share this identity. A detached
+    // control may never receive UP, so a new DOWN also ends the prior gesture.
+    private class ParameterDrag
+    private var parameterDrag:ParameterDrag?=null
+    // Preserve a pending refinement if the next gesture is just a tap.
+    internal fun beginParameterDrag() { parameterDrag=parameterDrag?.let { ParameterDrag() } }
     private val exportRenderingActive get()=dev.filmroom.engine.ExportWorkAdmissions.active.value
     internal var cancelPreviewEngine:()->Unit = { engine.cancel() }
     private val idlePrewarmer=dev.filmroom.engine.IdlePreviewPrewarmer(application,viewModelScope,
@@ -236,7 +241,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 loaded=newPhoto
                 idlePrewarmer.end()
                 trace.mark(Stage.DECODE_HEADER,SafeInfo(width=newPhoto.source.originalWidth,height=newPhoto.source.originalHeight,metadataIssues=newPhoto.source.photoMetadata.issues,metadataPhase=dev.filmroom.diagnostics.MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=newPhoto.source.photoMetadata.diagnosticDateBasis))
-                pendingScientificRender=null;pendingRefinement=null;scientificGestureAwaitingCommit=false
+                pendingScientificRender=null;pendingRefinement=null;parameterDrag=null
                 cancelPreviewEngine();renderJob?.cancelAndJoin();clearProcessedCache()
                 val old=mutable.value.photo
                 generation++;compositionBaseline=null;history=EditHistory(importParameters,drafts)
@@ -374,12 +379,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     fun parameters(next: EditorState, commit: Boolean=true) {
         val inputStarted=android.os.SystemClock.elapsedRealtime()
+        val drag=parameterDrag
+        if(commit)parameterDrag=null
         if(!mutable.value.editable) return
         compositionGestureActive=false
         val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(next)
-        val refineOnCommit=commit && (scienceChanged || (scientificGestureAwaitingCommit && mutable.value.parameters==next))
-        if(scienceChanged && !commit)scientificGestureAwaitingCommit=true
-        if(commit)scientificGestureAwaitingCommit=false
+        val refineOnCommit=commit && (scienceChanged || (drag!=null && mutable.value.parameters==next))
+        if(scienceChanged && !commit && drag==null)parameterDrag=ParameterDrag()
         if(scienceChanged)detailInvalidator?.invoke()
         val drafts = mutable.value.draftsFor(next)
         if(commit && !mutable.value.compositionEditing) history.update(next,drafts)
@@ -397,12 +403,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             pendingPresentationSettled=true;return
         }
         // Exact final presentation is scheduled only for committed crop edits.
-        if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted)
+        if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted,drag=parameterDrag)
         else if(processedPhoto===mutable.value.photo && processedScience==previewScience(next))scheduleRender(settled=false,presentationOnly=true,requestRefinement=false,inputStarted=inputStarted)
     }
     fun undo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.undo();applyHistory() }
     fun redo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.redo();applyHistory() }
     private fun applyHistory() {
+        parameterDrag=null
         compositionGestureActive=false
         val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(history.current)
         if (scienceChanged) detailInvalidator?.invoke()
@@ -454,9 +461,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         detailInvalidator?.invoke()
         intakeCancellation?.cancel()
         if(mutable.value.exporting)mutable.value=mutable.value.copy(cancelling=true,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_c12aefec4f8a),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c12aefec4f8a))
-        pendingScientificRender=null;pendingRefinement=null;scientificGestureAwaitingCommit=false
+        pendingScientificRender=null;pendingRefinement=null;parameterDrag=null
         cancelPreviewEngine();renderJob?.cancel();operationJob?.cancel()
-        if(mutable.value.busy==null)mutable.value=mutable.value.copy(updating=false,messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6f25582e0d79),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6f25582e0d79))
+        // A queued edit has already advanced generation, so the old job's finally may be stale.
+        val stopped=mutable.value.copy(updating=false,previewRefining=false)
+        mutable.value=if(stopped.busy!=null)stopped else stopped.copy(messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6f25582e0d79),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6f25582e0d79))
     }
     // Leaving the editor must never cancel durable queue work (or an in-flight capture).
     fun processingScreenLeft() {setPrewarmForeground(false);setPreviewForeground(false)}
@@ -526,13 +535,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(sameScienceAwaitingResult()){pendingPresentationSettled=true;return}
         scheduleRender(settled=true,requestRefinement=false)
     }
-    private data class PendingScientificRender(val photo:PhotoSource?,val settled:Boolean,val presentationOnly:Boolean,val requestRefinement:Boolean,val inputStarted:Long)
+    private data class PendingScientificRender(val photo:PhotoSource?,val settled:Boolean,val presentationOnly:Boolean,val requestRefinement:Boolean,val inputStarted:Long,val cachedPresentation:Boolean,val drag:ParameterDrag?)
     // Main-thread, single-slot mailbox. It never owns a bitmap or a native handle.
     private var pendingScientificRender:PendingScientificRender?=null
     private var previewSchedulerClosed=false
     private var activePresentationRequest:Long?=null
     private var pendingPresentationSettled=false
-    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false) {
+    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null) {
         idlePrewarmer.stop()
         if(previewSchedulerClosed || !mutable.value.startupReady)return
         val s=mutable.value;var source=s.original ?: return
@@ -547,10 +556,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // Whole-frame refinement preserves the pre-imaging canvas; only legacy ROI remains disabled.
         if(settled && (requestRefinement || !cachedPresentation))pendingRefinement=RefinementTarget(activePhoto,scienceKey)
         // Do not restart the initial deadline or cancel useful native work on every slider
-        // event. Invalidate publication immediately, retaining only the latest request.
+        // event. Invalidate final publication immediately, retaining only the latest request.
         // The running coroutine drains this slot after its current stage has released ownership.
         if(renderJob?.isCompleted==false && renderingPhoto===activePhoto && activePresentationRequest==null){
-            pendingScientificRender=PendingScientificRender(activePhoto,settled,effectivePresentationOnly,requestRefinement,inputStarted)
+            pendingScientificRender=PendingScientificRender(activePhoto,settled,effectivePresentationOnly,requestRefinement,inputStarted,cachedPresentation,drag)
             generation++
             mutable.value=s.copy(updating=true,previewRefining=true)
             if((activeRefinementRequest!=null || activeRedevelopRequest!=null) && renderingScience!=scienceKey && renderJob?.isActive==true){
@@ -628,6 +637,19 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 if(effectivePresentationOnly && cached==null)return@launch
                 val cachedDetailed=cached!=null && processedDetailed
                 suspend fun publish(detail:Boolean,existing:Bitmap?=null) {
+                    // Only an already running QUICK may show the sampled value while
+                    // the same slider is moving. Composition can suspend, so recheck
+                    // at publication. Never relabel its pixels with the pending value.
+                    fun canShowDragSample():Boolean {
+                        if(drag==null || parameterDrag!==drag || needsRawRedevelop || detail || existing!=null)return false
+                        val pending=pendingScientificRender ?: return false
+                        val current=mutable.value
+                        // A reversal can land on the precise frame already shown or cached.
+                        if(pending.cachedPresentation || (current.rendered!=null && current.renderedParameters==current.parameters))return false
+                        return pending.drag===drag && pending.photo===activePhoto && !pending.settled && !pending.presentationOnly &&
+                            current.photo===activePhoto && current.editable && !current.compare &&
+                            !current.compositionEditing && !compositionGestureActive && canRefinePreview
+                    }
                     val diagnostic=PreviewDiagnosticContext(diagnosticToken,request,diagnosticFingerprint,
                         if(existing!=null)PreviewFrameKind.CACHED else if(detail)PreviewFrameKind.REFINED else PreviewFrameKind.QUICK,
                         if(existing!=null)processedDiagnosticContext?.originGeneration ?: request else request,
@@ -661,7 +683,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     var imprintPlan:dev.filmroom.imprint.ImprintPlan?=null
                     try {
                         ensureActive()
-                        if(request!=generation || mutable.value.photo!==activePhoto){
+                        if(mutable.value.photo!==activePhoto || (request!=generation && !canShowDragSample())){
                             disposition=if(mutable.value.photo!==activePhoto)PreviewDisposition.STALE_SOURCE else PreviewDisposition.STALE_GENERATION
                             return
                         }
@@ -703,16 +725,17 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         } else filmResult
                         ensureActive()
                         failureStage=PreviewFailureStage.ADOPTION
-                        if(request==generation && mutable.value.photo===activePhoto) {
+                        val sample=request!=generation && canShowDragSample()
+                        if((request==generation || sample) && mutable.value.photo===activePhoto) {
                             processedBitmap=filmResult;processedPhoto=activePhoto;processedScience=science;processedBorder=if(preImaging)border else null
                             if(existing==null)processedDiagnosticContext=diagnostic
                             processedDetailed=if(existing!=null)existingDetailed else detail
                             disposition=PreviewDisposition.CACHE_ONLY
                             adopted=true // Keep scientifically valid cache even if this presentation became obsolete.
-                            if(mutable.value.parameters==params && !compositionGestureActive){
+                            if((sample || mutable.value.parameters==params) && !compositionGestureActive){
                                 interactiveBorderKey=layerKey;interactiveBorderCache=layer
                                 mutable.value=mutable.value.copy(rendered=rendered,renderedParameters=params,renderedDiagnosticContext=diagnostic,
-                                    compositionSource=filmResult,presentation=border,cropPresentation=crop,imprintPlan=imprintPlan,interactiveBorder=layer,updating=false)
+                                    compositionSource=filmResult,presentation=border,cropPresentation=crop,imprintPlan=imprintPlan,interactiveBorder=layer,updating=sample)
                                 disposition=PreviewDisposition.ADOPTED
                                 diagnostic.timing?.adopted(diagnostic)
                             }else{
@@ -817,8 +840,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 if(pending==null){resumeDeferredRefinement();return@launch}
                 pendingScientificRender=null
                 if(mutable.value.photo!==pending.photo)return@launch
+                // A second slider can start while the first slider's last edit is waiting.
                 scheduleRender(pending.settled,pending.presentationOnly,pending.requestRefinement,pending.inputStarted,
-                    skipScienceDebounce=!enteredScience)
+                    skipScienceDebounce=!enteredScience,drag=pending.drag)
             }
         }
     }
