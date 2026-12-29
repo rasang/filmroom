@@ -453,16 +453,17 @@ class MainActivity:ComponentActivity() {
                 toolbarGlyph(resetPresetButton,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_ae384296a4ac),R.drawable.ic_restore_preset)
                 val settings=getChildAt(childCount-1) as Button
                 toolbarGlyph(settings,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_df3d58c7d84b),R.drawable.ic_settings)
-                listOf(importButton,undo,redo,resetPresetButton,exportButton,queueEntry,settings).forEach{view->
-                    view.minimumWidth=target;view.minWidth=target
-                    val iconInset=(target-dp(22))/2
-                    view.setPadding(iconInset,dp(8),iconInset,dp(8))
-                    view.layoutParams.width=target;view.layoutParams.height=dp(48)
-                }
+                // InsetDrawable replaces the button padding. Center the glyph after applying it.
                 if(paintedTarget!=target){
                     paintedTarget=target
                     val inset=(target-dp(36))/2
                     exportButton.background=android.graphics.drawable.InsetDrawable(shape(accent),inset,dp(6),inset,dp(6))
+                }
+                val iconInset=(target-dp(22))/2
+                listOf(importButton,undo,redo,resetPresetButton,exportButton,queueEntry,settings).forEach{view->
+                    view.minimumWidth=target;view.minWidth=target
+                    view.setPadding(iconInset,dp(8),iconInset,dp(8))
+                    view.layoutParams.width=target;view.layoutParams.height=dp(48)
                 }
                 super.onMeasure(widthMeasureSpec,heightMeasureSpec)
             }
