@@ -235,6 +235,30 @@ class FilmEngine(private val context: Context) {
     }
     internal fun settledPreviewEdge(source:Bitmap)=
         NativeMemoryPolicy.previewEdge(memoryBudgetMiB(),true,source.width,source.height)
+    /** Start only a cancellable spool read during a real zoom gesture. The
+     * settled render takes the same lock, so an unfinished read is joined once
+     * instead of being aborted and repeated. The editor has its own engine. */
+    internal suspend fun prepareZoomSource(photo:PhotoSource,revision:String) {
+        if(photo.linearFile==null || closed || unavailable!=null || ExportWorkAdmissions.prewarmBlocked)return
+        withContext(Dispatchers.IO) {
+            if(!renderMutex.tryLock())return@withContext
+            try {
+                val edge=dev.filmroom.roi.ZoomFramePolicy.FIRST_EDGE
+                val size=PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
+                val snapshot=NativeWorkReservations.snapshot(context)
+                val budget=NativeMemoryPolicy.chooseBudgetMiB(snapshot.availableBytes,snapshot.thresholdBytes,snapshot.lowMemory) ?: return@withContext
+                if(budget<NativeMemoryPolicy.REFINED_MIN_BUDGET_MIB ||
+                    !NativeMemoryPolicy.zoomFrameFloorFits(size.width,size.height,budget,true))return@withContext
+                // Direct RGB input plus row scratch. The limiter adds its own
+                // safety allowance and charges the retained input separately.
+                val bytes=12L*size.width*size.height+2*NativeMemoryPolicy.MIB
+                val reader=currentCoroutineContext().job
+                NativeWorkReservations.tryRunIdle(bytes,{snapshot},{reader.cancel()}) {
+                    if(!closed && !ExportWorkAdmissions.prewarmBlocked)refinedSources.prefetchLinear(photo,edge,revision)
+                }
+            } finally {renderMutex.unlock()}
+        }
+    }
     /** Independent, explicit zoom tier; never falls back to a cosmetically enlarged preview. */
     suspend fun renderZoom(source:Bitmap,photo:PhotoSource,parameters:EditorState,edge:Int):Bitmap {
         require(edge==2048 || edge==3072)
@@ -504,7 +528,9 @@ class FilmEngine(private val context: Context) {
                     refinedStageCache.retire()
                     request
                 }
+                val sourceStart=System.nanoTime()
                 refinedSources.acquire(photo,sourceEdge).use { borrowed ->
+                    val sourceAcquireMs=(System.nanoTime()-sourceStart)/1_000_000
                     job.ensureActive()
                     check(photo.previewSourceRevision()==sourceRevision){"Source changed during refinement preparation"}
                     val input=borrowed.input
@@ -561,7 +587,8 @@ class FilmEngine(private val context: Context) {
                     val destination=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888).also{rendered=it}
                     val allocationMs=(System.nanoTime()-allocationStart)/1_000_000
                     timing?.mark(PreviewTimingPoint.PREPARED)
-                    trace.mark(Stage.NATIVE_ENTER,SafeInfo(width=width,height=height,memoryBudgetMiB=budget,previewPreparationMs=preparationMs,previewAllocationMs=allocationMs))
+                    trace.mark(Stage.NATIVE_ENTER,SafeInfo(width=width,height=height,memoryBudgetMiB=budget,previewPreparationMs=preparationMs,previewAllocationMs=allocationMs,
+                        previewRefined=RefinedPreviewDiagnostics.source(sourceAcquireMs,borrowed.prefetched)))
                     job.ensureActive()
                     timing?.mark(PreviewTimingPoint.JNI_ENTER)
                     trace.previewStage(PreviewFailureStage.NATIVE_RENDER)

@@ -2,6 +2,8 @@
 pub const RESIDENT_APPROXIMATION_VERSION: &str = "resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1";
 
 pub mod cpu_backend;
+mod preview_io;
+pub use preview_io::{PreviewInput, PreviewOutput, PreviewSource};
 #[cfg(feature = "resource-audit")]
 pub mod resource_audit;
 #[cfg(feature = "cuda-backend")]
@@ -28,6 +30,22 @@ pub struct FilmDensitySample { pub index: u32, pub x: u32, pub y: u32 }
 pub struct FilmDensityCapture {
     pub samples: Vec<FilmDensitySample>,
     pub result: Option<Vec<(u32, [f32; 3])>>,
+}
+
+/// Whole-frame QUICK cache candidates before density and before grain.
+/// They share the final RGB map and never escape an interrupted submission.
+#[derive(Default)]
+pub struct QuickCapture {
+    pub film_log: Vec<f32>,
+    pub corrected_density: Vec<f32>,
+}
+
+impl QuickCapture {
+    /// Only the 512px interactive frame can combine these taps. Larger
+    /// previews keep their existing cancellation and memory boundaries.
+    pub fn supports_shape(width: u32, height: u32) -> bool {
+        (1..=512).contains(&width) && (1..=512).contains(&height)
+    }
 }
 
 /// Additional explicit GPU buffers; caller must reserve this within its
@@ -300,6 +318,12 @@ pub trait ComputeBackend: Send + Sync {
         self.try_run_film_chain_controlled(params, checkpoint)
     }
 
+    /// A single GPU chain with both exact QUICK intermediate planes.
+    fn try_quick_chain(&self, _params: &FilmChainParams<'_>,
+        _checkpoint: &mut dyn FnMut() -> bool) -> Option<(ImageBuf, QuickCapture)> {
+        None
+    }
+
     /// A tiled export may discard its halo once every spatial stage consuming
     /// it has finished. Return either the full image or exactly the requested
     /// [x, y, width, height] core. Density samples always use the full tile.
@@ -319,6 +343,11 @@ pub trait ComputeBackend: Send + Sync {
     fn try_preview_rgb(
         &self, _params: &FilmChainParams<'_>, _checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ExportRgb> { None }
+
+    /// Direct readback for refined previews only. The destination remains
+    /// private until the whole frame, including every halo, succeeds.
+    fn try_preview_into(&self, _params: &FilmChainParams<'_>, _out: &mut PreviewOutput<'_>,
+        _checkpoint: &mut dyn FnMut() -> bool) -> Option<()> { None }
 
     /// Only for FilmLog and an admitted on-device SDR finish. An
     /// implementation must return precisely the requested core or fail.
@@ -367,6 +396,8 @@ pub enum ChainImage<'a> {
     F64(&'a ImageBuf),
     /// Interleaved RGB f32, row-major, width*height*3 elements.
     F32(&'a [f32], u32, u32),
+    /// Validated full-frame view for the strided refined preview path only.
+    Preview(PreviewInput<'a>),
 }
 
 impl<'a> ChainImage<'a> {
@@ -374,12 +405,14 @@ impl<'a> ChainImage<'a> {
         match self {
             Self::F64(i) => i.width,
             Self::F32(_, w, _) => *w,
+            Self::Preview(tile) => tile.rect()[2],
         }
     }
     pub fn height(&self) -> u32 {
         match self {
             Self::F64(i) => i.height,
             Self::F32(_, _, h) => *h,
+            Self::Preview(tile) => tile.rect()[3],
         }
     }
     pub fn pixel_count(&self) -> usize {

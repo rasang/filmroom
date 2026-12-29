@@ -46,6 +46,65 @@ fn assert_gpu(result:&RenderOutput) {
     assert!(result.gpu.active,"{}",result.gpu.reason);assert_eq!(result.gpu.backend,"wgpu");
     assert!(result.gpu.gpu_batches>0);assert_eq!(result.gpu.cpu_fallbacks,0);assert!(result.gpu.numeric_guard_passed);
 }
+
+#[cfg(all(feature="adreno-gpu",feature="precision-f64",not(feature="resource-audit")))]
+#[test]
+fn actual_quick_taps_match_three_submissions_including_both_intermediates() {
+    let gpu=full_chain_gpu().filter(|g|g.is_healthy()).expect("actual GPU required");
+    let owner=Owner::new();let engine=get(owner.0).unwrap();
+    let scalar=|image:&ImageBuf|image.data.iter().map(|v|*v as f32).collect::<Vec<_>>();
+    for (w,h,slide) in [(384,512,true),(65,41,false)] {
+        let mut p=params();p.auto_exposure=true;
+        p.preview_metering=Some(PreviewMetering {
+            algorithm:PREVIEW_METERING_ALGORITHM.into(),source_revision:"owned-film-log-fixture".into(),
+            mapping_revision:"canonical-grid-v1".into(),data_revision:"fixture-scientific-v1".into(),
+            owner:"fixture-owner".into(),method:p.metering.clone(),width:32,height:24,ev:2.1253903});
+        p.diffusion_filter="black_pro_mist".into();p.diffusion_strength=1.93;
+        if slide {
+            p.film_stock="fujifilm_provia_100f".into();p.output_route="direct".into();
+        }else{
+            p.print_diffusion_filter="glimmerglass".into();p.scan_blur=0.4;
+            p.highlight_boost_ev=0.25;p.output_color_space="Display P3".into();
+        }
+        let pipe=cached_pipeline(&engine,&p,0).unwrap();
+        let values:Vec<f32>=(0..w*h*3).map(|i|((i*37+13)%257) as f32/197.-0.05).collect();
+        let src=ImageBuf::from_data(w,h,values.iter().map(|v|*v as f64).collect());
+        let before=gpu.thread_submits();
+        assert!(pipe.process_quick_with_taps(&values,w,h,gpu,||false).is_none());
+        assert_eq!(gpu.thread_submits(),before);
+        let (out,taps)=pipe.process_quick_with_taps(&values,w,h,gpu,||true).unwrap();
+        assert_eq!(gpu.thread_submits()-before,1);
+        let old_log=scalar(&pipe.tap_gpu_film_log_preview_controlled(&src,gpu,||true).unwrap());
+        let old_density=scalar(&pipe.tap_gpu_corrected_density_preview_controlled(&old_log,w,h,gpu,||true).unwrap());
+        let old=pipe.process_gpu_from_corrected_density_preview_controlled(&old_density,w,h,gpu,||true).unwrap();
+        assert_eq!(gpu.thread_submits()-before,4);
+        exact(&taps.film_log,&old_log);
+        exact(&taps.corrected_density,&old_density);
+        exact(&scalar(&out),&scalar(&old));
+    }
+}
+
+#[cfg(all(feature="adreno-gpu",feature="precision-f64",not(feature="resource-audit")))]
+#[test]
+fn actual_quick_three_stage_miss_only_fuses_admitted_interactive_frames() {
+    let owner=Owner::new();let engine=get(owner.0).unwrap();
+    for (w,h,local_ae,bpp,submits) in [(512,19,false,60,1),(513,19,false,60,3),
+        (32,24,true,60,3),(32,24,false,48,2)] {
+        let mut p=params();p.auto_exposure=local_ae;
+        let values=vec![0.2; (w*h*3) as usize];
+        let bytes=u64::from(w*h)*bpp+crate::preview_stage_cache::KEY_ALLOWANCE;
+        set_preview_cache_budget(owner.0,bytes).unwrap();
+        let result=render(&engine,0,&values,w,h,&p).unwrap();assert_gpu(&result);
+        assert_eq!(result.gpu.gpu_batches,submits);
+        assert!(result.preview_cache.film_log_retained);
+        assert_eq!(result.preview_cache.corrected_density_retained,bpp==60);
+        p.brightness_ev=0.34;
+        let warm=render(&engine,0,&values,w,h,&p).unwrap();assert!(warm.preview_cache.hit);
+        set_preview_cache_budget(owner.0,0).unwrap();
+        let cold=render(&engine,0,&values,w,h,&p).unwrap();assert_gpu(&cold);
+        exact(&warm.pixels,&cold.pixels);
+    }
+}
 #[cfg(all(feature="adreno-gpu",feature="precision-f64"))]
 #[test]
 fn actual_gpu_filmlog_hits_match_old_full_cold_with_scientific_controls() {

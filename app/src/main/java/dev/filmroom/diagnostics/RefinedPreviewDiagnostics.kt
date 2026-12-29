@@ -11,8 +11,19 @@ value class RefinedPreviewDiagnostics private constructor(private val values:Map
 
     companion object {
         private val stageKeys=listOf("frontUs","halationUs","filmDensityUs","dirUs","grainUs",
-            "printUs","scanUs","outputUs","readbackUs","keyUs","prepassUs","cacheReserveBytes")
+            "printUs","scanUs","outputUs","readbackUs","keyUs","prepassUs","cacheReserveBytes",
+            "planUs","allocateUs","tilesUs","tileSetupUs","tileUploadUs","tileWaitUs",
+            "tileReadbackUs","finishUs","publishUs")
             .associateWith { "previewRefined"+it.replaceFirstChar(Char::uppercaseChar) }
+        private const val SOURCE_MS="previewSourceAcquireMs"
+        private const val PREFETCHED="previewSourcePrefetched"
+
+        fun source(acquireMs:Long,prefetched:Boolean):RefinedPreviewDiagnostics =
+            RefinedPreviewDiagnostics(buildMap {
+                if(acquireMs in 0..604_800_000L)put(SOURCE_MS,acquireMs)
+                put(PREFETCHED,prefetched)
+            })
+
         private const val MODE="previewRefinedCacheMode"
 
         private fun read(mode:String?,number:(String,String)->Long?):RefinedPreviewDiagnostics? {
@@ -36,7 +47,15 @@ value class RefinedPreviewDiagnostics private constructor(private val values:Map
             }
         }
 
-        fun parse(fields:Map<String,String>):RefinedPreviewDiagnostics? =
-            read(fields[MODE]) { _,key -> fields[key]?.toLongOrNull() }
+        fun parse(fields:Map<String,String>):RefinedPreviewDiagnostics? {
+            val stages=read(fields[MODE]) { _,key -> fields[key]?.toLongOrNull() }
+            if(SOURCE_MS !in fields && PREFETCHED !in fields)return stages
+            val result=buildMap {
+                stages?.let { putAll(it.fields()) }
+                fields[SOURCE_MS]?.toLongOrNull()?.takeIf { it in 0..604_800_000L }?.let { put(SOURCE_MS,it) }
+                fields[PREFETCHED]?.toBooleanStrictOrNull()?.let { put(PREFETCHED,it) }
+            }
+            return result.takeIf { it.isNotEmpty() }?.let { RefinedPreviewDiagnostics(it) }
+        }
     }
 }

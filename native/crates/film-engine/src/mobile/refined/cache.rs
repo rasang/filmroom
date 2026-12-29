@@ -61,6 +61,9 @@ pub(super) struct Ticket {
     pub optics_bytes: u64,
     pub optics_key: Option<OpticsKey>,
     pub prior: Surfaces,
+    // Owned workspace, never a cache hit. This replaces the full-frame
+    // output allocation already charged to the active render.
+    pub workspace: Option<Vec<f32>>,
 }
 
 #[cfg(feature="adreno-gpu")]
@@ -188,7 +191,7 @@ pub(super) fn acquire(engine:&Engine, gpu:&WgpuBackend, params:&MobileParams,
         full,optics.map_or(0,OpticsKey::bytes));
     let optics_key=optics.filter(|_|optics_bytes!=0);
     let mut ticket = Ticket {epoch,key,reserve:negative_bytes+linear_bytes+optics_bytes+OVERHEAD,
-        negative_bytes,linear_bytes,optics_bytes,optics_key,prior:Surfaces::default()};
+        negative_bytes,linear_bytes,optics_bytes,optics_key,prior:Surfaces::default(),workspace:None};
     // The old lease owns the entire entry throughout hashing and planning.
     // Revalidate before transfer. Drop any uncharged old planes before the
     // passive lease can be evicted, even when switching to a smaller grid.
@@ -204,6 +207,11 @@ pub(super) fn acquire(engine:&Engine, gpu:&WgpuBackend, params:&MobileParams,
             ticket.prior.negative=old.negative.take()
                 .filter(|n|gpu.can_replay_preview(n,layout.count,negative_bytes));
         }
+        // The tile loop writes every core before either a display or cache
+        // publication. Never recycle mismatched capacities, surface types or
+        // partially written output. In particular this is NOT prior.linear.
+        ticket.workspace=old.linear.take()
+            .filter(|v|v.len()==input.len() && v.capacity()==input.len());
         // Reuse across a strength edit is checked separately by Optics::reuse.
         ticket.prior.optics=old.optics.take().filter(|o|o.bytes()<=optics_bytes);
     }

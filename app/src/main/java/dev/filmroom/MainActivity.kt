@@ -522,6 +522,8 @@ class MainActivity:ComponentActivity() {
         photo.onDetailStatusChanged={status->updateDetailStatus(status)}
         val zoomEngine=dev.filmroom.engine.FilmEngine(applicationContext)
         zoomFrames=dev.filmroom.roi.ZoomFrameController(object:dev.filmroom.roi.ZoomFrameProvider {
+            override suspend fun prepareSource(photo:dev.filmroom.io.PhotoSource,revision:String)=
+                zoomEngine.prepareZoomSource(photo,revision)
             override suspend fun render(source:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int)=
                 zoomEngine.renderZoom(baseBitmap,source,parameters,edge)
             override fun cancel()=zoomEngine.cancel()

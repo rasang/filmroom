@@ -37,6 +37,14 @@ selects the previous Kotlin path. A read error or cancellation discards the
 unpublished destination. Ordinary import, export and history decoding are
 unchanged.
 
+When a zoom gesture reaches the first eligible scale, the independent zoom
+engine may use the gesture and the 250 ms settle interval to read the 2048
+linear RAW input. The operation requires an idle reservation, an empty source
+slot and a matching revision. The actual zoom render takes the same mutex and
+can borrow the result once ready. Other foreground work can preempt the read.
+Source replacement, pressure, lifecycle changes and timeout cancel it.
+Platform bitmap decodes and pre-imaging borders retain their on-demand path.
+
 The active budget remains 128–512 MiB. The initial admission uses
 `gpu_export::tile_plan`. Plan ABI 3 gives the prepass and main grids separately.
 Both Rust and Kotlin count the largest clipped expansion and actual overlap of
@@ -117,7 +125,27 @@ Simple print and scan lookups or a direct film scan can share the final
 map when no intervening owner needs retirement.
 Physical reflections, large kernels and incompatible settings retain their
 original boundaries. The shader order and scratch retirement points are
-unchanged. Export and quick preview use their existing schedules.
+unchanged. Export retains its existing schedule.
+
+## Interactive and refined transfers
+
+For an eligible QUICK miss at up to 512 per side, the original f32 input,
+film log, corrected density and output can share one GPU submission. The two
+cache candidates occupy separate tails of the final staging buffer. A single
+map returns all three planes. This requires both cache admissions and resolved
+exposure. The active candidate allowance and the eliminated f64 input cover
+the extra storage. Smaller leases and partial hits retain the split paths.
+The two single-stage timers are zero for a combined submission. Use the
+whole science duration. The 1536 grid still samples the original source.
+
+The main refined pass validates a borrowed input once. Each checked tile
+uploads only its expanded rectangle. Mapped output is validated through
+the entire halo and only the core is copied into the private whole image.
+A discarded linear cache entry of exactly the right capacity can supply
+this workspace. Its contents have no cache-hit status. Every core has to
+complete before publication. After the scratch pool drains, a linear cache
+capture keeps the original allocation and builds the display surface with
+the original f64 exposure calculation. All error paths discard partial work.
 
 ## Timing
 
@@ -128,6 +156,19 @@ stage that ends it. These timings include synchronization and driver time.
 admission and identity work. `prepassUs` measures field construction or reuse.
 It overlaps the stage counters. On an explicit slider release the editor records
 `previewReleaseToDrawMs` only for an observed matching refined draw.
+
+The following additional wall times use microseconds.
+
+- `planUs`, `allocateUs`, `tilesUs`, `finishUs` and `publishUs` cover grid
+  planning, output workspace, main tile loop, final conversion and publication.
+- Within `tilesUs`, `tileSetupUs` includes `tileUploadUs`. `tileWaitUs`
+  covers submission through mapping. `tileReadbackUs` includes host copies,
+  sample validation and resource retirement. A linear replay skips the tiles.
+  Never sum these counters with the older whole-frame stage totals.
+- `previewSourceAcquireMs` on Android counts source acquisition inside
+  preparation, in milliseconds. `previewSourcePrefetched` flags the first
+  matching consumer of a prefetched input. The render duration includes
+  any wait on an in-flight read before acquiring the render mutex.
 
 ## Verification targets
 

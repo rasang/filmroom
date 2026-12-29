@@ -29,12 +29,13 @@ internal class RefinedPreviewSourceOwner(
     private val lock=Any()
     private class Entry(val photo:PhotoSource,val revision:String,val maxEdge:Int,val input:RefinedPreviewInput,val token:Long) {
         var readers=1
+        var prefetched=false
         var retired=false
         var lease:AutoCloseable?=null
         var disposed=false
     }
     // A new decode always gets a new token, including the same photo after eviction.
-    class Borrow internal constructor(val input:RefinedPreviewInput,val sourceToken:Long,private val release:()->Unit):AutoCloseable {
+    class Borrow internal constructor(val input:RefinedPreviewInput,val sourceToken:Long,val prefetched:Boolean,private val release:()->Unit):AutoCloseable {
         private var closed=false
         override fun close(){synchronized(this){if(!closed){closed=true;release()}}}
     }
@@ -47,18 +48,35 @@ internal class RefinedPreviewSourceOwner(
             try {entry.input.dispose()} finally {entry.lease?.close();entry.lease=null}
         }
     }
-    private fun borrow(entry:Entry)=Borrow(entry.input,entry.token){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
+    private fun borrow(entry:Entry,prefetched:Boolean=false)=Borrow(entry.input,entry.token,prefetched){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
     private fun retireLocked(){current?.let {current=null;it.retired=true;disposeIfUnused(it)}}
     private fun retire(token:Long){synchronized(lock){if(current?.token==token)retireLocked()}}
+    /** A speculative read can only populate an empty slot. It must not evict
+     * another tier, bypass the usual source lease or trigger a platform decode. */
+    suspend fun prefetchLinear(photo:PhotoSource,maxEdge:Int,revision:String)=mutex.withLock {
+        require(maxEdge in 1..NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE)
+        currentCoroutineContext().ensureActive()
+        synchronized(lock){if(closed || current!=null)return@withLock}
+        if(photo.linearFile==null || photo.previewSourceRevision()!=revision)return@withLock
+        decodeLocked(photo,maxEdge,revision,prefetch=true).close()
+    }
     suspend fun acquire(photo:PhotoSource,maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Borrow=mutex.withLock {
         require(maxEdge in 1..NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE)
         currentCoroutineContext().ensureActive()
         val revision=photo.previewSourceRevision()
         synchronized(lock){
             check(!closed){"Refined preview source owner closed"}
-            current?.takeIf{it.photo===photo && it.revision==revision && it.maxEdge==maxEdge}?.let{it.readers++;return@withLock borrow(it)}
+            current?.takeIf{it.photo===photo && it.revision==revision && it.maxEdge==maxEdge}?.let{
+                it.readers++
+                val hit=it.prefetched
+                it.prefetched=false
+                return@withLock borrow(it,hit)
+            }
             retireLocked()
         }
+        decodeLocked(photo,maxEdge,revision,prefetch=false)
+    }
+    private suspend fun decodeLocked(photo:PhotoSource,maxEdge:Int,revision:String,prefetch:Boolean):Borrow {
         var input:RefinedPreviewInput?=null
         var handedOff=false
         try {
@@ -70,6 +88,7 @@ internal class RefinedPreviewSourceOwner(
             synchronized(lock){
                 check(!closed){"Refined preview source owner closed"}
                 val entry=Entry(photo,revision,maxEdge,decoded,++serial)
+                entry.prefetched=prefetch
                 val bytes=Math.addExact(decoded.bytes,64L*1024)
                 // Optional cache admission must never force a smaller frame or
                 // erase the already-held active working-memory reservation.
@@ -77,7 +96,7 @@ internal class RefinedPreviewSourceOwner(
                 entry.lease=lease
                 if(lease==null)entry.retired=true else current=entry
                 handedOff=true
-                borrow(entry)
+                return borrow(entry)
             }
         } finally {if(!handedOff)input?.dispose()}
     }

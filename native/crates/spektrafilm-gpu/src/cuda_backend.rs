@@ -1924,6 +1924,7 @@ impl CudaBackend {
             }
         }
         let (image, input_f32) = match p.image {
+            crate::ChainImage::Preview(_) => return Ok(None),
             crate::ChainImage::F64(img) => (
                 ChainDims { width: img.width, height: img.height },
                 scalars_to_f32(&img.data),

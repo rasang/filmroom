@@ -25,6 +25,8 @@ class ZoomFrameControllerHostTest {
         val calls=mutableListOf<Int>()
         val results=mutableListOf<Bitmap>()
         var gate:CompletableDeferred<Unit>?=null
+        var prepare:suspend (PhotoSource,String)->Unit={_,_->}
+        override suspend fun prepareSource(photo:PhotoSource,revision:String)=prepare(photo,revision)
         var failEdge:Int?=null
         var cancelled=0
         var trims=0
@@ -55,6 +57,72 @@ class ZoomFrameControllerHostTest {
     }
     private fun pump(ms:Long=300){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))}
     private fun await(test:()->Boolean){repeat(500){pump(10);if(test())return;Thread.sleep(1)};error("Timed out")}
+    private fun linear()=PhotoSource(File("zoom"),"zoom","image/dng",4000,3000,0,linearFile=File("zoom.linear"))
+    @Test fun rawZoomPreparesOnceDuringPinchAndKeepsReadingWhileRenderSettles(){
+        val f=Fixture();val raw=linear();val plain=EditorState(useGpu=true,filmBorder=false)
+        val gate=CompletableDeferred<Unit>()
+        var started=0;var finished=false
+        f.provider.prepare={photo,revision->
+            assertSame(raw,photo);assertEquals(raw.previewSourceRevision(),revision)
+            started++;try{gate.await()}finally{finished=true}
+        }
+        f.provider.gate=gate
+        try {
+            f.controller.bind(raw,plain,f.base,true)
+            f.controller.viewport(1.05,true);pump(1000)
+            assertEquals(0,started)
+            repeat(8){f.controller.viewport(1.6,true);pump(30)}
+            assertEquals(1,started);assertTrue(f.provider.calls.isEmpty());assertFalse(f.controller.loading)
+            f.controller.viewport(1.6,false);pump(100)
+            assertTrue(f.provider.calls.isEmpty())
+            await{f.provider.calls.isNotEmpty()}
+            assertFalse(finished);assertEquals(listOf(2048),f.provider.calls)
+            gate.complete(Unit);await{f.controller.bitmap!=null}
+            assertTrue(finished)
+            f.controller.viewport(1.0);pump(500);f.controller.viewport(1.6);pump(1000)
+            assertEquals(1,started);assertEquals(listOf(2048),f.provider.calls)
+        }finally{gate.complete(Unit);f.close()}
+    }
+    @Test fun nonLinearAndTransformedSourcesDoNotSpeculateAndAMissStillRenders(){
+        val f=Fixture();val raw=linear();val plain=EditorState(useGpu=true,filmBorder=false)
+        var attempts=0
+        f.provider.prepare={_,_->attempts++;throw IllegalStateException("unavailable")}
+        try {
+            f.controller.bind(f.photo,plain,f.base,true)
+            f.controller.viewport(1.5,true);pump()
+            f.controller.bind(raw,f.params,f.base,true);pump()
+            assertEquals(0,attempts)
+            f.controller.bind(raw,plain,f.base,true)
+            f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            assertEquals(1,attempts);assertFalse(f.controller.failed)
+            assertEquals(listOf(2048),f.provider.calls)
+        }finally{f.close()}
+    }
+    @Test fun foregroundPressurePickerAndSourceExitStopSpeculationWithoutSchedulingGpuWork(){
+        val plain=EditorState(useGpu=true,filmBorder=false)
+        for(action in 0..6){
+            val f=Fixture();val raw=linear()
+            var reading=false
+            f.provider.prepare={_,_->
+                reading=true;try{awaitCancellation()}finally{reading=false}
+            }
+            try {
+                f.controller.bind(raw,plain,f.base,true)
+                f.controller.viewport(1.4,true);await{reading}
+                when(action){
+                    0->f.controller.bind(raw,plain,f.base,true,exporting=true)
+                    1->f.controller.foreground(false)
+                    2->f.controller.releaseForPressure()
+                    3->f.controller.bind(f.photo,plain,f.base,true)
+                    4->f.controller.setPickerCovered(true)
+                    5->f.controller.viewport(1.0)
+                    else->f.controller.close()
+                }
+                await{!reading};pump(1000)
+                assertTrue(f.provider.calls.isEmpty());assertFalse(f.controller.loading)
+            }finally{f.close()}
+        }
+    }
     @Test fun plainPhotoRefinesBeforeAnyExportAndPresentationChangesRetireFrame(){
         val f=Fixture(width=4096,height=2048)
         val plain=EditorState(useGpu=true,filmBorder=false)
@@ -142,6 +210,21 @@ class ZoomFrameControllerHostTest {
             assertTrue(f.provider.results.last().isRecycled)
             assertSame(ready,f.controller.bitmap);assertEquals(2,f.provider.calls.size)
         }finally{f.close()}
+    }
+    @Test fun timedOutTierAlsoCancelsPendingSourceRead(){
+        val f=Fixture(timeout=500)
+        val gate=CompletableDeferred<Unit>()
+        var reading=false
+        f.provider.gate=gate
+        f.provider.prepare={_,_->reading=true;try{awaitCancellation()}finally{reading=false}}
+        try{
+            f.controller.bind(linear(),EditorState(useGpu=true,filmBorder=false),f.base,true)
+            f.controller.viewport(1.5)
+            await{f.controller.loading};assertTrue(reading)
+            pump(600)
+            assertFalse(reading);assertFalse(f.controller.loading);assertTrue(f.controller.failed)
+            assertEquals(1,f.provider.cancelled)
+        }finally{gate.complete(Unit);f.close()}
     }
     @Test fun policyNeedsRealExtraSamplesAndUsesBoundedLevels(){
         // Tier requests remain subject to the real budget; 3072 is not promised on 512 MiB.

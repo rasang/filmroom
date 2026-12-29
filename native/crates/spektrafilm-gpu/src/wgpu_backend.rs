@@ -76,6 +76,7 @@ impl CensusDeviceExt for wgpu::Device {
 #[cfg(feature = "wgpu-backend")]
 trait CensusQueueExt {
     fn census_write_buffer(&self, buffer: &AuditBuffer, offset: u64, data: &[u8]);
+    fn write_preview_tile(&self, buffer: &AuditBuffer, tile: crate::PreviewInput<'_>) -> Option<()>;
 }
 #[cfg(feature = "wgpu-backend")]
 impl CensusQueueExt for wgpu::Queue {
@@ -86,6 +87,18 @@ impl CensusQueueExt for wgpu::Queue {
         self.write_buffer(buffer, offset, data);
         #[cfg(feature = "resource-audit")]
         crate::resource_audit::queue_write(data.len() as u64);
+    }
+
+    fn write_preview_tile(&self, buffer: &AuditBuffer, tile: crate::PreviewInput<'_>) -> Option<()> {
+        let bytes = tile.sample_count() as u64 * 4;
+        let mut staging = self.write_buffer_with(buffer, 0, wgpu::BufferSize::new(bytes)?)?;
+        #[cfg(feature = "resource-audit")]
+        buffer.queue_write();
+        tile.write_upload(&mut staging);
+        drop(staging);
+        #[cfg(feature = "resource-audit")]
+        crate::resource_audit::queue_write(bytes);
+        Some(())
     }
 }
 // RESOURCE_AUDIT_FORWARDERS_END
@@ -265,6 +278,8 @@ fn fir_blur_radius(sigma: f32) -> u32 {
 /// the same two-pixel rounding margin as the tile planner.
 #[derive(Clone, Copy, Debug)]
 enum ExportReadback { Log([u32;4]), Boxes(u32) }
+
+enum ChainReadback { Owned(crate::ExportRgb), PreviewWritten }
 #[derive(Clone, Copy, Debug)]
 struct FinishRegion {
     window: [u32; 4],
@@ -1533,17 +1548,42 @@ impl WgpuBackend {
         capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
         let rgb = self.run_chain_f32::<RETAIN_EMPTY_GLARE_FENCE>(
-            p, compact, partial, capture, checkpoint, None, None)?;
+            p, compact, partial, capture, checkpoint, None, None, None)?;
         Some(ImageBuf::from_data(rgb.width, rgb.height, f32_to_scalars(rgb.data)))
     }
 
     fn run_chain_f32<const RETAIN_EMPTY_GLARE_FENCE: bool>(
         &self, p: &crate::FilmChainParams<'_>,
+        compact: Option<FinishRegion>, partial: Option<ExportReadback>,
+        capture: Option<&mut crate::FilmDensityCapture>,
+        checkpoint: &mut dyn FnMut() -> bool, upload:Option<&crate::ExportInput>,
+        preview: Option<&mut preview_tiles::Tile>,
+        quick: Option<&mut crate::QuickCapture>) -> Option<crate::ExportRgb> {
+        match self.run_chain_io::<RETAIN_EMPTY_GLARE_FENCE>(
+            p, compact, partial, capture, checkpoint, upload, preview, None, quick)? {
+            ChainReadback::Owned(rgb) => Some(rgb),
+            ChainReadback::PreviewWritten => None,
+        }
+    }
+
+    fn run_chain_io<const RETAIN_EMPTY_GLARE_FENCE: bool>(
+        &self, p: &crate::FilmChainParams<'_>,
         compact: Option<FinishRegion>,
         partial: Option<ExportReadback>,
         mut capture: Option<&mut crate::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool, upload:Option<&crate::ExportInput>,
-        preview: Option<&mut preview_tiles::Tile>) -> Option<crate::ExportRgb> {
+        preview: Option<&mut preview_tiles::Tile>,
+        preview_out: Option<&mut crate::PreviewOutput<'_>>,
+        mut quick: Option<&mut crate::QuickCapture>) -> Option<ChainReadback> {
+        // This route cannot capture a density tail, compact the tile, or consume
+        // an unrelated prepared upload. All other callers require packed pixels.
+        let preview_in = match (p.image, preview_out.as_ref()) {
+            (crate::ChainImage::Preview(input), Some(dest)) if dest.matches(input)
+                && preview.is_some() && compact.is_none() && partial.is_none()
+                && capture.is_none() && upload.is_none() && quick.is_none() => Some(input),
+            (crate::ChainImage::Preview(_), _) | (_, Some(_)) => return None,
+            _ => None,
+        };
         let preview_readback = preview.is_some();
         let pool = preview.as_ref().is_some_and(|t| t.pool);
         let replay = preview.as_ref().is_some_and(|t| t.replay.is_some());
@@ -1567,6 +1607,8 @@ impl WgpuBackend {
                     img.data.capacity() as u64 * std::mem::size_of::<spektrafilm_math::precision::Scalar>() as u64),
                 crate::ChainImage::F32(values, _, _) => crate::resource_audit::observe_host("resident_source_f32_slice",
                     crate::resource_audit::HostObservationKind::BorrowedPayload, values.len() as u64 * 4),
+                crate::ChainImage::Preview(input) => crate::resource_audit::observe_host("resident_source_f32_slice",
+                    crate::resource_audit::HostObservationKind::BorrowedPayload, input.sample_count() as u64 * 4),
             }
             if let Some(request) = capture.as_deref() {
                 crate::resource_audit::observe_host("density_sample_requests",
@@ -1602,7 +1644,11 @@ impl WgpuBackend {
         assert!(p.image.width() > 0 && p.image.height() > 0, "GPU_INVALID_SHAPE");
         let pixels = u64::from(p.image.width()) * u64::from(p.image.height());
         assert!(pixels * 3 <= u64::from(u32::MAX) && pixels * 12 <= self.max_storage_buffer_binding_size() && point_dispatch_groups(pixels * if p.highlight_boost.is_some() { 3 } else { 1 }, self.device.limits().max_compute_workgroups_per_dimension).is_some(), "GPU_BINDING_LIMIT");
-        let len = p.image.f32_data().map_or_else(|| p.image.f64_image().unwrap().data.len(), |data| data.len());
+        let len = match p.image {
+            crate::ChainImage::F64(img) => img.data.len(),
+            crate::ChainImage::F32(values, _, _) => values.len(),
+            crate::ChainImage::Preview(tile) => tile.sample_count(),
+        };
         assert_eq!(len as u64, pixels * 3, "GPU_INVALID_SHAPE");
         let t_start = std::time::Instant::now();
         // Pull all references into locals so the existing body below
@@ -1621,20 +1667,16 @@ impl WgpuBackend {
                 self.width as usize * self.height as usize
             }
         }
-        let (image, input_f32) = match p.image {
-            crate::ChainImage::F64(img) => (
-                ChainDims { width: img.width, height: img.height },
-                scalars_to_f32(&img.data),
-            ),
-            crate::ChainImage::F32(data, w, h) => (
-                ChainDims { width: w, height: h },
-                std::borrow::Cow::Borrowed(data),
-            ),
+        let image = ChainDims { width: p.image.width(), height: p.image.height() };
+        let input_f32 = match p.image {
+            crate::ChainImage::F64(img) => Some(scalars_to_f32(&img.data)),
+            crate::ChainImage::F32(data, _, _) => Some(std::borrow::Cow::Borrowed(data)),
+            crate::ChainImage::Preview(_) => None,
         };
         // RESOURCE_AUDIT_BEGIN
         #[cfg(feature = "resource-audit")]
         {
-            if let Cow::Owned(values) = &input_f32 {
+            if let Some(Cow::Owned(values)) = &input_f32 {
                 crate::resource_audit::observe_host("resident_upload_f32",
                     crate::resource_audit::HostObservationKind::VecCapacity, values.capacity() as u64 * 4);
             }
@@ -1663,9 +1705,12 @@ impl WgpuBackend {
         // The cached finite result and optional GPU upload belong to the
         // exact same immutable slice, including its length. Keep validating
         // borrowed, converted or unrelated images independently.
-        let upload = upload.filter(|input| std::ptr::eq(input.as_ref(), input_f32.as_ref()));
-        assert!(upload.map_or_else(|| crate::finite_f32(&input_f32),
-            crate::ExportInput::all_finite), "GPU_INVALID_INPUT");
+        let upload = upload.filter(|input| input_f32.as_deref()
+            .is_some_and(|pixels| std::ptr::eq(input.as_ref(), pixels)));
+        if let Some(src) = input_f32.as_deref() {
+            assert!(upload.map_or_else(|| crate::finite_f32(src),
+                crate::ExportInput::all_finite), "GPU_INVALID_INPUT");
+        }
         let film_log_exposure = p.film_log_exposure;
         let film_density_curves_normalized = p.film_density_curves_normalized;
         let film_gamma = p.film_gamma;
@@ -1724,6 +1769,21 @@ impl WgpuBackend {
             Some(ExportReadback::Boxes(d)) => (image.width.div_ceil(d), image.height.div_ceil(d)),
         };
         let final_bytes = mapped_w as usize * mapped_h as usize * 12;
+        // Only the whole-frame interactive pass requests these two tails.
+        // Neither tail is ever storage-bound: copying buf_b into itself would
+        // be invalid even if source and destination ranges did not overlap.
+        let quick_bytes = if quick.is_some() {
+            if !crate::QuickCapture::supports_shape(image.width, image.height)
+                || p.stage_batched || p.start_at != crate::ChainStart::Rgb
+                || stop != crate::ChainStop::Full || p.defer_gamut_to_cpu
+                || partial.is_some() || compact.is_some() || capture.is_some()
+                || preview_readback || upload.is_some() || img_bytes != final_bytes {
+                return None;
+            }
+            let bytes = (img_bytes as u64).checked_mul(2)?;
+            if bytes.checked_add(img_bytes as u64)? > self.device.limits().max_buffer_size { return None; }
+            bytes
+        } else { 0 };
 
         // Ping-pong image buffers (each holds H*W*3 f32 values).
         let make_img_buf = |label: &str| {
@@ -1773,15 +1833,23 @@ impl WgpuBackend {
                     | wgpu::BufferUsages::MAP_WRITE,
                 mapped_at_creation: true,
             });
-            buf.slice(..)
-                .get_mapped_range_mut()
-                .copy_from_slice(bytemuck::cast_slice(&input_f32));
+            {
+                let mut mapped = buf.slice(..).get_mapped_range_mut();
+                if let Some(tile) = preview_in {
+                    tile.write_upload(&mut mapped);
+                } else {
+                    mapped.copy_from_slice(bytemuck::cast_slice(input_f32.as_deref()?));
+                }
+            }
             buf.unmap();
             buf
         } else {
             let buf = make_img_buf("img_a");
-            self.queue
-                .census_write_buffer(&buf, 0, bytemuck::cast_slice(&input_f32));
+            if let Some(tile) = preview_in {
+                self.queue.write_preview_tile(&buf, tile)?;
+            } else {
+                self.queue.census_write_buffer(&buf, 0, bytemuck::cast_slice(input_f32.as_deref()?));
+            }
             buf
         };
         // The upload is complete: release the CPU-side input copy now (f64
@@ -2216,10 +2284,12 @@ impl WgpuBackend {
         // Readback buffer (for the final image only) — only needed when we
         // can't map buf_b directly. Skipping it on the mappable path also
         // avoids allocating a second full-image buffer per frame.
-        let make_phase_readback = || (!mappable).then(|| {
+        // QUICK combines its two cache planes and the output in a single
+        // mapping. All other callers retain the direct map when available.
+        let make_phase_readback = || (!mappable || quick_bytes > 0).then(|| {
             self.device.census_create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
-                size: final_bytes as u64 + capture_bytes,
+                size: final_bytes as u64 + capture_bytes + quick_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -2672,6 +2742,10 @@ impl WgpuBackend {
             encoder.copy_buffer_to_buffer(&buf_a, 0, &buf_b, 0, img_bytes as u64);
         }
         if runs_density {
+        if quick_bytes > 0 {
+            // Preserve the exact f32 log plane before DIR changes buf_b.
+            encoder.copy_buffer_to_buffer(&buf_b, 0, readback.as_ref()?, img_bytes as u64, img_bytes as u64);
+        }
         // 3. Density curve (film, normalized): buf_b (log_raw) → buf_a (density_cmy)
         if omitted_film {
             // No sensitometry, no interpolation and no implicit log-RGB clamp.
@@ -2708,6 +2782,10 @@ impl WgpuBackend {
         // Preserve the CPU stage-4 preview semantics: corrected density,
         // BEFORE grain and before print overwrites buf_a.
         if let Some(tap) = density_capture.as_ref() { tap.encode(&mut encoder); }
+        if quick_bytes > 0 {
+            // The density tap is after DIR and strictly before grain.
+            encoder.copy_buffer_to_buffer(&buf_a, 0, readback.as_ref()?, 2 * img_bytes as u64, img_bytes as u64);
+        }
         if !finish_batch(&mut encoder, ResidentStage::Dir) { return None; }
         // Internal DIR fences precede its final vertical blur/subtract/density.
         // The independent density_capture owner must survive through readback.
@@ -3085,7 +3163,7 @@ impl WgpuBackend {
         // Final full image sync after any completed intermediate fences. Map buf_b directly on the zero-copy
         // path, or the staging buffer otherwise.
         let map_target = readback.as_ref().unwrap_or(&buf_b);
-        let slice = map_target.slice(..(img_bytes as u64 + capture_bytes));
+        let slice = map_target.slice(..(img_bytes as u64 + capture_bytes + quick_bytes));
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -3100,7 +3178,9 @@ impl WgpuBackend {
             chain_gpu_wait_ms: gpu_wait_ms as f64 })));
         let data = slice.get_mapped_range();
         let readback_start = std::time::Instant::now();
-        let mut out_f32: Vec<f32> = bytemuck::cast_slice(&data[..img_bytes]).to_vec();
+        let mapped_pixels: &[f32] = bytemuck::cast_slice(&data[..img_bytes]);
+        let owned = preview_out.is_none().then(|| mapped_pixels.to_vec());
+        let valid = preview_out.is_none_or(|dest| dest.read_mapped(mapped_pixels));
         if let (Some(request), Some(_tap)) = (capture.as_deref_mut(), density_capture.as_ref()) {
             request.result = decode_density_samples(&request.samples, &data[img_bytes..]);
             // RESOURCE_AUDIT_BEGIN
@@ -3113,6 +3193,12 @@ impl WgpuBackend {
                 }
             }
             // RESOURCE_AUDIT_END
+        }
+        if let Some(taps) = quick.take() {
+            let values: &[f32] = bytemuck::cast_slice(&data[img_bytes..]);
+            let (log, density) = values.split_at(img_bytes / 4);
+            taps.film_log = log.to_vec();
+            taps.corrected_density = density.to_vec();
         }
         drop(data);
         map_target.unmap();
@@ -3156,11 +3242,18 @@ impl WgpuBackend {
         drop(dir_state);
         drop(post_scan_state);
 
-        let (out_width, out_height) = if let Some(region) = compact {
-            if !crate::finite_f32(&out_f32) { return None; }
-            region.trim(&mut out_f32)
+        // On error the map and its pinned owners have already been released.
+        if !valid { return None; }
+        let result = if let Some(mut data) = owned {
+            let (width, height) = if let Some(region) = compact {
+                if !crate::finite_f32(&data) { return None; }
+                region.trim(&mut data)
+            } else {
+                (mapped_w, mapped_h)
+            };
+            ChainReadback::Owned(crate::ExportRgb { width, height, data })
         } else {
-            (mapped_w,mapped_h)
+            ChainReadback::PreviewWritten
         };
         THREAD_TRANSFER_MS.with(|v| {
             let mut t = v.get();
@@ -3169,7 +3262,6 @@ impl WgpuBackend {
             t[2] += readback_start.elapsed().as_secs_f64()*1000.;
             v.set(t);
         });
-        let out = crate::ExportRgb { width: out_width, height: out_height, data: out_f32 };
         // RESOURCE_AUDIT_BEGIN
         #[cfg(feature = "resource-audit")]
         {
@@ -3186,7 +3278,7 @@ impl WgpuBackend {
             completed_batches,
             "film chain timings"
         );
-        Some(out)
+        Some(result)
     }
 
     /// Get-or-compile a pipeline by shader source + binding layout. Cached by
@@ -3815,6 +3907,17 @@ impl ComputeBackend for WgpuBackend {
         self.run_film_chain_capture_controlled(params, Some(capture), checkpoint)
     }
 
+    fn try_quick_chain(&self, p: &crate::FilmChainParams<'_>,
+        checkpoint: &mut dyn FnMut() -> bool) -> Option<(ImageBuf, crate::QuickCapture)> {
+        if !self.is_healthy() || p.image.f32_data().is_none() || cfg!(feature = "resource-audit") {
+            return None;
+        }
+        let mut taps = crate::QuickCapture::default();
+        let rgb = self.run_chain_f32::<false>(p, None, None, None, checkpoint, None, None, Some(&mut taps))?;
+        if !checkpoint() || !crate::finite_f32(&rgb.data) { return None; }
+        Some((ImageBuf::from_data(rgb.width, rgb.height, f32_to_scalars(rgb.data)), taps))
+    }
+
     fn supports_front_boxes(&self) -> bool { true }
     fn try_front_boxes(&self, p:&crate::FilmChainParams<'_>, d:u32,
                        checkpoint:&mut dyn FnMut()->bool) -> Option<ImageBuf> {
@@ -3828,6 +3931,18 @@ impl ComputeBackend for WgpuBackend {
         preview_tiles::replaying(&self.device)
     }
 
+    fn try_preview_into(&self, p: &crate::FilmChainParams<'_>, out: &mut crate::PreviewOutput<'_>,
+        checkpoint: &mut dyn FnMut() -> bool) -> Option<()> {
+        if !self.is_healthy() || p.defer_gamut_to_cpu || p.start_at != crate::ChainStart::Rgb
+            || p.stop_after != crate::ChainStop::Full { return None; }
+        let mut tile = preview_tiles::Tile::begin(&self.device, p)?;
+        let ChainReadback::PreviewWritten = self.run_chain_io::<false>(
+            p, None, None, None, checkpoint, None, Some(&mut tile), Some(out), None)? else { return None; };
+        if !checkpoint() { return None; }
+        tile.complete();
+        Some(())
+    }
+
     fn try_preview_rgb(
         &self, p: &crate::FilmChainParams<'_>, checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<crate::ExportRgb> {
@@ -3836,7 +3951,7 @@ impl ComputeBackend for WgpuBackend {
             return None;
         }
         let mut tile = preview_tiles::Tile::begin(&self.device, p)?;
-        let result = self.run_chain_f32::<false>(p, None, None, None, checkpoint, None, Some(&mut tile))?;
+        let result = self.run_chain_f32::<false>(p, None, None, None, checkpoint, None, Some(&mut tile), None)?;
         tile.complete();
         Some(result)
     }
@@ -3860,7 +3975,7 @@ impl ComputeBackend for WgpuBackend {
         };
         let compact = FinishRegion::plan(params, core);
         let mut rgb = self.run_chain_f32::<false>(
-            params, compact, partial, capture, checkpoint, Some(input), None)?;
+            params, compact, partial, capture, checkpoint, Some(input), None, None)?;
         // A compact pass already checked the whole mapped window before
         // trimming. The other paths still need their output check here.
         if compact.is_none() && !crate::finite_f32(&rgb.data) { return None; }
@@ -7951,6 +8066,71 @@ mod resident_dispatch_tests {
         }
         let base = batches[0];
         assert_eq!(batches, [base, base+2, base+3, base+5]);
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
+    #[ignore = "requires serialized Vulkan execution window"]
+    fn real_gpu_preview_strided_readback_matches_packed_capture_and_replay() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (fw, fh) = (37, 21);
+        let input: Vec<f32> = (0..fw*fh*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let source = crate::PreviewSource::new(&input, fw, fh).unwrap();
+        let mut destination = vec![-77.; input.len()];
+        let (x, y, w, h) = (4, 2, 29, 17);
+        let rect = [x, y, w, h];
+        let core = [x+1, y+2, w-3, h-4];
+        let mut packed = Vec::new();
+        for row in y..y+h {
+            let i = ((row*fw+x)*3) as usize;
+            packed.extend_from_slice(&input[i..i+w as usize*3]);
+        }
+        let mut params = glare_fence_fixture(&packed, w, h);
+        params.multiscale_origin = Some([x, y]);
+        params.defer_gamut_to_cpu = false;
+        let grain = params.grain.as_mut().unwrap();
+        grain.pixel_offset = y*fw+x;
+        grain.full_width = fw;
+        let size = u64::from(w*h)*12;
+        let mut negative = None;
+        for i in 0..3 {
+            params.print_normalization_factor = 0.04 + i as f64 * 0.01;
+            let packed_rgb = gpu.try_preview_rgb(&params, &mut || true).unwrap();
+            let scope = gpu.preview_tile_scope(1, size, negative.take());
+            assert_eq!(scope.replaying(), i != 0);
+            destination.fill(-77.);
+            let mut tile = source.tile(rect, core, &mut destination).unwrap();
+            let mut direct = glare_fence_fixture(&packed, w, h);
+            direct.image = crate::ChainImage::Preview(tile.input());
+            direct.multiscale_origin = params.multiscale_origin;
+            direct.defer_gamut_to_cpu = false;
+            direct.grain.as_mut().unwrap().pixel_offset = y*fw+x;
+            direct.grain.as_mut().unwrap().full_width = fw;
+            direct.print_normalization_factor = params.print_normalization_factor;
+            let submitted = gpu.thread_submits();
+            let result = gpu.try_preview_into(&direct, &mut tile, &mut || {
+                i != 2 || gpu.thread_resident_progress().is_none_or(|p| p.stage != ResidentStage::Output)
+            });
+            assert!(gpu.thread_submits() > submitted);
+            negative = scope.finish();
+            if i == 2 {
+                assert!(result.is_none() && negative.is_none());
+                break;
+            }
+            assert!(result.is_some() && negative.is_some());
+            for row in 0..fh {
+                for col in 0..fw {
+                    let inside = (core[0]..core[0]+core[2]).contains(&col)
+                        && (core[1]..core[1]+core[3]).contains(&row);
+                    for c in 0..3 {
+                        let expected = if inside {
+                            packed_rgb.data[(((row-y)*w+col-x)*3+c) as usize]
+                        } else { -77. };
+                        assert_eq!(destination[((row*fw+col)*3+c) as usize].to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(not(feature = "resource-audit"))]

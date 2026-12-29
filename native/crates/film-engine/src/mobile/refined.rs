@@ -20,6 +20,11 @@ pub struct PlanMetrics {
     pub cache_mode:&'static str, pub cache_reserve_bytes:u64, pub key_us:u64,
     pub prepass_field_bytes:u64, pub prepass_width:u32, pub prepass_height:u32,
     pub negative_bytes:u64, pub linear_bytes:u64, pub optics_bytes:u64, pub prepass_us:u64,
+    // Main tiles exclude the prepass. Setup includes the input upload.
+    // The old per-stage counters cover the entire frame, including prepass.
+    pub plan_us:u64, pub allocate_us:u64, pub tiles_us:u64, pub tile_setup_us:u64,
+    pub tile_upload_us:u64, pub tile_wait_us:u64, pub tile_readback_us:u64,
+    pub finish_us:u64, pub publish_us:u64,
     pub front_us:u64, pub halation_us:u64, pub film_density_us:u64, pub dir_us:u64,
     pub grain_us:u64, pub print_us:u64, pub scan_us:u64, pub output_us:u64, pub readback_us:u64,
 }
@@ -59,39 +64,30 @@ pub fn preflight(width:i32,height:i32,params:&MobileParams,external:u64)->Result
         Ok(())
     }
 }
-/// The diffusion prepass needs owned tiles. The main pass only borrows one
-/// expanded rectangle at a time, within the existing tile reservation.
+/// Fill a fresh display surface directly from the unmodified linear one.
+/// Caller has already reserved the entire output. Each sRGB sample is read
+/// once for exposure and written once, with no zero-fill or intermediate copy.
 #[cfg(any(feature="adreno-gpu", test))]
-fn tile_input<'a>(input: &'a [f32], width: u32, rect: [u32; 4], scratch: &'a mut Vec<f32>) -> Result<&'a [f32]> {
-    let [left, top, w, h] = rect;
-    let stride = width as usize * 3;
-    let start = top as usize * stride;
-    let rows = &input[start..start + h as usize * stride];
-    if left == 0 && w == width { return Ok(rows); }
-    let row_len = w as usize * 3;
-    let len = row_len * h as usize;
-    if scratch.capacity() < len {
-        // Drop the old allocation before growing, as on the bounded export path.
-        *scratch = Vec::new();
-        scratch.try_reserve_exact(len).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
+fn finish_linear(src:&[f32], dst:&mut Vec<f32>, stride:usize, space:&str,
+    exposure:f64, mut check:impl FnMut()->Result<()>) -> Result<()> {
+    debug_assert!(dst.is_empty() && dst.capacity()>=src.len() && stride%3==0);
+    for row in src.chunks(stride) {
+        check()?;
+        let start=dst.len();
+        if space=="sRGB" {
+            if exposure==1.0 {
+                // Cache entries and tile cores have already been checked.
+                dst.extend_from_slice(row);
+            } else {
+                dst.extend(row.iter().map(|&v|(v as f64*exposure) as f32));
+                if !spektrafilm_gpu::finite_f32(&dst[start..]) {return Err(error("NONFINITE_OUTPUT"));}
+            }
+        } else {
+            dst.extend_from_slice(row);
+            finish_in_place(&mut dst[start..],space,exposure)?;
+        }
     }
-    scratch.clear();
-    let offset = left as usize * 3;
-    for row in rows.chunks_exact(stride) {
-        scratch.extend_from_slice(&row[offset..offset + row_len]);
-    }
-    Ok(scratch)
-}
-
-/// Source was checked for finiteness across the entire expanded tile.
-#[cfg(any(feature="adreno-gpu", test))]
-fn finish_row(src: &[f32], dst: &mut [f32], space: &str, exposure: f64) -> Result<()> {
-    if space=="sRGB" && exposure!=1.0 {
-        for (out, &v) in dst.iter_mut().zip(src) { *out = (v as f64 * exposure) as f32; }
-        return if spektrafilm_gpu::finite_f32(dst){Ok(())}else{Err(error("NONFINITE_OUTPUT"))};
-    }
-    dst.copy_from_slice(src);
-    finish_in_place(dst,space,exposure)
+    Ok(())
 }
 
 #[cfg(any(feature="adreno-gpu", test))]
@@ -135,9 +131,9 @@ pub(crate) fn zoom_frame_fits(engine:&Engine,generation:u64,width:i32,height:i32
 pub fn render(_engine:&Engine,_generation:u64,_input:&[f32],_width:u32,_height:u32,_params:&MobileParams,_external:u64)->Result<RenderOutput> {Err(error("GPU_UNAVAILABLE"))}
 #[cfg(feature="adreno-gpu")]
 pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,params:&MobileParams,external:u64)->Result<RenderOutput> {
-    use spektrafilm_core::pipeline::{DiffusionScatteredFields,TileContext};
+    use spektrafilm_core::pipeline::DiffusionScatteredFields;
     preflight(width as i32,height as i32,params,external)?;
-    if input.len()!=required_bytes_for_params(width as i32,height as i32,params)?/4 || !spektrafilm_gpu::finite_f32(input) {return Err(error("INVALID_PIXELS"));}
+    let source=spektrafilm_gpu::PreviewSource::new(input,width,height).ok_or_else(||error("INVALID_PIXELS"))?;
     check_cancellation(engine,generation)?;
     let _interactive=crate::export_execution::interactive_work();
     // The separately charged quick-frame cache is not borrowed or republished.
@@ -155,12 +151,14 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         calibration_hits:after.calibration_hits.saturating_sub(before.calibration_hits),
         calibration_misses:after.calibration_misses.saturating_sub(before.calibration_misses),
         calibration_build_nanoseconds:after.calibration_build_nanoseconds.saturating_sub(before.calibration_build_nanoseconds),cache:after};
+    let planning=Instant::now();
     let gpu=full_chain_gpu().filter(|g|g.is_healthy()).ok_or_else(||error("GPU_UNAVAILABLE"))?;
     let halo=pipe.gpu_preview_halo_pixels(pitch);
     let stages=plan::Stages::new(&pipe,width,height,halo,params,gpu.max_storage_buffer_binding_size(),external)?;
     let layout=stages.main;
     let plan=layout.tile;
     let prepass=stages.prepass.tile;
+    let plan_us=planning.elapsed().as_micros() as u64;
     let key_start=Instant::now();
     // A change in print light can change enlarger diffusion. Retain only
     // pre-brightness RGB for that route.
@@ -178,18 +176,25 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     let transfer=gpu.thread_transfer_ms();
     let exposure=2f64.powf(params.brightness_ev);
     let mut prepass_us=0;
+    let (mut allocate_us,mut finish_us,mut tiles_us)=(0,0,0);
+    let mut tile_transfer=[0u64;3];
+    let mut tile_wait_us=0;
     check_cancellation(engine,generation)?;
     let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         let mut surfaces=std::mem::take(&mut ticket.prior);
-        let mut pixels=Vec::new();
-        pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
-        pixels.resize(input.len(),0.);
+        let allocate=Instant::now();
+        let mut pixels=ticket.workspace.take().unwrap_or_default();
+        let stride=width as usize*3;
+        if pixels.is_empty() {
+            pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
+            if surfaces.linear.is_none() {pixels.resize(input.len(),0.);}
+        }
+        allocate_us=allocate.elapsed().as_micros() as u64;
         if let Some(linear)=&surfaces.linear {
-            let stride=width as usize*3;
-            for (src,dst) in linear.chunks_exact(stride).zip(pixels.chunks_exact_mut(stride)) {
-                check_cancellation(engine,generation)?;
-                finish_row(src,dst,&params.output_color_space,exposure)?;
-            }
+            let finish=Instant::now();
+            finish_linear(linear,&mut pixels,stride,&params.output_color_space,exposure,
+                ||check_cancellation(engine,generation))?;
+            finish_us=finish.elapsed().as_micros() as u64;
             return Ok((pixels,surfaces));
         }
         let previous=surfaces.negative.take();
@@ -220,52 +225,53 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         }
         // No cache scope in the diffusion prepass. A replay must be confirmed
         // before the first tile so missing camera data cannot reach cold RGB.
+        let tile_start=Instant::now();
+        let before_transfer=gpu.thread_transfer_ms();
+        let before_wait=gpu.thread_batch_ms()[0];
         let scope=gpu.preview_tile_scope(layout.count,ticket.negative_bytes,previous);
         if scope.replaying()!=replay {return Err(error("GPU_EXECUTION_FAILED"));}
-        let mut scratch=Vec::new();
         for y in (0..height).step_by(plan.rows as usize) {for x in (0..width).step_by(plan.width as usize) {
             check_cancellation(engine,generation)?;
             let endx=(x+plan.width).min(width);let endy=(y+plan.rows).min(height);
             let left=x.saturating_sub(halo);let top=y.saturating_sub(halo);
             let w=endx.saturating_add(halo).min(width)-left;let h=endy.saturating_add(halo).min(height)-top;
             if w>plan.expanded_width||h>plan.expanded_rows{return Err(error("MEMORY_BUDGET_TOO_SMALL"));}
-            let data=tile_input(input,width,[left,top,w,h],&mut scratch)?;
-            check_cancellation(engine,generation)?;
-            let out=pipe.process_gpu_preview_rgb(data,w,h,TileContext{full_width:width,full_height:height,x:left,y:top},gpu,Some(&fields),
+            // Upload directly from the checked frame. Read only the valid core
+            // into our private output, with full expanded-tile validation.
+            let mut tile=source.tile([left,top,w,h],[x,y,endx-x,endy-y],&mut pixels)
+                .ok_or_else(||error("INVALID_DIMENSIONS"))?;
+            pipe.process_gpu_preview_into(&mut tile,gpu,Some(&fields),
                 ||check_cancellation(engine,generation).is_ok()).ok_or_else(||error("GPU_EXECUTION_FAILED"))?;
             check_cancellation(engine,generation)?;
-            let count=(endx-x) as usize*3;
-            for yy in y..endy {
-                let src=(((yy-top)*w+x-left)*3)as usize;let dst=((yy*width+x)*3)as usize;
-                let src=&out.data[src..src+count];
-                let dst=&mut pixels[dst..dst+count];
-                if ticket.linear_bytes!=0 {dst.copy_from_slice(src);}
-                else {finish_row(src,dst,&params.output_color_space,exposure)?;}
-            }
         }}
         check_cancellation(engine,generation)?;
         // Never overlap the second full-frame surface with the tile pool.
         surfaces.negative=scope.finish();
-        drop(scratch);
+        tiles_us=tile_start.elapsed().as_micros() as u64;
+        let after_transfer=gpu.thread_transfer_ms();
+        tile_transfer=std::array::from_fn(|i|((after_transfer[i]-before_transfer[i])*1000.).round() as u64);
+        tile_wait_us=((gpu.thread_batch_ms()[0]-before_wait)*1000.).round() as u64;
+        let finish=Instant::now();
         if !replay {
             surfaces.optics=ticket.optics_key.and_then(|key|optics::Optics::capture(key,fields))
                 .filter(|o|o.bytes()<=ticket.optics_bytes);
         } else {drop(fields);}
-        if ticket.linear_bytes!=0 {
-            let mut linear=Vec::new();
-            if linear.try_reserve_exact(pixels.len()).is_ok() && linear.capacity()==pixels.len() {
-                linear.extend_from_slice(&pixels);
-                surfaces.linear=Some(linear);
-            }
-            // The tile outputs were already checked for finiteness. No
-            // additional traversal is needed at the normal sRGB exposure.
-            if exposure!=1.0 || params.output_color_space!="sRGB" {
-                for row in pixels.chunks_exact_mut(width as usize*3) {
-                    check_cancellation(engine,generation)?;
-                    finish_in_place(row,&params.output_color_space,exposure)?;
-                }
+        // Only allocate the second full frame after retiring all tile scratch.
+        // Retain the tiled output as-is. A failed optional reserve must not
+        // fail the render or allow a partially filled cache entry.
+        let mut display=Vec::new();
+        if ticket.linear_bytes!=0 && pixels.capacity()==pixels.len()
+            && display.try_reserve_exact(pixels.len()).is_ok() {
+            finish_linear(&pixels,&mut display,stride,&params.output_color_space,exposure,
+                ||check_cancellation(engine,generation))?;
+            surfaces.linear=Some(std::mem::replace(&mut pixels,display));
+        } else if exposure!=1.0 || params.output_color_space!="sRGB" {
+            for row in pixels.chunks_exact_mut(stride) {
+                check_cancellation(engine,generation)?;
+                finish_in_place(row,&params.output_color_space,exposure)?;
             }
         }
+        finish_us=finish.elapsed().as_micros() as u64;
         Ok((pixels,surfaces))
     }));
     // Quarantine and cancellation take precedence over any rendering error or
@@ -274,7 +280,9 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     let (pixels, candidate)=attempt.map_err(|_|error("GPU_EXECUTION_FAILED"))??;
     let batches=gpu.thread_submits().saturating_sub(submits);
     if (batches==0) != (mode=="brightness") {return Err(error("GPU_EXECUTION_FAILED"));}
+    let publishing=Instant::now();
     let retained_bytes = ticket.publish(engine,generation,params,candidate);
+    let publish_us=publishing.elapsed().as_micros() as u64;
     check_cancellation(engine,generation)?;
     let after = gpu.thread_preview_ms();
     let us = |i: usize| ((after[i] - timings[i])*1000.).round() as u64;
@@ -286,6 +294,8 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         global_field_reserve_bytes:stages.main_fields,core_width:plan.width,core_height:plan.rows,halo,
         expanded_width:plan.expanded_width,expanded_height:plan.expanded_rows,
         cache_mode:mode,cache_reserve_bytes:ticket.reserve,key_us,
+        plan_us,allocate_us,tiles_us,tile_setup_us:tile_transfer[0],tile_upload_us:tile_transfer[1],
+        tile_readback_us:tile_transfer[2],tile_wait_us,finish_us,publish_us,
         front_us:us(0),halation_us:us(1),film_density_us:us(2),dir_us:us(3),grain_us:us(4),
         print_us:us(5),scan_us:us(6),output_us:us(7),
         readback_us:((gpu.thread_transfer_ms()[2]-transfer[2])*1000.).round() as u64,
@@ -303,36 +313,30 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
 }
 #[cfg(test)] mod tests {
     use super::*;
-    #[test] fn preview_tiles_borrow_full_rows_and_reuse_narrow_scratch() {
-        let src:Vec<_>=(0..7*5*3).map(|i|i as f32-42.).collect();
-        let mut buf=Vec::new();
-        let full=tile_input(&src,7,[0,1,7,3],&mut buf).unwrap();
-        assert_eq!(full.as_ptr(),src[21..].as_ptr());
-        assert_eq!(full,&src[21..84]);
-        assert_eq!(buf.capacity(),0);
-        let mut first=None;
-        for [x,y,w,h] in [[1,0,5,4],[3,3,4,2],[0,4,1,1],[0,0,6,5]] {
-            let actual=tile_input(&src,7,[x,y,w,h],&mut buf).unwrap();
-            if w*h<=20 { assert_eq!(actual.as_ptr(),*first.get_or_insert(actual.as_ptr())); }
-            let mut expected=Vec::new();
-            for yy in y..y+h { let i=((yy*7+x)*3)as usize;expected.extend_from_slice(&src[i..i+w as usize*3]); }
-            assert_eq!(actual,expected);
-        }
-    }
     #[test] fn preview_row_preserves_f64_order_negative_values_and_highlights() {
         let input=[-0.0f32,-0.45,3.2,0.0001,0.4,1.2,1.0,0.125,0.7];
-        let mut out=[0.;9];
+        let mut out=Vec::with_capacity(9);
         for space in ["sRGB","Display P3","Adobe RGB (1998)"] {
             for ev in [-2.,0.,0.75] {
                 let scale=2f64.powf(ev);
-                finish_row(&input,&mut out,space,scale).unwrap();
+                out.clear();
+                finish_linear(&input,&mut out,3,space,scale,||Ok(())).unwrap();
                 for (v,actual) in input.chunks_exact(3).zip(out.chunks_exact(3)) {
                     let rgb=spektrafilm_core::output_color::to_linear_srgb([v[0] as f64,v[1] as f64,v[2] as f64],space);
                     for c in 0..3 {assert_eq!(actual[c].to_bits(),((rgb[c]*scale)as f32).to_bits());}
                 }
             }
         }
-        assert_eq!(finish_row(&[f32::MAX;3],&mut out[..3],"sRGB",2.).unwrap_err().code,"NONFINITE_OUTPUT");
+        out.clear();
+        assert_eq!(finish_linear(&[f32::MAX;3],&mut out,3,"sRGB",2.,||Ok(())).unwrap_err().code,"NONFINITE_OUTPUT");
+        out.clear();
+        let mut rows=0;
+        let err=finish_linear(&input,&mut out,3,"sRGB",1.,||{
+            rows+=1;
+            if rows==2 {Err(error("CANCELLED"))} else {Ok(())}
+        }).unwrap_err();
+        assert_eq!(err.code,"CANCELLED");
+        assert_eq!(out,&input[..3]);
     }
     #[test] fn explicit_zoom_keeps_legacy_cap_and_validates_mode() {
         let mut p=MobileParams::default();

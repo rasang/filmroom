@@ -12,6 +12,8 @@ import kotlin.math.abs
  * Implementations own cancellation during dispatcher handoffs and must never return
  * a bitmap still being written by native code. They must keep source leases until JNI drains. */
 interface ZoomFrameProvider : AutoCloseable {
+    /** Optional cancellable input preparation only. Never render or publish here. */
+    suspend fun prepareSource(photo:PhotoSource,revision:String) {}
     suspend fun render(photo:PhotoSource, parameters:EditorState, baseBitmap:Bitmap, edge:Int):Bitmap
     fun cancel()
     /** Drop decoded input and native stage leases after any pending read drains. */
@@ -87,6 +89,7 @@ class ZoomFrameController(
     private var closed=false
     private var generation=0L
     private var job:Job?=null
+    private var preparation:Job?=null
     private var expiry:Job?=null
     private var cachesInUse=false
     private var started=false
@@ -156,6 +159,7 @@ class ZoomFrameController(
     fun setPickerCovered(value:Boolean) {
         if(closed || coveredByPicker==value)return
         coveredByPicker=value
+        if(value)preparation?.cancel()
         if(value && job?.isActive==true)invalidate(clear=false,resetFailure=false)
         demand()
     }
@@ -176,6 +180,7 @@ class ZoomFrameController(
         if(previousDesired!=desired)changed()
         if(pressureBlocked)return
         if(target==null) {
+            preparation?.cancel()
             if(front && allowed && zoom.isFinite() && zoom<ZoomFramePolicy.MIN_ZOOM && input?.isRecycled==false) {
                 // Hide immediately, but allow a quick zoom-out / zoom-in to use
                 // the same charged, evictable frame. Rebinds don't extend its life.
@@ -197,6 +202,21 @@ class ZoomFrameController(
         cancelExpiry()
         if((attemptEdge ?: 0)>target)invalidate(clear=false,resetFailure=false)
         if(coveredByPicker)return
+        // Use the pinch and settle window for the first linear input only.
+        // Platform bitmap decodes are not interruptible. Borders may request
+        // a different grid. Do not displace a warmed higher tier or retry on pan.
+        if(!cachesInUse && preparation?.isCompleted!=false && inFlight==0 &&
+            source!!.photo.linearFile!=null && !source.parameters.preImagingBorder &&
+            maxOf(input!!.width,input.height)<ZoomFramePolicy.FIRST_EDGE) {
+            cachesInUse=true
+            preparation=scope.launch {
+                try {provider.prepareSource(source.photo,source.revision)}
+                catch(cancelled:CancellationException){throw cancelled}
+                catch(_:Exception){} // Optional miss. The settled render owns error handling.
+                catch(_:LinkageError){}
+                catch(_:OutOfMemoryError){}
+            }
+        }
         if(moving){if(attemptEdge!=null && !started)invalidate(clear=false,resetFailure=false);return}
         if(job?.isActive==true)return
         val edge=ZoomFramePolicy.next(target,readyTier,maxOf(input!!.width,input.height)) ?: return
@@ -227,6 +247,7 @@ class ZoomFrameController(
                     delay(refinementTimeoutMillis)
                     if(token==generation && started) {
                         failedEdge=edge;started=false
+                        preparation?.cancel()
                         provider.cancel()
                         renderingJob.cancel(CancellationException("Zoom refinement time budget exceeded"))
                         changed()
@@ -274,7 +295,7 @@ class ZoomFrameController(
         // Keep the old job reference: the next request must join its native drain.
         started=false;attemptEdge=null
         if(resetFailure)failedEdge=null
-        if(clear)clearReady()
+        if(clear){preparation?.cancel();clearReady()}
         changed()
     }
     private fun cancelExpiry(){expiry?.cancel();expiry=null}
@@ -292,8 +313,9 @@ class ZoomFrameController(
         if(closed)return
         closed=true;invalidate(clear=true)
         val retiring=job;job=null
+        val reading=preparation;preparation=null
         // Lifecycle scope may already be cancelled. Wait for synchronous JNI to
         // drain off main before closing the independent provider.
-        CoroutineScope(Dispatchers.Default).launch {try{retiring?.join()}finally{provider.close()}}
+        CoroutineScope(Dispatchers.Default).launch {try{retiring?.join();reading?.join()}finally{provider.close()}}
     }
 }

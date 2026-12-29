@@ -14,7 +14,8 @@ class PreviewFilmLogDiagnosticsTest {
         val plan=JSONObject().put("cacheMode","brightness").put("cacheReserveBytes",21233664)
             .put("sourceRevision","private").put("coreWidth",1152).put("coreHeight",768).put("expandedHeight",862)
             .put("halo",94).put("estimatedPeakBytes",505245848)
-        val times=listOf("frontUs","halationUs","filmDensityUs","dirUs","grainUs","printUs","scanUs","outputUs","readbackUs","keyUs")
+        val times=listOf("frontUs","halationUs","filmDensityUs","dirUs","grainUs","printUs","scanUs","outputUs","readbackUs","keyUs",
+            "planUs","allocateUs","tilesUs","tileSetupUs","tileUploadUs","tileWaitUs","tileReadbackUs","finishUs","publishUs")
         times.forEachIndexed { index,key -> plan.put(key,index*7) }
         val gpu=JSONObject().put("backend","wgpu").put("requested",true).put("active",false).put("gpuBatches",0)
         gpu.put("acceleratedStage","refined-linear-cache").put("reason","refined_linear_cache")
@@ -41,6 +42,21 @@ class PreviewFilmLogDiagnosticsTest {
         assertNull(RefinedPreviewDiagnostics.fromNative(plan))
         assertNull(RefinedPreviewDiagnostics.parse(mapOf("previewRefinedCacheMode" to "source",
             "previewRefinedKeyUs" to "-1","previewRefinedCacheReserveBytes" to "109051905")))
+    }
+
+    @Test fun sourceAcquisitionReportsOnlyBoundedValuesAndDoesNotInventHits() {
+        for (hit in listOf(false,true)) {
+            val info=SafeInfo(previewRefined=RefinedPreviewDiagnostics.source(516L,hit))
+            val parsed=SafeInfo.parse(info.fields())
+            assertEquals(info,parsed)
+            assertEquals(516L,parsed.typedFields()["previewSourceAcquireMs"])
+            assertEquals(hit,parsed.typedFields()["previewSourcePrefetched"])
+        }
+        assertNull(RefinedPreviewDiagnostics.parse(mapOf("previewSourceAcquireMs" to "-1",
+            "previewSourcePrefetched" to "1","previewRefinedTileUploadUs" to "604800000001")))
+        assertNull(RefinedPreviewDiagnostics.fromNative(JSONObject().put("tileSetupUs",1.5)
+            .put("tileUploadUs","7").put("tilesUs",-1).put("publishUs",Long.MAX_VALUE)))
+        assertFalse(SafeInfo.parse(emptyMap()).typedFields().containsKey("previewSourcePrefetched"))
     }
 
     @Test fun stagedZoomReportsActualRetentionSeparatelyFromItsLargerReservation() {

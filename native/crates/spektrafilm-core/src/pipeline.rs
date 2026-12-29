@@ -1811,7 +1811,7 @@ impl Pipeline {
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
         mut checkpoint: impl FnMut() -> bool,
     ) -> Option<ImageBuf> {
-        self.with_preview_tile(data, width, height, tile, backend, fields, false, &mut checkpoint,
+        self.with_preview_tile(spektrafilm_gpu::ChainImage::F32(data, width, height), tile, backend, fields, false, &mut checkpoint,
             |pipe, params, check| {
                 let out = backend.try_run_film_chain_controlled(params, check)?;
                 if !check() { return None; }
@@ -1831,7 +1831,7 @@ impl Pipeline {
         mut checkpoint: impl FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
         if !backend.resident_chain_applies_post_scan() { return None; }
-        self.with_preview_tile(data, width, height, tile, backend, fields, backend.replaying_preview_negative(), &mut checkpoint,
+        self.with_preview_tile(spektrafilm_gpu::ChainImage::F32(data, width, height), tile, backend, fields, backend.replaying_preview_negative(), &mut checkpoint,
             |_, params, check| {
                 let out = backend.try_preview_rgb(params, check)?;
                 if !check() || out.width != width || out.height != height
@@ -1841,9 +1841,26 @@ impl Pipeline {
             })
     }
 
+    /// Same optical pipeline with a checked source and a private destination.
+    /// The tile origin and the full-frame pitch come from the borrowed frame.
+    pub fn process_gpu_preview_into(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<()> {
+        if !backend.resident_chain_applies_post_scan() { return None; }
+        let input = out.input();
+        let [full_width, full_height] = input.size();
+        let [x, y, _, _] = input.rect();
+        let tile = TileContext { full_width, full_height, x, y };
+        self.with_preview_tile(spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
+            backend.replaying_preview_negative(), &mut checkpoint,
+            |_, params, check| backend.try_preview_into(params, out, check))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn with_preview_tile<R>(
-        &self, data: &[f32], width: u32, height: u32, tile: TileContext,
+        &self, image: spektrafilm_gpu::ChainImage<'_>, tile: TileContext,
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
         replaying_negative: bool, checkpoint: &mut dyn FnMut() -> bool,
         run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
@@ -1855,7 +1872,14 @@ impl Pipeline {
         // The print/enlarger side and the exact RGB input are still checked.
         let start = if replaying_negative { spektrafilm_gpu::ChainStart::CorrectedDensity }
             else { spektrafilm_gpu::ChainStart::Rgb };
-        self.validate_gpu_tile_range(data, width, height, tile, fields, spektrafilm_gpu::ChainStop::Full, start)?;
+        let stop = spektrafilm_gpu::ChainStop::Full;
+        match image {
+            spektrafilm_gpu::ChainImage::F32(data, w, h) =>
+                self.validate_gpu_tile_range(data, w, h, tile, fields, stop, start)?,
+            spektrafilm_gpu::ChainImage::Preview(input) =>
+                self.validate_gpu_tile_shape(input.sample_count(), image.width(), image.height(), tile, fields, stop, start)?,
+            spektrafilm_gpu::ChainImage::F64(_) => return None,
+        }
         let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
         let owned;
         let pipe = if self.params.camera.pixel_size_um_override == Some(pitch) { self } else {
@@ -1869,7 +1893,7 @@ impl Pipeline {
             &pipe.film, &pipe.print, &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
         if !checkpoint() { return None; }
         pipe.with_resident_params(
-            spektrafilm_gpu::ChainImage::F32(data, width, height), &color_ref,
+            image, &color_ref,
             false, Some(BandContext { full_width: tile.full_width,
                 pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None }),
             spektrafilm_gpu::ChainStop::Full, spektrafilm_gpu::ChainStart::Rgb, fields,
@@ -1978,6 +2002,33 @@ impl Pipeline {
         let out = if finish && !backend.resident_chain_applies_post_scan() { self.apply_post_scan(out) } else { out };
         if !checkpoint() { return None; }
         Some(out)
+    }
+
+    /// A 512px interactive miss can compute both cache stages and its first
+    /// visible result in one submission. Use the original f32 samples only
+    /// when exposure is already resolved. This is the whole-frame camera
+    /// path including its own highlight and diffusion reductions.
+    pub fn process_quick_with_taps(
+        &self, input: &[f32], width: u32, height: u32, backend: &dyn ComputeBackend,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<(ImageBuf, spektrafilm_gpu::QuickCapture)> {
+        backend.reset_thread_resident_progress();
+        if !checkpoint() || !spektrafilm_gpu::QuickCapture::supports_shape(width, height)
+            || !self.valid_preview_film_log_shape(width, height, input.len())
+            || (self.params.camera.auto_exposure && self.params.camera.preview_metered_ev.is_none())
+            || !backend.resident_chain_applies_post_scan() || !spektrafilm_gpu::finite_f32(input) {
+            return None;
+        }
+        let color_ref = crate::color_reference::ColorReference::compute(
+            &self.film, &self.print, &self.params, &self.print_illuminant, self.print_exposure_factor);
+        let (out, taps) = self.with_resident_params(
+            spektrafilm_gpu::ChainImage::F32(input, width, height), &color_ref, false, None,
+            spektrafilm_gpu::ChainStop::Full, spektrafilm_gpu::ChainStart::Rgb,
+            None, &mut checkpoint, |params, check| backend.try_quick_chain(params, check))?;
+        if !checkpoint() || out.width != width || out.height != height
+            || out.data.len() != input.len() || taps.film_log.len() != input.len()
+            || taps.corrected_density.len() != input.len() { return None; }
+        Some((out, taps))
     }
 
     /// Whole-frame preview prefix, retaining the ordinary preview GPU contract
@@ -3722,6 +3773,7 @@ mod resident_contract_tests {
                 spektrafilm_gpu::FrontPass::Mallett2019{matrix}=>*matrix,
             });
             Some(match p.image {
+                ChainImage::Preview(_) => return None,
                 ChainImage::F64(i)=>i.clone(),
                 ChainImage::F32(data,w,h)=>ImageBuf::from_data(w,h,data.iter().map(|v|from_f64(*v as f64)).collect()),
             })

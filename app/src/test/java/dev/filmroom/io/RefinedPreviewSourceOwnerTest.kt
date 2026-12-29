@@ -17,6 +17,7 @@ import java.io.File
 @Config(sdk=[29],application=Application::class)
 class RefinedPreviewSourceOwnerTest {
     private fun photo()=PhotoSource(File("unused-${java.util.UUID.randomUUID()}"),"source","image/jpeg",6000,4000,0)
+    private fun linear(file:File=File("unused-linear"))=PhotoSource(file,"linear","image/dng",32,24,0,linearFile=file)
     private class Harness {
         var loads=0;var reserved=0L;var reject=false
         val pressure=mutableListOf<()->Unit>()
@@ -95,6 +96,69 @@ class RefinedPreviewSourceOwnerTest {
             owner.acquire(source,1400).close();owner.acquire(source,1400).close()
             owner.acquire(source,1200).close();owner.acquire(source).close()
             assertEquals(listOf(1400,1200,1536),edges)
+        }finally{owner.close()}
+    }
+
+    @Test fun preparedSpoolIsBorrowedOnceThenBecomesAnOrdinaryHit()=runBlocking {
+        val file=File.createTempFile("zoom-input-",".linear").apply{writeBytes(ByteArray(32*24*12))}
+        val source=linear(file)
+        var bytes=0L
+        lateinit var pressure:()->Unit
+        val owner=RefinedPreviewSourceOwner({size,evict->bytes+=size;pressure=evict;AutoCloseable{bytes-=size}})
+        try {
+            owner.prefetchLinear(source,2048,source.previewSourceRevision())
+            assertEquals(32*24*12+64L*1024,bytes)
+            val first=owner.acquire(source,2048)
+            first.use{assertTrue(it.prefetched);assertNotNull(it.input.linear)}
+            owner.acquire(source,2048).use {
+                assertFalse(it.prefetched);assertSame(first.input,it.input)
+                pressure();assertTrue(bytes>0)
+            }
+            assertEquals(0L,bytes)
+            owner.acquire(source,2048).use{assertFalse(it.prefetched);assertNotEquals(first.sourceToken,it.sourceToken)}
+        }finally{owner.close();file.delete()}
+        assertEquals(0L,bytes)
+    }
+    @Test fun speculativeSourceNeverReplacesAnExistingTierOrDecodesRasterOrStaleRevision()=runBlocking {
+        val h=Harness();val raw=linear();val raster=photo()
+        try {
+            h.owner.prefetchLinear(raster,2048,raster.previewSourceRevision())
+            h.owner.prefetchLinear(raw,2048,"obsolete")
+            assertEquals(0,h.loads)
+            val large=h.owner.acquire(raw,3072)
+            large.close()
+            h.owner.prefetchLinear(raw,2048,raw.previewSourceRevision())
+            h.owner.acquire(raw,3072).use{assertSame(large.input,it.input);assertFalse(it.prefetched)}
+            assertEquals(1,h.loads)
+            h.owner.retire()
+            h.reject=true
+            h.owner.prefetchLinear(raw,2048,raw.previewSourceRevision())
+            assertEquals(0L,h.reserved)
+            h.reject=false
+            h.owner.acquire(raw,2048).use{assertFalse(it.prefetched)}
+            assertEquals(3,h.loads)
+        } finally {h.owner.close()}
+    }
+    @Test fun settledReadJoinsMatchingWorkAndPreemptionReleasesUnpublishedPixels()=runTest {
+        val source=linear()
+        val images=mutableListOf<Bitmap>()
+        val owner=RefinedPreviewSourceOwner({_,_->AutoCloseable{}},{_,_->
+            val image=Bitmap.createBitmap(32,24,Bitmap.Config.ARGB_8888)
+            images+=image
+            withContext(NonCancellable){delay(100)}
+            RefinedPreviewInput(bitmap=image)
+        })
+        try {
+            val preparing=launch{owner.prefetchLinear(source,2048,source.previewSourceRevision())}
+            runCurrent()
+            val settled=async{owner.acquire(source,2048)}
+            runCurrent();assertFalse(settled.isCompleted)
+            advanceUntilIdle();preparing.join()
+            settled.await().use{assertTrue(it.prefetched);assertSame(images.single(),it.input.bitmap)}
+            owner.retire()
+            val cancelled=launch{owner.prefetchLinear(source,2048,source.previewSourceRevision())}
+            runCurrent();cancelled.cancel();advanceUntilIdle()
+            assertEquals(2,images.size);assertTrue(images.all{it.isRecycled})
         }finally{owner.close()}
     }
 

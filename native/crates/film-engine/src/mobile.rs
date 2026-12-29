@@ -912,10 +912,13 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
         }
     }
     let prepare_ms=start.elapsed().as_secs_f64()*1000.;let science=Instant::now();
-    let image=ImageBuf::from_data(width,height,input.iter().map(|&x|from_f64(x as f64)).collect());
+    // A metered QUICK miss can pass the original f32 slice straight through.
+    // Retain the scalar conversion for local AE, split calls and CPU fallback.
+    let image=std::cell::OnceCell::new();
+    let widen=||ImageBuf::from_data(width,height,input.iter().map(|&x|from_f64(x as f64)).collect());
     let metered_ev=if let Some(m)=&params.preview_metering {Some(m.ev)}else if pipe.params.camera.auto_exposure {
         let matrix=spektrafilm_core::stages::filming::input_colorspace_to_xyz(&pipe.params.io.input_color_space);
-        Some(spektrafilm_core::stages::filming::measure_autoexposure_ev(&image,&matrix,&pipe.params.camera.auto_exposure_method))
+        Some(spektrafilm_core::stages::filming::measure_autoexposure_ev(image.get_or_init(widen),&matrix,&pipe.params.camera.auto_exposure_method))
     }else{None};
     let mut gpu_note:Option<&'static str>=None;
     #[allow(unused_mut)] let mut film_log_prefix_ms=0.;
@@ -929,9 +932,34 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                 // ACTIVE candidate prepayment remains in force even if pressure
                 // disables passive ownership while these allocations are alive.
                 if stage_admitted && film_log_key.is_some() {
+                    // A full QUICK miss can share the ordinary RGB submission
+                    // with both taps. No f64 input (24 B/px) is live. Until
+                    // unmap, the 36 B/px staging and two 12 B/px candidates
+                    // fit within that saving plus the active 48 B/px allowance.
+                    // The f64 output is built only after the map is released.
+                    // Cache hits, lower tiers and unmetered AE retain the
+                    // original stage boundaries. No second GPU attempt here.
+                    if cfg!(all(feature="precision-f64", not(feature="resource-audit")))
+                        && density_admitted && density_key.is_some()
+                        && film_log_candidate.is_none() && density_candidate.is_none()
+                        && image.get().is_none()
+                        && spektrafilm_gpu::QuickCapture::supports_shape(width,height) {
+                        let (output,taps)=pipe.process_quick_with_taps(input,width,height,gpu,
+                            ||check_cancellation(engine,generation).is_ok())?;
+                        if spektrafilm_gpu::finite_f32(&taps.film_log)
+                            && spektrafilm_gpu::finite_f32(&taps.corrected_density) {
+                            film_log_candidate=Some(FilmLog{key:film_log_key.as_ref()?.clone(),values:taps.film_log});
+                            #[cfg(test)] film_log_candidate_test_checkpoint();
+                            density_candidate=Some(FilmLog{key:density_key.as_ref()?.clone(),values:taps.corrected_density});
+                            #[cfg(test)] density_candidate_test_checkpoint();
+                        }
+                        // One pass has no independent prefix or suffix timer.
+                        // Its complete cost is reported by science_ms.
+                        return Some(output);
+                    }
                     if film_log_candidate.is_none() {
                         let at=Instant::now();
-                        if let Some(log)=pipe.tap_gpu_film_log_preview_controlled(&image,gpu,||check_cancellation(engine,generation).is_ok()) {
+                        if let Some(log)=pipe.tap_gpu_film_log_preview_controlled(image.get_or_init(widen),gpu,||check_cancellation(engine,generation).is_ok()) {
                             let values:Vec<f32>=log.data.iter().map(|v|*v as f32).collect();
                             if spektrafilm_gpu::finite_f32(&values) {
                                 film_log_candidate=Some(FilmLog{key:film_log_key.as_ref().unwrap().clone(),values});
@@ -962,7 +990,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                     film_log_candidate=None;film_log_hit=false;density_candidate=None;density_hit=false;
                     if check_cancellation(engine,generation).is_err(){return None;}
                 }
-                pipe.process_resident_borrowed_controlled(&image,gpu,||check_cancellation(engine,generation).is_ok())
+                pipe.process_resident_borrowed_controlled(image.get_or_init(widen),gpu,||check_cancellation(engine,generation).is_ok())
             }));
             check_cancellation(engine,generation)?;
             match attempt {
@@ -973,7 +1001,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     }
     let (output,gpu)=if let Some(done)=accelerated {done}else {
         let backend=crate::adreno::AdrenoDensityBackend::with_enabled(params.use_gpu&&gpu_note.is_none());
-        let output=pipe.process(image,&backend);let mut diagnostics=backend.diagnostics();
+        let output=pipe.process(image.into_inner().unwrap_or_else(widen),&backend);let mut diagnostics=backend.diagnostics();
         if let Some(reason)=gpu_note {diagnostics.requested=params.use_gpu;diagnostics.cpu_fallbacks+=1;diagnostics.reason=reason.into();}
         (output,diagnostics)
     };
@@ -1001,11 +1029,22 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
     if !actual_backend_matches {film_log_candidate=None;film_log_hit=false;density_candidate=None;density_hit=false;}
     let (pixels,linear_srgb)=if retain_candidate {
         #[cfg(test)] preview_candidate_test_checkpoint(false);
-        let mut linear=Vec::<f64>::with_capacity(input.len());
-        for v in output.data.chunks_exact(3) {
-            linear.extend(spektrafilm_core::output_color::to_linear_srgb([v[0]as f64,v[1]as f64,v[2]as f64],&params.output_color_space));
-        }
-        drop(output);
+        // The GPU already returned linear sRGB in the resident scalar buffer.
+        // Reuse its exact allocation when possible. Wide gamut still uses the
+        // calibrated f64 transform before brightness, just like the cold path.
+        let convert=|output:ImageBuf| {
+            let mut linear=Vec::<f64>::with_capacity(input.len());
+            for v in output.data.chunks_exact(3) {
+                linear.extend(spektrafilm_core::output_color::to_linear_srgb([v[0]as f64,v[1]as f64,v[2]as f64],&params.output_color_space));
+            }
+            linear
+        };
+        #[cfg(feature="precision-f64")]
+        let linear=if params.output_color_space=="sRGB" && output.data.capacity()==input.len() {
+            output.data
+        } else {convert(output)};
+        #[cfg(not(feature="precision-f64"))]
+        let linear=convert(output);
         #[cfg(test)] preview_candidate_test_checkpoint(true);
         let pixels=crate::preview_stage_cache::finish(&linear,params.brightness_ev)
             .ok_or_else(||EngineError::new("NONFINITE_OUTPUT","Rendering produced a nonfinite sample"))?;
