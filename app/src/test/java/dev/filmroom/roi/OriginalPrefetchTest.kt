@@ -27,10 +27,13 @@ class OriginalPrefetchTest {
     private fun advance(ms:Long)=shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
 
     @Test fun thinStripsKeepStableNearestFirstOrder() {
-        val horizontal=grid.plan(key,PixelRect(0,0,256,64),8*bytes){null}!!
-        val vertical=grid.plan(key,PixelRect(0,0,64,256),8*bytes){null}!!
-        assertEquals(listOf(128,64,192,0),horizontal.map{it.cell.left})
-        assertEquals(listOf(128,64,192,0),vertical.map{it.cell.top})
+        for(count in 4..5) {
+            val horizontal=grid.plan(key,PixelRect(0,0,64*count,64),8*bytes){null}!!
+            val vertical=grid.plan(key,PixelRect(0,0,64,64*count),8*bytes){null}!!
+            val expected=listOf(128,64,192,0,256).take(count)
+            assertEquals(expected,horizontal.map{it.cell.left})
+            assertEquals(expected,vertical.map{it.cell.top})
+        }
     }
 
     @Test fun centerOutWalkKeepsThePreviousExpandedSourceWindowUseful() {
