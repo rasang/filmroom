@@ -7,7 +7,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -17,14 +16,13 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class WhiteHolePreviewLatencyHostTest {
     @Test fun reportWhiteHoleStagesWithActualAssets() {
-        val app=RuntimeEnvironment.getApplication()
         for(stock in listOf("kodak_portra_400","cinestill_800t","kodak_doublex")) {
             val defs=(CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+
                 Reviewed135Definitions.definitions+BwBorderDefinitions.definitions).filter{it.spec.stock==stock}
             var loads=0
             val current=defs.first()
             val registry=LazyBorderRegistry(defs,mapOf(stock to current.key)){d,active->
-                loads++;StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)},active)
+                loads++;StraightAlphaBorderLoader.load(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)},active)
             }
             for(edge in listOf(512,768,1536)) {
                 val photo=Bitmap.createBitmap(edge,edge*2/3,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff74889a.toInt())}

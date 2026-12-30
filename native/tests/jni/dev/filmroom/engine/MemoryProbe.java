@@ -8,7 +8,10 @@ public class MemoryProbe {
     for(int budget:new int[]{127,513})NativeFilmBridge.require(b.nativeRender(h,input,output,1,1,"{\"memoryBudgetMiB\":"+budget+"}").contains("INVALID_BUDGET"),"invalid budget");
     String preview=b.nativeRender(h,input,output,257,256,"{\"memoryBudgetMiB\":128}");NativeFilmBridge.require(preview.contains("MEMORY_BUDGET_TOO_SMALL")&&output.getFloat(0)==-999f,"preview refusal without copy");
     String small=b.nativePlanExport(h,4000,3000,"{\"memoryBudgetMiB\":128}");String large=b.nativePlanExport(h,10000,5000,"{\"memoryBudgetMiB\":128}");
-    NativeFilmBridge.require(small.contains("\"ok\":true")&&small.contains("\"estimatedScratchBytes\":1603108864"),"12MP plan");NativeFilmBridge.require(large.contains("\"ok\":true")&&large.contains("\"estimatedTotalLocalBytes\":7667108864"),"50MP plan");
+    // Match the sealed export plan, including checkpoint reserve and both RGB f32 files.
+    long overhead=64L*1024*1024, scratchPerPixel=152L;
+    NativeFilmBridge.require(small.contains("\"ok\":true")&&small.contains("\"estimatedScratchBytes\":"+(12_000_000*scratchPerPixel+overhead)),"12MP plan");
+    NativeFilmBridge.require(large.contains("\"ok\":true")&&large.contains("\"estimatedTotalLocalBytes\":"+(50_000_000*(scratchPerPixel+24)+overhead)),"50MP plan");
     NativeFilmBridge.require(b.nativePlanExport(h,Integer.MAX_VALUE,2,"{}").contains("INVALID_DIMENSIONS"),"checked dimensions");
     String idle=b.nativeGetProgress(h);NativeFilmBridge.require(idle.contains("\"status\":\"idle\"")&&idle.contains("\"jobId\":0"),"planning/invalid preview did not begin job");
     b.nativeDestroy(h);NativeFilmBridge.require(b.nativeGetProgress(h).contains("INVALID_HANDLE"),"destroyed progress");

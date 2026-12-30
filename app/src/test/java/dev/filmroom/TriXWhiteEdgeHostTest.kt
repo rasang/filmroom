@@ -25,7 +25,7 @@ import java.nio.file.Files
 class TriXWhiteEdgeHostTest {
     private val current get()=BwBorderDefinitions.definitions.single{it.spec.stock=="kodak_trix"}
     private val legacy get()=BwBorderDefinitions.legacyDefinitions.single{it.spec.stock=="kodak_trix"}
-    private fun raster(d:LazyBorderRegistry.Definition)=StraightAlphaBorderLoader.load(d.spec,{RuntimeEnvironment.getApplication().assets.open(d.assetPath)})
+    private fun raster(d:LazyBorderRegistry.Definition)=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
     private fun snapshot(d:LazyBorderRegistry.Definition,w:Int,h:Int,portrait:Boolean)=BorderSnapshot.authored(d.spec.stock,d.spec.version,w,h,composition=CompositionTransform(targetAspect=BorderCatalog.frameAspect(d.spec.stock,portrait)),featherTotalAt3072=d.spec.featherTotalAt3072)
     private fun point(s:BorderSnapshot,x:Double,y:Double):Pair<Double,Double> =
         if(s.portrait)s.frameOriginX+(926-y)*s.pixelsPerMm to s.frameOriginY+x*s.pixelsPerMm

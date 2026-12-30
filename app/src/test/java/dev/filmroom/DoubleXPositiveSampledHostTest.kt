@@ -27,7 +27,7 @@ import java.nio.file.Files
 class DoubleXPositiveSampledHostTest {
     private val app get()=RuntimeEnvironment.getApplication()
     private fun definition(white:Boolean)=BwBorderDefinitions.selected("kodak_doublex",FrameAppearanceContext.forProfile("kodak_doublex","print",white))
-    private fun load(d:LazyBorderRegistry.Definition)=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+    private fun load(d:LazyBorderRegistry.Definition)=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
     private fun point(s:BorderSnapshot,x:Double,y:Double)=if(s.portrait)
         s.frameOriginX+(1400-y)*s.pixelsPerMm to s.frameOriginY+x*s.pixelsPerMm
         else s.frameOriginX+x*s.pixelsPerMm to s.frameOriginY+y*s.pixelsPerMm
@@ -37,8 +37,8 @@ class DoubleXPositiveSampledHostTest {
     @Test fun sampledNearBlackAndGrayLettersRetainGeometryWithoutPhotoLeakage() {
         val current=definition(true)
         val legacy=BwBorderDefinitions.legacyDefinitions.single{it.spec.stock=="kodak_doublex" && it.spec.version.startsWith("bw-v6-") && it.spec.holeMatteSrgb==0xffffff}
-        val a=StraightAlphaBorderLoader.decodeStraight(current.spec,{app.assets.open(current.assetPath)})
-        val b=StraightAlphaBorderLoader.decodeStraight(legacy.spec,{app.assets.open(legacy.assetPath)})
+        val a=StraightAlphaBorderLoader.decodeStraight(current.spec,{archivalBorderFixture(current.assetPath)})
+        val b=StraightAlphaBorderLoader.decodeStraight(legacy.spec,{archivalBorderFixture(legacy.assetPath)})
         assertEquals(a.size,b.size)
         a.indices.forEach{assertEquals("geometric alpha at $it",b[it] ushr 24,a[it] ushr 24)}
         for(white in listOf(false,true)) {

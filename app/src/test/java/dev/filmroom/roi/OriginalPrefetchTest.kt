@@ -26,6 +26,148 @@ class OriginalPrefetchTest {
     private val fake=ProgressiveTilesTest.Fake()
     private fun advance(ms:Long)=shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
 
+    @Test fun patchOnlyPairsStaySerialAndRetiringBothPostsNeverPublishesStalePixels() {
+        val tight=grid.copy(patchOnly=true)
+        val s=RegionScheduler(fake,12*bytes,worker,tight)
+        val view=PixelRect(256,256,448,448)
+        s.update(key,view)
+        assertEquals(1,worker.tasks.size)
+        worker.runWithoutPublication()
+        assertEquals(2,fake.calls.size)
+        assertTrue(fake.calls.first().covers(PixelRect(352,352,353,353)))
+        assertEquals(0,s.drawableCount)
+        val fresh=key.copy(parametersRevision="replacement")
+        s.update(fresh,cell)
+        advance(1)
+        assertTrue(fake.results.all{it.bitmap.isRecycled})
+        assertEquals(0,s.drawableCount)
+        assertEquals(1,worker.tasks.size)
+        worker.drain()
+        assertEquals(fresh,s.drawableTiles().single().key)
+        assertTrue(s.ready)
+        s.close()
+    }
+
+    @Test fun invalidOrUncertainFirstPatchNeverStartsItsFollower() {
+        for(uncertain in listOf(true,false)) {
+            var calls=0
+            val provider=TileProvider{k,r,c->
+                calls++
+                if(uncertain)throw DetailUnavailable("GPU_COMPLETION_UNCERTAIN")
+                fake.render(k,r,c).copy(quality=TileQuality.ApproximateTestOnly)
+            }
+            val s=RegionScheduler(provider,16*bytes,worker,grid.copy(patchOnly=true))
+            s.update(key,PixelRect(256,256,448,448))
+            worker.drain()
+            assertEquals(1,calls)
+            assertFalse(s.ready)
+            assertEquals(0,s.drawableCount)
+            if(uncertain)assertEquals(DetailFailure.GpuCompletionUncertain,detailFailure(s.lastFailure))
+            else assertEquals(DetailFailure.InvalidResult,detailFailure(s.lastFailure))
+            s.close()
+        }
+    }
+
+    @Test fun busyIsBoundedAndKeepsAlreadyDisplayedPixels() {
+        var remaining=1
+        val provider=TileProvider{k,r,c->
+            if(r!=cell && remaining-- > 0)throw DetailUnavailable("WORKER_BUSY")
+            fake.render(k,r,c)
+        }
+        val s=RegionScheduler(provider,12*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,cell);worker.drain()
+        val old=s.drawableTiles().single()
+        s.update(key,cell.copy(right=384))
+        worker.next()
+        advance(5)
+        assertNull(s.lastError)
+        assertSame(old,s.drawableTiles().single())
+        worker.drain()
+        assertTrue(s.ready)
+        remaining=10
+        s.update(key,cell.copy(right=448))
+        repeat(8){worker.drain();advance(10)}
+        assertEquals(6,remaining)
+        assertEquals(DetailFailure.WorkerBusy,detailFailure(s.lastFailure))
+        assertSame(old.bitmap,s.drawableTiles().first{it.coreRect==cell}.bitmap)
+        s.close()
+    }
+
+    @Test fun stationaryFirstFrameUsesOnePredictionAndAdoptsExactInFlightHitWithoutRerender() {
+        val s=RegionScheduler(fake,12*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,cell);worker.drain();s.onTileDrawn();advance(250)
+        worker.runWithoutPublication()
+        val candidate=fake.results.last()
+        s.setPaused(true) // ACTION_DOWN must not revoke a still-useful token.
+        s.update(key,candidate.coreRect)
+        s.setPaused(false)
+        assertEquals(1,s.runningCount)
+        advance(1)
+        assertTrue(s.ready)
+        assertSame(candidate,s.drawableTiles().single())
+        assertFalse(candidate.bitmap.isRecycled)
+        assertEquals(2,fake.calls.size)
+        assertTrue(worker.tasks.isEmpty())
+        s.close()
+    }
+
+    @Test fun powerOrHeatBlocksSpeculationOnlyAndColdStaticBatchCapsAtOne() {
+        for(allow in listOf(true,false)){
+            val provider=object:TileProvider by fake {override fun prefetchAllowed()=allow}
+            val s=RegionScheduler(provider,12*bytes,worker,grid.copy(patchOnly=true))
+            s.update(key,cell);worker.drain()
+            val calls=fake.calls.size
+            s.onTileDrawn();advance(250);worker.drain();advance(1000);worker.drain()
+            assertEquals(calls+(if(allow)1 else 0),fake.calls.size)
+            assertTrue(s.ready);assertEquals(cell,s.drawableTiles().single().coreRect)
+            s.close()
+        }
+    }
+
+    @Test fun centerAndFullDrawRequireActualCoverageInTheSameFrame() {
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val provider=object:TileProvider by fake {
+            override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,7L,record=records::add)
+        }
+        val s=RegionScheduler(provider,16*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,PixelRect(256,256,448,448))
+        worker.drain()
+        val tiles=s.drawableTiles()
+        s.onTileDrawn(tiles.last());s.onFrameDrawn();advance(5)
+        assertTrue(records.isEmpty())
+        s.onTileDrawn(tiles.first());s.onFrameDrawn();advance(6)
+        assertTrue(records.isEmpty())
+        tiles.forEach{s.onTileDrawn(it)}
+        s.onFrameDrawn()
+        val points=records.single().offsets
+        assertTrue(points.getValue(DetailTimingPoint.FIRST_PATCH_DRAW)<points.getValue(DetailTimingPoint.CENTER_DRAW))
+        assertTrue(points.getValue(DetailTimingPoint.CENTER_DRAW)<points.getValue(DetailTimingPoint.FIRST_DRAW))
+        s.close()
+    }
+
+    @Test fun tightPlanPreservesEveryPixelAndTheGuttersForRandomPans() {
+        val rng=kotlin.random.Random(20261230)
+        val tight=OriginalRegionGrid(360,293,patchOnly=true)
+        for(k in listOf(key,key.copy(virtualFullWidth=6144,virtualFullHeight=8192))) {
+            repeat(500) {
+                val w=rng.nextInt(32,1830);val h=rng.nextInt(32,1950)
+                val x=rng.nextInt(k.virtualFullWidth-w+1);val y=rng.nextInt(k.virtualFullHeight-h+1)
+                val view=PixelRect(x,y,x+w,y+h)
+                val cap=dev.filmroom.engine.OriginalPatchBudget.DISPLAY_BYTES
+                val plan=tight.plan(k,view,cap){null}!!
+                val cx=x+w/2;val cy=y+h/2
+                assertTrue(plan.first().output.covers(PixelRect(cx,cy,cx+1,cy+1)))
+                assertEquals(plan.size,plan.map{it.cell}.distinct().size)
+                assertTrue(plan.sumOf{it.output.outputBytes(k)}<=cap)
+                assertTrue(plan.all{it.cell.covers(it.output)})
+                assertEquals(w*h,plan.sumOf{p->
+                    val r=p.output
+                    (minOf(r.right,view.right)-maxOf(r.left,x))*(minOf(r.bottom,view.bottom)-maxOf(r.top,y))
+                })
+            }
+        }
+    }
+
     @Test fun thinStripsKeepStableNearestFirstOrder() {
         for(count in 4..5) {
             val horizontal=grid.plan(key,PixelRect(0,0,64*count,64),8*bytes){null}!!

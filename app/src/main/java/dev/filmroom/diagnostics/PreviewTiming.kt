@@ -4,7 +4,7 @@ import android.os.SystemClock
 import kotlinx.coroutines.*
 
 /** Monotonic offsets from parameter callback (or scheduled request) entry, NOT hardware input or display timestamps. */
-enum class PreviewTimingPoint { SCHEDULED, DEBOUNCE_END, RENDER_QUEUED, MUTEX_ACQUIRED, WORKER_STARTED, PREPARED, RESERVATION_REQUESTED, JNI_ENTER, JNI_EXIT, COMPOSITION_START, ADOPTED, NEXT_DRAW }
+enum class PreviewTimingPoint { SCHEDULED, DEBOUNCE_END, RENDER_QUEUED, MUTEX_ACQUIRED, WORKER_STARTED, SOURCE_READY, ASSETS_START, ASSETS_READY, METER_READY, HANDLE_START, HANDLE_READY, PREPARED, RESERVATION_REQUESTED, JNI_ENTER, JNI_EXIT, COMPOSITION_START, ADOPTED, NEXT_DRAW }
 enum class PreviewTimingTerminal { DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE_SOURCE, STALE_GENERATION, CACHE_ONLY }
 enum class PreviewHandleState { COLD_HANDLE, WARM_HANDLE, CACHED, UNKNOWN }
 data class PreviewTimingSnapshot(val offsets:Map<PreviewTimingPoint,Long>,val terminal:PreviewTimingTerminal,val handle:PreviewHandleState,val renderOperation:Long?,val releaseToDrawMs:Long?=null) {

@@ -230,16 +230,51 @@ fn legacy_profile_numbers_are_unchanged_by_alias_aware_loading() {
         }
     }
     for entry in profile_catalog::catalog().profiles {
-        if BW_FILMS.contains(&entry.id.as_str()) || entry.id==PAPER || entry.id=="cinestill_800t" {continue;}
-        let raw:Profile=serde_json::from_reader(fs::File::open(data().join(format!("profiles/{}.json",entry.id))).unwrap()).unwrap();
+        // Compare against the measured JSON directly, without asking the
+        // alias-aware loader to construct its own expected result.
+        let read=|id:&str|fs::read(data().join(format!("profiles/{id}.json"))).unwrap();
+        let bytes=read(&entry.id);
+        let document:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+        let raw:Profile=if let Some(base)=document.get("derived_from") {
+            assert!(document.get("data").is_none(),"{} overrides measured data",entry.id);
+            let base=base.as_str().unwrap();
+            assert!(base.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_'));
+            let mut expected:Profile=serde_json::from_slice(&read(base)).unwrap();
+            expected.info.stock=Some(entry.id.clone());
+            let info=&document["info"];
+            if let Some(name)=info.get("name"){expected.info.name=Some(name.as_str().unwrap().into());}
+            if let Some(usage)=info.get("use"){expected.info.usage=usage.as_str().unwrap().into();}
+            if let Some(backing)=info.get("antihalation"){expected.info.antihalation=backing.as_str().unwrap().into();}
+            expected
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
         let loaded=load_profile_by_name(&data(),&entry.id).unwrap();
         assert_eq!(raw.info.stock,loaded.info.stock);assert_eq!(raw.info.antihalation,loaded.info.antihalation);
-        same(&raw.data.log_sensitivity,&loaded.data.log_sensitivity);
-        same(&raw.data.density_curves,&loaded.data.density_curves);
-        same(&raw.data.channel_density,&loaded.data.channel_density);
+        assert_eq!(raw.info.name,loaded.info.name);assert_eq!(raw.info.usage,loaded.info.usage);
+        // A replicated silver emulsion is stored once. Verify every input
+        // lane against that single value, and preserve total silver density.
+        let replicated=raw.is_bw() && raw.is_film() && raw.is_filming()
+            && raw.data.development_time.is_empty()
+            && raw.data.log_sensitivity.first().is_some_and(|r|r.len()==3);
+        let compare=|source:&[Vec<f64>],actual:&[Vec<f64>],silver:bool| {
+            if !replicated {return same(source,actual);}
+            assert_eq!(source.len(),actual.len());
+            for (triplet,channel) in source.iter().zip(actual) {
+                assert_eq!(triplet.len(),3);
+                assert_eq!(channel.len(),1);
+                assert!(triplet.iter().all(|v|v.to_bits()==triplet[0].to_bits()));
+                let expected=if silver {triplet.iter().sum::<f64>()}else{triplet[0]};
+                assert_eq!(expected.to_bits(),channel[0].to_bits(),"{}",entry.id);
+            }
+        };
+        compare(&raw.data.log_sensitivity,&loaded.data.log_sensitivity,false);
+        compare(&raw.data.density_curves,&loaded.data.density_curves,false);
+        compare(&raw.data.channel_density,&loaded.data.channel_density,true);
         same(&raw.data.base_density_rows,&loaded.data.base_density_rows);
         assert_eq!(raw.data.development_time,loaded.data.development_time);
         assert_eq!(raw.data.log_exposure,loaded.data.log_exposure);
-        for (x,y) in raw.data.density_curves_layers.iter().zip(&loaded.data.density_curves_layers){same(x,y);}
+        assert_eq!(raw.data.density_curves_layers.len(),loaded.data.density_curves_layers.len());
+        for (x,y) in raw.data.density_curves_layers.iter().zip(&loaded.data.density_curves_layers){compare(x,y,false);}
     }
 }

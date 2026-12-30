@@ -80,7 +80,10 @@ internal object PreviewHistogramSampler {
         if (width <= 0 || height <= 0) return null
         // Previews already have a bounded resolution. Count every source-crop pixel:
         // a regular sparse grid can alias stripes/checkerboards into a single colour.
-        val pixels = IntArray(width)
+        // Coalesce JNI calls without changing the crop or histogram. At
+        // most 64 KiB of scratch on normal preview grids, exact final band.
+        val bandHeight = minOf(16, height, (16_384/width).coerceAtLeast(1))
+        val pixels = IntArray(width*bandHeight)
         val bins = IntArray(BINS)
         var samples=0
         // Count each source pixel inside the rotated crop once, without a sparse grid or frame/glyph pixels.
@@ -92,8 +95,11 @@ internal object PreviewHistogramSampler {
         try {
             for (row in 0 until height) {
                 context.ensureActive()
-                bitmap.getPixels(pixels, 0, width, input.left, input.top + row, width, 1)
-                for ((column,color) in pixels.withIndex()) {
+                val bandRow=row%bandHeight
+                if(bandRow==0)bitmap.getPixels(pixels,0,width,input.left,input.top+row,width,minOf(bandHeight,height-row))
+                val offset=bandRow*width
+                for (column in 0 until width) {
+                    val color=pixels[offset+column]
                     if(transform!=null && crop!=null){
                         val dx=(input.left+column+.5)/bitmap.width-transform.centerX
                         val dy=(input.top+row+.5)/bitmap.height-transform.centerY

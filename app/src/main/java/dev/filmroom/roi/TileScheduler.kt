@@ -65,6 +65,8 @@ class TileScheduler(
         demand.forEach { cache[it] }
         onChanged(); pump()
     }
+    val drawableCount get()=demand.count{cache[it]?.bitmap?.isRecycled==false}
+    val allDrawnReady get()=demand.isNotEmpty() && drawableCount==demand.size
     fun drawableTiles(): List<TileResult> {
         mainOnly()
         return demand.mapNotNull { cache[it] }.filter { !it.bitmap.isRecycled }

@@ -5,7 +5,7 @@ pub mod cpu_backend;
 mod preview_bands;
 pub use preview_bands::Bands as PreviewBands;
 mod preview_io;
-pub use preview_io::{PreviewCameraField, PreviewInput, PreviewOutput, PreviewSource, ORIGINAL_PATCH_PIXELS};
+pub use preview_io::{CheckedPreviewFields, PreviewCameraField, PreviewInput, PreviewOutput, PreviewSource, ORIGINAL_PATCH_PIXELS};
 #[cfg(feature = "resource-audit")]
 pub mod resource_audit;
 #[cfg(feature = "cuda-backend")]
@@ -171,6 +171,15 @@ fn finite_rgb_includes_tail() {
     }
 }
 
+/// A bounded, pointwise exposure prepass. One owner borrows the backend
+/// for a single immutable camera setup. No image content survives a run.
+pub trait FrontBoxPass {
+    /// Validate the packed RGB input before any submission and return
+    /// only complete area-reduced cells, including the clipped far edge.
+    fn run(&mut self, data: &[f32], extent: [u32; 2],
+        checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf>;
+}
+
 /// Compute backend abstraction. Each method corresponds to a GPU-friendly
 /// operation in the film simulation pipeline.
 ///
@@ -181,6 +190,11 @@ pub trait ComputeBackend: Send + Sync {
     fn cctf_encode_srgb(&self, img: &ImageBuf) -> ImageBuf;
     fn cctf_decode_srgb(&self, img: &ImageBuf) -> ImageBuf;
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf;
+
+    /// Reuse only completed scratch and the immutable input upload between
+    /// serial Gaussian components. No work until the first invocation.
+    fn gaussian_blur_session<'a>(&'a self, _img: &'a ImageBuf)
+        -> Option<Box<dyn FnMut(f32) -> ImageBuf + 'a>> { None }
 
     /// Blur `img` with each of `sigmas`, returning one image per sigma.
     /// GPU backends fuse the work into a single command buffer (one upload,
@@ -330,6 +344,9 @@ pub trait ComputeBackend: Send + Sync {
     /// it has finished. Return either the full image or exactly the requested
     /// [x, y, width, height] core. Density samples always use the full tile.
     fn supports_front_boxes(&self) -> bool { false }
+
+    fn prepare_front_boxes<'a>(&'a self, _front: &FrontPass<'a>, _factor: u32)
+        -> Option<Box<dyn FrontBoxPass + 'a>> { None }
 
     fn try_front_boxes(
         &self, _params: &FilmChainParams<'_>, _factor: u32,

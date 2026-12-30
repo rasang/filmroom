@@ -44,6 +44,7 @@ internal object VersionedEngineAssets {
         job.ensureActive()
         val files=mutableListOf<Stamp>()
         val manifest=StringBuilder(version).append('\n')
+        val buffer=ByteArray(64*1024)
         fun copy(asset:String,relative:String){
             job.ensureActive()
             val children=app.assets.list(asset) ?: emptyArray()
@@ -52,25 +53,47 @@ internal object VersionedEngineAssets {
                 val path=if(asset==PackedSpectralLut.ASSET)relative.substringBeforeLast('/')+"/"+PackedSpectralLut.ORIGINAL_NAME else relative
                 val destination=File(root,path)
                 check(destination.parentFile!!.isDirectory || destination.parentFile!!.mkdirs())
-                if(asset==PackedSpectralLut.ASSET)app.assets.open(asset).use { PackedSpectralLut.install(it,destination,filesRoot,{job.ensureActive()}) }
-                else {
-                    // Streaming comparison bounds scratch and also detects same-size corruption.
-                    val digest=MessageDigest.getInstance("SHA-256")
-                    val temporary=File.createTempFile("prepare-",".tmp",destination.parentFile)
-                    try {
-                        app.assets.open(asset).use { input -> FileOutputStream(temporary).use { output ->
-                            val buffer=ByteArray(64*1024)
-                            while(true){job.ensureActive();val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n);output.write(buffer,0,n)}
-                            output.fd.sync()
-                        }}
-                        val expected=digest.digest()
-                        if(!destination.isFile || destination.length()!=temporary.length() || !hashFile(destination){job.ensureActive()}.contentEquals(expected)){
-                            job.ensureActive();check(temporary.renameTo(destination))
+                require(destination.canonicalFile==destination.absoluteFile){"Invalid engine asset path"}
+                val hash=if(asset==PackedSpectralLut.ASSET) {
+                    app.assets.open(asset).use { PackedSpectralLut.install(it,destination,filesRoot,{job.ensureActive()}) }
+                    PackedSpectralLut.SHA256 // install verified both the APK payload and on-disk bytes.
+                } else {
+                    // After a cold process start most files are already correct.
+                    // Verify BOTH streams. Avoid writing and syncing a new file
+                    // merely to compare it, and reuse the verified digest.
+                    val expected=MessageDigest.getInstance("SHA-256")
+                    var size=0L
+                    app.assets.open(asset).use { input ->
+                        while(true) {
+                            job.ensureActive()
+                            val n=input.read(buffer)
+                            if(n<0)break
+                            expected.update(buffer,0,n)
+                            size+=n
                         }
-                    }finally{temporary.delete()}
+                    }
+                    val bytes=expected.digest()
+                    if(!destination.isFile || destination.length()!=size ||
+                            !hashFile(destination,buffer){job.ensureActive()}.contentEquals(bytes)) {
+                        val temporary=File.createTempFile("prepare-",".tmp",destination.parentFile)
+                        try {
+                            app.assets.open(asset).use { input -> FileOutputStream(temporary).use { output ->
+                                while(true){
+                                    job.ensureActive()
+                                    val n=input.read(buffer)
+                                    if(n<0)break
+                                    output.write(buffer,0,n)
+                                }
+                                output.fd.sync()
+                            }}
+                            check(temporary.length()==size && hashFile(temporary,buffer){job.ensureActive()}.contentEquals(bytes))
+                            job.ensureActive()
+                            check(temporary.renameTo(destination))
+                        } finally {temporary.delete()}
+                    }
+                    bytes.joinToString(""){"%02x".format(it)}
                 }
                 job.ensureActive()
-                val hash=hashFile(destination){job.ensureActive()}.joinToString(""){"%02x".format(it)}
                 files+=Stamp(path,destination.length(),destination.lastModified())
                 manifest.append(path).append('\t').append(destination.length()).append('\t').append(hash).append('\n')
             }
@@ -88,9 +111,9 @@ internal object VersionedEngineAssets {
         cached=Prepared(key,root,files)
         root
     }
-    private fun hashFile(file:File,checkCurrent:()->Unit):ByteArray {
+    private fun hashFile(file:File,buffer:ByteArray,checkCurrent:()->Unit):ByteArray {
         val digest=MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input -> val buffer=ByteArray(64*1024);while(true){checkCurrent();val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)} }
+        file.inputStream().use { input -> while(true){checkCurrent();val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)} }
         return digest.digest()
     }
     internal suspend fun clearMemoryForTest()=mutex.withLock { cached=null }

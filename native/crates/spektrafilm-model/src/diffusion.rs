@@ -1152,15 +1152,45 @@ pub fn blur_scattered_field_controlled_progress(
     backend: &dyn ComputeBackend,
     small: &ImageBuf,
     plan: &spektrafilm_gpu::DiffusionGpuPlan,
+    checkpoint: impl FnMut() -> bool,
+    component_complete: impl FnMut(),
+) -> Option<Vec<f32>> {
+    accumulate_field(small, plan, checkpoint, component_complete,
+        |sigma| backend.gaussian_blur(small, sigma))
+}
+
+/// Preview only. Reuse the immutable input upload and one set of Gaussian
+/// scratch planes. A radius still has its own fence, f64 accumulation and
+/// cancellation boundary. The session is dropped before returning.
+pub fn blur_preview_field_controlled_progress(
+    backend: &dyn ComputeBackend, small: &ImageBuf,
+    plan: &spektrafilm_gpu::DiffusionGpuPlan,
+    checkpoint: impl FnMut() -> bool,
+    component_complete: impl FnMut(),
+) -> Option<Vec<f32>> {
+    if plan.sigmas.len() > 1 {
+        if let Some(blur) = backend.gaussian_blur_session(small) {
+            return accumulate_field(small, plan, checkpoint, component_complete, blur);
+        }
+    }
+    blur_scattered_field_controlled_progress(backend, small, plan, checkpoint, component_complete)
+}
+
+fn accumulate_field(
+    small: &ImageBuf,
+    plan: &spektrafilm_gpu::DiffusionGpuPlan,
     mut checkpoint: impl FnMut() -> bool,
     mut component_complete: impl FnMut(),
+    mut blur: impl FnMut(f32) -> ImageBuf,
 ) -> Option<Vec<f32>> {
     use rayon::prelude::*;
     if plan.sigmas.len() != plan.coeffs.len() || !checkpoint() { return None; }
     let mut acc = vec![0.0f64; small.data.len()];
     for (&sigma, cf) in plan.sigmas.iter().zip(plan.coeffs.iter()) {
         if !checkpoint() { return None; }
-        let blur = backend.gaussian_blur(small, sigma);
+        let blur = blur(sigma);
+        if blur.width != small.width || blur.height != small.height
+            || blur.data.len() != small.data.len() { return None; }
         acc.par_chunks_mut(3)
             .zip(blur.data.par_chunks(3))
             .for_each(|(a, b)| {

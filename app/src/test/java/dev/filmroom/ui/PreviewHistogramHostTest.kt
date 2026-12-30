@@ -96,6 +96,20 @@ class PreviewHistogramHostTest {
         } finally { b.recycle() }
     }
 
+    @Test fun partialFinalBandAndOffsetDoNotReusePixelsFromPreviousRows() {
+        val bitmap=bitmap(1040,70,Color.RED)
+        try {
+            val crop=PreviewHistogramInput(bitmap,7,9,1028,62) // 1021 columns x 53 rows
+            for(y in crop.top until crop.bottom)for(x in crop.left until crop.right)
+                bitmap.setPixel(x,y,if(y<crop.top+48)Color.BLACK else Color.WHITE)
+            val result=sample(crop)
+            assertEquals(1021*53,result.samples)
+            assertEquals(1021*48,result.bins[0])
+            assertEquals(1021*5,result.bins[127])
+            assertEquals(0,result.bins[27])
+        }finally{bitmap.recycle()}
+    }
+
     @Test fun sourceSelectionFollowsComparisonAndAdoptedCropNotPendingSettings() {
         val original = bitmap(256, 128, Color.BLACK)
         val processed = bitmap(256, 128, Color.WHITE)

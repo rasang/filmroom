@@ -86,7 +86,12 @@ class PhotoSource internal constructor(
         val file=linearFile ?: localFile
         return "$previewSnapshotGeneration:${file.length()}:${file.lastModified()}"
     }
+    internal val originalReuse=dev.filmroom.engine.OriginalReuseOwner()
     internal val detailGridCache=DetailGridCache()
+    internal val originalGridCache=DetailGridCache(original=true)
+    private fun releaseDetailCaches(){
+        try{detailGridCache.close()}finally{try{originalGridCache.close()}finally{originalReuse.close()}}
+    }
     internal val previewMetering=dev.filmroom.engine.PreviewMeteringCache<dev.filmroom.engine.PreviewMeteringResult>()
     private val detailLeaseLock=Any()
     private var detailReaders=0
@@ -99,8 +104,8 @@ class PhotoSource internal constructor(
     }
     private fun deleteVariantSpoolOnly(){linearFile?.let(RawDevelopmentCache::delete)}
     private fun deleteSourceFiles(){File(localFile.path+".imprint-time").delete();localFile.delete();deleteVariantSpoolOnly()}
-    internal fun discardVariantSpoolWhenUnused(){try{detailGridCache.close()}finally{previewMetering.close();synchronized(detailLeaseLock){if(!discardRequested){variantDiscardOnly=true;discardRequested=true;if(detailReaders==0)deleteVariantSpoolOnly()}}}}
-    internal fun discardWhenUnused(){try{detailGridCache.close()}finally{previewMetering.close();synchronized(detailLeaseLock){variantDiscardOnly=false;discardRequested=true;if(detailReaders==0)deleteSourceFiles()}}}
+    internal fun discardVariantSpoolWhenUnused(){try{releaseDetailCaches()}finally{previewMetering.close();synchronized(detailLeaseLock){if(!discardRequested){variantDiscardOnly=true;discardRequested=true;if(detailReaders==0)deleteVariantSpoolOnly()}}}}
+    internal fun discardWhenUnused(){try{releaseDetailCaches()}finally{previewMetering.close();synchronized(detailLeaseLock){variantDiscardOnly=false;discardRequested=true;if(detailReaders==0)deleteSourceFiles()}}}
     private val previewMutex=Mutex()
     private val previewCacheLock=Any()
     private var previewCacheReleased=false
@@ -125,7 +130,7 @@ class PhotoSource internal constructor(
         }
     }
     /** Drop cache ownership, not native memory: in-flight readers keep their own references. */
-    internal fun clearLinearPreview(){try{detailGridCache.close()}finally{synchronized(previewCacheLock){previewCacheReleased=true;cachedLinearPreview=null;previousLinearPreview=null}}}
+    internal fun clearLinearPreview(){try{releaseDetailCaches()}finally{synchronized(previewCacheLock){previewCacheReleased=true;cachedLinearPreview=null;previousLinearPreview=null}}}
 
     /** Safe basename only; can be retained in private preferences for process restore. */
     val cacheKey: String get() = localFile.name

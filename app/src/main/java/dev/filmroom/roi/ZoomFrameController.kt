@@ -1,6 +1,7 @@
 package dev.filmroom.roi
 
 import android.graphics.Bitmap
+import android.os.SystemClock
 import dev.filmroom.engine.EngineException
 import dev.filmroom.engine.EngineFailure
 import dev.filmroom.engine.NativeMemoryPolicy
@@ -18,6 +19,8 @@ import kotlin.math.abs
 interface ZoomFrameProvider : AutoCloseable {
     /** Optional cancellable input preparation only. Never render or publish here. */
     suspend fun prepareSource(photo:PhotoSource,revision:String) {}
+    /** Cheap state query. A preparation attempt can lose an idle reservation. */
+    fun zoomSourceReady(photo:PhotoSource,revision:String):Boolean=true
     suspend fun render(photo:PhotoSource, parameters:EditorState, baseBitmap:Bitmap, edge:Int, automatic:Boolean):Bitmap
     fun cancel()
     /** Drop decoded input and native stage leases after any pending read drains. */
@@ -83,6 +86,8 @@ class ZoomFrameController(
     private val refinementTimeoutMillis:Long=8_000,
     private val keepWarmMillis:Long=3_000,
     private val idleUpgradeMillis:Long=650,
+    // Only the view can validate the current bounds, crop snapshot and displayed base.
+    private val directViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
 ) : AutoCloseable {
     private class Key(val photo:PhotoSource,val parameters:EditorState) {
         val revision:String=photo.previewSourceRevision()
@@ -103,6 +108,7 @@ class ZoomFrameController(
     private var generation=0L
     private var job:Job?=null
     private var preparation:Job?=null
+    private var sourceAttempts=0
     private var expiry:Job?=null
     private var cachesInUse=false
     private var started=false
@@ -117,20 +123,43 @@ class ZoomFrameController(
     private var attemptEdge:Int?=null
     private var desired:Int?=null
     private var pressureBlocked=false
+    private var quietSince=SystemClock.uptimeMillis()
+    private var direct=false
+    private var declined=false
+    private var handingOff=false
+    private var gpuUncertain=false
+    internal val interactionPaused get()=coveredByPicker || parameterEditing
+    internal val originalBase:Bitmap? get()=base?.takeIf{direct && !it.isRecycled && allowNativeDetail}
+    /** Called on the main thread only by the still-current original session. */
+    internal fun originalFailed(reason:DetailFailure) {
+        if(closed)return
+        if(reason==DetailFailure.GpuCompletionUncertain) {
+            // Never probe around an unacknowledged GPU completion with another tier.
+            gpuUncertain=true
+            return
+        }
+        if(!direct)return
+        direct=false
+        declined=true
+        changed()
+        demand()
+    }
     private val zoomed get()=zoom.isFinite() && zoom>=ZoomFramePolicy.MIN_ZOOM
     private val fitView get()=fitEnabled && zoom.isFinite() && zoom>=1.0 && !zoomed
     val bitmap:Bitmap? get()=ready?.takeIf{!closed && front && allowed && (zoomed || fitView) && key?.same(readyKey)==true && !it.isRecycled}
     // A background upgrade must never turn the ordinary preview spinner back on.
     val loading:Boolean get()=!closed && front && allowed && started && zoomed
-    val failed:Boolean get()=failedEdge!=null || pressureBlocked
-    /** A real source region can overlay a settled whole frame. While a higher
-     * tier is pending (including its debounce) only that tier owns the worker. */
+    val failed:Boolean get()=failedEdge!=null || pressureBlocked || gpuUncertain
+    /** A real source region can overlay a settled whole frame or an explicitly
+     * authorized refined base. Never race a queued or draining zoom render. */
     val allowNativeDetail:Boolean get() {
         val source=key ?: return false
         val target=desired ?: return false
-        return zoom>=2.0 && !coveredByPicker && !parameterEditing && !pressureBlocked &&
-            !source.parameters.preImagingBorder && inFlight==0 && attemptEdge==null &&
-            (readyTier>=target || failedEdge==target) && bitmap!=null &&
+        if(closed || !front || !allowed || interactionPaused || pressureBlocked || declined ||
+            source.parameters.preImagingBorder || inFlight!=0 || attemptEdge!=null || handingOff)return false
+        if(direct)return base?.isRecycled==false
+        if(gpuUncertain)return false
+        return zoom>=2.0 && (readyTier>=target || failedEdge==target) && bitmap!=null &&
             maxOf(source.photo.originalWidth,source.photo.originalHeight)>readyEdge
     }
     /** Only a settled memory refusal with an acknowledged handoff can authorize
@@ -140,15 +169,19 @@ class ZoomFrameController(
         readyEdge==ZoomFramePolicy.FIRST_EDGE && key?.photo?.linearFile!=null && allowNativeDetail
     /** Retain ownership while cancelled JNI drains; only then may the ROI fallback start. */
     val ownsDetail:Boolean get()=!closed && front && allowed && desired!=null &&
-        (bitmap!=null || !failed || inFlight>0)
+        (bitmap!=null || !failed || inFlight>0 || gpuUncertain)
 
     fun bind(photo:PhotoSource?,parameters:EditorState,baseBitmap:Bitmap?,eligible:Boolean,compareOriginal:Boolean=false,exporting:Boolean=false,
-             idleUpgrade:Boolean=true) {
+             idleUpgrade:Boolean=true,viewportZoom:Double?=null,viewportMoving:Boolean=false) {
         if(closed)return
         val next=photo?.let{Key(it,parameters)}
         val same=key?.same(next)==true
         val newSource=key!=null && key?.samePhoto(next)!=true
-        if(!same)pressureBlocked=false
+        if(!same) {
+            pressureBlocked=false
+            declined=false
+            quietSince=SystemClock.uptimeMillis()
+        }
         val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters) && baseBitmap?.isRecycled==false
         if(!same || (allowed && !nextAllowed)) {
             invalidate(clear=true)
@@ -163,9 +196,9 @@ class ZoomFrameController(
         if(newSource || exporting)trimCaches()
         key=next;base=baseBitmap;allowed=nextAllowed
         // Never compete with QUICK or silently retry a failed 1536 admission.
-        fitEnabled=idleUpgrade && nextAllowed && baseBitmap!=null &&
+        fitEnabled=idleUpgrade && nextAllowed &&
             maxOf(baseBitmap.width,baseBitmap.height) in NativeMemoryPolicy.REFINED_PREVIEW_EDGE until ZoomFramePolicy.FIRST_EDGE
-        demand()
+        if(viewportZoom!=null)viewport(viewportZoom,viewportMoving) else demand()
     }
     fun viewport(zoom:Double,moving:Boolean=false) {
         if(closed)return
@@ -181,11 +214,13 @@ class ZoomFrameController(
         }
         val wasZoomed=zoomed
         val wasDeep=this.zoom>=2.0
+        if(moving || this.moving || this.zoom!=zoom)quietSince=SystemClock.uptimeMillis()
         this.zoom=zoom;this.moving=moving
         if(wasZoomed!=zoomed) {
             // A real gesture can retry a deferred idle tier. A StateFlow rebind
             // at fit must never clear pressure or start a retry loop.
             pressureBlocked=false
+            declined=false
             if(attemptEdge!=null && !started)invalidate(clear=false)
             failedEdge=null
             busyRetries=0
@@ -201,6 +236,7 @@ class ZoomFrameController(
     fun setParameterEditing(value:Boolean) {
         if(closed || parameterEditing==value)return
         parameterEditing=value
+        quietSince=SystemClock.uptimeMillis()
         if(value) {
             preparation?.cancel()
             if(attemptEdge!=null)invalidate(clear=false,resetFailure=false)
@@ -240,7 +276,7 @@ class ZoomFrameController(
         val previousDesired=desired
         desired=target
         if(previousDesired!=desired)changed()
-        if(pressureBlocked)return
+        if(pressureBlocked || gpuUncertain)return
         if(target==null) {
             preparation?.cancel()
             if(front && allowed && zoom.isFinite() && zoom<ZoomFramePolicy.MIN_ZOOM && input?.isRecycled==false) {
@@ -263,14 +299,38 @@ class ZoomFrameController(
         }
         cancelExpiry()
         if((attemptEdge ?: 0)>target)invalidate(clear=false,resetFailure=false)
-        if(coveredByPicker || parameterEditing || !scope.isActive)return
+        if(interactionPaused || !scope.isActive)return
+        // The high-detail region and whole-frame tiers share one native lane.
+        // Do not start new work or remove existing pixels for a moving pinch.
+        if(direct && moving)return
+        if(handingOff)return
+        val preferOriginal=zoom>=ORIGINAL_MIN_ZOOM && fitEnabled && !declined && failedEdge==null &&
+            readyTier<target && !source!!.parameters.preImagingBorder && maxOf(input!!.width,input.height)==NativeMemoryPolicy.REFINED_PREVIEW_EDGE &&
+            maxOf(source.photo.originalWidth,source.photo.originalHeight)>target &&
+            directViewport(source.photo,source.parameters,input) &&
+            (direct || source.revision==source.photo.previewSourceRevision())
+        if(preferOriginal && (!started || !moving)) {
+            // Avoid cancelling a running tier on a transient pinch. After UP
+            // yield even an active tier to the requested original region. Its
+            // finally block will retry demand only after JNI returns. Preserve
+            // the already displayed tier and its lease throughout the drain.
+            if(attemptEdge!=null)invalidate(clear=false,resetFailure=false)
+            if(inFlight>0 || direct || handingOff)return
+            if(cachesInUse || preparation?.isCompleted==false)handoffToOriginal()
+            else {direct=true;changed()}
+            return
+        }
+        if(direct){direct=false;changed()}
         // Use the pinch and settle window for the first linear input only.
         // Platform bitmap decodes are not interruptible. Borders may request
         // a different grid. Do not displace a warmed higher tier or retry on pan.
-        if(zoomed && readyTier<ZoomFramePolicy.FIRST_EDGE && !cachesInUse && preparation?.isCompleted!=false && inFlight==0 &&
+        if(zoomed && readyTier<ZoomFramePolicy.FIRST_EDGE && preparation?.isCompleted!=false && inFlight==0 &&
             source!!.photo.linearFile!=null && !source.parameters.preImagingBorder &&
-            maxOf(input!!.width,input.height)<ZoomFramePolicy.FIRST_EDGE) {
+            maxOf(input!!.width,input.height)<ZoomFramePolicy.FIRST_EDGE && failedEdge==null &&
+            (!cachesInUse || (!moving && sourceAttempts==1 && attemptEdge==null &&
+                !provider.zoomSourceReady(source.photo,source.revision)))) {
             cachesInUse=true
+            sourceAttempts++
             preparation=scope.launch {
                 try {provider.prepareSource(source.photo,source.revision)}
                 catch(cancelled:CancellationException){throw cancelled}
@@ -285,11 +345,33 @@ class ZoomFrameController(
         if(failedEdge==edge)return
         schedule(source!!,input,edge)
     }
+    /** The speculative read and its passive reservation must drain before
+     * original admission. A view change during that drain re-evaluates demand. */
+    private fun handoffToOriginal() {
+        val token=++generation
+        val previous=job
+        handingOff=true
+        val handoff=scope.launch(start=CoroutineStart.LAZY) {
+            try {
+                withContext(NonCancellable){previous?.join()}
+                ensureActive()
+                retireForOriginalDetail(token)
+                if(token==generation && fallbackGeneration!=token)declined=true
+            } finally {
+                handingOff=false
+                if(token==generation)job=null
+                demand()
+                changed()
+            }
+        }
+        job=handoff
+        handoff.start()
+    }
     private fun schedule(request:Key,input:Bitmap,edge:Int) {
         val token=++generation
         val previous=job
         attemptEdge=edge
-        val waitMillis=if(fitView || busyRetries!=0)idleUpgradeMillis else settleMillis
+        val idle=fitView || busyRetries!=0
         job=scope.launch(start=CoroutineStart.UNDISPATCHED) {
             var produced:Bitmap?=null
             var tokenLease:AutoCloseable?=null
@@ -298,9 +380,14 @@ class ZoomFrameController(
             try {
                 // Preserve the drain chain even if this queued request is itself cancelled.
                 withContext(NonCancellable){previous?.join()}
-                delay(waitMillis)
+                // Charge one quiet interval to the gesture, including time spent
+                // draining the previous request and producing the first tier.
+                // Always yield a frame for the intermediate bitmap.
+                delay(if(idle)idleUpgradeMillis else
+                    (settleMillis-(SystemClock.uptimeMillis()-quietSince)).coerceAtLeast(16L))
                 ensureActive()
-                if(token!=generation || !request.same(key) || desired==null || moving || parameterEditing || coveredByPicker)return@launch
+                if(token!=generation || !request.same(key) || desired==null || moving ||
+                    parameterEditing || coveredByPicker || gpuUncertain)return@launch
                 started=true;changed()
                 // Refinement is optional. Stop an expensive tier rather than leave the
                 // UI spinning forever. Cancellation does NOT release native ownership:
@@ -342,6 +429,7 @@ class ZoomFrameController(
             } catch(t:CancellationException) {
                 throw t
             } catch(error:Exception) {
+                if(error is EngineException && error.failure==EngineFailure.GPU_COMPLETION_UNCERTAIN)gpuUncertain=true
                 val budgetRejected=error is NativeWorkUnavailable ||
                     (error is EngineException && error.failure==EngineFailure.BUDGET)
                 if(token==generation && isActive && budgetRejected && error.suppressed.isEmpty() &&
@@ -360,7 +448,10 @@ class ZoomFrameController(
                 tokenLease?.close()
                 produced?.takeUnless{it.isRecycled}?.recycle()
                 if(token==generation){started=false;job=null;attemptEdge=null;changed();demand()}
-                else changed() // A retired native call may have held ROI ownership until now.
+                else {
+                    changed()
+                    if(enteredProvider && inFlight==0 && !closed && job===currentCoroutineContext()[Job])demand()
+                }
             }
         }
     }
@@ -369,6 +460,7 @@ class ZoomFrameController(
         // have finished. A source switch cannot trim twice or start its own read
         // while the previous generation is still returning those leases.
         val reading=preparation
+        sourceAttempts=0
         cachesInUse=false
         suspend fun releaseCaches()=try { provider.retireForOriginalDetail();true }
             catch(_:Exception){false}
@@ -391,12 +483,13 @@ class ZoomFrameController(
         // Keep the old job reference: the next request must join its native drain.
         started=false;attemptEdge=null;busyRetries=0
         if(resetFailure)failedEdge=null
-        if(clear){preparation?.cancel();clearReady()}
+        if(clear){direct=false;preparation?.cancel();clearReady()}
         changed()
     }
     private fun cancelExpiry(){expiry?.cancel();expiry=null}
     private fun trimCaches() {
         if(!cachesInUse)return
+        sourceAttempts=0
         cachesInUse=false
         provider.trimCaches()
     }

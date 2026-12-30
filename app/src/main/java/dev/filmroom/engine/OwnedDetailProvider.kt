@@ -87,7 +87,7 @@ private fun retainOriginalDetail(bytes:Long,memory:()->NativeMemorySnapshot,onPr
         override fun close()=held.close()
         override suspend fun <T> run(memory:()->NativeMemorySnapshot,work:suspend ()->T):T =
             (NativeWorkReservations.tryRunIdle(1L,memory,onPressure,
-                minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes()){Result.success(work())}
+                minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes(),busyAsFailure=true){Result.success(work())}
                 ?: throw NativeWorkUnavailable()).getOrThrow()
     }
 }
@@ -96,7 +96,15 @@ private fun retainOriginalDetail(bytes:Long,memory:()->NativeMemorySnapshot,onPr
 class OwnedDetailProvider internal constructor(
     private val suppliedRoot:File,private val suppliedApi:DetailNativeApi?,private val memory:()->NativeMemorySnapshot
 ) {
-    constructor(context:Context):this(context.applicationContext.dataDir.absoluteFile,null,{NativeWorkReservations.snapshot(context.applicationContext)})
+    private var power:android.os.PowerManager?=null
+    constructor(context:Context):this(context.applicationContext.dataDir.absoluteFile,null,{NativeWorkReservations.snapshot(context.applicationContext)}) {
+        power=context.applicationContext.getSystemService(android.os.PowerManager::class.java)
+    }
+    internal fun prefetchAllowed():Boolean=runCatching {
+        val manager=power ?: return@runCatching false
+        IdlePrewarmPolicy.eligible(true,manager.isPowerSaveMode,manager.isInteractive,manager.currentThermalStatus,
+            ExportWorkAdmissions.prewarmBlocked,!NativeWorkReservations.detailRetryIdle(),false)
+    }.getOrDefault(false)
     private val api:DetailNativeApi get()=try{suppliedApi ?: NativeDetailBridge}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")}
     private val root:File get()=suppliedRoot.canonicalFile
     private val sources:DetailSourceFactory get()=DetailSourceFactory(suppliedRoot,memory)
@@ -138,7 +146,7 @@ class OwnedDetailProvider internal constructor(
             if(!patchOnly && (NativeMemoryPolicy.chooseZoomBudgetMiB(snapshot) ?: 0)<512)throw NativeWorkUnavailable()
             if(patchOnly && photo.linearFile==null) {
                 // Do not decode or spool a large JPEG for an already blocked grid.
-                val preliminary=NativeWorkReservations.originalPatchBudget(snapshot)
+                val preliminary=NativeWorkReservations.originalPatchBudgetForOpen(snapshot,photo.originalReuse)
                 timing.admission(preliminary)
                 if(preliminary.budgetMiB==0)throw NativeWorkUnavailable()
             }
@@ -193,7 +201,7 @@ class OwnedDetailProvider internal constructor(
                 // can promise never to request a single full-viewport output.
                 val snapshot=memory()
                 val originalBudget=if(patches) {
-                    val sample=NativeWorkReservations.originalPatchBudget(snapshot)
+                    val sample=NativeWorkReservations.originalPatchBudgetForOpen(snapshot,photo.originalReuse)
                     timing.admission(sample)
                     request.put("originalPatchOnly",true)
                     sample.budgetMiB.takeIf{it>0} ?: throw NativeWorkUnavailable()
@@ -244,6 +252,12 @@ class OwnedDetailProvider internal constructor(
             retained=null // ownership transferred, including failures/cancellation during build
             owned=session
             if(pressureRequested.get()){session.close();throw DetailUnavailable("RESOURCE_PRESSURE")}
+            if(patches && capabilities.opt("originalReuseAbi")==1) {
+                photo.originalReuse.attach(sessionId,api) { bytes,retire ->
+                    NativeWorkReservations.retainOriginalCache(bytes,memory(),
+                        OriginalPatchBudget.workerSpareBytes+OriginalPatchBudget.DRIFT_BYTES,retire)
+                }
+            }
             session.build(admission.request,admission.peakBytes)
             job.ensureActive()
             timing.finish(DetailTimingTerminal.OPEN_READY)
@@ -267,7 +281,9 @@ class OwnedDetailSession internal constructor(
     private val api:DetailNativeApi,private val id:Long,val key:DetailKey,
     private val requestedGpu:Boolean,private val reservation:RetainedNativeWork,
     private val source:DetailSource,private val memory:()->NativeMemorySnapshot,
-    private val conversionDispatcher:CoroutineDispatcher=Dispatchers.Default,
+    // Packed region output needs only a checked bitmap copy. Keep it on the
+    // existing IO worker. CPU transfer still uses the compute dispatcher.
+    private val conversionDispatcher:CoroutineDispatcher?=null,
     val regionOutput:Boolean=false,
     internal val rgba8Output:Boolean=false,
     private val outputPool:PreviewBufferPool=PreviewBufferPool(32L*1024*1024),
@@ -357,7 +373,7 @@ class OwnedDetailSession internal constructor(
             // Keep session workers and the retained-work slot through postprocessing,
             // not merely through JNI: direct RGB, IntArray and bitmap still overlap.
             timing.mark(DetailTimingPoint.CONVERSION_START)
-            withContext(conversionDispatcher) {
+            withContext(conversionDispatcher ?: if(rgba8Output)Dispatchers.IO else Dispatchers.Default) {
                 fun checkCurrent(){
                     if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
                     synchronized(lock){if(closed)throw CancellationException("Detail retired")}

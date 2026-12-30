@@ -1,0 +1,337 @@
+package dev.filmroom.roi
+
+import android.app.Activity
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Looper
+import android.view.MotionEvent
+import dev.filmroom.crop.CropSnapshot
+import dev.filmroom.engine.DetailUnavailable
+import dev.filmroom.engine.NativeWorkUnavailable
+import dev.filmroom.engine.OriginalRegionGrid
+import dev.filmroom.io.PhotoLimits
+import dev.filmroom.io.PhotoSource
+import dev.filmroom.model.EditorState
+import dev.filmroom.ui.PhotoView
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.time.Duration
+
+/** Runs both owners and the real Canvas integration. No native or device timing assumptions. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[29],application=Application::class)
+class DirectOriginalHostTest {
+    private fun advance(ms:Long)=shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+    private fun await(predicate:()->Boolean) {
+        repeat(1000) {advance(3);if(predicate())return;Thread.sleep(2)}
+        error("Timed out")
+    }
+    private class Fixture : AutoCloseable {
+        val app=RuntimeEnvironment.getApplication()
+        val view=PhotoView(app)
+        val source=PhotoSource(File("raw"),"original","image/x-adobe-dng",6144,8192,0,linearFile=File("raw.linear"))
+        val params=EditorState(filmBorder=false,useGpu=true)
+        val base=Bitmap.createBitmap(1152,1536,Bitmap.Config.ARGB_8888).apply{eraseColor(Color.MAGENTA)}
+        val fake=EditorDetailControllerTest.FakeProvider().apply{regionGrid=OriginalRegionGrid(448,448)}
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
+        val frames=mutableListOf<Int>()
+        var gate:CompletableDeferred<Unit>?=null
+        var handoffs=0
+        var reads=0
+        val zoom=ZoomFrameController(object:ZoomFrameProvider {
+            override suspend fun prepareSource(photo:PhotoSource,revision:String){reads++}
+            override suspend fun retireForOriginalDetail(){handoffs++;gate?.let{it.await()}}
+            override suspend fun render(photo:PhotoSource,parameters:EditorState,baseBitmap:Bitmap,edge:Int,automatic:Boolean):Bitmap {
+                frames+=edge
+                val size=PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
+                return Bitmap.createBitmap(size.width,size.height,Bitmap.Config.ARGB_8888)
+            }
+            override fun cancel(){}
+            override fun close(){}
+        },scope,{present()},{_,_->AutoCloseable{}},directViewport=view::canStartOriginal)
+        fun present(){
+            view.presentZoomFrame(zoom.bitmap,zoom.ownsDetail,zoom.allowNativeDetail,zoom.allowFallbackWarmup,
+                zoom.originalBase,zoom.interactionPaused,false)
+        }
+        init {
+            view.layout(0,0,225,300)
+            view.configureDetail(fake)
+            view.onOriginalFailure=zoom::originalFailed
+            view.onZoomViewportChanged=zoom::viewport
+        }
+        fun bind(photo:PhotoSource=source,parameters:EditorState=params,bitmap:Bitmap=base,
+                 eligible:Boolean=true,compare:Boolean=false,exporting:Boolean=false,live:Boolean=false) {
+            view.updatePresentation {
+                view.bitmap=bitmap
+                view.bindDetail(photo,parameters,eligible && !exporting,compare,presentedBorder=true)
+                view.bindCrop(CropSnapshot.create(bitmap.width,bitmap.height,photo.originalWidth,photo.originalHeight,parameters.crop),
+                    bitmap,parameters.crop,false){_,_->}
+                zoom.bind(photo,parameters,bitmap,eligible,compare,exporting,idleUpgrade=!live,
+                    viewportZoom=view.viewport.zoom,viewportMoving=view.zoomViewportMoving)
+                present()
+            }
+        }
+        fun deep(){view.restoreViewerState(floatArrayOf(4f,.5f,.5f));bind()}
+        override fun close(){gate?.complete(Unit);zoom.close();scope.cancel();view.close();base.recycle()}
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun refinedBaseIsTemporaryAndEveryVisiblePixelComesFromOriginalCells() {
+        Fixture().use { f->
+            val output=Bitmap.createBitmap(225,300,Bitmap.Config.ARGB_8888)
+            try {
+                f.deep()
+                assertSame(f.base,f.zoom.originalBase)
+                assertTrue(f.zoom.ownsDetail)
+                assertNull(f.zoom.bitmap)
+                f.view.draw(Canvas(output))
+                assertEquals(Color.MAGENTA,output.getPixel(110,150))
+                repeat(3) { index->
+                    if(index>0)f.view.pan(27.0,-15.0)
+                    await{f.view.detailStatus.phase==DetailPhase.Ready && f.view.detailStatus.readyCells>1}
+                    f.view.draw(Canvas(output))
+                    val pixels=IntArray(output.width*output.height)
+                    output.getPixels(pixels,0,output.width,0,0,output.width,output.height)
+                    assertTrue("hole or seam on pan $index",pixels.all{it==Color.GREEN})
+                }
+                advance(3_000)
+                assertEquals(1,f.fake.openCalls)
+                assertEquals(0,f.reads)
+                assertTrue(f.frames.isEmpty())
+                assertEquals(ORIGINAL_REGION_REVISION,f.view.detailKey?.algorithmRevision)
+                f.bind(compare=true)
+                assertNull(f.view.detailKey)
+                f.view.draw(Canvas(output))
+                assertEquals(Color.MAGENTA,output.getPixel(110,150))
+            } finally {output.recycle()}
+        }
+    }
+
+    @Test fun failedOpenFailedTileAndMissingActualDrawEachFallBackExactlyOnce() {
+        for(mode in listOf("admission","tile","noDraw"))Fixture().use { f->
+            when(mode){
+                "admission"->f.fake.openFailure=NativeWorkUnavailable()
+                "tile"->f.fake.tileFailure=DetailUnavailable("BUDGET_EXCEEDED")
+            }
+            f.deep()
+            if(mode=="noDraw"){
+                await{f.view.detailStatus.phase==DetailPhase.Ready && f.view.detailStatus.readyCells>0}
+                assertTrue(f.frames.isEmpty())
+                advance(2_500)
+            }
+            await{f.frames.size>=2}
+            repeat(5){f.bind();f.view.pan(1.0,0.0)}
+            advance(5_500)
+            assertEquals(mode,listOf(2048,3072),f.frames)
+            assertEquals(mode,1,f.fake.openCalls)
+            assertEquals(3072,f.view.zoomFrame?.height)
+            assertFalse(f.zoom.allowNativeDetail)
+            assertNull(f.view.detailKey)
+            assertNull(f.zoom.originalBase)
+        }
+    }
+    @Test fun validPixelsButTooManyCellsResumeHdWithoutWaitingForTheWatchdog() {
+        Fixture().use { f->
+            f.fake.regionGrid=OriginalRegionGrid(64,64)
+            f.deep()
+            advance(600)
+            assertEquals(listOf(2048,3072),f.frames)
+            assertTrue(f.fake.sessions.single().calls.isEmpty())
+            assertEquals(0L,f.view.detailCacheBytes)
+            assertNull(f.zoom.originalBase)
+        }
+    }
+    @Test fun unknownGpuCompletionNeverFallsBackToAnotherSubmission() {
+        Fixture().use { f->
+            f.fake.openFailure=DetailUnavailable("GPU_COMPLETION_UNCERTAIN")
+            f.deep()
+            repeat(6){advance(1000);f.bind()}
+            assertEquals(DetailFailure.GpuCompletionUncertain,f.view.detailStatus.failure)
+            assertTrue(f.frames.isEmpty());assertEquals(1,f.fake.openCalls)
+            f.view.resetZoom();advance(1000)
+            assertTrue(f.frames.isEmpty())
+        }
+    }
+    @Test fun directPromotionWaitsForZoomDrainAndRechecksCurrentViewport() {
+        for(exit in listOf("keep","shrink","background","export"))Fixture().use { f->
+            f.gate=CompletableDeferred()
+            f.bind()
+            f.view.pinch(1.5,100.0,100.0)
+            assertEquals(1,f.reads)
+            f.view.pinch(3.0,100.0,100.0)
+            advance(1000)
+            assertEquals(1,f.handoffs)
+            assertFalse(f.zoom.allowNativeDetail)
+            assertEquals(0,f.fake.openCalls)
+            when(exit){
+                "shrink"->f.view.pinch(.4,100.0,100.0)
+                "background"->{f.view.setForeground(false);f.zoom.foreground(false)}
+                "export"->f.bind(exporting=true)
+            }
+            f.gate!!.complete(Unit)
+            advance(600)
+            assertEquals(exit,if(exit=="keep")1 else 0,f.fake.openCalls)
+            assertEquals(exit,if(exit=="shrink")listOf(2048) else emptyList(),f.frames)
+        }
+    }
+    @Test fun pickerAndUntouchedSliderRetainOnlyOneBoundedPaidSession() {
+        Fixture().use { f->
+            f.deep()
+            await{f.view.detailCacheBytes>0}
+            val first=f.fake.sessions.single()
+            f.zoom.setParameterEditing(true)
+            assertNull(f.view.detailKey)
+            advance(1500)
+            f.zoom.setParameterEditing(false)
+            assertSame(first.key,f.view.detailKey)
+            f.zoom.setPickerCovered(true)
+            assertEquals(DetailPhase.Paused,f.view.detailStatus.phase)
+            advance(500)
+            f.zoom.setPickerCovered(false)
+            assertSame(first.key,f.view.detailKey)
+            f.zoom.setPickerCovered(true)
+            repeat(5){advance(450);f.bind()}
+            await{first.closed}
+            assertEquals(0L,f.view.detailCacheBytes)
+            assertEquals(1,f.fake.openCalls)
+            f.zoom.setPickerCovered(false)
+            await{f.fake.openCalls==2}
+            f.zoom.setParameterEditing(true)
+            f.bind(parameters=f.params.copy(brightness=.2f),eligible=false)
+            assertNull(f.view.detailKey)
+            await{f.fake.sessions.last().closed}
+            assertEquals(0L,f.view.detailCacheBytes)
+        }
+    }
+    @Test fun quickStaleAndComposedUnderlaysCannotAuthorizeDirectOriginal() {
+        Fixture().use { f->
+            f.deep()
+            val other=Bitmap.createBitmap(384,512,Bitmap.Config.ARGB_8888)
+            try {
+                assertTrue(f.view.canStartOriginal(f.source,f.params,f.base))
+                assertFalse(f.view.canStartOriginal(f.source,f.params.copy(brightness=.1f),f.base))
+                assertFalse(f.view.canStartOriginal(f.source,f.params,other))
+                f.bind(bitmap=other)
+                assertNull(f.zoom.originalBase)
+                f.bind(parameters=f.params.copy(filmBorder=true,filmBorderStage=1))
+                assertNull(f.zoom.originalBase)
+                f.bind(live=true)
+                assertNull(f.zoom.originalBase)
+                f.bind(eligible=false)
+                assertNull(f.zoom.originalBase)
+                f.bind(compare=true)
+                assertNull(f.zoom.originalBase)
+                f.bind(exporting=true)
+                assertNull(f.zoom.originalBase)
+                f.bind()
+                assertSame(f.base,f.zoom.originalBase)
+                f.view.pinch(.75,110.0,150.0) // 50 MP at 3x still exceeds the sample cap.
+                assertNull(f.zoom.originalBase)
+                advance(1000)
+                assertEquals(listOf(2048,3072),f.frames)
+                assertTrue(f.fake.initialRegions.size<=1) // at most a hidden HD prewarm
+                assertNull(f.view.detailKey)
+            } finally {other.recycle()}
+        }
+    }
+    @Test fun sustainedInwardRawPinchWarmsLatestPositionWithoutDispatchingVisibleWork() {
+        for(outcome in listOf("promote","reverse","busy","nonLinear","power"))Fixture().use { f->
+            val photo=if(outcome=="nonLinear")PhotoSource(File("jpeg"),"jpeg","image/jpeg",6144,8192,0) else f.source
+            f.view.restoreViewerState(floatArrayOf(4f,.5f,.5f))
+            var focus:Pair<Double,Double>?=3000.0 to 4200.0
+            val provider=object:EditorDetailProvider by f.fake {override fun prefetchAllowed()=outcome!="power"}
+            val c=EditorDetailController(provider,f.view.viewport,{},retryIdle={outcome!="busy"},warmFocus={focus})
+            try {
+                c.bind(photo,f.params,true,originalGrid=true,directOriginal=true,moving=true)
+                advance(60)
+                assertEquals(0,f.fake.openCalls)
+                if(outcome=="reverse")focus=null
+                f.view.viewport.drag(15.0,12.0)
+                c.demand(true)
+                advance(45)
+                if(outcome=="promote"){
+                    val session=f.fake.sessions.single()
+                    assertEquals(f.view.viewport.visibleRect(session.key),f.fake.initialRegions.single())
+                    assertTrue(session.calls.isEmpty())
+                    assertNull(c.key)
+                }else assertTrue(f.fake.sessions.isEmpty())
+                c.demand(false)
+                await{c.cacheBytes>0}
+                assertEquals(1,f.fake.openCalls)
+            }finally{c.close()}
+        }
+    }
+    @Test fun transientContentionUsesReleaseNotificationsAndCapsRetries() {
+        for(stuck in listOf(false,true))Fixture().use { f->
+            f.view.restoreViewerState(floatArrayOf(4f,.5f,.5f))
+            var signals=0
+            val failures=mutableListOf<DetailFailure>()
+            val c=EditorDetailController(f.fake,f.view.viewport,{},originalFailed={failures+=it},
+                awaitIdle={signals++;if(!stuck)f.fake.openFailure=null;true})
+            try {
+                f.fake.openFailure=DetailUnavailable("WORKER_BUSY")
+                c.bind(f.source,f.params,true,originalGrid=true,directOriginal=true)
+                advance(600)
+                if(stuck){
+                    assertEquals(2,signals);assertEquals(3,f.fake.openCalls)
+                    assertEquals(listOf(DetailFailure.WorkerBusy),failures)
+                    advance(30_000);assertEquals(3,f.fake.openCalls)
+                } else {
+                    assertEquals(1,signals);assertEquals(2,f.fake.openCalls)
+                    assertNotNull(c.key);assertTrue(failures.isEmpty())
+                }
+            } finally {c.close()}
+        }
+    }
+    @Test fun viewportPlanningCoalescesMovesAndFlushesCancelImmediately() {
+        val activity=Robolectric.buildActivity(Activity::class.java).setup()
+        val view=PhotoView(activity.get())
+        try {
+            activity.get().setContentView(view)
+            view.layout(0,0,360,480)
+            view.configureDetail(EditorDetailControllerTest.FakeProvider())
+            view.pinch(4.0,180.0,240.0)
+            val events=mutableListOf<Boolean>()
+            view.onZoomViewportChanged={_,moving->events+=moving}
+            fun event(action:Int,t:Long,x:Float) {
+                val e=MotionEvent.obtain(100,t,action,x,200f,0)
+                try{view.onTouchEvent(e)}finally{e.recycle()}
+            }
+            event(MotionEvent.ACTION_DOWN,100,160f)
+            repeat(20){event(MotionEvent.ACTION_MOVE,101L+it,160f+it)}
+            assertTrue(view.viewport.centerX<.5)
+            assertEquals(listOf(true),events)
+            event(MotionEvent.ACTION_CANCEL,130,180f)
+            assertEquals(listOf(true,false),events)
+            advance(32)
+            assertEquals(1,events.count{it})
+        } finally {view.close();activity.pause().stop().destroy()}
+    }
+    @Test fun admissionIncludesBothSamplingGuttersAndFocalPredictionStaysInsideImage() {
+        val source=PhotoSource(File("wide"),"wide","image/jpeg",8192,6144,0)
+        fun fits(rect:PixelRect)=originalVisibleRegion(source){rect}!=null
+        assertTrue(fits(PixelRect(1,1,4095,1151))) // 4096 × 1152
+        assertFalse(fits(PixelRect(1,1,4096,1151)))
+        assertFalse(fits(PixelRect(1,1,4095,1152)))
+        assertTrue(fits(PixelRect(0,0,4095,1151)))
+        assertFalse(fits(PixelRect(-1,0,100,100)))
+        val current=PixelRect(300,550,5300,4350)
+        val centered=current.warmHint(2.0)
+        val predicted=current.warmHint(2.0,5100.0 to 800.0)
+        assertTrue(current.covers(predicted))
+        assertTrue(predicted.top<centered.top && predicted.left>centered.left)
+        assertEquals(centered.width,predicted.width)
+        assertEquals(centered.height,predicted.height)
+    }
+}

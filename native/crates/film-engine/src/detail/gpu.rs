@@ -3,7 +3,9 @@
 //! This is not CPU exactness, full-resolution export, or an RGBA-upload shortcut.
 use super::{CancellationToken, DetailConfig, DetailError, DetailPerformance, PregrainMetrics, Rect, ResourcePlan, CELL, MIB};
 use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext};
-use spektrafilm_gpu::{PreviewCameraField, PreviewOutput, wgpu_backend::WgpuBackend};
+use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput, wgpu_backend::WgpuBackend};
+mod reuse;
+pub(crate) use reuse::ReuseSlot;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(not(unix))]
@@ -22,6 +24,22 @@ impl From<DetailError> for BuildFailure {fn from(e: DetailError) -> Self {Self::
 pub(super) fn check_completion(cancel: &CancellationToken) -> Result<(), DetailError> {
     crate::mobile::gpu_completion_guard().map_err(|_| DetailError::GpuCompletionUncertain)?;
     cancel.check()
+}
+struct BatchSample { counts:[u64;8], times:[f64;8] }
+impl BatchSample {
+    fn begin(backend:&WgpuBackend)->Self {
+        backend.take_preview_longest_ms();
+        Self{counts:backend.thread_preview_counts(),times:backend.thread_preview_ms()}
+    }
+    fn finish(self,backend:&WgpuBackend)->super::DetailBatches {
+        let counts=backend.thread_preview_counts();
+        let times=backend.thread_preview_ms();
+        super::DetailBatches {
+            stage_counts:std::array::from_fn(|i|counts[i].saturating_sub(self.counts[i])),
+            stage_wait_ms:std::array::from_fn(|i|(times[i]-self.times[i]).max(0.)),
+            longest_wait_ms:backend.take_preview_longest_ms(),
+        }
+    }
 }
 struct CachedTile { values: Vec<f32>, touched: u64 }
 #[derive(Default)]
@@ -51,7 +69,10 @@ pub(super) struct GpuDetail {
     original_grid: bool,
     proof_key: (usize, usize),
     backend: &'static WgpuBackend,
-    fields: DiffusionScatteredFields,
+    fields: CheckedPreviewFields<DiffusionScatteredFields>,
+    source_stamp: Option<reuse::Stamp>,
+    // Armed only after a validated complete scientific proof.
+    reuse: Option<reuse::Lease>,
     width: usize, height: usize,
     core_width: usize, core_height: usize, halo: usize,
     expanded_width: usize, expanded_height: usize,
@@ -65,6 +86,16 @@ pub(super) struct GpuDetail {
     pub metered_ev: Option<f32>,
     pub metrics: PregrainMetrics,
     pub(super) performance: DetailPerformance,
+}
+
+/// A read-ahead hint only for a guaranteed contiguous continuation of
+/// the original camera prepass. Never widen sparse/panning ROI reads.
+#[cfg(any(target_os="android",target_os="linux"))]
+fn camera_read_ahead(width:usize,height:usize,rect:Rect)->Option<(usize,usize)> {
+    if rect.x!=0 || rect.w!=width || rect.y+rect.h>=height {return None;}
+    let next=rect.y+rect.h;
+    let length=((height-next).min(rect.h)*width*12).min(512*1024);
+    (length>0).then_some((next*width*12,length))
 }
 
 fn read_rect(source: &File, full_width: usize, full_height: usize, rect: Rect,
@@ -260,9 +291,21 @@ fn original_shape(view:Rect,full:[usize;2],base:[usize;2],halo:usize)->Option<[u
     (original_count(view,best[0],best[1])<=MAX_ORIGINAL_CELLS).then_some(best)
 }
 
+impl Drop for GpuDetail {
+    fn drop(&mut self) {
+        let Some(lease)=self.reuse.take() else{return;};
+        if self.failed.load(Ordering::Acquire) || !self.backend.is_healthy()
+            || self.source_stamp.is_none() || self.source_stamp!=reuse::Stamp::read(&self.source){return;}
+        if let Ok(cache)=self.cache.get_mut() {
+            lease.park(self.fields.take(),std::mem::take(&mut cache.tiles));
+        }
+    }
+}
+
 impl GpuDetail {
     pub(super) fn build(pipe: &Pipeline, source: File, config: &DetailConfig,
-                        plan: &ResourcePlan, cancel: &CancellationToken) -> Result<Self, BuildFailure> {
+                        plan: &ResourcePlan, cancel: &CancellationToken,
+                        slot: Option<std::sync::Arc<ReuseSlot>>) -> Result<Self, BuildFailure> {
         check_completion(cancel)?;
         // Never derive AE from the visible crop or fold it into the user's
         // compensation (which would alter print normalization/calibration).
@@ -329,20 +372,60 @@ impl GpuDetail {
         } else {(core_width,core_height,tile.expanded_width as usize,tile.expanded_rows as usize)};
         let key=initial_cell(config.initial_region,full[0],full[1],core_width as usize,core_height as usize)?;
         let before=backend.thread_submits();
+        let build_batches=BatchSample::begin(backend);
         let fields_started=Instant::now();
         let mut read_error=None;
         let mut bytes_read=0;
         let limit = u64::from(prepass.expanded_width) * u64::from(prepass.expanded_rows);
+        let source_stamp=if config.original_grid {reuse::Stamp::read(&source)} else {None};
+        let (lease,mut incoming)=slot.and_then(|s| {
+            let keys=reuse::Keys::new(config,pipe,source_stamp?,s.assets(config)?,[prepass.width,prepass.rows],
+                limit,[core_width as usize,core_height as usize,halo as usize],
+                backend.adapter_name(),binding)?;
+            s.take(keys,plan.stage_cache_bytes)
+        }).map_or_else(||(None,reuse::Incoming::default()),|(lease,found)|(Some(lease),found));
         let read = |x:u32,y:u32,w:u32,h:u32| {
             if config.original_grid && u64::from(w)*u64::from(h) > limit { return None; }
             match read_rect(&source,config.width as usize,config.height as usize,
                 Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize},cancel) {
-                Ok(v)=>{bytes_read+=v.len() as u64*4;Some(v)}, Err(e)=>{read_error=Some(e);None}
+                Ok(v)=>{
+                    // Hint at most one prefix while the GPU consumes this
+                    // strip. No extra user-space buffer or in-flight reader,
+                    // no correctness dependency on kernel support.
+                    #[cfg(any(target_os="android",target_os="linux"))]
+                    if config.original_grid && check_completion(cancel).is_ok() {
+                        use std::os::fd::AsRawFd;
+                        let r=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
+                        if let Some((pos,len))=camera_read_ahead(config.width as usize,config.height as usize,r) {
+                            // SAFETY: a borrowed live descriptor, no pointer or ownership transfer.
+                            unsafe {libc::posix_fadvise(source.as_raw_fd(),pos as _,len as _,libc::POSIX_FADV_WILLNEED);}
+                        }
+                    }
+                    bytes_read+=v.len() as u64*4;
+                    Some(v)
+                }, Err(e)=>{read_error=Some(e);None}
             }
         };
-        let fields = if config.original_grid {
-            pipe.diffusion_scattered_fields_gpu_preview_bounded([config.width,config.height],
-                [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend)
+        let field_hit=incoming.fields.is_some();
+        let front_hit=incoming.front.is_some();
+        let fields = if let Some(fields)=incoming.fields.take() {
+            Some(fields)
+        } else if let Some(small)=incoming.front.take() {
+            let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
+            let result=camera.filter(|p|print.is_none() && p.small_w==small.width && p.small_h==small.height)
+                .and_then(|plan|{
+                    let field=spektrafilm_model::diffusion::blur_preview_field_controlled_progress(
+                        backend,&small,&plan,||check_completion(cancel).is_ok(),||{})?;
+                    Some(DiffusionScatteredFields{camera:Some(spektrafilm_core::pipeline::DiffusionScattered{
+                        disk:None,field,small_w:plan.small_w,small_h:plan.small_h,d:plan.d,p_s:plan.p_s,crop:None,
+                    }),..Default::default()})
+                });
+            if let Some(owner)=&lease {owner.capture_front(small);}
+            result
+        } else if config.original_grid {
+            pipe.diffusion_scattered_fields_gpu_preview_bounded_capture([config.width,config.height],
+                [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend,
+                |small|if let Some(owner)=&lease {owner.capture_front(small);})
         } else {
             pipe.diffusion_scattered_fields_gpu_tiled_controlled(config.width,config.height,
                 core_width,core_height,read,||check_completion(cancel).is_ok(),backend)
@@ -361,14 +444,21 @@ impl GpuDetail {
         if retained.checked_add(psf).is_none_or(|bytes|bytes>main_bytes) {
             return Err(BuildFailure::Fallback("gpu_global_field_capacity_exceeded"));
         }
+        let fields=CheckedPreviewFields::new(fields,|f|f.camera.as_ref()
+                .filter(|cam|cam.disk.is_none()).map(|cam|&cam.field))
+            .ok_or(BuildFailure::Fallback("gpu_global_field_execution_failed"))?;
+        if let Some(stamp)=source_stamp {stamp.check(&source)?;}
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
         let mut ctx=Self {
-            source, original_grid:config.original_grid, proof_key:key, backend, fields,
+            source, original_grid:config.original_grid, proof_key:key, backend, fields, source_stamp, reuse:None,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
             expanded_width,expanded_height,expanded_pixel_limit:expanded_width*expanded_height,
             cache_limit:plan.stage_cache_bytes,cache:Mutex::new(Cache::default()),
-            performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),..Default::default()},
+            performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),
+                camera_field_hits:lease.as_ref().map(|_|u64::from(field_hit)),
+                camera_front_hits:lease.as_ref().map(|_|u64::from(front_hit)),
+                ..Default::default()},
             failed:AtomicBool::new(false),completed_submits:AtomicU64::new(backend.thread_submits().saturating_sub(before)),
             brightness:2f64.powf(config.params.brightness_ev),pitch,
             metered_ev:if pipe.params.camera.auto_exposure {pipe.params.camera.preview_metered_ev} else {None},
@@ -383,7 +473,7 @@ impl GpuDetail {
         let pixels=expanded_width*expanded_height;
         let scope=config.original_grid.then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
-        let (values,can_expand)=match ctx.render_one(pipe,core,None,cancel,&mut DetailPerformance::default(),&mut window) {
+        let (values,can_expand)=match ctx.render_one(pipe,core,cancel,&mut DetailPerformance::default(),&mut window) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -404,13 +494,25 @@ impl GpuDetail {
         }
         if ctx.completed_submits()==0 {return Err(BuildFailure::Fallback("gpu_no_confirmed_scientific_submits"));}
         {let mut cache=ctx.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
+         // Always keep the freshly confirmed proof, even when there is a
+         // brightness hit on all surrounding cores. Never borrow stale GPU handles.
+         incoming.tiles.remove(&proof);
+         cache.tiles=incoming.tiles;
+         cache.clock=cache.tiles.values().map(|v|v.touched).max().unwrap_or(0);
+         cache.bytes=cache.tiles.values().map(|v|v.values.capacity()*4).sum();
          cache.input=window;
          cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
          ctx.insert(&mut cache,proof,values);}
         ctx.performance.proof_tile_ms=Some(proof_started.elapsed().as_secs_f64()*1000.);
         ctx.performance.gpu_submit_delta=Some(backend.thread_submits().saturating_sub(before));
+        if config.original_grid {ctx.performance.batches=Some(build_batches.finish(backend));}
+        if lease.is_some() {
+            ctx.performance.linear_tiles_restored=ctx.cache.lock().ok().map(|c|c.tiles.len().saturating_sub(1) as u64);
+        }
         ctx.metrics.elapsed_ms=started.elapsed().as_secs_f64()*1000.;
         check_completion(cancel)?;
+        if let Some(stamp)=source_stamp {stamp.check(&ctx.source)?;}
+        ctx.reuse=lease;
         Ok(ctx)
     }
     pub(super) fn completed_submits(&self) -> u64 {self.completed_submits.load(Ordering::Acquire)}
@@ -440,7 +542,7 @@ impl GpuDetail {
         cache.bytes+=bytes;
         cache.tiles.insert(key,CachedTile{values,touched:cache.clock});
     }
-    fn render_one(&self,pipe:&Pipeline,core:Rect,camera:Option<PreviewCameraField<'_>>,
+    fn render_one(&self,pipe:&Pipeline,core:Rect,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
                   window:&mut Option<SourceWindow>)->Result<(Vec<f32>,bool),DetailError> {
         check_completion(cancel)?;
@@ -470,7 +572,7 @@ impl GpuDetail {
                 } else {
                     PreviewOutput::for_region(&input,full,rect(outer),rect(core),&mut values)?
                 };
-                if let Some(field)=camera {tile.set_camera_field(field);}
+                if let Some(field)=self.fields.camera_field() {tile.set_camera_field(field);}
                 pipe.process_gpu_preview_into(&mut tile,self.backend,Some(&self.fields),
                     ||check_completion(cancel).is_ok())?;
                 can_expand=tile.supports_original_patch();
@@ -515,17 +617,9 @@ impl GpuDetail {
                     values.extend_from_slice(&display([pixel[0] as f64,pixel[1] as f64,pixel[2] as f64])?);
                 }
             }
-        } else if self.brightness!=1. || pipe.params.io.output_color_space!="sRGB" {
-            // PreviewOutput already checked all expanded values. Preserve the
-            // original double-precision color/exposure order only on this core.
-            for row in values.chunks_exact_mut(core.w*3) {
-                check_completion(cancel)?;
-                for pixel in row.chunks_exact_mut(3) {
-                    let rgb=display([pixel[0] as f64,pixel[1] as f64,pixel[2] as f64])?;
-                    pixel.copy_from_slice(&rgb);
-                }
-            }
         }
+        // Original tiles stay in the native linear output space. Transform
+        // the requested sample once, after joining hits and fresh cores.
         check_completion(cancel)?;
         *performance.result_copy_ms.get_or_insert(0.)+=copy_started.elapsed().as_secs_f64()*1000.;
         // Keep at most one successfully validated expanded input, never more
@@ -572,14 +666,17 @@ impl GpuDetail {
         // the old route if they are already resident, or if this request needs
         // subdivision. The 128-cell check above always precedes this fast path.
         let canonical=|i:usize| self.core(first.0+i%columns,first.1+i/columns);
-        let compact=total>1 && self.single_patch(demand)
+        // Tight edge cells use the same global coordinates, physical halo
+        // and display gutter. A resident canonical/proof tile still wins.
+        let compact=(total>1 || demand!=canonical(0)) && self.single_patch(demand)
             && !(0..total).all(|i|cache.tiles.contains_key(&canonical(i)));
         let total=if compact {1} else {total};
         let group=if self.original_grid {total} else {1};
         let mut missing=Vec::with_capacity(group);
         let pixels=self.expanded_pixel_limit;
         let mut scope=None;
-        let mut camera=None;
+        if let Some(stamp)=self.source_stamp {stamp.check(&self.source)?;}
+        let batches=self.original_grid.then(||BatchSample::begin(self.backend));
         for start in (0..total).step_by(group) {
             missing.clear();
             // Consume all current hits before inserting any misses. Otherwise
@@ -609,9 +706,6 @@ impl GpuDetail {
                     // Exactly one group of original cells. A hit issues no GPU work.
                     // All exits before the last successful check drop the live pool.
                     scope=Some(self.backend.original_tile_scope(missing.len(),pixels,cache.scratch.take()));
-                    if let Some(field)=self.fields.camera.as_ref().filter(|f|f.disk.is_none()) {
-                        camera=Some(PreviewCameraField::new(&field.field).ok_or(DetailError::GpuExecutionFailed)?);
-                    }
                 }
                 missing.sort_unstable_by_key(|&cell| {
                     let dx=(2*cell.x+cell.w).abs_diff(2*demand.x+demand.w) as u64;
@@ -624,7 +718,7 @@ impl GpuDetail {
                 let payload=self.payload(cell);
                 *performance.tile_cache_misses.as_mut().unwrap()+=1;
                 let mut window=cache.input.take();
-                let (values,_)=self.render_one(pipe,payload,camera,cancel,&mut performance,&mut window)?;
+                let (values,_)=self.render_one(pipe,payload,cancel,&mut performance,&mut window)?;
                 let started=Instant::now();
                 copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                 *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
@@ -640,6 +734,26 @@ impl GpuDetail {
             cache.scratch=self.backend.finish_original_tiles(s,pixels);
         }
         performance.gpu_submit_delta=Some(self.backend.thread_submits().saturating_sub(before));
+        if let Some(batches)=batches {performance.batches=Some(batches.finish(self.backend));}
+        if self.original_grid && (self.brightness!=1. || pipe.params.io.output_color_space!="sRGB") {
+            let started=Instant::now();
+            for row in output.chunks_exact_mut(sample.w*3) {
+                check_completion(cancel)?;
+                for pixel in row.chunks_exact_mut(3) {
+                    let rgb=[pixel[0] as f64,pixel[1] as f64,pixel[2] as f64];
+                    let linear=spektrafilm_core::output_color::to_linear_srgb(rgb,&pipe.params.io.output_color_space);
+                    let display=linear.map(|v|(v*self.brightness) as f32);
+                    if !display.iter().all(|v|v.is_finite()) {
+                        self.failed.store(true,Ordering::Release);
+                        return Err(DetailError::GpuExecutionFailed);
+                    }
+                    pixel.copy_from_slice(&display);
+                }
+            }
+            *performance.result_copy_ms.get_or_insert(0.)+=started.elapsed().as_secs_f64()*1000.;
+        }
+        if let Some(stamp)=self.source_stamp {stamp.check(&self.source)?;}
+        check_completion(cancel)?;
         Ok(performance)
     }
     pub(super) fn clear_cache(&self)->Result<(),DetailError> {
@@ -676,6 +790,16 @@ mod tests {
     use std::{fs, path::{Path, PathBuf}, sync::atomic::AtomicU64};
     struct Root(PathBuf);
     impl Drop for Root {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    #[cfg(any(target_os="android",target_os="linux"))]
+    #[test]
+    fn read_ahead_never_crosses_the_image_or_hints_sparse_rows() {
+        let r=Rect{x:0,y:64,w:8192,h:64};
+        assert_eq!(camera_read_ahead(8192,6144,r),Some((128*8192*12,512*1024)));
+        assert_eq!(camera_read_ahead(8192,129,r),Some((128*8192*12,8192*12)));
+        assert_eq!(camera_read_ahead(8192,128,r),None);
+        assert_eq!(camera_read_ahead(8192,6144,Rect{w:8191,..r}),None);
+        assert_eq!(camera_read_ahead(8192,6144,Rect{x:16,w:256,..r}),None);
+    }
     fn config(w:u32,h:u32)->DetailConfig {
         let mut params=MobileParams::default();
         params.paper_stock="kodak_2383".into();params.auto_exposure=true;
@@ -705,7 +829,7 @@ mod tests {
     }
     fn data_dir()->PathBuf {PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")}
 
-    fn original_config(w: u32, h: u32) -> DetailConfig {
+    pub(super) fn original_config(w: u32, h: u32) -> DetailConfig {
         let mut c = config(w, h);
         c.original_grid = true;
         c.memory_budget_bytes = 672 * MIB;
@@ -714,6 +838,114 @@ mod tests {
         c.params.diffusion_filter = "black_pro_mist".into();
         c.initial_region = Some(Rect {x: 497, y: 0, w: 64, h: 53});
         c
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_reuse_matches_uncached_strength_kernel_brightness_and_pressure() {
+        use sha2::{Sha256,Digest};
+        use std::{os::unix::fs::symlink,sync::Arc};
+        let root=root();
+        let data=root.0.join("data");
+        fs::create_dir(&data).unwrap();
+        for file in fs::read_dir(data_dir()).unwrap().flatten() {
+            if file.file_name()!=".prepared-v2" {
+                symlink(file.path(),data.join(file.file_name())).unwrap();
+            }
+        }
+        let lut="luts/spectral_upsampling/irradiance_xy_tc.npy";
+        let contents=fs::read(data.join(lut)).unwrap();
+        let manifest=format!("assets-v2:original-gpu\n{lut}\t{}\t{:x}\n",contents.len(),Sha256::digest(&contents));
+        fs::write(data.join(".prepared-v2"),&manifest).unwrap();
+        let (w,h)=(1601,259);
+        let (path,_)=source(&root.0,w,h);
+        let mut c=original_config(w,h);
+        c.original_patch_only=true;
+        c.data_revision=format!("{:x}",Sha256::digest(&manifest));
+        c.memory_budget_bytes=478*MIB;
+        c.params.diffusion_strength=0.54;
+        let token=CancellationToken::new();
+        let slot=Arc::new(ReuseSlot::new(&data,48*MIB).unwrap());
+        let build=|c:&DetailConfig,cache:bool| DetailContext::build_with_slot(c.clone(),&data,
+            &path,&root.0,&token,cache.then(||slot.clone())).unwrap();
+        let edge=Rect{x:1232,y:0,w:369,h:259};
+        let read=|ctx:&Arc<DetailContext>| {
+            let payload=edge.expand(1,w as usize,h as usize);
+            let mut pixels=vec![f32::NAN;payload.w*payload.h*3];
+            let stats=ctx.render_region_into_measured(edge,&mut pixels,&token).unwrap().unwrap();
+            assert!(pixels.iter().all(|v|v.is_finite()));
+            let waits=stats.batches.as_ref().unwrap();
+            assert_eq!(waits.stage_counts.iter().sum::<u64>(),stats.gpu_submit_delta.unwrap());
+            (pixels,stats)
+        };
+        let expected=|c:&DetailConfig|read(&build(c,false)).0;
+        let first=build(&c,true);
+        let check_build=|ctx:&DetailContext|{
+            let p=ctx.build_performance().unwrap();
+            assert_eq!(p.batches.as_ref().unwrap().stage_counts.iter().sum::<u64>(),p.gpu_submit_delta.unwrap());
+        };
+        check_build(&first);
+        assert_eq!(first.build_performance().unwrap().camera_field_hits,Some(0));
+        let before=read(&first).0;
+        drop(first);
+        c.params.diffusion_strength=1.42;
+        let changed=build(&c,true);
+        check_build(&changed);
+        let report=changed.build_performance().unwrap();
+        assert_eq!(report.camera_field_hits,Some(1));
+        assert_eq!(report.spectral_hits,Some(1));
+        assert_eq!(report.linear_tiles_restored,Some(0));
+        assert_eq!(changed.pregrain_metrics().spatial_bytes_read,0);
+        assert!(changed.backend_info().gpu_batches>0);
+        let pixels=read(&changed).0;
+        assert_ne!(before,pixels);
+        assert_eq!(pixels,expected(&c));
+        drop(changed);
+        c.params.brightness_ev=-0.45;
+        let brighter=build(&c,true);
+        assert_eq!(brighter.build_performance().unwrap().camera_field_hits,Some(1));
+        assert!(brighter.build_performance().unwrap().linear_tiles_restored.unwrap()>0);
+        let (pixels,stats)=read(&brighter);
+        assert_eq!(stats.gpu_submit_delta,Some(0));
+        assert_eq!(pixels,expected(&c));
+        drop(brighter);
+        c.params.print_exposure_ev=0.4;
+        let print=build(&c,true);
+        check_build(&print);
+        assert_eq!(print.build_performance().unwrap().camera_field_hits,Some(1));
+        assert_eq!(print.build_performance().unwrap().linear_tiles_restored,Some(0));
+        assert_eq!(print.pregrain_metrics().spatial_bytes_read,0);
+        let (reprinted,stats)=read(&print);
+        assert_ne!(pixels,reprinted);
+        assert!(stats.gpu_submit_delta.unwrap()>0);
+        assert_eq!(reprinted,expected(&c));
+        drop(print);
+        c.params.diffusion_size=1.001;
+        let resized=build(&c,true);
+        assert_eq!(resized.build_performance().unwrap().camera_front_hits,Some(1));
+        assert_eq!(resized.build_performance().unwrap().camera_field_hits,Some(0));
+        assert_eq!(resized.pregrain_metrics().spatial_bytes_read,0);
+        assert_eq!(read(&resized).0,expected(&c));
+        drop(resized);
+        c.params.film_exposure_ev+=0.25;
+        let cold=build(&c,true);
+        assert_eq!(cold.build_performance().unwrap().camera_field_hits,Some(0));
+        assert_eq!(cold.build_performance().unwrap().camera_front_hits,Some(0));
+        assert!(cold.pregrain_metrics().spatial_bytes_read>0);
+        slot.retire().unwrap();
+        assert_eq!(read(&cold).0,expected(&c));
+        drop(cold);
+        assert!(!slot.active());
+        let retired=build(&c,true);
+        assert_eq!(retired.build_performance().unwrap().camera_field_hits,None);
+        assert!(retired.pregrain_metrics().spatial_bytes_read>0);
+        read(&retired);
+        // An in-place change cannot hit a resident tile or stale source window.
+        fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .write_all_at(&f32::NAN.to_le_bytes(),0).unwrap();
+        assert!(matches!(retired.render_region(edge,&token),Err(DetailError::InvalidGeometry(_))));
     }
 
     #[test]

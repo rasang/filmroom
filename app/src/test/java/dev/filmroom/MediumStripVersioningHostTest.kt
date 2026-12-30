@@ -1,7 +1,6 @@
 package dev.filmroom
 
 import android.app.Application
-import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.border.*
 import dev.filmroom.model.CompositionTransform
 import org.junit.Assert.*
@@ -16,7 +15,7 @@ import java.util.concurrent.Executors
 @Config(sdk=[35],application=Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class MediumStripVersioningHostTest {
-    private fun route(stock:String)=if(stock in setOf("kodak_ektachrome_100","fujifilm_provia_100f","fujifilm_velvia_100"))"direct" else "print"
+    private fun route(stock:String)=if(FrameProfileCatalog.kind(stock)==FrameAppearanceContext.FilmKind.REVERSAL)"direct" else "print"
     private fun frozen(d:MediumStripDefinitions.Definition,center:Double=d.defaultCenterMm,stock:String=d.stock)=
         BorderSnapshot.medium120(stock,d.version,192,128,192,128,CompositionTransform(),MediumFormat.MF617,false,center)
             .copy(appearance=FrameAppearanceContext.forProfile(stock,route(stock),true))
@@ -43,7 +42,6 @@ class MediumStripVersioningHostTest {
     }
 
     @Test fun everyLegacySnapshotRetainsOriginalPathHashAndShiftedCenter(){
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val worker=Executors.newSingleThreadExecutor()
         try {
             worker.submit<Unit>{
@@ -53,7 +51,7 @@ class MediumStripVersioningHostTest {
                     assertEquals(450.0,s.stripCenterMm!!,0.0)
                     val paths=mutableListOf<String>()
                     MediumStripProvider.clearCache()
-                    val raster=MediumStripProvider.resolve(s,{path->paths+=path;app.assets.open(path)},{})
+                    val raster=MediumStripProvider.resolve(s,{path->paths+=path;archivalBorderFixture(path)},{})
                     assertEquals(listOf(old.path),paths)
                     assertEquals(old.version,raster.version)
                     raster.validate(s) // Decode checks original encoded size, SHA-256, dimensions and opacity.
@@ -64,7 +62,6 @@ class MediumStripVersioningHostTest {
 
     @Test fun currentCaptureUsesDefaultWhileAlternatingFrozenVersionsCannotHitWrongCache(){
         var revisedStocks=0
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val worker=Executors.newSingleThreadExecutor()
         try {
             for(old in MediumStripDefinitions.legacyDefinitions){
@@ -85,7 +82,7 @@ class MediumStripVersioningHostTest {
                 worker.submit<Unit>{
                     MediumStripProvider.clearCache()
                     val paths=mutableListOf<String>()
-                    fun resolve(s:BorderSnapshot)=MediumStripProvider.resolve(s,{p->paths+=p;app.assets.open(p)},{})
+                    fun resolve(s:BorderSnapshot)=MediumStripProvider.resolve(s,{p->paths+=p;archivalBorderFixture(p)},{})
                     val original=frozen(old)
                     assertEquals(old.version,resolve(original).version)
                     assertEquals(current.version,resolve(fresh).version)
@@ -120,7 +117,6 @@ class MediumStripVersioningHostTest {
             "kodak_portra_400" to "mf120-v5-portra400-b6bc018bda16",
             "kodak_portra_800" to "mf120-v5-portra800-64b689c66093",
         )
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val worker=Executors.newSingleThreadExecutor()
         try{worker.submit<Unit>{
             for((stock,version) in revisions){
@@ -133,7 +129,7 @@ class MediumStripVersioningHostTest {
                 MediumStripProvider.verify(restored)
                 MediumStripProvider.clearCache()
                 val paths=mutableListOf<String>()
-                fun resolve(s:BorderSnapshot)=MediumStripProvider.resolve(s,{p->paths+=p;app.assets.open(p)},{})
+                fun resolve(s:BorderSnapshot)=MediumStripProvider.resolve(s,{p->paths+=p;archivalBorderFixture(p)},{})
                 val held=resolve(restored)
                 held.validate(restored)
                 resolve(frozen(current)).validate(frozen(current))
@@ -156,12 +152,11 @@ class MediumStripVersioningHostTest {
             assertEquals(latest800.defaultCenterMm,fresh.stripCenterMm!!,0.0)
             MediumStripProvider.verify(BorderSnapshot.fromJson(fresh.json()))
         }
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val worker=Executors.newSingleThreadExecutor()
         try{worker.submit<Unit>{
             MediumStripProvider.clearCache()
             val paths=mutableListOf<String>()
-            fun resolve(s:BorderSnapshot)=MediumStripProvider.resolve(s,{p->paths+=p;app.assets.open(p)},{})
+            fun resolve(s:BorderSnapshot)=MediumStripProvider.resolve(s,{p->paths+=p;archivalBorderFixture(p)},{})
             val alias1=BorderSnapshot.fromJson(frozen(old,450.0,"kodak_portra_800_push1").json())
             val alias2=BorderSnapshot.fromJson(frozen(old,450.0,"kodak_portra_800_push2").json())
             val first=resolve(alias1)
@@ -196,7 +191,6 @@ class MediumStripVersioningHostTest {
     }
 
     @Test fun revisedRailsPreviewAndFloatExportMatchForAllFormatsAndOrientations(){
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val photo=android.graphics.Bitmap.createBitmap(38,27,android.graphics.Bitmap.Config.ARGB_8888)
         photo.eraseColor(0xff808080.toInt())
         val dir=java.nio.file.Files.createTempDirectory("medium120-versioned-parity").toFile()
@@ -211,7 +205,7 @@ class MediumStripVersioningHostTest {
                     if(current.version==old.version)continue
                     for(format in MediumFormat.entries)for(portrait in listOf(false,true)){
                         val s=MediumStripProvider.snapshot(old.stock,38,27,38,27,CompositionTransform(),true,route(old.stock),format,portrait)
-                        val raster=MediumStripProvider.resolve(s,{app.assets.open(it)},{})
+                        val raster=MediumStripProvider.resolve(s,{archivalBorderFixture(it)},{})
                         val preview=BorderPreview.compose(photo,s,raster)
                         try{
                             val output=java.io.File(dir,"output.rgb")

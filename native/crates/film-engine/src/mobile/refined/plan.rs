@@ -155,7 +155,7 @@ impl Stages {
         let budget_err=||super::error("MEMORY_BUDGET_TOO_SMALL");
         let outside=super::outside_bytes(width,height,external)?;
         let metadata=std::mem::size_of::<DiffusionScatteredFields>() as u64;
-        let prepass_fields=pipe.gpu_diffusion_working_bytes(width,height)
+        let prepass_fields=pipe.gpu_preview_diffusion_working_bytes(width,height)
             .and_then(|v|v.checked_add(metadata)).ok_or_else(budget_err)?;
         let main_fields=pipe.gpu_diffusion_retained_bytes(width,height)
             .and_then(|v|v.checked_add(metadata)).ok_or_else(budget_err)?;
@@ -166,13 +166,30 @@ impl Stages {
         } else { crate::gpu_export::tile_plan };
         let tile=|reserved:u64|planner(width,height,halo,params.memory_budget_mi_b,binding,reserved)
             .map_err(|e|if e.code=="GPU_MEMORY_BUDGET"{budget_err()}else{e});
-        let initial=tile(outside.checked_add(prepass_fields).ok_or_else(budget_err)?)?;
+        // Front and PrintLinear both stop before scanner blur and unsharp.
+        // On the dual-filter path these two 12 B/px planes are provably
+        // absent throughout the prepass. Keep charging native input, output
+        // and conversion allowance, plus all externally owned pixels.
+        let full=u64::from(width)*u64::from(height);
+        let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
+        let dual=camera.is_some() && enlarger.is_some();
+        let prepass_outside=if dual {
+            outside.checked_sub(24*full).ok_or_else(budget_err)?
+        } else {outside};
+        let budget=u64::from(params.memory_budget_mi_b)<<20;
+        let charge=prepass_outside.checked_add(prepass_fields).ok_or_else(budget_err)?;
+        // Ordinary plans have no per-dispatch pixel ceiling. Impose the
+        // same one-megapixel bound as zoom on the newly enlarged prepass
+        // without counting withheld space as actual live allocations.
+        let ceiling=super::MEMORY_FIXED_ESTIMATE_BYTES
+            +crate::gpu_export::ZOOM_DISPATCH_PIXELS*BAND_BYTES_PER_PIXEL;
+        let reserve=if dual {charge.max(budget.saturating_sub(ceiling))} else {charge};
+        let mut initial=tile(reserve)?;
+        initial.estimated_bytes-=reserve-charge;
         // This is the charged prepass grid, independent of the main pass.
         // Pointwise camera work can regroup complete boxes under its limit.
         // Each box and every spatial pass preserve their reduction order.
         let prepass=Layout::choose(initial,width,height,halo,params.zoom_refinement_edge.is_none());
-        let full=u64::from(width)*u64::from(height);
-        let budget=u64::from(params.memory_budget_mi_b)<<20;
         let reserved=outside.checked_add(main_fields).ok_or_else(budget_err)?;
         let scanner_pixels=if hd {zoom_scanner_pixels(full,reserved,budget).ok_or_else(budget_err)?}
             else {full};
@@ -180,8 +197,8 @@ impl Stages {
         let later=if !hd && prepass_fields==main_fields {initial} else {tile(reserved)?};
         let original=Layout::choose(later,width,height,halo,true);
         let zoom=params.zoom_refinement_edge==Some(2048);
-        let camera_grid=if zoom && main_fields>metadata {
-            match pipe.gpu_diffusion_plans(width,height) {
+        let camera_grid=if (zoom || hd) && main_fields>metadata {
+            match (camera,enlarger) {
                 (Some(c),None)=>Some([c.small_w,c.small_h,c.d]),
                 _=>None,
             }
@@ -240,6 +257,114 @@ impl Stages {
 mod tests {
     use super::*;
     use crate::{gpu_export::tile_plan, mobile::MEMORY_FIXED_ESTIMATE_BYTES};
+    fn dual_zoom() -> (crate::mobile::MobileParams, spektrafilm_core::pipeline::Pipeline) {
+        use crate::mobile::{MobileParams, PreImaging};
+        use spektrafilm_core::{pipeline::Pipeline, profile::load_profile_by_name};
+        let mut p=MobileParams::default();
+        p.memory_budget_mi_b=512;
+        p.zoom_refinement_edge=Some(2048);
+        p.pre_imaging=Some(PreImaging {
+            version:1, frame_width:2048, frame_height:1365, photo_width:1800, photo_height:1200,
+            metering_width:6000, metering_height:4000, metering_path:None,
+        });
+        p.highlight_boost_ev=0.4;
+        p.scan_glare_percent=0.7;
+        p.scan_blur=0.5;
+        p.scan_sharpen_amount=0.3;
+        p.diffusion_filter="glimmerglass".into();
+        p.print_diffusion_filter="black_pro_mist".into();
+        p.diffusion_strength=0.8;
+        p.print_diffusion_strength=0.8;
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=load_profile_by_name(&data,&p.film_stock).unwrap();
+        let paper=load_profile_by_name(&data,&p.paper_stock).unwrap();
+        let runtime=p.preview_runtime_for_film(&film);
+        let pipe=Pipeline::new_with_spectral(film,paper,runtime,&data).unwrap();
+        (p,pipe)
+    }
+
+    #[test]
+    fn dual_zoom_reserves_peak_of_serial_fields_and_charges_both_main_crops() {
+        use spektrafilm_core::pipeline::DiffusionScatteredFields;
+        let (p,pipe)=dual_zoom();
+        let (w,h)=(2048,1365);
+        let pixels=u64::from(w)*u64::from(h);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        let plan=Stages::new(&pipe,w,h,halo,&p,128<<20,16*pixels).unwrap();
+        let (cam,print)=pipe.gpu_diffusion_plans(w,h);
+        let (a,b)=(cam.unwrap(),print.unwrap());
+        let a=u64::from(a.small_w)*u64::from(a.small_h);
+        let b=u64::from(b.small_w)*u64::from(b.small_h);
+        let fixed=std::mem::size_of::<DiffusionScatteredFields>() as u64
+            + pipe.gpu_halation_working_bytes(w,h).unwrap();
+        assert_eq!(plan.prepass_fields, fixed+(192*a).max(36*a+192*b));
+        assert_eq!(plan.main_fields, fixed+36*(a+b));
+        let tile=plan.prepass.tile;
+        let extent=u64::from(tile.expanded_width)*u64::from(tile.expanded_rows);
+        assert_eq!(tile.estimated_bytes,MEMORY_FIXED_ESTIMATE_BYTES
+            + (16+36)*pixels+plan.prepass_fields+BAND_BYTES_PER_PIXEL*extent);
+        assert!(tile.estimated_bytes<=512<<20 && plan.main_base<=512<<20);
+        assert!(extent<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
+        assert!(plan.prepass.count<=20, "regressed to tiny dual-filter prepasses");
+        let prior=tile_plan(w,h,halo,512,128<<20,76*pixels+fixed+192*(a+b)).unwrap();
+        let old=Layout::choose(prior,w,h,halo,false);
+        assert!(old.count>=10*plan.prepass.count);
+        assert!(old.expanded_pixels>=3*plan.prepass.expanded_pixels);
+        // Favorable crops at this fixed global pitch can have room for
+        // more than one megapixel. Limit dispatches and charge actual size.
+        for (w,h) in [(1280,960),(1190,1190),(1536,1024)] {
+            let full=u64::from(w)*u64::from(h);
+            let plan=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            let t=plan.prepass.tile;
+            let extent=u64::from(t.expanded_width)*u64::from(t.expanded_rows);
+            assert!(extent<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
+            assert_eq!(t.estimated_bytes,MEMORY_FIXED_ESTIMATE_BYTES
+                +(16+36)*full+plan.prepass_fields+BAND_BYTES_PER_PIXEL*extent);
+        }
+    }
+
+    #[test]
+    #[ignore="requires serialized real Vulkan execution window"]
+    fn real_gpu_dual_zoom_keeps_camera_and_print_fields_bit_exact_across_grids() {
+        use spektrafilm_core::pipeline::DiffusionScatteredFields;
+        let gpu=spektrafilm_gpu::wgpu_backend::WgpuBackend::new().expect("Vulkan required");
+        let (p,pipe)=dual_zoom();
+        let (w,h)=(2048,1365);
+        let full=u64::from(w)*u64::from(h);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        let plan=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+        let old=tile_plan(w,h,halo,512,128<<20,76*full+pipe.gpu_diffusion_working_bytes(w,h).unwrap()
+            +std::mem::size_of::<DiffusionScatteredFields>() as u64).unwrap();
+        let run=|tile:TilePlan| {
+            let limit=u64::from(tile.expanded_width)*u64::from(tile.expanded_rows);
+            let before=gpu.thread_submits();
+            let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded([w,h],[tile.width,tile.rows],limit,
+                |x,y,cw,ch| {
+                    assert!(u64::from(cw)*u64::from(ch)<=limit);
+                    Some((y..y+ch).flat_map(|r| (x*3..(x+cw)*3).map(move |k| {
+                        let i=r*w*3+k;
+                        if i%113==0 {2.0} else {0.02+((i*13+r*7)%251) as f32/300.}
+                    })).collect())
+                },||true,&gpu).unwrap();
+            let submits=gpu.thread_submits()-before;
+            eprintln!("dual zoom prepass {}x{} completed in {submits} submits",tile.width,tile.rows);
+            (fields,submits)
+        };
+        let (reference,prior)=run(old);
+        let (actual,next)=run(plan.prepass.tile);
+        assert!(next*5<prior && gpu.is_healthy());
+        assert_eq!(actual.highlight_max_raw,reference.highlight_max_raw);
+        for (stage,old,new) in [("camera",reference.camera,actual.camera),
+            ("print",reference.enlarger,actual.enlarger)] {
+            let (old,new)=(old.unwrap(),new.unwrap());
+            assert_eq!((old.small_w,old.small_h,old.d),(new.small_w,new.small_h,new.d));
+            assert_eq!(old.field.len(),new.field.len());
+            for (i,(a,b)) in old.field.iter().zip(&new.field).enumerate() {
+                assert_eq!(a.to_bits(),b.to_bits(),"{stage} sample {i}: {a} vs {b}");
+            }
+        }
+    }
+
     #[test]
     fn maximum_zoom_prepays_two_scanner_planes_for_each_actual_tile() {
         use crate::gpu_export::{zoom_tile_plan, ZOOM_DISPATCH_PIXELS};
@@ -271,6 +396,50 @@ mod tests {
             assert!((bytes-24*scanner)/272<=scanner);
         }
     }
+    #[test]
+    fn maximum_zoom_uses_largest_upload_crop_without_discarding_host_field() {
+        use spektrafilm_core::{
+            pipeline::{Pipeline,DiffusionScattered,DiffusionScatteredFields}, profile::load_profile_by_name
+        };
+        let mut params=super::super::MobileParams::default();
+        params.zoom_refinement_edge=Some(3072);
+        params.diffusion_filter="black_pro_mist".into();
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=load_profile_by_name(&data,&params.film_stock).unwrap();
+        let paper=load_profile_by_name(&data,&params.paper_stock).unwrap();
+        let mut runtime=params.preview_runtime_for_film(&film);
+        let pitch=runtime.camera.film_format_mm*1000./3072.;
+        runtime.camera.pixel_size_um_override=Some(pitch);
+        let pipe=Pipeline::new(film,paper,runtime);
+        let halo=pipe.gpu_preview_halo_pixels(pitch);
+        for (w,h,budget) in [(2304,3072,768),(3072,2048,1024),(3072,3072,1024)] {
+            params.memory_budget_mi_b=budget;
+            let pixels=u64::from(w)*u64::from(h);
+            let phases=Stages::new(&pipe,w,h,halo,&params,128<<20,16*pixels).unwrap();
+            let main=phases.main.tile;
+            let upload=phases.camera_upload.expect("3072 must use actual footprints");
+            let [sw,sh,d]=upload.grid;
+            assert!(upload.saved>0);
+            let metadata=std::mem::size_of::<DiffusionScatteredFields>() as u64;
+            let psf=pipe.gpu_halation_working_bytes(w,h).unwrap();
+            assert_eq!(phases.main_fields,metadata+psf+36*u64::from(sw)*u64::from(sh)-upload.saved);
+            let actual=MEMORY_FIXED_ESTIMATE_BYTES+pixels*(16+36)+phases.main_fields+
+                u64::from(main.expanded_width)*u64::from(main.expanded_rows)*(BAND_BYTES_PER_PIXEL+24);
+            assert_eq!(actual,phases.main_base);
+            assert!(actual<=u64::from(budget)<<20);
+            let mut fields=DiffusionScatteredFields{
+                camera:Some(DiffusionScattered{small_w:sw,small_h:sh,d,field:vec![0.;(sw*sh*3) as usize],
+                    crop:None,disk:None,p_s:0.1}),..Default::default()};
+            assert!(phases.fields_fit(&fields,psf));
+            assert!(!phases.fields_fit(&fields,psf+1));
+            fields.camera.as_mut().unwrap().crop=Some([0,0,sw,sh]);
+            assert!(!phases.fields_fit(&fields,psf));
+            fields.camera.as_mut().unwrap().crop=None;
+            fields.camera.as_mut().unwrap().field.reserve_exact(1);
+            assert!(!phases.fields_fit(&fields,psf));
+        }
+    }
+
     #[test]
     fn landscape_zoom_charges_both_crop_buffers_and_the_whole_host_field() {
         use spektrafilm_core::pipeline::{DiffusionScattered,DiffusionScatteredFields};

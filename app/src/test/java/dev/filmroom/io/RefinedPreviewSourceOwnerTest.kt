@@ -59,6 +59,31 @@ class RefinedPreviewSourceOwnerTest {
         assertEquals(2,h.loads)
         h.owner.close();assertTrue(current.isRecycled);assertEquals(0L,h.reserved)
     }
+    @Test fun maximumFrameDoesNotReplaceWarm2048OrClaimAnEvictedPrefetch()=runBlocking {
+        val h=Harness();val photo=linear();val revision=photo.previewSourceRevision()
+        h.owner.prefetchLinear(photo,2048,revision)
+        assertTrue(h.owner.ready(photo,2048,revision))
+        assertFalse(h.owner.ready(photo,2048,"different"))
+        val first=h.owner.acquire(photo,2048)
+        assertTrue(first.prefetched);first.close()
+        val held=h.reserved
+        val max=h.owner.acquire(photo,3072)
+        assertEquals(held,h.reserved)
+        assertNotSame(first.input,max.input)
+        assertTrue(h.owner.ready(photo,2048,revision))
+        max.close()
+        assertTrue(max.input.bitmap!!.isRecycled)
+        h.owner.acquire(photo,2048).use{assertSame(first.input,it.input);assertFalse(it.prefetched)}
+        assertEquals(2,h.loads)
+        h.pressure.single().invoke()
+        assertFalse(h.owner.ready(photo,2048,revision))
+        assertEquals(0L,h.reserved)
+        h.owner.prefetchLinear(photo,2048,revision)
+        assertTrue(h.owner.ready(photo,2048,revision))
+        h.pressure.first().invoke()
+        assertTrue(h.owner.ready(photo,2048,revision))
+        h.owner.close();assertEquals(0L,h.reserved)
+    }
     @Test fun cacheDenialKeepsActiveBorrowButRetainsNothingAfterIt()=runBlocking {
         val h=Harness();h.reject=true;val photo=photo()
         val first=h.owner.acquire(photo);val image=first.input.bitmap!!

@@ -122,11 +122,10 @@ tasks.withType<Test>().configureEach {
     systemProperty("filmroom.lut.packed",packedAssets.get().file("engine-data/luts/spectral_upsampling/irradiance_xy_tc.frlut").asFile.absolutePath)
 }
 
-// A dedicated host gate avoids relying on a manually selected release test list.
-// Reuse AGP's debug unit-test inputs/resources, never a previously packaged APK.
-val verifySavedPresetCompatibility by tasks.registering(Test::class) {
+// Each release gate must execute every required class from the current AGP
+// host classpath, never a stale test report or a previously packaged APK.
+fun Test.requireHostSuites(requiredClasses: Set<String>, classesPerFork: Long = 1) {
     group = "verification"
-    description = "Verify recursive preset field coverage, persistence, legacy QR import, and UI compatibility before release packaging."
     val hostTests = tasks.named<Test>("testDebugUnitTest").get()
     dependsOn(provider { hostTests.taskDependencies.getDependencies(hostTests) })
     testClassesDirs = hostTests.testClassesDirs
@@ -134,10 +133,32 @@ val verifySavedPresetCompatibility by tasks.registering(Test::class) {
     systemProperties(hostTests.systemProperties)
     workingDir = hostTests.workingDir
     maxParallelForks = 1
-    forkEvery = 1
+    forkEvery = classesPerFork
     maxHeapSize = "384m"
     jvmArgs("-XX:ActiveProcessorCount=2", "-XX:MaxMetaspaceSize=256m", "-XX:+UseSerialGC")
-    val requiredClasses = setOf(
+    filter {
+        requiredClasses.forEach { includeTestsMatching(it) }
+        isFailOnNoMatchingTests = true
+    }
+    val executedClasses = mutableSetOf<String>()
+    addTestListener(object : TestListener {
+        override fun beforeSuite(suite: TestDescriptor) = Unit
+        override fun beforeTest(test: TestDescriptor) = Unit
+        override fun afterTest(test: TestDescriptor, result: TestResult) {
+            check(result.resultType != TestResult.ResultType.SKIPPED) { "Required test skipped ${test.className}.${test.name}" }
+            test.className?.let { executedClasses.add(it) }
+        }
+        override fun afterSuite(suite: TestDescriptor, result: TestResult) = Unit
+    })
+    doLast {
+        check(executedClasses.containsAll(requiredClasses)) { "Required suites did not execute: ${requiredClasses - executedClasses}" }
+    }
+    outputs.upToDateWhen { false }
+}
+
+val verifySavedPresetCompatibility by tasks.registering(Test::class) {
+    description = "Verify recursive preset field coverage, persistence, legacy QR import, and UI compatibility before release packaging."
+    requireHostSuites(setOf(
         "dev.filmroom.presets.SavedPresetCoverageHostTest",
         "dev.filmroom.presets.SavedPresetStoreHostTest",
         "dev.filmroom.SavedPresetsUiHostTest",
@@ -154,30 +175,30 @@ val verifySavedPresetCompatibility by tasks.registering(Test::class) {
         "dev.filmroom.backup.BackupSettingsUiHostTest",
         "dev.filmroom.export.ExportHistoryBackupHostTest",
         "dev.filmroom.backup.BackupMediaCompositionCrossHostTest",
-    )
-    filter {
-        requiredClasses.forEach { includeTestsMatching(it) }
-        isFailOnNoMatchingTests = true
-    }
-    val executedClasses = mutableSetOf<String>()
-    addTestListener(object : TestListener {
-        override fun beforeSuite(suite: TestDescriptor) = Unit
-        override fun beforeTest(test: TestDescriptor) = Unit
-        override fun afterTest(test: TestDescriptor, result: TestResult) {
-            check(result.resultType != TestResult.ResultType.SKIPPED) { "Preset gate skipped ${test.className}.${test.name}" }
-            test.className?.let { executedClasses.add(it) }
-        }
-        override fun afterSuite(suite: TestDescriptor, result: TestResult) = Unit
-    })
-    doLast {
-        check(executedClasses.containsAll(requiredClasses)) { "Preset gate did not execute: ${requiredClasses - executedClasses}" }
-    }
-    // A release must execute the gate, not trust a stale UP-TO-DATE test receipt.
-    outputs.upToDateWhen { false }
+    ))
+}
+
+val verifyPreviewContinuity by tasks.registering(Test::class) {
+    description = "Protect interactive preview, original detail, scheduling and memory ownership before packaging."
+    requireHostSuites(setOf(
+        "dev.filmroom.engine.PreviewAdmissionGuardTest",
+        "dev.filmroom.engine.OriginalReuseAdmissionTest",
+        "dev.filmroom.engine.OwnedDetailProviderTest",
+        "dev.filmroom.io.RefinedPreviewSourceOwnerTest",
+        "dev.filmroom.roi.ZoomFrameControllerHostTest",
+        "dev.filmroom.io.DetailGridCacheTest",
+        "dev.filmroom.io.DetailSourceScopeHostTest",
+        "dev.filmroom.roi.OriginalRegionPlanTest",
+        "dev.filmroom.roi.OriginalPrefetchTest",
+        "dev.filmroom.roi.DirectOriginalHostTest",
+        "dev.filmroom.PreviewSchedulingHostTest",
+    ), classesPerFork = 3)
+    // Never overlap two Android simulation workers during a release build.
+    mustRunAfter(verifySavedPresetCompatibility)
 }
 tasks.configureEach {
     if (name in setOf("check", "packageRelease", "packageReleaseBundle", "assembleRelease", "bundleRelease")) {
-        dependsOn(verifySavedPresetCompatibility)
+        dependsOn(verifySavedPresetCompatibility, verifyPreviewContinuity)
     }
 }
 

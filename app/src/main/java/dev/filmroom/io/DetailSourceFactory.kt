@@ -86,7 +86,8 @@ class DetailSourceFactory(
      * Both original and grid remain app-owned immutable files for this PhotoSource lifetime.
      */
     private data class FileStamp(val path:String,val key:String,val bytes:Long,val modified:java.nio.file.attribute.FileTime,val changed:java.nio.file.attribute.FileTime)
-    private class CacheIdentityUnavailable:Exception()
+    private class CacheUnavailable:Exception()
+    internal var originalCacheSpace:()->Long={appRoot.usableSpace}
     /** Optional cache capability only. Scope checks always execute before this callback. */
     internal var cacheMetadataReader:(java.nio.file.Path,BasicFileAttributes)->Pair<String,java.nio.file.attribute.FileTime>? = { path,attrs ->
         val key=attrs.fileKey()?.toString()
@@ -98,13 +99,15 @@ class DetailSourceFactory(
         val attrs=Files.readAttributes(safe.toPath(),BasicFileAttributes::class.java,NOFOLLOW_LINKS)
         val identity=try {cacheMetadataReader(safe.toPath(),attrs)}
             catch(_:UnsupportedOperationException){null}
-            catch(_:IllegalArgumentException){null} ?: throw CacheIdentityUnavailable()
+            catch(_:IllegalArgumentException){null} ?: throw CacheUnavailable()
         return FileStamp(safe.path,identity.first,attrs.size(),attrs.lastModifiedTime(),identity.second)
     }
     private data class GridKey(val root:String,val snapshot:String,val original:FileStamp,val linear:FileStamp?,
         val mime:String,val sourceWidth:Int,val sourceHeight:Int,val width:Int,val height:Int,val mapping:String="bilinear-center-v1")
 
-    suspend fun prepare(source:PhotoSource,maxEdge:Int=1536,timing:DetailTiming?=null):DetailSource {
+    suspend fun prepare(source:PhotoSource,maxEdge:Int=1536,timing:DetailTiming?=null):DetailSource =
+        prepareCached(source,maxEdge,timing,originalGrid=false)
+    private suspend fun prepareCached(source:PhotoSource,maxEdge:Int,timing:DetailTiming?,originalGrid:Boolean):DetailSource {
         var acquired:DetailGridCache.Acquisition?=null
         try {return withContext(Dispatchers.IO) {
             require(maxEdge in 1..1536)
@@ -114,12 +117,18 @@ class DetailSourceFactory(
                 // Every request checks lexical scope and both input files, even a cache hit.
                 val original=stamp(source.localFile)
                 val linear=source.linearFile?.let(::stamp)
-                val size=source.outputSize(maxEdge)
+                val size=if(originalGrid)PhotoLimits.Dimensions(source.originalWidth,source.originalHeight) else source.outputSize(maxEdge)
                 val key=GridKey(appRoot.path,snapshot,original,linear,source.mimeType,source.originalWidth,source.originalHeight,size.width,size.height)
                 timing?.source(linear!=null,size.width,size.height)
                 fun unchanged()=source.previewSourceRevision()==snapshot && stamp(source.localFile)==original && source.linearFile?.let(::stamp)==linear
-                val lease=source.detailGridCache.acquire(key) {
-                    val result=prepareUncached(source,maxEdge,timing)
+                val cache=if(originalGrid)source.originalGridCache else source.detailGridCache
+                val lease=cache.acquire(key) {
+                    // Cold admission only. A valid original spool already
+                    // consumed this space, and reusing it creates no new file.
+                    // Leave room for subsequent edits/export on a miss.
+                    if(originalGrid && originalCacheSpace()<=2L*size.width*size.height*12+256L*1024*1024)
+                        throw CacheUnavailable()
+                    val result=prepareUncached(source,maxEdge,timing,originalGrid)
                     try {
                         job.ensureActive();check(unchanged()){ "Source changed during detail preparation" }
                         val target=File(appRoot,"cache/detail-preview/${result.relativePath}")
@@ -139,9 +148,9 @@ class DetailSourceFactory(
             }
         }} catch(t:Throwable){
             withContext(NonCancellable+Dispatchers.IO){acquired?.abandon()}
-            // Missing optional filesystem identity disables this optimization, not
-            // the pre-existing detail path. Path/link/read failures are NOT caught.
-            if(t is CacheIdentityUnavailable){currentCoroutineContext().ensureActive();return prepareUncached(source,maxEdge,timing)}
+            // Missing optional filesystem identity or cache headroom can
+            // fall back. Never swallow a scope, link or read failure.
+            if(t is CacheUnavailable){currentCoroutineContext().ensureActive();return prepareUncached(source,maxEdge,timing,originalGrid)}
             throw t
         }
     }
@@ -153,7 +162,11 @@ class DetailSourceFactory(
         val w=source.originalWidth
         val h=source.originalHeight
         require(PhotoLimits.validSource(w,h) && maxOf(w,h)>1536)
-        val linear=source.linearFile ?: return prepareUncached(source,1536,timing,originalGrid=true)
+        val linear=source.linearFile ?: run {
+            val size=w.toLong()*h*12
+            return if(size<=DetailGridCache.ORIGINAL_BYTES)prepareCached(source,1536,timing,originalGrid=true)
+                else prepareUncached(source,1536,timing,originalGrid=true)
+        }
         var owned:DetailSource?=null
         try {
             return withContext(Dispatchers.IO) {
@@ -209,7 +222,7 @@ class DetailSourceFactory(
                     coroutineScope {
                         val decode=currentCoroutineContext()
                         NativeWorkReservations.tryRunIdle(128L*1024*1024,memory,{decode.cancel()},
-                            minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes()) {
+                            minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes(),busyAsFailure=true) {
                             timing?.mark(DetailTimingPoint.SOURCE_RESERVATION_ACQUIRED)
                             timing?.mark(DetailTimingPoint.DECODE_START)
                             OriginalSpool.write(originalFile,size.width,size.height,target,decode)

@@ -1,6 +1,11 @@
 package dev.filmroom.engine
 
 import dev.filmroom.io.PhotoSource
+import dev.filmroom.io.DetailSourceFactory
+import dev.filmroom.diagnostics.DetailAttemptKind
+import dev.filmroom.diagnostics.DetailNativeMetric
+import dev.filmroom.diagnostics.DetailTiming
+import dev.filmroom.diagnostics.DetailTimingSnapshot
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import org.junit.Assert.*
@@ -62,6 +67,59 @@ class RealOwnedDetailHostTest {
             } finally {session.close();session.awaitRetired()}
             assertTrue(linear.isFile)
             assertTrue(original.isFile)
+        } finally {root.deleteRecursively()}
+        Unit
+    }
+
+    @Test fun actualOriginalReuseSurvivesSessionAndRetiresWithPhoto()=runBlocking {
+        assumeTrue(System.getenv("FILMROOM_HOST_JNI_DIR")!=null && System.getenv("FILMROOM_REQUIRE_DETAIL_GPU")=="1")
+        val data=System.getenv("FILMROOM_DETAIL_DATA") ?: error("FILMROOM_DETAIL_DATA required")
+        val root=Files.createTempDirectory("real-original-reuse").toFile().canonicalFile
+        try {
+            val dataDir=File(root,"files/engine-data")
+            File(data).copyRecursively(dataDir)
+            val lut="luts/spectral_upsampling/irradiance_xy_tc.npy"
+            val file=File(dataDir,lut)
+            val digest=DetailSourceFactory.sha256(file,currentCoroutineContext())
+            File(dataDir,".prepared-v2").writeText("assets-v2:original-jni\n$lut\t${file.length()}\t$digest\n")
+            val files=File(root,"cache/photo-sources").apply{mkdirs()}
+            val original=File(files,"original.dng").apply{writeText("immutable original marker")}
+            val linear=File(files,"raw-source-${java.util.UUID.randomUUID()}.rgb")
+            val w=1601
+            val h=259
+            val row=ByteBuffer.allocate(w*12).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(w){x->row.putFloat(if(x%18==0)2.4f else .08f);row.putFloat(.2f);row.putFloat(.14f)}
+            linear.outputStream().use{out->repeat(h){out.write(row.array())}}
+            val photo=PhotoSource(original,"source.dng","image/x-adobe-dng",w,h,original.length(),linearFile=linear)
+            val memory={NativeMemorySnapshot(6L*1024*1024*1024,0,false,8L*1024*1024*1024)}
+            val provider=OwnedDetailProvider(root,NativeDetailBridge,memory)
+            val params=EditorState(autoExposure=false,diffusionFilter="black_pro_mist")
+            val core=DetailRect(1232,0,369,h)
+            val records=mutableListOf<DetailTimingSnapshot>()
+            suspend fun render(strength:Float):IntArray {
+                val timing=DetailTiming(DetailAttemptKind.OPEN,record={records.add(it)})
+                val session=withContext(timing) {
+                    provider.open(photo,params.copy(diffusionStrength=strength),preferRegion=true,
+                        initialRegion=core,originalGrid=true,preferPatches=true)
+                }
+                try {
+                    val tile=session.region(core){false}
+                    try {
+                        assertEquals("wgpu",tile.actualBackend)
+                        val b=tile.bitmap
+                        return IntArray(b.width*b.height).also{b.getPixels(it,0,b.width,0,0,b.width,b.height)}
+                    } finally {tile.bitmap.recycle()}
+                } finally {session.close();session.awaitRetired()}
+            }
+            try {
+                val cold=render(.54f)
+                val hot=render(1.42f)
+                assertFalse(cold.contentEquals(hot))
+                photo.originalReuse.retire()
+                assertArrayEquals(hot,render(1.42f))
+                for(metric in listOf(DetailNativeMetric.CAMERA_FIELD_HITS,DetailNativeMetric.SPECTRAL_HITS))
+                    assertEquals(listOf(0.0,1.0,0.0),records.map{it.nativeMetrics[metric]})
+            } finally {photo.clearLinearPreview()}
         } finally {root.deleteRecursively()}
         Unit
     }

@@ -47,6 +47,37 @@ impl<'a> PreviewCameraField<'a> {
     }
 }
 
+/// A long-lived camera check owns its container. Only immutable access to
+/// the checked data is exposed. Taking the container invalidates the proof.
+/// The projection is restricted to the full Vec, not an arbitrary crop.
+pub struct CheckedPreviewFields<T> {
+    owner:T,
+    view:fn(&T)->Option<&Vec<f32>>,
+    allocation:Option<(usize,usize)>,
+}
+impl<T> CheckedPreviewFields<T> {
+    pub fn new(owner:T,view:fn(&T)->Option<&Vec<f32>>)->Option<Self> {
+        let allocation=if let Some(v)=view(&owner) {
+            PreviewCameraField::new(v)?;
+            Some((v.as_ptr() as usize,v.len()))
+        } else {None};
+        Some(Self{owner,view,allocation})
+    }
+    pub fn camera_field(&self)->Option<PreviewCameraField<'_>> {
+        let allocation=self.allocation?;
+        let v=(self.view)(&self.owner)?;
+        ((v.as_ptr() as usize,v.len())==allocation).then_some(PreviewCameraField(v))
+    }
+    pub fn take(&mut self)->T where T:Default {
+        self.allocation=None;
+        std::mem::take(&mut self.owner)
+    }
+}
+impl<T> std::ops::Deref for CheckedPreviewFields<T> {
+    type Target=T;
+    fn deref(&self)->&T {&self.owner}
+}
+
 /// Unpublished destination. A failed tile invalidates the whole frame.
 pub struct PreviewOutput<'a> {
     input: PreviewInput<'a>,
@@ -169,6 +200,19 @@ impl<'a> PreviewOutput<'a> {
         self.input.local.then(|| [x - self.input.rect[0], y - self.input.rect[1], w, h])
     }
 
+    /// Keep the original-image flag separate from finish packing. A
+    /// strided HD tile still writes into the full-frame destination and
+    /// must never opt into original-image optics or larger GPU patches.
+    #[cfg(any(test, feature = "wgpu-backend"))]
+    pub(crate) fn finish_core(&self) -> Option<[u32; 4]> {
+        self.region_core().or_else(|| {
+            let [fw, fh] = self.input.size();
+            let [x, y, w, h] = self.core;
+            ((2049..=3072).contains(&fw.max(fh)) && self.input.sample_count() <= 3*1024*1024)
+                .then(|| [x - self.input.rect[0], y - self.input.rect[1], w, h])
+        })
+    }
+
     #[cfg(feature = "wgpu-backend")]
     pub(crate) fn matches(&self, image: PreviewInput<'_>) -> bool {
         self.input.rect == image.rect && self.input.size() == image.size() && self.input.local == image.local
@@ -188,7 +232,7 @@ impl<'a> PreviewOutput<'a> {
     #[cfg(any(test, feature = "wgpu-backend"))]
     pub(crate) fn read_compact(&mut self, mapped: &[f32], window: [u32; 4]) -> bool {
         let [left, top, w, h] = self.input.rect;
-        let Some(core) = self.region_core() else { return false; };
+        let Some(core) = self.finish_core() else { return false; };
         if !contains([0, 0, w, h], window) || !contains(window, core)
             || mapped.len() != window[2] as usize * window[3] as usize * 3 { return false; }
         self.read_window(mapped, [left + window[0], top + window[1], window[2], window[3]])
@@ -238,6 +282,18 @@ impl<'a> PreviewOutput<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_camera_check_owns_the_allocation_and_is_consumed_before_editing() {
+        let mut checked=CheckedPreviewFields::new(vec![0.5;12],|v|Some(v)).unwrap();
+        let field=checked.camera_field().unwrap();
+        assert!(std::ptr::eq(&checked[..],field.0));
+        let mut pixels=checked.take();
+        assert!(checked.camera_field().is_none());
+        pixels[11]=f32::NAN;
+        assert!(CheckedPreviewFields::new(pixels,|v|Some(v)).is_none());
+        assert!(CheckedPreviewFields::new(vec![0.;11],|v|Some(v)).is_none());
+    }
 
     #[test]
     fn original_patch_requires_explicit_admission_and_checks_both_bounds() {
@@ -317,6 +373,33 @@ mod tests {
         let mut regular = source.tile([0, 0, 10, 9], [4, 2, 3, 2], &mut whole).unwrap();
         assert!(regular.region_core().is_none());
         assert!(!regular.read_compact(&pixels, window));
+    }
+
+    #[test]
+    fn compact_hd_readback_keeps_absolute_stride_and_validates_the_entire_grain_halo() {
+        let input = vec![1.; 3072 * 9 * 3];
+        let source = PreviewSource::new(&input, 3072, 9).unwrap();
+        let mut out = vec![-1.; 3072 * 9 * 3];
+        let mut tile = source.tile([2888,1,10,8],[2892,3,3,2],&mut out).unwrap();
+        assert!(tile.region_core().is_none());
+        assert_eq!(tile.finish_core(),Some([4,2,3,2]));
+        let window = [2,1,6,5];
+        let pixels = std::array::from_fn::<f32,90,_>(|i| i as f32);
+        assert!(!tile.read_compact(&pixels,[2,3,6,5]));
+        assert!(!tile.read_compact(&pixels[..89],window));
+        for i in 0..pixels.len() {
+            let mut invalid = pixels;
+            invalid[i] = f32::NAN;
+            assert!(!tile.read_compact(&invalid,window));
+        }
+        assert!(tile.read_compact(&pixels,window));
+        let mut expected = vec![-1.; 3072*9*3];
+        for row in 0..2 {
+            let to = ((3+row)*3072+2892)*3;
+            let from = (row+1)*18+6;
+            expected[to..to+9].copy_from_slice(&pixels[from..from+9]);
+        }
+        assert_eq!(out,expected);
     }
 
     #[test]

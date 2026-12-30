@@ -10,7 +10,9 @@ pub(super) struct Pass {
     bytes: usize,
     // Slots A, B, and up to three temporary buffers are already charged
     // for one expanded tile. Preview recycles optical scratch after its fence.
-    surfaces: [Option<Buffer>; 5],
+    // Slot 5 holds the 4-byte completion map, charged to the uniform
+    // allowance. It can only be retired unmapped after the final fence.
+    surfaces: [Option<Buffer>; 6],
     plane_bytes: u64,
 }
 
@@ -90,7 +92,7 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     };
     let (hit, room) = with_pass(device, |pass| {
         (pass.params[kind].get(key).cloned(),
-         pass.bytes + key.len() <= 192 * 1024 &&
+         pass.bytes + key.len() <= 192 * 1024 - 4 &&
          pass.params[0].len() + pass.params[1].len() < 256)
     })?;
     if hit.is_some() || !room {
@@ -109,7 +111,7 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
 /// Bindings use explicit dimensions. Only complete, unmapped buffers are
 /// returned here. No previous contents are inputs for a subsequent tile.
 #[derive(Clone, Copy)]
-pub(super) enum Slot { Input, Output, Temp0, Temp1, Temp2 }
+pub(super) enum Slot { Input, Output, Temp0, Temp1, Temp2, Completion }
 
 pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) -> Buffer {
     let reservation = with_pass(device, |pass| {
@@ -125,7 +127,7 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
         drop(buffer);
     }
     let mut next = desc.clone();
-    next.size = next.size.max(plane);
+    if !matches!(slot, Slot::Completion) { next.size = next.size.max(plane); }
     device.census_create_buffer(&next)
 }
 
@@ -147,6 +149,28 @@ pub(super) fn discard_temps(device: &Device) {
 mod tests {
     use super::*;
     use super::super::WgpuBackend;
+
+    #[test]
+    fn preview_completion_slot_is_four_bytes_and_requires_explicit_retirement() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let desc = BufferDescriptor {
+            label: Some("completion_slot"), size: 4,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+        };
+        let _scope = begin(device, 12*1024*1024);
+        let first = acquire(device, Slot::Completion, &desc);
+        assert_eq!(first.size(), 4);
+        let second = acquire(device, Slot::Completion, &desc);
+        assert_ne!(first, second);
+        retire(device, Slot::Completion, &second);
+        assert_eq!(with_pass(device, |p| p.bytes()), Some(4));
+        assert_eq!(acquire(device, Slot::Completion, &desc), second);
+        assert_eq!(with_pass(device, |p| p.bytes()), Some(0));
+    }
 
     #[test]
     #[ignore = "requires serialized real Vulkan execution window"]

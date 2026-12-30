@@ -116,6 +116,14 @@ internal fun OriginalRegionGrid.forFirstViewport(key:RenderKey,view:PixelRect,bu
     var best=this
     var bestCount=misses
     var bestAdded=added
+    // On the patch-only ABI the native backend accepts a tight edge. Model
+    // both the halo pixels and one setup cost per submission. The conservative
+    // upper bound below is still used for admission, never this score.
+    val setup=pixels/8L
+    fun workScore(columns:Int,rows:Int,hit:Boolean,additions:Int):Long =
+        (view.width+columns*border).toLong()*(view.height+rows*border) -
+            (if(hit)pixels else 0) + (columns*rows-(if(hit)1 else 0))*setup + additions*setup/4
+    var bestScore=workScore(oldX.cells,oldY.cells,hits==1,added)
     var bestMargin=0
     for(w in minW..maxW) {
         val h=minOf(maxH,cap/(w+border)-border)
@@ -128,12 +136,16 @@ internal fun OriginalRegionGrid.forFirstViewport(key:RenderKey,view:PixelRect,bu
         val x=AxisCost(view.left,view.width,width,w,left,cw,pad)
         val y=AxisCost(view.top,view.height,height,h,top,ch,pad)
         val count=x.cells*y.cells-(if(keepProof)1 else 0)
-        if(count>=misses || count>bestCount || count.toLong()*(w+border)*(h+border)>work)continue
+        if(count>=misses || (!patchOnly && count>bestCount) || count.toLong()*(w+border)*(h+border)>work)continue
         if(4L*x.display*y.display>budget || x.pans*y.cells+y.pans*x.cells>pans)continue
         val extra=x.additions*y.cells+y.additions*x.cells
         val margin=minOf(cx-left,left+cw-1-cx,cy-top,top+ch-1-cy)
-        if(4*count+extra>4*misses+added || (count==bestCount &&
-                (extra>bestAdded || (extra==bestAdded && margin<=bestMargin))))continue
+        if(4*count+extra>4*misses+added)continue
+        val score=workScore(x.cells,y.cells,keepProof,extra)
+        if(patchOnly && (score>bestScore || (score==bestScore && count>bestCount)))continue
+        if((!patchOnly || score==bestScore) && count==bestCount &&
+            (extra>bestAdded || (extra==bestAdded && margin<=bestMargin)))continue
+        bestScore=score
         best=OriginalRegionGrid(w,h,null,DetailRect(left,top,cw,ch),patchOnly)
         bestCount=count
         bestAdded=extra
@@ -203,7 +215,7 @@ internal fun OriginalRegionGrid.neighbours(
  * the existing single-region path. Charge every real display gutter, including shared edges.
  */
 internal fun OriginalRegionGrid.plan(
-    key:RenderKey,visible:PixelRect,budget:Long,cached:(PixelRect)->PixelRect?
+    key:RenderKey,visible:PixelRect,budget:Long,previous:PixelRect?=null,cached:(PixelRect)->PixelRect?
 ):List<OriginalPatch>? {
     val xs=column(visible.left)..column(visible.right-1)
     val ys=row(visible.top)..row(visible.bottom-1)
@@ -246,6 +258,17 @@ internal fun OriginalRegionGrid.plan(
     for(i in patches.indices) {
         val p=patches[i]
         if(keep[i] || p.cell==p.output)continue
+        if(patchOnly && i!=0) {
+            // A stationary zoom does not need the invisible end of a cell.
+            // Spend spare bytes in the direction of actual motion. Retain a
+            // small margin for tiny pans to avoid recomputing near-full edges.
+            val forward=previous!=null && (
+                (visible.left<previous.left && p.cell.left<visible.left) ||
+                (visible.right>previous.right && p.cell.right>visible.right) ||
+                (visible.top<previous.top && p.cell.top<visible.top) ||
+                (visible.bottom>previous.bottom && p.cell.bottom>visible.bottom))
+            if(!forward && p.output.width*p.output.height*8 < p.cell.width*p.cell.height*7)continue
+        }
         val extra=p.cell.outputBytes(key)-p.output.outputBytes(key)
         if(extra<=spare) {
             spare-=extra
@@ -253,6 +276,29 @@ internal fun OriginalRegionGrid.plan(
         }
     }
     // A pan leaves gaps in a spiral. Fill the closest missing patches first.
+    if(patchOnly && overlap && patches.size>2) {
+        // For gaps at equal center distance choose the nearest previous
+        // uncached source window. Reused bitmaps do not shift that window.
+        var last:PixelRect?=null
+        for(i in patches.indices) {
+            if(keep[i])continue
+            val prior=last
+            if(prior!=null) {
+                var nearest=i
+                var best=Int.MAX_VALUE
+                for(j in i..patches.lastIndex) {
+                    if(distance(patches[j])!=distance(patches[i]))break
+                    if(keep[j])continue
+                    val cell=patches[j].output
+                    val cost=abs(cell.left-prior.left)+abs(cell.top-prior.top)
+                    if(cost<best){best=cost;nearest=j}
+                }
+                if(nearest!=i)java.util.Collections.swap(patches,i,nearest)
+            }
+            last=patches[i].output
+        }
+        return patches
+    }
     if((anchor!=null && overlap) || xs.first==xs.last || ys.first==ys.last)return patches
     // Preserve all cache and edge-budget choices above. The native source window
     // retains one expanded tile, so crossing the center between opposite cells

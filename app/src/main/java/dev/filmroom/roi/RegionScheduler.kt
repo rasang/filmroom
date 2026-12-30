@@ -1,6 +1,7 @@
 package dev.filmroom.roi
 
 import android.graphics.Bitmap
+import kotlinx.coroutines.launch
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -44,11 +45,20 @@ class RegionScheduler(
     private var closed=false
     private var flight:OriginalPatch?=null
     private var token=AtomicBoolean(false)
+    private var queued:RenderCall?=null
     private var idleFlight=false
     private var prefetch:Prefetch?=null
     private var drawnRevision=-1L
     private var lastDrawn:PixelRect?=null
     private val unused=linkedSetOf<PixelRect>()
+    private var predictions=0
+    private var adoptedPredictions=0
+    private var visiblePredictions=0
+    private var drawnCells=0
+    private var busyRetries=0
+    private var retry:kotlinx.coroutines.Job?=null
+    private val retryScope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
+    private fun clearRetry(){retry?.cancel();retry=null;busyRetries=0}
     var key:RenderKey?=null;private set
     var viewportRevision=0L;private set
     var cacheBytes=0L;private set
@@ -95,6 +105,15 @@ class RegionScheduler(
         val view=visible?.takeUnless{original && grid!=null && grid.cellCount(it)>MAX_VISIBLE_CELLS}
         if(k!=key || view!=demand || (alignOnResume && !paused)) {
             alignOnResume=false
+            clearRetry()
+            queued?.cancelled?.set(true)
+            drawnCells=0
+            visiblePredictions=0
+            // Delay cancelling only a possible foreground hit. Final ownership
+            // is transferred below after the new grid and budget are known.
+            val promoting=idleFlight && (!paused || grid?.patchOnly==true) && !token.get() && k==key && view!=null &&
+                flight?.output?.intersects(view)==true
+            if(promoting)idleFlight=false
             prefetch?.finish(DetailTimingTerminal.STALE)
             viewportTiming?.finish(DetailTimingTerminal.STALE)
             viewportTiming=null
@@ -107,6 +126,8 @@ class RegionScheduler(
                 cache.clear()
                 unused.clear()
                 lastDrawn=null
+                predictions=0
+                adoptedPredictions=0
                 cacheBytes=0
             }
             key=k
@@ -116,13 +137,18 @@ class RegionScheduler(
             pinned.clear()
             plan=if(original && view!=null) {
                 selectGrid(k,view)
-                gridFor(view)?.plan(k,view,byteBudget){cache[it]?.coreRect}
+                gridFor(view)?.plan(k,view,byteBudget,lastDrawn){cell->
+                    cache[cell]?.coreRect ?: flight?.takeIf{promoting && it.cell==cell}?.output
+                }
             } else null
             if(view!=null) {
                 val patches=plan
                 if(patches!=null) {
                     for(p in patches) {
-                        unused.remove(p.cell) // This cell can now be drawn, including a clipped overlap.
+                        if(unused.remove(p.cell)) {
+                            visiblePredictions++
+                            adoptedPredictions++
+                        }
                         if(cache[p.cell]?.coreRect==p.output)pinned+=p.cell
                         else pending[p.cell]=p
                     }
@@ -151,9 +177,20 @@ class RegionScheduler(
         mainOnly()
         if(closed)return
         paused=value
-        if(paused)prefetch?.finish(DetailTimingTerminal.CANCELLED)
+        if(paused) {
+            queued?.cancelled?.set(true)
+            // The currently rendering prediction is already paid for. Keep
+            // just this one while the next motion sample decides its fate.
+            if(!idleFlight || grid?.patchOnly!=true)prefetch?.finish(DetailTimingTerminal.CANCELLED)
+        }
         else if(alignOnResume)update(checkNotNull(key),demand)
         else pump()
+    }
+
+    val drawableCount:Int get() {
+        var n=0
+        forEachDrawable { n++ }
+        return n
     }
 
     fun drawableTiles():List<TileResult> = buildList { forEachDrawable { add(it) } }
@@ -178,9 +215,27 @@ class RegionScheduler(
         }
     }
 
-    fun onTileDrawn() {
+    fun onTileDrawn(tile:TileResult?=null) {
+        val view=demand ?: return
+        if(tile!=null && (tile.key!=key || !tile.coreRect.intersects(view)))return
         viewportTiming?.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
-        if(!ready)return
+        if(tile==null) {
+            // Callers reporting one completed frame instead of individual cells.
+            drawnCells=pinned.size
+            onFrameDrawn()
+        } else {
+            if(ready)drawnCells++
+            val core=tile.coreRect
+            if(view.left+view.width/2 in core.left until core.right &&
+                view.top+view.height/2 in core.top until core.bottom)
+                viewportTiming?.mark(DetailTimingPoint.CENTER_DRAW)
+        }
+    }
+
+    fun onFrameDrawn() {
+        val count=drawnCells
+        drawnCells=0
+        if(!ready || count==0 || count!=pinned.size)return
         viewportTiming?.drawn()
         viewportTiming=null
         if(paused || closed || plan==null || drawnRevision==viewportRevision)return
@@ -201,7 +256,15 @@ class RegionScheduler(
         private fun select() {
             // Only replace unused predictions. Keep the real pan history intact.
             var spare=byteBudget-cacheBytes+unused.sumOf{it.outputBytes(k)}
-            val limit=minOf(PREFETCH_CELLS,MAX_VISIBLE_CELLS-cache.size+unused.size)
+            val speculation=when {
+                grid?.patchOnly!=true -> PREFETCH_CELLS
+                previous==null -> 1
+                previous==view -> 0
+                predictions>=4 && adoptedPredictions*4<predictions -> 2
+                visiblePredictions==0 -> 4
+                else -> PREFETCH_CELLS
+            }
+            val limit=minOf(speculation,MAX_VISIBLE_CELLS-cache.size+unused.size)
             val selected=linkedSetOf<PixelRect>()
             for(cell in checkNotNull(gridFor(view)).neighbours(k,view,previous)) {
                 if(selected.size>=limit)break
@@ -220,7 +283,7 @@ class RegionScheduler(
 
         override fun run() {
             if(prefetch!==this)return
-            if(closed || paused || !ready || flight!=null || key!=k || drawnRevision!=viewportRevision) {
+            if(closed || paused || !ready || flight!=null || key!=k || drawnRevision!=viewportRevision || !provider.prefetchAllowed()) {
                 finish(DetailTimingTerminal.STALE)
                 return
             }
@@ -243,9 +306,11 @@ class RegionScheduler(
             // No foreground mutation is possible without cancelling this batch.
             cache[cell]=tile
             unused+=cell
+            predictions++
+            if(predictions>=32){predictions/=2;adoptedPredictions/=2}
             cacheBytes+=tile.bitmap.allocationByteCount
             timing?.includePatch(tile.diagnosticTiming)
-            if(candidates.isEmpty())finish(DetailTimingTerminal.PREFETCH_READY)
+            if(paused || candidates.isEmpty())finish(DetailTimingTerminal.PREFETCH_READY)
             else main.postDelayed(this,PREFETCH_STEP_MS)
         }
 
@@ -294,82 +359,145 @@ class RegionScheduler(
     }
 
     private fun pump(){
-        if(closed || paused || lastError!=null)return
+        if(closed || paused || lastError!=null || retry!=null)return
         val k=key ?: return
         val patches=plan
         if(patches!=null && measuredRevision!=viewportRevision) {
             measuredRevision=viewportRevision
             viewportTiming=provider.startTiming()?.viewport(patches.size,pinned.size)
+            viewportTiming?.increment(DetailNativeMetric.PREFETCH_USED,visiblePredictions)
         }
         if(flight!=null)return
         val patch=pending.values.firstOrNull() ?: return
         submit(k,patch,null)
     }
 
-    private fun submit(k:RenderKey,patch:OriginalPatch,batch:Prefetch?) {
+    private class RenderCall(val key:RenderKey,val patch:OriginalPatch,val timing:DetailTiming?) {
+        val cancelled=AtomicBoolean(false)
         val rect=patch.output
-        val sample=rect.sampleRect(k)
-        if(rect.outputBytes(k)>byteBudget){fail(DetailUnavailable("BUDGET_EXCEEDED"),"Region bitmap budget");return}
-        val cancellation=AtomicBoolean(false)
-        token=cancellation
-        val timing=provider.startTiming()
-        if(plan!=null)timing?.collectAsPatch()
-        timing?.mark(DetailTimingPoint.RENDER_QUEUED)
+        val sample=rect.sampleRect(key)
+        fun accepts(tile:TileResult)=tile.key==key && tile.coreRect==rect && tile.sampleRect==sample &&
+            tile.quality==TileQuality.Exact && !tile.bitmap.isRecycled &&
+            tile.bitmap.width==sample.width && tile.bitmap.height==sample.height &&
+            tile.bitmap.config==Bitmap.Config.ARGB_8888 && tile.bitmap.allocationByteCount.toLong()==rect.outputBytes(key)
+    }
+
+    private fun rejected(error:Throwable?,message:String,required:Boolean,batch:Prefetch?) {
+        val reason=error?.let(::detailDiagnosticFailure) ?: DetailDiagnosticFailure.INVALID_RESULT
+        if(required && reason==DetailDiagnosticFailure.WORKER_BUSY && busyRetries<3) {
+            viewportTiming?.increment(DetailNativeMetric.BUSY_RETRIES)
+            val delayMs=50L shl busyRetries++
+            retry=retryScope.launch(start=kotlinx.coroutines.CoroutineStart.LAZY) {
+                dev.filmroom.engine.NativeWorkReservations.awaitIdle(delayMs)
+                retry=null
+                pump()
+            }.also{main.post{it.start()}}
+            return
+        }
+        val skip=reason==DetailDiagnosticFailure.WORKER_BUSY || reason==DetailDiagnosticFailure.MEMORY_ADMISSION ||
+            reason==DetailDiagnosticFailure.MEMORY_PRESSURE || reason==DetailDiagnosticFailure.CANCELLED
+        batch?.finish(if(skip)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,reason)
+        if(required || reason==DetailDiagnosticFailure.GPU_UNCERTAIN ||
+            reason==DetailDiagnosticFailure.GPU_FAILED || reason==DetailDiagnosticFailure.ALLOCATION)fail(error,message)
+    }
+
+    private fun submit(k:RenderKey,patch:OriginalPatch,batch:Prefetch?) {
+        val bytes=patch.output.outputBytes(k)
+        if(bytes>byteBudget){fail(DetailUnavailable("BUDGET_EXCEEDED"),"Region bitmap budget");return}
+        fun call(p:OriginalPatch)=RenderCall(k,p,provider.startTiming().also {
+            if(plan!=null)it?.collectAsPatch()
+            it?.mark(DetailTimingPoint.RENDER_QUEUED)
+        })
+        val first=call(patch)
+        // One posted bitmap can wait for Main while this same serial worker
+        // starts its next immutable call. Do not spend future evictions, or
+        // overlap a second payload with a cache that has run out of room.
+        val next=if(batch==null && grid?.patchOnly==true && pending.size>1 && cache.size+2<=MAX_VISIBLE_CELLS)
+            pending.values.elementAt(1).takeIf{cacheBytes+bytes+it.output.outputBytes(k)<=byteBudget}?.let(::call)
+            else null
+        queued=next
+        token=first.cancelled
         flight=patch
         idleFlight=batch!=null
-        fun rejected(error:Throwable?,message:String) {
-            val reason=error?.let(::detailDiagnosticFailure) ?: DetailDiagnosticFailure.INVALID_RESULT
-            val skip=reason==DetailDiagnosticFailure.MEMORY_ADMISSION || reason==DetailDiagnosticFailure.MEMORY_PRESSURE ||
-                reason==DetailDiagnosticFailure.CANCELLED
-            batch?.finish(if(skip)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,reason)
-            // Optional admission misses must not invalidate a complete view.
-            if(batch==null || reason==DetailDiagnosticFailure.GPU_UNCERTAIN ||
-                reason==DetailDiagnosticFailure.GPU_FAILED || reason==DetailDiagnosticFailure.ALLOCATION)fail(error,message)
+        fun abort(error:Throwable) {
+            first.timing?.failed(error)
+            next?.timing?.failed(error)
+            flight=null;queued=null;idleFlight=false
+            rejected(error,"Worker unavailable",batch==null,batch)
         }
-        try {worker.execute {
-            var result:TileResult?=null
-            var error:Throwable?=null
-            try {
-                check(Looper.myLooper()!=Looper.getMainLooper())
-                if(batch==null || !cancellation.get())result=provider.renderTimed(k,rect,{cancellation.get()},timing)
-            } catch(t:Exception){error=t}catch(t:LinkageError){error=t}catch(t:OutOfMemoryError){error=t}
-            error?.let{timing?.failed(it)}
-            val completed=result
-            val failure=error
-            main.post {
-                flight=null
-                idleFlight=false
-                val valid=!closed && key==k && !cancellation.get() &&
-                    (if(batch!=null)prefetch===batch else pending[patch.cell]==patch)
-                val accepted=completed!=null && completed.key==k && completed.coreRect==rect && completed.sampleRect==sample && completed.quality==TileQuality.Exact &&
-                    !completed.bitmap.isRecycled && completed.bitmap.width==sample.width && completed.bitmap.height==sample.height &&
-                    completed.bitmap.config==Bitmap.Config.ARGB_8888 && completed.bitmap.allocationByteCount.toLong()==rect.outputBytes(k)
-                if(valid && accepted) {
-                    completed!!.diagnosticTiming?.mark(DetailTimingPoint.ADOPTED)
-                    if(batch!=null)batch.adopt(patch.cell,completed)
-                    else {
-                        viewportTiming?.includePatch(completed.diagnosticTiming)
-                        store(patch,completed)
-                        onChanged()
-                    }
-                } else {
-                    completed?.diagnosticTiming?.finish(DetailTimingTerminal.STALE)
-                    completed?.bitmap?.takeUnless{it.isRecycled}?.recycle()
-                    // A pan may have cancelled speculation after a fatal native
-                    // failure was already reported. Never continue on a lost GPU.
-                    if(valid || (batch!=null && failure!=null && !closed && key==k))
-                        rejected(failure,failure?.message ?: "Rejected region contract")
-                    else if(batch==null)onChanged()
+        try {
+            worker.execute {
+                val ok=runCall(first,batch,next)
+                if(next!=null) {
+                    if(!ok || first.cancelled.get())next.cancelled.set(true)
+                    runCall(next,null,null)
                 }
-                pump()
             }
-        }} catch(t:RuntimeException){timing?.failed(t);flight=null;idleFlight=false;rejected(t,"Worker unavailable")}
-        catch(t:OutOfMemoryError){timing?.failed(t);flight=null;idleFlight=false;rejected(t,"Worker memory")}
+        } catch(t:RuntimeException){abort(t)}catch(t:OutOfMemoryError){abort(t)}
+    }
+
+    /** Worker reads only immutable requests and cancellation flags. Main
+     * validates ownership and adopts in post order, even when a gesture or
+     * a closed view invalidated both calls while the first was returning. */
+    private fun runCall(call:RenderCall,batch:Prefetch?,next:RenderCall?):Boolean {
+        val k=call.key
+        val patch=call.patch
+        var result:TileResult?=null
+        var error:Throwable?=null
+        var accepted=false
+        try {
+            check(Looper.myLooper()!=Looper.getMainLooper())
+            // Legacy providers still receive the cancellation callback and
+            // acknowledge their request even if the worker was queued.
+            if(!call.cancelled.get() || (batch==null && grid?.patchOnly!=true)) {
+                result=provider.renderTimed(k,call.rect,{call.cancelled.get()},call.timing)
+                accepted=call.accepts(result)
+            }
+        } catch(t:Exception){error=t}catch(t:LinkageError){error=t}catch(t:OutOfMemoryError){error=t}
+        error?.let{call.timing?.failed(it)}
+        val completed=result
+        val failure=error
+        main.post {
+            val promoted=batch!=null && !idleFlight && !call.cancelled.get()
+            val required=batch==null || promoted
+            idleFlight=false
+            queued=null
+            flight=next?.patch
+            if(next!=null)token=next.cancelled
+            val valid=!closed && lastError==null && key==k && !call.cancelled.get() &&
+                (if(required)pending[patch.cell]==patch else prefetch===batch)
+            if(valid && accepted && completed!=null) {
+                completed.diagnosticTiming?.mark(DetailTimingPoint.ADOPTED)
+                if(!required)checkNotNull(batch).adopt(patch.cell,completed)
+                else {
+                    busyRetries=0
+                    if(promoted) {
+                        predictions++;adoptedPredictions++;visiblePredictions++
+                        viewportTiming?.increment(DetailNativeMetric.PREFETCH_USED)
+                    }
+                    viewportTiming?.includePatch(completed.diagnosticTiming)
+                    store(patch,completed)
+                    onChanged()
+                }
+            } else {
+                next?.cancelled?.set(true)
+                call.timing?.finish(DetailTimingTerminal.STALE)
+                completed?.bitmap?.takeUnless{it.isRecycled}?.recycle()
+                // Cancellation of a stale result must not conceal a lost GPU.
+                if(valid || (failure!=null && !closed && key==k))
+                    rejected(failure,failure?.message ?: "Rejected region contract",valid && required,batch)
+                else if(batch==null && !closed)onChanged()
+            }
+            pump()
+        }
+        return accepted
     }
 
     override fun close(){
         mainOnly()
         closed=true
+        clearRetry()
+        queued?.cancelled?.set(true)
         token.set(true)
         prefetch?.finish(DetailTimingTerminal.RETIRED)
         viewportTiming?.finish(DetailTimingTerminal.RETIRED)

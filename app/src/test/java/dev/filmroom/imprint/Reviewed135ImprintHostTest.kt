@@ -11,7 +11,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -31,7 +30,6 @@ class Reviewed135ImprintHostTest {
         "FNumber" to "56/10","ExposureBiasValue" to "1/2","FocalLength" to "50/1")
     private val metadata=PhotoMetadata.fromAttributes(facts+mapOf("DateTimeOriginal" to "2026:11:06 12:34:56"))
     private val settings=ImprintSettings("contax_t2",exposure=true)
-    private val app get()=RuntimeEnvironment.getApplication()
     private fun definition(stock:String,route:String="print",white:Boolean=true)=
         Reviewed135Definitions.selected(stock,FrameAppearanceContext.forProfile(stock,route,white))
     private fun snap(stock:String,portrait:Boolean,ppm:Int=20,route:String="print",white:Boolean=true):BorderSnapshot {
@@ -56,7 +54,7 @@ class Reviewed135ImprintHostTest {
 
     @Test fun fiveRealTopGapPhasesKeepCommonHeightOddEvenRulesAndFullPaddedMasksOffPerforations(){
         for((stock,gap) in gaps){
-            val d=definition(stock);val pixels=StraightAlphaBorderLoader.decodeStraight(d.spec,{app.assets.open(d.assetPath)})
+            val d=definition(stock);val pixels=StraightAlphaBorderLoader.decodeStraight(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)})
             for(route in listOf("print","direct"))for(portrait in listOf(false,true))for(ppm in listOf(10,20,40))for(count in 1..5){
                 val b=snap(stock,portrait,ppm,route)
                 val m=PhotoMetadata.fromAttributes(facts.entries.take(count).associate{it.toPair()})
@@ -97,7 +95,7 @@ class Reviewed135ImprintHostTest {
     }
     @Test fun imprintsNeverMoveOriginalPixelsAndHistoricalVersionsDoNotAcquireNewGapGeometry(){
         for(stock in gaps.keys)for(route in listOf("print","direct")){
-            val d=definition(stock,route);val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+            val d=definition(stock,route);val raster=StraightAlphaBorderLoader.load(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)})
             for(portrait in listOf(false,true)){
                 val b=snap(stock,portrait,20,route)
                 for(s in listOf(ImprintSettings(),settings,settings.copy(datePlacement="edge"),settings.copy(exposure=false))){
@@ -140,7 +138,7 @@ class Reviewed135ImprintHostTest {
         val review=System.getProperty("filmroom.reviewed135.top.output")?.let{File(it).apply{mkdirs()}}
         try {
             for(stock in gaps.keys)for(route in listOf("print","direct"))for(white in listOf(true,false)){
-                val d=definition(stock,route,white);val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+                val d=definition(stock,route,white);val raster=StraightAlphaBorderLoader.load(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)})
                 for(portrait in listOf(false,true)){
                     val b=snap(stock,portrait,20,route,white);val w=if(portrait)480 else 720;val h=if(portrait)720 else 480
                     val pixels=IntArray(w*h){i->0xff000000.toInt() or ((50+i%w*100/w) shl 16) or ((65+i/w*90/h) shl 8) or 110}

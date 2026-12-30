@@ -217,7 +217,9 @@ class ExportPreviewLoadingHostTest {
                 render(a,listOf(running));layout(a);val view=image(a,running.id)
                 until("contour appears"){current(view)!=null}
                 val done=running.copy(state=ExportJobState.COMPLETED,progress=ExportDisplayProgress(8,1,1),
-                    mediaUri="content://media/external/images/media/42",message="Saved fixture")
+                    // Completed cards suppress duplicate Saved text. A real metadata
+                    // warning must be deferred until the final image finishes its dwell.
+                    mediaUri="content://media/external/images/media/42",message="Saved fixture",metadataWarning="EXIF")
                 queue(a)!!.store.update(done);render(a,listOf(done));layout(a)
                 assertPresenting(a,done)
                 assertEquals(ExportJobState.COMPLETED,queue(a)!!.store.get(done.id)!!.state)

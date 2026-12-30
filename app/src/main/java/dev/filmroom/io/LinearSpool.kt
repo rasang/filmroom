@@ -39,7 +39,7 @@ object LinearSpool {
         val data=ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(size.width,size.height),12)).order(ByteOrder.nativeOrder())
         // Only an unavailable native entry can select the old reader. Never
         // publish, retry or cache a partial, invalid or cancelled native frame.
-        // The same two-row reader can fill ordinary 256 metering and 512
+        // The bounded native reader can fill ordinary 256 metering and 512
         // preview grids directly. Keep tiny grids (including picker) on JVM.
         val native=if(maxEdge>=256 && size.width*size.height>=32*1024 && NativeFilmBridge.loadError==null) {
             try {

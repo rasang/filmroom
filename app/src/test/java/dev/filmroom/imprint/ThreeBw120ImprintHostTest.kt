@@ -2,7 +2,6 @@ package dev.filmroom.imprint
 
 import android.app.Application
 import android.graphics.BitmapFactory
-import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.border.*
 import dev.filmroom.io.PhotoMetadata
 import org.junit.Assert.*
@@ -53,8 +52,8 @@ abstract class ThreeBw120ImprintContract(private val stock:String) {
         return FloatArray(3).also{r.sample(b,b.frameOriginX+x*b.pixelsPerMm,b.frameOriginY+y*b.pixelsPerMm,it)}
     }
     @Test fun mf645RetainsTheFullPhysicalPixelCenterFootprintIncludingHp5RightFragment(){
-        val app=ApplicationProvider.getApplicationContext<Application>();val d=MediumStripDefinitions.definitions.getValue(stock)
-        val bitmap=app.assets.open(d.path).use{BitmapFactory.decodeStream(it)}!!
+        val d=MediumStripDefinitions.definitions.getValue(stock)
+        val bitmap=dev.filmroom.archivalBorderFixture(d.path).use{BitmapFactory.decodeStream(it)}!!
         val pixels=IntArray(bitmap.width*bitmap.height);bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height);bitmap.recycle()
         val b=snap(MediumFormat.MF645,false,"print");val l=MediumImprintMarks.layout(b)!!
         // Derive the closed pixel-center interval from the physical raster, never
@@ -77,8 +76,8 @@ abstract class ThreeBw120ImprintContract(private val stock:String) {
         }
     }
     @Test fun allFormatsCenterClearanceAndMoveOnlyReviewedLowerMarks(){
-        val app=ApplicationProvider.getApplicationContext<Application>();val d=MediumStripDefinitions.definitions.getValue(stock)
-        val bitmap=app.assets.open(d.path).use{BitmapFactory.decodeStream(it)}!!
+        val d=MediumStripDefinitions.definitions.getValue(stock)
+        val bitmap=dev.filmroom.archivalBorderFixture(d.path).use{BitmapFactory.decodeStream(it)}!!
         val pixels=IntArray(bitmap.width*bitmap.height);bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height);bitmap.recycle()
         val original=MediumStripRaster(d,pixels)
         for(f in MediumFormat.entries)for(p in listOf(false,true))for(route in listOf("print","direct")){
@@ -149,8 +148,8 @@ abstract class ThreeBw120ImprintContract(private val stock:String) {
         }
     }
     @Test fun disabledMissingMetadataAndNondefaultSnapshotsFailSafely(){
-        val app=ApplicationProvider.getApplicationContext<Application>();val d=MediumStripDefinitions.definitions.getValue(stock)
-        val atlas=app.assets.open(d.path).use{BitmapFactory.decodeStream(it)}!!
+        val d=MediumStripDefinitions.definitions.getValue(stock)
+        val atlas=dev.filmroom.archivalBorderFixture(d.path).use{BitmapFactory.decodeStream(it)}!!
         val pixels=IntArray(atlas.width*atlas.height);atlas.getPixels(pixels,0,atlas.width,0,0,atlas.width,atlas.height);atlas.recycle()
         val raster=MediumStripRaster(d,pixels)
         val m=PhotoMetadata.fromAttributes(base)
@@ -182,8 +181,8 @@ abstract class ThreeBw120ImprintContract(private val stock:String) {
         }
     }
     @Test fun imprintedPreviewAndFloatExportMatchForAllFormatsOrientationsAndMaterials(){
-        val app=ApplicationProvider.getApplicationContext<Application>();val d=MediumStripDefinitions.definitions.getValue(stock)
-        val atlas=app.assets.open(d.path).use{BitmapFactory.decodeStream(it)}!!
+        val d=MediumStripDefinitions.definitions.getValue(stock)
+        val atlas=dev.filmroom.archivalBorderFixture(d.path).use{BitmapFactory.decodeStream(it)}!!
         val ap=IntArray(atlas.width*atlas.height);atlas.getPixels(ap,0,atlas.width,0,0,atlas.width,atlas.height);atlas.recycle()
         val raster=MediumStripRaster(d,ap)
         val w=640;val h=480

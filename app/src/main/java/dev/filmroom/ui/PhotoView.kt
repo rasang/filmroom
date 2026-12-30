@@ -21,12 +21,13 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             if(field===value)return
             field=value
             // A new underlay must explicitly re-authorize the original layer.
-            if(nativeDetailAllowed){nativeDetailAllowed=false;fallbackWarmupAllowed=false;bindDetailState()}
+            if(nativeDetailAllowed){nativeDetailAllowed=false;fallbackWarmupAllowed=false;originalBase=null;bindDetailState()}
             invalidate()
         }
     var onZoomViewportChanged:((Double,Boolean)->Unit)?=null
     var bitmap: Bitmap?=null; set(value) {
         val previous=transform();field=value
+        if(originalBase!=null && originalBase!==value)revokeOriginalBase()
         if(logicalAspect==null && value!=null)viewport.sourceAspect(value.width.toDouble()/value.height)
         if(detail==null)viewport.restore(previous[0].toDouble(),previous[1].toDouble(),previous[2].toDouble())
         invalidate()
@@ -37,8 +38,10 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private var imprintDraftPreview = false
     fun bindImprint(plan:dev.filmroom.imprint.ImprintPlan?, draftPreview:Boolean=false){
         if(imprintPlan===plan && imprintDraftPreview==draftPreview)return
+        val eligibilityChanged=imprintDraftPreview!=draftPreview
         imprintDraftPreview=draftPreview
         imprintOverlays.forEach{it.second.recycle()};imprintOverlays=emptyList();imprintPlan=plan;imprintOverlayUnavailable=false
+        if(eligibilityChanged){bindDetailState();changed()}
         invalidate()
     }
     /** Transient drag uses Canvas like the existing photo/frame interaction. Settled output uses linear rows. */
@@ -233,6 +236,19 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private var detail: EditorDetailController?=null
     private var detailSource:PhotoSource?=null
     private var detailParameters=EditorState()
+    private var presentedParameters:EditorState?=null
+    private var warmFocus:Pair<Double,Double>?=null
+    internal var onOriginalFailure:((DetailFailure)->Unit)?=null
+    private var binding=0
+    /** Commit the underlay, presentation, ownership and transform as a single
+     * snapshot. Synchronous controller callbacks may nest inside this call. */
+    internal fun updatePresentation(block:()->Unit) {
+        binding++
+        try {block()} finally {
+            binding--
+            if(binding==0 && !disposed)bindDetailState()
+        }
+    }
     private var detailEligible=false
     private var detailComparing=false
     private var detailPresentedBorder=false
@@ -264,6 +280,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             visibleRegion={if(canOverlayOriginal())viewport.visibleRect(it) else compositionVisibleRect(it)},
             effectiveZoom={if(canOverlayOriginal())viewport.zoom else compositionDetailZoom()},
             retainContextWhileEditing={compositionEditing},
+            originalFailed={onOriginalFailure?.invoke(it)},
+            warmFocus={warmFocus},
             warmUnderlay={
                 val edge=zoomFrame?.let{maxOf(it.width,it.height)}
                 canOverlayOriginal() && (edge==ZoomFramePolicy.MAX_EDGE ||
@@ -276,6 +294,11 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         logicalAspect=if(framed)bitmap?.let{it.width.toDouble()/it.height} else if(detail!=null) source?.let { it.originalWidth.toDouble()/it.originalHeight } else null
         logicalAspect?.let(viewport::sourceAspect)
         applyPendingTransform()
+        if(detailSource!==source || presentedParameters!=parameters) {
+            warmFocus=null
+            if(originalBase!=null)revokeOriginalBase()
+        }
+        presentedParameters=parameters
         detailSource=source;detailParameters=parameters.copy(filmBorder=false,negativeWhiteHoles=true,composition=CompositionTransform(),crop=CropSettings())
         detailEligible=eligible;detailComparing=compareOriginal;detailPresentedBorder=framed
         plainPhotoRequested=!parameters.filmBorder && ZoomFramePolicy.usesWholeFrame(parameters)
@@ -285,21 +308,60 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private var wholeFrameDetailActive=false
     private var nativeDetailAllowed=false
     private var fallbackWarmupAllowed=false
+    private var originalBase:Bitmap?=null
+    private var interactionPaused=false
+    private var externalBlocked=false
+    private fun revokeOriginalBase(){
+        originalBase=null
+        nativeDetailAllowed=false
+        bindDetailState()
+    }
+    /** A direct original is authorized for exactly this displayed base.
+     * A picker or untouched slider may retain it hidden, never across an
+     * export, a source change, a background transition or a stale bitmap. */
+    internal fun presentZoomFrame(frame:Bitmap?,active:Boolean,allow:Boolean,warm:Boolean,
+                                  directBase:Bitmap?,paused:Boolean,blocked:Boolean) {
+        val retain=paused && active && !blocked && nativeDetailAllowed && zoomFrame===frame
+        val anchor=if(retain)originalBase else directBase?.takeIf{it===bitmap && !it.isRecycled}
+        val authorized=active && !blocked && (allow || retain) &&
+            (frame?.isRecycled==false || anchor!=null)
+        val fallback=authorized && (if(retain)fallbackWarmupAllowed else warm)
+        if(zoomFrame===frame && wholeFrameDetailActive==active && nativeDetailAllowed==authorized &&
+            fallbackWarmupAllowed==fallback && originalBase===anchor && interactionPaused==paused && externalBlocked==blocked)return
+        updatePresentation {
+            zoomFrame=frame
+            wholeFrameDetailActive=active
+            nativeDetailAllowed=authorized
+            fallbackWarmupAllowed=fallback
+            originalBase=anchor.takeIf{authorized}
+            interactionPaused=paused
+            externalBlocked=blocked
+        }
+        invalidate()
+    }
     /** A stable, matching underlay may opt into a bounded original-grid overlay.
      * A pending whole frame always suppresses the legacy 1536 grid. */
     fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean=false)=
         setWholeFrameDetailActive(value,allowNativeDetail,allowFallbackWarmup=false)
     fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean,allowFallbackWarmup:Boolean){
-        val allow=value && allowNativeDetail && zoomFrame?.isRecycled==false
-        val warm=allow && allowFallbackWarmup
-        if(wholeFrameDetailActive==value && nativeDetailAllowed==allow && fallbackWarmupAllowed==warm)return
-        wholeFrameDetailActive=value;nativeDetailAllowed=allow;fallbackWarmupAllowed=warm
-        bindDetailState();invalidate()
+        presentZoomFrame(zoomFrame,value,allowNativeDetail,allowFallbackWarmup,null,false,false)
+    }
+    internal fun canStartOriginal(source:PhotoSource,parameters:EditorState,base:Bitmap):Boolean {
+        if(disposed || !foreground || detail==null || source!==detailSource || parameters!=presentedParameters ||
+            bitmap!==base || !matchesOriginalPresentation(base) || viewport.zoom<ORIGINAL_MIN_ZOOM)return false
+        if(!dev.filmroom.io.PhotoLimits.validSource(source.originalWidth,source.originalHeight))return false
+        val size=dev.filmroom.io.PhotoLimits.fit(source.originalWidth,source.originalHeight,1536)
+        return base.width==size.width && base.height==size.height &&
+            originalVisibleRegion(source,visibleRegion=viewport::visibleRect)!=null
     }
     private fun canOverlayOriginal():Boolean {
-        val frame=zoomFrame ?: return false
+        if(!nativeDetailAllowed || externalBlocked)return false
+        if(originalBase!=null && originalBase!==bitmap)return false
+        return matchesOriginalPresentation(zoomFrame ?: originalBase ?: return false)
+    }
+    private fun matchesOriginalPresentation(frame:Bitmap):Boolean {
         val source=detailSource ?: return false
-        if(!nativeDetailAllowed || frame.isRecycled || detailComparing || !detailEligible || !plainPhotoRequested ||
+        if(frame.isRecycled || detailComparing || !detailEligible || !plainPhotoRequested ||
             compositionEditing || isLiveComposition || presentation!=null || imprintDraftPreview ||
             maxOf(source.originalWidth,source.originalHeight)<=maxOf(frame.width,frame.height))return false
         // The editor also supplies a snapshot for an uncropped photo and marks it
@@ -309,10 +371,12 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             bitmap?.width==crop.outputWidth && bitmap?.height==crop.outputHeight
     }
     private fun bindDetailState(){
+        if(binding!=0 || disposed)return
         val original=canOverlayOriginal()
-        val legacy=!wholeFrameDetailActive && detailEligible &&
+        val legacy=!externalBlocked && !wholeFrameDetailActive && detailEligible &&
             (!detailPresentedBorder || presentation!=null || cropPresentation!=null)
-        detail?.bind(detailSource,detailParameters,legacy || original,detailComparing,originalGrid=original)
+        detail?.bind(detailSource,detailParameters,legacy || original,detailComparing,originalGrid=original,
+            directOriginal=originalBase!=null,suspendPresentation=interactionPaused,moving=moving)
     }
     fun setForeground(value: Boolean) { if(!value)finishCompositionGesture();foreground=value; detail?.foreground(value) }
     fun releaseDetail() { detail?.releaseForPressure() }
@@ -322,25 +386,56 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         pendingTransform?.let{viewport.restore(it[0].toDouble(),it[1].toDouble(),it[2].toDouble());pendingTransform=null}
         pendingViewer?.let{applyViewer(it);pendingViewer=null}
     }}
-    fun resetZoom(){compositionDirty=false;lockedViewer=null;pendingViewer=null;pendingTransform=null;viewport.reset();changed()}
+    fun resetZoom(){compositionDirty=false;lockedViewer=null;pendingViewer=null;pendingTransform=null;warmFocus=null;viewport.reset();changed()}
     fun pan(dx: Double,dy: Double){
         if(compositionEditing){if(!compositionGeometryReady)return;val a=compositionAperture() ?: return
             if(freeEdit){val r=composition.rect(canonicalWidth,canonicalHeight);editComposition(composition.copy(centerX=(composition.centerX+dx/viewport.imageWidth).coerceIn(r.width/2,1-r.width/2),centerY=(composition.centerY+dy/viewport.imageHeight).coerceIn(r.height/2,1-r.height/2)).clamped(canonicalWidth,canonicalHeight));return}
             editComposition(composition.pan(dx,dy,a.width().toDouble(),a.height().toDouble(),canonicalWidth,canonicalHeight));return}
+        warmFocus=null
         viewport.drag(dx,dy);changed()
     }
     fun pinch(factor: Double,x: Double,y: Double){
         if(compositionEditing){if(!compositionGeometryReady)return;val a=compositionAperture() ?: return
             if(a.width()<=0 || a.height()<=0)return
             editComposition(composition.zoomBy(factor,(x-a.left)/a.width(),(y-a.top)/a.height(),canonicalWidth,canonicalHeight));return}
-        if(detail!=null)viewport.pinch(factor,x,y)
+        if(detail!=null){
+            viewport.pinch(factor,x,y)
+            warmFocus=detailSource?.takeIf{factor>1.0 && viewport.imageWidth>0 && viewport.imageHeight>0}?.let{
+                ((x-viewport.left)/viewport.imageWidth).coerceIn(0.0,1.0)*it.originalWidth to
+                    ((y-viewport.top)/viewport.imageHeight).coerceIn(0.0,1.0)*it.originalHeight
+            }
+        }
         else if(factor.isFinite() && factor>0){
             // Disabled-default path retains the existing center zoom and raw-pixel pan offsets.
             val previous=transform();viewport.restore(viewport.zoom*factor,previous[1].toDouble(),previous[2].toDouble())
         }
         changed()
     }
-    private fun changed(){onZoomViewportChanged?.invoke(viewport.zoom,moving);detail?.demand(moving);invalidate();onDetailStatusChanged?.invoke(detailStatus)}
+    private var motionPosted=false
+    private val motionUpdate=Runnable {
+        motionPosted=false
+        if(!disposed && moving && binding==0)submitViewport()
+    }
+    private fun cancelMotionUpdate(){
+        if(motionPosted){removeCallbacks(motionUpdate);motionPosted=false}
+    }
+    private fun submitViewport(){
+        onZoomViewportChanged?.invoke(viewport.zoom,moving)
+        detail?.demand(moving)
+        onDetailStatusChanged?.invoke(detailStatus)
+    }
+    private fun changed(){
+        // Coordinates change on every input. Plan at most once per displayed
+        // frame during motion; the last UP/CANCEL always flushes synchronously.
+        invalidate()
+        if(binding!=0 || disposed)return
+        if(moving && isAttachedToWindow) {
+            if(!motionPosted){motionPosted=true;postOnAnimation(motionUpdate)}
+        } else {
+            cancelMotionUpdate()
+            submitViewport()
+        }
+    }
     override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){
         val previous=transform();viewport.size(w,h)
         if(detail==null)viewport.restore(previous[0].toDouble(),previous[1].toDouble(),previous[2].toDouble())
@@ -350,14 +445,20 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     override fun onDraw(canvas:Canvas) {
         super.onDraw(canvas);val b=bitmap?.takeUnless{it.isRecycled} ?: return
         target.set(viewport.left.toFloat(),viewport.top.toFloat(),(viewport.left+viewport.imageWidth).toFloat(),(viewport.top+viewport.imageHeight).toFloat())
-        canvas.drawBitmap(b,null,target,paint)
         val fullDetail=zoomFrame?.takeUnless{it.isRecycled}
             ?.takeIf{!compositionEditing && !isLiveComposition && !imprintDraftPreview}
+        // Keep the base around all filtered edges and nontrivial compositions.
+        // Skip it only under a proven opaque full-viewport interior.
+        val covered=fullDetail!=null && !fullDetail.hasAlpha() && plainPhotoRequested &&
+            presentation==null && cropPresentation?.isIdentity!=false && onNextPreviewDraw==null &&
+            target.left<=-1f && target.top<=-1f && target.right>=width+1f && target.bottom>=height+1f
+        if(!covered)canvas.drawBitmap(b,null,target,paint)
         fullDetail?.let{canvas.drawBitmap(it,null,target,paint)}
         onNextPreviewDraw?.also{onNextPreviewDraw=null}?.invoke(b)
         // An older 1536-grid ROI must never cover a newer full-frame refinement.
-        if(fullDetail!=null && (detail?.displayingOriginalGrid!=true || !canOverlayOriginal()))return
-        if(fullDetail==null && detail?.displayingOriginalGrid==true)return
+        val original=detail?.displayingOriginalGrid==true
+        if(fullDetail!=null && !original)return
+        if(original && (!canOverlayOriginal() || interactionPaused || (fullDetail==null && originalBase!==b)))return
         if(isLiveComposition || freeEdit || (imprintDraftPreview && usableInteractiveFrame() && compositionGeometryReady)){
             if(preImagingCompositionPreview){
                 drawProcessedComposition(canvas)
@@ -392,8 +493,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         }
         // Canvas is a transient interaction approximation. Exact shared-renderer output is canonical
         // after matching crop/source/asset handoff; detail uses the currently visible photo mapping.
-        val aperture=if(fullDetail==null)compositionAperture() else null
-        val photoRect=if(fullDetail==null)presentedPhotoRect() else null
+        val aperture=if(!original)compositionAperture() else null
+        val photoRect=if(!original)presentedPhotoRect() else null
         val key=detail?.key
         if(key==null){if(compositionEditing)drawAlignmentGrid(canvas);if(freeEdit)drawCropHandles(canvas);return}
         val save=canvas.save()
@@ -421,18 +522,20 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         }
         canvas.translate(sourceBounds.left,sourceBounds.top)
         canvas.scale(sourceBounds.width()/key.virtualFullWidth,sourceBounds.height()/key.virtualFullHeight)
-        val cellPaint=if(detail?.displayingOriginalGrid==true)originalCellPaint else paint
+        val cellPaint=if(original)originalCellPaint else paint
         detail?.forEachDrawable { tile ->
             if(tile.key==key && !tile.bitmap.isRecycled){
                 val tileSave=canvas.save();val core=tile.coreRect;val sample=tile.sampleRect
-                canvas.clipRect(core.left,core.top,core.right,core.bottom)
-                sampleTarget.set(sample.left.toFloat(),sample.top.toFloat(),sample.right.toFloat(),sample.bottom.toFloat())
-                canvas.drawBitmap(tile.bitmap,null,sampleTarget,cellPaint)
-                tile.diagnosticTiming?.drawn();detail?.onTileDrawn(tile.diagnosticTiming)
+                if(canvas.clipRect(core.left,core.top,core.right,core.bottom)) {
+                    sampleTarget.set(sample.left.toFloat(),sample.top.toFloat(),sample.right.toFloat(),sample.bottom.toFloat())
+                    canvas.drawBitmap(tile.bitmap,null,sampleTarget,cellPaint)
+                    tile.diagnosticTiming?.drawn();detail?.onTileDrawn(tile.diagnosticTiming,tile)
+                }
                 canvas.restoreToCount(tileSave)
             }
         }
         canvas.restoreToCount(save)
+        if(original)detail?.onFrameDrawn()
         if(compositionEditing)drawAlignmentGrid(canvas)
         if(freeEdit)drawCropHandles(canvas)
     }
@@ -523,7 +626,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         editComposition(CropSettings.fromRect(CompositionTransform.Rect(l,top,rw,rh),canonicalWidth,canonicalHeight,straightenDegrees=composition.straightenDegrees).transform)
     }
     override fun onTouchEvent(e:MotionEvent):Boolean {
-        if(e.actionMasked==MotionEvent.ACTION_DOWN){moving=true;onZoomViewportChanged?.invoke(viewport.zoom,true);detail?.demand(true)}
+        if(e.actionMasked==MotionEvent.ACTION_DOWN){warmFocus=null;moving=true;onZoomViewportChanged?.invoke(viewport.zoom,true);detail?.demand(true)}
         scale.onTouchEvent(e);taps.onTouchEvent(e)
         when(e.actionMasked) {
             MotionEvent.ACTION_DOWN->{handle=hitCropHandle(e.x,e.y);lastX=e.x;lastY=e.y;parent?.requestDisallowInterceptTouchEvent(true)}
@@ -533,8 +636,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{finishCompositionGesture();handle=0;moving=false;changed();parent?.requestDisallowInterceptTouchEvent(false);if(e.actionMasked==MotionEvent.ACTION_UP)performClick()}
         };return true
     }
-    override fun onDetachedFromWindow(){onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
+    override fun onDetachedFromWindow(){cancelMotionUpdate();moving=false;onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
     override fun onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)detail?.foreground(foreground)}
-    override fun close(){if(disposed)return;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
+    override fun close(){if(disposed)return;cancelMotionUpdate();onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
     override fun performClick():Boolean {super.performClick();return true}
 }

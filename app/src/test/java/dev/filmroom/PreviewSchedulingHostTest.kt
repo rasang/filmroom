@@ -136,6 +136,34 @@ class PreviewSchedulingHostTest {
             }
         } finally {Dispatchers.resetMain()}
     }
+    @Test fun firstPrintAndBrightnessMovesLeadButOnlyFinalValueRefines()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for(print in listOf(false,true)) {
+                val (vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+                val calls=mutableListOf<Pair<EditorState,Boolean>>()
+                vm.renderPreview={_,p,_,detail->
+                    calls+=p to detail
+                    if(!detail)delay(90)
+                    Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+                }
+                val first=EditorState(brightness=.1f)
+                fun setting(value:Float)=if(print)first.copy(printExposureEv=value) else first.copy(brightness=value)
+                vm.parameters(first);advanceUntilIdle();calls.clear()
+                val drag=vm.beginParameterDrag()
+                vm.moveParameterDrag(drag,setting(.2f))
+                advanceTimeBy(15);runCurrent();assertTrue(calls.isEmpty())
+                advanceTimeBy(1);runCurrent();assertEquals(listOf(setting(.2f) to false),calls)
+                for(i in 3..7)vm.moveParameterDrag(drag,setting(i/10f))
+                vm.finishParameterDrag(drag,touchUp=true)
+                advanceUntilIdle()
+                assertEquals(listOf(setting(.2f) to false,setting(.7f) to false,setting(.7f) to true),calls)
+                assertEquals(setting(.7f),s.value.renderedParameters)
+                assertTrue(s.value.canExport)
+                vm.cancel()
+            }
+        } finally {Dispatchers.resetMain()}
+    }
     @Test fun stableFirstMistMoveStartsEarlyAndUpUsesTheInFlightQuick()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

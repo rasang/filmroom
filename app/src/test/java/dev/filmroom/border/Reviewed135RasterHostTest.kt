@@ -34,7 +34,7 @@ class Reviewed135RasterHostTest {
         "ilford_hp5_plus_400" to .95,"kodak_tmax_100" to 1.6,"kodak_tri_x_400" to 2.0)
     private fun definition(stock:String,white:Boolean=true)=Reviewed135Definitions.selected(stock,FrameAppearanceContext.forProfile(stock,"print",white))
     private fun sha(bytes:ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it)}
-    private fun pixels(d:LazyBorderRegistry.Definition)=StraightAlphaBorderLoader.decodeStraight(d.spec,{app.assets.open(d.assetPath)})
+    private fun pixels(d:LazyBorderRegistry.Definition)=StraightAlphaBorderLoader.decodeStraight(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)})
     private fun snapshot(d:LazyBorderRegistry.Definition,w:Int,h:Int,portrait:Boolean=false)=
         BorderSnapshot.fixed135(d.spec.stock,d.spec.version,w,h,composition=CompositionTransform(targetAspect=if(portrait)2.0/3 else 1.5),featherTotalAt3072=d.spec.featherTotalAt3072)
     private fun raster(d:LazyBorderRegistry.Definition,p:IntArray)=Reviewed135BorderRaster(d.spec.stock,d.spec.version,1520,1400,p,d.spec.featherTotalAt3072,d.spec.holeMatteSrgb)
@@ -46,7 +46,7 @@ class Reviewed135RasterHostTest {
     @Test fun packagedBytesMatchApprovalAndKeepRoundedApertureAlpha(){
         assertEquals(approved.keys,Reviewed135Definitions.stocks)
         for((stock,hash) in approved){
-            val d=definition(stock);val bytes=app.assets.open(d.assetPath).use{it.readBytes()}
+            val d=definition(stock);val bytes=dev.filmroom.archivalBorderFixture(d.assetPath).use{it.readBytes()}
             assertEquals(hash,d.spec.sha256);assertEquals(hash,sha(bytes));assertEquals(d.spec.encodedBytes,bytes.size)
             // Extra evidence when running in the review workspace; portable CI relies on the pinned hash above.
             val original=File("/workspace/shared/filmroom-five-135-material-study/candidates/$stock-A.webp")
@@ -57,7 +57,7 @@ class Reviewed135RasterHostTest {
                 (760 to 1180) to 15,(760 to 1181) to 240,(760 to 700) to 0))
                 assertEquals("$stock alpha $xy",alpha,p[xy.second*1520+xy.first] ushr 24)
             assertEquals(0.0,d.spec.featherTotalAt3072,0.0)
-            assertTrue(StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)}) is Reviewed135BorderRaster)
+            assertTrue(StraightAlphaBorderLoader.load(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)}) is Reviewed135BorderRaster)
             assertThrows(IllegalArgumentException::class.java){StraightAlphaFixed135Raster(stock,d.spec.version,1520,1400,p,0.0)}
         }
     }
@@ -108,7 +108,7 @@ class Reviewed135RasterHostTest {
                 p.forEach{pixel->for(c in 0..2)buffer.putFloat(LinearRgb.srgb8ToLinear[(pixel ushr(16-c*8))and 255])}
                 input.writeBytes(buffer.array())
                 for(d in Reviewed135Definitions.definitions.filter{it.spec.holeMatteSrgb==0xffffff}){
-                    val stock=d.spec.stock;val r=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+                    val stock=d.spec.stock;val r=StraightAlphaBorderLoader.load(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)})
                     for(portrait in listOf(false,true)){
                         val s=snapshot(d,w,h,portrait);val preview=BorderPreview.compose(photo,s,r)
                         try {
@@ -136,7 +136,7 @@ class Reviewed135RasterHostTest {
             BorderCatalog.verifySnapshot(s)
         }
         val old=CandidateBorderDefinitions.definitions.first()
-        assertTrue(StraightAlphaBorderLoader.load(old.spec,{app.assets.open(old.assetPath)}) is StraightAlphaFixed135Raster)
+        assertTrue(StraightAlphaBorderLoader.load(old.spec,{dev.filmroom.archivalBorderFixture(old.assetPath)}) is StraightAlphaFixed135Raster)
         for(stock in approved.keys){
             val d=definition(stock);val s=snapshot(d,72,48)
             BorderCatalog.verifySnapshot(s)

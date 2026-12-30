@@ -40,16 +40,36 @@ internal class FilmStockCard(context:Context,val stockId:String):Button(context)
     internal var readOnlyStory=false
     internal var retry:(()->Unit)?=null
         set(value){field=value;invalidate()}
+    internal var candidate:((Boolean)->Unit)?=null
+    private var pressedCandidate=false
+    private fun stopCandidate(){if(pressedCandidate){pressedCandidate=false;candidate?.invoke(false)}}
+    private var downX=0f
+    private var downY=0f
+    private val slop=android.view.ViewConfiguration.get(context).scaledTouchSlop
     private var retryTap=false
     private val retryBox=RectF()
     override fun onTouchEvent(event:MotionEvent):Boolean {
         when(event.actionMasked){
-            MotionEvent.ACTION_DOWN -> retryTap=retry!=null && progress>=.99f && retryBox.contains(event.x,event.y)
-            MotionEvent.ACTION_CANCEL -> retryTap=false
+            MotionEvent.ACTION_DOWN -> {
+                retryTap=retry!=null && progress>=.99f && retryBox.contains(event.x,event.y)
+                if(!retryTap && !readOnlyStory && isEnabled && progress>=.99f && candidate!=null){
+                    downX=event.x;downY=event.y
+                    pressedCandidate=true
+                    candidate?.invoke(true)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> if(kotlin.math.abs(event.x-downX)>slop || kotlin.math.abs(event.y-downY)>slop)stopCandidate()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_DOWN -> stopCandidate()
+            MotionEvent.ACTION_CANCEL -> {stopCandidate();retryTap=false}
         }
         return super.onTouchEvent(event)
     }
-    override fun performLongClick():Boolean {retryTap=false;return super.performLongClick()}
+    override fun onDetachedFromWindow() {
+        stopCandidate()
+        retryTap=false
+        super.onDetachedFromWindow()
+    }
+    override fun performLongClick():Boolean {stopCandidate();retryTap=false;return super.performLongClick()}
     override fun performClick():Boolean {
         if(readOnlyStory)return false
         if(!retryTap)return super.performClick()

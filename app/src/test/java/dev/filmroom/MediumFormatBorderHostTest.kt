@@ -26,7 +26,7 @@ class MediumFormatBorderHostTest {
     }
     private fun resolve(s:BorderSnapshot):BorderRaster {
         val worker=Executors.newSingleThreadExecutor()
-        return try {worker.submit<BorderRaster>{BorderCatalog.resolve(s)}.get()}finally{worker.shutdown()}
+        return try {worker.submit<BorderRaster>{Archived120.resolve(s)}.get()}finally{worker.shutdown()}
     }
     private fun rejected(block:()->Unit){try{block();fail("Expected rejection")}catch(_:IllegalArgumentException){}}
 
@@ -77,7 +77,7 @@ class MediumFormatBorderHostTest {
     }
 
     @Test fun reviewedPhysicalStocksAndPushAliasesOnly(){
-        assertEquals(15,MediumFormatStocks.profiles.values.toSet().size);assertEquals(17,MediumFormatStocks.profiles.size)
+        assertEquals(24,MediumFormatStocks.profiles.values.toSet().size);assertEquals(26,MediumFormatStocks.profiles.size)
         val base=snapshot(MediumFormat.MF67)
         for(alias in listOf("kodak_portra_800_push1","kodak_portra_800_push2")){
             val s=snapshot(MediumFormat.MF67,stock=alias)
@@ -115,7 +115,7 @@ class MediumFormatBorderHostTest {
     @Test fun allBundledRailsAreOpaquePinnedAndHolePreferenceHasNoEffect(){
         initialize()
         for(stock in MediumFormatStocks.profiles.values.toSet()){
-            val route=if(stock in listOf("kodak_ektachrome_100","fujifilm_provia_100f","fujifilm_velvia_100","kodak_kodachrome_64"))"direct" else "print"
+            val route=if(FrameProfileCatalog.kind(stock)==FrameAppearanceContext.FilmKind.REVERSAL)"direct" else "print"
             val s=snapshot(MediumFormat.MF617,stock=stock,route=route)
             val raster=resolve(s);raster.validate(s) // Loader checks hash, exact dimensions and every alpha=255.
             val dark=s.copy(appearance=s.appearance!!.copy(negativeWhiteHoles=false))
@@ -197,11 +197,10 @@ class MediumFormatBorderHostTest {
 
     @Test fun pushAliasesReuseTheDecodedPhysicalStripAndSurviveCacheTrim(){
         initialize()
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val worker=Executors.newSingleThreadExecutor()
         try {worker.submit<Unit>{
             var opens=0
-            val open:(String)->java.io.InputStream={path->opens++;app.assets.open(path)}
+            val open:(String)->java.io.InputStream={path->opens++;archivalBorderFixture(path)}
             val base=snapshot(MediumFormat.MF67)
             val physical=MediumStripProvider.resolve(base,open,{})
             assertEquals(1,opens)
@@ -227,13 +226,12 @@ class MediumFormatBorderHostTest {
 
     @Test fun cancellationBeforeCacheHitAndAfterBitmapDecodeCannotPublishAnAtlas(){
         initialize()
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val worker=Executors.newSingleThreadExecutor()
         try {worker.submit<Unit>{
             val s=snapshot(MediumFormat.MF67)
             var opens=0;var closes=0
             val open:(String)->java.io.InputStream={path->opens++
-                object:java.io.FilterInputStream(app.assets.open(path)){
+                object:java.io.FilterInputStream(archivalBorderFixture(path)){
                     override fun close(){try{super.close()}finally{closes++}}
                 }
             }

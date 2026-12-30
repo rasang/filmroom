@@ -7,6 +7,7 @@ interface DetailNativeApi {
     fun nativeCapabilities():String
     fun nativePlan(requestJson:String):String
     fun nativeCreate(canonicalPrivateAppRoot:String):String
+    fun nativeSetOriginalReuse(sessionId:Long,ownerId:Long,bytes:Long):String = throw UnsupportedOperationException("Original reuse ABI unavailable")
     fun nativeBeginOperation(sessionId:Long):String
     fun nativeBuild(sessionId:Long,operationId:Long,sourceRelative:String,requestJson:String):String
     fun nativeTile(sessionId:Long,operationId:Long,cellX:Int,cellY:Int,output:ByteBuffer):String
@@ -22,6 +23,7 @@ object NativeDetailBridge:DetailNativeApi {
     external override fun nativeCapabilities():String
     external override fun nativePlan(requestJson:String):String
     external override fun nativeCreate(canonicalPrivateAppRoot:String):String
+    external override fun nativeSetOriginalReuse(sessionId:Long,ownerId:Long,bytes:Long):String
     external override fun nativeBeginOperation(sessionId:Long):String
     external override fun nativeBuild(sessionId:Long,operationId:Long,sourceRelative:String,requestJson:String):String
     external override fun nativeTile(sessionId:Long,operationId:Long,cellX:Int,cellY:Int,output:ByteBuffer):String

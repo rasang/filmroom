@@ -117,6 +117,8 @@ struct Session {
     data: PathBuf,
     sources: PathBuf,
     context: Mutex<Option<Arc<DetailContext>>>,
+    #[cfg(feature="adreno-gpu")]
+    reuse: Mutex<Option<Arc<super::gpu::ReuseSlot>>>,
     operations: Mutex<HashMap<u64, Arc<Operation>>>,
     _directory: SessionDirectory,
 }
@@ -369,6 +371,8 @@ pub fn create(root: &Path) -> Result<u64> {
         data,
         sources,
         context: Mutex::new(None),
+        #[cfg(feature="adreno-gpu")]
+        reuse: Mutex::new(None),
         operations: Mutex::new(HashMap::new()),
         _directory: directory,
     });
@@ -377,6 +381,37 @@ pub fn create(root: &Path) -> Result<u64> {
         .map_err(|_| BridgeError::Processing)?
         .insert(id, session);
     Ok(id)
+}
+/// Kotlin prepays one passive slot per photo, separate from session peaks.
+/// Retirement does not wait for GPU work: in-flight arrays are already paid
+/// by the active session and a retired owner rejects any late transfer.
+#[cfg(feature="adreno-gpu")]
+pub(super) fn set_original_reuse(session:u64, owner:u64, bytes:usize) -> Result<()> {
+    use super::gpu::ReuseSlot;
+    static SLOTS: OnceLock<Mutex<HashMap<u64, Arc<ReuseSlot>>>> = OnceLock::new();
+    let mut slots=SLOTS.get_or_init(Default::default).lock().map_err(|_|BridgeError::Processing)?;
+    if owner==0 {return Err(BridgeError::InvalidRequest);}
+    if session==0 && bytes==0 {
+        if let Some(old)=slots.get(&owner) {old.retire().map_err(BridgeError::from)?;}
+        slots.remove(&owner);
+        return Ok(());
+    }
+    let session=get(session)?;
+    let mut target=session.reuse.lock().map_err(|_|BridgeError::Processing)?;
+    if target.is_some() || session.active.load(Ordering::Acquire)
+        || session.context.lock().map_err(|_|BridgeError::Processing)?.is_some() {
+        return Err(BridgeError::InvalidRequest);
+    }
+    if let Some(slot)=slots.get(&owner) {
+        if !slot.matches(&session.data,bytes) {return Err(BridgeError::InvalidRequest);}
+        *target=Some(slot.clone());
+    } else {
+        if slots.len()>=8 {return Err(BridgeError::Budget);}
+        let slot=Arc::new(ReuseSlot::new(&session.data,bytes).ok_or(BridgeError::InvalidRequest)?);
+        slots.insert(owner,slot.clone());
+        *target=Some(slot);
+    }
+    Ok(())
 }
 fn get(id: u64) -> Result<Arc<Session>> {
     if id == 0 {
@@ -543,12 +578,16 @@ pub fn build(
         return Err(BridgeError::InvalidRequest);
     }
     let source = scoped_source(&lease.session.sources, source, config.original_grid)?;
-    let context = DetailContext::build(
+    #[cfg(feature="adreno-gpu")]
+    let slot=lease.session.reuse.lock().map_err(|_|BridgeError::Processing)?.take();
+    let context = DetailContext::build_with_slot(
         config,
         &lease.session.data,
         &source,
         &lease.session._directory.path,
         &lease.operation.token,
+        #[cfg(feature="adreno-gpu")]
+        slot,
     )
     .map_err(BridgeError::from)?;
     lease.check_publish()?;
@@ -663,6 +702,36 @@ mod tests {
             stage_cache_bytes: 2 * 1024 * 1024,
             spectrum_cache_bytes: 64 * 1024 * 1024,
         }
+    }
+    #[cfg(feature = "adreno-gpu")]
+    #[test]
+    fn original_reuse_cannot_cross_data_roots_or_expand_its_prepaid_tier() {
+        let one = root();
+        let other = root();
+        let owner = next_id().unwrap();
+        let a = create(&one).unwrap();
+        let b = create(&one).unwrap();
+        let c = create(&other).unwrap();
+        let slot = |id| get(id).unwrap().reuse.lock().unwrap().as_ref().unwrap().clone();
+        let attach = |id, mib: usize| set_original_reuse(id, owner, mib * 1024 * 1024);
+        assert!(matches!(attach(a, 4), Err(BridgeError::InvalidRequest)));
+        attach(a, 8).unwrap();
+        let shared = slot(a);
+        assert!(matches!(attach(a, 8), Err(BridgeError::InvalidRequest)));
+        assert!(matches!(attach(c, 8), Err(BridgeError::InvalidRequest)));
+        assert!(matches!(attach(b, 24), Err(BridgeError::InvalidRequest)));
+        destroy(a).unwrap();
+        assert!(shared.active());
+        attach(b, 8).unwrap();
+        assert!(Arc::ptr_eq(&shared, &slot(b)));
+        // Pressure may retire the photo with an attached session still alive.
+        attach(0, 0).unwrap();
+        attach(0, 0).unwrap();
+        assert!(!slot(b).active());
+        destroy(b).unwrap();
+        destroy(c).unwrap();
+        fs::remove_dir_all(one).unwrap();
+        fs::remove_dir_all(other).unwrap();
     }
     #[test]
     fn original_grid_allows_only_leased_linear_spools_and_rejects_links() {

@@ -19,7 +19,7 @@ internal object OriginalPatchBudget {
     private const val MIN_MIB=336L+OVERHEAD_MIB
     // The 512 -> 478 transition costs 68 MiB of shared capacity. Leave
     // this room free in addition to the worker safety charge and editor slot.
-    private const val DRIFT_BYTES=72L*MIB
+    internal const val DRIFT_BYTES=72L*MIB
     val workerSpareBytes get()=NativeWorkReservations.quickAdmissionBytes()+NativeWorkReservations.SAFETY_BYTES+1L
 
     fun eligible(memory:NativeMemorySnapshot):Boolean {

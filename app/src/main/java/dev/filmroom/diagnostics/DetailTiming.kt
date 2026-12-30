@@ -11,7 +11,7 @@ import kotlin.coroutines.CoroutineContext
 
 /** Local attempt counters, dimensions and fixed enums only. No photo IDs, hashes, positions or raw strings. */
 enum class DetailAttemptKind { OPEN, REGION, TILE, FIRST_PRESENTATION, VIEWPORT, PREWARM, PREFETCH }
-enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED, FIRST_PATCH_DRAW, WARM_READY, WARM_IN_PROGRESS, PREFETCH_END }
+enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED, FIRST_PATCH_DRAW, CENTER_DRAW, WARM_READY, WARM_IN_PROGRESS, PREFETCH_END }
 enum class DetailTimingTerminal { OPEN_READY, PREFETCH_READY, DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE, RETIRED }
 enum class DetailActualBackend { CPU, WGPU }
 enum class DetailActualQuality { EXACT_SAME_WORKING_GRID, APPROXIMATE_SAME_WORKING_GRID }
@@ -22,13 +22,28 @@ enum class DetailBackendReason(val id:String) {
 }
 enum class DetailRetirementReason { SOURCE_CHANGED, SCIENCE_CHANGED, ELIGIBILITY_CHANGED, BACKGROUND, ZOOM_OUT, MOTION, COMPARING, EXTERNAL_INVALIDATION, RESOURCE_PRESSURE, PROVIDER_ERROR, CLOSED }
 /** Fixed native fields only; counts are per successful operation, times are milliseconds. */
-enum class DetailNativeMetric(val id:String,val count:Boolean=false) {
+enum class DetailNativeMetric(val id:String,val count:Boolean=false,val stage:Int?=null) {
+    WORKER_QUEUE_MS("workerQueueMs"), ADMIT_MS("admitMs"), OUTPUT_MS("outputMs"),
+    VALIDATION_MS("validationMs"), MAIN_HANDOFF_MS("mainHandoffMs"), PREFETCH_USED("prefetchUsed",true),
+    BUSY_RETRIES("busyRetries",true),
+    CAMERA_FIELD_HITS("cameraFieldHits",true), CAMERA_FRONT_HITS("cameraFrontHits",true),
+    SPECTRAL_HITS("spectralHits",true), CALIBRATION_HITS("calibrationHits",true),
+    LINEAR_TILES_RESTORED("linearTilesRestored",true), LONGEST_WAIT_MS("longestWaitMs"),
+    // Joined GPU batches contribute to their completion stage only.
+    FRONT_BATCHES("stageCounts",true,0), HALATION_BATCHES("stageCounts",true,1),
+    DENSITY_BATCHES("stageCounts",true,2), DIR_BATCHES("stageCounts",true,3),
+    GRAIN_BATCHES("stageCounts",true,4), PRINT_BATCHES("stageCounts",true,5),
+    SCAN_BATCHES("stageCounts",true,6), OUTPUT_BATCHES("stageCounts",true,7),
+    FRONT_WAIT_MS("stageWaitMs",false,0), HALATION_WAIT_MS("stageWaitMs",false,1),
+    DENSITY_WAIT_MS("stageWaitMs",false,2), DIR_WAIT_MS("stageWaitMs",false,3),
+    GRAIN_WAIT_MS("stageWaitMs",false,4), PRINT_WAIT_MS("stageWaitMs",false,5),
+    SCAN_WAIT_MS("stageWaitMs",false,6), OUTPUT_WAIT_MS("stageWaitMs",false,7),
     TILE_CACHE_HITS("tileCacheHits",true), TILE_CACHE_MISSES("tileCacheMisses",true), GPU_SUBMIT_DELTA("gpuSubmitDelta",true),
     SOURCE_READ_MS("sourceReadMs"), CHAIN_MS("chainMs"), RESULT_COPY_MS("resultCopyMs"),
     PROFILE_PREPARE_MS("profilePrepareMs"), PIPELINE_PREPARE_MS("pipelinePrepareMs"), GLOBAL_FIELDS_MS("globalFieldsMs"), PROOF_TILE_MS("proofTileMs");
     fun accepts(value:Double)=value.isFinite() && value>=0 && value<=(if(count)1_800_000_000.0 else 604_800_000.0) && (!count || value==kotlin.math.floor(value))
 }
-enum class DetailDiagnosticFailure { CANCELLED, MEMORY_ADMISSION, MEMORY_BUDGET, MEMORY_PRESSURE, STORAGE, SOURCE_IO, INVALID_RESULT, UNSUPPORTED, UNAVAILABLE, GPU_UNCERTAIN, GPU_FAILED, ALLOCATION, OTHER }
+enum class DetailDiagnosticFailure { CANCELLED, WORKER_BUSY, MEMORY_ADMISSION, MEMORY_BUDGET, MEMORY_PRESSURE, STORAGE, SOURCE_IO, INVALID_RESULT, UNSUPPORTED, UNAVAILABLE, GPU_UNCERTAIN, GPU_FAILED, ALLOCATION, OTHER }
 /** Coarse, process-local admission estimates only. No source or device identifiers. */
 data class DetailMemorySample(val capacityMiB:Int,val reservedMiB:Int,val budgetMiB:Int) {
     internal fun valid()=capacityMiB in 0..131072 && reservedMiB in 0..131072 && budgetMiB in 0..1024
@@ -130,7 +145,9 @@ class DetailTiming(
         if(PhotoLimits.validSource(w,h)){width=w;height=h}
         val performance=result.optJSONObject("detailPerformance")
         nativeMetrics=DetailNativeMetric.entries.mapNotNull { metric ->
-            (performance?.opt(metric.id) as? Number)?.toDouble()?.takeIf(metric::accepts)?.let{metric to it}
+            val raw=if(metric.stage==null)performance?.opt(metric.id)
+                else performance?.optJSONArray(metric.id)?.takeIf{it.length()==8}?.opt(metric.stage)
+            (raw as? Number)?.toDouble()?.takeIf(metric::accepts)?.let{metric to it}
         }.toMap()
     }}
     // One aggregate per stationary view. A patch still supplies first-draw evidence to the
@@ -143,6 +160,9 @@ class DetailTiming(
     internal fun viewport(cells:Int,reused:Int)=DetailTiming(DetailAttemptKind.VIEWPORT,context,now,started,record).also{
         it.viewportCells=cells
         it.reusedCells=reused
+    }
+    @Synchronized internal fun increment(metric:DetailNativeMetric,amount:Int=1) {
+        if(!finished && amount>0)nativeMetrics=nativeMetrics+(metric to ((nativeMetrics[metric] ?: 0.0)+amount))
     }
     internal fun includePatch(output:DetailTiming?) {
         val observed=output?.outputObservation() ?: return
@@ -157,7 +177,18 @@ class DetailTiming(
             width=observed.width
             height=observed.height
             val sum=nativeMetrics.toMutableMap()
-            for((metric,value) in observed.metrics)sum[metric]=(sum[metric] ?: 0.0)+value
+            for((metric,value) in observed.metrics)sum[metric]=if(metric==DetailNativeMetric.LONGEST_WAIT_MS)
+                maxOf(sum[metric] ?: 0.0,value) else (sum[metric] ?: 0.0)+value
+            fun delta(metric:DetailNativeMetric,from:DetailTimingPoint,to:DetailTimingPoint) {
+                val start=observed.points[from] ?: return
+                val end=observed.points[to] ?: return
+                if(end>=start)sum[metric]=(sum[metric] ?: 0.0)+(end-start)
+            }
+            delta(DetailNativeMetric.WORKER_QUEUE_MS,DetailTimingPoint.RENDER_QUEUED,DetailTimingPoint.WORKER_STARTED)
+            delta(DetailNativeMetric.ADMIT_MS,DetailTimingPoint.RESERVATION_REQUESTED,DetailTimingPoint.RESERVATION_ACQUIRED)
+            delta(DetailNativeMetric.VALIDATION_MS,DetailTimingPoint.VALIDATION_START,DetailTimingPoint.VALIDATION_END)
+            delta(DetailNativeMetric.OUTPUT_MS,DetailTimingPoint.CONVERSION_START,DetailTimingPoint.CONVERSION_END)
+            delta(DetailNativeMetric.MAIN_HANDOFF_MS,DetailTimingPoint.RETURNED,DetailTimingPoint.ADOPTED)
             nativeMetrics=sum
         }
     }
@@ -212,6 +243,7 @@ internal fun detailDiagnosticFailure(error:Throwable):DetailDiagnosticFailure=wh
     is java.io.IOException->DetailDiagnosticFailure.SOURCE_IO
     is dev.filmroom.engine.DetailUnavailable->when(error.code){
         "BUDGET_EXCEEDED","WORKING_MEMORY_BUDGET"->DetailDiagnosticFailure.MEMORY_BUDGET
+        "WORKER_BUSY"->DetailDiagnosticFailure.WORKER_BUSY
         "RESOURCE_PRESSURE"->DetailDiagnosticFailure.MEMORY_PRESSURE
         "STORAGE_BUDGET"->DetailDiagnosticFailure.STORAGE
         "INVALID_RESULT"->DetailDiagnosticFailure.INVALID_RESULT

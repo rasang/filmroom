@@ -204,7 +204,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeCapabil
     reply(env, "capabilities", |_| {
         let profiles:Vec<Value>=crate::profile_catalog::FILMS.iter().map(|film|json!({"filmStock":film,"printSupported":!crate::profile_catalog::is_reversal(film),"directSupported":crate::profile_catalog::is_reversal(film),"reason":"SUPPORTED_ROUTE_FINITE_GRAIN_ONLY"})).collect();
         Ok(
-            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
+            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalReuseAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
         )
     })
 }
@@ -233,6 +233,18 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeCreate(
         bridge::cleanup_orphans(Path::new(&root)).map_err(|e| e.code())?;
         let h = bridge::create(Path::new(&root)).map_err(|e| e.code())?;
         Ok(json!({"ok":true,"code":"OK","outputValid":false,"sessionId":h.to_string()}))
+    })
+}
+#[cfg(feature="adreno-gpu")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeSetOriginalReuse(
+    env: JNIEnv<'_>, _: JObject<'_>, session: jlong, owner: jlong, bytes: jlong,
+) -> jstring {
+    reply(env, "originalReuse", |_| {
+        let session = if session == 0 { 0 } else { id(session)? };
+        let bytes = usize::try_from(bytes).map_err(|_| "INVALID_REQUEST")?;
+        bridge::set_original_reuse(session, id(owner)?, bytes).map_err(|e|e.code())?;
+        Ok(ok())
     })
 }
 #[unsafe(no_mangle)]
@@ -517,13 +529,12 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeRegionR
         if rgb.iter().any(|v| !v.is_finite()) {
             return Err("INVALID_RESULT");
         }
-        let rgba8 = crate::mobile::linear_srgb_to_rgba8(&rgb);
-        if rgba8.len() != bytes {
-            return Err("INTERNAL_ERROR");
-        }
-        // The validated direct buffer remains strongly held by the JNI local ref.
-        // Caller promises exclusive access until this synchronous operation returns.
-        unsafe { std::ptr::copy_nonoverlapping(rgba8.as_ptr(), ptr, bytes) };
+        // The JNI local ref pins this exclusive, unpublished direct buffer.
+        // Conversion never escapes this synchronous call. The final publish
+        // check still discards a cancelled write before Kotlin can draw it.
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr, bytes) };
+        let width = result.sample_rect.w;
+        crate::mobile::linear_srgb_to_rgba8_into(&rgb, out, width * 4, width, result.sample_rect.h);
         result.check_publish().map_err(|e| e.code())?;
         Ok(
             json!({"ok":true,"code":"OK","outputValid":true,"outputFormat":"srgb-rgba8","bytesWritten":bytes,"coreRect":result.core_rect,"sampleRect":result.sample_rect,"identity":result.identity,"backend":result.backend,"quality":result.backend.quality(),"detailPerformance":result.performance}),

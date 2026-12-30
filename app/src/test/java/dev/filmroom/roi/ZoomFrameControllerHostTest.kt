@@ -27,6 +27,8 @@ class ZoomFrameControllerHostTest {
         val results=mutableListOf<Bitmap>()
         var gate:CompletableDeferred<Unit>?=null
         var prepare:suspend (PhotoSource,String)->Unit={_,_->}
+        var sourceReady=true
+        override fun zoomSourceReady(photo:PhotoSource,revision:String)=sourceReady
         override suspend fun prepareSource(photo:PhotoSource,revision:String)=prepare(photo,revision)
         var failEdge:Int?=null
         var failure:Exception?=null
@@ -50,7 +52,7 @@ class ZoomFrameControllerHostTest {
         override suspend fun retireForOriginalDetail(){retirements++;retire()}
         override fun close(){closed=true}
     }
-    private class Fixture(timeout:Long=8_000,width:Int=4000,height:Int=3000,baseWidth:Int=64) {
+    private class Fixture(timeout:Long=8_000,width:Int=4000,height:Int=3000,baseWidth:Int=64,direct:Boolean=false) {
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
         val provider=Provider()
         val base=Bitmap.createBitmap(baseWidth,(baseWidth*height+width/2)/width,Bitmap.Config.ARGB_8888)
@@ -59,13 +61,77 @@ class ZoomFrameControllerHostTest {
         var leases=0
         var pressure:(()->Unit)?=null
         var changed:()->Unit={}
-        val controller=ZoomFrameController(provider,scope,{changed()},retain={_,callback->leases++;pressure=callback;AutoCloseable{leases--}},settleMillis=250,refinementTimeoutMillis=timeout)
+        val controller=ZoomFrameController(provider,scope,{changed()},retain={_,callback->leases++;pressure=callback;AutoCloseable{leases--}},settleMillis=250,refinementTimeoutMillis=timeout,directViewport={_,_,_->direct})
         fun bind(eligible:Boolean=true,exporting:Boolean=false)=controller.bind(photo,params,base,eligible,exporting=exporting)
         fun close(){controller.close();scope.cancel();base.recycle()}
     }
     private fun pump(ms:Long=300){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))}
     private fun await(test:()->Boolean){repeat(500){pump(10);if(test())return;Thread.sleep(1)};error("Timed out")}
     private fun linear()=PhotoSource(File("zoom"),"zoom","image/dng",4000,3000,0,linearFile=File("zoom.linear"))
+    @Test fun settledDeepPinchYieldsRunningTierOnlyAfterNativeDrainAndKeepsAnyPaidUnderlay() {
+        for(edge in listOf(2048,3072)) {
+            val f=Fixture(baseWidth=1536,direct=true)
+            val gate=CompletableDeferred<Unit>()
+            try {
+                if(edge==2048)f.provider.gate=gate
+                f.controller.bind(f.photo,f.params.copy(filmBorder=false),f.base,true,viewportZoom=if(edge==2048)1.5 else 2.5)
+                pump(255)
+                if(edge==3072){f.provider.gate=gate;pump(30)}
+                assertEquals(edge,f.provider.calls.last())
+                val shown=f.controller.bitmap
+                assertEquals(edge==3072,shown!=null)
+                f.controller.viewport(4.0,true)
+                assertEquals(0,f.provider.cancelled)
+                f.controller.viewport(4.0,false)
+                pump(500)
+                assertEquals(1,f.provider.cancelled)
+                assertEquals(0,f.provider.retirements)
+                assertSame(shown,f.controller.bitmap)
+                assertTrue(f.controller.ownsDetail)
+                assertFalse(f.controller.allowNativeDetail)
+                assertNull(f.controller.originalBase)
+                gate.complete(Unit)
+                await{f.controller.originalBase===f.base}
+                assertEquals(1,f.provider.retirements)
+                assertSame(shown,f.controller.bitmap)
+                assertFalse(shown?.isRecycled==true)
+                assertEquals(if(edge==3072)1 else 0,f.leases)
+                assertEquals(edge,f.provider.calls.last())
+            } finally {gate.complete(Unit);f.close()}
+        }
+    }
+    @Test fun onlyOneGestureQuietPeriodIsChargedAcrossBothTiers() {
+        val f=Fixture(baseWidth=1536)
+        try {
+            f.bind()
+            f.controller.viewport(2.5,true)
+            pump(800)
+            f.controller.viewport(2.5,false)
+            pump(249);assertTrue(f.provider.calls.isEmpty())
+            pump(1);assertEquals(listOf(2048),f.provider.calls)
+            pump(20);assertEquals(listOf(2048,3072),f.provider.calls)
+            assertEquals(3072,f.controller.bitmap?.width)
+        }finally{f.close()}
+    }
+    @Test fun settledPinchRetriesOnlyAnActualMissAndOnlyOnceBeforeRendering() {
+        for(hit in listOf(true,false)) {
+            val f=Fixture(baseWidth=1536)
+            val raw=linear()
+            var reads=0
+            f.provider.prepare={_,_->reads++}
+            f.provider.sourceReady=hit
+            try {
+                f.controller.bind(raw,EditorState(useGpu=true),f.base,true)
+                repeat(8){f.controller.viewport(1.6,true)}
+                assertEquals(1,reads)
+                repeat(8){f.controller.viewport(1.6,false)}
+                assertEquals(if(hit)1 else 2,reads)
+                pump(350)
+                assertEquals(listOf(2048),f.provider.calls)
+                assertEquals(if(hit)1 else 2,reads)
+            }finally{f.close()}
+        }
+    }
     @Test fun rawZoomPreparesOnceDuringPinchAndKeepsReadingWhileRenderSettles(){
         val f=Fixture();val raw=linear();val plain=EditorState(useGpu=true,filmBorder=false)
         val gate=CompletableDeferred<Unit>()
@@ -218,6 +284,29 @@ class ZoomFrameControllerHostTest {
             assertTrue(f.provider.results.last().isRecycled)
             assertSame(ready,f.controller.bitmap);assertEquals(2,f.provider.calls.size)
         }finally{f.close()}
+    }
+    @Test fun uncertainZoomCompletionNeverStartsOriginalOrRetriesAfterAnotherGesture() {
+        for(tier in listOf(2048,3072)){
+            val f=Fixture(baseWidth=1536)
+            f.provider.failEdge=tier
+            f.provider.failure=EngineException(EngineFailure.GPU_COMPLETION_UNCERTAIN)
+            try {
+                val raw=linear()
+                val p=EditorState(useGpu=true)
+                f.controller.bind(raw,p,f.base,true)
+                f.controller.viewport(3.5)
+                await{f.controller.failed}
+                val attempts=f.provider.calls.toList()
+                assertFalse(f.controller.allowNativeDetail)
+                assertTrue(f.controller.ownsDetail)
+                if(tier==3072)assertEquals(2048,f.controller.bitmap?.width)
+                f.controller.viewport(1.0)
+                f.controller.viewport(4.0)
+                f.controller.bind(raw,p.copy(brightness=.5f),f.base,true)
+                pump(2000)
+                assertEquals(attempts,f.provider.calls)
+            }finally{f.close()}
+        }
     }
     @Test fun timedOutTierAlsoCancelsPendingSourceRead(){
         val f=Fixture(timeout=500)

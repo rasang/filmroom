@@ -42,6 +42,9 @@ internal class RefinedPreviewSourceOwner(
     private var serial=0L
     private var current:Entry?=null
     private var closed=false
+    fun ready(photo:PhotoSource,maxEdge:Int,revision:String):Boolean=synchronized(lock){
+        current?.let{!closed && !it.retired && it.photo===photo && it.maxEdge==maxEdge && it.revision==revision}==true
+    }
     private fun disposeIfUnused(entry:Entry){
         if(entry.retired && entry.readers==0 && !entry.disposed){
             entry.disposed=true
@@ -73,7 +76,9 @@ internal class RefinedPreviewSourceOwner(
                 it.prefetched=false
                 return@withLock borrow(it,hit)
             }
-            retireLocked()
+            // A maximum-tier frame is transient and already charged by the
+            // caller's active frame plan. Do not evict its smaller warm input.
+            if(maxEdge<=2048 || current?.photo!==photo || current?.revision!=revision)retireLocked()
         }
         decodeLocked(photo,maxEdge,revision,prefetch=false)
     }
@@ -93,7 +98,7 @@ internal class RefinedPreviewSourceOwner(
                 val bytes=Math.addExact(decoded.bytes,64L*1024)
                 // Optional cache admission must never force a smaller frame or
                 // erase the already-held active working-memory reservation.
-                val lease=try{reserve(bytes){retire(entry.token)}}catch(_:NativeWorkUnavailable){null}
+                val lease=if(maxEdge>2048 && current!=null)null else try{reserve(bytes){retire(entry.token)}}catch(_:NativeWorkUnavailable){null}
                 entry.lease=lease
                 if(lease==null)entry.retired=true else current=entry
                 handedOff=true

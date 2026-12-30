@@ -98,7 +98,8 @@ internal class FilmPickerEngine(
         active = request
         try {
             NativeWorkReservations.tryRunIdle(
-                NativeWorkReservations.previewEstimate(EDGE, EDGE), { memory }, request::cancel
+                NativeWorkReservations.previewEstimate(EDGE, EDGE), { memory }, request::cancel,
+                minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes()
             ) {
                 job.ensureActive()
                 if (request.cancelled) return@tryRunIdle

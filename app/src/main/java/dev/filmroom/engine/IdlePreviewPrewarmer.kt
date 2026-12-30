@@ -8,6 +8,13 @@ import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicLong
 
+/** Only speculative work uses this check. A visible original patch always
+ * retains its normal admission path. Missing OS state disables speculation. */
+internal fun backgroundPreviewAllowed(context:Context):Boolean=runCatching {
+    val power=context.applicationContext.getSystemService(PowerManager::class.java) ?: return@runCatching false
+    !power.isPowerSaveMode && power.isInteractive && power.currentThermalStatus==PowerManager.THERMAL_STATUS_NONE
+}.getOrDefault(false)
+
 /** One bounded decode-overlap opportunity, never a timer/polling loop. A short
  * import gets no speculative work. This does not schedule QUICK or REFINED. */
 internal class IdlePreviewPrewarmer(
@@ -24,6 +31,7 @@ internal class IdlePreviewPrewarmer(
     @Volatile private var foreground=false
     @Volatile private var closed=false
     private var selected:EditorState?=null
+    private var candidate=false
     private var listening=false
     private val receiver=object:BroadcastReceiver(){override fun onReceive(context:Context?,intent:Intent?){stop()}}
     private val memory=object:ComponentCallbacks2 {
@@ -32,9 +40,18 @@ internal class IdlePreviewPrewarmer(
         override fun onTrimMemory(level:Int){if(level>=ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)stop()}
     }
     private val thermal=if(Build.VERSION.SDK_INT>=29)PowerManager.OnThermalStatusChangedListener { status -> if(status!=PowerManager.THERMAL_STATUS_NONE)stop() }else null
-    fun setForeground(value:Boolean){foreground=value;if(!value)stop()else if(selected!=null)schedule()}
+    fun setForeground(value:Boolean){foreground=value;if(!value){if(candidate)end()else stop()}else if(selected!=null)schedule()}
     fun begin(parameters:EditorState){end();if(closed)return;selected=parameters;if(listen())schedule()else {selected=null;IdlePrewarmMetrics.skipped.incrementAndGet()}}
-    fun end(){selected=null;stop();unlisten()}
+    /** One explicit, stationary film-card press. A scroll, release or
+     * dismissal cancels the opportunity without touching an import. */
+    fun candidate(parameters:EditorState?) {
+        if(candidate)end()
+        if(parameters==null || closed || !foreground || selected!=null)return
+        selected=parameters
+        candidate=true
+        if(listen())schedule()else end()
+    }
+    fun end(){selected=null;candidate=false;stop();unlisten()}
     private fun allowed()=runCatching {
         val manager=power ?: return@runCatching false
         IdlePrewarmPolicy.eligible(foreground,manager.isPowerSaveMode,manager.isInteractive,
@@ -48,7 +65,7 @@ internal class IdlePreviewPrewarmer(
         job=scope.launch {
             // Event-relative quiet gap: only a decode still in flight after two
             // normal 64 ms input deadlines is eligible, not a fixed idle timer.
-            delay(DECODE_QUIET_MS)
+            delay(if(candidate)48L else DECODE_QUIET_MS)
             if(token!=epoch.get() || !allowed()){IdlePrewarmMetrics.skipped.incrementAndGet();return@launch}
             IdlePrewarmMetrics.attempts.incrementAndGet()
             try {

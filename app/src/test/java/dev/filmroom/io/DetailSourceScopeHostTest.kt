@@ -20,6 +20,51 @@ class DetailSourceScopeHostTest {
     private fun expectRejected(block:()->Unit) {
         try { block();fail("Untrusted path must be rejected") } catch(_:IllegalArgumentException) {}
     }
+    /** Robolectric's region shadow supplies geometry only. Exercise real
+     * file leases and disk admission, independent of its placeholder pixels. */
+    @Test fun alreadyChargedOriginalSpoolIsReusedBelowColdStorageThreshold()=runBlocking {
+        val root=Files.createTempDirectory("original-grid-storage").toFile().canonicalFile
+        try {
+            val files=File(root,"cache/photo-sources").apply{mkdirs()}
+            val w=1601
+            val h=32
+            val bytes=w*h*12
+            val original=File(files,"source.png")
+            original.outputStream().use{LinearRgbPng.encode(ByteArray(bytes).inputStream(),w,h,it)}
+            val admission=2L*bytes+256L*1024*1024
+            var free=admission+1
+            var queries=0
+            val factory=DetailSourceFactory(root,memory).apply{originalCacheSpace={queries++;free}}
+            val photo=PhotoSource(original,"source","image/png",w,h,original.length())
+            try {
+                val path=factory.prepareOriginal(photo).use{assertFalse(it.cacheHit);it.relativePath}
+                free-=bytes
+                factory.prepareOriginal(photo).use {
+                    assertTrue(it.cacheHit)
+                    assertEquals(path,it.relativePath)
+                    assertEquals(1,queries)
+                }
+                // A new snapshot has no resident file. The same free space
+                // allows a normal reader but forbids retaining a second spool.
+                val other=PhotoSource(original,"source","image/png",w,h,original.length())
+                try {
+                    val uncached=factory.prepareOriginal(other).use {
+                        assertFalse(it.cacheHit)
+                        assertNotEquals(path,it.relativePath)
+                        File(root,"cache/detail-preview/${it.relativePath}")
+                    }
+                    assertEquals(2,queries)
+                    assertFalse(uncached.exists())
+                } finally {other.clearLinearPreview()}
+            } finally {
+                photo.clearLinearPreview()
+                photo.originalGridCache.awaitRetirements()
+            }
+            assertTrue(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty())
+        } finally {root.deleteRecursively()}
+        Unit
+    }
+
     @Test fun originalJpegYieldsBeforeDecodeAndRemovesThePrivateGridOnBusy()=runBlocking {
         val root=Files.createTempDirectory("owned-original-jpeg").toFile().canonicalFile
         try {
@@ -28,7 +73,7 @@ class DetailSourceScopeHostTest {
             val photo=PhotoSource(original,"source","image/jpeg",4032,3024,original.length())
             dev.filmroom.engine.NativeWorkReservations.run(16L*1024*1024,memory) {
                 try {DetailSourceFactory(root,memory).prepareOriginal(photo);fail("JPEG decoded during foreground work")}
-                catch(_:dev.filmroom.engine.NativeWorkUnavailable) {}
+                catch(e:dev.filmroom.engine.DetailUnavailable) {assertEquals("WORKER_BUSY",e.code)}
             }
             assertTrue(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty())
             assertTrue(original.exists())

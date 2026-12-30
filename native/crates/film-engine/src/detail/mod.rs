@@ -236,7 +236,29 @@ pub struct DetailPerformance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_fields_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_field_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_front_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linear_tiles_restored: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spectral_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proof_tile_ms: Option<f64>,
+    #[serde(flatten,skip_serializing_if = "Option::is_none")]
+    pub batches: Option<DetailBatches>,
+}
+
+/// Same stage order as WgpuBackend::thread_preview_ms(). Joined submits
+/// are attributed exactly once to the completion stage.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct DetailBatches {
+    pub stage_counts:[u64;8],
+    pub stage_wait_ms:[f64;8],
+    pub longest_wait_ms:f64,
 }
 #[derive(Debug)]
 pub struct OwnedDetailTile {
@@ -545,6 +567,17 @@ impl DetailContext {
         private_parent: &Path,
         cancel: &CancellationToken,
     ) -> Result<Arc<Self>, DetailError> {
+        Self::build_with_slot(config, data_dir, source, private_parent, cancel,
+            #[cfg(feature="adreno-gpu")] None)
+    }
+    fn build_with_slot(
+        config: DetailConfig,
+        data_dir: &Path,
+        source: &Path,
+        private_parent: &Path,
+        cancel: &CancellationToken,
+        #[cfg(feature="adreno-gpu")] slot: Option<Arc<gpu::ReuseSlot>>,
+    ) -> Result<Arc<Self>, DetailError> {
         crate::mobile::gpu_completion_guard().map_err(|_|DetailError::GpuCompletionUncertain)?;
         cancel.check()?;
         let _interactive=crate::export_execution::interactive_work();
@@ -612,8 +645,30 @@ impl DetailContext {
         params.camera.pixel_size_um_override = Some(pitch);
         params.film_render.grain.coordinate_origin = Some([0, 0]);
         let pipeline_started=Instant::now();
-        let pipe = Pipeline::new_with_spectral(film, paper, params, data_dir)
-            .map_err(|e| DetailError::Processing(e.to_string()))?;
+        #[cfg(feature="adreno-gpu")]
+        let slot=slot.filter(|s| config.original_grid && config.original_patch_only && s.active());
+        #[cfg(feature="adreno-gpu")]
+        let cache=slot.as_ref().and_then(|s|s.spectral.as_ref());
+        #[cfg(not(feature="adreno-gpu"))]
+        let cache:Option<&spektrafilm_core::prepared_spectral::PreparedSpectralCache>=None;
+        let _spectral_before=cache.map(|s|s.stats());
+        let pipe = if let Some(cache)=cache {
+            let revision=spektrafilm_core::prepared_spectral::SpectralAssetRevision::read(
+                data_dir,&params.settings.rgb_to_raw_method);
+            let prepared=Pipeline::new_with_spectral_cached_controlled(film,paper,params,
+                data_dir,cache,revision,||cancel.check().is_ok());
+            cancel.check()?;
+            prepared.map_err(DetailError::Processing)?
+        } else {
+            Pipeline::new_with_spectral(film,paper,params,data_dir)
+                .map_err(|e| DetailError::Processing(e.to_string()))?
+        };
+        #[cfg(feature="adreno-gpu")]
+        let spectral_delta=_spectral_before.zip(cache).map(|(before,cache)|{
+            let after=cache.stats();
+            (after.hits.saturating_sub(before.hits),
+                after.calibration_hits.saturating_sub(before.calibration_hits))
+        });
         // The print diffusion prepass, center proof and every later region
         // must agree on the optical grid, including non-compact edge tiles.
         let pipe = if config.original_grid { pipe.with_export_optics() } else { pipe };
@@ -639,10 +694,14 @@ impl DetailContext {
                 None => File::open(&owned)?,
             };
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                gpu::GpuDetail::build(&pipe, gpu_source, &config, &plan, cancel)));
+                gpu::GpuDetail::build(&pipe, gpu_source, &config, &plan, cancel, slot)));
             gpu::check_completion(cancel)?;
             match attempt {
                 Ok(Ok(mut gpu)) => {
+                    if let Some((front,calibration))=spectral_delta {
+                        gpu.performance.spectral_hits=Some(front);
+                        gpu.performance.calibration_hits=Some(calibration);
+                    }
                     gpu.performance.profile_prepare_ms=Some(_profile_prepare_ms);
                     gpu.performance.pipeline_prepare_ms=Some(_pipeline_prepare_ms);
                     identity.algorithm = if config.original_grid { gpu::ORIGINAL_ALGORITHM } else { gpu::ALGORITHM };

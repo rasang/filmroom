@@ -7,7 +7,7 @@ import java.io.IOException
 /** Allowlisted UI diagnostics only: never exception messages, paths, source IDs or parameters. */
 enum class DetailPhase { ZoomRequired, WaitingForPreview, Settling, Preparing, Refining, Ready, Comparing, Paused, Fallback }
 enum class DetailFailure {
-    GpuCompletionUncertain, Unsupported, MemoryBudget, MemoryAdmission, MemoryPressure, StorageBudget, AllocationFailed, SourceValidation, SourceRead, EngineUnavailable, DataNotReady, InvalidResult, RenderFailed
+    GpuCompletionUncertain, WorkerBusy, Unsupported, MemoryBudget, MemoryAdmission, MemoryPressure, StorageBudget, AllocationFailed, SourceValidation, SourceRead, EngineUnavailable, DataNotReady, InvalidResult, RenderFailed
 }
 data class DetailStatus(val phase:DetailPhase,val width:Int=0,val height:Int=0,val readyCells:Int=0,val failure:DetailFailure?=null) {
     fun label():String=if(failure==DetailFailure.GpuCompletionUncertain)
@@ -40,6 +40,7 @@ data class DetailStatus(val phase:DetailPhase,val width:Int=0,val height:Int=0,v
 internal fun detailFailure(error:Throwable?):DetailFailure=when(error){
     is DetailUnavailable->when(error.code){
         "GPU_COMPLETION_UNCERTAIN"->DetailFailure.GpuCompletionUncertain
+        "WORKER_BUSY"->DetailFailure.WorkerBusy
         "UNSUPPORTED"->DetailFailure.Unsupported
         "BUDGET_EXCEEDED","WORKING_MEMORY_BUDGET"->DetailFailure.MemoryBudget
         "STORAGE_BUDGET"->DetailFailure.StorageBudget

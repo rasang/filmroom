@@ -39,7 +39,7 @@ class MediumFormatScanPreviewHostTest {
                     val input=File(dir,"scan-source-${UUID.randomUUID()}.png")
                     input.outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()
                     val sourceBytes=input.readBytes()
-                    ScanPreviewStore.publish(dir,token,input,job,BorderCatalog){}
+                    ScanPreviewStore.publish(dir,token,input,job,Archived120){}
                     assertArrayEquals(sourceBytes,input.readBytes())
                     val preview=BitmapFactory.decodeFile(checkNotNull(ScanPreviewStore.select(dir)).path)
                     assertTrue(maxOf(preview.width,preview.height)<=ScanPreviewStore.MAX_EDGE)

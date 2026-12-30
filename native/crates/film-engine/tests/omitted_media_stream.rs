@@ -29,11 +29,18 @@ use std::{fs,path::{Path,PathBuf}};
    let film=if film_id=="none"{spektrafilm_core::profile::Profile::omitted()}else{load_profile_by_name(&root,film_id).unwrap()};
    let paper=if paper_id=="none"{spektrafilm_core::profile::Profile::omitted()}else{load_profile_by_name(&root,paper_id).unwrap()};
    let mut expected_params=p.clone();
-   if request_gpu {expected_params.settings.use_enlarger_lut=false;expected_params.settings.use_scanner_lut=false;}
+   let metrics=export_file_checkpointed(&root,film_id,paper_id,p,&input,&output,&scratch,None,w,h,384,0.,request_gpu,||false,|_|{}).unwrap();
+   // A CPU-only build or a confirmed fallback uses the reference LUTs even
+   // for a GPU request. A successful resident render uses pointwise math.
+   if metrics.gpu.active {
+    assert!(request_gpu && metrics.gpu.gpu_batches>0);
+    expected_params.settings.use_enlarger_lut=false;
+    expected_params.settings.use_scanner_lut=false;
+   }
    let pipe=Pipeline::new_with_spectral(film,paper,expected_params,&root).unwrap();
    let expected=pipe.process(ImageBuf::from_data(w,h,pixels.iter().map(|v|from_f64(*v as f64)).collect()),&CpuBackend);
-   let metrics=export_file_checkpointed(&root,film_id,paper_id,p,&input,&output,&scratch,None,w,h,384,0.,request_gpu,||false,|_|{}).unwrap();
-   if request_gpu && std::env::var("VK_ICD_FILENAMES").unwrap_or_default().contains("swiftshader") {
+   if request_gpu && (std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref()==Ok("1") ||
+           (cfg!(feature="adreno-gpu") && std::env::var("VK_ICD_FILENAMES").unwrap_or_default().contains("swiftshader"))) {
     assert!(metrics.gpu.active,"host Vulkan export must actually execute GPU work");
     assert!(metrics.gpu.gpu_batches>0);
    }

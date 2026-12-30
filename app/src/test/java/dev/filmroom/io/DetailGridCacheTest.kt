@@ -1,6 +1,7 @@
 package dev.filmroom.io
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -8,6 +9,38 @@ import java.util.concurrent.atomic.AtomicInteger
 class DetailGridCacheTest {
     private fun built(id:String,deleted:AtomicInteger,valid:()->Boolean={true},width:Int=2)=DetailGridCache.Built(
         DetailSource(width,1,"source-$id","mapping-$id","sources/$id/grid.f32le"){deleted.incrementAndGet()},valid)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun originalSpoolExpiresWithoutInvalidatingAnyActiveReaders()=runTest {
+        val cache=DetailGridCache(original=true,ttlMs=50,timerScope=this){it()}
+        val deleted=AtomicInteger()
+        val old=cache.acquire("jpeg"){built("first",deleted,width=8192)}
+        advanceTimeBy(40)
+        val other=cache.acquire("jpeg"){error("second decode")}
+        assertTrue(other.source.cacheHit)
+        other.source.close()
+        advanceTimeBy(20) // Original expiry has passed. The latest hit renewed the lease.
+        cache.acquire("jpeg"){error("expiry ignored a hit")}.source.close()
+        advanceTimeBy(50);runCurrent()
+        val fresh=cache.acquire("jpeg"){built("second",deleted,width=8192)}
+        assertFalse(fresh.source.cacheHit)
+        assertEquals(0,deleted.get())
+        old.source.close();old.source.close();assertEquals(1,deleted.get())
+        cache.close();assertEquals(1,deleted.get())
+        fresh.source.close();assertEquals(2,deleted.get())
+    }
+
+    @Test fun originalSpoolCannotExceedDiskCapEvenForAValidPhoto()=runBlocking {
+        val cache=DetailGridCache(original=true){it()}
+        val deleted=AtomicInteger()
+        try {
+            cache.acquire("oversize"){DetailGridCache.Built(
+                DetailSource(12000,8000,"s","m","sources/x/grid.f32le"){deleted.incrementAndGet()},{true})}
+            fail("accepted oversized spool")
+        } catch(_:IllegalArgumentException){}
+        finally{cache.close()}
+        assertEquals(1,deleted.get())
+    }
+
     @Test fun sameKeySharesOneGridAndIndependentIdempotentReaders()=runBlocking {
         val cache=DetailGridCache{it()};val deletes=AtomicInteger();var builds=0
         val first=cache.acquire("key"){builds++;built("first",deletes)}

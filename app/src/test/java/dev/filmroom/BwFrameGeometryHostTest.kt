@@ -41,9 +41,8 @@ class BwFrameGeometryHostTest {
         assertEquals("kodak_doublex",BorderCatalog.frameStock("kodak_doublex","kodak_2302","direct"))
     }
     @Test fun allApprovedOriginalOverlaysDecodeAndHolesRemainDistinctFromImages(){
-        val app=RuntimeEnvironment.getApplication()
         for(d in BwBorderDefinitions.definitions){
-            val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+            val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
             val context=FrameAppearanceContext(if(d.material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION || d.spec.stock=="kodak_trix")"direct" else "print",FrameProfileCatalog.kind(d.spec.stock),d.spec.holeMatteSrgb==0xffffff)
             val s=BorderSnapshot.authored(d.spec.stock,d.spec.version,1046,766,featherTotalAt3072=d.spec.featherTotalAt3072).copy(appearance=context)
             raster.validate(s)
@@ -57,7 +56,7 @@ class BwFrameGeometryHostTest {
     }
     @Test fun super8AdjacentWindowsRepeatCurrentCropAtSameScaleLandscapeAndPortrait(){
         val d=BwBorderDefinitions.definitions.single{it.spec.stock=="kodak_trix"}
-        val app=RuntimeEnvironment.getApplication();val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+        val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
         for(portrait in listOf(false,true)){
             val s=BorderSnapshot.authored("kodak_trix",d.spec.version,if(portrait)766 else 1046,if(portrait)1046 else 766,composition=CompositionTransform(targetAspect=BorderCatalog.frameAspect("kodak_trix",portrait)))
             val map=BorderSampling(s);val pitch=(796*s.pixelsPerMm).toInt()
@@ -71,9 +70,9 @@ class BwFrameGeometryHostTest {
         }
     }
     @Test fun sharedPreviewAndFloatExportAgreeForAllLayoutsAndOrientations(){
-        val app=RuntimeEnvironment.getApplication();val dir=Files.createTempDirectory("bw-frames").toFile()
+        val dir=Files.createTempDirectory("bw-frames").toFile()
         try{for(d in BwBorderDefinitions.definitions)for(portrait in listOf(false,true)){
-            val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+            val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
             val w=if(portrait)120 else 180;val h=if(portrait)180 else 120
             val s=BorderSnapshot.authored(d.spec.stock,d.spec.version,w,h,featherTotalAt3072=d.spec.featherTotalAt3072)
             val pixels=IntArray(w*h){i->val v=(i%w)*255/(w-1);0xff000000.toInt() or(v shl 16)or(v shl 8)or v}
@@ -114,7 +113,7 @@ class BwFrameGeometryHostTest {
             val w=if(portrait)400 else 600;val h=if(portrait)600 else 400
             val pixels=IntArray(w*h){i->val x=i%w;val y=i/w;val v=if((x/40+y/40)%2==0)70+x*130/w else 25+y*180/h;0xff000000.toInt() or(v shl 16)or(v shl 8)or v}
             val photo=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888)
-            val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+            val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
             val snap=BorderSnapshot.authored(d.spec.stock,d.spec.version,w,h,composition=CompositionTransform(.55,.45,1.3),featherTotalAt3072=d.spec.featherTotalAt3072)
             val output=BorderPreview.compose(photo,snap,raster)
             File(dir,"${d.spec.version}-${if(portrait)"portrait" else "landscape"}.png").outputStream().use{output.compress(Bitmap.CompressFormat.PNG,100,it)}

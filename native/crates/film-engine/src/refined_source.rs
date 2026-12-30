@@ -30,6 +30,16 @@ fn read_rows(file: &mut File, offset: usize, rows: &mut [f32]) -> io::Result<()>
     Ok(())
 }
 
+// Dense grids have no holes between the two-row footprints. Read only
+// their union and carry the shared boundary row forward. Sparse grids keep
+// the original pair reads, avoiding extra bytes from the intervening rows.
+// Reserve the largest permitted x-coordinate table in the same scratch budget.
+const X_TABLE:usize=3072*std::mem::size_of::<(usize,usize,f32)>();
+fn band_size(width:usize, height:usize, output:usize)->usize {
+    if height>output*2 {return 1;}
+    ((1024*1024-X_TABLE)/(width*12*2)).clamp(1,8)
+}
+
 pub(super) fn resample(
     path:&Path, source:[i32;2], target:[i32;2], dst:&mut [f32], mut active:impl FnMut()->bool,
 ) -> io::Result<()> {
@@ -40,29 +50,30 @@ pub(super) fn resample(
     let metadata=file.metadata()?;
     if !metadata.is_file() || metadata.len()!=(w*h*12) as u64 { return Err(invalid()); }
     let stride=w*3;
-    let mut rows=vec![0f32;2*stride];
+    let band=band_size(w,h,th);
+    let mut rows=vec![0f32;2*band*stride];
     let xs: Vec<_>=(0..tw).map(|i| {
         let (a,b,t)=super::source_preview::coord(i,w,tw);
         (3*a,3*b,t)
     }).collect();
-    let mut previous=None;
-    let mut bottom=0;
+    let mut window=0..0;
     for (y,row) in dst.chunks_exact_mut(tw*3).enumerate() {
         if y%8==0 && !active() { return Err(io::ErrorKind::Interrupted.into()); }
         let (lo,hi,t)=super::source_preview::coord(y,h,th);
-        let top;
-        if previous==Some(lo) {
-            top=bottom;
-            if hi!=lo {
-                bottom=stride-top;
-                read_rows(&mut file,hi*stride*4,&mut rows[bottom..bottom+stride])?;
+        if hi>=window.end {
+            let last=(y+band).min(th)-1;
+            let end=super::source_preview::coord(last,h,th).1+1;
+            // At most one row overlaps because upsampling is forbidden.
+            let carry=usize::from(lo<window.end);
+            if carry==1 {
+                let offset=(lo-window.start)*stride;
+                rows.copy_within(offset..offset+stride,0);
             }
-        } else {
-            top=0;
-            bottom=if hi==lo {0} else {stride};
-            read_rows(&mut file,lo*stride*4,&mut rows[..bottom+stride])?;
+            read_rows(&mut file,(lo+carry)*stride*4,&mut rows[carry*stride..(end-lo)*stride])?;
+            window=lo..end;
         }
-        previous=Some(hi);
+        let top=(lo-window.start)*stride;
+        let bottom=(hi-window.start)*stride;
         let a=&rows[top..top+stride];
         let b=&rows[bottom..bottom+stride];
         // Preserve LinearSpool.rows' f64 pixel centres, f32 operation order,
@@ -85,10 +96,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_reads_never_cross_holes_or_the_scratch_cap() {
+        for width in [1,4096,6144,8192,30000] {
+            for height in 1..=96 {
+                for output in 1..=height {
+                    let band=band_size(width,height,output);
+                    assert!(2*band*width*12+X_TABLE<=1024*1024);
+                    for y in (0..output).step_by(band) {
+                        let (first,mut end,_)=super::super::source_preview::coord(y,height,output);
+                        for i in y+1..(y+band).min(output) {
+                            let (lo,hi,_)=super::super::source_preview::coord(i,height,output);
+                            assert!(lo<=end+1);
+                            end=hi;
+                        }
+                        assert!(end-first+1<=2*band);
+                    }
+                }
+            }
+        }
+        assert_eq!(band_size(6144,8192,2048),1);
+        assert!(band_size(8192,6144,3072)>1);
+    }
+
+    #[test]
     fn source_matches_clamped_linear_interpolation_bit_for_bit() {
         let path=std::env::temp_dir().join(format!("refined-{}-rows",std::process::id()));
         for (w,h,tw,th) in [(1,1,1,1),(1,19,1,8),(59,1,41,1),(11,13,11,13),(39,41,34,30),
-                            (61,63,31,32),(97,103,15,16),(53,57,1,1)] {
+                            (61,63,31,32),(97,103,15,16),(53,57,1,1),(41,88,17,44),(57,89,24,44),(51,141,31,137),(153,150,123,104)] {
             let src:Vec<f32>=(0..w*h*3).map(|i|match i%7 {
                 0=>-0.0,1=>-0.38,2=>4.2,3=>f32::from_bits(1),_=> (i%99) as f32/88.0,
             }).collect();

@@ -5,13 +5,19 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** One process-local, PhotoSource-owned immutable grid. No source-file lease is retained.
- * The slot owns at most 1536² RGB floats on disk (27 MiB), never pixels in heap memory.
+ * Ordinary slots own at most 1536² RGB floats on disk (27 MiB). A separate
+ * short-lived original slot accepts one private encoded-source spool within
+ * its disk limit. Neither retains pixels on the heap.
  * Replaced entries can survive only while existing readers still hold them.
  */
 internal class DetailGridCache(
+    private val original:Boolean=false,
+    private val ttlMs:Long=12_000L,
+    private val timerScope:CoroutineScope=cleanupScope,
     private val enqueueCleanup:((()->Unit)->Unit)={action->cleanupScope.launch {action()};Unit},
 ) : AutoCloseable {
     companion object {
+        internal const val ORIGINAL_BYTES=600L*1024*1024
         private val cleanupScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     }
     private val retirementLock=Any()
@@ -64,6 +70,24 @@ internal class DetailGridCache(
     private val publicationLock=Any()
     private var closed=false
     private var cached:Entry?=null
+    private var expiry:Job?=null
+    // Expiry drops the cache reference only. A live session always owns
+    // its own reader, including when a previous timeout was already queued.
+    private fun renew(entry:Entry) {
+        if(!original)return
+        synchronized(publicationLock) {
+            if(closed || cached!==entry)return
+            expiry?.cancel()
+            expiry=timerScope.launch {
+                delay(ttlMs)
+                val owner=currentCoroutineContext()[Job]
+                val removed=synchronized(publicationLock) {
+                    if(expiry===owner && cached===entry){cached=null;expiry=null;true}else false
+                }
+                if(removed)entry.release()
+            }
+        }
+    }
 
     private fun remove(entry:Entry) {
         val removed=synchronized(publicationLock){if(cached===entry){cached=null;true}else false}
@@ -83,6 +107,7 @@ internal class DetailGridCache(
             try {
                 if(entry.key==key && entry.built.valid()) {
                     currentCoroutineContext().ensureActive()
+                    renew(entry)
                     return@withLock acquisition(entry,reader,false)
                 }
             } catch(t:Throwable) {
@@ -103,7 +128,9 @@ internal class DetailGridCache(
         var published=false
         try {
             currentCoroutineContext().ensureActive()
-            require(built.source.width in 1..1536 && built.source.height in 1..1536)
+            if(original)require(PhotoLimits.validSource(built.source.width,built.source.height) &&
+                built.source.width.toLong()*built.source.height*12<=ORIGINAL_BYTES)
+            else require(built.source.width in 1..1536 && built.source.height in 1..1536)
             check(built.valid()){ "Detail grid changed before publication" }
             val made=Entry(key,built,::retire);entry=made
             val job=currentCoroutineContext()
@@ -112,6 +139,7 @@ internal class DetailGridCache(
                 job.ensureActive()
                 made.reader(false).also{reader=it;cached=made;published=true}
             }
+            renew(made)
             acquisition(made,leased,true)
         } catch(t:Throwable) {
             val made=entry
@@ -122,7 +150,7 @@ internal class DetailGridCache(
         }
     }
     override fun close() {
-        val old=synchronized(publicationLock){closed=true;cached.also{cached=null}}
+        val old=synchronized(publicationLock){closed=true;expiry?.cancel();expiry=null;cached.also{cached=null}}
         old?.release()
     }
 }

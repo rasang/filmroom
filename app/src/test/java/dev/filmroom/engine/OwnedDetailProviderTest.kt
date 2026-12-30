@@ -52,6 +52,100 @@ class OwnedDetailProviderTest {
         override fun nativeReleaseOperation(sessionId:Long,operationId:Long):String{released.incrementAndGet();return ok("releaseOperation").toString()}
         override fun nativeDestroy(sessionId:Long):String{destroyed.countDown();return ok("destroy").toString()}
     }
+    @Test fun originalReuseFollowsPhotoOwnershipPressureAndStaleCallbacks() {
+        val owner=OriginalReuseOwner()
+        val calls=mutableListOf<Triple<Long,Long,Long>>()
+        val api=object:Fake(key){
+            override fun nativeSetOriginalReuse(sessionId:Long,ownerId:Long,bytes:Long):String {
+                calls+=Triple(sessionId,ownerId,bytes)
+                return ok("originalReuse").toString()
+            }
+        }
+        val callbacks=mutableListOf<()->Unit>()
+        var reserved=0L
+        val reserve:(Long,()->Unit)->AutoCloseable={bytes,retire->
+            if(bytes>8L*NativeMemoryPolicy.MIB)throw NativeWorkUnavailable()
+            callbacks+=retire
+            reserved+=bytes
+            AutoCloseable{
+                assertEquals(0L,calls.last().third)
+                reserved-=bytes
+            }
+        }
+        assertFalse(owner.attach(1,api){_,_->throw NativeWorkUnavailable()})
+        assertTrue(calls.isEmpty())
+        assertTrue(owner.attach(1,api,reserve))
+        assertTrue(owner.attach(2,api,reserve))
+        assertEquals(calls[0].second,calls[1].second)
+        assertEquals(8L*NativeMemoryPolicy.MIB,reserved)
+        callbacks.single()()
+        assertEquals(0L,reserved)
+        assertTrue(owner.attach(3,api,reserve))
+        assertNotEquals(calls[0].second,calls.last().second)
+        callbacks.first()()
+        assertEquals(8L*NativeMemoryPolicy.MIB,reserved)
+        owner.close()
+        owner.close()
+        assertEquals(0L,reserved)
+        assertFalse(owner.attach(4,api,reserve))
+        assertEquals(listOf(1L,2L,0L,3L,0L),calls.map{it.first})
+    }
+
+    @Test fun priorOpticalCacheCannotShrinkNewOriginalGridWhenMemoryFalls() {
+        val owner=OriginalReuseOwner()
+        val limiter=NativeWorkLimiter()
+        val mib=NativeMemoryPolicy.MIB
+        val memory=NativeMemorySnapshot((478L*4+128)*mib,128*mib,false,8192*mib)
+        var retired=0
+        val api=object:Fake(key){
+            override fun nativeSetOriginalReuse(sessionId:Long,ownerId:Long,bytes:Long):String {
+                if(sessionId==0L)retired++
+                return ok("originalReuse").toString()
+            }
+        }
+        try {
+            assertTrue(owner.attach(1,api){bytes,reclaim->limiter.retainOriginalCache(bytes,memory,0,reclaim)})
+            assertEquals(478,limiter.originalPatchBudgetForOpen(memory,owner).budgetMiB)
+            assertEquals(48*mib,limiter.reservedBytes())
+            assertEquals(0,retired)
+            limiter.retain(104*mib,memory).use {
+                val before=limiter.originalPatchBudget(memory)
+                val open=limiter.originalPatchBudgetForOpen(memory,owner)
+                assertTrue(open.budgetMiB>before.budgetMiB)
+                assertEquals(104*mib,limiter.reservedBytes())
+                assertEquals(limiter.originalPatchBudget(memory),open)
+                assertEquals(1,retired)
+            }
+        } finally {owner.close()}
+        assertEquals(0L,limiter.reservedBytes())
+    }
+
+    @Test fun optionalReuseFallsBackOnAttachFailureButRequiresReleaseAcknowledgement() {
+        val owner=OriginalReuseOwner()
+        var bind=false
+        var clear=true
+        var charged=false
+        val api=object:Fake(key){
+            override fun nativeSetOriginalReuse(sessionId:Long,ownerId:Long,bytes:Long):String {
+                val accepted=if(bytes==0L)clear else bind
+                return ok("originalReuse").put("ok",accepted).put("code",if(accepted)"OK" else "INVALID_REQUEST").toString()
+            }
+        }
+        val reserve:(Long,()->Unit)->AutoCloseable={_,_->
+            charged=true
+            AutoCloseable{charged=false}
+        }
+        assertFalse(owner.attach(1,api,reserve))
+        assertFalse(charged)
+        bind=true
+        assertTrue(owner.attach(2,api,reserve))
+        clear=false
+        assertThrows(DetailUnavailable::class.java){owner.retire()}
+        assertTrue(charged)
+        clear=true
+        owner.close()
+        assertFalse(charged)
+    }
     private fun retained(clean:()->Unit):RetainedNativeWork {
         val owner=NativeWorkReservations.retainForDetail(1L,memory)
         return object:RetainedNativeWork {

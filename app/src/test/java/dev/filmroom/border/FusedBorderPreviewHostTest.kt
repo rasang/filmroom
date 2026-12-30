@@ -51,12 +51,11 @@ class FusedBorderPreviewHostTest {
         }finally{overlay.recycle();referenceOverlay.recycle();reference.recycle();actual.recycle()}
     }
     @Test fun current135ContractsMatchSeparatePassesInBothOrientations() {
-        val app=RuntimeEnvironment.getApplication()
         val definitions=(CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+
             DirectBorderDefinitions.definitions+BwBorderDefinitions.definitions+BwBorderDefinitions.legacyDefinitions+
             Reviewed135Definitions.definitions).associateBy{it.spec.version}
         val profiles=CandidateBorderDefinitions.profiles+BwBorderDefinitions.profiles+Reviewed135Definitions.profiles
-        val registry=LazyBorderRegistry(definitions.values.toList(),profiles){d,active->StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)},active)}
+        val registry=LazyBorderRegistry(definitions.values.toList(),profiles){d,active->StraightAlphaBorderLoader.load(d.spec,{dev.filmroom.archivalBorderFixture(d.assetPath)},active)}
         val stocks=profiles.keys
         val photo=photo()
         try {
@@ -85,7 +84,7 @@ class FusedBorderPreviewHostTest {
         try {withContext(Dispatchers.Default){
             for(portrait in listOf(false,true))for(enabled in listOf(false,true)){
                 val s=BorderCatalog.snapshot("kodak_portra_400",photo.width,photo.height,1800,1200,CompositionTransform(.44,.57,1.2),true,"print",MediumFormat.MF66,portrait)
-                val raster=BorderCatalog.resolve(s)
+                val raster=dev.filmroom.Archived120.resolve(s)
                 val imprint=ImprintPlan.create(if(enabled)ImprintSettings("contax_t2",exposure=true) else ImprintSettings(),PhotoMetadata.fromAttributes(mapOf("DateTimeOriginal" to "2025:04:28 12:34:56", "PhotographicSensitivity" to "400", "ExposureTime" to "1/250", "FNumber" to "56/10")),s.outputWidth,s.outputHeight,s)
                 verify(photo,s,raster,imprint)
             }
@@ -102,7 +101,7 @@ class FusedBorderPreviewHostTest {
                     for(route in listOf("print","direct"))for(enabled in listOf(false,true)){
                         val s=BorderCatalog.snapshot(stock,photo.width,photo.height,1800,1200,
                             CompositionTransform(.44,.57,1.2),true,route,format,portrait)
-                        val raster=BorderCatalog.resolve(s)
+                        val raster=dev.filmroom.Archived120.resolve(s)
                         val settings=if(enabled)ImprintSettings("contax_t2",exposure=true,datePlacement="edge") else ImprintSettings()
                         val metadata=PhotoMetadata.fromAttributes(mapOf("DateTimeOriginal" to "2025:04:28 12:34:56",
                             "PhotographicSensitivity" to "400","ExposureTime" to "1/250","FNumber" to "56/10"))

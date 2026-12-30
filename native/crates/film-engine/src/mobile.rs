@@ -5,11 +5,8 @@ use spektrafilm_core::{params::{GpuRenderMode, RuntimeParams}, pipeline::Pipelin
 use spektrafilm_math::{image::ImageBuf, precision::from_f64};
 use std::{collections::HashMap, path::{Path,PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering}}, time::Instant};
 
-// Hard pixel cap for the direct-buffer preview path. Must match the Kotlin
-// `NativeMemoryPolicy.MAX_PREVIEW_PIXELS` and accommodate the largest REFINED
-// preview the tier policy can request (long edge DETAIL_PREVIEW_EDGE=1280, so up
-// to 1280x1280 for a square source). Original-size exports use the bounded-memory
-// streamed path instead, so they are not limited by this.
+// ABI cap for the basic direct-buffer preview. Dedicated refined, original
+// detail and streaming export paths make their own memory admissions.
 pub mod refined;
 mod preview_color;
 pub(crate) use spektrafilm_gpu::PreviewBands as Bands;
@@ -1621,7 +1618,13 @@ mod bw_mobile_tests {
         for &paper in crate::profile_catalog::PAPERS {
             let mut p=MobileParams::default();p.film_stock="kodak_doublex".into();p.paper_stock=paper.into();p.use_gpu=false;
             p.grain_amount=0.;p.halation_amount=0.;p.scatter_amount=0.;p.dir_amount=0.;
-            let values=db.lookup(paper,"TH-KG3","kodak_doublex").expect("every print medium has upstream Double-X entry");
+            let entry=db.lookup(paper,"TH-KG3","kodak_doublex");
+            // The bundled MG IV database has no Double-X measurement.
+            // Missing pairs must preserve the configured filters. Keep a
+            // strict inventory assertion so any other lost pair fails.
+            assert_eq!(entry.is_none(),paper=="ilford_multigrade_iv_rc","{paper}");
+            if entry.is_none(){p.neutral_cyan=6.;p.neutral_magenta=32.;p.neutral_yellow=57.;}
+            let values=entry.unwrap_or([p.neutral_cyan,p.neutral_magenta,p.neutral_yellow]);
             assert!(p.runtime().settings.neutral_print_filters_from_database);
             let auto=render(&engine,0,&input,9,7,&p).unwrap();
             p.neutral_filters_from_database=false;p.neutral_cyan=values[0];p.neutral_magenta=values[1];p.neutral_yellow=values[2];

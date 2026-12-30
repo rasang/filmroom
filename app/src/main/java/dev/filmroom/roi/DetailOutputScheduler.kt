@@ -19,14 +19,16 @@ internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,
     val lastError get()=region?.lastError ?: cells?.lastError
     val lastFailure get()=region?.lastFailure ?: cells?.lastFailure
     val hasDemand get()=region?.hasDemand ?: (demand!=null)
-    val ready get()=region?.ready ?: (cells?.let{it.drawableTiles().size==it.admittedTiles().size && it.admittedTiles().isNotEmpty()} ?: false)
+    val drawableCount get()=region?.drawableCount ?: cells?.drawableCount ?: 0
+    val ready get()=region?.ready ?: (cells?.allDrawnReady ?: false)
     fun update(key:RenderKey,rect:PixelRect?){
         demand=rect
         if(region!=null)region.update(key,rect) else cells!!.update(key,rect?.coveringCells(key) ?: emptyList())
     }
     fun setPaused(value:Boolean){region?.setPaused(value);cells?.setPaused(value)}
     fun drawableTiles():List<TileResult> = region?.drawableTiles() ?: cells?.drawableTiles() ?: emptyList()
-    fun onTileDrawn(){region?.onTileDrawn()}
+    fun onTileDrawn(tile:TileResult?=null){region?.onTileDrawn(tile)}
+    fun onFrameDrawn(){region?.onFrameDrawn()}
     fun forEachDrawable(draw:(TileResult)->Unit){region?.forEachDrawable(draw);cells?.forEachDrawable(draw)}
     override fun close(){region?.close();cells?.close();demand=null}
 }

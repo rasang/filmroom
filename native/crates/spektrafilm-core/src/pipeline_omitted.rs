@@ -211,13 +211,33 @@ mod tests {
     }
     #[test]
     fn neither_medium_has_no_hidden_stock_response() {
-        let pipe=Pipeline::new_with_spectral(Profile::omitted(),Profile::omitted(),params(),&root()).unwrap();
-        let input=vec![0.,0.01,0.1,0.18,0.3,0.7,0.9,1.,0.2];
-        let output=pipe.process(ImageBuf::from_data(3,1,input.iter().copied().map(from_f64).collect()),&spektrafilm_gpu::cpu_backend::CpuBackend);
-        for (a,b) in input.iter().zip(output.data) {assert!((a-b as f64).abs()<1e-6);}
-        assert!(!pipe.params.film_render.grain.active);
-        assert!(!pipe.params.film_render.halation.active);
-        assert!(!pipe.params.film_render.dir_couplers.active);
+        let input=[0.,0.01,0.1, 0.18,0.3,0.7, 0.9,1.,0.2, 0.4,0.33,0.24];
+        // Only the colour-science CAT02 input-to-sRGB matrix and clipping
+        // apply. Pin reference vectors separately from the pipeline. Even
+        // the sRGB round trip uses the upstream rounded primary matrices.
+        for (space,expected) in [
+            ("ProPhoto RGB",[
+                0.,0.0125042877895,0.1131722167497, 0.,0.3282313804858,0.7592850286571,
+                1.,1.,0.0846715649998, 0.4993694058221,0.3140151176328,0.2261220347304,
+            ]),
+            ("sRGB",[
+                0.000002316,0.0099996092,0.1000004742, 0.1800147252,0.3000104386,0.7000061294,
+                0.899997198,1.,0.200012972, 0.4000022544,0.330020068,0.2400049376,
+            ]),
+        ] {
+            let mut p=params();
+            p.io.input_color_space=space.into();
+            p.io.output_color_space="sRGB".into();
+            let pipe=Pipeline::new_with_spectral(Profile::omitted(),Profile::omitted(),p,&root()).unwrap();
+            let output=pipe.process(ImageBuf::from_data(4,1,input.iter().copied().map(from_f64).collect()),&spektrafilm_gpu::cpu_backend::CpuBackend);
+            assert_eq!(output.data.len(),expected.len());
+            for (i,(a,b)) in expected.into_iter().zip(output.data).enumerate() {
+                assert!((a-b as f64).abs()<1e-6,"{space} sample {i}: expected {a}, got {b}");
+            }
+            assert!(!pipe.params.film_render.grain.active);
+            assert!(!pipe.params.film_render.halation.active);
+            assert!(!pipe.params.film_render.dir_couplers.active);
+        }
     }
     #[test]
     fn omission_marker_never_identifies_as_a_real_stock() {

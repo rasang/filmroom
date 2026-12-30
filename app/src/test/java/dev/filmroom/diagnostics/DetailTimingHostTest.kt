@@ -16,6 +16,29 @@ class DetailTimingHostTest {
         .put("quality",if(gpu)"ApproximateSameWorkingGrid" else "ExactSameWorkingGrid")
         .put("identity",JSONObject().put("width",1152).put("height",1536))
         .put("backend",JSONObject().put("actualBackend",if(gpu)"wgpu" else "cpu").put("requestedGpu",true).put("cpuFallback",!gpu).put("reason",reason).put("gpuBatches",if(gpu)12 else 0))
+    @Test fun originalBatchesSumOnlyCompletedStagesAndKeepTheLongestWait() {
+        val records=mutableListOf<DetailTimingSnapshot>()
+        fun patch()=DetailTiming(DetailAttemptKind.REGION,7,record=records::add)
+        val viewport=patch().viewport(2,0)
+        for(i in 1..2) {
+            val stats=JSONObject().put("stageCounts",org.json.JSONArray("[0,0,0,1,1,0,0,1]"))
+                .put("stageWaitMs",org.json.JSONArray("[0,0,0,1.25,1.5,0,0,1]"))
+                .put("longestWaitMs",2.5-i).put("cameraFieldHits",1)
+            val tile=patch()
+            tile.collectAsPatch()
+            tile.validatedBackend(native(true).put("detailPerformance",stats))
+            viewport.includePatch(tile)
+        }
+        viewport.drawn()
+        val summary=records.single()
+        val totals=summary.nativeMetrics
+        assertEquals(2.0,totals[DetailNativeMetric.GRAIN_BATCHES]!!,0.0)
+        assertEquals(2.5,totals[DetailNativeMetric.DIR_WAIT_MS]!!,0.0)
+        assertEquals(1.5,totals[DetailNativeMetric.LONGEST_WAIT_MS]!!,0.0)
+        assertEquals(2.0,totals[DetailNativeMetric.CAMERA_FIELD_HITS]!!,0.0)
+        assertEquals(summary,SafeInfo.parse(SafeInfo(detailTiming=summary).fields()).detailTiming)
+    }
+
     @Test fun originalViewportCollectsFirstAndCompleteDrawWithoutPerPatchRecords() {
         var now=100L
         val records=mutableListOf<DetailTimingSnapshot>()

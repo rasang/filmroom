@@ -23,7 +23,12 @@ public class NativeFilmBridge {
     int n=16*16*3*4; ByteBuffer in=direct(n),out=direct(n);
     for(int y=0;y<16;y++) for(int x=0;x<16;x++) for(int c=0;c<3;c++) in.putFloat((y*16*3+x*3+c)*4,0.01f+0.99f*x/15f);
     require(b.nativeRender(h,in,out,0,16,"{}").contains("INVALID_DIMENSIONS"),"dimensions");checks.add("invalid_dimensions");
-    require(b.nativeRender(h,in,out,769,768,"{}").contains("IMAGE_TOO_LARGE"),"pixel guard");checks.add("pixel_guard");
+    // At the default 384 MiB budget the 768 square reaches buffer validation.
+    // Distinguish admission failures from the separate direct-buffer ABI limit.
+    require(b.nativeRender(h,in,out,768,768,"{}").contains("INVALID_BUFFER"),"in-range pixel guard");
+    require(b.nativeRender(h,in,out,769,768,"{}").contains("MEMORY_BUDGET_TOO_SMALL"),"budget guard");
+    require(b.nativeRender(h,in,out,1280,1280,"{}").contains("MEMORY_BUDGET_TOO_SMALL"),"at ABI limit");
+    require(b.nativeRender(h,in,out,1281,1280,"{}").contains("IMAGE_TOO_LARGE"),"pixel guard");checks.add("pixel_guard");
     require(b.nativeRender(h,in,out,16,16,"{\"x\":1}").contains("INVALID_PARAMS"),"unknown parameter");checks.add("unknown_parameter");
     require(b.nativeRender(h,in,out,16,16,"{\"filmStock\":\"../../etc/passwd\"}").contains("UNSUPPORTED_PROFILE"),"profile traversal");checks.add("profile_allowlist");
     require(b.nativeRender(h,ByteBuffer.allocate(n),out,16,16,"{}").contains("INVALID_BUFFER"),"heap buffer");checks.add("nondirect_buffer");

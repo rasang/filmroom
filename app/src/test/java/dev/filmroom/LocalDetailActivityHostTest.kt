@@ -32,6 +32,84 @@ class LocalDetailActivityHostTest {
     @Suppress("UNCHECKED_CAST") private fun state(m:EditorViewModel)=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(m) as MutableStateFlow<EditorUiState>
     private fun await(test:()->Boolean){repeat(1000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(test())return;Thread.sleep(2)};error("Timed out")}
     private fun source(name:String)=PhotoSource(File(RuntimeEnvironment.getApplication().cacheDir,name).apply{writeText("source preserved")},name,"image/heic",4001,3001,1)
+    @Test fun refinedFrameActivatesOriginalBeforeEitherWholeFrameTierAndNeverLeaksOldScience() {
+        RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")
+        RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()
+        val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val a=controller.get();val vm=model(a);val view=photo(a)
+            val operation=EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}
+            await{(operation.get(vm) as? Job)?.isCompleted==true}
+            val fake=FakeProvider().apply{regionGrid=dev.filmroom.engine.OriginalRegionGrid(384,384)}
+            view.configureDetail(fake);view.layout(0,0,400,300)
+            val image=Bitmap.createBitmap(1536,1152,Bitmap.Config.ARGB_8888)
+            val params=EditorState(useGpu=true)
+            val source=source("direct.heic")
+            val snapshot=dev.filmroom.crop.CropSnapshot.create(image.width,image.height,source.originalWidth,source.originalHeight)
+            val state=state(vm)
+            state.value=EditorUiState(photo=source,original=image,rendered=image,parameters=params,renderedParameters=params,
+                cropPresentation=snapshot,compositionSource=image)
+            await{view.bitmap===image}
+            view.pinch(5.0,200.0,150.0)
+            await{view.detailCacheBytes>0}
+            assertNull(view.zoomFrame)
+            val first=fake.sessions.single()
+            assertEquals(source.originalWidth,first.key.virtualFullWidth)
+            repeat(4){state.value=state.value.copy(canUndo=!state.value.canUndo);shadowOf(Looper.getMainLooper()).idle()}
+            assertSame(first.key,view.detailKey)
+            state.value=state.value.copy(parameters=params.copy(brightness=.25f),updating=true)
+            await{view.detailKey==null && first.closed}
+            assertSame(image,view.bitmap)
+            assertEquals(1,fake.openCalls)
+        } finally {controller.pause().stop().destroy();RuntimeEnvironment.setQualifiers("w360dp-h780dp-port-mdpi")}
+    }
+    @Test fun portraitSliderCommitKeepsThumbAndAccessibilityValue()=verifySliderCommit(false)
+    @Test fun twoPaneSliderCommitKeepsThumbAndUpdatesDependentControls()=verifySliderCommit(true)
+    private fun verifySliderCommit(wide:Boolean) {
+        RuntimeEnvironment.setQualifiers(if(wide)"w820dp-h420dp-land-mdpi" else "w400dp-h800dp-port-mdpi")
+        RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()
+        val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val a=controller.get();val vm=model(a);val view=photo(a)
+            val operation=EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}
+            await{(operation.get(vm) as? Job)?.isCompleted==true}
+            val image=Bitmap.createBitmap(512,384,Bitmap.Config.ARGB_8888)
+            val params=EditorState(useGpu=false,grain=1f)
+            vm.renderPreview={_,_,_,_->Bitmap.createBitmap(512,384,Bitmap.Config.ARGB_8888)}
+            state(vm).value=EditorUiState(photo=source("slider.heic"),original=image,rendered=image,parameters=params,renderedParameters=params)
+            await{view.bitmap===image}
+            val group=MainActivity::class.java.getDeclaredField("group").apply{isAccessible=true}
+            val selected=MainActivity::class.java.getDeclaredField("selected").apply{isAccessible=true}
+            group.set(a,"grain");selected.set(a,"grain")
+            MainActivity::class.java.getDeclaredMethod("buildTools").apply{isAccessible=true}.invoke(a)
+            val tools=MainActivity::class.java.getDeclaredField("tools").apply{isAccessible=true}.get(a) as android.view.ViewGroup
+            fun slider(v:android.view.View):dev.filmroom.ui.RulerSeekBar? {
+                if(v is dev.filmroom.ui.RulerSeekBar)return v
+                if(v is android.view.ViewGroup)for(i in 0 until v.childCount)slider(v.getChildAt(i))?.let{return it}
+                return null
+            }
+            fun amount()=checkNotNull(slider(if(wide)tools.findViewWithTag<android.view.View>("parameter-section:grain") else tools))
+            fun size()=checkNotNull(slider(tools.findViewWithTag("parameter-section:grainSize")))
+            val seek=amount()
+            if(wide)assertTrue(size().isEnabled)
+            seek.layout(0,0,320,48)
+            fun touch(action:Int,x:Float,t:Long){
+                val e=MotionEvent.obtain(10,t,action,x,24f,0)
+                try{assertTrue(seek.onTouchEvent(e))}finally{e.recycle()}
+            }
+            touch(MotionEvent.ACTION_DOWN,170f,10);touch(MotionEvent.ACTION_MOVE,0f,25);touch(MotionEvent.ACTION_UP,0f,36)
+            await{vm.state.value.parameters.grain==0f && !vm.state.value.updating}
+            assertSame(seek,amount())
+            assertEquals(0,seek.progress)
+            assertTrue(seek.contentDescription.toString().endsWith("，0%"))
+            if(wide)assertFalse(size().isEnabled)
+            touch(MotionEvent.ACTION_DOWN,0f,50);touch(MotionEvent.ACTION_MOVE,150f,65);touch(MotionEvent.ACTION_CANCEL,150f,75)
+            await{vm.state.value.parameters.grain>0f && !vm.state.value.updating}
+            assertSame(seek,amount())
+            assertTrue(seek.progress>0)
+            if(wide)assertTrue(size().isEnabled)
+        } finally {controller.pause().stop().destroy();RuntimeEnvironment.setQualifiers("w360dp-h780dp-port-mdpi")}
+    }
     @Test fun pauseResumeWithoutStopRestoresDetailBeforeAnyExport() {
         RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")
         RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()

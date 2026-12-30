@@ -527,8 +527,11 @@ class MainActivity:ComponentActivity() {
         photo.onDetailStatusChanged={status->updateDetailStatus(status)}
         val zoomEngine=dev.filmroom.engine.FilmEngine(applicationContext)
         zoomFrames=dev.filmroom.roi.ZoomFrameController(object:dev.filmroom.roi.ZoomFrameProvider {
-            override suspend fun prepareSource(photo:dev.filmroom.io.PhotoSource,revision:String)=
+            override suspend fun prepareSource(photo:dev.filmroom.io.PhotoSource,revision:String) {
                 zoomEngine.prepareZoomSource(photo,revision)
+            }
+            override fun zoomSourceReady(photo:dev.filmroom.io.PhotoSource,revision:String)=
+                zoomEngine.zoomSourceReady(photo,revision)
             override suspend fun render(photo:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int,automatic:Boolean)=
                 zoomEngine.renderZoom(baseBitmap,photo,parameters,edge,automatic)
             override fun cancel()=zoomEngine.cancel()
@@ -540,7 +543,9 @@ class MainActivity:ComponentActivity() {
             refreshHomeMotionDetail()
             updateDetailStatus(photo.detailStatus)
         },retain={bitmap,evict->dev.filmroom.engine.NativeWorkReservations.retain(bitmap.allocationByteCount.toLong(),
-            {dev.filmroom.engine.NativeWorkReservations.snapshot(applicationContext)},evict)})
+            {dev.filmroom.engine.NativeWorkReservations.snapshot(applicationContext)},evict)},
+            directViewport={source,parameters,base->!liveOwnsViewport() && photo.canStartOriginal(source,parameters,base)})
+        photo.onOriginalFailure={reason->zoomFrames?.originalFailed(reason)}
         photo.onZoomViewportChanged={zoom,moving->if(!liveOwnsViewport())zoomFrames?.viewport(zoom,moving)}
         lifecycleScope.launch {
             dev.filmroom.engine.ExportWorkAdmissions.active.collect { active->
@@ -892,10 +897,12 @@ class MainActivity:ComponentActivity() {
     }
 
     private fun updateViewportVisibility() {
-        val visible = detailForeground && !model.filmPickerExpanded
-        if (::photo.isInitialized) photo.setForeground(visible && !liveOwnsViewport())
+        // A picker temporarily pauses the charged detail context. A real
+        // background transition or Live takeover still destroys it.
+        if (::photo.isInitialized) photo.setForeground(detailForeground && !liveOwnsViewport())
         zoomFrames?.setPickerCovered(model.filmPickerExpanded)
         zoomFrames?.foreground(detailForeground)
+        if(::photo.isInitialized)bindZoomFrame(model.state.value)
     }
 
     private fun pickerCoverageChanged(expanded: Boolean) {
@@ -915,21 +922,22 @@ class MainActivity:ComponentActivity() {
 
     private fun presentZoomFrame() {
         val frames=zoomFrames
-        photo.zoomFrame=frames?.bitmap
-        photo.setWholeFrameDetailActive(frames?.ownsDetail==true,
-            frames?.allowNativeDetail==true && !liveOwnsViewport() && !zoomExporting && !dragging,
-            allowFallbackWarmup=frames?.allowFallbackWarmup==true)
+        photo.presentZoomFrame(frames?.bitmap,frames?.ownsDetail==true,frames?.allowNativeDetail==true,
+            frames?.allowFallbackWarmup==true,frames?.originalBase,
+            paused=frames?.interactionPaused==true || dragging,
+            blocked=liveOwnsViewport() || zoomExporting)
     }
     private fun bindZoomFrame(s:EditorUiState) {
         val allowed=model.localDetailEnabled && s.startupReady && s.busy==null && !s.updating && !s.previewRefining &&
             !s.compositionEditing && s.rendered!=null && s.parameters==s.renderedParameters
-        zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed,s.compare,s.exporting || zoomExporting,
-            idleUpgrade=!liveOwnsViewport())
-        if(::photo.isInitialized) {
-            // A state rebind during a pinch must not tell the zoom worker
-            // that the gesture settled before ACTION_UP / ACTION_CANCEL.
-            if(liveOwnsViewport())zoomFrames?.viewport(homeMotion!!.viewportScale.toDouble(),homeMotionViewportMoving)
-            else zoomFrames?.viewport(photo.viewport.zoom,photo.zoomViewportMoving)
+        if(!::photo.isInitialized)return
+        val live=liveOwnsViewport()
+        // Preserve gesture state. Do not let any intermediate ownership callback
+        // open the previous science or the legacy grid during this commit.
+        photo.updatePresentation {
+            zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed,s.compare,s.exporting || zoomExporting,
+                idleUpgrade=!live,viewportZoom=if(live)homeMotion!!.viewportScale.toDouble() else photo.viewport.zoom,
+                viewportMoving=if(live)homeMotionViewportMoving else photo.zoomViewportMoving)
             presentZoomFrame()
         }
         refreshHomeMotionDetail()
@@ -1057,36 +1065,38 @@ class MainActivity:ComponentActivity() {
         badge.importantForAccessibility=if(showSourceBadge)View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO
         val shown=if(s.compare)s.original else s.rendered ?: s.original
         histogram.bind(dev.filmroom.ui.PreviewHistogramInput.from(s),s.photo?.cacheKey?.let{"$it:${s.compare || s.rendered==null}"})
-        if(lastBitmap!==shown){
-            photo.onNextPreviewDraw=null
-            if(!s.compare && shown!=null && shown===s.rendered)s.renderedDiagnosticContext?.let { diagnostic ->
-                photo.onNextPreviewDraw={drawn->if(drawn===shown)diagnostic.timing?.nextDraw(diagnostic)}
-            }
-            photo.bitmap=shown;lastBitmap=shown
-            if(!s.compare && shown!=null && shown===s.rendered)s.renderedDiagnosticContext?.let(model::previewBound)
-        }
-        if(!model.localDetailEnabled)photo.disableDetail()
-        val scienceReady=if(s.parameters.filmBorder && s.parameters.filmBorderStage==1)s.renderedParameters==s.parameters else s.renderedParameters?.copy(imprint=s.parameters.imprint,filmBorder=s.parameters.filmBorder,negativeWhiteHoles=s.parameters.negativeWhiteHoles,composition=s.parameters.composition,crop=s.parameters.crop,mediumFormat=s.parameters.mediumFormat,mediumPortrait=s.parameters.mediumPortrait,independentBorder=s.parameters.independentBorder)==s.parameters
-        val presentationChanged=s.renderedParameters?.let{it.filmBorder!=s.parameters.filmBorder || it.negativeWhiteHoles!=s.parameters.negativeWhiteHoles || it.composition!=s.parameters.composition || it.crop!=s.parameters.crop || it.mediumFormat!=s.parameters.mediumFormat || it.mediumPortrait!=s.parameters.mediumPortrait || it.independentBorder!=s.parameters.independentBorder}==true
-        val compositionOnly=s.compositionSource!=null && scienceReady && (s.compositionEditing || presentationChanged)
         // Never enter a new presentation kind through the previous bitmap's gesture adapter.
         val presentationReady=if(s.parameters.activeIndependentBorder!=null)s.parameters.matchesIndependentSnapshot(s.presentation)
             else if(s.parameters.filmBorder)s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait
             else s.cropPresentation!=null && s.renderedParameters?.filmBorder==false
-        photo.bindDetail(s.photo,s.parameters,!(s.parameters.filmBorder && s.parameters.filmBorderStage==1) && s.parameters.activeIndependentBorder==null && model.localDetailEnabled && s.startupReady && s.busy==null && ((!s.updating && !s.previewRefining) || compositionOnly) && !s.exporting && s.rendered!=null && scienceReady,s.compare,presentedBorder=!s.compare && s.rendered!=null && (s.renderedParameters?.filmBorder==true || s.renderedParameters?.activeIndependentBorder!=null || s.cropPresentation!=null))
-        if(sourceChanged){if(restoredSource==s.photo?.cacheKey&&restoredViewer!=null)photo.restoreViewerState(restoredViewer!!)else if(restoredSource==s.photo?.cacheKey&&restoredZoom!=null)photo.restoreTransform(restoredZoom!!)else photo.resetZoom();restoredZoom=null;restoredViewer=null}
-        photo.preImagingCompositionPreview=!s.compare && s.renderedParameters?.preImagingBorder==true
-        bindZoomFrame(s)
-        if((s.parameters.activeIndependentBorder!=null && s.parameters.matchesIndependentSnapshot(s.presentation)) || (s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait) || (s.rendered==null && s.parameters.filmBorder))photo.bindComposition(if(s.compare)null else s.presentation,s.compositionSource,s.photo?.let{s.parameters.presentationTransform(it.originalWidth,it.originalHeight)} ?: s.parameters.composition,
-            s.compositionEditing && presentationReady && !s.compare,interactiveBorder=s.interactiveBorder){transform,commit->model.composition(transform,commit)}
-        else photo.bindCrop(if(s.compare)null else s.cropPresentation,s.compositionSource,s.parameters.crop,
-            s.compositionEditing && presentationReady && !s.compare){transform,commit->model.composition(transform,commit)}
+        photo.updatePresentation {
+            if(lastBitmap!==shown){
+                photo.onNextPreviewDraw=null
+                if(!s.compare && shown!=null && shown===s.rendered)s.renderedDiagnosticContext?.let { diagnostic ->
+                    photo.onNextPreviewDraw={drawn->if(drawn===shown)diagnostic.timing?.nextDraw(diagnostic)}
+                }
+                photo.bitmap=shown;lastBitmap=shown
+                if(!s.compare && shown!=null && shown===s.rendered)s.renderedDiagnosticContext?.let(model::previewBound)
+            }
+            if(!model.localDetailEnabled)photo.disableDetail()
+            val scienceReady=if(s.parameters.filmBorder && s.parameters.filmBorderStage==1)s.renderedParameters==s.parameters else s.renderedParameters?.copy(imprint=s.parameters.imprint,filmBorder=s.parameters.filmBorder,negativeWhiteHoles=s.parameters.negativeWhiteHoles,composition=s.parameters.composition,crop=s.parameters.crop,mediumFormat=s.parameters.mediumFormat,mediumPortrait=s.parameters.mediumPortrait,independentBorder=s.parameters.independentBorder)==s.parameters
+            val presentationChanged=s.renderedParameters?.let{it.filmBorder!=s.parameters.filmBorder || it.negativeWhiteHoles!=s.parameters.negativeWhiteHoles || it.composition!=s.parameters.composition || it.crop!=s.parameters.crop || it.mediumFormat!=s.parameters.mediumFormat || it.mediumPortrait!=s.parameters.mediumPortrait || it.independentBorder!=s.parameters.independentBorder}==true
+            val compositionOnly=s.compositionSource!=null && scienceReady && (s.compositionEditing || presentationChanged)
+            photo.bindDetail(s.photo,s.parameters,!(s.parameters.filmBorder && s.parameters.filmBorderStage==1) && s.parameters.activeIndependentBorder==null && model.localDetailEnabled && s.startupReady && s.busy==null && ((!s.updating && !s.previewRefining) || compositionOnly) && !s.exporting && s.rendered!=null && scienceReady,s.compare,presentedBorder=!s.compare && s.rendered!=null && (s.renderedParameters?.filmBorder==true || s.renderedParameters?.activeIndependentBorder!=null || s.cropPresentation!=null))
+            if(sourceChanged){if(restoredSource==s.photo?.cacheKey&&restoredViewer!=null)photo.restoreViewerState(restoredViewer!!)else if(restoredSource==s.photo?.cacheKey&&restoredZoom!=null)photo.restoreTransform(restoredZoom!!)else photo.resetZoom();restoredZoom=null;restoredViewer=null}
+            photo.preImagingCompositionPreview=!s.compare && s.renderedParameters?.preImagingBorder==true
+            if((s.parameters.activeIndependentBorder!=null && s.parameters.matchesIndependentSnapshot(s.presentation)) || (s.presentation!=null && s.renderedParameters?.filmBorder==true && s.renderedParameters.filmBorderStage==s.parameters.filmBorderStage && s.presentation.mediumFormat==s.parameters.effectiveMediumFormat && s.presentation.mediumPortrait==s.parameters.effectiveMediumPortrait) || (s.rendered==null && s.parameters.filmBorder))photo.bindComposition(if(s.compare)null else s.presentation,s.compositionSource,s.photo?.let{s.parameters.presentationTransform(it.originalWidth,it.originalHeight)} ?: s.parameters.composition,
+                s.compositionEditing && presentationReady && !s.compare,interactiveBorder=s.interactiveBorder){transform,commit->model.composition(transform,commit)}
+            else photo.bindCrop(if(s.compare)null else s.cropPresentation,s.compositionSource,s.parameters.crop,
+                s.compositionEditing && presentationReady && !s.compare){transform,commit->model.composition(transform,commit)}
+            bindImprintPreview(s)
+            bindZoomFrame(s)
+        }
         pendingImprintDraft?.takeIf{s.editable}?.let{draft->
             pendingImprintDraft=null
             if(pendingImprintSource==s.photo?.cacheKey)openImprintDialog(draft)
             pendingImprintSource=null
         }
-        bindImprintPreview(s)
         updateDetailStatus(photo.detailStatus)
         badge.text=if(s.compare)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1b0acbdaf172)else if(showSourceBadge)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c37117eec876)else ""
         enabled(resetPresetButton,s.editable && !s.compositionEditing)
@@ -2130,6 +2140,12 @@ class MainActivity:ComponentActivity() {
                             val picker=filmPicker
                             if(picker==null)selectFilmStock(film,this) else picker.pick(film.id,this)
                         }
+                        candidate={ active->
+                            val current=model.state.value.parameters
+                            model.pickerCandidate(if(active && current.filmStock!=film.id)
+                                current.selectFilm(film.id,film.paper,film.route,films.firstOrNull{it.id==current.filmStock}?.paper)
+                            else null)
+                        }
                         enableStory(StoryDeck.FILM)
                         tag=film.id;isSelected=chosen;textSize=12f;minLines=labelLines;minimumWidth=dp(48);minimumHeight=dp(48)
                         gravity=Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -2366,8 +2382,10 @@ class MainActivity:ComponentActivity() {
         var previousProgress=seek.progress
         val tracking=object:SeekBar.OnSeekBarChangeListener,View.OnAttachStateChangeListener{
             private var gesture:EditorViewModel.ParameterDrag?=null
+            private var gesturePhoto:dev.filmroom.io.PhotoSource?=null
             override fun onStartTrackingTouch(bar:SeekBar){
                 finishCompositionForParameterEdit()
+                gesturePhoto=model.state.value.photo
                 gesture=model.beginParameterDrag()
                 sliderDrag=gesture
                 zoomFrames?.setParameterEditing(true)
@@ -2379,9 +2397,10 @@ class MainActivity:ComponentActivity() {
                 detents.move(bar,previous,n,discrete=!dragging)
                 finishCompositionForParameterEdit()
                 val value=control.min+(control.max-control.min)*n/seek.max
-                valueLabel.text=formatted(control,value)
-                bar.contentDescription="${control.label}，${formatted(control,value)}"
                 val current=control.write(model.state.value.parameters,value)
+                val label=formatted(control,control.read(current))
+                valueLabel.text=label
+                bar.contentDescription=control.label+"，"+label
                 val move=gesture
                 if(move!=null)model.moveParameterDrag(move,current)
                 else {
@@ -2402,11 +2421,34 @@ class MainActivity:ComponentActivity() {
             private fun finishTracking(touchUp:Boolean,rebuild:Boolean) {
                 val released=gesture ?: return
                 gesture=null
+                val source=gesturePhoto
+                gesturePhoto=null
                 if(sliderDrag!==released)return
+                // The active control already shows the latest value. A same-source
+                // one-slider edit does not change the portrait tab hierarchy.
+                // Set this before finishParameterDrag can synchronously emit state.
+                val state=model.state.value
+                val before=builtParameters
+                val next=state.parameters
+                val keep=rebuild && !isDestroyed && !isFinishing && seek.isAttachedToWindow &&
+                    source===state.photo && state.editable && state.editable==tools.tag &&
+                    !state.compositionEditing && !builtCompositionEditing &&
+                    (landscapeEditor || selected==control.id) && before!=null &&
+                    control.active(before)==control.active(next) && control.write(before,control.read(next))==next
+                if(keep)builtParameters=next
                 sliderDrag=null
                 if(!isDestroyed && !isFinishing)model.finishParameterDrag(released,touchUp)
                 zoomFrames?.setParameterEditing(false)
-                if(rebuild)buildTools()
+                if(keep) {
+                    // Round discrete controls back to their canonical tick without
+                    // sending another user event or quantizing an untouched recipe.
+                    val actual=control.read(next)
+                    seek.progress=((actual-control.min)/(control.max-control.min)*seek.max).roundToInt()
+                    val label=formatted(control,actual)
+                    valueLabel.text=label
+                    seek.contentDescription=control.label+"，"+label
+                    if(landscapeEditor)buildLandscapeTools(control.id)
+                } else if(rebuild && !isDestroyed && !isFinishing)buildTools()
             }
         }
         seek.addOnAttachStateChangeListener(tracking)

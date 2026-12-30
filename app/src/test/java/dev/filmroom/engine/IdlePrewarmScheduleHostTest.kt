@@ -25,6 +25,26 @@ class IdlePrewarmScheduleHostTest {
         scheduler.setForeground(true);scheduler.begin(EditorState());advanceTimeBy(127);scheduler.end();runCurrent()
         assertEquals(0,started);scheduler.close()
     }
+    @Test fun filmCardOnlyWarmsOneStableCandidateAndNeverCancelsImport()=runTest {
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        val power=app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        shadowOf(power).setIsInteractive(true);shadowOf(power).setIsPowerSaveMode(false)
+        val seen=mutableListOf<EditorState>()
+        val first=EditorState()
+        val second=first.copy(filmStock="kodak_ektar_100")
+        val scheduler=IdlePreviewPrewarmer(app,this,{p,valid->assertTrue(valid());seen+=p;"published"},{},{true})
+        scheduler.setForeground(true)
+        scheduler.candidate(first);advanceTimeBy(35);scheduler.candidate(null)
+        advanceTimeBy(100);assertTrue(seen.isEmpty())
+        scheduler.candidate(second);advanceTimeBy(48);runCurrent()
+        assertEquals(listOf(second),seen)
+        scheduler.candidate(null);scheduler.begin(first);scheduler.candidate(second);scheduler.candidate(null)
+        advanceTimeBy(128);runCurrent();assertEquals(listOf(second,first),seen)
+        scheduler.end()
+        scheduler.candidate(second);scheduler.setForeground(false);scheduler.setForeground(true)
+        advanceUntilIdle();assertEquals(2,seen.size)
+        scheduler.close()
+    }
     @Test fun oneDecodeWindowUsesExactSelectedStateAndNeverPolls()=runTest {
         val app=ApplicationProvider.getApplicationContext<Application>();val power=app.getSystemService(Context.POWER_SERVICE) as PowerManager
         shadowOf(power).setIsInteractive(true);shadowOf(power).setIsPowerSaveMode(false)

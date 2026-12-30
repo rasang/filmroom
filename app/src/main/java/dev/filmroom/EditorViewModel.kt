@@ -66,7 +66,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         internal const val SCIENCE_DEBOUNCE_MS=64L
         internal const val REFINEMENT_SETTLE_MS=50L
         private const val STOCK_LEAD_MS=24L
-        private const val MIST_LEAD_MS=16L
+        private const val SLIDER_LEAD_MS=16L
     }
     // Enabled only in this isolated integration candidate; not merged or published.
     internal var localDetailEnabled=true
@@ -129,12 +129,41 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         prepare={parameters,allowed->engine.prewarmFront(parameters,allowed)},cancelNative=engine::cancelPrewarm,
         interactiveIdle={renderJob?.isActive!=true && !mutable.value.exporting && !mutable.value.updating && !mutable.value.previewRefining})
     private var previewForeground=true
+    private var preparingAssets:Job?=null
+    private fun beginImportPreparation(parameters:EditorState) {
+        idlePrewarmer.begin(parameters)
+        if(preparingAssets?.isActive==true || !previewForeground)return
+        // The first render needs the same verified snapshot. Do not cancel
+        // the shared installation at decode completion and start it over.
+        preparingAssets=viewModelScope.launch(Dispatchers.IO) {
+            val app=getApplication<Application>()
+            if(!dev.filmroom.engine.backgroundPreviewAllowed(app) ||
+                dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked ||
+                dev.filmroom.engine.VersionedEngineAssets.preparedForPrewarm()!=null)return@launch
+            try {
+                dev.filmroom.engine.NativeWorkReservations.retainWithHeadroom(
+                    32L*1024*1024,dev.filmroom.engine.NativeWorkReservations.snapshot(app),
+                    dev.filmroom.engine.NativeWorkReservations.quickAdmissionBytes()).use {
+                    dev.filmroom.engine.VersionedEngineAssets.prepare(app)
+                }
+            } catch(cancelled:CancellationException){throw cancelled}
+            catch(_:Exception){ /* Normal rendering verifies again and reports a persistent failure. */ }
+            catch(_:OutOfMemoryError){ /* Optional prewarm has released its reservation. */ }
+            catch(_:LinkageError){ /* Native assets might be unavailable on this device. */ }
+        }
+    }
+    internal fun pickerCandidate(parameters:EditorState?) {
+        idlePrewarmer.candidate(parameters?.takeIf{previewForeground && filmPickerExpanded &&
+            mutable.value.editable && mutable.value.photo!=null && !mutable.value.exporting &&
+            it.filmStock!="none" && it.filmStock!=mutable.value.parameters.filmStock})
+    }
     // Activity visibility and Live ownership change independently of the sheet.
     // Neither is allowed to restart REFINED while the picker covers the editor.
     internal var filmPickerExpanded = false
         set(value) {
             if (field == value) return
             field = value
+            if(!value)idlePrewarmer.candidate(null)
             updateRefinementVisibility()
         }
     private val canRefinePreview get() = previewForeground && !filmPickerExpanded
@@ -201,7 +230,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             val savedParameters=runCatching { EditorState.fromJson(session["parameters"] as? String ?: "{}") }.getOrDefault(EditorState())
             val restoredParameters=savedParameters.forLiveSessionRestore()
             val retiredLegacyBorder=savedParameters.filmBorder && !restoredParameters.filmBorder
-            idlePrewarmer.begin(restoredParameters)
+            beginImportPreparation(restoredParameters)
             try {
                 val name = session["name"] as? String ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e)
                 val p=repository.reopen(key,name,ENGINE_EDGE,session["rawSource"] as? String,
@@ -266,7 +295,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             mutable.value=mutable.value.copy(importFailure=null,importAttempt=mutable.value.importAttempt+1,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
             var loaded: LoadedPhoto?=null
             var adopted=false
-            idlePrewarmer.begin(importParameters)
+            beginImportPreparation(importParameters)
             try {
                 OperationTrace.run(Operation.IMPORT,SafeInfo(importDiagnostic=dev.filmroom.diagnostics.ImportDiagnosticInfo(origin))) { trace ->
                 val newPhoto=repository.import(uri,ENGINE_EDGE,origin,profileCorrections=importParameters.profileCorrections) { info ->
@@ -411,6 +440,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             updating=if(cancelledPresentationWork)false else s.updating)
 
     }
+    private fun EditorState.firstQuickCandidate(next:EditorState):Boolean {
+        if(diffusionFilter=="black_pro_mist" && diffusionFilter==next.diffusionFilter &&
+            diffusionStrength!=next.diffusionStrength)return true
+        if(brightness==next.brightness && printExposureEv==next.printExposureEv)return false
+        return copy(brightness=next.brightness,printExposureEv=next.printExposureEv)==next
+    }
     fun parameters(next: EditorState, commit: Boolean=true) {
         val inputStarted=android.os.SystemClock.elapsedRealtime()
         val drag=parameterDrag
@@ -419,12 +454,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         compositionGestureActive=false
         val before=mutable.value
         val scienceChanged=previewScience(before.parameters)!=previewScience(next)
-        // Only an explicit stock change or the first strength sample can lead.
-        // Keep the usual cadence for subsequent moves, interrupted edits and cold photos.
+        // First-only lead on an already displayed photo. Brightness and
+        // print EV can reuse the scientific front. The debounce below still
+        // coalesces rapid moves and intercepted gestures before dispatch.
         val earlyStart=(
             (commit && before.parameters.filmStock!=next.filmStock) ||
-            (!commit && drag?.edited==false && next.diffusionFilter=="black_pro_mist" &&
-                before.parameters.diffusionFilter==next.diffusionFilter && before.parameters.diffusionStrength!=next.diffusionStrength)
+            (!commit && drag?.edited==false && before.parameters.firstQuickCandidate(next))
         ) && before.canExport && !before.compare && canLeadQuick(stockChange=commit) &&
             before.photo===processedPhoto && before.compositionSource===processedBitmap && processedBitmap?.isRecycled==false &&
             before.rendered?.isRecycled==false && before.parameters.profileCorrections==next.profileCorrections
@@ -698,10 +733,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     // short window keeps the original deadline. Only a full deadline
                     // may be carried through the mailbox. UP can wake either wait.
                     val started=android.os.SystemClock.elapsedRealtime()
-                    // Both mist deadlines include Main-thread dispatch time.
+                    // Both slider deadlines include Main-thread dispatch time.
                     // A stock change keeps its original dispatch-relative clock.
                     val origin=if(settled)started else requestStarted
-                    val lead=if(settled)STOCK_LEAD_MS else MIST_LEAD_MS
+                    val lead=if(settled)STOCK_LEAD_MS else SLIDER_LEAD_MS
                     if(waitForPreviewDeadline((lead-(started-origin)).coerceAtLeast(0L),activePhoto)){
                         if(request==generation && (settled || parameterDrag===drag) && canLeadQuick(stockChange=settled)) {
                             overlapFilmSettle=settled
