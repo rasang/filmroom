@@ -84,7 +84,7 @@ impl CancellationToken {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rect {
     pub x: usize,
@@ -130,6 +130,11 @@ pub struct OriginalGrid {
     pub core_height: usize,
     pub halo: usize,
     pub proof_rect: Rect,
+    /// A client can place a small patch anywhere inside the same pixel budget.
+    /// Larger regions and older clients continue to use the canonical grid.
+    pub flexible_patch: bool,
+    /// Maximum area including both display gutters and all optical support.
+    pub expanded_pixel_limit: usize,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -581,6 +586,9 @@ impl DetailContext {
         let pipeline_started=Instant::now();
         let pipe = Pipeline::new_with_spectral(film, paper, params, data_dir)
             .map_err(|e| DetailError::Processing(e.to_string()))?;
+        // The print diffusion prepass, center proof and every later region
+        // must agree on the optical grid, including non-compact edge tiles.
+        let pipe = if config.original_grid { pipe.with_export_optics() } else { pipe };
         cancel.check()?;
         let _pipeline_prepare_ms=pipeline_started.elapsed().as_secs_f64()*1000.;
         #[allow(unused_mut)]

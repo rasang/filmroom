@@ -5,7 +5,7 @@ pub mod cpu_backend;
 mod preview_bands;
 pub use preview_bands::Bands as PreviewBands;
 mod preview_io;
-pub use preview_io::{PreviewCameraField, PreviewInput, PreviewOutput, PreviewSource};
+pub use preview_io::{PreviewCameraField, PreviewInput, PreviewOutput, PreviewSource, ORIGINAL_PATCH_PIXELS};
 #[cfg(feature = "resource-audit")]
 pub mod resource_audit;
 #[cfg(feature = "cuda-backend")]
@@ -938,7 +938,7 @@ pub struct HalationComponentGpu {
 /// reflection keeps all four fitted components and their per-channel widths.
 #[derive(Debug, Clone, Copy)]
 pub struct HalationGpuParams {
-    /// Explicit export scope, including the print diffusion prepass.
+    /// Export and original-resolution detail, including the print diffusion prepass.
     pub export_optics: bool,
     /// Four physical PSF components, with independently calibrated RGB widths.
     pub back_reflection: Option<[HalationComponentGpu; 4]>,

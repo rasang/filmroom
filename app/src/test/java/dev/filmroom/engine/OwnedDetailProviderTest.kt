@@ -67,6 +67,31 @@ class OwnedDetailProviderTest {
         assertEquals(188,(tile.bitmap.getPixel(0,0) shr 16) and 255)
         tile.bitmap.recycle();s.close();withTimeout(2000){while(c.get()!=2)delay(5)}
     }
+    @Test fun everyPatchMustMatchTheEntireValidatedBuildIdentity()=runBlocking {
+        val f=object:Fake(key) {
+            var mutate:(JSONObject)->Unit={}
+            override fun identity()=super.identity().put("parameters","{\"grain\":1}").also(mutate)
+        }
+        val s=session(f,AtomicInteger())
+        try {
+            s.build("{}")
+            val mutations=listOf<(JSONObject)->Unit>(
+                { it.put("parameters","{\"grain\":0}") },
+                { it.put("parameters","{\"grain\":1.0}") },
+                { it.put("width","300") },
+                { it.put("parameters",JSONObject().put("grain",1)) },
+                { it.put("additional","value") },
+                { it.put("dataRevision","new") }
+            )
+            for(change in mutations) {
+                f.mutate=change
+                try {s.tile(1,1);fail("Changed descriptor published")}
+                catch(e:DetailUnavailable){assertEquals("INVALID_RESULT",e.code)}
+            }
+            f.mutate={}
+            s.tile(1,1).bitmap.recycle()
+        } finally {s.close();s.awaitRetired()}
+    }
     @Test fun rejectsMalformedOutput()=runBlocking {
         val f=Fake(key);f.malformed=true;val c=AtomicInteger();val s=session(f,c);s.build("{}")
         try{s.tile(0,0);fail()}catch(e:DetailUnavailable){assertEquals("INVALID_RESULT",e.code)}finally{s.close()}

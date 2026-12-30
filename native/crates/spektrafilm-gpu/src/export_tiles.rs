@@ -4,7 +4,7 @@ use super::CensusDeviceExt;
 use std::{cell::RefCell, collections::HashMap, marker::PhantomData, rc::Rc};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device, util::BufferInitDescriptor};
 
-struct Pass {
+pub(super) struct Pass {
     device: Device,
     params: [HashMap<Vec<u8>, Buffer>; 2],
     bytes: usize,
@@ -37,6 +37,33 @@ pub(super) fn begin(device: &Device, plane_bytes: u64) -> Scope {
     Scope(ACTIVE.with(|slot| slot.replace(Some(pass))), PhantomData)
 }
 
+// Only the completed storage may travel between serial original-region calls.
+// The guard and any enclosing TLS owner stay on the invoking thread. Never
+// move a mapped input, in-flight work, or a larger allocation into a new plan.
+impl Pass {
+    fn fits(&self, device: &Device, limit: u64) -> bool {
+        self.device == *device && self.plane_bytes == 0 && limit > 0
+            && self.surfaces.iter().flatten().all(|b| b.size() <= limit)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes as u64 + self.surfaces.iter().flatten().map(Buffer::size).sum::<u64>()
+    }
+}
+
+impl Scope {
+    pub(super) fn resume(&mut self, device: &Device, limit: u64, previous: Pass) {
+        if previous.fits(device, limit) {
+            let empty = ACTIVE.with(|slot| slot.replace(Some(previous)));
+            drop(empty);
+        }
+    }
+
+    pub(super) fn park(&mut self, device: &Device, limit: u64) -> Option<Pass> {
+        ACTIVE.with(|slot| slot.take()).filter(|pass| pass.fits(device, limit))
+    }
+}
+
 fn with_pass<T>(device: &Device, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
     ACTIVE.with(|slot| {
         let mut slot = slot.try_borrow_mut().ok()?;
@@ -45,7 +72,7 @@ fn with_pass<T>(device: &Device, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
     })
 }
 
-// Callers label only immutable kernels and uniforms. Compare every byte,
+// Callers label only immutable kernels, curves and uniforms. Compare every byte,
 // with distinct maps for usage flags. No image data belongs in these maps.
 pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Option<Buffer> {
     let key = desc.contents;
@@ -55,7 +82,8 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     let kind = if desc.usage == BufferUsages::UNIFORM {
         0
     } else if desc.usage == BufferUsages::STORAGE && desc.label.is_some_and(|label|
-        label.contains("blur_kernel") || matches!(label, "grain_layers_axis" | "grain_layers_layers" | "grain_layers_sl_params")) {
+        label.contains("blur_kernel") || matches!(label, "grain_layers_axis" | "grain_layers_layers" |
+            "grain_layers_sl_params" | "dir_density_log_exp" | "dir_density_curves_0")) {
         1
     } else {
         return None;
@@ -113,4 +141,49 @@ pub(super) fn discard_temps(device: &Device) {
         [Slot::Temp0, Slot::Temp1, Slot::Temp2].map(|slot| pass.surfaces[slot as usize].take())
     });
     drop(retired);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::WgpuBackend;
+
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn original_scratch_moves_only_retired_slots_and_restores_the_calling_worker() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let device = &gpu.device;
+        let desc = BufferDescriptor {
+            label: Some("original_scratch_test"), size: 2048,
+            usage: BufferUsages::STORAGE, mapped_at_creation: false,
+        };
+        let outer = begin(device, 0);
+        let outside = acquire(device, Slot::Temp0, &desc);
+        retire(device, Slot::Temp0, &outside);
+        let mut call = begin(device, 0);
+        let first = acquire(device, Slot::Temp0, &desc);
+        assert_ne!(first, outside);
+        retire(device, Slot::Temp0, &first);
+        let pool = call.park(device, 2048).unwrap();
+        assert_eq!(pool.bytes(), 2048);
+        drop(call);
+        assert_eq!(acquire(device, Slot::Temp0, &desc), outside);
+        drop(outer);
+        let pool = std::thread::scope(|threads| threads.spawn(|| {
+            let mut next = begin(device, 0);
+            next.resume(device, 2048, pool);
+            let small = acquire(device, Slot::Temp0, &BufferDescriptor {size: 512, ..desc});
+            assert_eq!(small, first);
+            retire(device, Slot::Temp0, &small);
+            next.park(device, 2048).unwrap()
+        }).join().unwrap());
+        let mut last = begin(device, 0);
+        last.resume(device, 512, pool);
+        assert_ne!(acquire(device, Slot::Temp0, &desc), first);
+        retire(device, Slot::Temp0, &first);
+        assert!(last.park(device, 512).is_none());
+        drop(last);
+        let incomplete = gpu.original_tile_scope(1, 256, None);
+        assert!(gpu.finish_original_tiles(incomplete, 256).is_none());
+    }
 }

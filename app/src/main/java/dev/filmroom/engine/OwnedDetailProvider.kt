@@ -27,8 +27,15 @@ internal fun originalSampleFits(width:Int,height:Int)=
     width in 1..4096 && height in 1..4096 && width.toLong()*height<=ORIGINAL_DETAIL_PIXELS
 
 /** Original pixel coordinates. Evidence about the execution plan only, never part of the recipe. */
-data class OriginalRegionGrid(val coreWidth:Int,val coreHeight:Int) {
-    init { require(coreWidth in 1..1024 && coreHeight in 1..1024) }
+data class OriginalRegionGrid(
+    val coreWidth:Int,val coreHeight:Int,
+    val placement:Placement?=null,val anchor:DetailRect?=null
+) {
+    data class Placement(val halo:Int,val proof:DetailRect,val expandedPixelLimit:Int?=null)
+    init {
+        require(coreWidth in 1..1024 && coreHeight in 1..1024)
+        require(anchor==null || (anchor.width in 1..coreWidth && anchor.height in 1..coreHeight))
+    }
     companion object {
         internal fun read(result:JSONObject,width:Int,height:Int):OriginalRegionGrid? {
             // Older providers still support a single tight region.
@@ -49,7 +56,16 @@ data class OriginalRegionGrid(val coreWidth:Int,val coreHeight:Int) {
             val y=proof.number("y",0 until height)
             if(x%w!=0 || y%h!=0 || proof.number("w",1..w)!=minOf(width-x,w) ||
                 proof.number("h",1..h)!=minOf(height-y,h))invalid()
-            return OriginalRegionGrid(w,h)
+            // Older engines would split an off-grid patch into several GPU jobs.
+            // Only plan one when this build explicitly guarantees the fast path.
+            val placement=when(hint.opt("flexiblePatch")) {
+                null,false -> null
+                true -> Placement(hint.number("halo",0..Int.MAX_VALUE),
+                    DetailRect(x,y,minOf(width-x,w),minOf(height-y,h)),
+                    if(hint.has("expandedPixelLimit"))hint.number("expandedPixelLimit",1..1_310_720) else null)
+                else -> invalid()
+            }
+            return OriginalRegionGrid(w,h,placement)
         }
     }
 }
@@ -241,7 +257,7 @@ class OwnedDetailSession internal constructor(
     private val retirementComplete=CompletableDeferred<Unit>()
     suspend fun awaitRetired(){retirementComplete.await()}
     private var destroyed=false
-    private var identity:String?=null
+    private var identity:Map<String,Any>?=null
     private fun releaseIfDone(){if(closed && destroyed && workers==0 && !released){released=true;CoroutineScope(Dispatchers.IO).launch{
         try{outputPool.close();runCatching{source.close()}}finally{try{runCatching{reservation.close()}}finally{retirementComplete.complete(Unit)}}
     }}}
@@ -260,7 +276,8 @@ class OwnedDetailSession internal constructor(
         validateIdentity(result)
         if(originalGrid)regionGrid=OriginalRegionGrid.read(result,key.width,key.height)
         currentCoroutineContext()[DetailTiming]?.validatedBackend(result)
-        identity=canonical(result.getJSONObject("identity"))
+        val descriptor=result.getJSONObject("identity")
+        identity=descriptor.keys().asSequence().associateWith{descriptor.get(it)}
     }
     suspend fun tile(cellX:Int,cellY:Int):DetailTile {
         require(cellX>=0 && cellY>=0 && cellX<(key.width+255)/256 && cellY<(key.height+255)/256)
@@ -293,10 +310,10 @@ class OwnedDetailSession internal constructor(
             }else if(cancelled==null)api.nativeTile(id,op,core.x/256,core.y/256,output) else api.nativeRegion(id,op,core.x,core.y,core.width,core.height,output)
         }) { response ->
             timing.mark(DetailTimingPoint.VALIDATION_START)
-            validateIdentity(response)
+            validateIdentity(response,identity ?: throw DetailUnavailable("INVALID_RESULT"))
             timing.validatedBackend(response)
             if(rgba8Output && response.optString("outputFormat")!="srgb-rgba8")throw DetailUnavailable("INVALID_RESULT")
-            if(!response.getBoolean("outputValid") || response.getLong("bytesWritten")!=output.capacity().toLong() || rect(response.getJSONObject("coreRect"))!=core || rect(response.getJSONObject("sampleRect"))!=sample || canonical(response.getJSONObject("identity"))!=identity)throw DetailUnavailable("INVALID_RESULT")
+            if(!response.getBoolean("outputValid") || response.getLong("bytesWritten")!=output.capacity().toLong() || rect(response.getJSONObject("coreRect"))!=core || rect(response.getJSONObject("sampleRect"))!=sample)throw DetailUnavailable("INVALID_RESULT")
             timing.mark(DetailTimingPoint.VALIDATION_END)
             // Keep session workers and the retained-work slot through postprocessing,
             // not merely through JNI: direct RGB, IntArray and bitmap still overlap.
@@ -335,10 +352,18 @@ class OwnedDetailSession internal constructor(
         }.also{timing.returned()}}catch(t:Throwable){timing.failed(t);outputLease?.discard();ownedBitmap?.takeUnless{it.isRecycled}?.recycle();throw t}
         finally {outputLease?.close()}
     }
-    private fun validateIdentity(response:JSONObject) {
+    private fun validateIdentity(response:JSONObject,built:Map<String,Any>?=null) {
         val j=response.getJSONObject("identity")
         DetailBackendContract.validate(response,requestedGpu,originalGrid)
         if(j.getString("sourceRevision")!=key.source || j.getString("mappingRevision")!=key.mapping || j.getString("dataRevision")!=key.data || j.getInt("width")!=key.width || j.getInt("height")!=key.height)throw DetailUnavailable("INVALID_RESULT")
+        // Validate defaults and f32 metering once at build. Match every returned
+        // field, including the exact serialized parameters, on every subsequent
+        // patch without parsing both recipes or sorting and joining their keys.
+        if(built!=null) {
+            if(j.length()!=built.size || built.any{(field,value)-> j.opt(field)!=value})
+                throw DetailUnavailable("INVALID_RESULT")
+            return
+        }
         // Native serializes defaults too; every explicitly requested field must survive unchanged.
         val actual=JSONObject(j.getString("parameters"));val expected=JSONObject(key.parameters)
         expected.keys().forEach { k -> if(!detailParameterEquivalent(k,expected.get(k),actual.opt(k)))throw DetailUnavailable("INVALID_RESULT") }
@@ -405,4 +430,3 @@ internal fun jsonEquivalent(a:Any?,b:Any?):Boolean=when {
     a is JSONObject && b is JSONObject -> a.length()==b.length() && a.keys().asSequence().all { b.has(it) && jsonEquivalent(a.get(it),b.get(it)) }
     else -> a==b
 }
-private fun canonical(j:JSONObject):String=j.keys().asSequence().sorted().joinToString("|"){it+":"+j.get(it).toString()}

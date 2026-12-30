@@ -1,6 +1,7 @@
 package dev.filmroom.roi
 
 import dev.filmroom.engine.DetailUnavailable
+import dev.filmroom.engine.DetailRect
 import dev.filmroom.engine.OriginalRegionGrid
 import dev.filmroom.engine.ORIGINAL_DETAIL_PIXELS
 import org.json.JSONObject
@@ -17,6 +18,182 @@ class OriginalRegionPlanTest {
     private val key=RenderKey("source","science",ORIGINAL_REGION_REVISION,"data","mapping",8192,6144)
     private val budget=ORIGINAL_DETAIL_PIXELS*4
     private val grid=OriginalRegionGrid(330,322)
+    private val portrait=key.copy(virtualFullWidth=6144,virtualFullHeight=8192)
+    private val warm=OriginalRegionGrid(342,310,OriginalRegionGrid.Placement(348,DetailRect(2736,4030,342,310)))
+    private val wide=OriginalRegionGrid(360,293,OriginalRegionGrid.Placement(348,DetailRect(2880,3809,360,293),1_230_000))
+    private val wideView=PixelRect(2886,2921,4315,4535)
+
+    @Test fun firstRealViewportKeepsTheCenterHitOrPaysForTheLostProof() {
+        val centered=PixelRect(2389,3324,3755,4868)
+        assertSame(warm,warm.forFirstViewport(portrait,centered,budget))
+        assertEquals(PixelRect(2736,4030,3078,4340),warm.plan(portrait,centered,budget){null}!!.first().cell)
+        // Synthetic views with a visible proof that does not cover the actual center.
+        for((view,before,after) in listOf(
+            Triple(PixelRect(2500,3270,3760,5030),28,24),
+            Triple(PixelRect(2430,3250,3830,5050),35,25),
+            Triple(PixelRect(2935,2956,4745,5004),48,40),
+            Triple(PixelRect(2447,3378,3813,4922),30,24)
+        )) {
+            val chosen=warm.forFirstViewport(portrait,view,budget)
+            assertEquals(before.toLong(),warm.cellCount(view))
+            assertEquals(after.toLong(),chosen.cellCount(view))
+            assertEquals(chosen,warm.forFirstViewport(portrait,view,budget))
+            assertTrue((chosen.coreWidth+698)*(chosen.coreHeight+698)<=(342+698)*(310+698))
+            assertTrue(chosen.coreWidth*chosen.coreHeight*100>=342*310*98)
+            val plan=chosen.plan(portrait,view,budget){null}!!
+            val x=view.left+view.width/2
+            val y=view.top+view.height/2
+            assertTrue(plan.first().output.covers(PixelRect(x,y,x+1,y+1)))
+            assertEquals(view.width*view.height,plan.sumOf{it.output.overlap(view)})
+            assertTrue(plan.sumOf{it.output.outputBytes(portrait)}<=budget)
+            assertSame(warm,warm.forFirstViewport(portrait,view,1))
+        }
+        // This image-edge center is already cheaper on the canonical layout.
+        assertSame(warm,warm.forFirstViewport(portrait,PixelRect(0,0,780,780),budget))
+    }
+
+    @Test fun largerSurroundingCellsPreserveTheCenterAndItsDisplayMargin() {
+        val extended=warm.copy(placement=warm.placement!!.copy(expandedPixelLimit=1_230_000))
+        val centered=PixelRect(2389,3324,3755,4868)
+        assertEquals(PixelRect(2736,4030,3078,4340),
+            extended.forFirstViewport(portrait,centered,budget).centerCell(portrait,centered))
+        for((base,view,expected) in listOf(
+            Triple(wide,wideView,20),
+            Triple(extended,PixelRect(2474,3241,4011,4978),20),
+            Triple(extended,PixelRect(2447,3255,4247,5289),25)
+        )) {
+            val selected=base.forFirstViewport(portrait,view,budget)
+            val plan=selected.plan(portrait,view,budget){null}!!
+            assertEquals(expected,plan.size)
+            val x=view.left+view.width/2
+            val y=view.top+view.height/2
+            val first=plan.first().cell
+            assertTrue(first.covers(PixelRect(x-16,y-16,x+16,y+16)))
+            assertEquals(base.coreWidth,first.width)
+            assertEquals(base.coreHeight,first.height)
+            assertTrue((first.width+698)*(first.height+698)<=1024*1024)
+            assertTrue(plan.all{(it.cell.width+698)*(it.cell.height+698)<=1_230_000})
+            assertTrue(plan.sumOf{it.output.outputBytes(portrait)}<=budget)
+            assertEquals(view.width*view.height,plan.sumOf{it.output.overlap(view)})
+            // An older engine advertises only the initial dispatch envelope.
+            val legacy=base.copy(placement=base.placement!!.copy(expandedPixelLimit=null))
+            val old=legacy.forFirstViewport(portrait,view,budget)
+            assertTrue((old.coreWidth+698)*(old.coreHeight+698)<=1024*1024)
+            assertTrue(old.centerCell(portrait,view).covers(PixelRect(x,y,x+4,y+4)))
+        }
+    }
+
+    @Test fun firstSettledGridPersistsThroughPanAndReturn() {
+        val worker=ProgressiveTilesTest.Controlled()
+        val fake=ProgressiveTilesTest.Fake()
+        val s=RegionScheduler(fake,budget,worker,wide)
+        val view=wideView
+        val aligned=wide.forFirstViewport(portrait,view,budget)
+        val shifted=PixelRect(view.left+aligned.coreWidth,view.top,view.right+aligned.coreWidth,view.bottom)
+        s.setPaused(true)
+        s.update(portrait,null)
+        s.update(portrait,view)
+        assertTrue(worker.tasks.isEmpty())
+        s.setPaused(false)
+        worker.drain()
+        assertEquals(aligned.plan(portrait,view,budget){null}!!.map{it.output},fake.calls)
+        s.update(portrait,shifted)
+        assertEquals(15,s.drawableTiles().size)
+        worker.drain()
+        assertEquals(25,fake.calls.size)
+        s.update(portrait,view)
+        assertTrue(worker.tasks.isEmpty())
+        assertTrue(s.ready && s.cacheBytes<=budget)
+        val jump=PixelRect(480,5400,1909,7014)
+        s.setPaused(true)
+        s.update(portrait,jump)
+        assertTrue(worker.tasks.isEmpty())
+        s.setPaused(false)
+        worker.next()
+        val center=fake.calls.last()
+        assertTrue(center.covers(PixelRect(1194,6207,1198,6211)))
+        assertTrue((center.width+698)*(center.height+698)<=1024*1024)
+        s.close()
+        worker.drain()
+    }
+
+    @Test fun halfScreenPanKeepsVisibleColumnsWhileRenderingTheNearestMissingPatches() {
+        val worker=ProgressiveTilesTest.Controlled()
+        val fake=ProgressiveTilesTest.Fake()
+        val s=RegionScheduler(fake,budget,worker,wide)
+        val moved=PixelRect(3636,2921,5065,4535)
+        s.update(portrait,wideView)
+        worker.drain()
+        val original=s.drawableTiles().associateBy{it.coreRect}
+        assertEquals(20,original.size)
+        s.setPaused(true)
+        s.update(portrait,moved)
+        assertEquals(10,s.drawableTiles().size)
+        assertTrue(worker.tasks.isEmpty())
+        s.setPaused(false)
+        val retained=s.drawableTiles()
+        assertEquals(10,retained.size)
+        retained.forEach{assertSame(original.getValue(it.coreRect),it)}
+        worker.drain()
+        val requested=fake.calls.drop(20)
+        assertEquals(10,requested.size)
+        assertTrue(requested.none{it in original})
+        assertTrue(requested.first().covers(PixelRect(4350,3728,4351,3729)))
+        val rows=requested.map{it.top}.distinct().sorted()
+        val distances=requested.map {
+            val dx=if(it.left==requested.first().left)0 else 1
+            val dy=rows.indexOf(it.top)-rows.indexOf(requested.first().top)
+            dx*dx+dy*dy
+        }
+        assertEquals(distances.sorted(),distances)
+        assertTrue(s.ready && s.cacheBytes<=budget)
+        s.update(portrait,wideView)
+        val kept=s.drawableTiles().size
+        assertTrue(kept>=10)
+        worker.drain()
+        assertEquals(30+20-kept,fake.calls.size)
+        assertEquals(original.keys,s.drawableTiles().map{it.coreRect}.toSet())
+        assertTrue(s.ready && s.cacheBytes<=budget)
+        s.close()
+    }
+
+    @Test fun interruptedFarJumpCanReturnToThePreviousLayoutWithoutDuplicatingItsCache() {
+        val worker=ProgressiveTilesTest.Controlled()
+        val fake=ProgressiveTilesTest.Fake()
+        val s=RegionScheduler(fake,budget,worker,wide)
+        s.update(portrait,wideView)
+        worker.drain()
+        val original=s.drawableTiles()
+        s.update(portrait,PixelRect(480,5400,1909,7014))
+        worker.next()
+        assertEquals(1,s.drawableTiles().size)
+        s.update(portrait,wideView)
+        assertTrue(s.ready)
+        assertEquals(original.toSet(),s.drawableTiles().toSet())
+        worker.drain()
+        assertEquals(original.toSet(),s.drawableTiles().toSet())
+        assertTrue(s.cacheBytes<=budget)
+        s.close()
+    }
+
+    @Test fun shiftedCellsAndIdleNeighboursAreClippedAtAllFourEdges() {
+        val moved=OriginalRegionGrid(412,430,null,DetailRect(215,130,302,350))
+        for(x in listOf(0,1,215,216,5400,5517))for(y in listOf(0,129,130,7318,7573)) {
+            val view=PixelRect(x,y,x+627,y+619)
+            val plan=moved.plan(portrait,view,budget){null}!!
+            val nearby=moved.neighbours(portrait,view,null)
+            val all=plan.map{it.cell}+nearby
+            assertEquals(627*619,plan.sumOf{it.output.overlap(view)})
+            assertEquals(all.size,all.distinct().size)
+            assertTrue(nearby.none{it.intersects(view)})
+            for(cell in all) {
+                assertTrue(PixelRect(0,0,6144,8192).covers(cell))
+                assertTrue(cell.width>0 && cell.height>0)
+                assertEquals(1L,moved.cellCount(cell))
+                for(other in all)if(cell!=other)assertFalse(cell.intersects(other))
+            }
+        }
+    }
 
     @Test fun centerFirstThenOnlyMissingColumnOnPanAndNoWorkOnReturn() {
         val worker=ProgressiveTilesTest.Controlled()
@@ -173,6 +350,21 @@ class OriginalRegionPlanTest {
         fun read()=OriginalRegionGrid.read(j,8192,6144)
         assertNull(read())
         j.put("originalGrid",hint)
+        assertEquals(OriginalRegionGrid(210,300),read())
+        hint.put("flexiblePatch",true)
+        assertThrows(DetailUnavailable::class.java){read()}
+        hint.put("halo",348)
+        assertEquals(OriginalRegionGrid.Placement(348,DetailRect(8190,6000,2,144)),read()!!.placement)
+        hint.put("expandedPixelLimit",1_310_720)
+        assertEquals(1_310_720,read()!!.placement!!.expandedPixelLimit)
+        for(bad in listOf(0,-1,1_310_721,"1230000",1230000.0)) {
+            hint.put("expandedPixelLimit",bad)
+            assertThrows(DetailUnavailable::class.java){read()}
+        }
+        hint.remove("expandedPixelLimit")
+        hint.put("flexiblePatch","true")
+        assertThrows(DetailUnavailable::class.java){read()}
+        hint.put("flexiblePatch",false)
         assertEquals(OriginalRegionGrid(210,300),read())
         for(width in listOf<Any>(-1,0,"210",210.5,2048,Long.MAX_VALUE)) {
             hint.put("coreWidth",width)

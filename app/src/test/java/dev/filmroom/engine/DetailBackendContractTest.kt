@@ -26,7 +26,9 @@ class DetailBackendContractTest {
         original.getJSONObject("identity").put("algorithm",DetailBackendContract.ORIGINAL_ALGORITHM)
         DetailBackendContract.validate(original,true,originalGrid=true)
         reject(original)
-        for(p in listOf(packet(),packet(false))) {
+        val previous=packet()
+        previous.getJSONObject("identity").put("algorithm","owned-detail-v3-original-preview-f32-gutter1")
+        for(p in listOf(packet(),packet(false),previous)) {
             try {DetailBackendContract.validate(p,true,originalGrid=true);fail()}
             catch(e:DetailUnavailable){assertEquals("INVALID_RESULT",e.code)}
         }

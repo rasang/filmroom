@@ -1,8 +1,39 @@
 use super::{AuditBindGroupDescriptor, AuditBindGroupEntry, AuditBuffer, AuditCommandEncoder,
-    BlurJob, CensusDeviceExt, AuditDeviceExt, DispatchJob, WgpuBackend};
+    BlurJob, TileConstant, AuditDeviceExt, DispatchJob, WgpuBackend};
+
+/// One immutable RGB source, one output scratch plane, one mixture in
+/// dispatch order. Never shared across stages, tiles, or cancelled jobs.
+pub(super) struct ReductionRun {
+    alignment: Option<u32>,
+    previous: Option<u32>,
+}
+
+impl ReductionRun {
+    pub(super) fn new(backend: &WgpuBackend, original: bool) -> Self {
+        let alignment = (original && !cfg!(feature = "resource-audit"))
+            .then(|| backend.device.limits().min_storage_buffer_offset_alignment.max(4));
+        Self { alignment, previous: None }
+    }
+
+    // V writes the first reduced plane. Keep the input after it, aligned
+    // for a storage-buffer binding, if BOTH fit in the original allocation.
+    // Return the WGSL offset in f32 values and whether the input is ready.
+    fn layout(&mut self, size: [u32; 2], small: [u32; 2], factor: u32,
+        first: Option<bool>) -> (u32, bool) {
+        let previous = self.previous.take();
+        let (Some(alignment), Some(first)) = (self.alignment, first) else { return (0, false) };
+        let bytes = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h) * 12;
+        let plane = bytes(small);
+        let offset = plane.next_multiple_of(u64::from(alignment));
+        if offset + plane > bytes(size) { return (0, false); }
+        self.previous = Some(factor);
+        ((offset / 4) as u32, !first && previous == Some(factor))
+    }
+}
 
 pub(super) struct OpticalResampling {
-    reduce: DispatchJob,
+    reduce: Option<DispatchJob>,
+    input_offset: u32,
     expand: DispatchJob,
     expand_window: [u32; 4],
     stride: u32,
@@ -12,11 +43,15 @@ pub(super) struct OpticalResampling {
 }
 
 impl OpticalResampling {
-    pub(super) fn new(
-        backend: &WgpuBackend, size: [u32; 2], origin: [u32; 2], factor: u32,
+    pub(super) fn plan(
+        backend: &WgpuBackend, run: &mut ReductionRun, size: [u32; 2], origin: Option<[u32; 2]>, factor: u32,
         expand_window: [u32; 4], channel: u32, source: &AuditBuffer, mid: &AuditBuffer, out: &AuditBuffer,
         tent: bool, mix: Option<(&AuditBuffer, bool, f32)>,
-    ) -> Self {
+    ) -> Option<Self> {
+        let Some(origin) = origin.filter(|_| factor > 1) else {
+            run.previous = None;
+            return None;
+        };
         let [width, height] = size;
         let [phase_x, phase_y] = origin.map(|value| value % factor);
         // Extend the original edge, before reduction. Clamping a filtered
@@ -25,6 +60,8 @@ impl OpticalResampling {
         let small_width = (width + phase_x).div_ceil(factor) + guards;
         let small_height = (height + phase_y).div_ceil(factor) + guards;
         debug_assert!(small_width <= width && small_height <= height);
+        let (input_offset, reuse) = run.layout(size, [small_width, small_height], factor,
+            mix.map(|(_, first, _)| first));
         let pipeline = backend.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/optical_resample.wgsl"),
             &[
@@ -38,9 +75,9 @@ impl OpticalResampling {
                 width, height, small_width, small_height, phase_x, phase_y,
                 factor, channel, expand, expand * expand_window[0], expand * expand_window[1], tent as u32,
                 mix.map_or(0, |(_, first, _)| if first { 1 } else { 2 }),
-                mix.map_or(1.0, |(_, _, weight)| weight).to_bits(), 0, 0,
+                mix.map_or(1.0, |(_, _, weight)| weight).to_bits(), input_offset, 0,
             ];
-            let uniform = backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = backend.device.original_constant(run.alignment.is_some(), &wgpu::util::BufferInitDescriptor {
                 label: Some("optical_resampling_params"),
                 contents: bytemuck::cast_slice(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -56,17 +93,37 @@ impl OpticalResampling {
             });
             DispatchJob { _params_buf: uniform, pipeline: pipeline.clone(), bg }
         };
-        // Downsample and both FIR axes reuse the start of the two full-size
-        // scratch buffers. Reconstruct into mid and copy out before accumulation.
-        Self {
+        // A mixture expands from out into its separate accumulator. Only
+        // this route leaves the second part of out untouched for the next H.
+        Some(Self {
             expand_window,
             stride: width,
-            reduce: job(0, source, out),
+            input_offset,
+            reduce: (!reuse).then(|| job(0, source, out)),
             expand: job(1, out, mix.map_or(mid, |(dst,_,_)| dst)),
             accumulated: mix.is_some(),
             width: small_width,
             height: small_height,
+        })
+    }
+
+    /// The FIR shader retains its usual zero-based addressing. Offset only
+    /// H's read binding. V and expansion still start at the first pixel.
+    pub(super) fn horizontal_input<'a>(buffer: &'a AuditBuffer,
+        sampling: Option<&Self>) -> AuditBindGroupEntry<'a> {
+        #[cfg(not(feature = "resource-audit"))]
+        if let Some(r) = sampling.filter(|r| r.input_offset != 0) {
+            return AuditBindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer, offset: u64::from(r.input_offset) * 4,
+                    size: wgpu::BufferSize::new(u64::from(r.width) * u64::from(r.height) * 12),
+                }),
+            };
         }
+        #[cfg(feature = "resource-audit")]
+        debug_assert!(sampling.is_none_or(|r| r.input_offset == 0));
+        AuditBindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }
     }
 }
 
@@ -88,7 +145,7 @@ impl BlurJob {
             None => full_groups,
             Some(r) => {
                 let groups = (r.width.div_ceil(16), r.height.div_ceil(16));
-                encode(encoder, &r.reduce, groups);
+                if let Some(reduce) = &r.reduce { encode(encoder, reduce, groups); }
                 groups
             }
         }
@@ -106,5 +163,34 @@ impl BlurJob {
             let start = u64::from(y) * row_bytes;
             encoder.copy_buffer_to_buffer(mid, start, out, start, u64::from(height) * row_bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_reduction_reuses_only_adjacent_compatible_planes() {
+        let mut run = ReductionRun { alignment: Some(256), previous: None };
+        let size = [1024, 1024];
+        let small = [259, 258];
+        let (offset, reused) = run.layout(size, small, 4, Some(true));
+        assert!(!reused);
+        assert!(offset >= 259 * 258 * 3);
+        assert_eq!(offset * 4 % 256, 0);
+        assert!(offset + 259 * 258 * 3 <= 1024 * 1024 * 3);
+        assert_eq!(run.layout(size, small, 4, Some(false)), (offset, true));
+        assert_eq!(run.layout(size, small, 4, Some(true)), (offset, false));
+        assert!(!run.layout(size, [515, 515], 2, Some(false)).1);
+        assert!(!run.layout(size, small, 4, Some(false)).1);
+        assert_eq!(run.layout(size, small, 4, None), (0, false));
+        assert_eq!(run.layout(size, small, 4, Some(false)), (offset, false));
+        // Two planes fit without padding, but cannot be bound when aligned.
+        assert_eq!(run.layout([9, 14], [7, 9], 2, Some(false)), (0, false));
+        assert_eq!(run.layout([5, 5], [5, 5], 2, Some(false)), (0, false));
+        run.alignment = None;
+        assert_eq!(run.layout(size, small, 4, Some(true)), (0, false));
+        assert_eq!(run.layout(size, small, 4, Some(false)), (0, false));
     }
 }

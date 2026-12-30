@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::{collections::BTreeMap, fs::File,
     sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Instant};
 
-pub(super) const ORIGINAL_ALGORITHM: &str = "owned-detail-v3-original-preview-f32-gutter1";
+pub(super) const ORIGINAL_ALGORITHM: &str = "owned-detail-v4-original-export-optics-f32-gutter1";
 pub(super) const ALGORITHM: &str = "owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1";
 
 pub(super) enum BuildFailure { Fallback(&'static str), Fatal(DetailError) }
@@ -26,10 +26,13 @@ pub(super) fn check_completion(cancel: &CancellationToken) -> Result<(), DetailE
 struct CachedTile { values: Vec<f32>, touched: u64 }
 #[derive(Default)]
 struct Cache {
-    tiles: BTreeMap<(usize, usize), CachedTile>,
+    // Coordinates alone would alias shifted patches with different extents.
+    tiles: BTreeMap<Rect, CachedTile>,
     bytes: usize,
     clock: u64,
     input: Option<SourceWindow>,
+    // Part of the execution reservation, separate from the CPU stage LRU.
+    scratch: Option<spektrafilm_gpu::wgpu_backend::OriginalScratch>,
 }
 
 // This window belongs to one leased, immutable source and one serial worker. The
@@ -52,6 +55,7 @@ pub(super) struct GpuDetail {
     width: usize, height: usize,
     core_width: usize, core_height: usize, halo: usize,
     expanded_width: usize, expanded_height: usize,
+    expanded_pixel_limit: usize,
     cache_limit: usize,
     cache: Mutex<Cache>,
     failed: AtomicBool,
@@ -79,17 +83,18 @@ fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
     if source.metadata()?.len() != full_width as u64 * full_height as u64 * 12 {
         return Err(DetailError::InvalidGeometry("GPU source length changed".into()));
     }
-    // Identical strides allow memmove even on diagonal pans. A changed shape
-    // (including clipped outer edges) drops the old plane before allocating.
-    let (mut values, previous) = match prior.filter(|s| s.rect.w==rect.w && s.rect.h==rect.h) {
+    // A wider surrounding cell and a smaller center may have different
+    // strides. Keep one working Vec. Delay truncation until all shared
+    // pixels have moved, because their old rows may lie beyond the new end.
+    let (mut values, previous) = match prior {
         Some(window) => (window.values, Some(window.rect)),
-        None => {
-            let mut v=Vec::new();
-            v.try_reserve_exact(len).map_err(|_|DetailError::Processing("GPU source allocation failed".into()))?;
-            v.resize(len,0.);
-            (v,None)
-        }
+        None => (Vec::new(), None),
     };
+    if len>values.len() {
+        values.try_reserve_exact(len-values.len())
+            .map_err(|_|DetailError::Processing("GPU source allocation failed".into()))?;
+        values.resize(len,0.);
+    }
     #[cfg(not(unix))]
     let mut file = source;
     let read = |position:u64, dst:&mut [f32]| -> Result<(),DetailError> {
@@ -119,25 +124,43 @@ fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
         }
         return Ok(values);
     }
-    let overlap=previous.filter(|old| old.x.abs_diff(rect.x)<rect.w && old.y.abs_diff(rect.y)<rect.h);
-    let reverse=overlap.is_some_and(|old|rect.y<old.y);
-    for i in 0..rect.h {
-        let row=if reverse {rect.h-1-i} else {i};
-        let y=rect.y+row;
-        let offset=row*rect.w*3;
-        let (start,end)=if let Some(old)=overlap.filter(|r| y>=r.y && y<r.y+r.h) {
-            let width=rect.w-rect.x.abs_diff(old.x);
-            let left=rect.x.max(old.x);
-            let src=((y-old.y)*rect.w+left-old.x)*3;
-            let dest=left-rect.x;
-            values.copy_within(src..src+width*3,offset+dest*3);
-            // Only one contiguous gap per equal-width row.
-            if dest==0 {(width,rect.w)} else {(0,dest)}
-        } else {(0,rect.w)};
-        if start<end {
-            let pos=((y*full_width+rect.x+start)*12) as u64;
-            read(pos,&mut values[offset+start*3..offset+end*3])?;
-        } else {check_completion(cancel)?;}
+    let (mut left,mut right,mut top,mut bottom)=(rect.x,rect.x,rect.y,rect.y);
+    if let Some(old)=previous {
+        left=rect.x.max(old.x);
+        right=(rect.x+rect.w).min(old.x+old.w);
+        top=rect.y.max(old.y);
+        bottom=(rect.y+rect.h).min(old.y+old.h);
+        if left<right && top<bottom {
+            // Both row sequences are disjoint and increase with y. A leftward
+            // move cannot damage a later source row. Rightward moves in reverse
+            // likewise cannot damage an earlier one, even where strides cross.
+            for backwards in [false,true] {
+                for i in 0..bottom-top {
+                    let y=if backwards {bottom-1-i} else {top+i};
+                    let src=((y-old.y)*old.w+left-old.x)*3;
+                    let dst=((y-rect.y)*rect.w+left-rect.x)*3;
+                    if (dst>src)!=backwards {continue;}
+                    check_completion(cancel)?;
+                    if src!=dst {values.copy_within(src..src+(right-left)*3,dst);}
+                }
+            }
+        }
+    }
+    values.truncate(len);
+    for (i,row) in values.chunks_exact_mut(rect.w*3).enumerate() {
+        let y=rect.y+i;
+        let pos=((y*full_width+rect.x)*12) as u64;
+        if left>=right || y<top || y>=bottom {
+            read(pos,row)?;
+        } else {
+            // Horizontal moves normally leave just one gap. A larger cell
+            // straddling both sides of the previous one can have two.
+            if rect.x<left {read(pos,&mut row[..(left-rect.x)*3])?;}
+            if right<rect.x+rect.w {
+                let x=right-rect.x;
+                read(pos+(x*12) as u64,&mut row[x*3..])?;
+            }
+        }
     }
     Ok(values)
 }
@@ -343,7 +366,7 @@ impl GpuDetail {
             source, original_grid:config.original_grid, proof_key:key, backend, fields,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
-            expanded_width,expanded_height,
+            expanded_width,expanded_height,expanded_pixel_limit:expanded_width*expanded_height,
             cache_limit:plan.stage_cache_bytes,cache:Mutex::new(Cache::default()),
             performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),..Default::default()},
             failed:AtomicBool::new(false),completed_submits:AtomicU64::new(backend.thread_submits().saturating_sub(before)),
@@ -354,19 +377,36 @@ impl GpuDetail {
         };
         // Confirm a complete real scientific chain before publishing this
         // backend/algorithm identity. Availability or a prepass submit is not proof.
-        let core=ctx.payload(ctx.core(key.0,key.1));
+        let proof=ctx.core(key.0,key.1);
+        let core=ctx.payload(proof);
         let proof_started=Instant::now();
+        let pixels=expanded_width*expanded_height;
+        let scope=config.original_grid.then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
-        let values=match ctx.render_one(pipe,core,None,cancel,&mut DetailPerformance::default(),&mut window) {
+        let (values,can_expand)=match ctx.render_one(pipe,core,None,cancel,&mut DetailPerformance::default(),&mut window) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
             Err(_)=>return Err(BuildFailure::Fallback("gpu_detail_chain_execution_failed")),
         };
+        // Only a successful small original proof can enable larger surrounding
+        // patches. Keep the prepass, proof and first displayed patch small.
+        // The export optical model uses a 4x grid above this first-bounce
+        // threshold. Other stocks, physical PSFs and long chains stay capped.
+        let h=&pipe.params.film_render.halation;
+        let sigma=h.halation_first_sigma_um.iter().sum::<f64>()/3.*h.halation_spatial_scale/pitch as f64;
+        if can_expand && config.original_grid && !h.back_reflection && h.active
+            && h.halation_amount>0. && (1..=3).contains(&h.halation_n_bounces)
+            && sigma>=12. && (240..=400).contains(&halo)
+            && let Some((limit,bytes))=crate::gpu_export::original_patch_budget(budget,binding,main_bytes) {
+            ctx.expanded_pixel_limit=limit;
+            ctx.metrics.spatial_peak_buffer_bytes=ctx.metrics.spatial_peak_buffer_bytes.max(bytes);
+        }
         if ctx.completed_submits()==0 {return Err(BuildFailure::Fallback("gpu_no_confirmed_scientific_submits"));}
         {let mut cache=ctx.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
          cache.input=window;
-         ctx.insert(&mut cache,key,values);}
+         cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
+         ctx.insert(&mut cache,proof,values);}
         ctx.performance.proof_tile_ms=Some(proof_started.elapsed().as_secs_f64()*1000.);
         ctx.performance.gpu_submit_delta=Some(backend.thread_submits().saturating_sub(before));
         ctx.metrics.elapsed_ms=started.elapsed().as_secs_f64()*1000.;
@@ -383,9 +423,10 @@ impl GpuDetail {
         self.original_grid.then(||super::OriginalGrid {
             core_width:self.core_width,core_height:self.core_height,halo:self.halo,
             proof_rect:self.core(self.proof_key.0,self.proof_key.1),
+            flexible_patch:true,expanded_pixel_limit:self.expanded_pixel_limit,
         })
     }
-    fn insert(&self,cache:&mut Cache,key:(usize,usize),values:Vec<f32>) {
+    fn insert(&self,cache:&mut Cache,key:Rect,values:Vec<f32>) {
         let bytes=values.capacity()*4;
         if bytes>self.cache_limit {return;}
         if bytes+cache.input_bytes()>self.cache_limit {cache.input=None;}
@@ -401,11 +442,14 @@ impl GpuDetail {
     }
     fn render_one(&self,pipe:&Pipeline,core:Rect,camera:Option<PreviewCameraField<'_>>,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
-                  window:&mut Option<SourceWindow>)->Result<Vec<f32>,DetailError> {
+                  window:&mut Option<SourceWindow>)->Result<(Vec<f32>,bool),DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
         let outer=core.expand(self.halo,self.width,self.height);
-        if outer.w>self.expanded_width || outer.h>self.expanded_height {return Err(DetailError::GpuExecutionFailed);}
+        let within_axes=outer.w<=self.expanded_width && outer.h<=self.expanded_height;
+        if !within_axes && !(self.original_grid && self.patch_fits(outer)) {
+            return Err(DetailError::GpuExecutionFailed);
+        }
         let source_started=Instant::now();
         let input=read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?;
         *performance.source_read_ms.get_or_insert(0.)+=source_started.elapsed().as_secs_f64()*1000.;
@@ -413,17 +457,23 @@ impl GpuDetail {
         let before=self.backend.thread_submits();
         let mut values=Vec::with_capacity(core.w*core.h*3);
         let mut resident=None;
+        let mut can_expand=false;
         let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.original_grid {
                 // Same preview schedule and finite checks as a whole frame. Both
                 // slices are compact: outer source and core+gutter destination.
                 values.resize(core.w*core.h*3,0.);
                 let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
-                let mut tile=PreviewOutput::for_region(&input,[self.width as u32,self.height as u32],
-                    rect(outer),rect(core),&mut values)?;
+                let full=[self.width as u32,self.height as u32];
+                let mut tile=if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
+                    PreviewOutput::for_original_patch(&input,full,rect(outer),rect(core),&mut values)?
+                } else {
+                    PreviewOutput::for_region(&input,full,rect(outer),rect(core),&mut values)?
+                };
                 if let Some(field)=camera {tile.set_camera_field(field);}
                 pipe.process_gpu_preview_into(&mut tile,self.backend,Some(&self.fields),
                     ||check_completion(cancel).is_ok())?;
+                can_expand=tile.supports_original_patch();
             } else {
                 let tile=TileContext{full_width:self.width as u32,full_height:self.height as u32,
                     x:outer.x as u32,y:outer.y as u32};
@@ -483,7 +533,17 @@ impl GpuDetail {
         if self.original_grid && self.halo>0 && input.capacity()*4<=self.cache_limit/2 {
             *window=Some(SourceWindow{rect:outer,values:input});
         }
-        Ok(values)
+        Ok((values,can_expand))
+    }
+    fn patch_fits(&self,outer:Rect)->bool {
+        outer.w*outer.h<=self.expanded_pixel_limit
+    }
+    /// The native execution, binding and preemption limits all apply to the
+    /// expanded area. Never use edge clipping to admit a larger logical patch.
+    fn single_patch(&self,r:Rect)->bool {
+        self.original_grid && r.w<=512 && r.h<=512
+            && self.patch_fits(Rect{x:0,y:0,w:(r.w+2*(self.halo+1)).min(self.width),
+                h:(r.h+2*(self.halo+1)).min(self.height)})
     }
     pub(super) fn render_into(&self,pipe:&Pipeline,request:Rect,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<DetailPerformance,DetailError> {
         check_completion(cancel)?;
@@ -508,8 +568,16 @@ impl GpuDetail {
         if self.original_grid && total>MAX_ORIGINAL_CELLS {
             return Err(DetailError::Unsupported("Original detail cell limit".into()));
         }
+        // A shifted Android patch can straddle several canonical cells. Keep
+        // the old route if they are already resident, or if this request needs
+        // subdivision. The 128-cell check above always precedes this fast path.
+        let canonical=|i:usize| self.core(first.0+i%columns,first.1+i/columns);
+        let compact=total>1 && self.single_patch(demand)
+            && !(0..total).all(|i|cache.tiles.contains_key(&canonical(i)));
+        let total=if compact {1} else {total};
         let group=if self.original_grid {total} else {1};
         let mut missing=Vec::with_capacity(group);
+        let pixels=self.expanded_pixel_limit;
         let mut scope=None;
         let mut camera=None;
         for start in (0..total).step_by(group) {
@@ -518,42 +586,45 @@ impl GpuDetail {
             // early misses could evict the proof or an overlapping pan before use.
             for i in start..(start+group).min(total) {
                 check_completion(cancel)?;
-                let key=(first.0+i%columns,first.1+i/columns);
+                let cell=if compact {demand} else {canonical(i)};
+                // In particular a clipped, one-cell output can reuse the
+                // entire proof, or a shifted patch from an earlier viewport.
+                let key=if self.original_grid && total==1 && !cache.tiles.contains_key(&cell) {
+                    cache.tiles.keys().copied().find(|r|r.x<=demand.x && r.y<=demand.y
+                        && r.x+r.w>=demand.x+demand.w && r.y+r.h>=demand.y+demand.h).unwrap_or(cell)
+                } else {cell};
                 cache.clock=cache.clock.wrapping_add(1);
                 let touched=cache.clock;
                 if let Some(tile)=cache.tiles.get_mut(&key) {
                     *performance.tile_cache_hits.as_mut().unwrap()+=1;
                     let started=Instant::now();
                     tile.touched=touched;
-                    let cell=self.core(key.0,key.1);
-                    copy_core(&tile.values,self.payload(cell),cell,demand,sample,output,cancel)?;
+                    copy_core(&tile.values,self.payload(key),key,demand,sample,output,cancel)?;
                     *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
                 } else {missing.push(key);}
             }
             if missing.is_empty() {continue;}
             if self.original_grid {
                 if scope.is_none() {
-                    // One synchronous worker, no capture/replay. The scope drops
-                    // its scratch on every exit, including cancellation and panic.
-                    scope=Some(self.backend.preview_tile_scope(total,0,None));
+                    // Exactly one group of original cells. A hit issues no GPU work.
+                    // All exits before the last successful check drop the live pool.
+                    scope=Some(self.backend.original_tile_scope(missing.len(),pixels,cache.scratch.take()));
                     if let Some(field)=self.fields.camera.as_ref().filter(|f|f.disk.is_none()) {
                         camera=Some(PreviewCameraField::new(&field.field).ok_or(DetailError::GpuExecutionFailed)?);
                     }
                 }
-                missing.sort_unstable_by_key(|&(x,y)| {
-                    let cell=self.core(x,y);
+                missing.sort_unstable_by_key(|&cell| {
                     let dx=(2*cell.x+cell.w).abs_diff(2*demand.x+demand.w) as u64;
                     let dy=(2*cell.y+cell.h).abs_diff(2*demand.y+demand.h) as u64;
-                    (dx*dx+dy*dy,y,x)
+                    (dx*dx+dy*dy,cell.y,cell.x)
                 });
             }
-            for &key in &missing {
+            for &cell in &missing {
                 check_completion(cancel)?;
-                let cell=self.core(key.0,key.1);
                 let payload=self.payload(cell);
                 *performance.tile_cache_misses.as_mut().unwrap()+=1;
                 let mut window=cache.input.take();
-                let values=self.render_one(pipe,payload,camera,cancel,&mut performance,&mut window)?;
+                let (values,_)=self.render_one(pipe,payload,camera,cancel,&mut performance,&mut window)?;
                 let started=Instant::now();
                 copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                 *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
@@ -561,17 +632,19 @@ impl GpuDetail {
                 // Commit the pair only after the output copy and its last
                 // cancellation check. Multi-cell callers keep the entire output LRU.
                 if total==1 {cache.input=window;}
-                self.insert(&mut cache,key,values);
+                self.insert(&mut cache,cell,values);
             }
         }
-        drop(scope);
         check_completion(cancel)?;
+        if let Some(s)=scope {
+            cache.scratch=self.backend.finish_original_tiles(s,pixels);
+        }
         performance.gpu_submit_delta=Some(self.backend.thread_submits().saturating_sub(before));
         Ok(performance)
     }
     pub(super) fn clear_cache(&self)->Result<(),DetailError> {
         let mut c=self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
-        c.tiles.clear();c.input=None;c.bytes=0;Ok(())
+        c.tiles.clear();c.input=None;c.scratch=None;c.bytes=0;Ok(())
     }
     pub(super) fn cache_bytes(&self)->Result<usize,DetailError> {
         let cache=self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
@@ -698,6 +771,16 @@ mod tests {
                 assert_eq!(actual,fresh(r),"overlap at {x},{y}");
             }
         }
+        // Repeated grow/shrink, nested windows with two missing strips,
+        // and opposite movement directions above/below a stride crossing.
+        let mut previous=window();
+        for (x,y,w,h) in [(18,7,28,20),(20,9,15,14),(10,8,35,14),(30,4,10,34),
+            (2,1,56,21),(0,0,65,47),(3,0,56,47),(0,0,65,47),(63,45,2,2)] {
+            let rect=Rect{x,y,w,h};
+            let values=read_window(&file,65,47,rect,previous.take(),&CancellationToken::new()).unwrap();
+            assert_eq!(values,fresh(rect),"changing stride {rect:?}");
+            previous=Some(SourceWindow{rect,values});
+        }
         let edge=Rect{x:12,y:9,w:13,h:12};
         assert_eq!(read_window(&file,65,47,edge,window(),&CancellationToken::new()).unwrap(),fresh(edge));
         let interrupted=CancellationToken::new();
@@ -816,6 +899,7 @@ mod tests {
         assert_eq!(json["proofRect"]["x"],proof.x);
         assert_eq!(json["proofRect"]["y"],proof.y);
         assert_eq!(json["halo"],grid.halo);
+        assert_eq!(json["flexiblePatch"],true);
         assert!(proof.x<=4096 && 4096<proof.x+proof.w && proof.y<=3072 && 3072<proof.y+proof.h);
         let gpu=ctx.gpu.as_ref().unwrap();
         assert!(gpu.fields.camera.is_some());
@@ -826,6 +910,10 @@ mod tests {
             assert!(pixels.iter().all(|v|v.is_finite()));
             (pixels,stats)
         };
+        let scratch_bytes=|| gpu.cache.lock().unwrap().scratch.as_ref().map_or(0, |s|s.bytes());
+        let reserved=5*12*gpu.expanded_pixel_limit as u64+192*1024;
+        let staged=scratch_bytes();
+        if !cfg!(feature="resource-audit") {assert!((1..=reserved).contains(&staged));}
         let before=gpu.backend.thread_submits();
         let (warm,stats)=read(proof);
         assert_eq!((stats.tile_cache_hits,stats.tile_cache_misses,stats.gpu_submit_delta),(Some(1),Some(0),Some(0)));
@@ -847,8 +935,11 @@ mod tests {
                     "packed/preview mismatch at row {y}, channel {x}");
             }
         }
+        assert_eq!(scratch_bytes(),staged);
         ctx.clear_cache().unwrap();
+        assert_eq!(scratch_bytes(),0);
         let (cold,stats)=read(proof);
+        if !cfg!(feature="resource-audit") {assert!((1..=reserved).contains(&scratch_bytes()));}
         assert_eq!(cold,warm);
         assert_eq!(stats.tile_cache_misses,Some(1));
         let new_submits=stats.gpu_submit_delta.unwrap();
@@ -869,12 +960,85 @@ mod tests {
                     "grid-phase mismatch at row {y}, channel {x}");
             }
         }
+        // A moved, slightly wider cell crosses both canonical boundaries.
+        // Its full gutter and overlapping scientific pixels must retain the
+        // original phase, and a clipped repeat must use the same cached patch.
+        let moved=Rect{x:proof.x+25,y:proof.y+19,w:proof.w+1,h:proof.h-2};
+        assert!(gpu.single_patch(moved));
+        assert!(!gpu.single_patch(Rect{w:512,h:512,..moved}));
+        let interrupted=CancellationToken::new();
+        interrupted.cancel_after_checks(15);
+        let prior=gpu.backend.thread_submits();
+        assert!(matches!(ctx.render_region(moved,&interrupted),Err(DetailError::Cancelled)));
+        assert_eq!(gpu.backend.thread_submits(),prior);
+        assert_eq!(scratch_bytes(),0);
+        let (pixels,stats)=read(moved);
+        assert_eq!((stats.tile_cache_hits,stats.tile_cache_misses),(Some(0),Some(1)));
+        let sample=gpu.payload(moved);
+        for y in 19..payload.h {
+            let src=(y*payload.w+25)*3;
+            let dst=(y-19)*sample.w*3;
+            let n=(payload.w-25)*3;
+            assert_eq!(warm[src..src+n],pixels[dst..dst+n]);
+        }
+        let clipped=Rect{x:moved.x+1,w:moved.w-1,..moved};
+        let (smaller,stats)=read(clipped);
+        assert_eq!((stats.tile_cache_hits,stats.gpu_submit_delta),(Some(1),Some(0)));
+        for (src,dst) in pixels.chunks_exact(sample.w*3).zip(smaller.chunks_exact((sample.w-1)*3)) {
+            assert_eq!(&src[3..],dst);
+        }
+        // A smaller cache miss on another worker may reuse only completed
+        // storage. Compare its overlapping rows, including the new gutters.
+        let next=Rect{x:moved.x+11,y:moved.y+9,w:moved.w-3,h:moved.h-4};
+        let (later,stats)=std::thread::scope(|s|s.spawn(||read(next)).join().unwrap());
+        assert_eq!((stats.tile_cache_hits,stats.tile_cache_misses),(Some(0),Some(1)));
+        if !cfg!(feature="resource-audit") {assert!((1..=reserved).contains(&scratch_bytes()));}
+        for (src,dst) in pixels.chunks_exact(sample.w*3).skip(9).zip(later.chunks_exact((next.w+2)*3)) {
+            assert_eq!(&src[33..],&dst[..src.len()-33]);
+        }
+        if !cfg!(feature="resource-audit") {
+            assert!(grid.expanded_pixel_limit>1024*1024, "small proof must authorize the accelerated path");
+            assert_eq!(json["expandedPixelLimit"],grid.expanded_pixel_limit);
+            let border=2*(grid.halo+1);
+            let side=grid.expanded_pixel_limit.isqrt()-border;
+            let large=Rect{w:side,h:side,..proof};
+            assert!(gpu.single_patch(large));
+            assert!(!gpu.single_patch(Rect{w:side+1,h:side+1,..large}));
+            let (expanded,stats)=read(large);
+            assert_eq!(stats.tile_cache_misses,Some(1));
+            for (a,b) in warm.chunks_exact(payload.w*3).zip(expanded.chunks_exact((side+2)*3)) {
+                assert_eq!(a,&b[..a.len()]);
+            }
+            assert!((1..=reserved).contains(&scratch_bytes()));
+            // A larger completed slot must be safe for a subsequent smaller patch.
+            let (small,stats)=read(Rect{x:proof.x-13,y:proof.y-9,..proof});
+            assert_eq!(stats.tile_cache_misses,Some(1));
+            for (a,b) in warm.chunks_exact(payload.w*3).zip(small.chunks_exact(payload.w*3).skip(9)) {
+                assert_eq!(&a[..a.len()-39],&b[39..]);
+            }
+        }
         let mut tiny=Cache::default();
-        for i in 0..=MAX_CACHE_ENTRIES {gpu.insert(&mut tiny,(i,0),vec![0.;3]);}
+        let pixel=|x|Rect{x,y:0,w:1,h:1};
+        for i in 0..=MAX_CACHE_ENTRIES {gpu.insert(&mut tiny,pixel(i),vec![0.;3]);}
         assert_eq!(tiny.tiles.len(),MAX_CACHE_ENTRIES);
-        assert!(!tiny.tiles.contains_key(&(0,0)));
-        assert!(tiny.tiles.contains_key(&(MAX_CACHE_ENTRIES,0)));
+        assert!(!tiny.tiles.contains_key(&pixel(0)));
+        assert!(tiny.tiles.contains_key(&pixel(MAX_CACHE_ENTRIES)));
         assert!(new_submits>0 && new_submits<=old_submits);
+    }
+
+    #[test]
+    fn original_patch_stays_inside_gpu_binding_and_prepaid_memory() {
+        use crate::gpu_export::original_patch_budget;
+        for fields in [0,14<<20,32<<20,80<<20] {
+            let (pixels,estimate)=original_patch_budget(512,128<<20,fields).unwrap();
+            assert!((1024*1024+1..=1_310_720).contains(&pixels));
+            assert_eq!(estimate,(96<<20)+fields+pixels as u64*(crate::adreno::BAND_BYTES_PER_PIXEL+60));
+            assert!(estimate<=512<<20);
+        }
+        for (mib,binding,fields) in [(513,128<<20,0),(384,128<<20,0),(512,12<<20,0),
+            (512,128<<20,85<<20),(512,u64::MAX,u64::MAX)] {
+            assert_eq!(original_patch_budget(mib,binding,fields),None);
+        }
     }
 
     #[test]
@@ -1009,14 +1173,15 @@ mod tests {
         let r=root();let (w,h)=(383,271);let(path,input)=source(&r.0,w,h);let token=CancellationToken::new();
         let c=config(w,h);let baseline=DetailContext::build(c.clone(),&data_dir(),&path,&r.0,&token).unwrap();
         assert_eq!(baseline.backend_info().actual_backend,"wgpu");
-        assert!(baseline.gpu.as_ref().unwrap().cache.lock().unwrap().tiles.contains_key(&(0,0)));
+        let base=baseline.gpu.as_ref().unwrap();
+        assert!(base.cache.lock().unwrap().tiles.contains_key(&base.core(0,0)));
         let region=Rect{x:260,y:260,w:10,h:10};let sample=region.expand(1,w as usize,h as usize);
         let mut hinted_config=c.clone();hinted_config.initial_region=Some(region);
         let hinted=DetailContext::build(hinted_config.clone(),&data_dir(),&path,&r.0,&token).unwrap();
         assert_eq!(hinted.backend_info().actual_backend,"wgpu");
         assert_eq!(baseline.identity(),hinted.identity());
         let gpu=hinted.gpu.as_ref().unwrap();
-        assert!(gpu.cache.lock().unwrap().tiles.contains_key(&(1,1)));
+        assert!(gpu.cache.lock().unwrap().tiles.contains_key(&gpu.core(1,1)));
         let before=gpu.backend.thread_submits();let mut got=vec![0.;sample.w*sample.h*3];
         let warm=hinted.render_region_into_measured(region,&mut got,&token).unwrap().unwrap();
         assert_eq!(gpu.backend.thread_submits(),before);

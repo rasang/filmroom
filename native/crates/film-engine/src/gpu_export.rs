@@ -89,6 +89,18 @@ pub(crate) fn original_tile_plan(width:u32,height:u32,halo:u32,budget_mib:u32,bi
         .min(u64::from(width)*u64::from(height));
     plan_rectangles(width,height,halo,budget_mib,binding,fields+60*limit,limit)
 }
+/// Secondary original patches only. Neither the full-frame zoom plan nor
+/// the proof/prepass may borrow these extra pixels. The resident field has
+/// already been measured, and the 60 B/px preview reserve remains in force.
+pub(crate) fn original_patch_budget(budget_mib:u32,binding:u64,fields:u64)->Option<(usize,u64)> {
+    if !(128..=512).contains(&budget_mib) {return None;}
+    let fixed=FIXED_BYTES.checked_add(fields)?;
+    let available=(u64::from(budget_mib)<<20).checked_sub(fixed)?;
+    let per_pixel=BAND_BYTES_PER_PIXEL+60;
+    let pixels=(available/per_pixel).min(binding.saturating_mul(9)/10/12)
+        .min(spektrafilm_gpu::ORIGINAL_PATCH_PIXELS);
+    (pixels>ZOOM_DISPATCH_PIXELS).then_some((pixels as usize,fixed+pixels*per_pixel))
+}
 fn plan_rectangles(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64,fields:u64,dispatch_limit:u64)->Result<TilePlan> {
     if width==0||height==0||width>40000||height>40000{return Err(err("INVALID_BUDGET"));}
     let fixed=FIXED_BYTES.checked_add(fields).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;

@@ -103,7 +103,7 @@ impl CensusQueueExt for wgpu::Queue {
 }
 // RESOURCE_AUDIT_FORWARDERS_END
 
-// One tile pass only. Scratch images and bindings never outlive the pass.
+// Per-pass scratch. An original-grid lease can retain completed slots between calls.
 #[cfg(not(feature = "resource-audit"))]
 #[path = "export_tiles.rs"]
 mod export_tiles;
@@ -112,10 +112,11 @@ use export_tiles::Slot as TileSlot;
 
 #[path = "preview_tiles.rs"]
 mod preview_tiles;
-pub use preview_tiles::{PreviewNegative, PreviewTileScope};
+pub use preview_tiles::{OriginalScratch, PreviewNegative, PreviewTileScope};
 
 trait TileConstant {
     fn tile_constant(&self, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer;
+    fn original_constant(&self, original: bool, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer;
 }
 impl TileConstant for wgpu::Device {
     fn tile_constant(&self, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer {
@@ -124,6 +125,10 @@ impl TileConstant for wgpu::Device {
             return b;
         }
         self.census_create_buffer_init(desc)
+    }
+
+    fn original_constant(&self, original: bool, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer {
+        if original { self.tile_constant(desc) } else { self.census_create_buffer_init(desc) }
     }
 }
 
@@ -287,6 +292,41 @@ fn original_scatter_group(h: &crate::HalationGpuParams) -> u32 {
             + taps(h.halation_first_sigma_px) <= 3 * 49 { 3 } else { 2 }
 }
 
+/// A reduced original-region stack may end at the existing density fence.
+/// Bound the actual FIR and resampling traffic below the previous short
+/// optical stack (117 taps per axis at 1 MP). Leave 42 Mi samples of
+/// headroom for the pointwise finish and costs beyond RGB loads/stores.
+fn bounded_original_optics(
+    full_groups: (u32, u32), jobs: impl Iterator<Item = (u64, Option<[u32; 2]>)>,
+) -> bool {
+    const LIMIT: u64 = 192 * 1024 * 1024;
+    let pixels = |(x, y): (u32, u32)| u64::from(x) * u64::from(y) * 16 * 16;
+    let full = pixels(full_groups);
+    // Scatter mix, final add, renormalization. Include the rounded-up
+    // workgroups even at image edges and on very narrow tiles.
+    let mut cost = full * 10;
+    let mut reduced = false;
+    for (taps, grid) in jobs {
+        let work = match grid {
+            Some([w, h]) => {
+                reduced = true;
+                let small = pixels((w.div_ceil(16), h.div_ceil(16)));
+                // Always charge a complete 8x8 tent plus store, even if
+                // reused. Four bilinear reads, accumulation or copy-out.
+                cost += small * 65 + full * 8;
+                small
+            }
+            None => {
+                cost += full * 3; // Separate bounce accumulation.
+                full
+            }
+        };
+        cost += work * 2 * (taps + 1); // H and V, including each store.
+        if cost > LIMIT { return false; }
+    }
+    reduced
+}
+
 // Shared with the original-image support calculation. These are the actual
 // unnormalized exponential DIR weights and Gaussian width multipliers.
 const TAIL_FIT: [(f32, f32); 3] =
@@ -312,14 +352,9 @@ struct OriginalBounceGrid {
 }
 
 impl OriginalBounceGrid {
-    fn plan(p: &crate::FilmChainParams<'_>, finish: FinishRegion) -> Option<Self> {
-        let hp = p.halation.as_ref()?;
-        let size = [p.image.width(), p.image.height()];
-        if hp.export_optics || hp.back_reflection.is_some() || hp.scatter_amount <= 0.
-            || hp.halation_amount <= 0. || !hp.scatter_amount.is_finite()
-            || !hp.halation_amount.is_finite() || !hp.halation_first_sigma_px.is_finite()
-            || !(1..=4).contains(&hp.halation_n_bounces)
-            || size.iter().any(|&axis| axis > u16::MAX as u32) { return None; }
+    /// Full-resolution reflection output used by DIR and the retained finish.
+    /// Both full-resolution FIRs and export-grid expansion use this bound.
+    fn window(p: &crate::FilmChainParams<'_>, finish: FinishRegion) -> Option<[u32; 4]> {
         // DIR uses direct FIR or box reduction, a bounded FIR and bilinear
         // expansion. For 2×/4× boxes the outer bilinear neighbour's far
         // sample is at most d + d/2 - 1 pixels away for any phase. Count
@@ -340,11 +375,22 @@ impl OriginalBounceGrid {
         } else { 0 };
         let [x, y, w, h] = finish.window;
         let (left, top) = (x.saturating_sub(pad), y.saturating_sub(pad));
-        let width = (x + w + pad).min(size[0]) - left;
-        let height = (y + h + pad).min(size[1]) - top;
+        let width = (x + w + pad).min(p.image.width()) - left;
+        let height = (y + h + pad).min(p.image.height()) - top;
+        Some([left, top, width, height])
+    }
+
+    fn plan(p: &crate::FilmChainParams<'_>, finish: FinishRegion) -> Option<Self> {
+        let hp = p.halation.as_ref()?;
+        let size = [p.image.width(), p.image.height()];
+        if hp.export_optics || hp.back_reflection.is_some() || hp.scatter_amount <= 0.
+            || hp.halation_amount <= 0. || !hp.scatter_amount.is_finite()
+            || !hp.halation_amount.is_finite() || !hp.halation_first_sigma_px.is_finite()
+            || !(1..=4).contains(&hp.halation_n_bounces)
+            || size.iter().any(|&axis| axis > u16::MAX as u32) { return None; }
         // Each horizontal pass only supplies the rows its own vertical
         // pass reads, including the last rounded-up workgroup.
-        let window = [left, top, width, height];
+        let window = Self::window(p, finish)?;
         let (origin_xy, _, vertical) = dir_blur_grid(window, size, [0, 0], 1, 0);
         let mut horizontal = [(0, 0); 4];
         for (k, groups) in horizontal.iter_mut().take(hp.halation_n_bounces as usize).enumerate() {
@@ -362,7 +408,10 @@ impl OriginalBounceGrid {
 #[derive(Clone, Copy, Debug)]
 enum ExportReadback { Log([u32;4]), Boxes(u32) }
 
-enum ChainReadback { Owned(crate::ExportRgb), PreviewWritten }
+enum ChainReadback {
+    Owned(crate::ExportRgb),
+    PreviewWritten { supports_original_patch: bool },
+}
 #[derive(Clone, Copy, Debug)]
 struct FinishRegion {
     window: [u32; 4],
@@ -381,7 +430,7 @@ impl FinishRegion {
     }
 
     // A local preview keeps the RGB-to-DIR prefix, full original-image
-    // coordinates, preview optics and GPU gamut. Reuse only the exact window
+    // coordinates, selected optics and GPU gamut. Reuse only the exact window
     // after DIR. A whole-frame preview never enters this schedule.
     fn original(p: &crate::FilmChainParams<'_>, out: &crate::PreviewOutput<'_>,
         tile: &preview_tiles::Tile) -> Option<Self> {
@@ -1664,7 +1713,7 @@ impl WgpuBackend {
         match self.run_chain_io::<RETAIN_EMPTY_GLARE_FENCE>(
             p, compact, partial, capture, checkpoint, upload, preview, None, quick)? {
             ChainReadback::Owned(rgb) => Some(rgb),
-            ChainReadback::PreviewWritten => None,
+            ChainReadback::PreviewWritten { .. } => None,
         }
     }
 
@@ -1688,6 +1737,19 @@ impl WgpuBackend {
         };
         let compact = compact.or_else(|| FinishRegion::original(p,
             preview_out.as_deref()?, preview.as_deref()?));
+        let original_region = preview_out.as_deref().and_then(|out| out.region_core()).is_some();
+        let original_batches = original_region && compact.is_some()
+            && p.camera_lens_blur_px.is_none()
+            && p.halation.as_ref().is_none_or(|h| h.back_reflection.is_none());
+        // The proof and each larger fill use the same gate. With two
+        // 98-pixel grain margins, even a full 514² payload retains at
+        // most 710² pixels, safely below the compact threshold at 1 MP.
+        let supports_original_patch = original_batches && p.diffusion.is_none()
+            && p.halation.as_ref().is_none_or(|h| h.export_optics)
+            && p.grain.as_ref().is_none_or(|g| (0.0..=32.0).contains(&g.grain_blur))
+            && compact.is_some_and(|r| r.core[2] <= 514 && r.core[3] <= 514);
+        let large_original = original_region && p.image.pixel_count() > 1024 * 1024;
+        if large_original && !supports_original_patch { return None; }
         let preview_readback = preview.is_some();
         let pool = preview.as_ref().is_some_and(|t| t.pool);
         let replay = preview.as_ref().is_some_and(|t| t.replay.is_some());
@@ -2412,22 +2474,23 @@ impl WgpuBackend {
             && stop == crate::ChainStop::FilmLog;
         // ScatteredRaw feeds a separate physical back-reflection pass. Its
         // partial parameters do not carry the physical kernels yet.
+        // The original-grid session opts in explicitly. Keep its optical
+        // model independent of compact-finish eligibility and tile shape.
         let export_optics = matches!(stop, crate::ChainStop::FilmLog
                 | crate::ChainStop::Full | crate::ChainStop::PrintLinear)
-            && p.multiscale_origin.is_some() && p.image.f32_data().is_some()
+            && p.multiscale_origin.is_some() && (p.image.f32_data().is_some() || original_region)
             && p.start_at == crate::ChainStart::Rgb && p.camera_lens_blur_px.is_none()
             && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_none()
                 && (log_tile || h.export_optics));
-        let preview_batches = if preview_readback {
+        let preview_batches = if large_original {
+            preview_tiles::Batches::for_original_finish(p, cw * ch)
+        } else if preview_readback {
             preview_tiles::Batches::for_tile(p, n_pixels)
         } else { preview_tiles::Batches::default() };
-        // Compact + typed input identifies a checked <=1 MP original region.
-        // A normal preview or export never opts into these additional joins.
-        let original_batches = preview_in.is_some() && compact.is_some()
-            && p.camera_lens_blur_px.is_none()
-            && p.halation.as_ref().is_none_or(|h| h.back_reflection.is_none());
         let bounce_grid = compact.filter(|_| original_batches)
             .and_then(|finish| OriginalBounceGrid::plan(p, finish));
+        let expansion = compact.filter(|_| original_batches && export_optics)
+            .and_then(|finish| OriginalBounceGrid::window(p, finish));
         let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
             && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
@@ -2446,7 +2509,7 @@ impl WgpuBackend {
                     &buf_b,
                     self,
                     p.multiscale_origin, export_optics, phase_pool || fast_prefix && upload.is_some(),
-                    bounce_grid,
+                    bounce_grid, original_batches, expansion,
                 )
             })
         } else {
@@ -2831,12 +2894,19 @@ impl WgpuBackend {
         if let Some(hs) = halation_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
             let mut optical_steps = 0;
-            let scatter_group = if original_batches {
+            let scatter_group = if original_batches && !large_original {
                 p.halation.as_ref().map_or(1, original_scatter_group)
             } else { 1 };
+            // Keep the camera, film density and DIR retirement fences.
+            // No additional image owner or second tile enters the queue.
+            let optics_to_density = preview_batches.optics_to_density ||
+                (original_batches && export_optics && hs.halation_blurs.len() <= 3 &&
+                 bounded_original_optics(wg_xy, hs.scatter_blurs.iter().chain(&hs.halation_blurs)
+                    .map(|job| (job._kernel_buf.size() / 4,
+                        job.resampling.as_ref().map(|r| [r.width, r.height])))));
             if !hs.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy, stop == crate::ChainStop::ScatteredRaw,
                 &mut |enc| {
-                    if preview_batches.optics_to_density { return true; }
+                    if optics_to_density { return true; }
                     optical_steps += 1;
                     if fast_prefix || preview_batches.optics {
                         if optical_steps % 3 != 0 { return true; }
@@ -3385,7 +3455,7 @@ impl WgpuBackend {
             };
             ChainReadback::Owned(crate::ExportRgb { width, height, data })
         } else {
-            ChainReadback::PreviewWritten
+            ChainReadback::PreviewWritten { supports_original_patch }
         };
         THREAD_TRANSFER_MS.with(|v| {
             let mut t = v.get();
@@ -4065,13 +4135,15 @@ impl ComputeBackend for WgpuBackend {
 
     fn try_preview_into(&self, p: &crate::FilmChainParams<'_>, out: &mut crate::PreviewOutput<'_>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<()> {
+        out.supports_original_patch = false;
         if !self.is_healthy() || p.defer_gamut_to_cpu || p.start_at != crate::ChainStart::Rgb
             || p.stop_after != crate::ChainStop::Full { return None; }
         let mut tile = preview_tiles::Tile::begin(&self.device, p)?;
-        let ChainReadback::PreviewWritten = self.run_chain_io::<false>(
+        let ChainReadback::PreviewWritten { supports_original_patch } = self.run_chain_io::<false>(
             p, None, None, None, checkpoint, None, Some(&mut tile), Some(out), None)? else { return None; };
         if !checkpoint() { return None; }
         tile.complete();
+        out.supports_original_patch = supports_original_patch;
         Some(())
     }
 
@@ -4182,7 +4254,7 @@ struct HalationState {
 #[path = "wgpu_optical_resample.rs"]
 mod optical_resample;
 #[cfg(feature = "wgpu-backend")]
-use optical_resample::OpticalResampling;
+use optical_resample::{OpticalResampling, ReductionRun};
 
 #[path = "wgpu_spectral.rs"]
 mod spectral_tables;
@@ -4309,6 +4381,8 @@ fn build_halation_state(
     origin: Option<[u32; 2]>, fast: bool,
     recycle: bool,
     bounce_grid: Option<OriginalBounceGrid>,
+    original: bool,
+    expansion: Option<[u32; 4]>,
 ) -> HalationState {
     debug_assert!(bounce_grid.is_none() || (!fast && hp.back_reflection.is_none() && hp.scatter_amount > 0.));
     let n_pixels = (width as usize) * (height as usize);
@@ -4343,11 +4417,12 @@ fn build_halation_state(
         wgpu::BufferBindingType::Storage { read_only: true },
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
+    let original_fir = bounce_grid.is_some() || (original && fast);
     let blur_pipe_h = backend.cached_pipeline(
-        if bounce_grid.is_some() { ORIGINAL_FIR_H }
+        if original_fir { ORIGINAL_FIR_H }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") }, blur_layout);
     let blur_pipe_v = backend.cached_pipeline(
-        if bounce_grid.is_some() { ORIGINAL_FIR_V }
+        if original_fir { ORIGINAL_FIR_V }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") }, blur_layout);
 
     // Helper: build a single H/V blur job from source → output, using buf_a
@@ -4356,7 +4431,8 @@ fn build_halation_state(
         include_str!("../../spektrafilm-shaders/wgsl/halation_blur_h.wgsl"), blur_layout));
     let physical_blur_pipe_v = hp.back_reflection.as_ref().map(|_| backend.cached_pipeline(
         include_str!("../../spektrafilm-shaders/wgsl/halation_blur_v.wgsl"), blur_layout));
-    let make_blur_job =
+    let mut reductions = ReductionRun::new(backend, original && fast);
+    let mut make_blur_job =
         |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str, full_support: bool, channel: u32, mix: Option<(&AuditBuffer, bool, f32)>| -> BlurJob {
             let blur_pipe_h = if full_support { physical_blur_pipe_h.as_ref().unwrap() } else { &blur_pipe_h };
             let blur_pipe_v = if full_support { physical_blur_pipe_v.as_ref().unwrap() } else { &blur_pipe_v };
@@ -4371,9 +4447,13 @@ fn build_halation_state(
                 let d = if full_support && origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
                 (d, radius.div_ceil(d), sigma / d as f32)
             };
-            let resampling = origin.filter(|_| factor > 1).map(|origin|
-                OpticalResampling::new(backend, [width, height], origin, factor, [0, 0, width, height],
-                    if full_support {channel} else {3}, src, buf_a, out, tent, mix));
+            // Scatter feeds every bounce and still covers the entire tile.
+            // Keep all reduced cells and guards, clipping only reconstruction
+            // into the reflection accumulator after the last spatial tap.
+            let window = expansion.filter(|_| mix.is_some()).unwrap_or([0, 0, width, height]);
+            let resampling = OpticalResampling::plan(backend, &mut reductions,
+                [width, height], origin, factor, window,
+                if full_support {channel} else {3}, src, buf_a, out, tent, mix);
             let kernel_f32 = physical_fir_kernel(grid_sigma, radius);
             let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
             let blur_src = if resampling.is_some() { out } else { src };
@@ -4414,10 +4494,7 @@ fn build_halation_state(
                         binding: 0,
                         resource: params_buf.as_entire_binding(),
                     },
-                    AuditBindGroupEntry {
-                        binding: 1,
-                        resource: blur_src.as_entire_binding(),
-                    },
+                    OpticalResampling::horizontal_input(blur_src, resampling.as_ref()),
                     AuditBindGroupEntry {
                         binding: 2,
                         resource: kernel_buf.as_entire_binding(),
@@ -4490,7 +4567,7 @@ fn build_halation_state(
             // vec4<f32>: per-channel tail weights, .w padding for 16-byte alignment
             tail_weight: [f32; 4],
         }
-        let scatter_mix_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let scatter_mix_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some("halation_scatter_mix_params"),
             contents: bytemuck::bytes_of(&ScatterMixParams {
                 n_pixels: n_pixels as u32,
@@ -4618,7 +4695,7 @@ fn build_halation_state(
             &format!("bounce_{k}"), false, 0, Some((&buf_d, k == 0, wk)),
         ));
 
-        let acc_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let acc_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some(&format!("halation_acc_params_{k}")),
             contents: bytemuck::bytes_of(&AddScaledParams {
                 n_pixels: n_pixels as u32,
@@ -4678,7 +4755,7 @@ fn build_halation_state(
             _pad2: u32,
             scale: [f32; 4],
         }
-        let final_add_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let final_add_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some("halation_final_add_params"),
             contents: bytemuck::bytes_of(&AddScaledPerChannelParams {
                 n_pixels: n_pixels as u32,
@@ -4746,7 +4823,7 @@ fn build_halation_state(
             1.0 / (1.0 + hp.halation_a_tot[2]),
             0.0,
         ];
-        let renorm_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let renorm_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some("halation_renorm_params"),
             contents: bytemuck::bytes_of(&RenormParams {
                 n_pixels: n_pixels as u32,
@@ -6265,15 +6342,16 @@ fn build_dir_state(
     //   * buf_mix       — the accumulated 3-Gaussian exponential tail.
     //   * buf_a         — separable-blur mid scratch (density_cmy is dead
     //     once the matmul consumed it; the final density_curve_0 rewrites it).
-    let make_blur_job =
+    let mut reductions = ReductionRun::new(backend, original);
+    let mut make_blur_job =
         |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str, tail: Option<usize>| -> DirBlur {
             let sigma = sigma.max(0.01);
             let factor = if origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
             let (radius, _) = dir_fir_support(sigma, factor);
             let sigma = sigma / factor as f32;
-            let resampling = origin.filter(|_| factor > 1).map(|origin|
-                OpticalResampling::new(backend, [width,height], origin, factor, window, 3,
-                    src, buf_a, out, false, tail.map(|i| (&buf_mix, i == 0, TAIL_FIT[i].0))));
+            let resampling = OpticalResampling::plan(backend, &mut reductions,
+                [width,height], origin, factor, window, 3,
+                src, buf_a, out, false, tail.map(|i| (&buf_mix, i == 0, TAIL_FIT[i].0)));
             let [width, height] = resampling.as_ref().map_or([width, height], |r| [r.width, r.height]);
             let (origin_xy, horizontal, vertical) = dir_blur_grid(
                 window, [width, height], origin.unwrap_or_default(), factor, radius,
@@ -6323,10 +6401,7 @@ fn build_dir_state(
                         binding: 0,
                         resource: params_buf.as_entire_binding(),
                     },
-                    AuditBindGroupEntry {
-                        binding: 1,
-                        resource: blur_src.as_entire_binding(),
-                    },
+                    OpticalResampling::horizontal_input(blur_src, resampling.as_ref()),
                     AuditBindGroupEntry {
                         binding: 2,
                         resource: kernel_buf.as_entire_binding(),
@@ -6431,7 +6506,7 @@ fn build_dir_state(
                            src: &AuditBuffer,
                            dst: &AuditBuffer|
      -> DispatchJob {
-        let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buf = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::bytes_of(&AddScaledParams {
                 n_pixels: n_pixels as u32,
@@ -6501,12 +6576,12 @@ fn build_dir_state(
         .iter()
         .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
         .collect();
-    let log_exp_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let log_exp_buf = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
         label: Some("dir_density_log_exp"),
         contents: bytemuck::cast_slice(&log_exp_f32),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let curves_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let curves_buf = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
         label: Some("dir_density_curves_0"),
         contents: bytemuck::cast_slice(&curves_f32),
         usage: wgpu::BufferUsages::STORAGE,
@@ -8439,6 +8514,10 @@ mod resident_dispatch_tests {
         }
         let plan = Batches::for_tile(&p, 1024 * 1024 + 1);
         assert!(!plan.optics_to_density && !plan.grain_to_tail);
+        assert_eq!(Batches::for_original_finish(&p, 710 * 710), Batches {
+            tail: true, grain_to_tail: true, ..Batches::default()
+        });
+        assert_eq!(Batches::for_original_finish(&p, 1024 * 1024 + 1), Batches::default());
         p.halation.as_mut().unwrap().halation_n_bounces = 4;
         assert!(!Batches::for_tile(&p, 1).optics_to_density);
         p.halation.as_mut().unwrap().halation_n_bounces = 3;
@@ -8457,6 +8536,27 @@ mod resident_dispatch_tests {
         assert!(!Batches::for_tile(&p, 1).grain_to_tail);
         p.multiscale_origin = None;
         assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    fn original_optics_budget_includes_reductions_rounding_and_full_size_work() {
+        let quarter = Some([259, 259]);
+        let half = Some([515, 515]);
+        // 8192 and 4096 long-edge presets with a 1024² expanded input.
+        for jobs in [
+            [(5, None), (15, None), (19, quarter), (29, quarter), (37, quarter)],
+            [(3, None), (9, None), (21, half), (31, half), (17, quarter)],
+        ] {
+            assert!(bounded_original_optics((64, 64), jobs.into_iter()));
+        }
+        assert!(!bounded_original_optics((64, 64), [(3, None); 5].into_iter()));
+        assert!(!bounded_original_optics((64, 64), [(127, half); 3].into_iter()));
+        // A partial workgroup in each dimension pushes this past the cap.
+        let fits = |side| bounded_original_optics((64, 64),
+            [(3, None), (5, None), (39, Some([side, side])), (39, Some([side, side]))].into_iter());
+        assert!(fits(704));
+        assert!(!fits(705));
     }
 
     #[test]
@@ -8500,6 +8600,7 @@ mod resident_dispatch_tests {
         assert_eq!(window.core, [4,4,328,328]);
         p.halation.as_mut().unwrap().halation_first_sigma_px = 65. * 8192. / 35000.;
         p.dir_couplers.as_mut().unwrap().diffusion_tail_px = 200. * 8192. / 35000.;
+        assert_eq!(OriginalBounceGrid::window(&p, window), Some([91,91,842,842]));
         let grid = OriginalBounceGrid::plan(&p, window).unwrap();
         assert_eq!(grid.origin_xy, 91 | (91 << 16));
         assert_eq!(grid.horizontal, [(53,59), (53,62), (53,63), (0,0)]);
@@ -8544,6 +8645,84 @@ mod resident_dispatch_tests {
                 max_distance = max_distance.max((x - left).max(right - x));
             }
             assert_eq!(support, max_distance);
+        }
+    }
+
+    #[test]
+    fn original_export_optics_keep_tent_and_bilinear_support_inside_fir() {
+        for sigma in [0.6, 4.49, 4.5, 7.0, 11.99, 12., 15.2, 21.52, 26.36, 85., 130.] {
+            let support = fir_blur_radius(sigma);
+            let (d, radius, _) = export_gaussian(sigma, support);
+            if d == 1 { assert_eq!(support, radius); continue; }
+            // The leftmost and rightmost tent taps feeding the two cells
+            // read by expansion, with one replicated guard on either side.
+            let mut worst = 0;
+            for phase in 0..d {
+                let x = 512 + phase;
+                let base = ((x as f32 + 0.5) / d as f32 - 0.5 + 1.).floor() as u32;
+                let left = (base - radius - 1) * d - d / 2;
+                let right = (base + radius) * d - d / 2 + 2 * d - 1;
+                worst = worst.max((x - left).max(right - x));
+            }
+            assert_eq!(worst, radius * d + 2 * d - 1);
+            assert!(worst <= support);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_region_export_optics_match_packed_at_every_phase() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (fw, fh) = (237u32, 245u32);
+        let sample = |x: u32, y: u32| [
+            if x == 0 || x + 1 == fw { 7. } else { 0.02 },
+            if y == 0 || y + 1 == fh { 5. } else { 0.03 },
+            0.01 + ((x * 47 + y * 83) % 211) as f32 / 167.,
+        ];
+        let input: Vec<_> = (0..fh).flat_map(|y| (0..fw).flat_map(move |x| sample(x, y))).collect();
+        // Repeated 4x, mixed 2x/4x and direct/2x reflection kernels.
+        for (sigma, scatter, tail) in [(15.2, 1.2, 9.), (8.9, 4.9, 1.3), (4., 1.2, 5.4)] {
+            let mut p = glare_fence_fixture(&input, fw, fh);
+            p.camera_lens_blur_px = None;
+            p.defer_gamut_to_cpu = false;
+            p.multiscale_origin = Some([0, 0]);
+            let hp = p.halation.as_mut().unwrap();
+            hp.export_optics = true;
+            hp.halation_first_sigma_px = sigma;
+            hp.scatter_tail_px = scatter;
+            p.dir_couplers.as_mut().unwrap().diffusion_tail_px = tail;
+            let reference = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
+            // Compare a non-compact region, then clipped edges with
+            // different phases. Keep enough real source for every effect.
+            let rects = [
+                ([0, 0, fw, fh], [0, 0, fw, fh]),
+                ([0, 0, fw-13, fh-11], [0, 0, 21, 19]),
+                ([5, 7, fw-5, fh-7], [fw-21, fh-19, 21, 19]),
+                ([6, 6, fw-6, fh-6], [fw-21, fh-19, 21, 19]),
+                ([7, 5, fw-7, fh-5], [fw-21, fh-19, 21, 19]),
+                ([8, 8, fw-8, fh-8], [fw-21, fh-19, 21, 19]),
+            ];
+            let scope = gpu.preview_tile_scope(rects.len(), 0, None);
+            for (rect @ [x,y,w,h], core @ [l,t,cw,ch]) in rects {
+                let data: Vec<_> = (y..y+h).flat_map(|j| (x..x+w).flat_map(move |i| sample(i, j))).collect();
+                let mut out = vec![f32::NAN; (cw*ch*3) as usize];
+                let mut target = crate::PreviewOutput::for_region(&data, [fw,fh], rect, core, &mut out).unwrap();
+                let mut window = p.clone();
+                window.image = crate::ChainImage::Preview(target.input());
+                window.multiscale_origin = Some([x, y]);
+                window.grain.as_mut().unwrap().pixel_offset = y*fw+x;
+                gpu.try_preview_into(&window, &mut target, &mut || true).unwrap();
+                for row in 0..ch {
+                    let start = (row * cw * 3) as usize;
+                    let offset = (((row+t)*fw+l)*3) as usize;
+                    for (a,b) in out[start..start+(cw*3) as usize].iter().zip(&reference.data[offset..]) {
+                        assert_eq!(a.to_bits(), (*b as f32).to_bits(),
+                            "sigma={sigma} rect={rect:?} row={row}");
+                    }
+                }
+            }
+            assert!(scope.finish().is_none());
         }
     }
 
@@ -8622,7 +8801,11 @@ mod resident_dispatch_tests {
         });
         p.print_grid = Some(crate::SpectralGrid { size: 17, low: [0.; 3], high: [2.; 3] });
         p.scan_grid = p.print_grid;
-        for (edge, expected) in [(0, 4), (4096, 7), (8192, 7)] {
+        for (edge, aligned, expected) in [
+            (0, false, 4), (4096, false, 7), (8192, false, 7),
+            (4096, true, 4), (8192, true, 4),
+        ] {
+            p.halation.as_mut().unwrap().export_optics = aligned;
             if edge != 0 {
                 let scale = edge as f32 / 35000.;
                 let h = p.halation.as_mut().unwrap();
@@ -8637,7 +8820,7 @@ mod resident_dispatch_tests {
             let baseline = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
             let reference = gpu.thread_submits() - before;
             for stop in [Some(CameraOptics), Some(Halation), Some(FilmDensity), Some(Dir), Some(Output), None] {
-                if edge == 0 && stop == Some(Halation) { continue; }
+                if expected == 4 && stop == Some(Halation) { continue; }
                 let mut out = vec![f32::NAN; (core[2]*core[3]*3) as usize];
                 let mut tile = crate::PreviewOutput::for_region(&input, [fw,fh], rect, core, &mut out).unwrap();
                 tile.set_camera_field(checked);
@@ -8657,9 +8840,11 @@ mod resident_dispatch_tests {
                 assert!(gpu.is_healthy() && !gpu.completion_uncertain());
                 if stop.is_some() {
                     assert!(cancelled && result.is_none());
+                    assert!(!tile.supports_original_patch());
                     continue;
                 }
                 result.unwrap();
+                assert_eq!(tile.supports_original_patch(), aligned);
                 let submits = gpu.thread_submits() - before;
                 assert_eq!(submits, expected);
                 assert!(submits < reference);
@@ -8669,8 +8854,84 @@ mod resident_dispatch_tests {
                     assert!(out[start..start+(core[2]*3) as usize].iter()
                         .zip(&baseline.data[offset..]).all(|(a,b)| a.to_bits()==(*b as f32).to_bits()));
                 }
-                eprintln!("original ROI optical edge={edge} submits {reference} -> {submits}, core matches packed input");
+                eprintln!("original ROI optical edge={edge} aligned={aligned} submits {reference} -> {submits}, core matches packed input");
             }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_patch_rechecks_admission_and_drains_before_camera_mix() {
+        use ResidentStage::{Front, CameraOptics, FilmDensity, Dir, Output};
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (fw, fh) = (1392, 1112);
+        let (x, y, w, h) = (47, 29, 1280, 1024);
+        let core = [x + 381, y + 253, 514, 514];
+        let pixels = (w * h) as usize;
+        assert_eq!(pixels as u64, crate::ORIGINAL_PATCH_PIXELS);
+        let input: Vec<f32> = (0..pixels*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let field: Vec<f32> = (0..174*139*3).map(|i| (i%37) as f32/27.).collect();
+        let mut p = glare_fence_fixture(&input, w, h);
+        p.camera_lens_blur_px = None;
+        p.defer_gamut_to_cpu = false;
+        p.multiscale_origin = Some([x, y]);
+        let hp = p.halation.as_mut().unwrap();
+        hp.export_optics = true;
+        hp.scatter_tail_px = 2.3;
+        hp.halation_first_sigma_px = 15.2;
+        let dir = p.dir_couplers.as_mut().unwrap();
+        dir.diffusion_size_px = 4.7;
+        dir.diffusion_tail_px = 46.8;
+        let grain = p.grain.as_mut().unwrap();
+        grain.pixel_offset = y * fw + x;
+        grain.full_width = fw;
+        p.diffusion_scattered = Some(crate::DiffusionScatteredGpu {
+            field: &field, crop: [0, 0, 174, 139], small_w: 174, small_h: 139,
+            band_x0: x, band_y0: y, d: 8, p_s: 0.25,
+        });
+        p.print_grid = Some(crate::SpectralGrid { size: 17, low: [0.; 3], high: [2.; 3] });
+        p.scan_grid = p.print_grid;
+        let baseline = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
+        let mut out = vec![f32::NAN; (core[2] * core[3] * 3) as usize];
+        let mut tile = crate::PreviewOutput::for_original_patch(&input, [fw, fh],
+            [x, y, w, h], core, &mut out).unwrap();
+        p.image = crate::ChainImage::Preview(tile.input());
+        for i in 0..5 {
+            let mut invalid = p.clone();
+            match i {
+                0 => invalid.halation.as_mut().unwrap().export_optics = false,
+                1 => invalid.stage_batched = false,
+                2 => invalid.grain.as_mut().unwrap().grain_blur = 32.1,
+                3 => invalid.scanner_lens_blur_px = Some(0.1),
+                _ => invalid.multiscale_origin = None,
+            }
+            let before = gpu.thread_submits();
+            assert!(gpu.try_preview_into(&invalid, &mut tile, &mut || true).is_none());
+            assert!(!tile.supports_original_patch());
+            assert_eq!(gpu.thread_submits(), before);
+        }
+        for (stop, submits) in [
+            (Some(Front), 1), (Some(CameraOptics), 2), (Some(FilmDensity), 3),
+            (Some(Dir), 4), (Some(Output), 5), (None, 5),
+        ] {
+            let scope = gpu.original_tile_scope(1, pixels, None);
+            let before = gpu.thread_submits();
+            let result = gpu.try_preview_into(&p, &mut tile, &mut || {
+                assert!(gpu.execution.try_lock().is_ok());
+                !gpu.thread_resident_progress().is_some_and(|s| Some(s.stage) == stop)
+            });
+            assert_eq!(gpu.thread_submits() - before, submits);
+            assert_eq!(result.is_some(), stop.is_none());
+            assert_eq!(tile.supports_original_patch(), stop.is_none());
+            assert_eq!(gpu.finish_original_tiles(scope, pixels).is_some(), stop.is_none());
+            assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+        }
+        for row in 0..core[3] {
+            let offset = (((core[1] - y + row) * w + core[0] - x) * 3) as usize;
+            let start = (row * core[2] * 3) as usize;
+            assert!(out[start..start + (core[2] * 3) as usize].iter()
+                .zip(&baseline.data[offset..]).all(|(a,b)| a.to_bits() == (*b as f32).to_bits()));
         }
     }
 

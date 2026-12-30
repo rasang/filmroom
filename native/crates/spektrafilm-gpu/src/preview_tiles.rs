@@ -49,6 +49,22 @@ pub struct PreviewTileScope {
     active: bool,
 }
 
+/// Owned by a single leased original-image context. Carries no command,
+/// completion state, thread-local guard or negative across the JNI boundary.
+pub struct OriginalScratch {
+    #[cfg(not(feature = "resource-audit"))]
+    pool: super::export_tiles::Pass,
+}
+
+impl OriginalScratch {
+    pub fn bytes(&self) -> u64 {
+        #[cfg(not(feature = "resource-audit"))]
+        { self.pool.bytes() }
+        #[cfg(feature = "resource-audit")]
+        { 0 }
+    }
+}
+
 impl PreviewTileScope {
     pub fn replaying(&self) -> bool { self.replaying }
 
@@ -72,6 +88,34 @@ impl Drop for PreviewTileScope {
 }
 
 impl WgpuBackend {
+    /// The issuing caller holds the original execution reservation until
+    /// session teardown. Slots are reused for storage only, never for pixels.
+    pub fn original_tile_scope(&self, count: usize, pixels: usize, previous: Option<OriginalScratch>)
+        -> PreviewTileScope {
+        let mut scope = self.preview_tile_scope(count, 0, None);
+        #[cfg(not(feature = "resource-audit"))]
+        if let Some(old) = previous.filter(|_| self.is_healthy() && !self.completion_uncertain()) {
+            scope._scratch.resume(&self.device, original_plane_limit(pixels), old.pool);
+        }
+        #[cfg(feature = "resource-audit")]
+        let _ = (&mut scope, pixels, previous);
+        scope
+    }
+
+    pub fn finish_original_tiles(&self, mut scope: PreviewTileScope, pixels: usize)
+        -> Option<OriginalScratch> {
+        let pass = scope.take()?;
+        if !self.is_healthy() || self.completion_uncertain() || pass.negative.device != self.device
+            || pass.replaying || pass.limit != 0 || !pass.negative.planes.is_empty()
+            || pass.in_flight || pass.expected == 0 || pass.completed != pass.expected {
+            return None;
+        }
+        #[cfg(not(feature = "resource-audit"))]
+        { Some(OriginalScratch { pool: scope._scratch.park(&self.device, original_plane_limit(pixels))? }) }
+        #[cfg(feature = "resource-audit")]
+        { let _ = pixels; None }
+    }
+
     pub fn can_replay_preview(&self, old: &PreviewNegative, count: usize, bytes: u64) -> bool {
         !cfg!(feature = "resource-audit") && self.is_healthy() && self.device == old.device
             && bytes != 0 && old.bytes == bytes && old.planes.len() == count
@@ -108,6 +152,11 @@ impl WgpuBackend {
         guard.active = true;
         guard
     }
+}
+
+#[cfg(not(feature = "resource-audit"))]
+fn original_plane_limit(pixels: usize) -> u64 {
+    if (1..=crate::ORIGINAL_PATCH_PIXELS as usize).contains(&pixels) { pixels as u64 * 12 } else { 0 }
 }
 
 pub(super) fn replaying(device: &Device) -> bool {
@@ -204,6 +253,13 @@ pub(super) struct Batches {
 }
 
 impl Batches {
+    /// Only the post-DIR dispatches operate on the packed finish. Keep
+    /// front/camera separate and exclude every full-input shortcut.
+    pub fn for_original_finish(p: &crate::FilmChainParams<'_>, packed_pixels: u32) -> Self {
+        let finish = Self::for_tile(p, packed_pixels);
+        Self { tail: finish.tail, grain_to_tail: finish.grain_to_tail, ..Self::default() }
+    }
+
     pub fn for_tile(p: &crate::FilmChainParams<'_>, pixels: u32) -> Self {
         if cfg!(feature = "resource-audit") || !p.stage_batched || p.multiscale_origin.is_none()
             || pixels > 1024 * 1024 || p.camera_lens_blur_px.is_some()

@@ -2,6 +2,10 @@
 //! Both validate all supplied samples before uploading from the borrowed rows.
 use crate::PreviewBands;
 
+/// Hard ceiling for an explicitly prepaid, non-center original patch.
+/// The ordinary region and whole-preview dispatch limits stay unchanged.
+pub const ORIGINAL_PATCH_PIXELS: u64 = 1_310_720;
+
 // The host can reuse the same two bounded workers for hashing, upload,
 // mapped readback and RGBA. No driver handle leaves the submitting thread.
 fn finite_source(data: &[f32]) -> bool {
@@ -48,6 +52,7 @@ pub struct PreviewOutput<'a> {
     input: PreviewInput<'a>,
     core: [u32; 4],
     pixels: &'a mut [f32],
+    pub(crate) supports_original_patch: bool,
 }
 
 fn contains([x, y, w, h]: [u32; 4], [l, t, cw, ch]: [u32; 4]) -> bool {
@@ -77,7 +82,8 @@ impl<'a> PreviewSource<'a> {
         let [width, height] = self.size;
         if pixels.len() != self.data.len() || !contains([0, 0, width, height], rect)
             || !contains(rect, core) { return None; }
-        Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false }, core, pixels })
+        Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false },
+            core, pixels, supports_original_patch: false })
     }
 }
 
@@ -120,13 +126,33 @@ impl<'a> PreviewOutput<'a> {
     /// includes every halo, output is a private, tightly packed RGB core.
     pub fn for_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
         core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
+        Self::checked_region(data, full, rect, core, pixels, 1024 * 1024)
+    }
+
+    /// An optional fill after an eligible proof. The caller reserves all
+    /// expanded pixels before constructing the view. The backend checks
+    /// the optical and compact-finish requirements again before upload.
+    pub fn for_original_patch(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
+        core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
+        if core[2] > 514 || core[3] > 514 ||
+            rect[2] > u16::MAX as u32 || rect[3] > u16::MAX as u32 { return None; }
+        Self::checked_region(data, full, rect, core, pixels, ORIGINAL_PATCH_PIXELS)
+    }
+
+    /// True only after a successful render with a compatible original
+    /// pipeline. This is independent of the caller's memory admission.
+    pub fn supports_original_patch(&self) -> bool { self.supports_original_patch }
+
+    fn checked_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
+        core: [u32; 4], pixels: &'a mut [f32], limit: u64) -> Option<Self> {
         let area = |r: [u32; 4]| u64::from(r[2]) * u64::from(r[3]);
         if full[0].checked_mul(full[1])? == 0 || !contains([0, 0, full[0], full[1]], rect)
-            || !contains(rect, core) || area(rect) > 1024 * 1024
+            || !contains(rect, core) || area(rect) > limit
             || data.len() != area(rect) as usize * 3 || pixels.len() != area(core) as usize * 3
             || !finite_source(data) { return None; }
         let source = PreviewSource { data, size: full, camera_field: None };
-        Some(Self { input: PreviewInput { source, rect, local: true }, core, pixels })
+        Some(Self { input: PreviewInput { source, rect, local: true },
+            core, pixels, supports_original_patch: false })
     }
 
     pub fn set_camera_field(&mut self, field: PreviewCameraField<'a>) {
@@ -212,6 +238,29 @@ impl<'a> PreviewOutput<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_patch_requires_explicit_admission_and_checks_both_bounds() {
+        let full = [8192, 6144];
+        let rect = [31, 59, 1280, 1024];
+        let core = [400, 300, 514, 514];
+        let mut input = vec![0.25; 1280 * 1025 * 3];
+        let mut out = vec![0.; 514 * 514 * 3];
+        assert!(PreviewOutput::for_original_patch(&input, full,
+            [31, 59, 1280, 1025], core, &mut out).is_none());
+        input.truncate(ORIGINAL_PATCH_PIXELS as usize * 3);
+        assert!(PreviewOutput::for_region(&input, full, rect, core, &mut out).is_none());
+        let tile = PreviewOutput::for_original_patch(&input, full, rect, core, &mut out).unwrap();
+        assert_eq!(tile.input().sample_count(), 1280 * 1024 * 3);
+        assert!(!tile.supports_original_patch());
+        for bad in [[400, 300, 515, 1], [400, 300, 1, 515]] {
+            assert!(PreviewOutput::for_original_patch(&input, full, rect, bad, &mut out[..515*3]).is_none());
+        }
+        assert!(PreviewOutput::for_original_patch(&input, [65536, 20],
+            [0, 0, 65536, 20], [0, 0, 1, 1], &mut out[..3]).is_none());
+        *input.last_mut().unwrap() = f32::NAN;
+        assert!(PreviewOutput::for_original_patch(&input, full, rect, core, &mut out).is_none());
+    }
 
     #[test]
     fn original_region_upload_and_core_keep_absolute_coordinates_and_all_sample_bits() {

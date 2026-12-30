@@ -29,6 +29,12 @@ class RegionScheduler(
     private val main=Handler(Looper.getMainLooper())
     private val cache=LinkedHashMap<PixelRect,TileResult>(4,.75f,true)
     private var demand:PixelRect?=null
+    private var alignedGrid:OriginalRegionGrid?=null
+    private var previousGrid:OriginalRegionGrid?=null
+    private var alignOnResume=false
+    // A far pan or zoom out may fit only on the canonical grid. The single
+    // tight-region fallback always needs the original native admission check.
+    private fun gridFor(view:PixelRect)=alignedGrid?.takeIf{it.cellCount(view)<=MAX_VISIBLE_CELLS} ?: grid
     private var plan:List<OriginalPatch>?=null
     private val pinned=mutableSetOf<PixelRect>()
     private val pending=LinkedHashMap<PixelRect,OriginalPatch>()
@@ -53,6 +59,33 @@ class RegionScheduler(
     val ready get()=hasDemand && pending.isEmpty() && lastError==null
     val hasDemand get()=demand!=null
 
+    // Keep a partially visible pan on the current grid, even when its new
+    // center is outside the cache. Only a completely uncovered jump should
+    // replace those keys. Remember one previous layout, never a second cache.
+    private fun selectGrid(k:RenderKey,view:PixelRect) {
+        val base=grid?.takeIf{it.placement!=null} ?: return
+        val current=alignedGrid
+        val needsCenter=current==null || current.anchor?.let { anchor ->
+            val cell=current.centerCell(k,view)
+            cell.width>anchor.width || cell.height>anchor.height
+        }==true
+        if(!needsCenter && previousGrid==null)return
+        if(paused){alignOnResume=true;return}
+        fun reusable(layout:OriginalRegionGrid):Boolean {
+            if(layout.cellCount(view)>MAX_VISIBLE_CELLS)return false
+            fun owns(cell:PixelRect)=layout.centerCell(k,cell)==cell
+            return cache.any{(cell,tile)->tile.coreRect.intersects(view) && owns(cell)} ||
+                (!token.get() && flight?.let{it.output.intersects(view) && owns(it.cell)}==true)
+        }
+        if(current!=null && reusable(current))return
+        val next=previousGrid?.takeIf{reusable(it)}
+            ?: if(needsCenter)base.forFirstViewport(k,view,byteBudget) else return
+        if(next!=current) {
+            previousGrid=current
+            alignedGrid=next
+        }
+    }
+
     fun update(k:RenderKey,visible:PixelRect?) {
         mainOnly();check(!closed)
         val original=k.algorithmRevision==ORIGINAL_REGION_REVISION
@@ -60,13 +93,16 @@ class RegionScheduler(
         else require(maxOf(k.virtualFullWidth,k.virtualFullHeight)<=1536)
         visible?.let{require(it.left>=0 && it.top>=0 && it.right<=k.virtualFullWidth && it.bottom<=k.virtualFullHeight && it.width>0 && it.height>0)}
         val view=visible?.takeUnless{original && grid!=null && grid.cellCount(it)>MAX_VISIBLE_CELLS}
-        if(k!=key || view!=demand) {
+        if(k!=key || view!=demand || (alignOnResume && !paused)) {
+            alignOnResume=false
             prefetch?.finish(DetailTimingTerminal.STALE)
             viewportTiming?.finish(DetailTimingTerminal.STALE)
             viewportTiming=null
             lastError=null
             lastFailure=null
             if(k!=key) {
+                alignedGrid=null
+                previousGrid=null
                 token.set(true)
                 cache.clear()
                 unused.clear()
@@ -78,7 +114,10 @@ class RegionScheduler(
             viewportRevision++
             pending.clear()
             pinned.clear()
-            plan=if(original && view!=null)grid?.plan(k,view,byteBudget){cache[it]?.coreRect} else null
+            plan=if(original && view!=null) {
+                selectGrid(k,view)
+                gridFor(view)?.plan(k,view,byteBudget){cache[it]?.coreRect}
+            } else null
             if(view!=null) {
                 val patches=plan
                 if(patches!=null) {
@@ -107,7 +146,9 @@ class RegionScheduler(
         mainOnly()
         if(closed)return
         paused=value
-        if(paused)prefetch?.finish(DetailTimingTerminal.CANCELLED) else pump()
+        if(paused)prefetch?.finish(DetailTimingTerminal.CANCELLED)
+        else if(alignOnResume)update(checkNotNull(key),demand)
+        else pump()
     }
 
     fun drawableTiles():List<TileResult> = buildList { forEachDrawable { add(it) } }
@@ -157,7 +198,7 @@ class RegionScheduler(
             var spare=byteBudget-cacheBytes+unused.sumOf{it.outputBytes(k)}
             val limit=minOf(PREFETCH_CELLS,MAX_VISIBLE_CELLS-cache.size+unused.size)
             val selected=linkedSetOf<PixelRect>()
-            for(cell in checkNotNull(grid).neighbours(k,view,previous)) {
+            for(cell in checkNotNull(gridFor(view)).neighbours(k,view,previous)) {
                 if(selected.size>=limit)break
                 if(cell in cache && cell !in unused)continue
                 val bytes=cell.outputBytes(k)

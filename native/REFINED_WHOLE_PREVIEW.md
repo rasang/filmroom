@@ -114,16 +114,28 @@ source stays leased through native drain. Failed original-grid admission
 keeps the whole frame visible. It cannot switch to a differently sampled
 grid or to a full-size CPU render.
 
-The optional `originalGrid` build result describes the fixed logical core
-size and proof rectangle. The initial viewport or a bounded center hint may choose a shape with fewer
-cells within the existing expanded-pixel bound. A later pan never changes
-this shape. Each GPU job reserves the real display gutter before adding
-the scientific halo. Visible demand requests the cells intersecting the logical rectangle.
-The outermost cells supply the extra sampling pixels. Keep the existing
-1,048,576 expanded-pixel limit and cap a viewport at 128 logical cells.
+The optional `originalGrid` result describes the native grid, proof rectangle
+and halo. With `flexiblePatch`, a client can place a patch in absolute source
+coordinates. Native code keys cached tiles by position and extent and checks
+the expanded area again before rendering. A shifted patch crossing canonical
+edges needs one render if it fits. Larger regions retain the canonical
+subdivision and the 128-cell limit.
 
-Android publishes the center proof first and retains overlapping bitmap
-cells while the viewport moves. The 18 MiB cache charges the actual sample
+The prepass and proof still use at most 1,048,576 expanded pixels per job.
+A successful compact proof with wide, accelerated reflection kernels may
+advertise an `expandedPixelLimit` up to 1,310,720 for surrounding cells.
+Reserve 96 MiB fixed plus the retained global fields, 332 bytes per expanded
+pixel and at least 10% headroom on each storage binding. The existing
+execution reservation never exceeds 512 MiB. A larger job rechecks compact
+finish and optics eligibility and separates front and camera mix fences.
+
+On a fresh view Android gives priority to the actual center and keeps its
+original area bound. It can place wider surrounding rows and columns when
+the saved misses outweigh any lost proof and the viewport, halo and pan
+budgets allow it. A partial pan keeps the current grid even when the
+new center falls in a wider cell. A jump with no overlap can re-anchor
+the layout. One previous layout can reuse surviving bitmap entries
+when the user returns. The 18 MiB cache charges the actual sample
 size and pins accepted cells for the active viewport. A tight single output
 remains available if the sum of all gutters exceeds that budget. The canvas
 clips cores on the same global transform and bilinearly samples the gutter
@@ -148,16 +160,29 @@ For bounded pointwise camera boxes above 3072, include a short partial
 right column in a full-width strip when reducing the strip height by whole
 box rows pays for the padded width. Each box keeps its tap order. Contiguous
 reads check cancellation and finite values every 512 KiB. Original cells
-can move one previous source window in place and read the missing strips.
-It is charged by capacity to at most half the stage cache. A different
-shape, failed read or cancelled computation discards the window.
+can move one previous source window in place and read the missing strips,
+including both sides of a wider patch. Move intersecting rows towards
+lower addresses in ascending order and towards higher addresses in reverse
+order before filling any gaps. Charge capacity to at most half the CPU stage
+cache. A failed read or cancelled computation discards the active window.
 
-Eligible original-grid blur passes compute four adjacent outputs in one
-invocation. The sliding window shares source samples and preserves the
-kernel order for every independent sum. Each reflection uses the rows
-required by its own vertical radius and the reduced DIR filter support,
-including both bilinear taps. Dispatch fences and the 1 MP bound stay
-unchanged. The regular interactive and export paths keep their shaders.
+The original-grid V4 algorithm opts into the export optical model during
+the field pass, proof and all subsequent patches. Wide reflections use
+the same variance compensation, tent filter and global phase as export.
+Successive blurs with a common source and scale can share a reduced input
+within a dispatch sequence. Its aligned range must fit after the vertical
+output in the same allocation. Compact reconstruction covers the downstream
+DIR support, including the bilinear taps. The final output stays on the
+original pixel grid. Whole-frame tiers retain their own rendering policy.
+
+For a bounded stack, the density fence covers the preceding optical passes.
+The limit accounts for rounded workgroups, filter taps, reduction and
+reconstruction. DIR and final readback still have separate completion
+checks. The original lease can reuse up to five completed GPU working
+planes and 192 KiB of immutable parameters across synchronous calls. Only
+storage moves between workers. Thread-local guards, maps, pending commands
+and negatives never cross the call boundary. A partial or failed GPU scope
+cannot return its scratch. Cache clearing and teardown drop retained storage.
 
 ## Reusing completed stages
 

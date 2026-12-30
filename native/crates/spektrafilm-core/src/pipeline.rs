@@ -324,7 +324,8 @@ impl Pipeline {
         self.preflash_raw
     }
 
-    /// Use a common halation model across the export prepass and both tile plans.
+    /// Use a common halation model across the export prepass, both export
+    /// tile plans and the original-resolution detail overlay.
     /// Reference renders always retain the full kernel.
     pub fn with_export_optics(mut self) -> Self {
         self.export_optics = true;

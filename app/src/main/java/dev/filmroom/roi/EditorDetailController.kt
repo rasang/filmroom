@@ -8,7 +8,7 @@ import dev.filmroom.io.PhotoLimits
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 
-internal const val ORIGINAL_REGION_REVISION="owned-roi-api-v3-original-preview"
+internal const val ORIGINAL_REGION_REVISION="owned-roi-api-v4-original-export-optics"
 private const val ORIGINAL_MIN_ZOOM=3.0
 private const val STANDBY_SETTLE_MS=180L
 private const val STANDBY_RETAIN_MS=6_000L
