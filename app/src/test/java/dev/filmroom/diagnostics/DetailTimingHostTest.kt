@@ -182,6 +182,26 @@ class DetailTimingHostTest {
         assertEquals(1110L,drawn.offsets[DetailTimingPoint.FIRST_REGION_JNI_ENTER]);assertEquals(2500L,drawn.offsets[DetailTimingPoint.FIRST_REGION_JNI_EXIT]);assertEquals(2520L,drawn.offsets[DetailTimingPoint.FIRST_DRAW])
         assertEquals(1000L,drawn.offsets[DetailTimingPoint.JNI_EXIT])
     }
+    @Test fun returningToAnAlreadyDrawnPatchDoesNotBillOldWorkTwice() {
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val tile=DetailTiming(DetailAttemptKind.REGION,77,now={100},record=records::add)
+        tile.mark(DetailTimingPoint.JNI_ENTER)
+        tile.validatedBackend(native(true).put("detailPerformance",JSONObject()
+            .put("gpuSubmitDelta",7).put("tileCacheMisses",1)))
+        tile.collectAsPatch()
+        tile.drawn()
+        val reused=DetailTiming(DetailAttemptKind.FIRST_PRESENTATION,77,now={100},record=records::add)
+        reused.mark(DetailTimingPoint.WARM_READY)
+        reused.drawnOutput(tile)
+        reused.drawn()
+        val snapshot=records.single()
+        assertEquals(1152,snapshot.width)
+        assertEquals(1536,snapshot.height)
+        assertEquals(DetailActualBackend.WGPU,snapshot.backend)
+        assertTrue(snapshot.nativeMetrics.isEmpty())
+        assertFalse(snapshot.offsets.containsKey(DetailTimingPoint.FIRST_REGION_JNI_ENTER))
+        assertEquals(snapshot,SafeInfo.parse(SafeInfo(detailTiming=snapshot).fields()).detailTiming)
+    }
     @Test fun differentContextCannotOverwriteFirstPresentationMetrics(){
         val out=mutableListOf<DetailTimingSnapshot>();val open=DetailTiming(DetailAttemptKind.OPEN,record=out::add)
         open.validatedBackend(native(true));val p=open.presentation()

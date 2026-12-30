@@ -10,6 +10,21 @@ import kotlinx.coroutines.*
 
 internal const val ORIGINAL_REGION_REVISION="owned-roi-api-v3-original-preview"
 private const val ORIGINAL_MIN_ZOOM=3.0
+private const val STANDBY_SETTLE_MS=180L
+private const val STANDBY_RETAIN_MS=6_000L
+
+/** Predict the future center without changing the working grid, metering or visible demand.
+ * A 2x viewport can be larger than the original output allowance. Keep the hint inside
+ * it and leave room for both one-pixel sampling gutters even at an image edge. */
+internal fun PixelRect.warmHint(zoom:Double):PixelRect {
+    val scale=minOf(1.0,zoom/ORIGINAL_MIN_ZOOM,4094.0/width,4094.0/height,
+        kotlin.math.sqrt(ORIGINAL_DETAIL_PIXELS.toDouble()/width/height))
+    val w=((width*scale).toInt()-2).coerceIn(1,width)
+    val h=((height*scale).toInt()-2).coerceIn(1,height)
+    val x=left+width/2-w/2
+    val y=top+height/2-h/2
+    return PixelRect(x,y,x+w,y+h)
+}
 
 /** Immutable source/parameter generation is independent of viewport revisions. */
 interface EditorDetailSession : AutoCloseable {
@@ -85,6 +100,7 @@ class EditorDetailController(
     private val retainContextWhileEditing: ()->Boolean = { false },
     private val retryIdle: ()->Boolean = { NativeWorkReservations.detailRetryIdle() },
     private val retryDelays: List<Long> = listOf(5_000L,20_000L),
+    private val warmUnderlay: ()->Boolean = { false },
 ) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val retirement = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -110,7 +126,15 @@ class EditorDetailController(
     private var retryAttempts=0
     private var forceLegacy=false
     private var originalGrid=false
-    val displayingOriginalGrid get()=originalGrid && session!=null && allowed && foreground && !comparing
+    // One original context owns both roles. Standby can hold a charge and the proof
+    // tile, but can never draw, request visible work, or show a spinner.
+    private var standby=false
+    // Before adoption only an in-flight promotion has a presentation clock.
+    // An ordinary open may also be hidden and promoted during a quick pinch.
+    private val promotedWhileOpening get()=originalGrid && !standby && session==null && firstPresentation!=null
+    private var warmAttempted=false
+    private var expiry:Job?=null
+    val displayingOriginalGrid get()=originalGrid && !standby && session!=null && allowed && foreground && !comparing
     private val retirementJobs=mutableListOf<Job>()
     val status:DetailStatus get() {
         if(!foreground || disposed)return DetailStatus(DetailPhase.Paused)
@@ -122,7 +146,7 @@ class EditorDetailController(
             if(originalGrid && fallbackReason!=DetailFailure.GpuCompletionUncertain)return DetailStatus(DetailPhase.Ready)
             return DetailStatus(DetailPhase.Fallback,failure=fallbackReason ?: DetailFailure.RenderFailed)
         }
-        if(originalGrid && session==null && opening==null)return DetailStatus(DetailPhase.ZoomRequired)
+        if(originalGrid && (standby || (session==null && opening==null)))return DetailStatus(DetailPhase.ZoomRequired)
         val active=session
         if(active!=null){
             val ready=scheduler?.drawableTiles()?.size ?: 0
@@ -131,7 +155,7 @@ class EditorDetailController(
         }
         return DetailStatus(if(openingStarted)DetailPhase.Preparing else DetailPhase.Settling)
     }
-    val key get() = if(comparing)null else session?.key
+    val key get() = if(comparing || standby)null else session?.key
     val cacheBytes get() = scheduler?.cacheBytes ?: 0L
     val viewportRevision get() = scheduler?.viewportRevision ?: 0L
     fun bind(photo: PhotoSource?, params: EditorState, eligible: Boolean, compareOriginal:Boolean=false, originalGrid:Boolean=false) {
@@ -141,7 +165,7 @@ class EditorDetailController(
         val nextScience=if(parameters==params)science ?: params.json("preview",includePresentation=false) else params.json("preview",includePresentation=false)
         val scienceChanged=source !== photo || science != nextScience || this.originalGrid!=originalGrid
         if (scienceChanged || allowed != eligible) {
-            if(scienceChanged){retryAttempts=0;forceLegacy=false}
+            if(scienceChanged){retryAttempts=0;forceLegacy=false;warmAttempted=false}
             retire(reason=when {source !== photo->DetailRetirementReason.SOURCE_CHANGED;scienceChanged->DetailRetirementReason.SCIENCE_CHANGED;else->DetailRetirementReason.ELIGIBILITY_CHANGED})
         }
         source=photo;parameters=params;science=nextScience;allowed=eligible
@@ -161,9 +185,51 @@ class EditorDetailController(
             if (session != null || opening != null) retire(reason=DetailRetirementReason.ELIGIBILITY_CHANGED)
             return
         }
-        if(originalGrid && (comparing || effectiveZoom()<ORIGINAL_MIN_ZOOM || initialRegion(checkNotNull(source))==null)) {
-            if(session!=null || opening!=null)retire(reason=DetailRetirementReason.ZOOM_OUT)
-            return
+        val photo=source ?: return
+        val zoom=effectiveZoom()
+        val visible=if(originalGrid && !comparing && zoom>=ORIGINAL_MIN_ZOOM)initialRegion(photo) else null
+        val hidden=originalGrid && visible==null
+        if(hidden) {
+            if(comparing || !zoom.isFinite() || zoom<2.0 || photo.linearFile==null || !warmUnderlay()) {
+                if(session!=null || opening!=null)retire(reason=DetailRetirementReason.ZOOM_OUT)
+                return
+            }
+            if(session!=null || openingStarted) {
+                if(!standby) {
+                    // Downgrading an already open visible context consumes the
+                    // same one-shot allowance as an explicit speculative build.
+                    warmAttempted=true
+                    standby=true
+                    firstPresentation?.finish(DetailTimingTerminal.RETIRED)
+                    firstPresentation=null
+                    scheduler?.let { s -> s.setPaused(true);s.key?.let { s.update(it,null) } }
+                    if(session!=null)expireStandby()
+                }
+                return
+            }
+            if(warmAttempted || failedGeneration==generation) {
+                if(opening!=null)retire(reason=DetailRetirementReason.ZOOM_OUT)
+                return
+            }
+        } else if(standby) {
+            // A pinch that just crosses the threshold can still change center. The
+            // in-flight full-grid preparation remains useful even if the proof moves.
+            if(moving && (session!=null || openingStarted))return
+            // A shifted view can cross more grid boundaries than the hint.
+            // Give the normal planner one opportunity to pick a fitting shape.
+            if(visible!=null && (session?.regionGrid?.cellCount(visible) ?: 0L)>MAX_VISIBLE_CELLS) {
+                retire(reason=DetailRetirementReason.MOTION)
+                demand(false)
+                return
+            }
+            standby=false
+            expiry?.cancel();expiry=null
+            if(session!=null || openingStarted) {
+                val context=session?.diagnosticContext ?: openingTiming?.context
+                firstPresentation=DetailTiming(DetailAttemptKind.FIRST_PRESENTATION,context).apply {
+                    mark(if(session!=null)DetailTimingPoint.WARM_READY else DetailTimingPoint.WARM_IN_PROGRESS)
+                }
+            }
         }
         if(effectiveZoom() < 1.15) {
             if(retainContextWhileEditing()) {
@@ -181,9 +247,11 @@ class EditorDetailController(
             changed();return
         }
         scheduler?.let { active ->
-            active.setPaused(true)
-            active.key?.let { active.update(it,visibleRegion(it)) }
-            active.setPaused(moving)
+            // A same-key rebind isn't a gesture. Avoid cancelling the stationary
+            // prefetch timer. On motion pause before updating a changed rectangle.
+            if(moving || !originalGrid)active.setPaused(true)
+            active.key?.let { active.update(it,if(originalGrid)visible else visibleRegion(it)) }
+            if(!moving)active.setPaused(false)
             return
         }
         // Once native context construction starts, same-key pans only update demand.
@@ -191,24 +259,40 @@ class EditorDetailController(
         if(opening != null && openingStarted) return
         // Repeated UI binds with the same science and visible demand do not
         // restart the existing settle timer. Motion or a changed rect still does.
-        val requestedRegion=source?.let(::initialRegion)
-        if(opening!=null && !moving && settlingRegion==requestedRegion)return
+        val requestedRegion=when {
+            hidden -> initialRegion(photo,warm=true)?.warmHint(zoom)
+            originalGrid -> visible
+            else -> initialRegion(photo)
+        }
+        if(opening!=null && !moving && settlingRegion==requestedRegion &&
+            (openingTiming?.kind==DetailAttemptKind.PREWARM)==hidden)return
         openingTiming?.retiring(DetailRetirementReason.MOTION);opening?.cancel(); opening=null;openingTiming=null
-        if (moving || failedGeneration == generation) return
-        val photo=source ?: return; val params=parameters ?: return; val request=generation
-        val timing=DetailTiming(DetailAttemptKind.OPEN)
+        if (moving || failedGeneration == generation || (hidden && requestedRegion==null)) return
+        val params=parameters ?: return; val request=generation
+        standby=hidden
+        val timing=DetailTiming(if(hidden)DetailAttemptKind.PREWARM else DetailAttemptKind.OPEN)
         openingTiming=timing;settlingRegion=requestedRegion
         opening=scope.launch(timing) {
             var opened: EditorDetailSession? = null
             try {
-                delay(settleMillis)
+                // The whole-frame owner has already settled and drained before this
+                // original request. Keep a short quiet window after the final gesture.
+                delay(when {
+                    hidden -> STANDBY_SETTLE_MS
+                    originalGrid -> minOf(settleMillis,48L)
+                    else -> settleMillis
+                })
                 timing.mark(DetailTimingPoint.SETTLE_END)
                 if(forceLegacy || originalGrid)while(!retirementReady()){retirementJobs.toList().forEach{it.join()}}
                 ensureActive()
+                if(hidden) {
+                    if(!warmUnderlay() || !retryIdle())return@launch
+                    warmAttempted=true
+                }
                 openingStarted=true;changed()
                 // Resolve the current viewport after settling, on Main. This key
                 // carries geometry only and is never published or used in a cache.
-                val firstRegion=initialRegion(photo)
+                val firstRegion=if(hidden)requestedRegion else initialRegion(photo)
                 opened=when {
                     originalGrid -> provider.openOriginal(photo,params,firstRegion ?: return@launch)
                     forceLegacy -> provider.openLegacy(photo,params)
@@ -220,10 +304,13 @@ class EditorDetailController(
                 if(originalGrid) {
                     require(adopted.regionOutput && adopted.key.algorithmRevision==ORIGINAL_REGION_REVISION &&
                         adopted.key.virtualFullWidth==photo.originalWidth && adopted.key.virtualFullHeight==photo.originalHeight)
+                    if(promotedWhileOpening && initialRegion(photo)?.let { region ->
+                        (adopted.regionGrid?.cellCount(region) ?: 0L)>MAX_VISIBLE_CELLS
+                    }==true)throw DetailUnavailable("BUDGET_EXCEEDED")
                 } else require(maxOf(adopted.key.virtualFullWidth,adopted.key.virtualFullHeight)<=1536)
                 session=adopted; opened=null
                 timing.finish(DetailTimingTerminal.OPEN_READY)
-                firstPresentation=timing.presentation()
+                if(!standby && firstPresentation==null)firstPresentation=timing.presentation()
                 val created=DetailOutputScheduler(object:TileProvider {
                     override fun startTiming()=adopted.diagnosticContext?.let{DetailTiming(if(adopted.regionOutput)DetailAttemptKind.REGION else DetailAttemptKind.TILE,it)}
                     override fun render(k:RenderKey,rect:PixelRect,cancelled:()->Boolean)=renderTimed(k,rect,cancelled,null)
@@ -243,11 +330,12 @@ class EditorDetailController(
                     changed()
                 })
                 scheduler=created
-                created.setPaused(latestMoving || comparing || (effectiveZoom()<1.15 && retainContextWhileEditing()))
-                created.update(adopted.key,visibleRegion(adopted.key))
+                created.setPaused(standby || latestMoving || comparing || (effectiveZoom()<1.15 && retainContextWhileEditing()))
+                created.update(adopted.key,if(standby)null else visibleRegion(adopted.key))
+                if(standby)expireStandby()
                 adopted.onRetired {
                     scope.launch {
-                        if(session === adopted) { fallbackReason=DetailFailure.MemoryPressure;retire(resetFailure=false,reason=DetailRetirementReason.RESOURCE_PRESSURE) }
+                        if(session === adopted) { fallbackReason=DetailFailure.MemoryPressure;retire(resetFailure=standby,reason=DetailRetirementReason.RESOURCE_PRESSURE) }
                     }
                 }
                 changed()
@@ -258,17 +346,41 @@ class EditorDetailController(
                 // bounded retry only for that still-current viewport.
                 if(originalGrid && isActive && request==generation && opening===currentCoroutineContext()[Job]) {
                     fallbackReason=DetailFailure.MemoryPressure
-                    retire(resetFailure=false,reason=DetailRetirementReason.RESOURCE_PRESSURE)
+                    retire(resetFailure=standby,reason=DetailRetirementReason.RESOURCE_PRESSURE)
                 }
                 throw c
             }
-            catch(e: Exception) { timing.failed(e);if(request==generation) {fallbackReason=detailFailure(e);retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)} }
-            catch(e: LinkageError) { timing.failed(e);if(request==generation) {fallbackReason=detailFailure(e);retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)} }
-            catch(e: OutOfMemoryError) { timing.failed(e);if(request==generation) {fallbackReason=detailFailure(e);retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)} }
+            catch(e: Exception) { openingFailed(timing,request,e) }
+            catch(e: LinkageError) { openingFailed(timing,request,e) }
+            catch(e: OutOfMemoryError) { openingFailed(timing,request,e) }
             finally { opened?.let(::closeOffMain); if(opening === currentCoroutineContext()[Job]) {opening=null;openingStarted=false;openingTiming=null} }
         }.also(timing::monitor)
     }
-    private fun initialRegion(photo:PhotoSource):PixelRect? {
+    private fun expireStandby() {
+        expiry?.cancel()
+        val request=generation
+        expiry=scope.launch {
+            delay(STANDBY_RETAIN_MS)
+            if(request==generation && standby)retire(reason=DetailRetirementReason.ZOOM_OUT)
+        }
+    }
+    private fun openingFailed(timing:DetailTiming,request:Long,error:Throwable) {
+        timing.failed(error)
+        if(request!=generation)return
+        val failure=detailFailure(error)
+        fallbackReason=failure
+        // A speculative geometry/admission miss is not a failed user request.
+        // A GPU with unknown completion remains quarantined even while hidden.
+        val optional=standby && failure!=DetailFailure.GpuCompletionUncertain
+        val retryVisible=promotedWhileOpening &&
+            (failure==DetailFailure.MemoryAdmission || failure==DetailFailure.MemoryBudget ||
+                failure==DetailFailure.Unsupported)
+        retire(resetFailure=optional || retryVisible,reason=DetailRetirementReason.PROVIDER_ERROR)
+        // Once promoted, a failed prediction must not blacklist the real,
+        // often smaller region. Its normal OPEN can never take this branch.
+        if(retryVisible)demand(latestMoving)
+    }
+    private fun initialRegion(photo:PhotoSource,warm:Boolean=false):PixelRect? {
         val size=if(originalGrid) {
             if(!PhotoLimits.validSource(photo.originalWidth,photo.originalHeight) ||
                 maxOf(photo.originalWidth,photo.originalHeight)<=1536)return null
@@ -276,7 +388,7 @@ class EditorDetailController(
         } else photo.outputSize(1536)
         val geometry=RenderKey("open-hint","open-hint","open-hint","open-hint","open-hint",size.width,size.height)
         val visible=visibleRegion(geometry)?.takeIf{it.left>=0 && it.top>=0 && it.right<=size.width && it.bottom<=size.height && it.width>0 && it.height>0} ?: return null
-        if(originalGrid) {
+        if(originalGrid && !warm) {
             val sample=visible.sampleRect(geometry)
             if(!originalSampleFits(sample.width,sample.height))return null
         }
@@ -287,7 +399,7 @@ class EditorDetailController(
         firstPresentation=null
         scheduler?.onTileDrawn()
     }
-    fun forEachDrawable(draw: (TileResult)->Unit) { if(!comparing)scheduler?.forEachDrawable(draw) }
+    fun forEachDrawable(draw: (TileResult)->Unit) { if(!comparing && !standby)scheduler?.forEachDrawable(draw) }
     fun releaseForPressure() { fallbackReason=DetailFailure.MemoryPressure;retire(resetFailure=false,reason=DetailRetirementReason.EXTERNAL_INVALIDATION) }
     private fun closeOffMain(value: EditorDetailSession) {
         retirementJobs.removeAll{it.isCompleted}
@@ -295,6 +407,7 @@ class EditorDetailController(
     }
     private fun retirementReady():Boolean {retirementJobs.removeAll{it.isCompleted};return retirementJobs.isEmpty()}
     private fun retire(resetFailure: Boolean = true,reason:DetailRetirementReason=DetailRetirementReason.PROVIDER_ERROR) {
+        expiry?.cancel();expiry=null;standby=false
         openingTiming?.retiring(reason);openingTiming=null;settlingRegion=null
         firstPresentation?.retiring(reason)
         firstPresentation?.finish(DetailTimingTerminal.RETIRED);firstPresentation=null

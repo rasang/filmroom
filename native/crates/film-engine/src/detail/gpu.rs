@@ -25,7 +25,22 @@ pub(super) fn check_completion(cancel: &CancellationToken) -> Result<(), DetailE
 }
 struct CachedTile { values: Vec<f32>, touched: u64 }
 #[derive(Default)]
-struct Cache { tiles: BTreeMap<(usize, usize), CachedTile>, bytes: usize, clock: u64 }
+struct Cache {
+    tiles: BTreeMap<(usize, usize), CachedTile>,
+    bytes: usize,
+    clock: u64,
+    input: Option<SourceWindow>,
+}
+
+// This window belongs to one leased, immutable source and one serial worker. The
+// Vec moves between the renderer and the cache. There is no second source copy.
+struct SourceWindow { rect: Rect, values: Vec<f32> }
+
+impl Cache {
+    fn input_bytes(&self) -> usize {
+        self.input.as_ref().map_or(0, |src| src.values.capacity()*4)
+    }
+}
 
 pub(super) struct GpuDetail {
     // Single-worker context. Keep the same inode across all prepass and ROI reads.
@@ -50,32 +65,80 @@ pub(super) struct GpuDetail {
 
 fn read_rect(source: &File, full_width: usize, full_height: usize, rect: Rect,
              cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
+    read_window(source, full_width, full_height, rect, None, cancel)
+}
+
+fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
+               prior: Option<SourceWindow>, cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
     check_completion(cancel)?;
-    if !rect.valid(full_width, full_height) {return Err(DetailError::InvalidGeometry("GPU source rectangle".into()));}
+    if !rect.valid(full_width, full_height) {
+        return Err(DetailError::InvalidGeometry("GPU source rectangle".into()));
+    }
     let len = rect.w.checked_mul(rect.h).and_then(|n|n.checked_mul(3))
         .ok_or_else(||DetailError::InvalidGeometry("GPU rectangle overflow".into()))?;
-    let mut values: Vec<f32> = Vec::new();
-    values.try_reserve_exact(len).map_err(|_|DetailError::Processing("GPU source allocation failed".into()))?;
-    values.resize(len, 0.);
-    #[cfg(not(unix))]
-    let mut file = source;
     if source.metadata()?.len() != full_width as u64 * full_height as u64 * 12 {
         return Err(DetailError::InvalidGeometry("GPU source length changed".into()));
     }
-    for row in 0..rect.h {
+    // Identical strides allow memmove even on diagonal pans. A changed shape
+    // (including clipped outer edges) drops the old plane before allocating.
+    let (mut values, previous) = match prior.filter(|s| s.rect.w==rect.w && s.rect.h==rect.h) {
+        Some(window) => (window.values, Some(window.rect)),
+        None => {
+            let mut v=Vec::new();
+            v.try_reserve_exact(len).map_err(|_|DetailError::Processing("GPU source allocation failed".into()))?;
+            v.resize(len,0.);
+            (v,None)
+        }
+    };
+    #[cfg(not(unix))]
+    let mut file = source;
+    let read = |position:u64, dst:&mut [f32]| -> Result<(),DetailError> {
         check_completion(cancel)?;
-        let position=(((rect.y+row)*full_width+rect.x)*12) as u64;
-        let offset=row*rect.w*3;
-        let target=bytemuck::cast_slice_mut(&mut values[offset..offset+rect.w*3]);
-        // A narrow tile skips the full source stride on every row. A positional
-        // read avoids one lseek per row and never mutates the leased file offset.
+        let bytes=bytemuck::cast_slice_mut(dst);
         #[cfg(unix)]
-        source.read_exact_at(target,position)?;
+        source.read_exact_at(bytes,position)?;
         #[cfg(not(unix))]
-        {file.seek(SeekFrom::Start(position))?; file.read_exact(target)?;}
+        {file.seek(SeekFrom::Start(position))?; file.read_exact(bytes)?;}
+        if cfg!(target_endian="big") {
+            for sample in dst.iter_mut() {*sample=f32::from_bits(sample.to_bits().swap_bytes());}
+        }
+        if !spektrafilm_gpu::finite_f32(dst) {
+            return Err(DetailError::Processing("GPU source is nonfinite".into()));
+        }
+        Ok(())
+    };
+    #[cfg(not(unix))]
+    let mut read=read;
+    if rect.w==full_width && previous.is_none() {
+        // Full-width camera strips are contiguous. Bound each read and its
+        // finite check to 512 KiB before another opportunity for cancellation.
+        let mut offset=(rect.y*full_width*12) as u64;
+        for chunk in values.chunks_mut(128*1024) {
+            read(offset,chunk)?;
+            offset+=std::mem::size_of_val(chunk) as u64;
+        }
+        return Ok(values);
     }
-    if cfg!(target_endian="big") {for value in &mut values {*value=f32::from_bits(value.to_bits().swap_bytes());}}
-    if values.iter().any(|v|!v.is_finite()) {return Err(DetailError::Processing("GPU source is nonfinite".into()));}
+    let overlap=previous.filter(|old| old.x.abs_diff(rect.x)<rect.w && old.y.abs_diff(rect.y)<rect.h);
+    let reverse=overlap.is_some_and(|old|rect.y<old.y);
+    for i in 0..rect.h {
+        let row=if reverse {rect.h-1-i} else {i};
+        let y=rect.y+row;
+        let offset=row*rect.w*3;
+        let (start,end)=if let Some(old)=overlap.filter(|r| y>=r.y && y<r.y+r.h) {
+            let width=rect.w-rect.x.abs_diff(old.x);
+            let left=rect.x.max(old.x);
+            let src=((y-old.y)*rect.w+left-old.x)*3;
+            let dest=left-rect.x;
+            values.copy_within(src..src+width*3,offset+dest*3);
+            // Only one contiguous gap per equal-width row.
+            if dest==0 {(width,rect.w)} else {(0,dest)}
+        } else {(0,rect.w)};
+        if start<end {
+            let pos=((y*full_width+rect.x+start)*12) as u64;
+            read(pos,&mut values[offset+start*3..offset+end*3])?;
+        } else {check_completion(cancel)?;}
+    }
     Ok(values)
 }
 
@@ -293,7 +356,8 @@ impl GpuDetail {
         // backend/algorithm identity. Availability or a prepass submit is not proof.
         let core=ctx.payload(ctx.core(key.0,key.1));
         let proof_started=Instant::now();
-        let values=match ctx.render_one(pipe,core,None,cancel,&mut DetailPerformance::default()) {
+        let mut window=None;
+        let values=match ctx.render_one(pipe,core,None,cancel,&mut DetailPerformance::default(),&mut window) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -301,6 +365,7 @@ impl GpuDetail {
         };
         if ctx.completed_submits()==0 {return Err(BuildFailure::Fallback("gpu_no_confirmed_scientific_submits"));}
         {let mut cache=ctx.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
+         cache.input=window;
          ctx.insert(&mut cache,key,values);}
         ctx.performance.proof_tile_ms=Some(proof_started.elapsed().as_secs_f64()*1000.);
         ctx.performance.gpu_submit_delta=Some(backend.thread_submits().saturating_sub(before));
@@ -323,7 +388,9 @@ impl GpuDetail {
     fn insert(&self,cache:&mut Cache,key:(usize,usize),values:Vec<f32>) {
         let bytes=values.capacity()*4;
         if bytes>self.cache_limit {return;}
-        while cache.bytes+bytes>self.cache_limit || (self.original_grid && cache.tiles.len()>=MAX_CACHE_ENTRIES) {
+        if bytes+cache.input_bytes()>self.cache_limit {cache.input=None;}
+        let limit=self.cache_limit-cache.input_bytes();
+        while cache.bytes+bytes>limit || (self.original_grid && cache.tiles.len()>=MAX_CACHE_ENTRIES) {
             let Some(old)=cache.tiles.iter().min_by_key(|(_,v)|v.touched).map(|(k,_)|*k) else {break};
             if let Some(v)=cache.tiles.remove(&old) {cache.bytes-=v.values.capacity()*4;}
         }
@@ -333,13 +400,14 @@ impl GpuDetail {
         cache.tiles.insert(key,CachedTile{values,touched:cache.clock});
     }
     fn render_one(&self,pipe:&Pipeline,core:Rect,camera:Option<PreviewCameraField<'_>>,
-                  cancel:&CancellationToken,performance:&mut DetailPerformance)->Result<Vec<f32>,DetailError> {
+                  cancel:&CancellationToken,performance:&mut DetailPerformance,
+                  window:&mut Option<SourceWindow>)->Result<Vec<f32>,DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
         let outer=core.expand(self.halo,self.width,self.height);
         if outer.w>self.expanded_width || outer.h>self.expanded_height {return Err(DetailError::GpuExecutionFailed);}
         let source_started=Instant::now();
-        let input=read_rect(&self.source,self.width,self.height,outer,cancel)?;
+        let input=read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?;
         *performance.source_read_ms.get_or_insert(0.)+=source_started.elapsed().as_secs_f64()*1000.;
         let chain_started=Instant::now();
         let before=self.backend.thread_submits();
@@ -410,6 +478,11 @@ impl GpuDetail {
         }
         check_completion(cancel)?;
         *performance.result_copy_ms.get_or_insert(0.)+=copy_started.elapsed().as_secs_f64()*1000.;
+        // Keep at most one successfully validated expanded input, never more
+        // than half the stage cache. Small budgets preserve output tiles only.
+        if self.original_grid && self.halo>0 && input.capacity()*4<=self.cache_limit/2 {
+            *window=Some(SourceWindow{rect:outer,values:input});
+        }
         Ok(values)
     }
     pub(super) fn render_into(&self,pipe:&Pipeline,request:Rect,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<DetailPerformance,DetailError> {
@@ -479,11 +552,15 @@ impl GpuDetail {
                 let cell=self.core(key.0,key.1);
                 let payload=self.payload(cell);
                 *performance.tile_cache_misses.as_mut().unwrap()+=1;
-                let values=self.render_one(pipe,payload,camera,cancel,&mut performance)?;
+                let mut window=cache.input.take();
+                let values=self.render_one(pipe,payload,camera,cancel,&mut performance,&mut window)?;
                 let started=Instant::now();
                 copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                 *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
                 check_completion(cancel)?;
+                // Commit the pair only after the output copy and its last
+                // cancellation check. Multi-cell callers keep the entire output LRU.
+                if total==1 {cache.input=window;}
                 self.insert(&mut cache,key,values);
             }
         }
@@ -494,10 +571,11 @@ impl GpuDetail {
     }
     pub(super) fn clear_cache(&self)->Result<(),DetailError> {
         let mut c=self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
-        c.tiles.clear();c.bytes=0;Ok(())
+        c.tiles.clear();c.input=None;c.bytes=0;Ok(())
     }
     pub(super) fn cache_bytes(&self)->Result<usize,DetailError> {
-        Ok(self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?.bytes)
+        let cache=self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
+        Ok(cache.bytes+cache.input_bytes())
     }
 }
 /// The first and last cells supply the outer gutter. Interior overlaps never
@@ -600,6 +678,51 @@ mod tests {
         assert_eq!(original_shape(narrow,full,[1,1],510),Some([1,1]));
         assert!(original_shape(Rect{w:17,..narrow},full,[1,1],510).is_none());
         assert!(original_shape(view,full,[19,19],500).is_none());
+    }
+
+    #[test]
+    fn original_grid_reuses_overlap_in_all_directions_including_nonfinite_boundaries() {
+        let root=root();
+        let (path,_)=source(&root.0,65,47);
+        let file=File::open(&path).unwrap();
+        let fresh=|r|read_rect(&file,65,47,r,&CancellationToken::new()).unwrap();
+        let first=Rect{x:20,y:10,w:21,h:16};
+        let window=||Some(SourceWindow{rect:first,values:fresh(first)});
+        for y in [0,9,10,11,18,25,26,31] {
+            for x in [0,8,19,20,21,30,40,41,44] {
+                let r=Rect{x,y,..first};
+                let prior=window();
+                let address=prior.as_ref().unwrap().values.as_ptr();
+                let actual=read_window(&file,65,47,r,prior,&CancellationToken::new()).unwrap();
+                assert_eq!(actual.as_ptr(),address);
+                assert_eq!(actual,fresh(r),"overlap at {x},{y}");
+            }
+        }
+        let edge=Rect{x:12,y:9,w:13,h:12};
+        assert_eq!(read_window(&file,65,47,edge,window(),&CancellationToken::new()).unwrap(),fresh(edge));
+        let interrupted=CancellationToken::new();
+        interrupted.cancel_after_checks(6);
+        assert!(matches!(read_window(&file,65,47,first,window(),&interrupted),Err(DetailError::Cancelled)));
+        let prev=window();
+        let r=Rect{x:21,..first};
+        use std::io::{Seek,SeekFrom,Write};
+        let mut writer=fs::OpenOptions::new().write(true).open(path).unwrap();
+        writer.seek(SeekFrom::Start((((r.y+r.h-1)*65+r.x+r.w)*12-4) as u64)).unwrap();
+        writer.write_all(&f32::INFINITY.to_le_bytes()).unwrap();
+        assert!(read_window(&file,65,47,r,prev,&CancellationToken::new()).is_err());
+    }
+
+    #[test]
+    fn original_grid_contiguous_strips_keep_partial_chunks_and_cancellation() {
+        let root=root();
+        let (path,data)=source(&root.0,2049,105);
+        let file=File::open(&path).unwrap();
+        let r=Rect{x:0,y:7,w:2049,h:96};
+        let got=read_rect(&file,2049,105,r,&CancellationToken::new()).unwrap();
+        assert_eq!(got,&data[7*2049*3..103*2049*3]);
+        let token=CancellationToken::new();
+        token.cancel_after_checks(3);
+        assert!(matches!(read_rect(&file,2049,105,r,&token),Err(DetailError::Cancelled)));
     }
 
     #[cfg(unix)]

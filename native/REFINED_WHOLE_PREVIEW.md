@@ -115,10 +115,10 @@ keeps the whole frame visible. It cannot switch to a differently sampled
 grid or to a full-size CPU render.
 
 The optional `originalGrid` build result describes the fixed logical core
-size and proof rectangle. The first viewport may choose a shape with fewer
+size and proof rectangle. The initial viewport or a bounded center hint may choose a shape with fewer
 cells within the existing expanded-pixel bound. A later pan never changes
 this shape. Each GPU job reserves the real display gutter before adding
-the scientific halo. Request only cells intersecting the logical rectangle.
+the scientific halo. Visible demand requests the cells intersecting the logical rectangle.
 The outermost cells supply the extra sampling pixels. Keep the existing
 1,048,576 expanded-pixel limit and cap a viewport at 128 logical cells.
 
@@ -134,6 +134,30 @@ Eligible paths limit optical work to the required FIR support and pack the
 DIR finish window using global grain coordinates. Heavy or nonlocal effects
 keep their full support and cancellation boundaries. No changes to the
 interactive preview tiers, export policy or memory ceiling are required.
+
+### Reusing work during deep zoom
+
+A settled 3072 frame with a leased linear source can prepare an original-grid
+context before the visible region fits. The camera boxes, proof, meter and
+grain phase all use the original grid. A real request can join an in-flight
+build. Once the viewport has been drawn, Android can request up to eight
+adjacent cells sequentially under the existing idle lease. Foreground work
+can preempt either operation. Keep the reservation until native completion.
+
+For bounded pointwise camera boxes above 3072, include a short partial
+right column in a full-width strip when reducing the strip height by whole
+box rows pays for the padded width. Each box keeps its tap order. Contiguous
+reads check cancellation and finite values every 512 KiB. Original cells
+can move one previous source window in place and read the missing strips.
+It is charged by capacity to at most half the stage cache. A different
+shape, failed read or cancelled computation discards the window.
+
+Eligible original-grid blur passes compute four adjacent outputs in one
+invocation. The sliding window shares source samples and preserves the
+kernel order for every independent sum. Each reflection uses the rows
+required by its own vertical radius and the reduced DIR filter support,
+including both bilinear taps. Dispatch fences and the 1 MP bound stay
+unchanged. The regular interactive and export paths keep their shaders.
 
 ## Reusing completed stages
 

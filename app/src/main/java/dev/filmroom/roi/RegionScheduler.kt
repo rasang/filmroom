@@ -3,12 +3,18 @@ package dev.filmroom.roi
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import dev.filmroom.diagnostics.*
 import dev.filmroom.engine.DetailUnavailable
 import dev.filmroom.engine.OriginalRegionGrid
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+
+private const val PREFETCH_IDLE_MS=250L
+private const val PREFETCH_STEP_MS=16L
+private const val PREFETCH_LIMIT_MS=900L
+private const val PREFETCH_CELLS=8
 
 /** One current viewport, one worker. Published bitmap ownership belongs to Canvas/GC. */
 class RegionScheduler(
@@ -32,12 +38,17 @@ class RegionScheduler(
     private var closed=false
     private var flight:OriginalPatch?=null
     private var token=AtomicBoolean(false)
+    private var idleFlight=false
+    private var prefetch:Prefetch?=null
+    private var drawnRevision=-1L
+    private var lastDrawn:PixelRect?=null
+    private val unused=linkedSetOf<PixelRect>()
     var key:RenderKey?=null;private set
     var viewportRevision=0L;private set
     var cacheBytes=0L;private set
     var lastFailure:Throwable?=null;private set
     var lastError:String?=null;private set
-    val runningCount get()=if(flight!=null)1 else 0
+    val runningCount get()=if(flight!=null && !idleFlight)1 else 0
     private fun mainOnly(){check(Looper.myLooper()==Looper.getMainLooper())}
     val ready get()=hasDemand && pending.isEmpty() && lastError==null
     val hasDemand get()=demand!=null
@@ -50,6 +61,7 @@ class RegionScheduler(
         visible?.let{require(it.left>=0 && it.top>=0 && it.right<=k.virtualFullWidth && it.bottom<=k.virtualFullHeight && it.width>0 && it.height>0)}
         val view=visible?.takeUnless{original && grid!=null && grid.cellCount(it)>MAX_VISIBLE_CELLS}
         if(k!=key || view!=demand) {
+            prefetch?.finish(DetailTimingTerminal.STALE)
             viewportTiming?.finish(DetailTimingTerminal.STALE)
             viewportTiming=null
             lastError=null
@@ -57,6 +69,8 @@ class RegionScheduler(
             if(k!=key) {
                 token.set(true)
                 cache.clear()
+                unused.clear()
+                lastDrawn=null
                 cacheBytes=0
             }
             key=k
@@ -69,6 +83,7 @@ class RegionScheduler(
                 val patches=plan
                 if(patches!=null) {
                     for(p in patches) {
+                        unused.remove(p.cell) // This cell can now be drawn, including a clipped overlap.
                         if(cache[p.cell]?.coreRect==p.output)pinned+=p.cell
                         else pending[p.cell]=p
                     }
@@ -76,6 +91,7 @@ class RegionScheduler(
                     val hit=cache.entries.firstOrNull{it.value.coreRect.covers(view)}?.key
                     if(hit!=null) {
                         cache[hit] // refresh recency
+                        unused.remove(hit)
                         pinned+=hit
                     } else pending[view]=OriginalPatch(view,view)
                 }
@@ -87,7 +103,12 @@ class RegionScheduler(
         pump()
     }
 
-    fun setPaused(value:Boolean){mainOnly();if(closed)return;paused=value;if(!paused)pump()}
+    fun setPaused(value:Boolean){
+        mainOnly()
+        if(closed)return
+        paused=value
+        if(paused)prefetch?.finish(DetailTimingTerminal.CANCELLED) else pump()
+    }
 
     fun drawableTiles():List<TileResult> = buildList { forEachDrawable { add(it) } }
 
@@ -112,14 +133,96 @@ class RegionScheduler(
     }
 
     fun onTileDrawn() {
-        val timing=viewportTiming ?: return
-        timing.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
-        if(ready){timing.drawn();viewportTiming=null}
+        viewportTiming?.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
+        if(!ready)return
+        viewportTiming?.drawn()
+        viewportTiming=null
+        if(paused || closed || plan==null || drawnRevision==viewportRevision)return
+        drawnRevision=viewportRevision
+        val view=checkNotNull(demand)
+        prefetch=Prefetch(checkNotNull(key),view,lastDrawn).also{main.postDelayed(it,PREFETCH_IDLE_MS)}
+        lastDrawn=view
+    }
+
+    /** A single speculative batch after a complete Canvas draw. Each cell borrows
+     * the same idle-only native reservation as a visible cell. Never enqueue a
+     * second native call while the previous one, even if cancelled, is draining. */
+    private inner class Prefetch(val k:RenderKey,val view:PixelRect,val previous:PixelRect?):Runnable {
+        private val candidates=ArrayDeque<PixelRect>()
+        private var started:Long?=null
+        private var timing:DetailTiming?=null
+
+        private fun select() {
+            // Only replace unused predictions. Keep the real pan history intact.
+            var spare=byteBudget-cacheBytes+unused.sumOf{it.outputBytes(k)}
+            val limit=minOf(PREFETCH_CELLS,MAX_VISIBLE_CELLS-cache.size+unused.size)
+            val selected=linkedSetOf<PixelRect>()
+            for(cell in checkNotNull(grid).neighbours(k,view,previous)) {
+                if(selected.size>=limit)break
+                if(cell in cache && cell !in unused)continue
+                val bytes=cell.outputBytes(k)
+                if(bytes>spare)continue
+                selected+=cell
+                spare-=bytes
+                if(cell !in cache)candidates+=cell
+            }
+            for(cell in unused-selected) {
+                unused.remove(cell)
+                cacheBytes-=cache.remove(cell)!!.bitmap.allocationByteCount
+            }
+        }
+
+        override fun run() {
+            if(prefetch!==this)return
+            if(closed || paused || !ready || flight!=null || key!=k || drawnRevision!=viewportRevision) {
+                finish(DetailTimingTerminal.STALE)
+                return
+            }
+            val now=SystemClock.uptimeMillis()
+            if(started==null) {
+                started=now
+                select()
+                if(candidates.isNotEmpty())timing=provider.startTiming()?.prefetch()
+            }
+            if(candidates.isEmpty() || now-checkNotNull(started)>=PREFETCH_LIMIT_MS) {
+                finish(DetailTimingTerminal.PREFETCH_READY)
+                return
+            }
+            val cell=candidates.removeFirst()
+            timing?.mark(DetailTimingPoint.RENDER_QUEUED)
+            submit(k,OriginalPatch(cell,cell),this)
+        }
+
+        fun adopt(cell:PixelRect,tile:TileResult) {
+            // No foreground mutation is possible without cancelling this batch.
+            cache[cell]=tile
+            unused+=cell
+            cacheBytes+=tile.bitmap.allocationByteCount
+            timing?.includePatch(tile.diagnosticTiming)
+            if(candidates.isEmpty())finish(DetailTimingTerminal.PREFETCH_READY)
+            else main.postDelayed(this,PREFETCH_STEP_MS)
+        }
+
+        fun finish(terminal:DetailTimingTerminal,failure:DetailDiagnosticFailure?=null) {
+            if(prefetch!==this)return
+            prefetch=null
+            main.removeCallbacks(this)
+            if(idleFlight)token.set(true)
+            timing?.mark(DetailTimingPoint.PREFETCH_END)
+            timing?.finish(terminal,failure)
+        }
     }
 
     private fun store(patch:OriginalPatch,tile:TileResult) {
         val bytes=tile.bitmap.allocationByteCount.toLong()
         cache.remove(patch.cell)?.let{cacheBytes-=it.bitmap.allocationByteCount}
+        unused.remove(patch.cell)
+        // A never-drawn prediction is cheaper to discard than a real pan-back hit.
+        while(unused.isNotEmpty() && (cacheBytes+bytes>byteBudget || cache.size>=MAX_VISIBLE_CELLS)) {
+            val cell=unused.first()
+            unused.remove(cell)
+            cacheBytes-=cache.remove(cell)!!.bitmap.allocationByteCount
+        }
         // The planner charged the sum of all visible outputs. Never evict an already
         // accepted part of this view to make room for a later one.
         val entries=cache.entries.iterator()
@@ -136,6 +239,7 @@ class RegionScheduler(
     }
 
     private fun fail(error:Throwable?,message:String) {
+        prefetch?.finish(DetailTimingTerminal.RETIRED)
         lastFailure=error
         lastError=message
         viewportTiming?.finish(DetailTimingTerminal.FAILED,error?.let(::detailDiagnosticFailure))
@@ -153,55 +257,79 @@ class RegionScheduler(
         }
         if(flight!=null)return
         val patch=pending.values.firstOrNull() ?: return
+        submit(k,patch,null)
+    }
+
+    private fun submit(k:RenderKey,patch:OriginalPatch,batch:Prefetch?) {
         val rect=patch.output
         val sample=rect.sampleRect(k)
         if(rect.outputBytes(k)>byteBudget){fail(DetailUnavailable("BUDGET_EXCEEDED"),"Region bitmap budget");return}
         val cancellation=AtomicBoolean(false)
         token=cancellation
         val timing=provider.startTiming()
-        if(patches!=null)timing?.collectAsPatch()
+        if(plan!=null)timing?.collectAsPatch()
         timing?.mark(DetailTimingPoint.RENDER_QUEUED)
         flight=patch
+        idleFlight=batch!=null
+        fun rejected(error:Throwable?,message:String) {
+            val reason=error?.let(::detailDiagnosticFailure) ?: DetailDiagnosticFailure.INVALID_RESULT
+            val skip=reason==DetailDiagnosticFailure.MEMORY_ADMISSION || reason==DetailDiagnosticFailure.MEMORY_PRESSURE ||
+                reason==DetailDiagnosticFailure.CANCELLED
+            batch?.finish(if(skip)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,reason)
+            // Optional admission misses must not invalidate a complete view.
+            if(batch==null || reason==DetailDiagnosticFailure.GPU_UNCERTAIN ||
+                reason==DetailDiagnosticFailure.GPU_FAILED || reason==DetailDiagnosticFailure.ALLOCATION)fail(error,message)
+        }
         try {worker.execute {
             var result:TileResult?=null
             var error:Throwable?=null
             try {
                 check(Looper.myLooper()!=Looper.getMainLooper())
-                result=provider.renderTimed(k,rect,{cancellation.get()},timing)
+                if(batch==null || !cancellation.get())result=provider.renderTimed(k,rect,{cancellation.get()},timing)
             } catch(t:Exception){error=t}catch(t:LinkageError){error=t}catch(t:OutOfMemoryError){error=t}
             error?.let{timing?.failed(it)}
             val completed=result
             val failure=error
             main.post {
                 flight=null
-                val valid=!closed && key==k && pending[patch.cell]==patch && !cancellation.get()
+                idleFlight=false
+                val valid=!closed && key==k && !cancellation.get() &&
+                    (if(batch!=null)prefetch===batch else pending[patch.cell]==patch)
                 val accepted=completed!=null && completed.key==k && completed.coreRect==rect && completed.sampleRect==sample && completed.quality==TileQuality.Exact &&
                     !completed.bitmap.isRecycled && completed.bitmap.width==sample.width && completed.bitmap.height==sample.height &&
                     completed.bitmap.config==Bitmap.Config.ARGB_8888 && completed.bitmap.allocationByteCount.toLong()==rect.outputBytes(k)
                 if(valid && accepted) {
                     completed!!.diagnosticTiming?.mark(DetailTimingPoint.ADOPTED)
-                    viewportTiming?.includePatch(completed.diagnosticTiming)
-                    store(patch,completed)
-                    onChanged()
+                    if(batch!=null)batch.adopt(patch.cell,completed)
+                    else {
+                        viewportTiming?.includePatch(completed.diagnosticTiming)
+                        store(patch,completed)
+                        onChanged()
+                    }
                 } else {
                     completed?.diagnosticTiming?.finish(DetailTimingTerminal.STALE)
                     completed?.bitmap?.takeUnless{it.isRecycled}?.recycle()
-                    if(valid)fail(failure,failure?.message ?: "Rejected region contract")
-                    else onChanged()
+                    // A pan may have cancelled speculation after a fatal native
+                    // failure was already reported. Never continue on a lost GPU.
+                    if(valid || (batch!=null && failure!=null && !closed && key==k))
+                        rejected(failure,failure?.message ?: "Rejected region contract")
+                    else if(batch==null)onChanged()
                 }
                 pump()
             }
-        }} catch(t:RuntimeException){timing?.failed(t);flight=null;fail(t,"Worker unavailable")}
-        catch(t:OutOfMemoryError){timing?.failed(t);flight=null;fail(t,"Worker memory")}
+        }} catch(t:RuntimeException){timing?.failed(t);flight=null;idleFlight=false;rejected(t,"Worker unavailable")}
+        catch(t:OutOfMemoryError){timing?.failed(t);flight=null;idleFlight=false;rejected(t,"Worker memory")}
     }
 
     override fun close(){
         mainOnly()
         closed=true
         token.set(true)
+        prefetch?.finish(DetailTimingTerminal.RETIRED)
         viewportTiming?.finish(DetailTimingTerminal.RETIRED)
         viewportTiming=null
         cache.clear()
+        unused.clear()
         pinned.clear()
         pending.clear()
         plan=null

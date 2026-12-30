@@ -10,9 +10,9 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /** Local attempt counters, dimensions and fixed enums only. No photo IDs, hashes, positions or raw strings. */
-enum class DetailAttemptKind { OPEN, REGION, TILE, FIRST_PRESENTATION, VIEWPORT }
-enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED, FIRST_PATCH_DRAW }
-enum class DetailTimingTerminal { OPEN_READY, DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE, RETIRED }
+enum class DetailAttemptKind { OPEN, REGION, TILE, FIRST_PRESENTATION, VIEWPORT, PREWARM, PREFETCH }
+enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED, FIRST_PATCH_DRAW, WARM_READY, WARM_IN_PROGRESS, PREFETCH_END }
+enum class DetailTimingTerminal { OPEN_READY, PREFETCH_READY, DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE, RETIRED }
 enum class DetailActualBackend { CPU, WGPU }
 enum class DetailActualQuality { EXACT_SAME_WORKING_GRID, APPROXIMATE_SAME_WORKING_GRID }
 enum class DetailSourceRoute { EXISTING_LINEAR, DECODE_ORIGINAL }
@@ -125,6 +125,7 @@ class DetailTiming(
     internal fun collectAsPatch(){patchOnly=true}
     private var viewportCells:Int?=null
     private var reusedCells:Int?=null
+    internal fun prefetch()=DetailTiming(DetailAttemptKind.PREFETCH,context,now,started,record)
     internal fun viewport(cells:Int,reused:Int)=DetailTiming(DetailAttemptKind.VIEWPORT,context,now,started,record).also{
         it.viewportCells=cells
         it.reusedCells=reused
@@ -132,7 +133,7 @@ class DetailTiming(
     internal fun includePatch(output:DetailTiming?) {
         val observed=output?.outputObservation() ?: return
         synchronized(this) {
-            if(finished || kind!=DetailAttemptKind.VIEWPORT || observed.context!=context)return
+            if(finished || (kind!=DetailAttemptKind.VIEWPORT && kind!=DetailAttemptKind.PREFETCH) || observed.context!=context)return
             backend=observed.backend
             quality=observed.quality
             reason=observed.reason
@@ -159,6 +160,12 @@ class DetailTiming(
         synchronized(this) {
             if(finished || kind!=DetailAttemptKind.FIRST_PRESENTATION || observed.context!=context)return
             if(observed.backend!=null){backend=observed.backend;quality=observed.quality;reason=observed.reason;requested=observed.requested;fallback=observed.fallback;submits=observed.submits}
+            width=observed.width ?: width
+            height=observed.height ?: height
+            // A warm re-entry can draw an earlier visible or speculative tile.
+            // Preserve its identity but never charge its JNI work a second time.
+            // Attempt order disambiguates equal millisecond timestamps.
+            if(output.attempt<attempt)return
             nativeMetrics=nativeMetrics+observed.metrics
             for((from,to) in listOf(DetailTimingPoint.RENDER_QUEUED to DetailTimingPoint.FIRST_REGION_QUEUED,DetailTimingPoint.JNI_ENTER to DetailTimingPoint.FIRST_REGION_JNI_ENTER,DetailTimingPoint.JNI_EXIT to DetailTimingPoint.FIRST_REGION_JNI_EXIT,DetailTimingPoint.ADOPTED to DetailTimingPoint.FIRST_REGION_ADOPTED)) {
                 observed.points[from]?.let{points.putIfAbsent(to,(observed.started-started+it).coerceAtLeast(0))}

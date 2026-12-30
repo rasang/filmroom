@@ -692,9 +692,23 @@ impl DiffusionScatteredFields {
 /// GPU, regroup whole boxes within the preflighted pixel ceiling. Keep the
 /// original order of summation inside every box, including clipped edges.
 fn preview_box_grid([w,h]:[u32;2], old:[u32;2], d:u32, limit:u64) -> [u32;2] {
-    if limit==0 || w.max(h)>3072 {return old;}
+    if limit==0 {return old;}
     let limit=limit.min(1024*1024);
     let cost=|[x,y]:[u32;2]| (w.div_ceil(x)*h.div_ceil(y),u64::from(x.min(w))*u64::from(y.min(h)));
+    if w.max(h)>3072 {
+        // The original-grid planner prefers a full-width strip. Rounding its
+        // width down to a box boundary can make a second dispatch for just
+        // 1..d-1 pixels on *every* strip. Include that last, partial box in
+        // the first dispatch and shorten the strip by whole box rows. Charge
+        // even the padded columns so neither input pixels nor reduced boxes
+        // can exceed the previous largest dispatch. The reader clips to w.
+        if old[0]>=w || w-old[0]>=d {return old;}
+        let Some(x)=old[0].checked_add(d) else {return old;};
+        let peak=cost(old).1.min(limit);
+        let y=(peak/u64::from(x)) as u32/d*d;
+        if y>0 && cost([x,y]).0<cost(old).0 {return [x,y];}
+        return old;
+    }
     // As in tile_plan, only an entire axis may exceed 1024. The clipped
     // pixel ceiling still applies to each job, including the last one.
     let mut best=old;
@@ -4307,6 +4321,64 @@ mod resident_contract_tests {
                 }
             }
             assert!(boxes.iter().all(|n|*n==1));
+        }
+    }
+
+    #[test]
+    fn original_camera_boxes_rejoin_the_50mp_mist_tail_in_both_orientations() {
+        let mut pipe = pipe();
+        pipe.params.camera.pixel_size_um_override = None;
+        pipe.params.camera.film_format_mm = 35.;
+        pipe.params.camera.diffusion_filter = crate::params::DiffusionFilterParams {
+            active: true, ..Default::default()
+        };
+        pipe.params.gpu_render_mode = crate::params::GpuRenderMode::Optimized;
+        for (w, h, previous, expected) in [(6144, 8192, 100, 54), (8192, 6144, 102, 56)] {
+            let d = pipe.gpu_diffusion_plans(w, h).0.unwrap().d;
+            assert_eq!(d, 11);
+            let rows = 1024 * 1024 / w;
+            let old = [w / d * d, rows / d * d];
+            let limit = u64::from(w * rows);
+            assert_eq!(w.div_ceil(old[0]) * h.div_ceil(old[1]), previous);
+            let [x, y] = preview_box_grid([w, h], old, d, limit);
+            assert!(x >= w && x - w < d && x * y <= old[0] * old[1]);
+            assert_eq!(w.div_ceil(x) * h.div_ceil(y), expected);
+            // The native reader receives only the clipped strip. Verify that
+            // every reduced row, including the last partial row, is written once.
+            let mut next = 0;
+            for top in (0..h).step_by(y as usize) {
+                assert_eq!(top / d, next);
+                let rows = y.min(h - top);
+                assert!(u64::from(w * rows) <= limit);
+                next += rows.div_ceil(d);
+            }
+            assert_eq!(next, h.div_ceil(d));
+        }
+    }
+
+    #[test]
+    fn original_camera_boxes_bound_tail_and_never_change_unbounded_prepasses() {
+        for d in 2u32..=32 {
+            let whole = 4096 / d * d;
+            for tail in 0..=d {
+                let w = whole + tail;
+                let h = 6093;
+                let old = [whole, 7 * d];
+                let limit = u64::from(w * old[1]);
+                assert_eq!(preview_box_grid([w, h], old, d, 0), old);
+                let [x, y] = preview_box_grid([w, h], old, d, limit);
+                if tail == 0 || tail == d {
+                    assert_eq!([x, y], old);
+                } else {
+                    assert!(x >= w && x - w < d);
+                    assert!(x * y <= old[0] * old[1] && u64::from(x * y) <= limit);
+                    assert_eq!([x % d, y % d], [0, 0]);
+                    assert!(h.div_ceil(y) < 2 * h.div_ceil(old[1]));
+                }
+                // A single remaining box row cannot shrink any further.
+                let tiny = [whole, d];
+                assert_eq!(preview_box_grid([w, h], tiny, d, limit), tiny);
+            }
         }
     }
 

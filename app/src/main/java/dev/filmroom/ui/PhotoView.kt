@@ -263,7 +263,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         detail=EditorDetailController(provider,viewport,{invalidate();onDetailStatusChanged?.invoke(detailStatus)},
             visibleRegion={if(canOverlayOriginal())viewport.visibleRect(it) else compositionVisibleRect(it)},
             effectiveZoom={if(canOverlayOriginal())viewport.zoom else compositionDetailZoom()},
-            retainContextWhileEditing={compositionEditing}).also{it.foreground(foreground)}
+            retainContextWhileEditing={compositionEditing},
+            warmUnderlay={canOverlayOriginal() && zoomFrame?.let{maxOf(it.width,it.height)}==ZoomFramePolicy.MAX_EDGE}).also{it.foreground(foreground)}
     }
     fun disableDetail(){detail?.close();detail=null;logicalAspect=null;bitmap?.let{viewport.sourceAspect(it.width.toDouble()/it.height)}}
     fun bindDetail(source: PhotoSource?, parameters: EditorState, eligible: Boolean, compareOriginal:Boolean=false, presentedBorder:Boolean=parameters.filmBorder && !compareOriginal) {

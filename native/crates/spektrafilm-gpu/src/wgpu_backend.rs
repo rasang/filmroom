@@ -292,13 +292,22 @@ fn original_scatter_group(h: &crate::HalationGpuParams) -> u32 {
 const TAIL_FIT: [(f32, f32); 3] =
     [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
 
+// The same 16×16 logical tile, grouped four outputs per invocation along
+// the filtered axis. No extra storage plane, workgroup barrier or submit.
+const ORIGINAL_FIR_H: &str = concat!(
+    "const HORIZONTAL = true; const WG_X = 4u; const WG_Y = 16u;\n",
+    include_str!("../../spektrafilm-shaders/wgsl/original_fir.wgsl.inc"));
+const ORIGINAL_FIR_V: &str = concat!(
+    "const HORIZONTAL = false; const WG_X = 16u; const WG_Y = 4u;\n",
+    include_str!("../../spektrafilm-shaders/wgsl/original_fir.wgsl.inc"));
+
 /// Keep the original stride and clamping edges. Only the number and origin
 /// of independent output invocations change. Scatter still writes all of C/D
 /// before the pointwise accumulator consumes either plane.
 #[derive(Clone, Copy)]
 struct OriginalBounceGrid {
     origin_xy: u32,
-    horizontal: (u32, u32),
+    horizontal: [(u32, u32); 4],
     vertical: (u32, u32),
 }
 
@@ -311,17 +320,20 @@ impl OriginalBounceGrid {
             || !hp.halation_amount.is_finite() || !hp.halation_first_sigma_px.is_finite()
             || !(1..=4).contains(&hp.halation_n_bounces)
             || size.iter().any(|&axis| axis > u16::MAX as u32) { return None; }
-        // DIR uses direct FIR or box reduction, a bounded FIR, and bilinear
-        // expansion. The reduced radius times its factor never exceeds the
-        // original FIR radius. Add two whole cells for both boundary taps,
-        // including the full-width phase. Keep even zero-weight tail jobs.
+        // DIR uses direct FIR or box reduction, a bounded FIR and bilinear
+        // expansion. For 2×/4× boxes the outer bilinear neighbour's far
+        // sample is at most d + d/2 - 1 pixels away for any phase. Count
+        // this once in addition to the actual reduced kernel support.
+        // Keep even zero-weight tail jobs.
         let pad = if let Some(d) = &p.dir_couplers {
             if !d.diffusion_size_px.is_finite() || !d.diffusion_tail_px.is_finite() {
                 return None;
             }
             let support = |sigma: f32| {
                 let sigma = sigma.max(0.01);
-                fir_blur_radius(sigma) + 2 * crate::optical_blur_factor(sigma)
+                let factor = crate::optical_blur_factor(sigma);
+                let (radius, margin) = dir_fir_support(sigma, factor);
+                radius * factor + margin
             };
             TAIL_FIT.iter().fold(support(d.diffusion_size_px), |n, &(_, ratio)|
                 n.max(support(ratio * d.diffusion_tail_px)))
@@ -330,12 +342,15 @@ impl OriginalBounceGrid {
         let (left, top) = (x.saturating_sub(pad), y.saturating_sub(pad));
         let width = (x + w + pad).min(size[0]) - left;
         let height = (y + h + pad).min(size[1]) - top;
-        if [width, height] == size { return None; }
-        // H must supply rows for every V tap. Compute a common upper bound
-        // using the widest bounce. Each shader still uses its own radius.
-        let sigma = hp.halation_first_sigma_px * (hp.halation_n_bounces as f32).sqrt();
-        let (origin_xy, horizontal, vertical) = dir_blur_grid(
-            [left, top, width, height], size, [0, 0], 1, fir_blur_radius(sigma.max(0.01)));
+        // Each horizontal pass only supplies the rows its own vertical
+        // pass reads, including the last rounded-up workgroup.
+        let window = [left, top, width, height];
+        let (origin_xy, _, vertical) = dir_blur_grid(window, size, [0, 0], 1, 0);
+        let mut horizontal = [(0, 0); 4];
+        for (k, groups) in horizontal.iter_mut().take(hp.halation_n_bounces as usize).enumerate() {
+            let sigma = hp.halation_first_sigma_px * (k as f32 + 1.).sqrt();
+            *groups = dir_blur_grid(window, size, [0, 0], 1, fir_blur_radius(sigma.max(0.01))).1;
+        }
         Some(Self { origin_xy, horizontal, vertical })
     }
 }
@@ -2622,6 +2637,7 @@ impl WgpuBackend {
                     &buf_b,
                     self,
                     p.multiscale_origin, phase_pool || fast_finish && upload.is_some(),
+                    original_batches,
                 )
             })
         } else {
@@ -4328,13 +4344,11 @@ fn build_halation_state(
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
-        blur_layout,
-    );
+        if bounce_grid.is_some() { ORIGINAL_FIR_H }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") }, blur_layout);
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
-        blur_layout,
-    );
+        if bounce_grid.is_some() { ORIGINAL_FIR_V }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") }, blur_layout);
 
     // Helper: build a single H/V blur job from source → output, using buf_a
     // (the freed RGB upload) as blur scratch (mid).
@@ -4796,10 +4810,11 @@ impl HalationState {
         finish_batch: &mut dyn FnMut(&mut AuditCommandEncoder) -> bool,
     ) -> bool {
         let _ = (&self.buf_c, &self.buf_d); // owned, just keepalive
-        let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob, bounce: bool, output: &AuditBuffer| {
+        let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob, index: Option<usize>, output: &AuditBuffer| {
+            let bounce = index.is_some();
             let groups = job.reduce(enc, wg_xy);
-            let (horizontal, vertical) = self.bounce_grid.filter(|_| bounce)
-                .map_or((groups, groups), |grid| (grid.horizontal, grid.vertical));
+            let (horizontal, vertical) = self.bounce_grid.zip(index)
+                .map_or((groups, groups), |(grid, k)| (grid.horizontal[k], grid.vertical));
             let h = if bounce { self.physical_blur_pipe_h.as_ref().unwrap_or(&self.blur_pipe_h) } else { &self.blur_pipe_h };
             let v = if bounce { self.physical_blur_pipe_v.as_ref().unwrap_or(&self.blur_pipe_v) } else { &self.blur_pipe_v };
             {
@@ -4835,7 +4850,7 @@ impl HalationState {
         // Scatter
         if let Some(mix) = &self.scatter_mix {
             for (index,j) in self.scatter_blurs.iter().enumerate() {
-                dispatch_blur(encoder, j, false, if index == 0 { &self.buf_c } else { &self.buf_d });
+                dispatch_blur(encoder, j, None, if index == 0 { &self.buf_c } else { &self.buf_d });
                 if !finish_batch(encoder) { return false; }
             }
             dispatch_linear(encoder, mix);
@@ -4850,7 +4865,7 @@ impl HalationState {
             .zip(self.halation_accumulate.iter()).enumerate()
         {
             THREAD_BLUR_CONTEXT.with(|v| v.set(self.physical_contexts.get(index).copied()));
-            dispatch_blur(encoder, blur_job, true, &self.buf_c);
+            dispatch_blur(encoder, blur_job, Some(index), &self.buf_c);
             if !blur_job.resampling.as_ref().is_some_and(|r| r.accumulated) {
                 dispatch_linear(encoder, acc_job);
             }
@@ -6058,6 +6073,11 @@ struct DirBlur {
     vertical: (u32, u32),
 }
 
+fn dir_fir_support(sigma: f32, factor: u32) -> (u32, u32) {
+    let margin = if factor > 1 { factor + factor / 2 - 1 } else { 0 };
+    (fir_blur_radius(sigma).saturating_sub(margin) / factor, margin)
+}
+
 #[cfg(feature = "wgpu-backend")]
 fn dir_blur_grid(
     window: [u32; 4], grid: [u32; 2], origin: [u32; 2], factor: u32, radius: u32,
@@ -6124,6 +6144,7 @@ fn build_dir_state(
     backend: &WgpuBackend,
     origin: Option<[u32; 2]>,
     recycle: bool,
+    original: bool,
 ) -> DirState {
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
@@ -6228,13 +6249,11 @@ fn build_dir_state(
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
-        blur_layout,
-    );
+        if original { ORIGINAL_FIR_H }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") }, blur_layout);
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
-        blur_layout,
-    );
+        if original { ORIGINAL_FIR_V }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") }, blur_layout);
 
     // Buffer reuse scheme (no extra full-frame buffers vs. the old
     // single-Gaussian-tail version):
@@ -6250,8 +6269,7 @@ fn build_dir_state(
         |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str, tail: Option<usize>| -> DirBlur {
             let sigma = sigma.max(0.01);
             let factor = if origin.is_some() { crate::optical_blur_factor(sigma) } else { 1 };
-            let margin = if factor > 1 { factor + factor / 2 - 1 } else { 0 };
-            let radius = fir_blur_radius(sigma).saturating_sub(margin) / factor;
+            let (radius, _) = dir_fir_support(sigma, factor);
             let sigma = sigma / factor as f32;
             let resampling = origin.filter(|_| factor > 1).map(|origin|
                 OpticalResampling::new(backend, [width,height], origin, factor, window, 3,
@@ -8483,9 +8501,12 @@ mod resident_dispatch_tests {
         p.halation.as_mut().unwrap().halation_first_sigma_px = 65. * 8192. / 35000.;
         p.dir_couplers.as_mut().unwrap().diffusion_tail_px = 200. * 8192. / 35000.;
         let grid = OriginalBounceGrid::plan(&p, window).unwrap();
-        assert_eq!(grid.origin_xy, 80 | (80 << 16));
-        assert_eq!(grid.horizontal, (54,64));
-        assert_eq!(grid.vertical, (54,54));
+        assert_eq!(grid.origin_xy, 91 | (91 << 16));
+        assert_eq!(grid.horizontal, [(53,59), (53,62), (53,63), (0,0)]);
+        assert_eq!(grid.vertical, (53,53));
+        p.halation.as_mut().unwrap().halation_n_bounces = 5;
+        assert!(OriginalBounceGrid::plan(&p, window).is_none());
+        p.halation.as_mut().unwrap().halation_n_bounces = 3;
         p.halation.as_mut().unwrap().scatter_amount = 0.;
         assert!(OriginalBounceGrid::plan(&p, window).is_none());
         p.halation.as_mut().unwrap().scatter_amount = 0.25;
@@ -8505,6 +8526,28 @@ mod resident_dispatch_tests {
     }
 
     #[test]
+    fn original_dir_padding_covers_both_box_edges_for_every_phase() {
+        for sigma in [0.01, 4.5, 11.99, 12., 23.99, 24., 32.5, 85., 129.9] {
+            let d = crate::optical_blur_factor(sigma);
+            let (radius, margin) = dir_fir_support(sigma, d);
+            let support = radius * d + margin;
+            assert!(support <= fir_blur_radius(sigma));
+            if d == 1 { assert_eq!(support, radius); continue; }
+            // Compute both expanded box endpoints independently, as in
+            // optical_resample.wgsl, far from the clamped image boundaries.
+            let mut max_distance = 0;
+            for phase in 0..d {
+                let x = 512 + phase;
+                let first = ((x as f32 + 0.5) / d as f32 - 0.5).floor() as u32;
+                let left = (first - radius) * d;
+                let right = (first + 2 + radius) * d - 1;
+                max_distance = max_distance.max((x - left).max(right - x));
+            }
+            assert_eq!(support, max_distance);
+        }
+    }
+
+    #[test]
     #[cfg(not(feature = "resource-audit"))]
     #[ignore = "requires serialized real Vulkan execution window"]
     fn real_gpu_original_region_cropped_bounces_keep_every_dir_phase_and_edge() {
@@ -8519,7 +8562,9 @@ mod resident_dispatch_tests {
             p.camera_lens_blur_px = None;
             p.defer_gamut_to_cpu = false;
             p.multiscale_origin = Some([x,y]);
-            p.halation.as_mut().unwrap().halation_first_sigma_px = 15.2;
+            let halation = p.halation.as_mut().unwrap();
+            halation.halation_first_sigma_px = 15.2;
+            halation.halation_n_bounces = phase + 1;
             p.dir_couplers.as_mut().unwrap().diffusion_tail_px = tail;
             let grain = p.grain.as_mut().unwrap();
             grain.pixel_offset = y*fw+x;
