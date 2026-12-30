@@ -533,6 +533,7 @@ class MainActivity:ComponentActivity() {
                 zoomEngine.renderZoom(baseBitmap,photo,parameters,edge,automatic)
             override fun cancel()=zoomEngine.cancel()
             override fun trimCaches()=zoomEngine.trimRefinedCache()
+            override suspend fun retireForOriginalDetail()=zoomEngine.retireRefinedCaches()
             override fun close()=zoomEngine.close()
         },lifecycleScope,changed={
             presentZoomFrame()
@@ -916,7 +917,8 @@ class MainActivity:ComponentActivity() {
         val frames=zoomFrames
         photo.zoomFrame=frames?.bitmap
         photo.setWholeFrameDetailActive(frames?.ownsDetail==true,
-            frames?.allowNativeDetail==true && !liveOwnsViewport() && !zoomExporting && !dragging)
+            frames?.allowNativeDetail==true && !liveOwnsViewport() && !zoomExporting && !dragging,
+            allowFallbackWarmup=frames?.allowFallbackWarmup==true)
     }
     private fun bindZoomFrame(s:EditorUiState) {
         val allowed=model.localDetailEnabled && s.startupReady && s.busy==null && !s.updating && !s.previewRefining &&

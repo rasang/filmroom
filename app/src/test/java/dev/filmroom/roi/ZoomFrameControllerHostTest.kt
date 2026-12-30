@@ -29,6 +29,9 @@ class ZoomFrameControllerHostTest {
         var prepare:suspend (PhotoSource,String)->Unit={_,_->}
         override suspend fun prepareSource(photo:PhotoSource,revision:String)=prepare(photo,revision)
         var failEdge:Int?=null
+        var failure:Exception?=null
+        var retirements=0
+        var retire:suspend ()->Unit={}
         var busyAttempts=0
         var cancelled=0
         var trims=0
@@ -38,12 +41,13 @@ class ZoomFrameControllerHostTest {
             if(automatic)automaticCalls+=edge
             if(busyAttempts>0){busyAttempts--;throw dev.filmroom.engine.ZoomWorkBusy()}
             gate?.let{withContext(NonCancellable){it.await()}}
-            if(edge==failEdge)error("budget")
+            if(edge==failEdge)throw (failure ?: IllegalStateException("budget"))
             val size=dev.filmroom.io.PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
             return Bitmap.createBitmap(size.width,size.height,Bitmap.Config.ARGB_8888).also{results+=it}
         }
         override fun cancel(){cancelled++}
         override fun trimCaches(){trims++}
+        override suspend fun retireForOriginalDetail(){retirements++;retire()}
         override fun close(){closed=true}
     }
     private class Fixture(timeout:Long=8_000,width:Int=4000,height:Int=3000,baseWidth:Int=64) {
@@ -407,10 +411,120 @@ class ZoomFrameControllerHostTest {
             await{f.controller.failed}
             assertEquals(2048,f.controller.bitmap!!.width)
             assertTrue(f.controller.allowNativeDetail)
+            assertFalse(f.controller.allowFallbackWarmup)
+            assertEquals(0,f.provider.retirements)
             f.controller.setPickerCovered(true);assertFalse(f.controller.allowNativeDetail)
             f.controller.setPickerCovered(false);assertTrue(f.controller.allowNativeDetail)
             f.controller.foreground(false);assertFalse(f.controller.allowNativeDetail)
             assertEquals(0,f.leases)
+        }finally{f.close()}
+    }
+    @Test fun rejectedMaximumDrainsInputAndZoomCachesOnceWhileKeepingTheChargedFrame(){
+        val f=Fixture(baseWidth=1536)
+        val raw=linear();val params=EditorState(useGpu=true)
+        val gate=CompletableDeferred<Unit>()
+        var reads=0;var reading=false
+        f.provider.prepare={_,_->reads++;reading=true;try{awaitCancellation()}finally{reading=false}}
+        f.provider.failEdge=3072
+        f.provider.failure=EngineException(EngineFailure.BUDGET)
+        f.provider.retire={gate.await()}
+        try {
+            f.controller.bind(raw,params,f.base,true)
+            f.controller.viewport(2.2)
+            await{f.provider.retirements==1}
+            val mid=checkNotNull(f.controller.bitmap)
+            assertEquals(2048,mid.width)
+            assertFalse(reading);assertEquals(1,reads)
+            assertTrue(f.controller.ownsDetail);assertEquals(1,f.leases)
+            assertFalse(f.controller.allowNativeDetail);assertFalse(f.controller.allowFallbackWarmup)
+            gate.complete(Unit)
+            await{f.controller.allowFallbackWarmup}
+            repeat(5) {
+                f.controller.viewport(2.4,true)
+                f.controller.bind(raw,params,f.base,true)
+                f.controller.viewport(2.4,false)
+                pump(300)
+            }
+            assertSame(mid,f.controller.bitmap);assertFalse(mid.isRecycled)
+            assertEquals(1,f.leases);assertEquals(1,reads);assertEquals(1,f.provider.retirements)
+            assertEquals(listOf(2048,3072),f.provider.calls)
+            f.controller.setParameterEditing(true)
+            assertFalse(f.controller.allowNativeDetail);assertFalse(f.controller.allowFallbackWarmup)
+            f.controller.setParameterEditing(false)
+            assertTrue(f.controller.allowFallbackWarmup)
+            f.controller.viewport(1.5)
+            assertFalse(f.controller.allowFallbackWarmup)
+            f.provider.failEdge=null
+            f.controller.viewport(2.5)
+            await{f.controller.bitmap?.width==3072}
+            assertTrue(mid.isRecycled);assertFalse(f.controller.allowFallbackWarmup)
+            assertEquals(listOf(2048,3072,3072),f.provider.calls)
+            assertEquals(1,reads)
+        }finally{gate.complete(Unit);f.close()}
+    }
+    @Test fun sourceReplacementCannotRaceARejectedMaximumHandoff(){
+        val f=Fixture(baseWidth=1536);val params=EditorState(useGpu=true)
+        val gate=CompletableDeferred<Unit>()
+        f.provider.failEdge=3072
+        f.provider.failure=dev.filmroom.engine.NativeWorkUnavailable()
+        f.provider.retire={gate.await()}
+        var reads=0
+        f.provider.prepare={_,_->reads++}
+        var staleWarmup=false
+        f.changed={if(f.controller.allowFallbackWarmup)staleWarmup=true}
+        try {
+            f.controller.bind(linear(),params,f.base,true)
+            f.controller.viewport(2.2)
+            await{f.provider.retirements==1}
+            val old=checkNotNull(f.controller.bitmap)
+            f.provider.failEdge=null
+            f.controller.bind(linear(),params,f.base,true)
+            pump(2000)
+            assertTrue(old.isRecycled);assertNull(f.controller.bitmap)
+            assertEquals(1,reads);assertEquals(0,f.provider.trims)
+            assertEquals(listOf(2048,3072),f.provider.calls)
+            gate.complete(Unit)
+            await{f.controller.bitmap?.width==3072}
+            assertFalse(staleWarmup);assertFalse(f.controller.failed)
+            assertEquals(listOf(2048,3072,2048,3072),f.provider.calls)
+            assertEquals(1,f.leases)
+        }finally{gate.complete(Unit);f.close()}
+    }
+    @Test fun backgroundDuringFailedHandoffDrainsBeforeRestartAndNeverWarmsStalePhoto(){
+        val f=Fixture(baseWidth=1536)
+        val gate=CompletableDeferred<Unit>()
+        f.provider.failEdge=3072
+        f.provider.failure=EngineException(EngineFailure.BUDGET)
+        f.provider.retire={if(f.provider.retirements==1){gate.await();error("retirement not confirmed")}}
+        try {
+            f.controller.bind(linear(),EditorState(useGpu=true),f.base,true)
+            f.controller.viewport(2.2)
+            await{f.provider.retirements==1}
+            f.controller.foreground(false)
+            gate.complete(Unit)
+            await{f.provider.retirements==2}
+            assertNull(f.controller.bitmap);assertEquals(0,f.leases)
+            assertFalse(f.controller.allowFallbackWarmup)
+            f.provider.failEdge=null
+            f.controller.foreground(true)
+            await{f.controller.bitmap?.width==3072}
+            assertFalse(f.controller.allowFallbackWarmup)
+            assertEquals(2,f.provider.retirements)
+        }finally{gate.complete(Unit);f.close()}
+    }
+    @Test fun failedCacheAcknowledgementPreservesVisibleDemandWithoutSpeculating(){
+        val f=Fixture(baseWidth=1536)
+        f.provider.failEdge=3072
+        f.provider.failure=EngineException(EngineFailure.BUDGET)
+        f.provider.retire={error("cache still charged")}
+        try {
+            f.controller.bind(linear(),EditorState(useGpu=true),f.base,true)
+            f.controller.viewport(2.2)
+            await{f.controller.failed}
+            assertTrue(f.controller.allowNativeDetail);assertFalse(f.controller.allowFallbackWarmup)
+            assertEquals(1,f.provider.retirements)
+            f.controller.releaseForPressure()
+            assertEquals(1,f.provider.trims);assertEquals(0,f.leases)
         }finally{f.close()}
     }
     @Test fun cleanZoomPlanCancellationPreservesTheLowerTierOnlyBeforeHandoff(){

@@ -151,6 +151,8 @@ pub struct DetailIdentity {
 pub struct DetailConfig {
     /// Opt-in, GPU-only original source. No full-frame working allocation or CPU fallback.
     pub original_grid: bool,
+    /// Limit each output call to one bounded patch. The initial viewport remains a hint.
+    pub original_patch_only: bool,
     /// Operational admission only; never rewrites scientific params.use_gpu.
     pub gpu_attempt: bool,
     pub region_output: bool,
@@ -171,6 +173,7 @@ pub struct DetailConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ResourcePlan {
     pub region_output: bool,
+    pub original_patch_only: bool,
     pub gpu_attempt: bool,
     pub gpu_execution_budget_bytes: usize,
     pub gpu_plan_reason: &'static str,
@@ -295,6 +298,8 @@ pub struct DetailContext {
 }
 const ORIGINAL_MAX_EDGE: u32 = 30_000;
 const ORIGINAL_SAMPLE_PIXELS: usize = 9 * 1024 * 512; // 4.5 Mi pixels, including the gutter.
+const ORIGINAL_PATCH_EDGE: usize = 512;
+const ORIGINAL_PATCH_SAMPLE_PIXELS: usize = (ORIGINAL_PATCH_EDGE + 2) * (ORIGINAL_PATCH_EDGE + 2);
 
 fn checked_region_sample(core: Rect, w: usize, h: usize, original_grid: bool) -> Result<Rect, DetailError> {
     if !core.valid(w, h) {
@@ -307,10 +312,27 @@ fn checked_region_sample(core: Rect, w: usize, h: usize, original_grid: bool) ->
     }
     Ok(sample)
 }
+impl ResourcePlan {
+    /// Shared by the JNI layout check before allocation and the actual render.
+    /// Check the logical core even on edges where the display gutter is clipped.
+    fn region_sample(&self, core: Rect, w: usize, h: usize) -> Result<Rect, DetailError> {
+        if !self.region_output {
+            return Err(DetailError::Unsupported("Context uses legacy cell output budget".into()));
+        }
+        if self.original_patch_only && core.w.max(core.h) > ORIGINAL_PATCH_EDGE {
+            return Err(DetailError::InvalidGeometry("Original patch exceeds output budget".into()));
+        }
+        checked_region_sample(core, w, h, self.max_dimension == ORIGINAL_MAX_EDGE)
+    }
+}
 /// Native output stays outside the execution envelope and persistent caches.
 fn gpu_output_bytes(config: &DetailConfig) -> usize {
-    // Padded viewport only: float RGB + packed RGBA + direct buffer + display bitmap.
-    if config.original_grid {ORIGINAL_SAMPLE_PIXELS * 24 + 128 * 1024}
+    // Float RGB, packed RGBA, direct buffer and display bitmap, including gutters.
+    // Only the opt-in patch contract bounds the largest call across future pans.
+    if config.original_grid {
+        let pixels = if config.original_patch_only { ORIGINAL_PATCH_SAMPLE_PIXELS } else { ORIGINAL_SAMPLE_PIXELS };
+        pixels * 24 + 128 * 1024
+    }
     else if config.region_output {config.width as usize * config.height as usize * 16 + 128 * 1024}
     else {(CELL+2)*(CELL+2)*16 + 128 * 1024}
 }
@@ -399,6 +421,9 @@ impl DetailContext {
             .validate()
             .map_err(|e| DetailError::Processing(e.to_string()))?;
         let (w, h) = (config.width as usize, config.height as usize);
+        if config.original_patch_only && !config.original_grid {
+            return Err(DetailError::InvalidGeometry("Patch output requires the original grid".into()));
+        }
         if config.original_grid {
             if w.max(h) <= 1536 || config.width.max(config.height) > ORIGINAL_MAX_EDGE
                 || w.saturating_mul(h) > 150_000_000 || !config.region_output
@@ -407,6 +432,7 @@ impl DetailContext {
             }
             let region = config.initial_region.ok_or_else(||
                 DetailError::InvalidGeometry("Original preview requires a viewport".into()))?;
+            // The full viewport selects the proof and grid, but allocates no output here.
             checked_region_sample(region, w, h, true)?;
         } else if w == 0 || h == 0 || w.max(h) > 1536 {
             return Err(DetailError::InvalidGeometry("Explicit working grid must be nonempty and <=1536; no implicit original-size allocation".into()));
@@ -447,6 +473,7 @@ impl DetailContext {
                 return Err(DetailError::Unsupported(reason.into()));
             }
             return Ok(ResourcePlan {
+                original_patch_only: config.original_patch_only,
                 region_output: true, gpu_attempt: true, gpu_execution_budget_bytes: execution,
                 gpu_plan_reason: reason, cpu_peak_reserved_bytes: 0, peak_reserved_bytes: peak,
                 disk_reserved_bytes: 0, stage_cache_bytes: config.stage_cache_bytes,
@@ -499,6 +526,7 @@ impl DetailContext {
         }
         Ok(ResourcePlan {
             region_output: config.region_output,
+            original_patch_only: false,
             gpu_attempt: gpu_execution_budget_bytes > 0,
             gpu_execution_budget_bytes,
             gpu_plan_reason,
@@ -770,11 +798,7 @@ impl DetailContext {
         Ok(w.bytes)
     }
     fn region_sample(&self, core: Rect) -> Result<Rect, DetailError> {
-        if !self.plan.region_output {
-            return Err(DetailError::Unsupported("Context uses legacy cell output budget".into()));
-        }
-        checked_region_sample(core, self.identity.width as usize, self.identity.height as usize,
-            self.plan.max_dimension == ORIGINAL_MAX_EDGE)
+        self.plan.region_sample(core, self.identity.width as usize, self.identity.height as usize)
     }
     /// One visible-region result. Internal samples remain <=258 per axis so FFT
     /// scratch does not grow with viewport size. Large views reuse full canonical
@@ -1054,7 +1078,7 @@ fn crop(
 mod tests {
     use super::*;
     fn config(w: u32, h: u32) -> DetailConfig {
-        DetailConfig{original_grid:false,gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params:MobileParams::parse(r#"{"paperStock":"kodak_2383","useGpu":false,"autoExposure":true,"metering":"partial","diffusionFilter":"black_pro_mist","printDiffusionFilter":"black_pro_mist","brightnessEv":0.859999895}"#).unwrap(),source_revision:"fixture-v1".into(),mapping_revision:"oriented-v1".into(),data_revision:"bundled-v1".into(),memory_budget_bytes:512*MIB,disk_budget_bytes:1024*1024*1024,stage_cache_bytes:CELL*CELL*24,spectrum_cache_bytes:64*MIB}
+        DetailConfig{original_grid:false,original_patch_only:false,gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params:MobileParams::parse(r#"{"paperStock":"kodak_2383","useGpu":false,"autoExposure":true,"metering":"partial","diffusionFilter":"black_pro_mist","printDiffusionFilter":"black_pro_mist","brightnessEv":0.859999895}"#).unwrap(),source_revision:"fixture-v1".into(),mapping_revision:"oriented-v1".into(),data_revision:"bundled-v1".into(),memory_budget_bytes:512*MIB,disk_budget_bytes:1024*1024*1024,stage_cache_bytes:CELL*CELL*24,spectrum_cache_bytes:64*MIB}
     }
     #[test]
     fn cinestill_detail_kernel_preflight_matches_resolved_pipeline() {

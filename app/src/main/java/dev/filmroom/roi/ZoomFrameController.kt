@@ -1,7 +1,10 @@
 package dev.filmroom.roi
 
 import android.graphics.Bitmap
+import dev.filmroom.engine.EngineException
+import dev.filmroom.engine.EngineFailure
 import dev.filmroom.engine.NativeMemoryPolicy
+import dev.filmroom.engine.NativeWorkUnavailable
 import dev.filmroom.engine.ZoomWorkBusy
 import dev.filmroom.io.PhotoLimits
 import dev.filmroom.io.PhotoSource
@@ -19,6 +22,9 @@ interface ZoomFrameProvider : AutoCloseable {
     fun cancel()
     /** Drop decoded input and native stage leases after any pending read drains. */
     fun trimCaches() {}
+    /** Await retirement of reconstructible zoom caches before opening original detail.
+     * The controller retains the displayed bitmap separately throughout this handoff. */
+    suspend fun retireForOriginalDetail() {}
 }
 
 /** Reject only tiers known to be redundant or impossible before entering the renderer. */
@@ -107,6 +113,7 @@ class ZoomFrameController(
     private var readyTier=0
     private var lease:AutoCloseable?=null
     private var failedEdge:Int?=null
+    private var fallbackGeneration:Long?=null
     private var attemptEdge:Int?=null
     private var desired:Int?=null
     private var pressureBlocked=false
@@ -126,6 +133,11 @@ class ZoomFrameController(
             (readyTier>=target || failedEdge==target) && bitmap!=null &&
             maxOf(source.photo.originalWidth,source.photo.originalHeight)>readyEdge
     }
+    /** Only a settled memory refusal with an acknowledged handoff can authorize
+     * hidden work on the first tier. Other failures still permit visible demand. */
+    val allowFallbackWarmup:Boolean get()=fallbackGeneration==generation &&
+        failedEdge==ZoomFramePolicy.MAX_EDGE && readyTier==ZoomFramePolicy.FIRST_EDGE &&
+        readyEdge==ZoomFramePolicy.FIRST_EDGE && key?.photo?.linearFile!=null && allowNativeDetail
     /** Retain ownership while cancelled JNI drains; only then may the ROI fallback start. */
     val ownsDetail:Boolean get()=!closed && front && allowed && desired!=null &&
         (bitmap!=null || !failed || inFlight>0)
@@ -255,7 +267,7 @@ class ZoomFrameController(
         // Use the pinch and settle window for the first linear input only.
         // Platform bitmap decodes are not interruptible. Borders may request
         // a different grid. Do not displace a warmed higher tier or retry on pan.
-        if(zoomed && !cachesInUse && preparation?.isCompleted!=false && inFlight==0 &&
+        if(zoomed && readyTier<ZoomFramePolicy.FIRST_EDGE && !cachesInUse && preparation?.isCompleted!=false && inFlight==0 &&
             source!!.photo.linearFile!=null && !source.parameters.preImagingBorder &&
             maxOf(input!!.width,input.height)<ZoomFramePolicy.FIRST_EDGE) {
             cachesInUse=true
@@ -329,7 +341,16 @@ class ZoomFrameController(
                 if(token==generation && ++busyRetries>2)failedEdge=edge
             } catch(t:CancellationException) {
                 throw t
-            } catch(_:Exception) {
+            } catch(error:Exception) {
+                val budgetRejected=error is NativeWorkUnavailable ||
+                    (error is EngineException && error.failure==EngineFailure.BUDGET)
+                if(token==generation && isActive && budgetRejected && error.suppressed.isEmpty() &&
+                    edge==ZoomFramePolicy.MAX_EDGE && desired==edge && !request.parameters.preImagingBorder &&
+                    readyTier==ZoomFramePolicy.FIRST_EDGE && readyEdge==ZoomFramePolicy.FIRST_EDGE &&
+                    request.same(readyKey) && bitmap!=null) {
+                    watchdog?.cancel()
+                    retireForOriginalDetail(token)
+                }
                 if(token==generation)failedEdge=edge
             } catch(_:OutOfMemoryError) {
                 if(token==generation)failedEdge=edge
@@ -341,6 +362,26 @@ class ZoomFrameController(
                 if(token==generation){started=false;job=null;attemptEdge=null;changed();demand()}
                 else changed() // A retired native call may have held ROI ownership until now.
             }
+        }
+    }
+    private suspend fun retireForOriginalDetail(token:Long) {
+        // This job stays in the drain chain until the read and native cache owners
+        // have finished. A source switch cannot trim twice or start its own read
+        // while the previous generation is still returning those leases.
+        val reading=preparation
+        cachesInUse=false
+        suspend fun releaseCaches()=try { provider.retireForOriginalDetail();true }
+            catch(_:Exception){false}
+            catch(_:LinkageError){false}
+            catch(_:OutOfMemoryError){false}
+        withContext(NonCancellable) {
+            reading?.cancelAndJoin()
+            val released=releaseCaches()
+            if(!released) {
+                // Invalidation during the handoff skipped trimCaches. Finish its
+                // cleanup here, before any replacement job can enter the engine.
+                cachesInUse=token==generation || closed || !releaseCaches()
+            } else if(token==generation)fallbackGeneration=token
         }
     }
     private fun invalidate(clear:Boolean,resetFailure:Boolean=true) {

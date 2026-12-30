@@ -416,4 +416,19 @@ class OwnedDetailProviderTest {
         }finally{root.deleteRecursively()}
     }
 
+
+    @Test fun oversizedPatchIncludingClippedImageEdgesIsRejectedBeforeJni()=runBlocking {
+        val k=key.copy(width=6144,height=8192)
+        val f=Fake(k)
+        val pool=PreviewBufferPool(OriginalPatchBudget.BUFFER_BYTES)
+        val s=OwnedDetailSession(f,1,k,true,retained{},DetailSource(k.width,k.height,"source","mapping","sources/test"){},memory,
+            regionOutput=true,rgba8Output=true,outputPool=pool,originalGrid=true,patchOnly=true)
+        try {
+            for(rect in listOf(DetailRect(0,0,513,1),DetailRect(6143,8192-513,1,513))) {
+                try {s.region(rect){false};fail()}catch(e:DetailUnavailable){assertEquals("BUDGET_EXCEEDED",e.code)}
+            }
+            assertEquals(0,f.begins.get())
+            assertEquals(0L,pool.usage().allocatedBytes)
+        }finally{s.close();s.awaitRetired()}
+    }
 }

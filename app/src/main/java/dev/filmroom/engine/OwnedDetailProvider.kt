@@ -29,17 +29,19 @@ internal fun originalSampleFits(width:Int,height:Int)=
 /** Original pixel coordinates. Evidence about the execution plan only, never part of the recipe. */
 data class OriginalRegionGrid(
     val coreWidth:Int,val coreHeight:Int,
-    val placement:Placement?=null,val anchor:DetailRect?=null
+    val placement:Placement?=null,val anchor:DetailRect?=null,
+    internal val patchOnly:Boolean=false
 ) {
     data class Placement(val halo:Int,val proof:DetailRect,val expandedPixelLimit:Int?=null)
     init {
         require(coreWidth in 1..1024 && coreHeight in 1..1024)
+        require(!patchOnly || maxOf(coreWidth,coreHeight)<=OriginalPatchBudget.EDGE)
         require(anchor==null || (anchor.width in 1..coreWidth && anchor.height in 1..coreHeight))
     }
     companion object {
-        internal fun read(result:JSONObject,width:Int,height:Int):OriginalRegionGrid? {
+        internal fun read(result:JSONObject,width:Int,height:Int,patchOnly:Boolean=false):OriginalRegionGrid? {
             // Older providers still support a single tight region.
-            if(!result.has("originalGrid"))return null
+            if(!patchOnly && !result.has("originalGrid"))return null
             fun invalid():Nothing=throw DetailUnavailable("INVALID_RESULT")
             fun JSONObject.number(name:String,range:IntRange):Int {
                 val value=opt(name)
@@ -49,8 +51,9 @@ data class OriginalRegionGrid(
                 return n.toInt()
             }
             val hint=result.optJSONObject("originalGrid") ?: invalid()
-            val w=hint.number("coreWidth",1..minOf(width,1024))
-            val h=hint.number("coreHeight",1..minOf(height,1024))
+            val edge=if(patchOnly)OriginalPatchBudget.EDGE else 1024
+            val w=hint.number("coreWidth",1..minOf(width,edge))
+            val h=hint.number("coreHeight",1..minOf(height,edge))
             val proof=hint.optJSONObject("proofRect") ?: invalid()
             val x=proof.number("x",0 until width)
             val y=proof.number("y",0 until height)
@@ -65,7 +68,7 @@ data class OriginalRegionGrid(
                     if(hint.has("expandedPixelLimit"))hint.number("expandedPixelLimit",1..1_310_720) else null)
                 else -> invalid()
             }
-            return OriginalRegionGrid(w,h,placement)
+            return OriginalRegionGrid(w,h,placement,patchOnly=patchOnly)
         }
     }
 }
@@ -79,7 +82,7 @@ private fun DetailRect.withGutter(fullWidth:Int,fullHeight:Int):DetailRect {
  * only an idle worker. Foreground work preempts via nativeDestroy, but the
  * source, buffers and charge live until the synchronous worker has drained. */
 private fun retainOriginalDetail(bytes:Long,memory:()->NativeMemorySnapshot,onPressure:()->Unit):RetainedNativeWork {
-    val held=NativeWorkReservations.retainWithHeadroom(bytes,memory(),NativeWorkReservations.quickAdmissionBytes(),onPressure)
+    val held=NativeWorkReservations.retainWithHeadroom(bytes,memory(),OriginalPatchBudget.workerSpareBytes,onPressure)
     return object:RetainedNativeWork {
         override fun close()=held.close()
         override suspend fun <T> run(memory:()->NativeMemorySnapshot,work:suspend ()->T):T =
@@ -108,12 +111,13 @@ class OwnedDetailProvider internal constructor(
             try{api.nativeDestroy(temporary)}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")}
         }
     }
-    suspend fun open(photo:PhotoSource,parameters:EditorState,maxEdge:Int=1536,preferRegion:Boolean=false,initialRegion:DetailRect?=null,originalGrid:Boolean=false):OwnedDetailSession {
+    suspend fun open(photo:PhotoSource,parameters:EditorState,maxEdge:Int=1536,preferRegion:Boolean=false,initialRegion:DetailRect?=null,originalGrid:Boolean=false,
+                     preferPatches:Boolean=false):OwnedDetailSession {
         val timing=currentCoroutineContext()[DetailTiming] ?: DetailTiming(DetailAttemptKind.OPEN)
         var owned:OwnedDetailSession?=null
         try { return withContext(Dispatchers.IO+timing) {
         timing.mark(DetailTimingPoint.OPEN_STARTED)
-        val originalBudget=if(originalGrid) {
+        val patches=if(originalGrid) {
             if(!preferRegion || !parameters.useGpu || initialRegion==null ||
                 !dev.filmroom.io.PhotoLimits.validSource(photo.originalWidth,photo.originalHeight) ||
                 initialRegion.width<=0 || initialRegion.height<=0 ||
@@ -123,14 +127,23 @@ class OwnedDetailProvider internal constructor(
             val sample=initialRegion.withGutter(photo.originalWidth,photo.originalHeight)
             if(!originalSampleFits(sample.width,sample.height))throw DetailUnavailable("BUDGET_EXCEEDED")
             val snapshot=memory()
-            val budget=NativeMemoryPolicy.chooseZoomBudgetMiB(snapshot) ?: throw NativeWorkUnavailable()
-            if(snapshot.lowRamDevice || budget<512)throw NativeWorkUnavailable()
+            if(!OriginalPatchBudget.eligible(snapshot)) {
+                timing.admission(NativeWorkReservations.originalPatchBudget(snapshot))
+                throw NativeWorkUnavailable()
+            }
             val caps=status(api.nativeCapabilities(),"capabilities")
             if(caps.optInt("originalGridAbi")!=1 || !DetailNativeContract.rgba8Available(caps))
                 throw DetailUnavailable("UNSUPPORTED")
-            // Up to 512 MiB execution plus a 32 MiB tile cache and a bounded viewport.
-            minOf(budget,672)
-        } else null
+            val patchOnly=preferPatches && caps.opt("originalPatchAbi")==1
+            if(!patchOnly && (NativeMemoryPolicy.chooseZoomBudgetMiB(snapshot) ?: 0)<512)throw NativeWorkUnavailable()
+            if(patchOnly && photo.linearFile==null) {
+                // Do not decode or spool a large JPEG for an already blocked grid.
+                val preliminary=NativeWorkReservations.originalPatchBudget(snapshot)
+                timing.admission(preliminary)
+                if(preliminary.budgetMiB==0)throw NativeWorkUnavailable()
+            }
+            patchOnly
+        } else false
         sources.cleanupOrphans()
         val dataRoot=File(root,"files/engine-data")
         if(!dataRoot.isDirectory)throw DetailUnavailable("DATA_NOT_READY") // ordinary engine owns installing immutable bundled data
@@ -175,10 +188,23 @@ class OwnedDetailProvider internal constructor(
                 .put("parameters",JSONObject(params)).put("memoryBudgetBytes",512L*1024*1024)
                 .put("diskBudgetBytes",(root.usableSpace-64L*1024*1024).coerceAtLeast(0))
                 .put("stageCacheBytes",16L*1024*1024).put("spectrumCacheBytes",32L*1024*1024)
-            if(originalBudget!=null) {
+            if(originalGrid) {
+                // Decode/spooling may have changed the headroom. Only the UI grid
+                // can promise never to request a single full-viewport output.
+                val snapshot=memory()
+                val originalBudget=if(patches) {
+                    val sample=NativeWorkReservations.originalPatchBudget(snapshot)
+                    timing.admission(sample)
+                    request.put("originalPatchOnly",true)
+                    sample.budgetMiB.takeIf{it>0} ?: throw NativeWorkUnavailable()
+                } else {
+                    if(snapshot.lowRamDevice)throw NativeWorkUnavailable()
+                    NativeMemoryPolicy.chooseZoomBudgetMiB(snapshot)?.takeIf{it>=512}?.coerceAtMost(672)
+                        ?: throw NativeWorkUnavailable()
+                }
                 request.put("originalGrid",true)
                     .put("memoryBudgetBytes",originalBudget*NativeMemoryPolicy.MIB)
-                    .put("stageCacheBytes",32L*NativeMemoryPolicy.MIB)
+                    .put("stageCacheBytes",OriginalPatchBudget.CACHE_BYTES)
                     .put("spectrumCacheBytes",0L)
             }
             initialRegion?.let { hint ->
@@ -194,8 +220,13 @@ class OwnedDetailProvider internal constructor(
                 }
             },retain={ bytes ->
                 val onPressure:()->Unit={pressureRequested.set(true);pressureOwner.get()?.close()}
-                if(originalGrid)retainOriginalDetail(bytes,memory,onPressure)
-                else NativeWorkReservations.retainForDetail(bytes,memory,onPressure)
+                try {
+                    if(originalGrid)retainOriginalDetail(bytes,memory,onPressure)
+                    else NativeWorkReservations.retainForDetail(bytes,memory,onPressure)
+                } catch(e:NativeWorkUnavailable) {
+                    if(patches)timing.admission(NativeWorkReservations.originalPatchBudget(memory()))
+                    throw e
+                }
             })
             timing.mark(DetailTimingPoint.PLAN_END)
             retained=admission.reservation
@@ -207,13 +238,13 @@ class OwnedDetailProvider internal constructor(
             if(originalGrid && !rgba8)throw DetailUnavailable("UNSUPPORTED")
             session=OwnedDetailSession(api,sessionId,key,parameters.useGpu,retained,source,memory,
                 regionOutput=admission.regionOutput,rgba8Output=rgba8,diagnosticContext=timing.context,
-                outputPool=PreviewBufferPool((if(originalGrid)18L else 32L)*NativeMemoryPolicy.MIB),
-                originalGrid=originalGrid)
+                outputPool=PreviewBufferPool(if(patches)OriginalPatchBudget.BUFFER_BYTES else (if(originalGrid)18L else 32L)*NativeMemoryPolicy.MIB),
+                originalGrid=originalGrid,patchOnly=patches)
             pressureOwner.set(session)
             retained=null // ownership transferred, including failures/cancellation during build
             owned=session
             if(pressureRequested.get()){session.close();throw DetailUnavailable("RESOURCE_PRESSURE")}
-            session.build(admission.request)
+            session.build(admission.request,admission.peakBytes)
             job.ensureActive()
             timing.finish(DetailTimingTerminal.OPEN_READY)
             session
@@ -241,7 +272,8 @@ class OwnedDetailSession internal constructor(
     internal val rgba8Output:Boolean=false,
     private val outputPool:PreviewBufferPool=PreviewBufferPool(32L*1024*1024),
     val diagnosticContext:Long?=null,
-    private val originalGrid:Boolean=false
+    private val originalGrid:Boolean=false,
+    private val patchOnly:Boolean=false
 ):AutoCloseable {
     private val lock=Any()
     @Volatile private var closed=false
@@ -271,10 +303,15 @@ class OwnedDetailSession internal constructor(
     }
     var regionGrid:OriginalRegionGrid?=null
         private set
-    internal suspend fun build(request:String) {
+    internal suspend fun build(request:String,admittedPeak:Long=0L) {
         val result=operation("build") { op,enter -> enter();api.nativeBuild(id,op,source.relativePath,request) }
         validateIdentity(result)
-        if(originalGrid)regionGrid=OriginalRegionGrid.read(result,key.width,key.height)
+        if(patchOnly) {
+            val plan=result.optJSONObject("plan")
+            if(plan?.opt("originalPatchOnly")!=true || plan.optLong("peakReservedBytes",-1L)!=admittedPeak ||
+                admittedPeak<=0L)throw DetailUnavailable("INVALID_RESULT")
+        }
+        if(originalGrid)regionGrid=OriginalRegionGrid.read(result,key.width,key.height,patchOnly)
         currentCoroutineContext()[DetailTiming]?.validatedBackend(result)
         val descriptor=result.getJSONObject("identity")
         identity=descriptor.keys().asSequence().associateWith{descriptor.get(it)}
@@ -291,6 +328,8 @@ class OwnedDetailSession internal constructor(
     }
     private suspend fun render(core:DetailRect,cancelled:(()->Boolean)?):DetailTile {
         val timing=currentCoroutineContext()[DetailTiming] ?: DetailTiming(if(cancelled==null)DetailAttemptKind.TILE else DetailAttemptKind.REGION,diagnosticContext)
+        if(patchOnly && maxOf(core.width,core.height)>OriginalPatchBudget.EDGE)
+            throw DetailUnavailable("BUDGET_EXCEEDED")
         val sample=core.withGutter(key.width,key.height)
         if(originalGrid && (cancelled==null || !originalSampleFits(sample.width,sample.height)))
             throw DetailUnavailable("BUDGET_EXCEEDED")

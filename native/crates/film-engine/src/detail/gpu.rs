@@ -169,7 +169,7 @@ fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
 /// 272 B/pixel + 96 MiB tile envelope. Unused CPU FFT cache stays reserved,
 /// so a completed failed setup may retire before entering the CPU fallback.
 fn execution_budget(config: &DetailConfig, plan: &ResourcePlan) -> Option<u32> {
-    if !config.gpu_attempt || !plan.gpu_attempt {return None;}
+    if !config.gpu_attempt || !plan.gpu_attempt || config.original_patch_only != plan.original_patch_only {return None;}
     let outside=super::gpu_output_bytes(config).checked_add(plan.stage_cache_bytes)?
         .checked_add(plan.spectrum_cache_bytes)?;
     let execution=plan.gpu_execution_budget_bytes;
@@ -685,7 +685,7 @@ mod tests {
             mapping_revision:"oriented-original-v1:snapshot=gpu-fixture:meter-grid:linear-bilinear-center-v1".into(),
             data_revision:"bundled-v1".into(),owner:"owner-v1".into(),method:params.metering.clone(),width:256,height:181,ev:1.25,
         });
-        DetailConfig{original_grid:false,gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params,
+        DetailConfig{original_grid:false,original_patch_only:false,gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params,
             source_revision:"gpu-fixture".into(),mapping_revision:"oriented-original-v1:snapshot=gpu-fixture:bilinear-center-v1:working".into(),
             data_revision:"bundled-v1".into(),memory_budget_bytes:512*MIB,disk_budget_bytes:1024*1024*1024,
             stage_cache_bytes:CELL*CELL*24,spectrum_cache_bytes:128*1024}
@@ -1039,6 +1039,71 @@ mod tests {
             (512,128<<20,85<<20),(512,u64::MAX,u64::MAX)] {
             assert_eq!(original_patch_budget(mib,binding,fields),None);
         }
+    }
+
+    #[test]
+    fn original_patch_only_reserves_one_guttered_output_and_checks_each_call() {
+        let mut c = original_config(6144, 8192);
+        // This hint fills the original 4.5 Mi-pixel allowance exactly, with clipped gutters.
+        let viewport = Rect { x: 0, y: 0, w: 2303, h: 2047 };
+        c.initial_region = Some(viewport);
+        let legacy = DetailContext::preflight(&c).unwrap();
+        assert!(!legacy.original_patch_only);
+        assert_eq!(legacy.peak_reserved_bytes, (512 + 32 + 108) * MIB + 128 * 1024);
+        assert!(legacy.region_sample(viewport, 6144, 8192).is_ok());
+
+        c.original_patch_only = true;
+        assert_eq!(execution_budget(&c, &legacy), None);
+        for (budget, execution) in [(478, 439), (512, 473), (551, 512)] {
+            c.memory_budget_bytes = budget * MIB;
+            let plan = DetailContext::preflight(&c).unwrap();
+            assert_eq!(serde_json::to_value(&plan).unwrap()["originalPatchOnly"], true);
+            assert_eq!(execution_budget(&c, &plan), Some(execution as u32));
+            assert_eq!(plan.peak_reserved_bytes, (execution + 32) * MIB + 514*514*24 + 128*1024);
+            assert!(plan.peak_reserved_bytes <= c.memory_budget_bytes);
+            let sample = |r| plan.region_sample(r, 6144, 8192);
+            for (x,y,edge) in [(1,1,514), (0,0,513), (5632,7680,513)] {
+                let s = sample(Rect { x, y, w: 512, h: 512 }).unwrap();
+                assert_eq!((s.w, s.h), (edge, edge));
+            }
+            // A clipped 513-pixel core would still fit the padded buffer on one axis.
+            for invalid in [viewport, Rect {x:0, y:0, w:513, h:1}, Rect {x:0, y:0, w:1, h:513},
+                Rect {x:5633, y:7680, w:512, h:512}] {
+                assert!(sample(invalid).is_err());
+            }
+        }
+        c.initial_region = Some(Rect { x: 1, ..viewport });
+        assert!(DetailContext::preflight(&c).is_err());
+        c.initial_region = Some(viewport);
+        c.region_output = false;
+        assert!(DetailContext::preflight(&c).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_patch_only_matches_existing_edges_and_rejects_oversize() {
+        let root = root();
+        let (w, h) = (1601, 337);
+        let (path, _) = source(&root.0, w, h);
+        let token = CancellationToken::new();
+        let mut c = original_config(w, h);
+        c.initial_region = Some(Rect {x:0, y:0, w:1601, h:337});
+        let edge = Rect {x:1089, y:0, w:512, h:337};
+        let expected = {
+            let legacy = DetailContext::build(c.clone(), &data_dir(), &path, &root.0, &token).unwrap();
+            legacy.render_region(edge, &token).unwrap()
+        };
+        c.original_patch_only = true;
+        c.memory_budget_bytes = 478 * MIB;
+        let ctx = DetailContext::build(c, &data_dir(), &path, &root.0, &token).unwrap();
+        let bad = Rect {x:1088, w:513, ..edge};
+        let before = ctx.gpu.as_ref().unwrap().backend.thread_submits();
+        assert!(matches!(ctx.render_region(bad, &token), Err(DetailError::InvalidGeometry(_))));
+        assert_eq!(ctx.gpu.as_ref().unwrap().backend.thread_submits(), before);
+        let actual = ctx.render_region(edge, &token).unwrap();
+        assert_eq!(actual.identity, expected.identity);
+        assert_eq!(actual.sample_rect, expected.sample_rect);
+        assert_eq!(actual.rgb, expected.rgb);
     }
 
     #[test]

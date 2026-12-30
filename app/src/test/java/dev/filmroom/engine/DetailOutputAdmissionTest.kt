@@ -132,4 +132,19 @@ class DetailOutputAdmissionTest {
         }
     }
 
+
+    @Test fun patchAdmissionRequiresAnExplicitNativePlanAndPrepaysDisplayGutters() {
+        val request=base().put("originalGrid",true).put("originalPatchOnly",true).put("memoryBudgetBytes",478*mib)
+        request.getJSONObject("parameters").put("useGpu",true)
+        val native=plan(true).put("maxDimension",30_000).put("gpuAttempt",true).put("peakReservedBytes",477*mib)
+        for(bad in listOf(null,false,"true",1)) {
+            native.put("originalPatchOnly",bad)
+            assertThrows(DetailUnavailable::class.java) {
+                admitDetailOutput(request,true,{native},{error("unconfirmed patch budget")})
+            }
+        }
+        native.put("originalPatchOnly",true)
+        val result=admitDetailOutput(request,true,{native},{bytes->assertEquals(497*mib,bytes);lease()})
+        result.reservation.close()
+    }
 }

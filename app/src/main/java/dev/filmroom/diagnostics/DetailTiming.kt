@@ -29,13 +29,17 @@ enum class DetailNativeMetric(val id:String,val count:Boolean=false) {
     fun accepts(value:Double)=value.isFinite() && value>=0 && value<=(if(count)1_800_000_000.0 else 604_800_000.0) && (!count || value==kotlin.math.floor(value))
 }
 enum class DetailDiagnosticFailure { CANCELLED, MEMORY_ADMISSION, MEMORY_BUDGET, MEMORY_PRESSURE, STORAGE, SOURCE_IO, INVALID_RESULT, UNSUPPORTED, UNAVAILABLE, GPU_UNCERTAIN, GPU_FAILED, ALLOCATION, OTHER }
+/** Coarse, process-local admission estimates only. No source or device identifiers. */
+data class DetailMemorySample(val capacityMiB:Int,val reservedMiB:Int,val budgetMiB:Int) {
+    internal fun valid()=capacityMiB in 0..131072 && reservedMiB in 0..131072 && budgetMiB in 0..1024
+}
 data class DetailTimingSnapshot(
     val attempt:Long,val context:Long,val kind:DetailAttemptKind,val offsets:Map<DetailTimingPoint,Long>,val terminal:DetailTimingTerminal,
     val backend:DetailActualBackend?=null,val quality:DetailActualQuality?=null,val reason:DetailBackendReason?=null,
     val requestedGpu:Boolean?=null,val cpuFallback:Boolean?=null,val confirmedSubmits:Long?=null,
     val sourceRoute:DetailSourceRoute?=null,val width:Int?=null,val height:Int?=null,val failure:DetailDiagnosticFailure?=null,val suppressed:Long=0,
     val sourceCacheHit:Boolean?=null,val retirementReason:DetailRetirementReason?=null,val nativeMetrics:Map<DetailNativeMetric,Double> = emptyMap(),
-    val viewportCells:Int?=null,val reusedCells:Int?=null,
+    val viewportCells:Int?=null,val reusedCells:Int?=null,val memory:DetailMemorySample?=null,
 ) {
     fun fields():Map<String,Any> = buildMap {
         if(attempt>0)put("detailAttempt",attempt);if(context>0)put("detailContext",context)
@@ -55,6 +59,11 @@ data class DetailTimingSnapshot(
             put("detailViewportCells",viewportCells)
             put("detailReusedCells",reusedCells)
         }
+        if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)memory?.takeIf{it.valid()}?.let{
+            put("detailCapacityMiB",it.capacityMiB)
+            put("detailReservedMiB",it.reservedMiB)
+            put("detailBudgetMiB",it.budgetMiB)
+        }
         nativeMetrics.forEach{(k,v)->if(k.accepts(v))put("detailNative"+k.name,if(k.count)v.toLong() else v)}
         failure?.let{put("detailFailure",it.name)};if(suppressed in 1..1_000_000)put("detailSuppressed",suppressed)
     }
@@ -69,13 +78,16 @@ data class DetailTimingSnapshot(
             val valid=w!=null && h!=null && PhotoLimits.validSource(w,h)
             val cells=f["detailViewportCells"]?.toIntOrNull()?.takeIf{kind==DetailAttemptKind.VIEWPORT && it in 1..128}
             val reused=f["detailReusedCells"]?.toIntOrNull()?.takeIf{cells!=null && it in 0..cells}
+            val memory=if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)
+                DetailMemorySample(f["detailCapacityMiB"]?.toIntOrNull() ?: -1,f["detailReservedMiB"]?.toIntOrNull() ?: -1,
+                    f["detailBudgetMiB"]?.toIntOrNull() ?: -1).takeIf{it.valid()} else null
             return DetailTimingSnapshot(attempt,context,kind,DetailTimingPoint.entries.mapNotNull{k->f["detailTiming"+k.name]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it}}.toMap(),terminal,
                 DetailActualBackend.entries.firstOrNull{it.name==f["detailActualBackend"]},DetailActualQuality.entries.firstOrNull{it.name==f["detailActualQuality"]},f["detailBackendReason"]?.let(DetailBackendReason::fromId),
                 f["detailRequestedGpu"]?.toBooleanStrictOrNull(),f["detailCpuFallback"]?.toBooleanStrictOrNull(),f["detailConfirmedSubmits"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000L},
                 DetailSourceRoute.entries.firstOrNull{it.name==f["detailSourceRoute"]},w.takeIf{valid},h.takeIf{valid},
                 DetailDiagnosticFailure.entries.firstOrNull{it.name==f["detailFailure"]},f["detailSuppressed"]?.toLongOrNull()?.takeIf{it in 0..1_000_000} ?: 0,
                 f["detailSourceCacheHit"]?.toBooleanStrictOrNull(),DetailRetirementReason.entries.firstOrNull{it.name==f["detailRetirementReason"]},
-                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused)
+                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory)
         }
     }
 }
@@ -101,6 +113,8 @@ class DetailTiming(
     init { mark(DetailTimingPoint.REQUESTED) }
     @Synchronized fun mark(point:DetailTimingPoint){if(!finished)points.putIfAbsent(point,(now()-started).coerceAtLeast(0))}
     @Synchronized fun source(linear:Boolean,w:Int?=null,h:Int?=null){if(!finished){sourceRoute=if(linear)DetailSourceRoute.EXISTING_LINEAR else DetailSourceRoute.DECODE_ORIGINAL;width=w;height=h}}
+    private var memorySample:DetailMemorySample?=null
+    @Synchronized fun admission(sample:DetailMemorySample){if(!finished)memorySample=sample}
     @Synchronized fun sourceCache(hit:Boolean){if(!finished)sourceCacheHit=hit}
     @Synchronized fun retiring(reason:DetailRetirementReason){if(!finished)retirementReason=reason}
     /** Call only AFTER DetailBackendContract validation. Unknown reasons become one fixed enum. */
@@ -180,7 +194,7 @@ class DetailTiming(
             if(drawDeadlineReported)return;drawDeadlineReported=true
         }else finished=true
         if(patchOnly)return
-        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells))
+        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells,memory=memorySample))
     }
     fun monitor(job:Job){job.invokeOnCompletion{cause->if(cause!=null)failed(cause)}}
     fun failed(error:Throwable){finish(if(error is CancellationException)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,detailDiagnosticFailure(error))}

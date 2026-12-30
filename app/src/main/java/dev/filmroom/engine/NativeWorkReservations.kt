@@ -29,6 +29,7 @@ object NativeWorkReservations {
     /** Read-only retry gate; does not raise capacity or alter reservation accounting. */
     fun detailRetryIdle():Boolean=limiter.activeCount()==0
     fun preemptIdle()=limiter.preemptIdle()
+    internal fun originalPatchBudget(memory:NativeMemorySnapshot)=limiter.originalPatchBudget(memory)
     suspend fun <T:Any> tryRunIdle(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPreempt:()->Unit,
         minimumSpareBytes:Long=0L,work:suspend ()->T):T? =
         limiter.tryRunIdle(estimatedBytes,memory(),onPreempt,minimumSpareBytes,work)
@@ -71,6 +72,16 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     private val passive=mutableMapOf<Long,()->Unit>()
     private var passiveSerial=0L
     private val evicting=mutableSetOf<Long>()
+    // Keep Android's threshold and 64 MiB untouched, then use at most half
+    // the remaining available RAM. Never add process RSS back into the pool.
+    private fun capacity(memory:NativeMemorySnapshot):Long {
+        if(memory.thresholdBytes<0 || memory.availableBytes<=memory.thresholdBytes)return 0L
+        return (memory.availableBytes-memory.thresholdBytes-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
+    }
+    /** Sizing hint only. retainWithHeadroom and tryRunIdle recheck live charges. */
+    internal fun originalPatchBudget(memory:NativeMemorySnapshot)=synchronized(lock) {
+        OriginalPatchBudget.sample(memory,capacity(memory),reserved)
+    }
     internal fun activeCount():Int=synchronized(lock){count}
     internal fun reservedBytes():Long=synchronized(lock){reserved}
     /** Publish after changing the ledger. A waiter never holds a slot or wakes
@@ -105,8 +116,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             // preemptIdle takes this same lock, closing check/register races.
             if(!idleAllowed())return null
             val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
-            val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)memory.availableBytes-memory.thresholdBytes else 0L
-            val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
+            val capacity=capacity(memory)
             if(memory.lowMemory || count!=0 || foregroundWaiters!=0 || idlePreempt!=null || evicting.isNotEmpty() || charge>capacity || reserved>capacity-charge)return null
             // Check free room only. Foreground work must be able to use these
             // bytes while a cancelled, synchronous GPU call is still draining.
@@ -131,9 +141,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     private fun reserve(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?,minimumSpareBytes:Long=0L):()->Unit=synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
         require(minimumSpareBytes>=0L)
-        val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)
-            memory.availableBytes-memory.thresholdBytes else 0L
-        val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
+        val capacity=capacity(memory)
         if(memory.lowMemory || estimate>capacity || reserved>capacity-estimate ||
             minimumSpareBytes>capacity-estimate-reserved)throw NativeWorkUnavailable()
         reserved+=estimate
@@ -161,8 +169,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
                     val snapshot=memory()
                     acquired=synchronized(lock){
                         if(closed)throw kotlinx.coroutines.CancellationException("Retained owner closed")
-                        val headroom=if(snapshot.thresholdBytes>=0 && snapshot.availableBytes>snapshot.thresholdBytes) snapshot.availableBytes-snapshot.thresholdBytes else 0L
-                        val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
+                        val capacity=capacity(snapshot)
                         // Do not add a second 16 MiB or evict our own passive owner.
                         // OS available memory is still conservative; never add RSS back.
                         if(snapshot.lowMemory || reserved>capacity)throw NativeWorkUnavailable()
@@ -186,12 +193,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
         if (optional && (foregroundWaiters != 0 || idlePreempt != null || evicting.isNotEmpty())) return@synchronized Attempt.Reject
         val charge=Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES)
-        val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)
-            memory.availableBytes-memory.thresholdBytes else 0L
-        // Keep Android's low-memory threshold plus 64 MiB untouched, then use
-        // at most half the remaining currently available memory. Existing native
-        // RSS may already reduce availMem: counting reservations too is conservative.
-        val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
+        val capacity=capacity(memory)
         if(memory.lowMemory || count>=2 || charge>capacity || reserved>capacity-charge) {
             if (optional) return@synchronized Attempt.Reject
             val callbacks=passive.filterKeys { it !in evicting }

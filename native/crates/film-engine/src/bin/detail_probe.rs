@@ -28,6 +28,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let params = MobileParams::parse(&fs::read_to_string(&a[5])?)?;
     let config = DetailConfig {
         original_grid: false,
+        original_patch_only: false,
         gpu_attempt: true,
         region_output: false,
         initial_region: None,

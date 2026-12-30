@@ -59,7 +59,8 @@ class RealEditorDetailProvider(private val provider: OwnedDetailProvider) : Edit
         openWithPolicy(source,parameters,true,initialRegion,originalGrid=true)
     private suspend fun openWithPolicy(source:PhotoSource,parameters:EditorState,preferRegion:Boolean,
         initialRegion:PixelRect?=null,originalGrid:Boolean=false):EditorDetailSession {
-        val session = provider.open(source, parameters, 1536,preferRegion=preferRegion,initialRegion=initialRegion?.let{DetailRect(it.left,it.top,it.width,it.height)},originalGrid=originalGrid)
+        val session = provider.open(source, parameters, 1536,preferRegion=preferRegion,initialRegion=initialRegion?.let{DetailRect(it.left,it.top,it.width,it.height)},
+            originalGrid=originalGrid,preferPatches=originalGrid)
         try { return object : EditorDetailSession {
             override val regionOutput=session.regionOutput
             override val regionGrid=session.regionGrid

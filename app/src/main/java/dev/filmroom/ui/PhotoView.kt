@@ -21,7 +21,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             if(field===value)return
             field=value
             // A new underlay must explicitly re-authorize the original layer.
-            if(nativeDetailAllowed){nativeDetailAllowed=false;bindDetailState()}
+            if(nativeDetailAllowed){nativeDetailAllowed=false;fallbackWarmupAllowed=false;bindDetailState()}
             invalidate()
         }
     var onZoomViewportChanged:((Double,Boolean)->Unit)?=null
@@ -264,7 +264,11 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             visibleRegion={if(canOverlayOriginal())viewport.visibleRect(it) else compositionVisibleRect(it)},
             effectiveZoom={if(canOverlayOriginal())viewport.zoom else compositionDetailZoom()},
             retainContextWhileEditing={compositionEditing},
-            warmUnderlay={canOverlayOriginal() && zoomFrame?.let{maxOf(it.width,it.height)}==ZoomFramePolicy.MAX_EDGE}).also{it.foreground(foreground)}
+            warmUnderlay={
+                val edge=zoomFrame?.let{maxOf(it.width,it.height)}
+                canOverlayOriginal() && (edge==ZoomFramePolicy.MAX_EDGE ||
+                    (edge==ZoomFramePolicy.FIRST_EDGE && fallbackWarmupAllowed))
+            }).also{it.foreground(foreground)}
     }
     fun disableDetail(){detail?.close();detail=null;logicalAspect=null;bitmap?.let{viewport.sourceAspect(it.width.toDouble()/it.height)}}
     fun bindDetail(source: PhotoSource?, parameters: EditorState, eligible: Boolean, compareOriginal:Boolean=false, presentedBorder:Boolean=parameters.filmBorder && !compareOriginal) {
@@ -280,12 +284,16 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     }
     private var wholeFrameDetailActive=false
     private var nativeDetailAllowed=false
+    private var fallbackWarmupAllowed=false
     /** A stable, matching underlay may opt into a bounded original-grid overlay.
      * A pending whole frame always suppresses the legacy 1536 grid. */
-    fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean=false){
+    fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean=false)=
+        setWholeFrameDetailActive(value,allowNativeDetail,allowFallbackWarmup=false)
+    fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean,allowFallbackWarmup:Boolean){
         val allow=value && allowNativeDetail && zoomFrame?.isRecycled==false
-        if(wholeFrameDetailActive==value && nativeDetailAllowed==allow)return
-        wholeFrameDetailActive=value;nativeDetailAllowed=allow
+        val warm=allow && allowFallbackWarmup
+        if(wholeFrameDetailActive==value && nativeDetailAllowed==allow && fallbackWarmupAllowed==warm)return
+        wholeFrameDetailActive=value;nativeDetailAllowed=allow;fallbackWarmupAllowed=warm
         bindDetailState();invalidate()
     }
     private fun canOverlayOriginal():Boolean {

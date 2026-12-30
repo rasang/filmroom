@@ -173,13 +173,14 @@ class FilmEngine(private val context: Context) {
     /** Native retirement may wait for the current render. Never block the UI,
      * destroy an active handle or invalidate QUICK when refinement yields. */
     internal fun trimRefinedCache() {
-        CoroutineScope(Dispatchers.IO).launch {
-            renderMutex.withLock {
-                refinedSources.retire()
-                // The owner keeps its charge if native retirement fails.
-                runCatching { refinedStageCache.retire() }
-                runCatching { preparedAssets.retireZoom() }
-            }
+        CoroutineScope(Dispatchers.IO).launch { runCatching { retireRefinedCaches() } }
+    }
+    /** Original detail needs a completed handoff before sampling the ledger.
+     * Failed native acknowledgements keep their existing charges. */
+    internal suspend fun retireRefinedCaches()=withContext(Dispatchers.IO) {
+        renderMutex.withLock {
+            refinedSources.retire()
+            try { refinedStageCache.retire() } finally { preparedAssets.retireZoom() }
         }
     }
     private val prewarmGeneration=java.util.concurrent.atomic.AtomicLong()

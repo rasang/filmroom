@@ -377,4 +377,26 @@ class OriginalRegionPlanTest {
 
     private fun PixelRect.overlap(b:PixelRect)=(minOf(right,b.right)-maxOf(left,b.left)).coerceAtLeast(0)*
         (minOf(bottom,b.bottom)-maxOf(top,b.top)).coerceAtLeast(0)
+
+    @Test fun patchOnlyPaysForEdgeGuttersAndNeverFallsBackToAnUnboundedOutput() {
+        val patchGrid=grid.copy(patchOnly=true)
+        val large=PixelRect(17,33,2063,2335)
+        val cap=dev.filmroom.engine.OriginalPatchBudget.DISPLAY_BYTES
+        val pieces=checkNotNull(patchGrid.plan(key,large,cap){null})
+        assertTrue(pieces.all{maxOf(it.output.width,it.output.height)<=512})
+        assertTrue(pieces.sumOf{it.output.outputBytes(key)}<=cap)
+        assertEquals(large.width*large.height,pieces.sumOf{it.output.overlap(large)})
+        val worker=ProgressiveTilesTest.Controlled()
+        val s=RegionScheduler(ProgressiveTilesTest.Fake(),budget,worker,patchGrid)
+        s.update(key,large)
+        assertNotNull(s.lastFailure)
+        assertEquals(0,s.runningCount)
+        s.close()
+        val j=JSONObject()
+        assertThrows(DetailUnavailable::class.java){OriginalRegionGrid.read(j,8192,6144,true)}
+        val proof=JSONObject().put("x",0).put("y",0).put("w",513).put("h",512)
+        j.put("originalGrid",JSONObject().put("coreWidth",513).put("coreHeight",512).put("proofRect",proof))
+        assertNotNull(OriginalRegionGrid.read(j,8192,6144,false))
+        assertThrows(DetailUnavailable::class.java){OriginalRegionGrid.read(j,8192,6144,true)}
+    }
 }

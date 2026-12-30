@@ -18,6 +18,8 @@ use std::{
 struct Request {
     #[serde(default)]
     original_grid: bool,
+    #[serde(default)]
+    original_patch_only: bool,
     #[serde(default = "allow_gpu_attempt")]
     gpu_attempt: bool,
     #[serde(default)]
@@ -67,6 +69,7 @@ fn parse(s: &str) -> Result<DetailConfig, &'static str> {
     })?;
     Ok(DetailConfig {
         original_grid: r.original_grid,
+        original_patch_only: r.original_patch_only,
         gpu_attempt: r.gpu_attempt,
         region_output: r.region_output,
         initial_region,
@@ -201,7 +204,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeCapabil
     reply(env, "capabilities", |_| {
         let profiles:Vec<Value>=crate::profile_catalog::FILMS.iter().map(|film|json!({"filmStock":film,"printSupported":!crate::profile_catalog::is_reversal(film),"directSupported":crate::profile_catalog::is_reversal(film),"reason":"SUPPORTED_ROUTE_FINITE_GRAIN_ONLY"})).collect();
         Ok(
-            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
+            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
         )
     })
 }
@@ -550,6 +553,21 @@ mod admission_tests {
         "parameters":{"useGpu":true},"sourceRevision":"s","mappingRevision":"m","dataRevision":"d",
         "memoryBudgetBytes":536870912u64,"diskBudgetBytes":1073741824u64,
         "stageCacheBytes":2097152u64,"spectrumCacheBytes":67108864u64})}
+    #[test]
+    fn original_patch_only_is_strict_opt_in_and_requires_original_grid() {
+        let mut r = request();
+        let legacy = parse(&r.to_string()).unwrap();
+        assert!(!legacy.original_patch_only);
+        r["originalPatchOnly"] = json!(true);
+        let patch = parse(&r.to_string()).unwrap();
+        assert!(patch.original_patch_only);
+        assert!(DetailContext::preflight(&patch).is_err());
+        assert_eq!(serde_json::to_value(legacy.params).unwrap(), serde_json::to_value(patch.params).unwrap());
+        for bad in [json!(1), json!("true"), Value::Null] {
+            r["originalPatchOnly"] = bad;
+            assert_eq!(parse(&r.to_string()).unwrap_err(), "INVALID_REQUEST");
+        }
+    }
     #[test]
     fn initial_region_request_is_optional_strict_and_not_scientific() {
         let mut r=request();let baseline=parse(&r.to_string()).unwrap();assert!(baseline.initial_region.is_none());

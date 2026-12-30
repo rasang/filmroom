@@ -134,7 +134,7 @@ internal fun OriginalRegionGrid.forFirstViewport(key:RenderKey,view:PixelRect,bu
         val margin=minOf(cx-left,left+cw-1-cx,cy-top,top+ch-1-cy)
         if(4*count+extra>4*misses+added || (count==bestCount &&
                 (extra>bestAdded || (extra==bestAdded && margin<=bestMargin))))continue
-        best=OriginalRegionGrid(w,h,null,DetailRect(left,top,cw,ch))
+        best=OriginalRegionGrid(w,h,null,DetailRect(left,top,cw,ch),patchOnly)
         bestCount=count
         bestAdded=extra
         bestMargin=margin

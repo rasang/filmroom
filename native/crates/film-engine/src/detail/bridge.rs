@@ -648,6 +648,7 @@ mod tests {
         p.use_gpu = false;
         DetailConfig {
             original_grid: false,
+            original_patch_only: false,
             gpu_attempt: true,
             region_output: true,
             initial_region: None,

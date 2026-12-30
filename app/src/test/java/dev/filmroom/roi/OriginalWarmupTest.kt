@@ -193,6 +193,40 @@ class OriginalWarmupTest {
         c.close()
     }
 
+    @Test fun explicitMemoryFallbackWarmsOnlyTheAuthorized2048Underlay() {
+        val photo=PhotoView(RuntimeEnvironment.getApplication())
+        val base=Bitmap.createBitmap(1152,1536,Bitmap.Config.ARGB_8888)
+        val mid=Bitmap.createBitmap(1536,2048,Bitmap.Config.ARGB_8888)
+        val replacement=Bitmap.createBitmap(1536,2048,Bitmap.Config.ARGB_8888)
+        try {
+            photo.configureDetail(provider)
+            photo.layout(0,0,900,1200)
+            photo.bitmap=base
+            photo.bindDetail(source,params,true)
+            photo.pinch(2.1,450.0,600.0)
+            photo.zoomFrame=mid
+            photo.setWholeFrameDetailActive(true,true)
+            advance(500)
+            assertTrue(hints.isEmpty())
+            photo.setWholeFrameDetailActive(true,true,allowFallbackWarmup=true)
+            advance(179)
+            assertTrue(hints.isEmpty())
+            advance(1)
+            val session=fake.sessions.single()
+            assertTrue(session.calls.isEmpty());assertNull(photo.detailKey)
+            photo.pinch(3.0,450.0,600.0)
+            await{photo.detailCacheBytes>0}
+            assertSame(session.key,photo.detailKey);assertEquals(1,hints.size)
+            photo.zoomFrame=replacement
+            await{session.closed}
+            photo.pinch(.4,450.0,600.0)
+            photo.setWholeFrameDetailActive(true,true)
+            advance(500)
+            assertEquals(1,hints.size);assertNull(photo.detailKey)
+            assertFalse(mid.isRecycled);assertFalse(replacement.isRecycled)
+        } finally {photo.close();replacement.recycle();mid.recycle();base.recycle()}
+    }
+
     @Test fun hiddenPressureReleaseNeverResurrectsStaleStateOrDisablesRealDemand() {
         val c=owner()
         c.bind(source,params,true,originalGrid=true)

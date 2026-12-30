@@ -126,6 +126,11 @@ class RegionScheduler(
                         if(cache[p.cell]?.coreRect==p.output)pinned+=p.cell
                         else pending[p.cell]=p
                     }
+                } else if(grid?.patchOnly==true) {
+                    // The bounded session never prepaid a single viewport output.
+                    token.set(true)
+                    fail(DetailUnavailable("BUDGET_EXCEEDED"),"Original patch budget")
+                    return
                 } else {
                     val hit=cache.entries.firstOrNull{it.value.coreRect.covers(view)}?.key
                     if(hit!=null) {

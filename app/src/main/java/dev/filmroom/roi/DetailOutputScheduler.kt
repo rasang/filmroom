@@ -4,7 +4,11 @@ package dev.filmroom.roi
 internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,originalGrid:Boolean=false,
     grid:dev.filmroom.engine.OriginalRegionGrid?=null,onChanged:()->Unit):AutoCloseable {
     private val region=if(regionOutput)RegionScheduler(provider,
-        byteBudget=if(originalGrid)dev.filmroom.engine.ORIGINAL_DETAIL_PIXELS*4 else 12L*1024*1024,
+        byteBudget=when {
+            !originalGrid -> 12L*1024*1024
+            grid?.patchOnly==true -> dev.filmroom.engine.OriginalPatchBudget.DISPLAY_BYTES
+            else -> dev.filmroom.engine.ORIGINAL_DETAIL_PIXELS*4
+        },
         grid=if(originalGrid)grid else null,onChanged=onChanged) else null
     private val cells=if(regionOutput)null else TileScheduler(provider,onChanged=onChanged)
     private var demand:PixelRect?=null
