@@ -95,6 +95,9 @@ pub struct MobileParams {
     /// in photographic identity, output, or the retained pipeline key.
     #[serde(skip_serializing)]
     pub zoom_generation:Option<u64>,
+    /// Negotiated 3072 execution contract, not a photographic setting.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub zoom_staged_budget_abi:Option<u32>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub pre_imaging:Option<PreImaging>,
     #[serde(skip_serializing)]
@@ -167,7 +170,7 @@ pub struct MobileParams {
 
 }
 impl Default for MobileParams {
-    fn default() -> Self { Self { zoom_refinement_edge:None,zoom_generation:None,preserve_output_highlights:false,pre_imaging:None,preview_source:None,export_reuse_reserve_bytes:None,preview_metering:None,checkpoint_directory:None,schema_version:1,film_stock:"kodak_portra_400".into(),paper_stock:"kodak_portra_endura".into(),output_route:"print".into(),film_exposure_ev:0.,brightness_ev:0.,contrast:1.,warmth:0.,saturation:1.,grain_amount:1.,grain_size:1.,halation_amount:1.,halation_size:1.,diffusion_filter:"off".into(),diffusion_strength:0.5,diffusion_size:1.,print_diffusion_filter:"off".into(),print_diffusion_strength:0.5,print_diffusion_size:1.,print_yellow:0.,print_magenta:0.,preflash:0.,scan_sharpen_amount:0.,scan_sharpen_radius:0.7,film_format_mm:35.,lens_blur_um:0.,scan_blur:0.,scatter_amount:1.,scatter_size:1.,halation_bounces:3,halation_decay:0.5,halation_normalize:true,dir_amount:1.,dir_diffusion_um:20.,dir_same_layer:1.,dir_inter_layer:1.,grain_sublayers:true,grain_layers:1,grain_blur:0.65,grain_dye_cloud:1.,grain_uniformity:1.,seed:42,mode:"preview".into(),memory_budget_mi_b:384,output_color_space:"sRGB".into(),output_gamut:true,print_exposure_ev:0.,print_illuminant:"TH-KG3".into(),print_compensation:true,normalize_print_exposure:true,preflash_yellow:0.,preflash_magenta:0.,scan_white_correction:false,scan_black_correction:false,scan_white_level:0.98,scan_black_level:0.01,auto_exposure:false,metering:"center_weighted".into(),highlight_boost_ev:0.,highlight_boost_range:0.3,highlight_protect_ev:4.,scan_glare_percent:0.,scan_glare_roughness:0.7,scan_glare_blur:0.5,grain_clump_size_um:0.2,grain_clump_strength_nm:30.,use_gpu:true,_legacy_gpu_render_mode:None,grain_red_scale:1.,grain_green_scale:1.,grain_blue_scale:1.,halation_color:"stock".into(),neutral_filters_from_database:true,neutral_cyan:0.,neutral_magenta:65.,neutral_yellow:55.,film_gamma:1.,paper_gamma:1.,paper_gamma_fast:1.,paper_gamma_slow:1.,paper_gamma_red:1.,paper_gamma_green:1.,paper_gamma_blue:1.,paper_developer_exhaustion:0.,film_development_time:0.,paper_development_time:0., } }
+    fn default() -> Self { Self { zoom_refinement_edge:None,zoom_generation:None,zoom_staged_budget_abi:None,preserve_output_highlights:false,pre_imaging:None,preview_source:None,export_reuse_reserve_bytes:None,preview_metering:None,checkpoint_directory:None,schema_version:1,film_stock:"kodak_portra_400".into(),paper_stock:"kodak_portra_endura".into(),output_route:"print".into(),film_exposure_ev:0.,brightness_ev:0.,contrast:1.,warmth:0.,saturation:1.,grain_amount:1.,grain_size:1.,halation_amount:1.,halation_size:1.,diffusion_filter:"off".into(),diffusion_strength:0.5,diffusion_size:1.,print_diffusion_filter:"off".into(),print_diffusion_strength:0.5,print_diffusion_size:1.,print_yellow:0.,print_magenta:0.,preflash:0.,scan_sharpen_amount:0.,scan_sharpen_radius:0.7,film_format_mm:35.,lens_blur_um:0.,scan_blur:0.,scatter_amount:1.,scatter_size:1.,halation_bounces:3,halation_decay:0.5,halation_normalize:true,dir_amount:1.,dir_diffusion_um:20.,dir_same_layer:1.,dir_inter_layer:1.,grain_sublayers:true,grain_layers:1,grain_blur:0.65,grain_dye_cloud:1.,grain_uniformity:1.,seed:42,mode:"preview".into(),memory_budget_mi_b:384,output_color_space:"sRGB".into(),output_gamut:true,print_exposure_ev:0.,print_illuminant:"TH-KG3".into(),print_compensation:true,normalize_print_exposure:true,preflash_yellow:0.,preflash_magenta:0.,scan_white_correction:false,scan_black_correction:false,scan_white_level:0.98,scan_black_level:0.01,auto_exposure:false,metering:"center_weighted".into(),highlight_boost_ev:0.,highlight_boost_range:0.3,highlight_protect_ev:4.,scan_glare_percent:0.,scan_glare_roughness:0.7,scan_glare_blur:0.5,grain_clump_size_um:0.2,grain_clump_strength_nm:30.,use_gpu:true,_legacy_gpu_render_mode:None,grain_red_scale:1.,grain_green_scale:1.,grain_blue_scale:1.,halation_color:"stock".into(),neutral_filters_from_database:true,neutral_cyan:0.,neutral_magenta:65.,neutral_yellow:55.,film_gamma:1.,paper_gamma:1.,paper_gamma_fast:1.,paper_gamma_slow:1.,paper_gamma_red:1.,paper_gamma_green:1.,paper_gamma_blue:1.,paper_developer_exhaustion:0.,film_development_time:0.,paper_development_time:0., } }
 }
 impl MobileParams {
     pub fn parse(json: &str) -> Result<Self> {
@@ -185,6 +188,12 @@ impl MobileParams {
         if self.zoom_generation.is_some() && self.zoom_refinement_edge.is_none() {
             return Err(EngineError::new("INVALID_PARAMS","A cancellation stamp requires zoom refinement"));
         }
+        if let Some(abi)=self.zoom_staged_budget_abi {
+            if abi!=1 || self.zoom_refinement_edge!=Some(refined::ZOOM_MAX_EDGE)
+                || !refined::extended_budget(self.memory_budget_mi_b) || self.preview_source.is_some() {
+                return Err(EngineError::new("INVALID_PARAMS","Staged zoom requires an uncached 3072 GPU preview"));
+            }
+        }
         if let Some(edge)=self.zoom_refinement_edge {
             if !matches!(edge,2048|3072) || self.mode!="preview" || !self.use_gpu {
                 return Err(EngineError::new("INVALID_PARAMS","Zoom refinement requires an explicit 2048/3072 GPU preview grid"));
@@ -199,7 +208,8 @@ impl MobileParams {
             }
         }
         if !(128..=512).contains(&self.memory_budget_mi_b) &&
-            !(self.zoom_refinement_edge==Some(refined::ZOOM_MAX_EDGE) && refined::extended_budget(self.memory_budget_mi_b)) {
+            !(self.zoom_refinement_edge==Some(refined::ZOOM_MAX_EDGE) &&
+                (matches!(self.memory_budget_mi_b,768|1024) || self.zoom_staged_budget_abi==Some(1))) {
             return Err(EngineError::new("INVALID_BUDGET","Invalid memory budget for this operation"));
         }
         if self.schema_version!=1 {return Err(EngineError::new("UNSUPPORTED_SCHEMA","Only schemaVersion 1 is supported"));}

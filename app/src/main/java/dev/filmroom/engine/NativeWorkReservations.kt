@@ -32,6 +32,7 @@ object NativeWorkReservations {
     fun preemptIdle()=limiter.preemptIdle()
     internal suspend fun awaitIdle(timeoutMs:Long)=limiter.awaitIdle(timeoutMs)
     internal fun originalPatchBudget(memory:NativeMemorySnapshot)=limiter.originalPatchBudget(memory)
+    internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int)=limiter.stagedZoomBudgetMiB(memory,requested)
     internal fun originalPatchBudgetForOpen(memory:NativeMemorySnapshot,owner:OriginalReuseOwner)=
         limiter.originalPatchBudgetForOpen(memory,owner)
     suspend fun <T:Any> tryRunIdle(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPreempt:()->Unit,
@@ -91,6 +92,18 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     /** Sizing hint only. retainWithHeadroom and tryRunIdle recheck live charges. */
     internal fun originalPatchBudget(memory:NativeMemorySnapshot)=synchronized(lock) {
         OriginalPatchBudget.sample(memory,capacity(memory),reserved)
+    }
+    /** Read-only hint for a negotiated 3072 plan. Preserve a legacy tier:
+     * a smaller grid can pass the frame floor but fail the halo probe even
+     * where the old envelope fits after retiring an optional cache. Only
+     * intermediate tiers shrink around live charges. tryRunIdle admits
+     * atomically, including QUICK, before and after any actual retirement. */
+    internal fun stagedZoomBudgetMiB(memory:NativeMemorySnapshot,requested:Int):Int?=synchronized(lock) {
+        val current=NativeMemoryPolicy.chooseZoomBudgetMiB(memory,staged=true) ?: return@synchronized null
+        val ceiling=minOf(requested,current)
+        if(ceiling==768 || ceiling==NativeMemoryPolicy.MAX_ZOOM_BUDGET_MIB)return@synchronized ceiling
+        val free=capacity(memory)-reserved-NativeWorkReservations.SAFETY_BYTES-NativeWorkReservations.quickAdmissionBytes()
+        NativeMemoryPolicy.stagedZoomBudgetAtMost(minOf(ceiling.toLong(),free/NativeMemoryPolicy.MIB))
     }
     /** Optional reuse from the prior edit must not shrink the next optical
      * plan. Test for a real change first. Never spend projected savings. */

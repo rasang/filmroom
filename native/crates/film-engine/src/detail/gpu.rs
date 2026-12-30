@@ -5,6 +5,7 @@ use super::{CancellationToken, DetailConfig, DetailError, DetailPerformance, Pre
 use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext};
 use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput, wgpu_backend::WgpuBackend};
 mod reuse;
+mod strips;
 pub(crate) use reuse::ReuseSlot;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -57,6 +58,9 @@ struct Cache {
 // Vec moves between the renderer and the cache. There is no second source copy.
 struct SourceWindow { rect: Rect, values: Vec<f32> }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TilePhase { Proof, Fill }
+
 impl Cache {
     fn input_bytes(&self) -> usize {
         self.input.as_ref().map_or(0, |src| src.values.capacity()*4)
@@ -85,6 +89,7 @@ pub(super) struct GpuDetail {
     pub pitch: f32,
     pub metered_ev: Option<f32>,
     pub metrics: PregrainMetrics,
+    #[cfg(test)] streamed_bytes: u64,
     pub(super) performance: DetailPerformance,
 }
 
@@ -100,11 +105,17 @@ fn camera_read_ahead(width:usize,height:usize,rect:Rect)->Option<(usize,usize)> 
 
 fn read_rect(source: &File, full_width: usize, full_height: usize, rect: Rect,
              cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
-    read_window(source, full_width, full_height, rect, None, cancel)
+    fill_window(source, full_width, full_height, rect, None, cancel, false)
 }
 
 fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
                prior: Option<SourceWindow>, cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
+    fill_window(source, full_width, full_height, rect, prior, cancel, true)
+}
+
+fn fill_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
+               prior: Option<SourceWindow>, cancel: &CancellationToken, original: bool)
+    -> Result<Vec<f32>, DetailError> {
     check_completion(cancel)?;
     if !rect.valid(full_width, full_height) {
         return Err(DetailError::InvalidGeometry("GPU source rectangle".into()));
@@ -178,21 +189,43 @@ fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
         }
     }
     values.truncate(len);
-    for (i,row) in values.chunks_exact_mut(rect.w*3).enumerate() {
-        let y=rect.y+i;
-        let pos=((y*full_width+rect.x)*12) as u64;
-        if left>=right || y<top || y>=bottom {
-            read(pos,row)?;
-        } else {
-            // Horizontal moves normally leave just one gap. A larger cell
-            // straddling both sides of the previous one can have two.
-            if rect.x<left {read(pos,&mut row[..(left-rect.x)*3])?;}
-            if right<rect.x+rect.w {
-                let x=right-rect.x;
-                read(pos+(x*12) as u64,&mut row[x*3..])?;
+    // Move overlap first. Only independent new rows go to the existing
+    // preview workers. Positional reads share no cursor or mutable source.
+    let fill = |start:usize, rows:&mut [f32]| -> Result<(), DetailError> {
+        for (i,row) in rows.chunks_exact_mut(rect.w*3).enumerate() {
+            let y=start+i;
+            let pos=((y*full_width+rect.x)*12) as u64;
+            if left>=right || y<top || y>=bottom {
+                read(pos,row)?;
+            } else {
+                // Horizontal moves normally leave just one gap. A larger cell
+                // straddling both sides of the previous one can have two.
+                if rect.x<left {read(pos,&mut row[..(left-rect.x)*3])?;}
+                if right<rect.x+rect.w {
+                    let x=right-rect.x;
+                    read(pos+(x*12) as u64,&mut row[x*3..])?;
+                }
             }
         }
+        Ok(())
+    };
+    #[cfg(unix)]
+    if original && rect.w*rect.h>=512*1024 {
+        let n=rect.h/3;
+        let (a,rest)=values.split_at_mut(n*rect.w*3);
+        let (b,c)=rest.split_at_mut(n*rect.w*3);
+        let mut status=[Ok(()),Ok(()),Ok(())];
+        let [x,y,z]=&mut status;
+        spektrafilm_gpu::PreviewBands::for_pixels(rect.w*rect.h).run(
+            [(rect.y,a,x),(rect.y+n,b,y),(rect.y+2*n,c,z)],
+            |(start,rows,slot)|*slot=fill(start,rows));
+        check_completion(cancel)?;
+        for result in status {result?;}
+        return Ok(values);
     }
+    #[cfg(not(unix))]
+    let mut fill={let _=original;fill};
+    fill(rect.y,&mut values)?;
     Ok(values)
 }
 
@@ -408,6 +441,7 @@ impl GpuDetail {
         };
         let field_hit=incoming.fields.is_some();
         let front_hit=incoming.front.is_some();
+        let mut streamed_bytes=0;
         let fields = if let Some(fields)=incoming.fields.take() {
             Some(fields)
         } else if let Some(small)=incoming.front.take() {
@@ -423,13 +457,26 @@ impl GpuDetail {
             if let Some(owner)=&lease {owner.capture_front(small);}
             result
         } else if config.original_grid {
-            pipe.diffusion_scattered_fields_gpu_preview_bounded_capture([config.width,config.height],
-                [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend,
-                |small|if let Some(owner)=&lease {owner.capture_front(small);})
+            let size=[config.width,config.height];
+            let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
+            let h=&pipe.params.film_render.halation;
+            let stream=config.original_patch_only && prepass.width==config.width && prepass.rows<config.height
+                && h.boost_ev==0. && !h.headroom_active() && print.is_none()
+                && camera.is_some_and(|p|(2..=32).contains(&p.d))
+                && strips::admitted(plan.stage_cache_bytes,incoming.tiles.is_empty(),limit)
+                && std::thread::available_parallelism().is_ok_and(|n|n.get()>=4);
+            let (result,bytes)=strips::with_reader(stream,&source,size,limit,cancel,
+                |v|backend.preupload_export(v),
+                |provider|pipe.diffusion_scattered_fields_gpu_preview_streamed(size,
+                    [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend,
+                    |small|if let Some(owner)=&lease {owner.capture_front(small);},provider))?;
+            streamed_bytes=bytes;
+            result
         } else {
             pipe.diffusion_scattered_fields_gpu_tiled_controlled(config.width,config.height,
                 core_width,core_height,read,||check_completion(cancel).is_ok(),backend)
         };
+        bytes_read+=streamed_bytes;
         check_completion(cancel)?;
         if let Some(e)=read_error {return Err(e.into());}
         let fields=fields.ok_or(BuildFailure::Fallback("gpu_global_field_execution_failed"))?;
@@ -455,6 +502,7 @@ impl GpuDetail {
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
             expanded_width,expanded_height,expanded_pixel_limit:expanded_width*expanded_height,
             cache_limit:plan.stage_cache_bytes,cache:Mutex::new(Cache::default()),
+            #[cfg(test)] streamed_bytes,
             performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),
                 camera_field_hits:lease.as_ref().map(|_|u64::from(field_hit)),
                 camera_front_hits:lease.as_ref().map(|_|u64::from(front_hit)),
@@ -473,7 +521,7 @@ impl GpuDetail {
         let pixels=expanded_width*expanded_height;
         let scope=config.original_grid.then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
-        let (values,can_expand)=match ctx.render_one(pipe,core,cancel,&mut DetailPerformance::default(),&mut window) {
+        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut DetailPerformance::default(),&mut window) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -542,7 +590,7 @@ impl GpuDetail {
         cache.bytes+=bytes;
         cache.tiles.insert(key,CachedTile{values,touched:cache.clock});
     }
-    fn render_one(&self,pipe:&Pipeline,core:Rect,
+    fn render_one(&self,pipe:&Pipeline,core:Rect,phase:TilePhase,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
                   window:&mut Option<SourceWindow>)->Result<(Vec<f32>,bool),DetailError> {
         check_completion(cancel)?;
@@ -553,7 +601,13 @@ impl GpuDetail {
             return Err(DetailError::GpuExecutionFailed);
         }
         let source_started=Instant::now();
-        let input=read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?;
+        // The first visible center has no overlapping input yet. Keep the
+        // original single-reader path off the shared fill worker queue.
+        let input=if self.original_grid && phase==TilePhase::Fill {
+            read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?
+        } else {
+            read_rect(&self.source,self.width,self.height,outer,cancel)?
+        };
         *performance.source_read_ms.get_or_insert(0.)+=source_started.elapsed().as_secs_f64()*1000.;
         let chain_started=Instant::now();
         let before=self.backend.thread_submits();
@@ -567,7 +621,9 @@ impl GpuDetail {
                 values.resize(core.w*core.h*3,0.);
                 let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
                 let full=[self.width as u32,self.height as u32];
-                let mut tile=if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
+                let mut tile=if phase==TilePhase::Proof {
+                    PreviewOutput::for_original_proof(&input,full,rect(outer),rect(core),&mut values)?
+                } else if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
                     PreviewOutput::for_original_patch(&input,full,rect(outer),rect(core),&mut values)?
                 } else {
                     PreviewOutput::for_region(&input,full,rect(outer),rect(core),&mut values)?
@@ -718,7 +774,7 @@ impl GpuDetail {
                 let payload=self.payload(cell);
                 *performance.tile_cache_misses.as_mut().unwrap()+=1;
                 let mut window=cache.input.take();
-                let (values,_)=self.render_one(pipe,payload,cancel,&mut performance,&mut window)?;
+                let (values,_)=self.render_one(pipe,payload,TilePhase::Fill,cancel,&mut performance,&mut window)?;
                 let started=Instant::now();
                 copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                 *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
@@ -1028,6 +1084,127 @@ mod tests {
     }
 
     #[test]
+    fn original_strip_overlap_validates_and_recycles_two_inputs_until_the_clipped_end() {
+        let root=root();
+        let (w,h,step)=(2049,171,40);
+        let (path,data)=source(&root.0,w,h);
+        let file=File::open(path).unwrap();
+        let limit=u64::from(w*step);
+        let token=CancellationToken::new();
+        let (addresses,bytes)=strips::with_reader(true,&file,[w,h],limit,&token,|input|input,|reader|{
+            let read=reader.unwrap();
+            let mut storage=Vec::new();
+            let mut addresses=Vec::new();
+            for y in (0..h).step_by(step as usize) {
+                let rows=step.min(h-y);
+                let input=read([0,y,w,rows],storage).unwrap();
+                assert!(input.all_finite());
+                assert_eq!(&*input,&data[(y*w*3) as usize..((y+rows)*w*3) as usize]);
+                addresses.push(input.as_ptr() as usize);
+                storage=input.into_pixels();
+            }
+            addresses
+        }).unwrap();
+        assert_eq!(bytes,u64::from(w*h)*12);
+        assert_ne!(addresses[0],addresses[1]);
+        for i in 2..addresses.len() {assert_eq!(addresses[i],addresses[i-2]);}
+        assert!(!strips::admitted(24*MIB,true,1024*1024));
+        assert!(!strips::admitted(32*MIB,false,1024*1024));
+        assert!(!strips::admitted(32*MIB,true,1024*1024+1));
+        assert!(!strips::admitted(32*MIB,true,0));
+        assert_eq!(strips::admitted(25*MIB,true,1024*1024),!cfg!(feature="resource-audit"));
+        let result=strips::with_reader(false,&file,[w,h],limit,&token,|_|panic!(),|reader|reader.is_none());
+        assert_eq!(result.unwrap(),(true,0));
+    }
+
+    #[test]
+    fn original_strip_errors_cancel_and_join_before_reentry() {
+        use std::io::{Seek,SeekFrom,Write};
+        let root=root();
+        let (w,h,rows)=(513,313,151);
+        let (path,_)=source(&root.0,w,h);
+        let file=File::open(&path).unwrap();
+        let limit=u64::from(w*rows);
+        let token=CancellationToken::new();
+        // Abort with a second read queued. All worker references must have
+        // expired when this returns, even if no more strips are requested.
+        let cancelled=strips::with_reader(true,&file,[w,h],limit,&token,|i|i,|reader|{
+            let input=reader.unwrap()([0,0,w,rows],Vec::new()).unwrap();
+            assert!(input.all_finite());
+            token.cancel();
+        });
+        assert_eq!(cancelled.unwrap_err(),DetailError::Cancelled);
+        let token=CancellationToken::new();
+        let malformed=strips::with_reader(true,&file,[w,h],limit,&token,|i|i,|reader|{
+            let read=reader.unwrap();
+            let input=read([0,0,w,rows],Vec::new()).unwrap();
+            assert!(read([0,rows+1,w,rows],input.into_pixels()).is_none());
+        });
+        assert!(matches!(malformed,Err(DetailError::InvalidGeometry(_))));
+        // The response is already consumed when the next rectangle has
+        // the right row but the wrong shape. Retrying must not block.
+        let shape=strips::with_reader(true,&file,[w,h],limit,&token,|i|i,|reader|{
+            let read=reader.unwrap();
+            let input=read([0,0,w,rows],Vec::new()).unwrap();
+            assert!(read([0,rows,w,rows-1],input.into_pixels()).is_none());
+            assert!(read([0,rows,w,rows],Vec::new()).is_none());
+        });
+        assert!(matches!(shape,Err(DetailError::InvalidGeometry(_))));
+        // No request is pending after the last strip. Reject an extra call
+        // without trying to receive from an idle producer.
+        let exhausted=strips::with_reader(true,&file,[w,h],u64::from(w*h),&token,|i|i,|reader|{
+            let read=reader.unwrap();
+            let input=read([0,0,w,h],Vec::new()).unwrap();
+            assert!(read([0,h,w,1],input.into_pixels()).is_none());
+        });
+        assert!(matches!(exhausted,Err(DetailError::InvalidGeometry(_))));
+        let mut writer=fs::OpenOptions::new().write(true).open(path).unwrap();
+        writer.seek(SeekFrom::Start(u64::from(w*rows*2)*12-4)).unwrap();
+        writer.write_all(&f32::INFINITY.to_le_bytes()).unwrap();
+        let loaded=AtomicU64::new(0);
+        let bad=strips::with_reader(true,&file,[w,h],limit,&token,|i|{
+            loaded.fetch_add(1,Ordering::SeqCst);
+            i
+        },|reader|{
+            let read=reader.unwrap();
+            let input=read([0,0,w,rows],Vec::new()).unwrap();
+            assert!(read([0,rows,w,rows],input.into_pixels()).is_none());
+        });
+        assert!(matches!(bad,Err(DetailError::Processing(_))));
+        assert_eq!(loaded.load(Ordering::SeqCst),1);
+        writer.set_len(u64::from(w*h)*12-1).unwrap();
+        let short=strips::with_reader(true,&file,[w,h],limit,&token,|_|panic!(),|reader|{
+            assert!(reader.unwrap()([0,0,w,rows],Vec::new()).is_none());
+        });
+        assert!(matches!(short,Err(DetailError::InvalidGeometry(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn original_parallel_window_fills_both_gaps_and_checks_the_last_band() {
+        use std::io::{Seek,SeekFrom,Write};
+        let root=root();
+        let (path,_)=source(&root.0,931,799);
+        let file=File::open(&path).unwrap();
+        let token=CancellationToken::new();
+        let first=Rect{x:120,y:51,w:705,h:701};
+        let second=Rect{x:100,y:18,w:795,h:716};
+        let old=|| Some(SourceWindow{rect:first,values:read_rect(&file,931,799,first,&token).unwrap()});
+        let reference=read_rect(&file,931,799,second,&token).unwrap();
+        assert_eq!(read_window(&file,931,799,second,old(),&token).unwrap(),reference);
+        assert_eq!(read_window(&file,931,799,second,None,&token).unwrap(),reference);
+        let cancelled=CancellationToken::new();
+        cancelled.cancel_after_checks(350);
+        assert!(matches!(read_window(&file,931,799,second,None,&cancelled),Err(DetailError::Cancelled)));
+        let prior=old();
+        let mut writer=fs::OpenOptions::new().write(true).open(path).unwrap();
+        let last=(second.y+second.h-1)*931+second.x+second.w;
+        writer.seek(SeekFrom::Start(last as u64*12-4)).unwrap();
+        writer.write_all(&f32::NAN.to_le_bytes()).unwrap();
+        assert!(matches!(read_window(&file,931,799,second,prior,&token),Err(DetailError::Processing(_))));
+    }
+
+    #[test]
     fn original_grid_contiguous_strips_keep_partial_chunks_and_cancellation() {
         let root=root();
         let (path,data)=source(&root.0,2049,105);
@@ -1090,6 +1267,57 @@ mod tests {
                 assert_eq!(output[offset..offset+3],[px as f32,py as f32,owner as f32]);
             }}
         }}}}
+    }
+
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_patch_50mp_stream_matches_serial_field_and_center() {
+        use std::io::{Seek,SeekFrom,Write};
+        let root=root();
+        let (w,h)=(6144u32,8192u32);
+        let size=u64::from(w)*u64::from(h)*12;
+        let path=root.0.join("portrait.f32le");
+        let mut file=File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        // Distinguish every row, including the clipped right/bottom boxes,
+        // and vary the colors and luminance across the actual center proof.
+        for y in 0..h {
+            let n=if (3840..4352).contains(&y) {512} else {1};
+            let x=if n==512 {2816} else {if y%2==0 {0} else {w-1}};
+            file.seek(SeekFrom::Start(u64::from(y*w+x)*12)).unwrap();
+            for i in 0..n {
+                for value in [(y%51) as f32*0.01,0.3,(i%113) as f32*0.02] {
+                    file.write_all(&value.to_le_bytes()).unwrap();
+                }
+            }
+        }
+        drop(file);
+        let token=CancellationToken::new();
+        let mut c=original_config(w,h);
+        c.params=MobileParams::default();
+        c.params.diffusion_filter="black_pro_mist".into();
+        c.initial_region=Some(Rect{x:2372,y:3196,w:1400,h:1800});
+        let mut expected=None;
+        for patches in [false,true] {
+            c.original_patch_only=patches;
+            c.memory_budget_bytes=if patches {551*MIB} else {672*MIB};
+            let ctx=DetailContext::build(c.clone(),&data_dir(),&path,&root.0,&token).unwrap();
+            let gpu=ctx.gpu.as_ref().unwrap();
+            let camera=gpu.fields.camera.as_ref().unwrap();
+            let active=patches && !cfg!(feature="resource-audit")
+                && std::thread::available_parallelism().is_ok_and(|n|n.get()>=4);
+            assert_eq!(gpu.streamed_bytes,if active {size} else {0});
+            assert_eq!(gpu.metrics.spatial_bytes_read,size);
+            let proof=ctx.original_grid().unwrap().proof_rect;
+            let pixels=ctx.render_region(proof,&token).unwrap();
+            let bits=|v:&[f32]|v.iter().map(|x|x.to_bits()).collect::<Vec<_>>();
+            let result=(proof,bits(&camera.field),bits(&pixels.rgb));
+            if let Some(reference)=expected.take() {
+                assert!(reference==result,"camera field or center changed");
+            } else {expected=Some(result);}
+            eprintln!("PORTRAIT_50MP patches={patches} streamed={} d={} field_ms={:?} proof_ms={:?}",
+                gpu.streamed_bytes,camera.d,gpu.performance.global_fields_ms,gpu.performance.proof_tile_ms);
+        }
     }
 
     #[test]

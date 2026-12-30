@@ -30,26 +30,38 @@ private fun index(pixel:Int,origin:Int,center:Int,step:Int)=when {
 }
 private fun edge(i:Int,origin:Int,center:Int,step:Int)=
     if(i<=0)origin+i*step else origin+center+(i-1)*step
-private fun OriginalRegionGrid.column(x:Int)=index(x,anchor?.x ?: 0,anchor?.width ?: coreWidth,coreWidth)
+private fun OriginalRegionGrid.column(x:Int,y:Int):Int {
+    val outer=outerColumns
+    return if(y!=0 && outer!=null)index(x,outer.x,outer.step,outer.step)
+        else index(x,anchor?.x ?: 0,anchor?.width ?: coreWidth,coreWidth)
+}
 private fun OriginalRegionGrid.row(y:Int)=index(y,anchor?.y ?: 0,anchor?.height ?: coreHeight,coreHeight)
-private fun OriginalRegionGrid.xEdge(x:Int)=edge(x,anchor?.x ?: 0,anchor?.width ?: coreWidth,coreWidth)
+private fun OriginalRegionGrid.xEdge(x:Int,y:Int):Int {
+    val outer=outerColumns
+    return if(y!=0 && outer!=null)outer.x+x*outer.step
+        else edge(x,anchor?.x ?: 0,anchor?.width ?: coreWidth,coreWidth)
+}
 private fun OriginalRegionGrid.yEdge(y:Int)=edge(y,anchor?.y ?: 0,anchor?.height ?: coreHeight,coreHeight)
 private fun OriginalRegionGrid.cell(key:RenderKey,x:Int,y:Int):PixelRect? {
-    val l=maxOf(0,xEdge(x))
+    val l=maxOf(0,xEdge(x,y))
     val t=maxOf(0,yEdge(y))
-    val r=minOf(key.virtualFullWidth,xEdge(x+1))
+    val r=minOf(key.virtualFullWidth,xEdge(x+1,y))
     val b=minOf(key.virtualFullHeight,yEdge(y+1))
     return if(l<r && t<b)PixelRect(l,t,r,b) else null
 }
 
 internal fun OriginalRegionGrid.cellCount(r:PixelRect):Long {
-    val columns=column(r.right-1)-column(r.left)+1
-    val rows=row(r.bottom-1)-row(r.top)+1
-    return columns.toLong()*rows
+    val first=row(r.top)
+    val last=row(r.bottom-1)
+    fun columns(y:Int)=column(r.right-1,y)-column(r.left,y)+1L
+    val middle=if(first<=0 && last>=0)1 else 0
+    return columns(1)*(last-first+1-middle)+columns(0)*middle
 }
 
-internal fun OriginalRegionGrid.centerCell(key:RenderKey,r:PixelRect)=
-    checkNotNull(cell(key,column(r.left+r.width/2),row(r.top+r.height/2)))
+internal fun OriginalRegionGrid.centerCell(key:RenderKey,r:PixelRect):PixelRect {
+    val y=row(r.top+r.height/2)
+    return checkNotNull(cell(key,column(r.left+r.width/2,y),y))
+}
 
 /** The price of a settled view and two quarter-width pans on one axis. */
 private class AxisCost(start:Int,size:Int,private val limit:Int,private val step:Int,
@@ -151,6 +163,36 @@ internal fun OriginalRegionGrid.forFirstViewport(key:RenderKey,view:PixelRect,bu
         bestAdded=extra
         bestMargin=margin
     }
+    // A cached, off-center proof can otherwise force one extra column or row
+    // across the entire viewport. Keep its row intact and align the other rows
+    // independently. Both pitches are frozen until a completely uncovered jump.
+    if(!patchOnly || !wide || view.height<=coreHeight)return best
+    val middleStep=minOf(512,cap/(coreHeight+border)-border)
+    val left=if(keepProof)proof.left else centerOrigin(view.left,view.width,width,coreWidth,middleStep)
+    val middle=AxisCost(view.left,view.width,width,middleStep,left,coreWidth,pad)
+    for(w in coreWidth until middleStep) {
+        val h=minOf(512,cap/(w+border)-border)
+        val top=if(keepProof)proof.top else centerOrigin(view.top,view.height,height,coreHeight,h)
+        val y=AxisCost(view.top,view.height,height,h,top,coreHeight,pad)
+        val slots=(view.width+w-1)/w
+        val first=view.left-(slots*w-view.width)/2
+        val origin=first+((cx-first)/w)*w
+        val outer=AxisCost(view.left,view.width,width,w,origin,w,pad)
+        // Use the worse row for all upper bounds, including future quarter pans.
+        val cols=maxOf(middle.cells,outer.cells)
+        val count=cols*y.cells-(if(keepProof)1 else 0)
+        if(count>=bestCount || count.toLong()*cap>work)continue
+        if(4L*maxOf(middle.display,outer.display)*y.display>budget ||
+            maxOf(middle.pans,outer.pans)*y.cells+y.pans*cols>pans)continue
+        val extra=maxOf(middle.additions,outer.additions)*y.cells+y.additions*cols
+        if(4*count+extra>4*misses+added)continue
+        val score=workScore(cols,y.cells,keepProof,extra)
+        if(score>=bestScore)continue
+        bestScore=score
+        bestCount=count
+        best=OriginalRegionGrid(middleStep,h,null,DetailRect(left,top,coreWidth,coreHeight),true,
+            OriginalRegionGrid.Columns(origin,w))
+    }
     return best
 }
 
@@ -176,11 +218,8 @@ internal fun OriginalRegionGrid.neighbours(
     key:RenderKey,view:PixelRect,previous:PixelRect?
 ):List<PixelRect> {
     if(cellCount(view)>MAX_VISIBLE_CELLS)return emptyList()
-    val left=column(view.left)
-    val right=column(view.right-1)
     val top=row(view.top)
     val bottom=row(view.bottom-1)
-    val cx=column(view.left+view.width/2)
     val cy=row(view.top+view.height/2)
     // Use the displacement since the last complete draw, not the tiny last
     // gesture delta. Suppress minor jitter perpendicular to the main axis.
@@ -198,14 +237,20 @@ internal fun OriginalRegionGrid.neighbours(
         near+=Candidate(cell,ahead,distance,gap)
     }
     for(y in top..bottom) {
-        add(left-1,y,-sx,abs(y-cy),view.left-xEdge(left))
-        add(right+1,y,sx,abs(y-cy),xEdge(right+1)-view.right)
+        val left=column(view.left,y)
+        val right=column(view.right-1,y)
+        add(left-1,y,-sx,abs(y-cy),view.left-xEdge(left,y))
+        add(right+1,y,sx,abs(y-cy),xEdge(right+1,y)-view.right)
     }
-    for(x in left..right) {
-        add(x,top-1,-sy,abs(x-cx),view.top-yEdge(top))
-        add(x,bottom+1,sy,abs(x-cx),yEdge(bottom+1)-view.bottom)
+    fun band(y:Int,dir:Int,gap:Int) {
+        val left=column(view.left,y)
+        val right=column(view.right-1,y)
+        val cx=column(view.left+view.width/2,y)
+        for(x in left..right)add(x,y,sy*dir,abs(x-cx),gap)
+        if(sx!=0 && sy==dir)add(if(sx>0)right+1 else left-1,y,1,0,0)
     }
-    if(sx!=0 && sy!=0)add(if(sx>0)right+1 else left-1,if(sy>0)bottom+1 else top-1,1,0,0)
+    band(top-1,-1,view.top-yEdge(top))
+    band(bottom+1,1,yEdge(bottom+1)-view.bottom)
     near.sortWith(compareByDescending<Candidate>{it.ahead}.thenBy{it.distance}.thenBy{it.gap})
     return near.map{it.cell}
 }
@@ -217,13 +262,13 @@ internal fun OriginalRegionGrid.neighbours(
 internal fun OriginalRegionGrid.plan(
     key:RenderKey,visible:PixelRect,budget:Long,previous:PixelRect?=null,cached:(PixelRect)->PixelRect?
 ):List<OriginalPatch>? {
-    val xs=column(visible.left)..column(visible.right-1)
+    fun columns(y:Int)=column(visible.left,y)..column(visible.right-1,y)
     val ys=row(visible.top)..row(visible.bottom-1)
     val count=cellCount(visible)
     if(count>MAX_VISIBLE_CELLS)return null
     val patches=ArrayList<OriginalPatch>(count.toInt())
     var spare=budget
-    for(y in ys)for(x in xs) {
+    for(y in ys)for(x in columns(y)) {
         val cell=checkNotNull(cell(key,x,y))
         val clipped=PixelRect(maxOf(cell.left,visible.left),maxOf(cell.top,visible.top),
             minOf(cell.right,visible.right),minOf(cell.bottom,visible.bottom))
@@ -232,10 +277,15 @@ internal fun OriginalRegionGrid.plan(
         patches+=OriginalPatch(cell,clipped)
     }
     // The actual center wins even when the prewarm prediction was off-center.
-    val cx=column(visible.left+visible.width/2)
     val cy=row(visible.top+visible.height/2)
+    val xs=columns(cy)
+    val cx=column(visible.left+visible.width/2,cy)
+    fun dx(p:OriginalPatch):Int {
+        val y=row(p.cell.top)
+        return column(p.cell.left,y)-column(visible.left+visible.width/2,y)
+    }
     fun distance(p:OriginalPatch):Long {
-        val x=(column(p.cell.left)-cx).toLong()
+        val x=dx(p).toLong()
         val y=(row(p.cell.top)-cy).toLong()
         return x*x+y*y
     }
@@ -306,7 +356,7 @@ internal fun OriginalRegionGrid.plan(
     // half on each axis to keep even-sized outer rings continuous as well.
     val sx=if(cx-xs.first>xs.last-cx)-1 else 1
     val sy=if(cy-ys.first>ys.last-cy)-1 else 1
-    fun rank(p:OriginalPatch)=spiralIndex((column(p.cell.left)-cx)*sx,(row(p.cell.top)-cy)*sy)
+    fun rank(p:OriginalPatch)=spiralIndex(dx(p)*sx,(row(p.cell.top)-cy)*sy)
     patches.sortWith { a,b -> rank(a).compareTo(rank(b)) }
     return patches
 }

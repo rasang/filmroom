@@ -433,8 +433,50 @@ impl OriginalBounceGrid {
     }
 }
 
-/// DIR reads the whole input. Only the finish window and any density taps
-/// need its corrected output.
+/// The final halation expansion already excludes pixels that cannot
+/// contribute to DIR or the retained grain window. Log, film sensitometry
+/// and DIR matmul are each pointwise, without a global index or neighbour
+/// access. Bind the same enclosing linear span in every RGB plane for those
+/// three kernels only. All subsequent FIRs still see the original strides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OriginalPointSpan {
+    first: u32,
+    count: u32,
+}
+
+impl OriginalPointSpan {
+    fn plan(size: [u32; 2], window: [u32; 4], alignment: u32) -> Option<Self> {
+        let [width, height] = size;
+        let [x, y, w, h] = window;
+        if !alignment.is_power_of_two() || w == 0 || h == 0
+            || x.checked_add(w)? > width || y.checked_add(h)? > height { return None; }
+        let total = width.checked_mul(height)?;
+        // For a power-of-two byte alignment, an RGB f32 pixel (12 bytes)
+        // contributes two factors of two. Round out, including on odd widths.
+        let step = (alignment / 4).max(1);
+        let first = (y * width + x) / step * step;
+        let end = (y + h - 1) * width + x + w;
+        let count = end - first;
+        (count.div_ceil(POINT_WORKGROUP_SIZE) < total.div_ceil(POINT_WORKGROUP_SIZE))
+            .then_some(Self { first, count })
+    }
+
+    fn entry(self, binding: u32, buffer: &AuditBuffer) -> AuditBindGroupEntry<'_> {
+        #[cfg(not(feature = "resource-audit"))]
+        if self.first != 0 {
+            return AuditBindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer, offset: u64::from(self.first) * 12,
+                    size: wgpu::BufferSize::new(u64::from(self.count) * 12),
+                }),
+            };
+        }
+        AuditBindGroupEntry { binding, resource: buffer.as_entire_binding() }
+    }
+}
+
+/// Only the finish window and density taps need corrected DIR output.
 /// The remaining local blur is the grain FIR. Keep its complete support and
 /// the same two-pixel rounding margin as the tile planner.
 #[derive(Clone, Copy, Debug)]
@@ -940,11 +982,16 @@ impl WgpuBackend {
     }
 
     fn acquire_dispatch(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.acquire_dispatch_while(|| true).expect("unconditional dispatch")
+    }
+
+    fn acquire_dispatch_while(&self, mut proceed: impl FnMut() -> bool)
+        -> Option<std::sync::MutexGuard<'_, ()>> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         loop {
             assert!(self.is_healthy(), "GPU_DEVICE_RETIRED");
             match self.execution.try_lock() {
-                Ok(guard) => return guard,
+                Ok(guard) => return Some(guard),
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     self.healthy.store(false, std::sync::atomic::Ordering::Release);
                     panic!("GPU_DEVICE_RETIRED");
@@ -952,6 +999,8 @@ impl WgpuBackend {
                 Err(std::sync::TryLockError::WouldBlock) => {
                     assert!(std::time::Instant::now() < deadline, "GPU_QUEUE_BUSY");
                     std::thread::sleep(std::time::Duration::from_millis(2));
+                    // Only poll callers while we own no dispatch guard.
+                    if !proceed() { return None; }
                 }
             }
         }
@@ -2194,9 +2243,23 @@ impl WgpuBackend {
             gamma_inv: [f32; 3],
             _pad: f32,
         }
+        let expansion = compact.filter(|_| original_batches
+            && p.halation.as_ref().is_some_and(|h| h.export_optics))
+            .and_then(|finish| OriginalBounceGrid::window(p, finish));
+        // The resource audit uses whole-buffer ownership wrappers.
+        let span = expansion.filter(|_| !cfg!(feature = "resource-audit")
+                && preview_out.as_deref().is_some_and(|out| !out.original_proof))
+            .and_then(|window| OriginalPointSpan::plan(
+                [image.width, image.height], window,
+                self.device.limits().min_storage_buffer_offset_alignment,
+            )).unwrap_or(OriginalPointSpan { first: 0, count: n_pixels });
+        // density_curve_interp only uses width * height as its linear bound.
+        let (film_width, film_height) = if span.count == n_pixels {
+            (image.width, image.height)
+        } else { (span.count, 1) };
         let film_density_params = DensityParams {
-            width: image.width,
-            height: image.height,
+            width: film_width,
+            height: film_height,
             k: film_log_exposure.len() as u32,
             uniform_grid: if is_uniform(film_log_exposure) { 1 } else { 0 },
             gamma_inv: [(1.0 / film_gamma) as f32; 3],
@@ -2342,7 +2405,7 @@ impl WgpuBackend {
             let log10_params_buf = mk_uniform(
                 "log10_params",
                 bytemuck::bytes_of(&Log10Params {
-                    n_pixels,
+                    n_pixels: span.count,
                     _pad: [0; 7],
                 }),
             );
@@ -2354,10 +2417,7 @@ impl WgpuBackend {
                         binding: 0,
                         resource: log10_params_buf.as_entire_binding(),
                     },
-                    AuditBindGroupEntry {
-                        binding: 1,
-                        resource: buf_b.as_entire_binding(),
-                    },
+                    span.entry(1, &buf_b),
                 ],
             });
             // Return both the buffer (to keep it alive) and the bind group.
@@ -2372,10 +2432,7 @@ impl WgpuBackend {
                     binding: 0,
                     resource: film_density_params_buf.as_entire_binding(),
                 },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_b.as_entire_binding(),
-                }, // log_raw
+                span.entry(1, &buf_b), // log_raw
                 AuditBindGroupEntry {
                     binding: 2,
                     resource: film_log_exp_buf.as_entire_binding(),
@@ -2384,10 +2441,7 @@ impl WgpuBackend {
                     binding: 3,
                     resource: film_curves_buf.as_entire_binding(),
                 },
-                AuditBindGroupEntry {
-                    binding: 4,
-                    resource: buf_a.as_entire_binding(),
-                }, // density_cmy
+                span.entry(4, &buf_a), // density_cmy
             ],
         });
         let bg_density_print = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
@@ -2458,8 +2512,6 @@ impl WgpuBackend {
         } else { preview_tiles::Batches::default() };
         let bounce_grid = compact.filter(|_| original_batches)
             .and_then(|finish| OriginalBounceGrid::plan(p, finish));
-        let expansion = compact.filter(|_| original_batches && export_optics)
-            .and_then(|finish| OriginalBounceGrid::window(p, finish));
         let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
             && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
@@ -2662,7 +2714,7 @@ impl WgpuBackend {
                 build_dir_state(
                     &self.device,
                     dp,
-                    dir_window,
+                    dir_window, span,
                     image.width,
                     image.height,
                     &buf_a,
@@ -2915,7 +2967,7 @@ impl WgpuBackend {
         // 2. log10 in-place on buf_b: raw → log_raw (3 channels per thread).
         if stop != crate::ChainStop::ScatteredRaw {
             let (log10_pipe, log10_bg, _keepalive) = &bg_log10;
-            dispatch(&mut encoder, &log10_pipe.pipeline, log10_bg, n_pixels);
+            dispatch(&mut encoder, &log10_pipe.pipeline, log10_bg, span.count);
         }
         }
         } else if p.start_at == crate::ChainStart::PostHalationRaw {
@@ -2940,7 +2992,7 @@ impl WgpuBackend {
             &mut encoder,
             &density_pipe.pipeline,
             &bg_density_film,
-            n_pixels,
+            span.count,
         );
         }
         if !finish_batch(&mut encoder, ResidentStage::FilmDensity) { return None; }
@@ -6207,6 +6259,7 @@ struct DirState {
     _buf_gaussian: AuditBuffer,   // core blur output (tail blurs reuse it as temp)
     _buf_mix: AuditBuffer,        // 3-Gaussian exponential-tail mixture accumulator
     matmul: DispatchJob,
+    matmul_pixels: u32,
     /// Exponential tail as a sum of 3 Gaussians (the CPU
     /// `exponential_filter_channel` fit). Each blurs buf_correction into
     /// buf_gaussian (a temp), then is folded into buf_mix with its amplitude.
@@ -6231,6 +6284,7 @@ fn build_dir_state(
     device: &wgpu::Device,
     dp: &crate::DirCouplersGpuParams<'_>,
     window: [u32; 4],
+    span: OriginalPointSpan,
     width: u32,
     height: u32,
     buf_a: &AuditBuffer,
@@ -6297,7 +6351,7 @@ fn build_dir_state(
     }
     let m = &dp.couplers_matrix_scaled;
     let matmul_params = DirMatmulParams {
-        n_pixels: n_pixels as u32,
+        n_pixels: span.count,
         positive: if dp.is_positive { 1 } else { 0 },
         _pad0: 0,
         _pad1: 0,
@@ -6319,14 +6373,8 @@ fn build_dir_state(
                 binding: 0,
                 resource: matmul_params_buf.as_entire_binding(),
             },
-            AuditBindGroupEntry {
-                binding: 1,
-                resource: buf_a.as_entire_binding(),
-            },
-            AuditBindGroupEntry {
-                binding: 2,
-                resource: buf_correction.as_entire_binding(),
-            },
+            span.entry(1, buf_a),
+            span.entry(2, &buf_correction),
         ],
     });
     let matmul = DispatchJob {
@@ -6671,6 +6719,7 @@ fn build_dir_state(
         _buf_gaussian: buf_gaussian,
         _buf_mix: buf_mix,
         matmul,
+        matmul_pixels: span.count,
         blur_tail,
         tail_accumulate,
         blur_gaussian,
@@ -6722,7 +6771,7 @@ impl DirState {
         wg_xy: (u32, u32),
         finish_batch: &mut dyn FnMut(&mut AuditCommandEncoder) -> bool,
     ) -> bool {
-        let dispatch_linear = |enc: &mut AuditCommandEncoder, job: &DispatchJob| {
+        let dispatch_linear = |enc: &mut AuditCommandEncoder, job: &DispatchJob, n_pixels: u32| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dir_linear"),
                 timestamp_writes: None,
@@ -6761,12 +6810,12 @@ impl DirState {
             true
         };
 
-        dispatch_linear(encoder, &self.matmul);
+        dispatch_linear(encoder, &self.matmul, self.matmul_pixels);
         // Exponential tail: 3 Gaussian blurs of the correction, each folded
         // into the buf_mix accumulator before the next overwrites buf_gaussian.
         for i in 0..3 {
             if !dispatch_blur(encoder, &self.blur_tail[i], finish_batch) { return false; } // buf_correction → buf_gaussian
-            if !self.blur_tail[i].job.resampling.as_ref().is_some_and(|r|r.accumulated) { dispatch_linear(encoder, &self.tail_accumulate[i]); } // buf_mix (+)= amp_i·buf_gaussian
+            if !self.blur_tail[i].job.resampling.as_ref().is_some_and(|r|r.accumulated) { dispatch_linear(encoder, &self.tail_accumulate[i], n_pixels); } // buf_mix (+)= amp_i·buf_gaussian
             if !finish_batch(encoder) { return false; }
         }
         if !dispatch_blur(encoder, &self.blur_gaussian, finish_batch) { return false; } // core: buf_correction → buf_gaussian
@@ -8085,6 +8134,21 @@ mod resident_dispatch_tests {
                     let mut invalid = src.clone();
                     invalid[0] = f32::NAN;
                     assert!(fast.run(&invalid,[w,h],&mut || true).is_none());
+                    let bad = crate::ExportInput::from(invalid);
+                    assert!(fast.run_checked(&bad,[w,h],&mut || true).is_none());
+                    let input = gpu.preupload_export(src.clone());
+                    if w == 113 && factor == 2 {
+                        let _busy = gpu.acquire_dispatch();
+                        let mut calls = 0;
+                        let queued = fast.run_checked(&input,[w,h],&mut || {
+                            calls += 1;
+                            calls == 1
+                        });
+                        assert!(queued.is_none());
+                        assert_eq!(calls,2);
+                    }
+                    assert!(fast.run_checked(&input,[w,h],&mut || false).is_none());
+                    assert!(fast.run_checked(&input,[w+1,h],&mut || true).is_none());
                     assert_eq!(gpu.thread_submits(),before);
                     let result = fast.run(&src,[w,h],&mut || true).unwrap();
                     assert_eq!(gpu.thread_submits(),before+1);
@@ -8093,9 +8157,18 @@ mod resident_dispatch_tests {
                     assert_eq!(gpu.take_preview_longest_ms(),0.);
                     assert_eq!([result.width,result.height],[w.div_ceil(factor), h.div_ceil(factor)]);
                     assert_eq!(result.data.len(),reference.data.len());
-                    for (a,b) in result.data.iter().zip(&reference.data) {
-                        assert_eq!(a.to_bits(),b.to_bits());
+                    // Reusing the CPU owner after consuming the upload must
+                    // never read the reduced output as the next input.
+                    for checked in [result,
+                        fast.run_checked(&input,[w,h],&mut || true).unwrap(),
+                        fast.run_checked(&input,[w,h],&mut || true).unwrap()] {
+                        assert_eq!(checked.data.len(),reference.data.len());
+                        for (a,b) in checked.data.iter().zip(&reference.data) {
+                            assert_eq!(a.to_bits(),b.to_bits());
+                        }
                     }
+                    assert!(input.ready.take().is_none());
+                    assert_eq!(gpu.thread_submits(),before+3);
                 }
             }
             for d in [0,1,33] { assert!(gpu.prepare_front_boxes(&front,d).is_none()); }
@@ -8868,6 +8941,30 @@ mod resident_dispatch_tests {
     }
 
     #[test]
+    fn original_point_span_covers_odd_edges_and_falls_back_without_savings() {
+        for [w,h] in [[241,213],[1024,1024],[1027,1137]] {
+            for alignment in [1,4,16,32,64,128,256,512,1024] {
+                for [x,y,cw,ch] in [[0,0,17,19],[w-31,h-37,31,37],[39,41,w-77,h-83]] {
+                    let span = OriginalPointSpan::plan([w,h],[x,y,cw,ch],alignment).unwrap();
+                    assert_eq!((span.first*12)%alignment,0);
+                    assert!(span.first+span.count <= w*h);
+                    assert!(y*w+x >= span.first && y*w+x-span.first < (alignment/4).max(1));
+                    assert_eq!(span.first+span.count,(y+ch-1)*w+x+cw);
+                    assert!(span.count.div_ceil(256)<(w*h).div_ceil(256));
+                }
+            }
+        }
+        for rect in [[0,0,1024,1024],[1,1,1024,1024],[16,16,0,1],[1,1,2,0],
+            [u32::MAX,0,1,1],[0,u32::MAX,1,1]] {
+            assert!(OriginalPointSpan::plan([1024,1024],rect,256).is_none());
+        }
+        assert!(OriginalPointSpan::plan([1024,1024],[1,1,2,3],24).is_none());
+        assert!(OriginalPointSpan::plan([13,17],[1,1,2,3],256).is_none());
+        let sample = OriginalPointSpan::plan([1024,1024],[91,91,842,842],256).unwrap();
+        assert!(sample.count < 843*1024);
+    }
+
+    #[test]
     #[cfg(not(feature = "resource-audit"))]
     fn original_region_compacts_only_the_bounded_grain_finish() {
         let (w,h) = (1024,1024);
@@ -9015,6 +9112,18 @@ mod resident_dispatch_tests {
     #[cfg(not(feature = "resource-audit"))]
     #[ignore = "requires serialized real Vulkan execution window"]
     fn real_gpu_original_region_cropped_bounces_keep_every_dir_phase_and_edge() {
+        original_cropped_vs_full(false);
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_point_span_matches_full_dir_on_odd_edges_and_four_phases() {
+        original_cropped_vs_full(true);
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn original_cropped_vs_full(export_optics: bool) {
         let gpu = WgpuBackend::new().expect("Vulkan required");
         let (fw,fh) = (8192,6144);
         let (w,h) = (241,213);
@@ -9027,6 +9136,7 @@ mod resident_dispatch_tests {
             p.defer_gamut_to_cpu = false;
             p.multiscale_origin = Some([x,y]);
             let halation = p.halation.as_mut().unwrap();
+            halation.export_optics = export_optics;
             halation.halation_first_sigma_px = 15.2;
             halation.halation_n_bounces = phase + 1;
             p.dir_couplers.as_mut().unwrap().diffusion_tail_px = tail;
@@ -9043,8 +9153,15 @@ mod resident_dispatch_tests {
                 work.image = crate::ChainImage::Preview(target.input());
                 let window = FinishRegion::for_preview(&work, &target,
                     &preview_tiles::Tile::default()).unwrap();
-                let grid = OriginalBounceGrid::plan(&work, window).unwrap();
-                assert!(grid.vertical.0 * grid.vertical.1 < w.div_ceil(16) * h.div_ceil(16));
+                if export_optics {
+                    let support = OriginalBounceGrid::window(&work, window).unwrap();
+                    let span = OriginalPointSpan::plan([w,h],support,
+                        gpu.device.limits().min_storage_buffer_offset_alignment).unwrap();
+                    assert!(span.count < w*h);
+                } else {
+                    let grid = OriginalBounceGrid::plan(&work, window).unwrap();
+                    assert!(grid.vertical.0 * grid.vertical.1 < w.div_ceil(16) * h.div_ceil(16));
+                }
                 gpu.try_preview_into(&work, &mut target, &mut || true).unwrap();
                 for row in 0..ch {
                     let offset = (((t + row) * w + l) * 3) as usize;

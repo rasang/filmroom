@@ -84,6 +84,7 @@ pub struct PreviewOutput<'a> {
     core: [u32; 4],
     pixels: &'a mut [f32],
     pub(crate) supports_original_patch: bool,
+    pub(crate) original_proof: bool,
 }
 
 fn contains([x, y, w, h]: [u32; 4], [l, t, cw, ch]: [u32; 4]) -> bool {
@@ -114,7 +115,7 @@ impl<'a> PreviewSource<'a> {
         if pixels.len() != self.data.len() || !contains([0, 0, width, height], rect)
             || !contains(rect, core) { return None; }
         Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false },
-            core, pixels, supports_original_patch: false })
+            core, pixels, supports_original_patch: false, original_proof: false })
     }
 }
 
@@ -160,6 +161,15 @@ impl<'a> PreviewOutput<'a> {
         Self::checked_region(data, full, rect, core, pixels, 1024 * 1024)
     }
 
+    /// The first tile both validates the chain and supplies the visible center.
+    /// Preserve its original range and bindings independently of fill geometry.
+    pub fn for_original_proof(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
+        core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
+        let mut tile = Self::for_region(data, full, rect, core, pixels)?;
+        tile.original_proof = true;
+        Some(tile)
+    }
+
     /// An optional fill after an eligible proof. The caller reserves all
     /// expanded pixels before constructing the view. The backend checks
     /// the optical and compact-finish requirements again before upload.
@@ -183,7 +193,7 @@ impl<'a> PreviewOutput<'a> {
             || !finite_source(data) { return None; }
         let source = PreviewSource { data, size: full, camera_field: None };
         Some(Self { input: PreviewInput { source, rect, local: true },
-            core, pixels, supports_original_patch: false })
+            core, pixels, supports_original_patch: false, original_proof: false })
     }
 
     pub fn set_camera_field(&mut self, field: PreviewCameraField<'a>) {
@@ -282,6 +292,21 @@ impl<'a> PreviewOutput<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_point_span_preserves_the_first_proof_independent_of_geometry() {
+        let input = [0.5; 12 * 16 * 3];
+        let mut out = [0.; 4 * 6 * 3];
+        let full = [80, 60];
+        let rect = [4, 12, 12, 16];
+        let core = [8, 14, 4, 6];
+        let proof = PreviewOutput::for_original_proof(&input, full, rect, core, &mut out).unwrap();
+        assert!(proof.original_proof);
+        assert_eq!(proof.region_core(), Some([4, 2, 4, 6]));
+        assert!(!PreviewOutput::for_region(&input, full, rect, core, &mut out).unwrap().original_proof);
+        assert!(!PreviewOutput::for_original_patch(&input, full, rect, core, &mut out).unwrap().original_proof);
+        assert!(PreviewOutput::for_original_proof(&input, full, rect, [1, 2, 4, 6], &mut out).is_none());
+    }
 
     #[test]
     fn original_camera_check_owns_the_allocation_and_is_consumed_before_editing() {

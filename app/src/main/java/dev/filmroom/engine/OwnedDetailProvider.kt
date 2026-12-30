@@ -30,12 +30,16 @@ internal fun originalSampleFits(width:Int,height:Int)=
 data class OriginalRegionGrid(
     val coreWidth:Int,val coreHeight:Int,
     val placement:Placement?=null,val anchor:DetailRect?=null,
-    internal val patchOnly:Boolean=false
+    internal val patchOnly:Boolean=false,
+    internal val outerColumns:Columns?=null
 ) {
+    /** The proof row keeps its anchor. Other rows may span the same view with a different pitch. */
+    data class Columns(val x:Int,val step:Int)
     data class Placement(val halo:Int,val proof:DetailRect,val expandedPixelLimit:Int?=null)
     init {
         require(coreWidth in 1..1024 && coreHeight in 1..1024)
         require(!patchOnly || maxOf(coreWidth,coreHeight)<=OriginalPatchBudget.EDGE)
+        require(outerColumns==null || (anchor!=null && patchOnly && outerColumns.step in 1..coreWidth))
         require(anchor==null || (anchor.width in 1..coreWidth && anchor.height in 1..coreHeight))
     }
     companion object {
@@ -440,9 +444,18 @@ class OwnedDetailSession internal constructor(
                     caller.ensureActive()
                     if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
                     val response=try{work(op){invoked=true;diagnostic?.mark(DetailTimingPoint.JNI_ENTER)}}finally{if(invoked)diagnostic?.mark(DetailTimingPoint.JNI_EXIT)} // synchronous ownership remains unchanged
-                    caller.ensureActive()
-                    if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
-                    consume(status(response,name))
+                    fun requireCurrent() {
+                        caller.ensureActive()
+                        if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
+                    }
+                    // Cancellation discards pixels, but cannot prove that a submitted GPU
+                    // batch retired. Surface that failure even during a zoom handoff.
+                    val checked=try { status(response,name) } catch(failure:DetailUnavailable) {
+                        if(failure.code!="GPU_COMPLETION_UNCERTAIN")requireCurrent()
+                        throw failure
+                    }
+                    requireCurrent()
+                    consume(checked)
                 }
             }
         } catch(_:LinkageError){

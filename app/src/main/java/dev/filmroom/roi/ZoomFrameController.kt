@@ -28,6 +28,8 @@ interface ZoomFrameProvider : AutoCloseable {
     /** Await retirement of reconstructible zoom caches before opening original detail.
      * The controller retains the displayed bitmap separately throughout this handoff. */
     suspend fun retireForOriginalDetail() {}
+    /** The reverse handoff also includes a cancelled open and any retained JNI lease. */
+    suspend fun awaitDetailRetirement() {}
 }
 
 /** Reject only tiers known to be redundant or impossible before entering the renderer. */
@@ -88,6 +90,8 @@ class ZoomFrameController(
     private val idleUpgradeMillis:Long=650,
     // Only the view can validate the current bounds, crop snapshot and displayed base.
     private val directViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
+    // Only a sustained inward gesture on a matching linear preview can opt in.
+    private val warmViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
 ) : AutoCloseable {
     private class Key(val photo:PhotoSource,val parameters:EditorState) {
         val revision:String=photo.previewSourceRevision()
@@ -125,6 +129,8 @@ class ZoomFrameController(
     private var pressureBlocked=false
     private var quietSince=SystemClock.uptimeMillis()
     private var direct=false
+    private var warmDeadline:Job?=null
+    private var warmWindowSpent=false
     private var declined=false
     private var handingOff=false
     private var gpuUncertain=false
@@ -136,9 +142,14 @@ class ZoomFrameController(
         if(reason==DetailFailure.GpuCompletionUncertain) {
             // Never probe around an unacknowledged GPU completion with another tier.
             gpuUncertain=true
+            cancelWarmDeadline()
+            direct=false
+            preparation?.cancel()
+            if(attemptEdge!=null)invalidate(clear=false,resetFailure=false) else changed()
             return
         }
         if(!direct)return
+        cancelWarmDeadline()
         direct=false
         declined=true
         changed()
@@ -157,8 +168,8 @@ class ZoomFrameController(
         val target=desired ?: return false
         if(closed || !front || !allowed || interactionPaused || pressureBlocked || declined ||
             source.parameters.preImagingBorder || inFlight!=0 || attemptEdge!=null || handingOff)return false
-        if(direct)return base?.isRecycled==false
         if(gpuUncertain)return false
+        if(direct)return base?.isRecycled==false
         return zoom>=2.0 && (readyTier>=target || failedEdge==target) && bitmap!=null &&
             maxOf(source.photo.originalWidth,source.photo.originalHeight)>readyEdge
     }
@@ -180,6 +191,7 @@ class ZoomFrameController(
         if(!same) {
             pressureBlocked=false
             declined=false
+            warmWindowSpent=false
             quietSince=SystemClock.uptimeMillis()
         }
         val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters) && baseBitmap?.isRecycled==false
@@ -278,6 +290,7 @@ class ZoomFrameController(
         if(previousDesired!=desired)changed()
         if(pressureBlocked || gpuUncertain)return
         if(target==null) {
+            if(direct){cancelWarmDeadline();direct=false;changed()}
             preparation?.cancel()
             if(front && allowed && zoom.isFinite() && zoom<ZoomFramePolicy.MIN_ZOOM && input?.isRecycled==false) {
                 // Hide immediately, but allow a quick zoom-out / zoom-in to use
@@ -302,25 +315,47 @@ class ZoomFrameController(
         if(interactionPaused || !scope.isActive)return
         // The high-detail region and whole-frame tiers share one native lane.
         // Do not start new work or remove existing pixels for a moving pinch.
-        if(direct && moving)return
+        if(direct && moving && zoom>=2.0)return
         if(handingOff)return
-        val preferOriginal=zoom>=ORIGINAL_MIN_ZOOM && fitEnabled && !declined && failedEdge==null &&
+        val candidate=zoom>=2.0 && fitEnabled && !declined && failedEdge==null &&
             readyTier<target && !source!!.parameters.preImagingBorder && maxOf(input!!.width,input.height)==NativeMemoryPolicy.REFINED_PREVIEW_EDGE &&
-            maxOf(source.photo.originalWidth,source.photo.originalHeight)>target &&
-            directViewport(source.photo,source.parameters,input) &&
-            (direct || source.revision==source.photo.previewSourceRevision())
-        if(preferOriginal && (!started || !moving)) {
-            // Avoid cancelling a running tier on a transient pinch. After UP
-            // yield even an active tier to the requested original region. Its
-            // finally block will retry demand only after JNI returns. Preserve
-            // the already displayed tier and its lease throughout the drain.
+            maxOf(source.photo.originalWidth,source.photo.originalHeight)>target
+        val visible=candidate && zoom>=ORIGINAL_MIN_ZOOM && directViewport(source!!.photo,source.parameters,input!!)
+        // Give only a genuine pinch the chance to get ahead of the expensive
+        // second tier. Never interrupt a running first tier for speculation.
+        val warm=candidate && !visible && !warmWindowSpent && source!!.photo.linearFile!=null &&
+            (moving || direct || readyTier==ZoomFramePolicy.FIRST_EDGE) &&
+            (!started || (moving && attemptEdge==ZoomFramePolicy.MAX_EDGE)) &&
+            warmViewport(source.photo,source.parameters,input!!)
+        if(((visible && (!started || !moving)) || warm) &&
+            (direct || source!!.revision==source.photo.previewSourceRevision())) {
+            // Only interrupt 3072 during a qualified inward pinch. After UP
+            // yield either tier to actual original demand. Retry only after
+            // JNI returns, preserving the displayed tier and its lease.
             if(attemptEdge!=null)invalidate(clear=false,resetFailure=false)
-            if(inFlight>0 || direct || handingOff)return
-            if(cachesInUse || preparation?.isCompleted==false)handoffToOriginal()
-            else {direct=true;changed()}
+            if(inFlight>0 || handingOff)return
+            if(!direct && (cachesInUse || preparation?.isCompleted==false)) {
+                handoffToOriginal(speculative=warm)
+                return
+            }
+            if(!direct){direct=true;changed()}
+            if(visible)cancelWarmDeadline()
+            else if(!moving && warmDeadline==null) {
+                // A 1536 underlay borrows only the existing gesture settle.
+                // On 2048 allow one measured cold open plus a frame margin.
+                // Pan/rebind cannot extend this window or starve stable HD.
+                val wait=if(readyTier==ZoomFramePolicy.FIRST_EDGE)768L else
+                    (settleMillis-(SystemClock.uptimeMillis()-quietSince)-16L).coerceAtLeast(1L)
+                warmDeadline=scope.launch {
+                    delay(wait)
+                    warmDeadline=null
+                    warmWindowSpent=true
+                    demand()
+                }
+            }
             return
         }
-        if(direct){direct=false;changed()}
+        if(direct){cancelWarmDeadline();direct=false;changed()}
         // Use the pinch and settle window for the first linear input only.
         // Platform bitmap decodes are not interruptible. Borders may request
         // a different grid. Do not displace a warmed higher tier or retry on pan.
@@ -332,7 +367,11 @@ class ZoomFrameController(
             cachesInUse=true
             sourceAttempts++
             preparation=scope.launch {
-                try {provider.prepareSource(source.photo,source.revision)}
+                try {
+                    provider.awaitDetailRetirement()
+                    ensureActive()
+                    provider.prepareSource(source.photo,source.revision)
+                }
                 catch(cancelled:CancellationException){throw cancelled}
                 catch(_:Exception){} // Optional miss. The settled render owns error handling.
                 catch(_:LinkageError){}
@@ -347,7 +386,7 @@ class ZoomFrameController(
     }
     /** The speculative read and its passive reservation must drain before
      * original admission. A view change during that drain re-evaluates demand. */
-    private fun handoffToOriginal() {
+    private fun handoffToOriginal(speculative:Boolean) {
         val token=++generation
         val previous=job
         handingOff=true
@@ -356,7 +395,9 @@ class ZoomFrameController(
                 withContext(NonCancellable){previous?.join()}
                 ensureActive()
                 retireForOriginalDetail(token)
-                if(token==generation && fallbackGeneration!=token)declined=true
+                if(token==generation && fallbackGeneration!=token) {
+                    if(speculative)warmWindowSpent=true else declined=true
+                }
             } finally {
                 handingOff=false
                 if(token==generation)job=null
@@ -385,6 +426,7 @@ class ZoomFrameController(
                 // Always yield a frame for the intermediate bitmap.
                 delay(if(idle)idleUpgradeMillis else
                     (settleMillis-(SystemClock.uptimeMillis()-quietSince)).coerceAtLeast(16L))
+                provider.awaitDetailRetirement()
                 ensureActive()
                 if(token!=generation || !request.same(key) || desired==null || moving ||
                     parameterEditing || coveredByPicker || gpuUncertain)return@launch
@@ -483,10 +525,11 @@ class ZoomFrameController(
         // Keep the old job reference: the next request must join its native drain.
         started=false;attemptEdge=null;busyRetries=0
         if(resetFailure)failedEdge=null
-        if(clear){direct=false;preparation?.cancel();clearReady()}
+        if(clear){cancelWarmDeadline();direct=false;preparation?.cancel();clearReady()}
         changed()
     }
     private fun cancelExpiry(){expiry?.cancel();expiry=null}
+    private fun cancelWarmDeadline(){warmDeadline?.cancel();warmDeadline=null}
     private fun trimCaches() {
         if(!cachesInUse)return
         sourceAttempts=0

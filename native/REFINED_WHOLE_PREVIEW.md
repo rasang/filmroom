@@ -65,7 +65,19 @@ require at least 5 or 7 GiB total and 3 or 4 GiB available above the system
 threshold, respectively. Low-RAM devices retain ordinary admission. A fresh
 snapshot, live reservations and the actual GPU plan must all admit the work.
 Extended plans limit an expanded tile to 1,048,576 pixels and prepay the
-tile-local scanner planes. Plan ABI 3 reports separate prepass and main grids.
+tile-local scanner planes.
+
+When both ends negotiate `zoomStagedBudgetAbi=1`, a maximum zoom render can
+also use 640 through 752 MiB in 16 MiB increments on a device with at least
+5 GiB of RAM. Allow at most one quarter of free headroom and leave the
+interactive reserve intact. Each grid at an intermediate tier must fit in
+64 jobs and at most five times the full pixel count including halos.
+Plan ABI 4 reports 36 B/px for the front or print prepass because neither
+uses the scanner planes. The main pass still pays for both scanner planes
+per expanded tile and the final frame retains the full 60 B/px charge.
+The client checks the maximum of these stages plus external buffers and
+live caches. Plan ABI 3 continues to report separate grids and can declare
+the smaller prepass reserve for dual diffusion.
 Both Rust and Kotlin count the largest clipped expansion and actual overlap of
 each grid. The pointwise camera prepass can regroup independent, complete
 GPU boxes within that pixel limit. It keeps the summation order inside each
@@ -149,6 +161,11 @@ interactive preview tiers, export policy or memory ceiling are required.
 
 ### Reusing work during deep zoom
 
+A continued inward pinch above 2x can lend the idle slot to a linear
+original while the matching base is displayed. The controller keeps a
+running 2048 render, gives a prediction on 2048 up to 768 ms to finish
+after motion stops and drains it before resuming 3072. Only an eligible
+visible demand at 3x or higher can display original pixels.
 A settled 3072 frame with a leased linear source can prepare an original-grid
 context before the visible region fits. The camera boxes, proof, meter and
 grain phase all use the original grid. A real request can join an in-flight
@@ -165,6 +182,15 @@ including both sides of a wider patch. Move intersecting rows towards
 lower addresses in ascending order and towards higher addresses in reverse
 order before filling any gaps. Charge capacity to at most half the CPU stage
 cache. A failed read or cancelled computation discards the active window.
+
+The patch-only camera prepass may overlap the next full-width strip
+with GPU execution. Charge an extra CPU input and a primary or staging
+buffer at 24 B/px plus 1 MiB to an unused stage cache. The reader joins
+before tile caching starts. Only the render thread submits GPU work.
+The initial proof retains serial reads and full pointwise bindings.
+For eligible fills the log, sensitometry and DIR matrix passes
+use the aligned enclosing RGB span of the optical window. All spatial
+filters retain their full support, pitch and phase.
 
 The original-grid V4 algorithm opts into the export optical model during
 the field pass, proof and all subsequent patches. Wide reflections use

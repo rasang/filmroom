@@ -176,6 +176,27 @@ pub(super) mod boxes {
         fn run(
             &mut self,
             data: &[f32],
+            extent: [u32; 2],
+            checkpoint: &mut dyn FnMut() -> bool,
+        ) -> Option<ImageBuf> {
+            self.reduce(data, None, extent, checkpoint)
+        }
+
+        fn run_checked(
+            &mut self,
+            input: &crate::ExportInput,
+            extent: [u32; 2],
+            checkpoint: &mut dyn FnMut() -> bool,
+        ) -> Option<ImageBuf> {
+            self.reduce(input, Some(input), extent, checkpoint)
+        }
+    }
+
+    impl Pass<'_> {
+        fn reduce(
+            &mut self,
+            data: &[f32],
+            checked: Option<&crate::ExportInput>,
             [w, h]: [u32; 2],
             checkpoint: &mut dyn FnMut() -> bool,
         ) -> Option<ImageBuf> {
@@ -196,12 +217,19 @@ pub(super) mod boxes {
                 || bytes > limit.max_buffer_size
                 || rw.max(rh).div_ceil(16) > limit.max_compute_workgroups_per_dimension
                 || data.len() != n as usize * 3
-                || !crate::finite_f32(data)
+                || !checked.map_or_else(|| crate::finite_f32(data), |v| {
+                    std::ptr::eq(&**v, data) && v.all_finite()
+                })
             {
                 return None;
             }
 
-            let _guard = gpu.acquire_dispatch();
+            let _guard = if checked.is_some() {
+                gpu.acquire_dispatch_while(checkpoint)?
+            } else {
+                gpu.acquire_dispatch()
+            };
+            if !gpu.is_healthy() { return None; }
             let setup = Instant::now();
             let mapped = gpu
                 .device
@@ -217,7 +245,17 @@ pub(super) mod boxes {
             };
             let common = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST;
             let upload = Instant::now();
-            let a = if mapped {
+            // Preloaded primaries replace the normal input. On a staging
+            // backend the explicit copy replaces the queue's staging write.
+            // The upload is consumed once, never bound on another device.
+            let mut prepared = checked.and_then(|input| input.ready.take())
+                .filter(|(device, buffer)| {
+                    *device == gpu.device && buffer.size() == bytes
+                        && buffer.usage().contains(if mapped { common } else { Usage::COPY_SRC })
+                });
+            let a = if mapped && prepared.is_some() {
+                prepared.take()?.1
+            } else if mapped {
                 let a = plane("front_input", bytes, common | Usage::MAP_WRITE, true);
                 a.slice(..)
                     .get_mapped_range_mut()
@@ -226,8 +264,10 @@ pub(super) mod boxes {
                 a
             } else {
                 let a = plane("front_input", bytes, common, false);
-                gpu.queue
-                    .census_write_buffer(&a, 0, bytemuck::cast_slice(data));
+                if prepared.is_none() {
+                    gpu.queue
+                        .census_write_buffer(&a, 0, bytemuck::cast_slice(data));
+                }
                 a
             };
             let upload_ms = upload.elapsed().as_secs_f64() * 1000.;
@@ -281,6 +321,9 @@ pub(super) mod boxes {
                     ],
                 });
             let mut encoder = gpu.device.audit_create_command_encoder(&Default::default());
+            if let Some((_, staging)) = &prepared {
+                encoder.copy_buffer_to_buffer(staging, 0, &a, 0, bytes);
+            }
             for (job, bg, x, y) in [
                 (&kernel.shader, &front, groups, 1),
                 (&self.downsample, &reduce, rw.div_ceil(16), rh.div_ceil(16)),

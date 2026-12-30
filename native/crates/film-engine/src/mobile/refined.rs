@@ -9,7 +9,9 @@ pub(crate) use cache::{Cache, MAX_CACHE_BYTES};
 use super::*;
 pub const MAX_EDGE:u32=1536;
 pub const ZOOM_MAX_EDGE:u32=3072;
-pub(crate) fn extended_budget(mib:u32)->bool {matches!(mib,768|1024)}
+pub(crate) fn extended_budget(mib:u32)->bool {
+    mib==1024 || ((640..=768).contains(&mib) && mib%16==0)
+}
 const FULL_FRAME_BYTES_PER_PIXEL:u64=60;
 #[derive(Clone,Copy,Debug,Default,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -20,6 +22,8 @@ pub struct PlanMetrics {
     pub expanded_width:u32,pub expanded_height:u32,
     pub cache_mode:&'static str, pub cache_reserve_bytes:u64, pub key_us:u64,
     pub prepass_field_bytes:u64, pub prepass_width:u32, pub prepass_height:u32,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub prepass_frame_reserve_bytes:Option<u64>,
     pub negative_bytes:u64, pub linear_bytes:u64, pub optics_bytes:u64, pub prepass_us:u64,
     // Main tiles exclude the prepass. Setup includes the input upload.
     // The old per-stage counters cover the entire frame, including prepass.
@@ -368,8 +372,10 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     let after = gpu.thread_preview_ms();
     let us = |i: usize| ((after[i] - timings[i])*1000.).round() as u64;
     let mut plan_metrics=PlanMetrics {
-        abi:3, estimated_peak_bytes:estimated_peak, external_bytes:external,
+        abi:if params.zoom_staged_budget_abi==Some(1){4}else{3},
+        estimated_peak_bytes:estimated_peak, external_bytes:external,
         full_frame_reserve_bytes:width as u64*height as u64*FULL_FRAME_BYTES_PER_PIXEL,
+        prepass_frame_reserve_bytes:stages.prepass_frame_reserve_bytes,
         prepass_width:prepass.width,prepass_height:prepass.rows,prepass_field_bytes:stages.prepass_fields,
         negative_bytes:ticket.negative_bytes,linear_bytes:ticket.linear_bytes,optics_bytes:ticket.optics_bytes,prepass_us,
         global_field_reserve_bytes:stages.main_fields,core_width:plan.width,core_height:plan.rows,halo,
@@ -450,7 +456,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     }
     #[test]
     fn extra_budgets_are_reserved_for_the_explicit_maximum_zoom() {
-        for budget in [513, 767, 768, 769, 1023, 1024, 1025] {
+        for budget in [513,624,639,640,641,656,720,736,752,767,768,769,784,1008,1023,1024,1025] {
             let mut p=MobileParams::default();
             p.memory_budget_mi_b=budget;
             assert!(p.validate().is_err());
@@ -458,6 +464,8 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             assert!(p.validate().is_err());
             p.zoom_refinement_edge=Some(3072);
             assert_eq!(p.validate().is_ok(),matches!(budget,768|1024));
+            p.zoom_staged_budget_abi=Some(1);
+            assert_eq!(p.validate().is_ok(),matches!(budget,640|656|720|736|752|768|1024));
             assert!(p.check_preview_budget(64).is_err());
             p.mode="export".into();
             assert!(p.validate().is_err());
@@ -470,13 +478,43 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         assert!(!serde_json::to_string(&p).unwrap().contains("zoomGeneration"));
         assert!(MobileParams::parse(r#"{"zoomGeneration":0}"#).is_err());
     }
+    #[test]
+    fn staged_zoom_negotiation_is_strict_uncached_and_round_trips() {
+        for budget in (640..=768).step_by(16).chain([1024]) {
+            let mut p=MobileParams::default();
+            p.zoom_refinement_edge=Some(3072);
+            p.memory_budget_mi_b=budget;
+            p.zoom_staged_budget_abi=Some(1);
+            let json=serde_json::to_string(&p).unwrap();
+            let parsed=MobileParams::parse(&json).unwrap();
+            assert_eq!(parsed.zoom_staged_budget_abi,Some(1));
+            assert_eq!(parsed.memory_budget_mi_b,budget);
+            assert!(required_bytes_for_params(2304,3072,&p).is_ok());
+            p.zoom_refinement_edge=Some(2048);
+            assert!(p.validate().is_err());
+            p.zoom_refinement_edge=Some(3072);
+            p.use_gpu=false;
+            assert!(p.validate().is_err());
+            p.use_gpu=true;
+            p.preview_source=Some(PreviewSourceIdentity{
+                source_revision:"fixture".into(),mapping_revision:"map".into(),data_revision:"data".into()});
+            assert!(p.validate().is_err());
+        }
+        for bad in [
+            r#"{"zoomRefinementEdge":3072,"zoomStagedBudgetAbi":1,"memoryBudgetMiB":512}"#,
+            r#"{"zoomRefinementEdge":3072,"zoomStagedBudgetAbi":2,"memoryBudgetMiB":768}"#,
+            r#"{"zoomRefinementEdge":3072,"zoomStagedBudgetAbi":"1","memoryBudgetMiB":736}"#,
+            r#"{"zoomRefinementEdge":3072,"memoryBudgetMiB":752}"#,
+            r#"{"zoomStagedBudgetAbi":1,"memoryBudgetMiB":736}"#,
+        ] {assert!(MobileParams::parse(bad).is_err(),"{bad}");}
+    }
     #[cfg(feature="adreno-gpu")]
     #[test]
     fn zoom_tile_envelope_never_lifts_normal_export_or_binding_limits() {
         let (w,h,halo)=(2304,3072,184);
         let arrays=76*u64::from(w)*u64::from(h);
         let fields=64<<20;
-        for budget in [768,1024] {
+        for budget in [736,752,768,1024] {
             let plan=crate::gpu_export::zoom_tile_plan(w,h,halo,budget,128<<20,arrays+fields).unwrap();
             let pixels=u64::from(plan.expanded_width)*u64::from(plan.expanded_rows);
             assert!(pixels<=1024*1024);
@@ -545,7 +583,9 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         let id=create(path.to_str().unwrap()).unwrap();
         let engine=get(id).unwrap();
         let lock=engine.render_lock.lock().unwrap();
-        for (w,h,budget) in [(2304u32,3072u32,768u32),(3072,2048,1024),(3072,2304,1024),(3072,3072,1024)] {
+        let mut baseline:Option<Vec<f32>>=None;
+        for (w,h,budget) in [(2304u32,3072u32,768u32),(2304,3072,736),
+            (3072,2048,1024),(3072,2304,1024),(3072,3072,1024)] {
             let mut p=MobileParams::default();
             p.zoom_refinement_edge=Some(3072);
             p.diffusion_filter="black_pro_mist".into();
@@ -564,6 +604,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             let probe=|generation:u64,p:&MobileParams|zoom_frame_fits(&engine,generation,w as i32,h as i32,external,p);
             assert_eq!(probe(stale,&p).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");
             p.memory_budget_mi_b=budget;
+            if budget!=768 {p.zoom_staged_budget_abi=Some(1);}
             cancel(id);
             assert_eq!(probe(stale,&p).unwrap_err().code,"CANCELLED");
             let generation=engine.cancel_generation.load(Ordering::Acquire);
@@ -583,6 +624,16 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             assert_eq!(plan.cache_reserve_bytes,0);
             assert_eq!(plan.cache_mode,"off");
             assert_eq!(output.metered_ev,Some(2.1253903));
+            assert_eq!(plan.abi,if budget==768 {3}else{4});
+            if budget==768 {
+                baseline=Some(output.pixels);
+            } else if budget==736 {
+                let prior=baseline.take().unwrap();
+                assert_eq!(prior.len(),output.pixels.len());
+                let differences=prior.iter().zip(&output.pixels).filter(|(a,b)|a.to_bits()!=b.to_bits()).count();
+                eprintln!("zoom 768 vs 736: {} RGB samples, {differences} bit differences",prior.len());
+                assert_eq!(differences,0);
+            }
             eprintln!("zoom {w}x{h} budget={budget} peak={} batches={} ms={:.1} halo={} prepass={}x{} main={}x{} prepass_us={} tiles_us={}",
                 plan.estimated_peak_bytes,output.gpu.gpu_batches,output.elapsed_ms,plan.halo,
                 plan.prepass_width,plan.prepass_height,plan.core_width,plan.core_height,plan.prepass_us,plan.tiles_us);

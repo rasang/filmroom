@@ -26,7 +26,8 @@ features=precision-f64,adreno-gpu
 cargo test --locked -p spektrafilm-core -p spektrafilm-gpu -p spektrafilm-model \
     --features spektrafilm-core/wgpu-backend,spektrafilm-core/precision-f64 --lib -- \
     --include-ignored --test-threads=1 preview_front oversize_unbounded_front prepared_preview \
-    preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components
+    preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components \
+    original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box
 cargo test --locked -p film-engine --features "$features" --lib -- --test-threads=1 \
     detail:: mobile::refined:: refined_source::
 cargo test --locked -p film-engine --features "$features" --test preview_export_parity \

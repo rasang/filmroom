@@ -20,6 +20,8 @@ internal object PreviewNativeContract {
     fun supportsZoomBudget(capabilities:JSONObject):Boolean =
         supportsZoomRefinedBitmap(capabilities,NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE) &&
             capabilities.opt("zoomPlanAbi")==1 && capabilities.opt("zoomBudgetAbi")==1
+    fun supportsStagedZoomBudget(capabilities:JSONObject):Boolean =
+        supportsZoomBudget(capabilities) && capabilities.opt("zoomStagedBudgetAbi")==1
     fun supportsBitmap(capabilities:JSONObject):Boolean {
         val revision=when(val raw=capabilities.opt("nativeAbiRevision")){is Int->raw.toLong();is Long->raw;else->return false}
         return revision>=2 && capabilities.opt("bitmapPreview")==true
@@ -51,13 +53,17 @@ internal object PreviewNativeContract {
     /** Capability negotiation alone is not proof that the requested bounded path ran. */
     fun refinedOutputMatches(result:JSONObject,width:Int,height:Int,budgetMiB:Int,externalBytes:Long,
         maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE,cacheAuthorized:Boolean=false,
-        cacheLimit:Long=if(maxEdge==2048)PreviewStageCacheOwner.ZOOM_MAX_BYTES else PreviewStageCacheOwner.REFINED_MAX_BYTES):Boolean = runCatching {
+        cacheLimit:Long=if(maxEdge==2048)PreviewStageCacheOwner.ZOOM_MAX_BYTES else PreviewStageCacheOwner.REFINED_MAX_BYTES,
+        stagedZoom:Boolean=false,dualDiffusion:Boolean=false):Boolean = runCatching {
         if(maxEdge !in setOf(1536,2048,3072) || !outputMatches(result,width,height) || width !in 1..maxEdge ||
             height !in 1..maxEdge || !NativeMemoryPolicy.validRefinementBudget(budgetMiB,maxEdge) ||
             externalBytes<0)return@runCatching false
         fun count(source:JSONObject,key:String):Long?=when(val value=source.opt(key)){is Int->value.toLong();is Long->value;else->null}?.takeIf{it>=0}
         val plan=result.optJSONObject("refinedPlan") ?: return@runCatching false
-        if(budgetMiB>512 && plan.opt("abi")!=3)return@runCatching false
+        val abi=count(plan,"abi") ?: return@runCatching false
+        if(stagedZoom) {
+            if(maxEdge!=3072 || budgetMiB<=512 || abi!=4L)return@runCatching false
+        } else if(abi==4L || budgetMiB in 513..767 || (budgetMiB>512 && abi!=3L))return@runCatching false
         val gpu=result.optJSONObject("gpu") ?: return@runCatching false
         val coreWidth=count(plan,"coreWidth") ?: return@runCatching false
         val coreHeight=count(plan,"coreHeight") ?: return@runCatching false
@@ -74,7 +80,7 @@ internal object PreviewNativeContract {
         var stagePeak:Long?=null
         val cacheBytes:Long
         val brightnessHit:Boolean
-        when(count(plan,"abi")) {
+        when(abi) {
             1L -> {
                 if(cacheAuthorized || plan.has("cacheReserveBytes") || plan.has("cacheMode") ||
                     expandedWidth!=minOf(width.toLong(),coreWidth+2*halo) ||
@@ -103,7 +109,7 @@ internal object PreviewNativeContract {
                     else -> return@runCatching false
                 }
             }
-            3L -> {
+            3L,4L -> {
                 // Check both grids independently. The largest clipped tile can
                 // be at an edge, with just one halo instead of two.
                 val x=expandedAxis(width.toLong(),coreWidth,halo)
@@ -114,9 +120,23 @@ internal object PreviewNativeContract {
                 if(pw !in 1L..width.toLong() || ph !in 1L..height.toLong())return@runCatching false
                 val construction=count(plan,"prepassFieldBytes") ?: return@runCatching false
                 if(construction !in fields..budget)return@runCatching false
-                val prePixels=expandedAxis(width.toLong(),pw,halo).largest*expandedAxis(height.toLong(),ph,halo).largest
+                val px=expandedAxis(width.toLong(),pw,halo)
+                val py=expandedAxis(height.toLong(),ph,halo)
+                val prePixels=px.largest*py.largest
                 val mainPixels=x.largest*y.largest
                 if(budgetMiB>512 && maxOf(prePixels,mainPixels)>1024L*1024)return@runCatching false
+                // The two scanner planes are absent from Front / PrintLinear.
+                // ABI 3 originally deducted them only on the dual-field path.
+                val preFrame=if(stagedZoom || plan.has("prepassFrameReserveBytes")) {
+                    if(count(plan,"prepassFrameReserveBytes")!=36L*pixels ||
+                        (!stagedZoom && (!dualDiffusion || construction<=fields)) || prePixels>1024L*1024)return@runCatching false
+                    36L*pixels
+                } else full
+                if(budgetMiB in 513..767) {
+                    fun bounded(w:Long,h:Long,a:Axis,b:Axis)=
+                        ((width+w-1)/w)*((height+h-1)/h)<=64L && a.total*b.total<=5L*pixels
+                    if(!bounded(pw,ph,px,py) || !bounded(coreWidth,coreHeight,x,y))return@runCatching false
+                }
                 val neg=count(plan,"negativeBytes") ?: return@runCatching false
                 val linear=count(plan,"linearBytes") ?: return@runCatching false
                 val optical=count(plan,"opticsBytes") ?: return@runCatching false
@@ -149,7 +169,7 @@ internal object PreviewNativeContract {
                 // The scatter prepass finishes before capturing density. The
                 // two scanner planes are tile-local. Linear RGB is copied only
                 // after the last GPU fence and release of the tile pool.
-                stagePeak=maxOf(base+full+construction+prePixels*REFINED_TILE_BYTES_PER_PIXEL,
+                stagePeak=maxOf(base+preFrame+construction+prePixels*REFINED_TILE_BYTES_PER_PIXEL,
                     base+pixels*36L+fields+mainPixels*(REFINED_TILE_BYTES_PER_PIXEL+24L)+neg+overhead,
                     base+full+cacheBytes)
             }

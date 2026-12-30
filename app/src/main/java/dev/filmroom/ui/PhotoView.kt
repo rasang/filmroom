@@ -26,6 +26,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         }
     var onZoomViewportChanged:((Double,Boolean)->Unit)?=null
     var bitmap: Bitmap?=null; set(value) {
+        if(field!==value)clearGestureTime()
         val previous=transform();field=value
         if(originalBase!=null && originalBase!==value)revokeOriginalBase()
         if(logicalAspect==null && value!=null)viewport.sourceAspect(value.width.toDouble()/value.height)
@@ -205,6 +206,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     fun viewerState():FloatArray=(lockedViewer ?: pendingViewer ?: doubleArrayOf(viewport.zoom,viewport.centerX,viewport.centerY)).map{it.toFloat()}.toFloatArray()
     fun restoreViewerState(values:FloatArray){
         if(values.size!=3 || values.any{!it.isFinite()})return
+        clearGestureTime();warmFocus=null
         val state=doubleArrayOf(values[0].toDouble(),values[1].toDouble(),values[2].toDouble())
         if(compositionEditing)lockedViewer=state else {pendingViewer=state;applyPendingTransform()};changed()
     }
@@ -231,6 +233,25 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private val originalCellPaint=Paint(Paint.FILTER_BITMAP_FLAG)
     private var lastX=0f; private var lastY=0f
     private var moving=false
+    // A visible gesture starts on the current source and exact rendered
+    // parameters. Keep its UP across a native handoff, never a new gesture.
+    private var gestureRevision:String?=null
+    private var gestureUp:Long?=null
+    private fun clearGestureTime(){gestureRevision=null;gestureUp=null}
+    private fun gestureSource():PhotoSource? {
+        if(!wholeFrameDetailActive || interactionPaused || externalBlocked)return null
+        val source=detailSource ?: return null
+        val parameters=presentedParameters ?: return null
+        return source.takeIf{matchesOriginalBase(source,parameters,bitmap ?: return null)}
+    }
+    internal fun visibleGestureAtMs():Long? {
+        val at=gestureUp ?: return null
+        val source=gestureSource()
+        if(!moving && source!=null && source.previewSourceRevision()==gestureRevision &&
+            viewport.zoom>=ORIGINAL_MIN_ZOOM && originalVisibleRegion(source,visibleRegion=viewport::visibleRect)!=null)return at
+        clearGestureTime()
+        return null
+    }
     internal val zoomViewportMoving get()=moving
     private var pendingTransform: FloatArray?=null
     private var detail: EditorDetailController?=null
@@ -238,6 +259,10 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private var detailParameters=EditorState()
     private var presentedParameters:EditorState?=null
     private var warmFocus:Pair<Double,Double>?=null
+    private var pinchOrigin=1.0
+    // Ignore ordinary 2x double taps, finger jitter and motion away from the
+    // photo. This is only a prediction, never permission to show pixels.
+    private val inwardPinch get()=warmFocus!=null && viewport.zoom>2.0 && viewport.zoom>=pinchOrigin*1.08
     internal var onOriginalFailure:((DetailFailure)->Unit)?=null
     private var binding=0
     /** Commit the underlay, presentation, ownership and transform as a single
@@ -281,20 +306,22 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             effectiveZoom={if(canOverlayOriginal())viewport.zoom else compositionDetailZoom()},
             retainContextWhileEditing={compositionEditing},
             originalFailed={onOriginalFailure?.invoke(it)},
+            visibleGesture=::visibleGestureAtMs,
             warmFocus={warmFocus},
             warmUnderlay={
                 val edge=zoomFrame?.let{maxOf(it.width,it.height)}
-                canOverlayOriginal() && (edge==ZoomFramePolicy.MAX_EDGE ||
+                canOverlayOriginal() && ((originalBase!=null && inwardPinch) || edge==ZoomFramePolicy.MAX_EDGE ||
                     (edge==ZoomFramePolicy.FIRST_EDGE && fallbackWarmupAllowed))
             }).also{it.foreground(foreground)}
     }
-    fun disableDetail(){detail?.close();detail=null;logicalAspect=null;bitmap?.let{viewport.sourceAspect(it.width.toDouble()/it.height)}}
+    fun disableDetail(){clearGestureTime();detail?.close();detail=null;logicalAspect=null;bitmap?.let{viewport.sourceAspect(it.width.toDouble()/it.height)}}
     fun bindDetail(source: PhotoSource?, parameters: EditorState, eligible: Boolean, compareOriginal:Boolean=false, presentedBorder:Boolean=parameters.filmBorder && !compareOriginal) {
         val framed=presentedBorder && !compareOriginal
         logicalAspect=if(framed)bitmap?.let{it.width.toDouble()/it.height} else if(detail!=null) source?.let { it.originalWidth.toDouble()/it.originalHeight } else null
         logicalAspect?.let(viewport::sourceAspect)
         applyPendingTransform()
         if(detailSource!==source || presentedParameters!=parameters) {
+            clearGestureTime()
             warmFocus=null
             if(originalBase!=null)revokeOriginalBase()
         }
@@ -346,13 +373,25 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean,allowFallbackWarmup:Boolean){
         presentZoomFrame(zoomFrame,value,allowNativeDetail,allowFallbackWarmup,null,false,false)
     }
-    internal fun canStartOriginal(source:PhotoSource,parameters:EditorState,base:Bitmap):Boolean {
+    private fun matchesOriginalBase(source:PhotoSource,parameters:EditorState,base:Bitmap):Boolean {
         if(disposed || !foreground || detail==null || source!==detailSource || parameters!=presentedParameters ||
-            bitmap!==base || !matchesOriginalPresentation(base) || viewport.zoom<ORIGINAL_MIN_ZOOM)return false
+            bitmap!==base || !matchesOriginalPresentation(base))return false
         if(!dev.filmroom.io.PhotoLimits.validSource(source.originalWidth,source.originalHeight))return false
         val size=dev.filmroom.io.PhotoLimits.fit(source.originalWidth,source.originalHeight,1536)
-        return base.width==size.width && base.height==size.height &&
+        return base.width==size.width && base.height==size.height
+    }
+    internal fun canStartOriginal(source:PhotoSource,parameters:EditorState,base:Bitmap):Boolean =
+        viewport.zoom>=ORIGINAL_MIN_ZOOM && matchesOriginalBase(source,parameters,base) &&
             originalVisibleRegion(source,visibleRegion=viewport::visibleRect)!=null
+    internal fun canWarmOriginal(source:PhotoSource,parameters:EditorState,base:Bitmap):Boolean =
+        inwardPinch && source.linearFile!=null && matchesOriginalBase(source,parameters,base) &&
+            originalVisibleRegion(source,warm=true,visibleRegion=viewport::visibleRect)!=null &&
+            detail?.mayWarmOriginal()==true
+    internal suspend fun awaitDetailRetirement(){
+        // Main.immediate source preparation may arrive inside a presentation
+        // transaction. Wait for its outer commit to enqueue the old owner.
+        if(binding!=0 && detail?.holdsNativeDetail==true)kotlinx.coroutines.yield()
+        detail?.awaitRetirement()
     }
     private fun canOverlayOriginal():Boolean {
         if(!nativeDetailAllowed || externalBlocked)return false
@@ -372,22 +411,24 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     }
     private fun bindDetailState(){
         if(binding!=0 || disposed)return
+        if(gestureRevision!=null && gestureSource()==null)clearGestureTime()
         val original=canOverlayOriginal()
         val legacy=!externalBlocked && !wholeFrameDetailActive && detailEligible &&
             (!detailPresentedBorder || presentation!=null || cropPresentation!=null)
         detail?.bind(detailSource,detailParameters,legacy || original,detailComparing,originalGrid=original,
             directOriginal=originalBase!=null,suspendPresentation=interactionPaused,moving=moving)
     }
-    fun setForeground(value: Boolean) { if(!value)finishCompositionGesture();foreground=value; detail?.foreground(value) }
-    fun releaseDetail() { detail?.releaseForPressure() }
+    fun setForeground(value: Boolean) { if(!value){clearGestureTime();warmFocus=null;finishCompositionGesture()};foreground=value; detail?.foreground(value) }
+    fun releaseDetail() { clearGestureTime();detail?.releaseForPressure() }
     fun transform()=pendingTransform ?: floatArrayOf(viewport.zoom.toFloat(),((.5-viewport.centerX)*viewport.imageWidth).toFloat(),((.5-viewport.centerY)*viewport.imageHeight).toFloat())
-    fun restoreTransform(values:FloatArray){if(values.size==3 && values.all{it.isFinite()}){pendingTransform=values.copyOf();applyPendingTransform();changed()}}
+    fun restoreTransform(values:FloatArray){if(values.size==3 && values.all{it.isFinite()}){clearGestureTime();warmFocus=null;pendingTransform=values.copyOf();applyPendingTransform();changed()}}
     private fun applyPendingTransform(){if(width>0 && height>0){
         pendingTransform?.let{viewport.restore(it[0].toDouble(),it[1].toDouble(),it[2].toDouble());pendingTransform=null}
         pendingViewer?.let{applyViewer(it);pendingViewer=null}
     }}
-    fun resetZoom(){compositionDirty=false;lockedViewer=null;pendingViewer=null;pendingTransform=null;warmFocus=null;viewport.reset();changed()}
+    fun resetZoom(){clearGestureTime();compositionDirty=false;lockedViewer=null;pendingViewer=null;pendingTransform=null;warmFocus=null;viewport.reset();changed()}
     fun pan(dx: Double,dy: Double){
+        if(!moving)clearGestureTime()
         if(compositionEditing){if(!compositionGeometryReady)return;val a=compositionAperture() ?: return
             if(freeEdit){val r=composition.rect(canonicalWidth,canonicalHeight);editComposition(composition.copy(centerX=(composition.centerX+dx/viewport.imageWidth).coerceIn(r.width/2,1-r.width/2),centerY=(composition.centerY+dy/viewport.imageHeight).coerceIn(r.height/2,1-r.height/2)).clamped(canonicalWidth,canonicalHeight));return}
             editComposition(composition.pan(dx,dy,a.width().toDouble(),a.height().toDouble(),canonicalWidth,canonicalHeight));return}
@@ -395,10 +436,12 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         viewport.drag(dx,dy);changed()
     }
     fun pinch(factor: Double,x: Double,y: Double){
+        if(!moving)clearGestureTime()
         if(compositionEditing){if(!compositionGeometryReady)return;val a=compositionAperture() ?: return
             if(a.width()<=0 || a.height()<=0)return
             editComposition(composition.zoomBy(factor,(x-a.left)/a.width(),(y-a.top)/a.height(),canonicalWidth,canonicalHeight));return}
         if(detail!=null){
+            if(warmFocus==null)pinchOrigin=viewport.zoom
             viewport.pinch(factor,x,y)
             warmFocus=detailSource?.takeIf{factor>1.0 && viewport.imageWidth>0 && viewport.imageHeight>0}?.let{
                 ((x-viewport.left)/viewport.imageWidth).coerceIn(0.0,1.0)*it.originalWidth to
@@ -437,6 +480,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         }
     }
     override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){
+        clearGestureTime()
         val previous=transform();viewport.size(w,h)
         if(detail==null)viewport.restore(previous[0].toDouble(),previous[1].toDouble(),previous[2].toDouble())
         applyPendingTransform();if(compositionEditing)viewport.reset();changed()
@@ -626,17 +670,32 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         editComposition(CropSettings.fromRect(CompositionTransform.Rect(l,top,rw,rh),canonicalWidth,canonicalHeight,straightenDegrees=composition.straightenDegrees).transform)
     }
     override fun onTouchEvent(e:MotionEvent):Boolean {
-        if(e.actionMasked==MotionEvent.ACTION_DOWN){warmFocus=null;moving=true;onZoomViewportChanged?.invoke(viewport.zoom,true);detail?.demand(true)}
+        if(e.actionMasked==MotionEvent.ACTION_DOWN){
+            clearGestureTime()
+            gestureRevision=gestureSource()?.previewSourceRevision()
+            warmFocus=null;moving=true;onZoomViewportChanged?.invoke(viewport.zoom,true);detail?.demand(true)
+        }
         scale.onTouchEvent(e);taps.onTouchEvent(e)
         when(e.actionMasked) {
             MotionEvent.ACTION_DOWN->{handle=hitCropHandle(e.x,e.y);lastX=e.x;lastY=e.y;parent?.requestDisallowInterceptTouchEvent(true)}
             MotionEvent.ACTION_POINTER_DOWN->{handle=0}
             MotionEvent.ACTION_POINTER_UP->{val index=if(e.actionIndex==0)1 else 0;if(index<e.pointerCount){lastX=e.getX(index);lastY=e.getY(index)}}
             MotionEvent.ACTION_MOVE->{if(!scale.isInProgress&&e.pointerCount==1){if(handle!=0)resizeCrop(e.x,e.y)else pan((e.x-lastX).toDouble(),(e.y-lastY).toDouble())};lastX=e.x;lastY=e.y}
-            MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{finishCompositionGesture();handle=0;moving=false;changed();parent?.requestDisallowInterceptTouchEvent(false);if(e.actionMasked==MotionEvent.ACTION_UP)performClick()}
+            MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{
+                val up=e.actionMasked==MotionEvent.ACTION_UP
+                if(!up){clearGestureTime();warmFocus=null}
+                else if(gestureRevision!=null)gestureUp=android.os.SystemClock.elapsedRealtime()
+                finishCompositionGesture();handle=0;moving=false
+                visibleGestureAtMs() // Reject inadmissible UP before the synchronous demand.
+                changed();parent?.requestDisallowInterceptTouchEvent(false);if(up)performClick()
+            }
         };return true
     }
-    override fun onDetachedFromWindow(){cancelMotionUpdate();moving=false;onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
+    override fun onWindowFocusChanged(hasWindowFocus:Boolean){
+        super.onWindowFocusChanged(hasWindowFocus)
+        if(!hasWindowFocus)clearGestureTime()
+    }
+    override fun onDetachedFromWindow(){clearGestureTime();cancelMotionUpdate();moving=false;onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
     override fun onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)detail?.foreground(foreground)}
     override fun close(){if(disposed)return;cancelMotionUpdate();onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
     override fun performClick():Boolean {super.performClick();return true}

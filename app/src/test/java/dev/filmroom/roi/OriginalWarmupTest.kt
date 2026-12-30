@@ -242,6 +242,30 @@ class OriginalWarmupTest {
         c.close()
     }
 
+    @Test fun replacingWholeFrameCannotRearmPrewarmButNewScienceAndRevisionCan() {
+        val c=owner()
+        val file=File.createTempFile("preview",".linear",RuntimeEnvironment.getApplication().cacheDir)
+        val photo=PhotoSource(File("raw"),"photo","image/dng",6144,8192,0,linearFile=file)
+        try {
+            c.bind(photo,params,true,originalGrid=true)
+            advance(200)
+            val first=fake.sessions.single()
+            c.bind(photo,params,false,originalGrid=false)
+            await{first.closed}
+            repeat(3){c.bind(photo,params,true,originalGrid=true);advance(250)}
+            assertEquals(1,hints.size)
+            val changed=params.copy(brightness=.5f)
+            c.bind(photo,changed,true,originalGrid=true)
+            await{fake.sessions.size==2}
+            val second=fake.sessions.last()
+            file.appendBytes(byteArrayOf(1))
+            c.bind(photo,changed,true,originalGrid=true)
+            await{second.closed && fake.sessions.size==3}
+            assertEquals(3,hints.size)
+            assertTrue(fake.sessions.all{it.calls.isEmpty()})
+        }finally{c.close();file.delete()}
+    }
+
     @Test fun demotedVisibleBuildDoesNotReopenAfterPressureOrExpiry() {
         for(pressure in listOf(true,false)) {
             view.restore(6.0,0.0,0.0)

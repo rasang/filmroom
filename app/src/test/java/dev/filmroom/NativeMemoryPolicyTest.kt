@@ -5,6 +5,29 @@ import dev.filmroom.diagnostics.SafeInfo
 import org.junit.Assert.*
 import org.junit.Test
 class NativeMemoryPolicyTest {
+ @Test fun stagedZoomRoundsDownAcrossEveryStepWithoutChangingLegacyOrRamThresholds(){
+  fun memory(headroom:Long,total:Long=8192)=NativeMemorySnapshot(headroom+256*P.MIB,256*P.MIB,false,total*P.MIB)
+  fun staged(snapshot:NativeMemorySnapshot)=P.chooseZoomBudgetMiB(snapshot,staged=true)
+  for(step in 640..768 step 16) {
+   val at=memory(4L*step*P.MIB,5120)
+   val below=at.copy(availableBytes=at.availableBytes-1)
+   assertEquals(step,staged(at))
+   assertEquals(if(step==640)512 else step-16,staged(below))
+   assertEquals(512,P.chooseZoomBudgetMiB(below))
+   assertEquals(512,staged(at.copy(lowRamDevice=true)))
+   assertEquals(512,staged(at.copy(totalBytes=5119*P.MIB)))
+   assertEquals(512,staged(at.copy(totalBytes=at.availableBytes-1)))
+   assertNull(staged(at.copy(lowMemory=true)))
+   assertNull(staged(at.copy(thresholdBytes=-1)))
+  }
+  assertEquals(736,staged(memory(2992*P.MIB)))
+  assertEquals(752,staged(memory(3032*P.MIB)))
+  assertEquals(768,staged(memory(3156*P.MIB)))
+  assertEquals(768,staged(memory(4096*P.MIB-1)))
+  assertEquals(768,staged(memory(4096*P.MIB,7167)))
+  assertEquals(1024,staged(memory(4096*P.MIB,7168)))
+  assertEquals(416,staged(memory(1664*P.MIB)))
+ }
  @Test fun zoomRequiresDeviceCapacityAndFourfoldAvailableHeadroom(){
   fun memory(extra:Long,ram:Long=8192)=NativeMemorySnapshot((extra+256)*P.MIB,256*P.MIB,false,ram*P.MIB)
   assertEquals(512,P.chooseZoomBudgetMiB(memory(3071)))
@@ -27,7 +50,7 @@ class NativeMemoryPolicyTest {
  @Test fun largerEnvelopesOnlyApplyToMaximumZoomAndSurviveDiagnostics(){
   assertFalse(P.zoomFrameFloorFits(3072,3072,768))
   assertTrue(P.zoomFrameFloorFits(3072,3072,1024))
-  for(budget in listOf(768,1024)){
+  for(budget in (640..768 step 16).toList()+1024){
    assertTrue(P.validRefinementBudget(budget,3072))
    assertFalse(P.validRefinementBudget(budget,2048))
    assertFalse(P.validRefinementBudget(budget,1536))
@@ -37,7 +60,7 @@ class NativeMemoryPolicyTest {
    assertTrue(P.zoomFrameFloorFits(3072,2304,budget))
    assertTrue(P.zoomFrameFloorFits(2048,3072,budget))
   }
-  for(budget in listOf(127,513,767,769,1023,1025)){
+  for(budget in listOf(127,513,624,639,641,735,767,769,784,1008,1023,1025)){
    assertFalse(P.validRefinementBudget(budget,3072))
    assertFalse(SafeInfo(memoryBudgetMiB=budget).fields().containsKey("memoryBudgetMiB"))
   }

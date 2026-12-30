@@ -38,7 +38,12 @@ class PreviewNativeContractHostTest {
         assertFalse(PreviewNativeContract.supportsZoomBudget(c))
         for(invalid in listOf(0,2,"1",1.0,true))assertFalse(PreviewNativeContract.supportsZoomBudget(c.put("zoomBudgetAbi",invalid)))
         assertTrue(PreviewNativeContract.supportsZoomBudget(c.put("zoomBudgetAbi",1)))
+        assertFalse(PreviewNativeContract.supportsStagedZoomBudget(c))
+        for(invalid in listOf(0,2,"1",1.0,true))
+            assertFalse(PreviewNativeContract.supportsStagedZoomBudget(c.put("zoomStagedBudgetAbi",invalid)))
+        assertTrue(PreviewNativeContract.supportsStagedZoomBudget(c.put("zoomStagedBudgetAbi",1)))
         assertFalse(PreviewNativeContract.supportsZoomBudget(c.put("zoomPlanAbi",0)))
+        assertFalse(PreviewNativeContract.supportsStagedZoomBudget(c))
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(JSONObject(c.toString()).put("refinedPreviewMaxEdge",3072),2048))
     }
     @Test fun onlyConfirmedTerminalNativeCancellationCanKeepQuickState() {
@@ -92,6 +97,55 @@ class PreviewNativeContractHostTest {
         assertTrue(PreviewNativeContract.supportsStageCache(caps(3,48L)))
         for(c in listOf(JSONObject(),caps(2,36),caps(2,48),caps(3,36),caps(4,48),caps("3",48),caps(3,"48"),caps(3,48.0)))
             assertFalse(PreviewNativeContract.supportsStageCache(c))
+    }
+    @Test fun negotiatedZoomValidatesConstructionMainAndFinishIndependently() {
+        val mib=NativeMemoryPolicy.MIB
+        fun accepts(budget:Int=736,pre:Int=896,main:Int=768,edge:Int=3072,abi:Int=4,
+                    negotiated:Boolean=true,delta:Long=0,dual:Boolean=false,mutate:(JSONObject)->Unit={}):Boolean {
+            val width=if(edge==3072)2304 else 1365
+            val height=edge
+            val pixels=width.toLong()*height
+            val external=pixels*16
+            val base=96*mib+external
+            val peak=base+maxOf(pixels*36+36*mib+pre*pre*272L,pixels*36+16*mib+main*main*296L,pixels*60)+delta
+            val plan=JSONObject().put("abi",abi).put("estimatedPeakBytes",peak).put("externalBytes",external)
+                .put("fullFrameReserveBytes",pixels*60).put("prepassFrameReserveBytes",pixels*36)
+                .put("globalFieldReserveBytes",16*mib).put("coreWidth",main).put("coreHeight",main)
+                .put("halo",0).put("expandedWidth",main).put("expandedHeight",main)
+                .put("prepassWidth",pre).put("prepassHeight",pre).put("prepassFieldBytes",36*mib)
+                .put("negativeBytes",0).put("linearBytes",0).put("opticsBytes",0).put("cacheReserveBytes",0).put("cacheMode","off")
+            mutate(plan)
+            val gpu=JSONObject().put("backend","wgpu").put("requested",true).put("active",true)
+                .put("numericGuardPassed",true).put("cpuFallbacks",0).put("gpuBatches",42)
+            val result=JSONObject().put("ok",true).put("outputValid",true).put("width",width).put("height",height)
+                .put("outputEncoding","srgb-rgba8").put("refinedPlan",plan).put("gpu",gpu)
+                .put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",budget).put("maxPixels",edge*edge)
+            return PreviewNativeContract.refinedOutputMatches(result,width,height,budget,external,edge,
+                stagedZoom=negotiated,dualDiffusion=dual)
+        }
+        assertTrue(accepts()) // construction dominates
+        assertTrue(accepts(pre=512,main=896)) // main dominates
+        assertTrue(accepts(640,512,512)) // full-frame finish dominates
+        assertTrue(accepts(768))
+        assertTrue(accepts(1024,1024,1024))
+        assertFalse(accepts(delta=-1))
+        assertFalse(accepts(640))
+        assertFalse(accepts(1024,1025,512))
+        assertFalse(accepts(736,128,512))
+        assertFalse(accepts(736,512,128))
+        assertFalse(accepts(negotiated=false))
+        assertFalse(accepts(abi=3))
+        assertFalse(accepts(abi=3,negotiated=false))
+        assertFalse(accepts {it.remove("prepassFrameReserveBytes")})
+        assertFalse(accepts {it.put("prepassFrameReserveBytes",36L*2304*3072-1)})
+        assertFalse(accepts {it.put("fullFrameReserveBytes",36L*2304*3072)})
+        assertFalse(accepts {it.put("cacheMode","brightness")})
+        // Existing dual-filter plans deducted the scanner planes before
+        // the 3072 extension. ABI 3 must reproduce that exact peak too.
+        assertTrue(accepts(512,768,512,2048,3,false,dual=true))
+        assertFalse(accepts(512,768,512,2048,3,false,dual=false))
+        assertFalse(accepts(512,768,512,2048,3,false,dual=true){it.remove("prepassFrameReserveBytes")})
+        assertFalse(accepts(512,768,512,2048,4,true))
     }
     @Test fun refinedOutputRequiresAccountedPlanAndConfirmedGpuWork() {
         val width=512;val height=512;val external=width.toLong()*height*16

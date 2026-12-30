@@ -48,13 +48,16 @@ enum class DetailDiagnosticFailure { CANCELLED, WORKER_BUSY, MEMORY_ADMISSION, M
 data class DetailMemorySample(val capacityMiB:Int,val reservedMiB:Int,val budgetMiB:Int) {
     internal fun valid()=capacityMiB in 0..131072 && reservedMiB in 0..131072 && budgetMiB in 0..1024
 }
+/** DIRECT can still hit the retained optical fields. Use CAMERA_FIELD_HITS to distinguish that case. */
+enum class DetailEntry { DIRECT, WARM_IN_PROGRESS, WARM_READY }
+data class DetailVisibleRequest(val entry:DetailEntry,val waitMs:Long,val upWaitMs:Long?=null)
 data class DetailTimingSnapshot(
     val attempt:Long,val context:Long,val kind:DetailAttemptKind,val offsets:Map<DetailTimingPoint,Long>,val terminal:DetailTimingTerminal,
     val backend:DetailActualBackend?=null,val quality:DetailActualQuality?=null,val reason:DetailBackendReason?=null,
     val requestedGpu:Boolean?=null,val cpuFallback:Boolean?=null,val confirmedSubmits:Long?=null,
     val sourceRoute:DetailSourceRoute?=null,val width:Int?=null,val height:Int?=null,val failure:DetailDiagnosticFailure?=null,val suppressed:Long=0,
     val sourceCacheHit:Boolean?=null,val retirementReason:DetailRetirementReason?=null,val nativeMetrics:Map<DetailNativeMetric,Double> = emptyMap(),
-    val viewportCells:Int?=null,val reusedCells:Int?=null,val memory:DetailMemorySample?=null,
+    val viewportCells:Int?=null,val reusedCells:Int?=null,val memory:DetailMemorySample?=null,val visibleRequest:DetailVisibleRequest?=null,
 ) {
     fun fields():Map<String,Any> = buildMap {
         if(attempt>0)put("detailAttempt",attempt);if(context>0)put("detailContext",context)
@@ -73,6 +76,25 @@ data class DetailTimingSnapshot(
             reusedCells!=null && reusedCells in 0..viewportCells) {
             put("detailViewportCells",viewportCells)
             put("detailReusedCells",reusedCells)
+            // Keep all existing viewport offsets relative to the first patch request.
+            // A stale/partial view must never contribute a complete draw sample.
+            visibleRequest?.takeIf{it.waitMs in 0..604_800_000L}?.let{ request->
+                put("detailEntry",request.entry.name)
+                put("detailRequestWaitMs",request.waitMs)
+                fun totals(prefix:String,wait:Long) {
+                    fun total(point:DetailTimingPoint,key:String) {
+                        offsets[point]?.takeIf{it in 0..604_800_000L-wait}?.let{put(prefix+key,wait+it)}
+                    }
+                    total(DetailTimingPoint.CENTER_DRAW,"ToCenterMs")
+                    if(terminal==DetailTimingTerminal.DRAW_CALLBACK)
+                        total(DetailTimingPoint.FIRST_DRAW,"ToCompleteMs")
+                }
+                totals("detailRequest",request.waitMs)
+                request.upWaitMs?.takeIf{it in 0..604_800_000L}?.let{
+                    put("detailUpWaitMs",it)
+                    totals("detailUp",it)
+                }
+            }
         }
         if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)memory?.takeIf{it.valid()}?.let{
             put("detailCapacityMiB",it.capacityMiB)
@@ -93,6 +115,10 @@ data class DetailTimingSnapshot(
             val valid=w!=null && h!=null && PhotoLimits.validSource(w,h)
             val cells=f["detailViewportCells"]?.toIntOrNull()?.takeIf{kind==DetailAttemptKind.VIEWPORT && it in 1..128}
             val reused=f["detailReusedCells"]?.toIntOrNull()?.takeIf{cells!=null && it in 0..cells}
+            val entry=DetailEntry.entries.firstOrNull{it.name==f["detailEntry"]}
+            val wait=f["detailRequestWaitMs"]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}
+            val up=f["detailUpWaitMs"]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}
+            val visible=if(entry!=null && wait!=null && reused!=null)DetailVisibleRequest(entry,wait,up) else null
             val memory=if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)
                 DetailMemorySample(f["detailCapacityMiB"]?.toIntOrNull() ?: -1,f["detailReservedMiB"]?.toIntOrNull() ?: -1,
                     f["detailBudgetMiB"]?.toIntOrNull() ?: -1).takeIf{it.valid()} else null
@@ -102,7 +128,7 @@ data class DetailTimingSnapshot(
                 DetailSourceRoute.entries.firstOrNull{it.name==f["detailSourceRoute"]},w.takeIf{valid},h.takeIf{valid},
                 DetailDiagnosticFailure.entries.firstOrNull{it.name==f["detailFailure"]},f["detailSuppressed"]?.toLongOrNull()?.takeIf{it in 0..1_000_000} ?: 0,
                 f["detailSourceCacheHit"]?.toBooleanStrictOrNull(),DetailRetirementReason.entries.firstOrNull{it.name==f["detailRetirementReason"]},
-                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory)
+                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory,visible)
         }
     }
 }
@@ -157,10 +183,22 @@ class DetailTiming(
     private var viewportCells:Int?=null
     private var reusedCells:Int?=null
     internal fun prefetch()=DetailTiming(DetailAttemptKind.PREFETCH,context,now,started,record)
-    internal fun viewport(cells:Int,reused:Int)=DetailTiming(DetailAttemptKind.VIEWPORT,context,now,started,record).also{
-        it.viewportCells=cells
-        it.reusedCells=reused
+    private var visibleRequest:DetailVisibleRequest?=null
+    @Synchronized private fun visibleAt(token:Long,at:Long,up:Long?):DetailVisibleRequest? {
+        if(finished || kind!=DetailAttemptKind.FIRST_PRESENTATION || token!=context || at<started)return null
+        val entry=when {
+            DetailTimingPoint.WARM_READY in points -> DetailEntry.WARM_READY
+            DetailTimingPoint.WARM_IN_PROGRESS in points -> DetailEntry.WARM_IN_PROGRESS
+            else -> DetailEntry.DIRECT
+        }
+        return DetailVisibleRequest(entry,at-started,up?.takeIf{it in 0..at}?.let{at-it})
     }
+    internal fun viewport(cells:Int,reused:Int,first:DetailTiming?=null,up:Long?=null)=
+        DetailTiming(DetailAttemptKind.VIEWPORT,context,now,started,record).also{
+            it.viewportCells=cells
+            it.reusedCells=reused
+            it.visibleRequest=first?.visibleAt(context,started,up)
+        }
     @Synchronized internal fun increment(metric:DetailNativeMetric,amount:Int=1) {
         if(!finished && amount>0)nativeMetrics=nativeMetrics+(metric to ((nativeMetrics[metric] ?: 0.0)+amount))
     }
@@ -225,7 +263,7 @@ class DetailTiming(
             if(drawDeadlineReported)return;drawDeadlineReported=true
         }else finished=true
         if(patchOnly)return
-        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells,memory=memorySample))
+        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells,memory=memorySample,visibleRequest=visibleRequest))
     }
     fun monitor(job:Job){job.invokeOnCompletion{cause->if(cause!=null)failed(cause)}}
     fun failed(error:Throwable){finish(if(error is CancellationException)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,detailDiagnosticFailure(error))}

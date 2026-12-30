@@ -69,6 +69,50 @@ class DetailTimingHostTest {
         assertEquals(6144,parsed.height)
         assertEquals(summary.nativeMetrics,parsed.nativeMetrics)
     }
+    @Test fun firstViewportIncludesColdSetupOrRemainingWarmWaitExactlyOnce() {
+        for(entry in DetailEntry.entries) {
+            var now=20L
+            val records=mutableListOf<DetailTimingSnapshot>()
+            fun timing(kind:DetailAttemptKind,context:Long=7)=DetailTiming(kind,context,now={now},record=records::add)
+            val first=when(entry) {
+                DetailEntry.DIRECT -> timing(DetailAttemptKind.OPEN).also {
+                    now+=520
+                    it.mark(DetailTimingPoint.JNI_EXIT)
+                }.presentation()
+                else -> timing(DetailAttemptKind.FIRST_PRESENTATION).also {
+                    it.mark(DetailTimingPoint.valueOf(entry.name))
+                }
+            }
+            if(entry==DetailEntry.WARM_IN_PROGRESS)now+=135
+            val wait=now-20L
+            val region=DetailAttemptKind.REGION
+            timing(region,8).viewport(3,0,first).drawn()
+            assertNull(records.last().visibleRequest)
+            timing(region).viewport(3,0,first).finish(DetailTimingTerminal.STALE)
+            assertFalse("detailRequestToCompleteMs" in records.last().fields())
+            timing(region).viewport(3,0,first,now+1).finish(DetailTimingTerminal.STALE)
+            assertNull(records.last().visibleRequest?.upWaitMs)
+            val view=timing(region).viewport(3,0,first,5L)
+            now+=28
+            first.drawn()
+            view.mark(DetailTimingPoint.CENTER_DRAW)
+            now+=433
+            view.drawn()
+            val summary=records.last()
+            assertEquals(DetailVisibleRequest(entry,wait,wait+15),summary.visibleRequest)
+            assertEquals(wait+43,summary.fields()["detailUpToCenterMs"])
+            assertEquals(wait+476,summary.fields()["detailUpToCompleteMs"])
+            assertEquals(461L,summary.offsets[DetailTimingPoint.FIRST_DRAW])
+            assertEquals(wait+28,summary.fields()["detailRequestToCenterMs"])
+            assertEquals(wait+461,summary.fields()["detailRequestToCompleteMs"])
+            assertEquals(summary,SafeInfo.parse(SafeInfo(detailTiming=summary).fields()).detailTiming)
+            val corrupt=summary.fields().mapValues{it.value.toString()}+("detailRequestWaitMs" to "-1")
+            assertNull(DetailTimingSnapshot.parse(corrupt)!!.visibleRequest)
+            timing(region).viewport(3,3,first).drawn()
+            assertNull(records.last().visibleRequest)
+        }
+    }
+
     @Test fun timestampsSeparateQueueReservationNativeAndDrawAndFinishOnce(){
         var time=100L;val out=mutableListOf<DetailTimingSnapshot>()
         val t=DetailTiming(DetailAttemptKind.REGION,8,now={time},record=out::add)

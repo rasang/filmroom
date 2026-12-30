@@ -537,6 +537,7 @@ class MainActivity:ComponentActivity() {
             override fun cancel()=zoomEngine.cancel()
             override fun trimCaches()=zoomEngine.trimRefinedCache()
             override suspend fun retireForOriginalDetail()=zoomEngine.retireRefinedCaches()
+            override suspend fun awaitDetailRetirement()=photo.awaitDetailRetirement()
             override fun close()=zoomEngine.close()
         },lifecycleScope,changed={
             presentZoomFrame()
@@ -544,7 +545,8 @@ class MainActivity:ComponentActivity() {
             updateDetailStatus(photo.detailStatus)
         },retain={bitmap,evict->dev.filmroom.engine.NativeWorkReservations.retain(bitmap.allocationByteCount.toLong(),
             {dev.filmroom.engine.NativeWorkReservations.snapshot(applicationContext)},evict)},
-            directViewport={source,parameters,base->!liveOwnsViewport() && photo.canStartOriginal(source,parameters,base)})
+            directViewport={source,parameters,base->!liveOwnsViewport() && photo.canStartOriginal(source,parameters,base)},
+            warmViewport={source,parameters,base->!liveOwnsViewport() && photo.canWarmOriginal(source,parameters,base)})
         photo.onOriginalFailure={reason->zoomFrames?.originalFailed(reason)}
         photo.onZoomViewportChanged={zoom,moving->if(!liveOwnsViewport())zoomFrames?.viewport(zoom,moving)}
         lifecycleScope.launch {

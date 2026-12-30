@@ -83,6 +83,77 @@ class OriginalRegionPlanTest {
         }
     }
 
+    @Test fun offsetProofKeepsItsFirstDrawWithoutForcingEveryRowToRepeatItsSeams() {
+        val cap=1_268_720
+        val view=PixelRect(2372,3196,3772,4996)
+        val first=PixelRect(2862,4008,3180,4342)
+        val original=OriginalRegionGrid(318,334,OriginalRegionGrid.Placement(
+            348,DetailRect(first.left,first.top,first.width,first.height),cap),patchOnly=true)
+        val chosen=original.forFirstViewport(portrait,view,budget)
+        val uniform=OriginalRegionGrid(490,369,anchor=original.placement!!.proof,patchOnly=true)
+        assertEquals(24L,uniform.cellCount(view))
+        assertNotNull(chosen.outerColumns)
+        val patches=chosen.plan(portrait,view,budget){null}!!
+        assertEquals(20,patches.size)
+        assertEquals(OriginalPatch(first,first),patches.first())
+        fun work(plan:List<OriginalPatch>)=plan.drop(1).sumOf{(it.output.width+698L)*(it.output.height+698L)}
+        assertTrue(work(patches)<work(uniform.plan(portrait,view,budget){null}!!))
+        assertEquals(chosen,original.forFirstViewport(portrait,view,budget))
+        assertNull(original.copy(patchOnly=false).forFirstViewport(portrait,view,budget).outerColumns)
+        assertSame(original,original.forFirstViewport(portrait,view,1L))
+        fun checkWindow(r:PixelRect) {
+            val plan=chosen.plan(portrait,r,budget){null}!!
+            assertEquals(chosen.cellCount(r),plan.size.toLong())
+            assertEquals(chosen.centerCell(portrait,r),plan.first().cell)
+            assertEquals(plan.size,plan.map{it.cell}.distinct().size)
+            assertEquals(r.width*r.height,plan.sumOf{it.output.overlap(r)})
+            assertTrue(plan.sumOf{it.output.outputBytes(portrait)}<=budget)
+            plan.forEachIndexed { i,p->
+                assertEquals(p.cell,chosen.centerCell(portrait,p.cell))
+                assertTrue(p.cell.covers(p.output))
+                assertTrue((p.cell.width+698L)*(p.cell.height+698L)<=cap)
+                for(j in 0 until i)assertFalse(p.cell.intersects(plan[j].cell))
+            }
+            val adjacent=chosen.neighbours(portrait,r,view)
+            assertEquals(adjacent.size,adjacent.distinct().size)
+            for(c in adjacent) {
+                assertFalse(c.intersects(r))
+                assertEquals(c,chosen.centerCell(portrait,c))
+                assertTrue((c.width+698L)*(c.height+698L)<=cap)
+            }
+        }
+        val random=Random(1847)
+        repeat(240) {
+            val width=random.nextInt(1,1810)
+            val height=random.nextInt(1,1980)
+            val x=random.nextInt(6144-width+1)
+            val y=when(it%3) {
+                0 -> random.nextInt(8192-height+1)
+                1 -> first.top-height/2
+                else -> first.bottom-height
+            }
+            checkWindow(PixelRect(x,y,x+width,y+height))
+        }
+        for(x in listOf(0,6144-982))for(y in listOf(0,8192-1025))checkWindow(PixelRect(x,y,x+982,y+1025))
+        assertNull(chosen.plan(portrait,PixelRect(0,0,6144,8192),Long.MAX_VALUE){null})
+        val worker=ProgressiveTilesTest.Controlled()
+        val fake=ProgressiveTilesTest.Fake()
+        val s=RegionScheduler(fake,budget,worker,original)
+        s.update(portrait,view)
+        worker.drain()
+        assertEquals(first,fake.calls.first())
+        assertEquals(20,fake.calls.size)
+        val before=s.drawableTiles()
+        val pan=PixelRect(view.left+80,view.top-60,view.right+80,view.bottom-60)
+        s.update(portrait,pan)
+        worker.drain()
+        assertTrue(s.ready)
+        assertTrue(s.drawableTiles().any{a->before.any{it===a}})
+        assertEquals(pan.width*pan.height,s.drawableTiles().sumOf{it.coreRect.overlap(pan)})
+        assertTrue(s.cacheBytes<=budget)
+        s.close()
+    }
+
     @Test fun firstSettledGridPersistsThroughPanAndReturn() {
         val worker=ProgressiveTilesTest.Controlled()
         val fake=ProgressiveTilesTest.Fake()

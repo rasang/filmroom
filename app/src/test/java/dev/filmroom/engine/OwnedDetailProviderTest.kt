@@ -204,6 +204,40 @@ class OwnedDetailProviderTest {
         limiter.run(1,memory){assertEquals(1,limiter.activeCount())};retain.close();assertEquals(0,limiter.reservedBytes())
         try{limiter.retain(1024,NativeMemorySnapshot(0,0,true));fail()}catch(_:NativeWorkUnavailable){}
     }
+    @Test fun cancelledColdBuildStillReportsAnUnacknowledgedGpuCompletion()=runBlocking {
+        for((operation,code) in listOf("build" to "GPU_COMPLETION_UNCERTAIN",
+            "build" to "CANCELLED","region" to "GPU_COMPLETION_UNCERTAIN","build" to "OK")) {
+            val f=object:Fake(key) {
+                override fun nativeBuild(sessionId:Long,operationId:Long,sourceRelative:String,requestJson:String):String {
+                    entered.countDown()
+                    check(exit.await(5,TimeUnit.SECONDS))
+                    return ok(operation).put("ok",code=="OK").put("code",code).toString()
+                }
+            }
+            val cleaned=AtomicInteger()
+            val s=session(f,cleaned)
+            val result=CompletableDeferred<Throwable?>()
+            val worker=launch(Dispatchers.Default) {
+                result.complete(runCatching{s.build("{}")}.exceptionOrNull())
+            }
+            try {
+                assertTrue(f.entered.await(5,TimeUnit.SECONDS))
+                worker.cancel()
+                s.close()
+                assertEquals(0,cleaned.get())
+                f.exit.countDown()
+                val failure=withTimeout(5000){result.await()}
+                if(operation=="build" && code=="GPU_COMPLETION_UNCERTAIN")
+                    assertEquals(code,(failure as? DetailUnavailable)?.code)
+                else assertTrue(failure is CancellationException)
+                worker.join()
+                withTimeout(5000){s.awaitRetired()}
+                assertEquals(2,cleaned.get())
+                assertEquals(0,f.released.get())
+            } finally { f.exit.countDown();s.close();worker.cancelAndJoin() }
+        }
+    }
+
     @Test fun cancellationBeforeNativeDispatchAbandonsAllocatedToken()=runBlocking {
         val f=Fake(key);val c=AtomicInteger();val s=session(f,c);s.build("{}")
         val ready=CountDownLatch(2);val gate=CompletableDeferred<Unit>()
@@ -357,6 +391,36 @@ class OwnedDetailProviderTest {
             };tile.bitmap.recycle()
         }}finally{s.close()}
         withTimeout(2000){while(clean.get()!=2)delay(5)}
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun rgba8PreservesPackedBytesAcrossRowsAndUsesTheHostBitmapLayout() {
+        val bitmap=Bitmap.createBitmap(3,2,Bitmap.Config.ARGB_8888)
+        val copy=ByteBuffer.allocateDirect(bitmap.byteCount)
+        try {
+            // Calibrate with the color API, independently of the production upload. Linux
+            // Skia may use BGRA. The device test requires Android's RGBA layout.
+            bitmap.setPixel(0,0,0xff061737.toInt())
+            bitmap.copyPixelsToBuffer(copy)
+            val probe=ByteArray(4).also{copy.rewind();copy.get(it)}
+            val rgba=when {
+                probe.contentEquals(byteArrayOf(6,23,55,-1)) -> true
+                probe.contentEquals(byteArrayOf(55,23,6,-1)) -> false
+                else -> error("Unknown native bitmap layout")
+            }
+            val bytes=byteArrayOf(6,23,55,-1, -1,0,0,-1, 0,-1,0,-1,
+                                  0,0,-1,-1, 0,0,0,-1, 91,80,39,-1)
+            PreviewDisplay.copyRgba8(bitmap,ByteBuffer.allocateDirect(bytes.size).put(bytes)) {}
+            copy.clear()
+            bitmap.copyPixelsToBuffer(copy)
+            assertArrayEquals(bytes,ByteArray(bytes.size).also{copy.rewind();copy.get(it)})
+            for (i in 0 until 6) {
+                fun channel(index:Int)=bytes[4*i+index].toInt() and 255
+                val color=android.graphics.Color.rgb(channel(if(rgba)0 else 2),channel(1),channel(if(rgba)2 else 0))
+                assertEquals(color,bitmap.getPixel(i%3,i/3))
+            }
+        } finally { bitmap.recycle() }
     }
 
     @Test fun rgba8UsesNegotiatedAbiAndReleasesScratchAfterCopy()=runBlocking {

@@ -47,19 +47,24 @@ class DirectOriginalHostTest {
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
         val frames=mutableListOf<Int>()
         var gate:CompletableDeferred<Unit>?=null
+        var maxGate:CompletableDeferred<Unit>?=null
+        var cancellations=0
         var handoffs=0
         var reads=0
         val zoom=ZoomFrameController(object:ZoomFrameProvider {
             override suspend fun prepareSource(photo:PhotoSource,revision:String){reads++}
             override suspend fun retireForOriginalDetail(){handoffs++;gate?.let{it.await()}}
+            override suspend fun awaitDetailRetirement()=view.awaitDetailRetirement()
             override suspend fun render(photo:PhotoSource,parameters:EditorState,baseBitmap:Bitmap,edge:Int,automatic:Boolean):Bitmap {
                 frames+=edge
+                if(edge==3072)maxGate?.let{withContext(NonCancellable){it.await()}}
                 val size=PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
                 return Bitmap.createBitmap(size.width,size.height,Bitmap.Config.ARGB_8888)
             }
-            override fun cancel(){}
+            override fun cancel(){cancellations++}
             override fun close(){}
-        },scope,{present()},{_,_->AutoCloseable{}},directViewport=view::canStartOriginal)
+        },scope,{present()},{_,_->AutoCloseable{}},directViewport=view::canStartOriginal,
+            warmViewport=view::canWarmOriginal)
         fun present(){
             view.presentZoomFrame(zoom.bitmap,zoom.ownsDetail,zoom.allowNativeDetail,zoom.allowFallbackWarmup,
                 zoom.originalBase,zoom.interactionPaused,false)
@@ -83,7 +88,14 @@ class DirectOriginalHostTest {
             }
         }
         fun deep(){view.restoreViewerState(floatArrayOf(4f,.5f,.5f));bind()}
-        override fun close(){gate?.complete(Unit);zoom.close();scope.cancel();view.close();base.recycle()}
+        private var downTime=0L
+        fun touch(action:Int){
+            val now=android.os.SystemClock.uptimeMillis()
+            if(action==MotionEvent.ACTION_DOWN)downTime=now
+            val event=MotionEvent.obtain(downTime,now,action,110f,150f,0)
+            try{view.onTouchEvent(event)}finally{event.recycle()}
+        }
+        override fun close(){gate?.complete(Unit);maxGate?.complete(Unit);zoom.close();scope.cancel();view.close();base.recycle()}
     }
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -145,11 +157,14 @@ class DirectOriginalHostTest {
         Fixture().use { f->
             f.fake.regionGrid=OriginalRegionGrid(64,64)
             f.deep()
-            advance(600)
+            // Decline immediately, well before the 2500 ms watchdog. The
+            // replacement frame then waits on a real, off-main retirement.
+            advance(100)
+            assertNull(f.zoom.originalBase)
+            await{f.frames.size>=2}
             assertEquals(listOf(2048,3072),f.frames)
             assertTrue(f.fake.sessions.single().calls.isEmpty())
             assertEquals(0L,f.view.detailCacheBytes)
-            assertNull(f.zoom.originalBase)
         }
     }
     @Test fun unknownGpuCompletionNeverFallsBackToAnotherSubmission() {
@@ -158,6 +173,7 @@ class DirectOriginalHostTest {
             f.deep()
             repeat(6){advance(1000);f.bind()}
             assertEquals(DetailFailure.GpuCompletionUncertain,f.view.detailStatus.failure)
+            assertFalse(f.zoom.allowNativeDetail);assertNull(f.zoom.originalBase)
             assertTrue(f.frames.isEmpty());assertEquals(1,f.fake.openCalls)
             f.view.resetZoom();advance(1000)
             assertTrue(f.frames.isEmpty())
@@ -270,6 +286,258 @@ class DirectOriginalHostTest {
                 await{c.cacheBytes>0}
                 assertEquals(1,f.fake.openCalls)
             }finally{c.close()}
+        }
+    }
+
+    @Test fun inwardPinchBorrowsTheExistingSettleThenPromotesOnTheRealFootprint() {
+        Fixture().use { f->
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(2.25,105.0,145.0)
+            advance(40)
+            assertEquals(0,f.fake.openCalls)
+            f.view.pinch(1.08,80.0,98.0)
+            advance(30)
+            val session=f.fake.sessions.single()
+            val hint=checkNotNull(f.fake.initialRegions.single()).sampleRect(session.key)
+            assertTrue(dev.filmroom.engine.originalSampleFits(hint.width,hint.height))
+            assertTrue(session.calls.isEmpty());assertNull(f.view.detailKey)
+            f.touch(MotionEvent.ACTION_UP)
+            advance(160)
+            // Even 3x is too large for this 50 MP viewport. The hint must
+            // never be treated as a request to draw its predicted rectangle.
+            f.view.pinch(1.25,100.0,145.0)
+            advance(20)
+            assertTrue(session.calls.isEmpty());assertNull(f.view.detailKey)
+            f.view.pinch(1.4,100.0,145.0)
+            await{f.view.detailCacheBytes>0}
+            assertSame(session.key,f.view.detailKey)
+            assertEquals(1,f.fake.openCalls);assertTrue(f.frames.isEmpty())
+        }
+    }
+    @Test fun paid2048StaysVisibleAndStableMediumZoomResumes3072OnlyAfterOriginalDrains() {
+        Fixture().use { f->
+            val retire=CompletableDeferred<Unit>()
+            try {
+                f.bind()
+                f.view.pinch(2.4,110.0,145.0)
+                advance(250)
+                assertEquals(listOf(2048),f.frames)
+                val mid=checkNotNull(f.view.zoomFrame)
+                advance(80)
+                val session=f.fake.sessions.single()
+                session.retirementGate=retire
+                repeat(6){f.bind();advance(180)}
+                await{session.closed}
+                assertSame(mid,f.view.zoomFrame);assertFalse(mid.isRecycled)
+                assertEquals(listOf(2048),f.frames);assertTrue(session.calls.isEmpty())
+                retire.complete(Unit)
+                await{f.view.zoomFrame?.height==3072}
+                repeat(3){f.bind();advance(300)}
+                assertEquals(listOf(2048,3072),f.frames)
+                assertEquals(1,f.fake.openCalls)
+                f.view.pinch(1.8,110.0,145.0)
+                await{f.view.detailCacheBytes>0}
+                assertEquals(2,f.fake.openCalls)
+            }finally{retire.complete(Unit)}
+        }
+    }
+    @Test fun running3072YieldsOnlyToInwardMotionAfterNativeDrain() {
+        Fixture().use { f->
+            f.maxGate=CompletableDeferred()
+            f.bind()
+            f.view.pinch(2.0,110.0,145.0)
+            advance(400)
+            val mid=checkNotNull(f.view.zoomFrame)
+            assertEquals(listOf(2048,3072),f.frames)
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(1.01,110.0,145.0)
+            advance(120)
+            assertEquals(0,f.cancellations)
+            f.view.pinch(1.2,110.0,145.0)
+            advance(120)
+            assertEquals(1,f.cancellations)
+            assertEquals(0,f.fake.openCalls);assertSame(mid,f.view.zoomFrame)
+            f.maxGate!!.complete(Unit)
+            advance(100)
+            val session=f.fake.sessions.single()
+            assertSame(mid,f.view.zoomFrame);assertTrue(session.calls.isEmpty())
+            f.touch(MotionEvent.ACTION_UP)
+            advance(540)
+            f.view.pinch(1.8,110.0,145.0)
+            await{f.view.detailCacheBytes>0}
+            assertSame(session.key,f.view.detailKey)
+            assertEquals(1,f.fake.openCalls);assertEquals(listOf(2048,3072),f.frames)
+        }
+    }
+    @Test fun earlyWarmupHonorsDirectionPowerAndInteractionBoundaries() {
+        for(exit in listOf("power","reverse","pan","cancel","pressure","edit","background","export","change"))Fixture().use { f->
+            if(exit=="power")f.view.configureDetail(object:EditorDetailProvider by f.fake {
+                override fun prefetchAllowed()=false
+            })
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(2.3,90.0,105.0)
+            advance(32)
+            when(exit) {
+                "reverse"->f.view.pinch(.96,110.0,145.0)
+                "pan"->f.view.pan(2.0,4.0)
+                "cancel"->f.touch(MotionEvent.ACTION_CANCEL)
+                "pressure"->f.zoom.releaseForPressure()
+                "edit"->f.zoom.setParameterEditing(true)
+                "background"->{f.view.setForeground(false);f.zoom.foreground(false)}
+                "export"->f.bind(exporting=true)
+                "change"->f.bind(parameters=f.params.copy(brightness=.5f))
+            }
+            advance(160)
+            assertEquals(exit,0,f.fake.openCalls)
+            assertNull(f.view.detailKey)
+        }
+    }
+
+    @Test fun predictedBudgetMissDoesNotBlacklistDirectDemandOrRetryHiddenWork() {
+        Fixture().use { f->
+            f.fake.openFailure=DetailUnavailable("BUDGET_EXCEEDED")
+            f.bind()
+            f.view.pinch(2.4,90.0,105.0)
+            advance(330)
+            assertEquals(1,f.fake.openCalls)
+            assertNull(f.view.detailKey);assertEquals(2048,f.view.zoomFrame?.height)
+            f.fake.openFailure=null
+            f.view.pinch(1.8,100.0,145.0)
+            await{f.view.detailCacheBytes>0}
+            assertEquals(2,f.fake.openCalls)
+            assertEquals(listOf(2048),f.frames)
+        }
+    }
+    @Test fun sameRectUpDuringSettleDoesNotLoseTheWarmRequest() {
+        Fixture().use { f->
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(2.3,110.0,140.0)
+            advance(30)
+            f.touch(MotionEvent.ACTION_UP)
+            advance(40)
+            val session=f.fake.sessions.single()
+            assertTrue(session.calls.isEmpty());assertNull(f.view.detailKey)
+            f.view.pinch(1.8,100.0,145.0)
+            await{f.view.detailCacheBytes>0}
+            assertSame(session.key,f.view.detailKey)
+            assertTrue(f.frames.isEmpty())
+        }
+    }
+    @Test fun nestedPresentationCannotReadBeforeTheOldOriginalLeaseDrains() {
+        Fixture().use { f->
+            val gate=CompletableDeferred<Unit>()
+            try {
+                f.deep()
+                await{f.view.detailCacheBytes>0}
+                val session=f.fake.sessions.single()
+                session.retirementGate=gate
+                f.view.updatePresentation {
+                    f.view.restoreViewerState(floatArrayOf(1.5f,.5f,.5f))
+                    f.bind()
+                    assertEquals(0,f.reads)
+                }
+                await{session.closed}
+                advance(500)
+                assertEquals(0,f.reads);assertTrue(f.frames.isEmpty())
+                gate.complete(Unit)
+                await{f.frames==listOf(2048)}
+                assertEquals(1,f.reads)
+            }finally{gate.complete(Unit)}
+        }
+    }
+    @Test fun hiddenUnknownGpuCompletionRevokesBothGrantsWithoutLosing2048() {
+        Fixture().use { f->
+            f.fake.openFailure=DetailUnavailable("GPU_COMPLETION_UNCERTAIN")
+            f.bind()
+            f.view.pinch(2.4,90.0,105.0)
+            advance(400)
+            val mid=checkNotNull(f.view.zoomFrame)
+            assertEquals(2048,mid.height)
+            f.fake.openFailure=null
+            f.view.pinch(1.8,100.0,130.0)
+            repeat(3){f.bind();advance(1000)}
+            assertSame(mid,f.view.zoomFrame);assertNull(f.zoom.originalBase)
+            assertFalse(f.zoom.allowNativeDetail)
+            assertEquals(DetailFailure.GpuCompletionUncertain,f.view.detailStatus.failure)
+            assertEquals(1,f.fake.openCalls);assertEquals(listOf(2048),f.frames)
+        }
+    }
+    @Test fun visibleGestureClockIncludesThePendingNativeHandoff() {
+        Fixture().use { f->
+            f.gate=CompletableDeferred()
+            f.bind()
+            f.view.pinch(1.4,110.0,140.0)
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(3.0,100.0,130.0)
+            assertNull(f.view.visibleGestureAtMs())
+            val up=android.os.SystemClock.elapsedRealtime()
+            f.touch(MotionEvent.ACTION_UP)
+            advance(300)
+            assertEquals(up,f.view.visibleGestureAtMs())
+            assertEquals(0,f.fake.openCalls)
+            f.gate!!.complete(Unit)
+            await{f.view.detailCacheBytes>0}
+            assertEquals(up,f.view.visibleGestureAtMs())
+            f.touch(MotionEvent.ACTION_DOWN)
+            assertNull(f.view.visibleGestureAtMs())
+        }
+    }
+    @Test fun cancelledWarmOpenCanStillQuarantineAGpuBefore3072TakesTheLane() {
+        for(outcome in listOf("GPU_COMPLETION_UNCERTAIN","BUDGET_EXCEEDED","cancel","late"))Fixture().use { f->
+            val gate=CompletableDeferred<Unit>()
+            var entered=0
+            try {
+                f.view.configureDetail(object:EditorDetailProvider by f.fake {
+                    override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession {
+                        entered++
+                        withContext(NonCancellable){gate.await()}
+                        return when(outcome){
+                            "late"->f.fake.openOriginal(source,parameters,initialRegion)
+                            "cancel"->throw CancellationException("preempted")
+                            else->throw DetailUnavailable(outcome)
+                        }
+                    }
+                })
+                f.bind()
+                f.view.pinch(2.4,110.0,145.0)
+                advance(1500)
+                assertEquals(1,entered)
+                assertEquals(listOf(2048),f.frames)
+                gate.complete(Unit)
+                if(outcome=="GPU_COMPLETION_UNCERTAIN"){
+                    repeat(4){advance(400);f.bind()}
+                    assertEquals(listOf(2048),f.frames);assertFalse(f.zoom.allowNativeDetail)
+                    assertEquals(DetailFailure.GpuCompletionUncertain,f.view.detailStatus.failure)
+                }else{
+                    await{f.frames==listOf(2048,3072)}
+                    assertTrue(f.zoom.allowNativeDetail)
+                    assertTrue(f.fake.sessions.all{it.closed && it.calls.isEmpty()})
+                }
+                assertEquals(1,entered)
+            }finally{gate.complete(Unit)}
+        }
+    }
+    @Test fun gestureClockNeverSurvivesCancellationOrAChangedPresentation() {
+        for(exit in listOf("cancel","footprint","focus","picker","edit","export","photo","parameter","background","pan"))Fixture().use { f->
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(if(exit=="footprint")3.0 else 4.0,100.0,145.0)
+            if(exit=="focus")f.view.onWindowFocusChanged(false)
+            f.touch(if(exit=="cancel")MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP)
+            if(exit !in setOf("cancel","footprint","focus"))assertNotNull(exit,f.view.visibleGestureAtMs())
+            when(exit){
+                "picker"->{f.zoom.setPickerCovered(true);f.zoom.setPickerCovered(false)}
+                "edit"->{f.zoom.setParameterEditing(true);f.zoom.setParameterEditing(false)}
+                "export"->f.bind(exporting=true)
+                "photo"->f.bind(photo=PhotoSource(File("new"),"other","image/dng",6144,8192,0,linearFile=File("new.raw")))
+                "parameter"->f.bind(parameters=f.params.copy(brightness=.5f))
+                "background"->{f.view.setForeground(false);f.view.setForeground(true)}
+                "pan"->f.view.pan(3.0,2.0)
+            }
+            assertNull(exit,f.view.visibleGestureAtMs())
         }
     }
     @Test fun transientContentionUsesReleaseNotificationsAndCapsRetries() {

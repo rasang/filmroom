@@ -56,7 +56,7 @@ class PreviewAdmissionGuardTest {
     }
 
     @Test fun everyTierLeavesAnActualQuickChargeEvenWhileDraining()=runBlocking {
-        for(budget in listOf(478L,512L,768L,1024L)) {
+        for(budget in listOf(478L,512L,1024L)+(640L..768L step 16L)) {
             val limiter=NativeWorkLimiter()
             val capacity=budget+16+(spare+mib-1)/mib
             val fit=memory(capacity)
@@ -72,6 +72,36 @@ class PreviewAdmissionGuardTest {
             })
             assertEquals(0L,limiter.reservedBytes())
         }
+    }
+
+    @Test fun stagedZoomUsesCurrentSnapshotAndNeverSpendsPendingEvictionsOrQuickHeadroom()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val high=memory(1504) // 3072 MiB headroom permits 768 MiB before other charges.
+        assertEquals(768,limiter.stagedZoomBudgetMiB(high,1024))
+        assertEquals(736,limiter.stagedZoomBudgetMiB(memory(1464),768))
+        assertEquals(704,limiter.stagedZoomBudgetMiB(high,704))
+        assertNull(limiter.stagedZoomBudgetMiB(high.copy(lowMemory=true),768))
+        val hold=1504*mib-752*mib-spare-NativeWorkReservations.SAFETY_BYTES
+        limiter.retain(hold,high){error("sizing must not evict")}.use {
+            assertEquals(768,limiter.stagedZoomBudgetMiB(high,768))
+            assertNull(limiter.tryRunIdle(768*mib,high,{},spare,true){error("cache must actually retire first")})
+            assertEquals(752,limiter.stagedZoomBudgetMiB(high,752))
+            limiter.retain(1,high).use {
+                assertEquals(736,limiter.stagedZoomBudgetMiB(high,752))
+                assertEquals(768,limiter.stagedZoomBudgetMiB(high,768))
+                assertNull(limiter.tryRunIdle(752*mib,high,{},spare,true){error("stale hint")})
+                assertEquals(true,limiter.tryRunIdle(736*mib,high,{},spare,true){true})
+            }
+            limiter.retain(113*mib,high).use { assertNull(limiter.stagedZoomBudgetMiB(high,752)) }
+        }
+        assertEquals(true,limiter.tryRunIdle(768*mib,high,{},spare,true){true})
+        val ample=memory(2016)
+        limiter.retain(800*mib,ample).use {
+            assertEquals(1024,limiter.stagedZoomBudgetMiB(ample,1024))
+            assertNull(limiter.tryRunIdle(1024*mib,ample,{},spare,true){error("legacy must not bypass ledger")})
+        }
+        assertEquals(true,limiter.tryRunIdle(1024*mib,ample,{},spare,true){true})
+        assertEquals(0L,limiter.reservedBytes())
     }
 
     @Test fun pressureEvictsRebuildableInputBeforeHotCacheButNeverFreesAChargeEarly()=runBlocking {

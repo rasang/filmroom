@@ -594,13 +594,15 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeGetProgre
 }
 
 fn native_capabilities_json()->String {
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomStagedBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
 }
 #[cfg(test)]
 #[test]
 fn corrected_density_capability_matches_active_reservation() {
     let value:serde_json::Value=serde_json::from_str(&native_capabilities_json()).unwrap();
     assert_eq!(value["previewStageCacheAbi"],3);
+    assert_eq!(value["zoomBudgetAbi"],if cfg!(feature="adreno-gpu"){1}else{0});
+    assert_eq!(value["zoomStagedBudgetAbi"],if cfg!(feature="adreno-gpu"){1}else{0});
     assert_eq!(value["preImagingAbi"],1);
     assert_eq!(value["previewStageCandidateBytesPerPixel"],mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL);
     assert_eq!(mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,48);
@@ -685,6 +687,16 @@ mod prepared_asset_preview_metrics_tests {
         assert_eq!(refined["estimatedPeakNativeBytes"],300_000_000);
         assert_eq!(refined["refinedPlan"]["abi"],1);
         assert_eq!(refined["refinedPlan"]["coreWidth"],512);
+        assert!(refined["refinedPlan"].get("prepassFrameReserveBytes").is_none());
+        let params=mobile::MobileParams::parse(r#"{"zoomRefinementEdge":3072,"zoomStagedBudgetAbi":1,"memoryBudgetMiB":736}"#).unwrap();
+        output.refined_plan=Some(mobile::refined::PlanMetrics{abi:4,prepass_frame_reserve_bytes:Some(36*2304*3072),
+            full_frame_reserve_bytes:60*2304*3072,..Default::default()});
+        let staged:serde_json::Value=serde_json::from_str(&preview_ok_json(&output,&params,2304,3072,"srgb-rgba8",None)).unwrap();
+        assert_eq!(staged["refinedPlan"]["abi"],4);
+        assert_eq!(staged["refinedPlan"]["prepassFrameReserveBytes"],36*2304*3072);
+        assert_eq!(staged["refinedPlan"]["fullFrameReserveBytes"],60*2304*3072);
+        assert_eq!(staged["memoryBudgetMiB"],736);
+        assert_eq!(staged["maxPixels"],3072*3072);
     }
 }
 

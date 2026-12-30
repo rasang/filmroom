@@ -689,6 +689,11 @@ impl DiffusionScatteredFields {
     }
 }
 
+/// Called only for an admitted, prepared full-width preview reduction.
+/// Ownership of the preceding strip's storage returns after its GPU fence.
+pub type FrontStripReader<'a> = dyn FnMut([u32; 4], Vec<f32>)
+    -> Option<spektrafilm_gpu::ExportInput> + 'a;
+
 /// Front is pointwise. When each complete d×d box is reduced by the
 /// GPU, regroup whole boxes within the preflighted pixel ceiling. Keep the
 /// original order of summation inside every box, including clipped edges.
@@ -2494,7 +2499,7 @@ impl Pipeline {
         checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, Some(0), |_| {})
+            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, Some(0), |_| {}, None)
     }
 
     /// Only the pointwise camera pass may use the space already charged
@@ -2505,7 +2510,7 @@ impl Pipeline {
         checkpoint: impl FnMut()->bool, backend:&dyn ComputeBackend,
     )->Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width,height,w,h,w,h,
-            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), |_| {})
+            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), |_| {}, None)
     }
 
     /// Pass ownership of the validated, *unblurred* Front reduction to the
@@ -2517,14 +2522,27 @@ impl Pipeline {
         checkpoint: impl FnMut()->bool, backend:&dyn ComputeBackend,
         capture: impl FnMut(ImageBuf),
     )->Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_preview_streamed([width,height],[w,h],expanded_pixels,
+            read_rect,checkpoint,backend,capture,None)
+    }
+
+    /// Preview only. The optional supplier must return the exact requested
+    /// rectangle. Short strips, errors and cancellation never retry a pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diffusion_scattered_fields_gpu_preview_streamed(
+        &self, [width,height]:[u32;2], [w,h]:[u32;2], expanded_pixels:u64,
+        read_rect: impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,
+        checkpoint: impl FnMut()->bool, backend:&dyn ComputeBackend,
+        capture: impl FnMut(ImageBuf), strips: Option<&mut FrontStripReader<'_>>,
+    )->Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width,height,w,h,w,h,
-            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), capture)
+            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), capture,strips)
     }
 
     fn camera_box_tap(
         &self, data: &[f32], extent: [u32; 2], tile: TileContext, backend: &dyn ComputeBackend,
         factor: u32, preview: bool, prepared: &mut Option<Box<dyn spektrafilm_gpu::FrontBoxPass + '_>>,
-        checkpoint: &mut dyn FnMut() -> bool,
+        checked: Option<&spektrafilm_gpu::ExportInput>, checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
         use spektrafilm_gpu::{ChainImage, ChainStop, ChainStart};
         backend.reset_thread_resident_progress();
@@ -2535,7 +2553,10 @@ impl Pipeline {
         let out = if let Some(front) = prepared {
             // The input is validated exactly once by the prepared backend.
             self.validate_gpu_tile_shape(data.len(),w,h,tile,None,ChainStop::Front,ChainStart::Rgb,None)?;
-            front.run(data, extent, checkpoint)?
+            match checked {
+                Some(input) => front.run_checked(input, extent, checkpoint)?,
+                None => front.run(data, extent, checkpoint)?,
+            }
         } else {
             self.validate_gpu_tile(data,w,h,tile,None,ChainStop::Front)?;
             let pitch=self.full_image_pitch(tile.full_width,tile.full_height);
@@ -2571,7 +2592,7 @@ impl Pipeline {
         progress: impl FnMut(u64, u64),
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {})
+            front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {}, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2581,7 +2602,7 @@ impl Pipeline {
         mut read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
         mut checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
         mut progress: impl FnMut(u64, u64), preview_limit: Option<u64>,
-        mut capture: impl FnMut(ImageBuf),
+        mut capture: impl FnMut(ImageBuf), mut strips: Option<&mut FrontStripReader<'_>>,
     ) -> Option<DiffusionScatteredFields> {
         backend.reset_thread_resident_progress();
         if width == 0 || height == 0 || core_width == 0 || core_height == 0
@@ -2653,6 +2674,7 @@ impl Pipeline {
                 let front = self.resident_front(None, &color, None, spektrafilm_gpu::ChainStart::Rgb)?;
                 backend.prepare_front_boxes(&front, factor)
             } else { None };
+            let mut recycled = Vec::new();
             let margin = if stop == spektrafilm_gpu::ChainStop::Front { 0 } else { halo };
             let (tap_width, tap_height) = if stop == spektrafilm_gpu::ChainStop::Front {
                 (front_width, front_height)
@@ -2668,10 +2690,21 @@ impl Pipeline {
                     let ty = y.saturating_sub(margin);
                     let tw = x1.saturating_add(margin).min(width) - tx;
                     let th = y1.saturating_add(margin).min(height) - ty;
-                    let data = read_rect(tx, ty, tw, th)?;
                     let tile=TileContext {full_width:width,full_height:height,x:tx,y:ty};
                     if let Some(d) = reduced {
-                        let tap=self.camera_box_tap(&data,[tw,th],tile,backend,d,preview,&mut prepared,&mut checkpoint)?;
+                        let packed;
+                        let checked;
+                        let (data, upload) = if prepared.is_some() && tw == width && tx == 0
+                            && let Some(read) = strips.as_mut() {
+                            checked = Some(read([tx,ty,tw,th], std::mem::take(&mut recycled))?);
+                            (checked.as_deref()?, checked.as_ref())
+                        } else {
+                            checked = None;
+                            packed = read_rect(tx, ty, tw, th)?;
+                            (packed.as_slice(), None)
+                        };
+                        let tap=self.camera_box_tap(data,[tw,th],tile,backend,d,preview,&mut prepared,upload,&mut checkpoint)?;
+                        if let Some(input) = checked { recycled = input.into_pixels(); }
                         let target = small.as_mut()?;
                         if x1.div_ceil(d)>target.width || y1.div_ceil(d)>target.height { return None; }
                         let stride = target.width as usize * 3;
@@ -2684,6 +2717,7 @@ impl Pipeline {
                             }
                         }
                     } else {
+                        let data = read_rect(tx, ty, tw, th)?;
                         let tap=self.tap_gpu_resident_tile_f32_controlled(&data,tw,th,tile,backend,
                             Some(fields),stop,&mut checkpoint)?;
                         acc.as_mut()?.add_tile(&tap,tx as usize,ty as usize,[x as usize,y as usize,x1 as usize,y1 as usize])?;
@@ -2695,6 +2729,7 @@ impl Pipeline {
             }
             // Release all full-resolution scratch before the first Gaussian.
             drop(prepared);
+            drop(recycled);
             let small = match small { Some(s) => s, None => acc.as_ref()?.finish() };
             drop(acc);
             let progress = || { completed += 1; progress(completed, total); };
@@ -4472,6 +4507,45 @@ mod resident_contract_tests {
         assert!(pipe.diffusion_scattered_fields_gpu_preview_bounded_capture(
             [width,height],tile,pixels,|_,_,_,_|panic!("unresolved meter read a tile"),
             ||true,&backend,|_|panic!("unresolved meter reached a capture")).is_none());
+    }
+
+    #[test]
+    fn preview_front_streams_only_complete_rows_and_never_retries_a_failed_strip() {
+        let mut pipe = pipe();
+        pipe.params.camera.diffusion_filter.active = true;
+        pipe.params.camera.auto_exposure = false;
+        pipe.params.gpu_render_mode = crate::params::GpuRenderMode::Optimized;
+        let (w,h) = (117,83);
+        pipe.params.camera.pixel_size_um_override=Some(pipe.full_image_pitch(w,h));
+        let d = pipe.gpu_diffusion_plans(w,h).0.unwrap().d;
+        let w = w/d*d;
+        let shape = [w,2*d];
+        let limit = u64::from(w)*u64::from(2*d);
+        let backend = Probe { boxes:true, ..Default::default() };
+        let read = |x,y,width,height| Some((y..y+height).flat_map(|r|
+            (x..x+width).flat_map(move |c| [c as f32,r as f32,0.25])).collect::<Vec<_>>());
+        let expected = pipe.diffusion_scattered_fields_gpu_preview_bounded(
+            [w,h],shape,limit,read,||true,&backend).unwrap().camera.unwrap();
+        let mut rows = 0;
+        let mut streamed = |[x,y,width,height]:[u32;4], mut data:Vec<f32>| {
+            assert_eq!([x,y,width],[0,rows,w]);
+            if rows > 0 { assert!(data.capacity() >= (w*height*3) as usize); }
+            rows += height;
+            data.clear();
+            data.extend(read(x,y,width,height)?);
+            Some(spektrafilm_gpu::ExportInput::from(data))
+        };
+        let full=pipe.diffusion_scattered_fields_gpu_preview_streamed([w,h],shape,limit,
+            |_,_,_,_|panic!("serial read in prepared strip"),||true,&backend,|_|{},Some(&mut streamed))
+            .unwrap().camera.unwrap();
+        assert_eq!(rows,h);
+        assert_eq!(expected.field,full.field);
+        let failure = pipe.diffusion_scattered_fields_gpu_preview_streamed([w,h],shape,limit,
+            |_,_,_,_|panic!("retried failed strip"),||true,&backend,|_|panic!("published partial reduction"),
+            Some(&mut |_,_|None));
+        assert!(failure.is_none());
+        pipe.diffusion_scattered_fields_gpu_preview_streamed([w,h],[2*d,2*d],u64::from(4*d*d),
+            read,||true,&backend,|_|{},Some(&mut |_,_|panic!("sparse rectangle reached strip reader"))).unwrap();
     }
 
     #[test]

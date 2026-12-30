@@ -27,6 +27,25 @@ class PreviewFailureDiagnosticsHostTest {
         return try {DiagnosticStore(root,clock).use {store->field.set(null,store);work(store)}}
         finally {field.set(null,previous);root.deleteRecursively()}
     }
+    @Test fun zoomFailuresKeepActualGridAndLatestBudgetBeforeJniOnlyOnError()=store { store->runBlocking {
+        try {
+            OperationTrace.run(Operation.PREVIEW_RENDER) { trace->
+                trace.zoomAdmission(2304,3072,768)
+                trace.previewStage(PreviewFailureStage.ZOOM_PLAN_PROBE)
+                trace.zoomAdmission(2304,3072,736)
+                throw NativeWorkUnavailable()
+            }
+        } catch(_:NativeWorkUnavailable) {}
+        val events=store.snapshot(5).events
+        val error=events.single{it.stage==Stage.ERROR}
+        assertEquals(PreviewFailureStage.ZOOM_PLAN_PROBE,error.info.previewFailureStage)
+        assertEquals(2304,error.info.width)
+        assertEquals(3072,error.info.height)
+        assertEquals(736,error.info.memoryBudgetMiB)
+        assertEquals(ErrorCode.MEMORY_LIMIT,error.error)
+        assertEquals(error,DiagnosticEvent.parse(error.line()))
+        assertTrue(events.none{it.stage==Stage.NATIVE_ENTER || (it.stage!=Stage.ERROR && it.info.memoryBudgetMiB!=null)})
+    } }
     @Test fun everyPreviewFailureStagePersistsAndRetainsOriginalThrowable()=store { store->runBlocking {
         for(stage in PreviewFailureStage.entries) {
             val failure=IllegalArgumentException(secret)

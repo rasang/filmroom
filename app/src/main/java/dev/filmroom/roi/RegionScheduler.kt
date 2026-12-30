@@ -364,7 +364,7 @@ class RegionScheduler(
         val patches=plan
         if(patches!=null && measuredRevision!=viewportRevision) {
             measuredRevision=viewportRevision
-            viewportTiming=provider.startTiming()?.viewport(patches.size,pinned.size)
+            viewportTiming=provider.startTiming()?.viewport(patches.size,pinned.size,provider.firstPresentationTiming(),provider.visibleGestureAtMs())
             viewportTiming?.increment(DetailNativeMetric.PREFETCH_USED,visiblePredictions)
         }
         if(flight!=null)return

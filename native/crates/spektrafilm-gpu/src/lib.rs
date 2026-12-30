@@ -178,6 +178,14 @@ pub trait FrontBoxPass {
     /// only complete area-reduced cells, including the clipped far edge.
     fn run(&mut self, data: &[f32], extent: [u32; 2],
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf>;
+
+    /// A sealed original-image strip. Other backends can use the
+    /// immutable CPU pixels without taking the optional one-shot upload.
+    fn run_checked(&mut self, input: &ExportInput, extent: [u32; 2],
+        checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
+        if !input.all_finite() { return None; }
+        self.run(input, extent, checkpoint)
+    }
 }
 
 /// Compute backend abstraction. Each method corresponds to a GPU-friendly

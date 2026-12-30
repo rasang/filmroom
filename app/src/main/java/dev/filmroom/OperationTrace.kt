@@ -12,6 +12,11 @@ import kotlinx.coroutines.*
 class OperationTrace private constructor(val id:OperationId) {
     @Volatile private var commitReached=false
     @Volatile private var previewStage:PreviewFailureStage?=null
+    private data class ZoomPlan(val width:Int,val height:Int,val budgetMiB:Int?)
+    @Volatile private var zoomPlan:ZoomPlan?=null
+    /** Keep only the most recent grid and actual envelope until the operation
+     * exits. A failed preflight never reaches NATIVE_ENTER. */
+    internal fun zoomAdmission(width:Int,height:Int,budgetMiB:Int?){zoomPlan=ZoomPlan(width,height,budgetMiB)}
     /** In-memory breadcrumb; persisted with the terminal failure, never per slider tick. */
     fun previewStage(stage:PreviewFailureStage){previewStage=stage}
     fun commitState(){commitReached=true}
@@ -36,7 +41,12 @@ class OperationTrace private constructor(val id:OperationId) {
                 withContext(NonCancellable+Dispatchers.IO){captured?.let{id->Diagnostics.event(id,Stage.CANCEL_REQUESTED,error=ErrorCode.CANCELLED);Diagnostics.end(id,if(active?.commitReached==true)Outcome.SUCCESS else Outcome.CANCELLED,SafeInfo(durationMs=(SystemClock.elapsedRealtime()-started).coerceAtLeast(0)))}}
                 throw c
             } catch(t:Throwable) {
-                withContext(NonCancellable+Dispatchers.IO){captured?.let{id->Diagnostics.event(id,Stage.ERROR,failureInfo(t,(SystemClock.elapsedRealtime()-started).coerceAtLeast(0),active?.previewStage),errorCode(t,operation));Diagnostics.end(id,Outcome.FAILED)}}
+                withContext(NonCancellable+Dispatchers.IO){captured?.let{id->
+                    val failure=failureInfo(t,(SystemClock.elapsedRealtime()-started).coerceAtLeast(0),active?.previewStage)
+                    val info=active?.zoomPlan?.let { failure.copy(width=it.width,height=it.height,memoryBudgetMiB=it.budgetMiB) } ?: failure
+                    Diagnostics.event(id,Stage.ERROR,info,errorCode(t,operation))
+                    Diagnostics.end(id,Outcome.FAILED)
+                }}
                 throw t
             }
         }
