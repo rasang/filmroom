@@ -4,8 +4,12 @@ import dev.filmroom.engine.*
 import dev.filmroom.diagnostics.*
 import kotlin.coroutines.EmptyCoroutineContext
 import dev.filmroom.io.PhotoSource
+import dev.filmroom.io.PhotoLimits
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
+
+internal const val ORIGINAL_REGION_REVISION="owned-roi-api-v3-original-preview"
+private const val ORIGINAL_MIN_ZOOM=3.0
 
 /** Immutable source/parameter generation is independent of viewport revisions. */
 interface EditorDetailSession : AutoCloseable {
@@ -20,6 +24,8 @@ interface EditorDetailSession : AutoCloseable {
 fun interface EditorDetailProvider {
     suspend fun open(source: PhotoSource, parameters: EditorState): EditorDetailSession
     suspend fun openLegacy(source:PhotoSource,parameters:EditorState):EditorDetailSession = open(source,parameters)
+    suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession =
+        throw DetailUnavailable("UNSUPPORTED")
     /** Geometry-only warmup hint; never part of the immutable science key. */
     suspend fun openWithInitialRegion(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect?):EditorDetailSession = open(source,parameters)
 }
@@ -33,20 +39,23 @@ class RealEditorDetailProvider(private val provider: OwnedDetailProvider) : Edit
         val preferRegion=withContext(Dispatchers.IO){provider.supportsRegions()}
         return openWithPolicy(source,parameters,preferRegion,initialRegion)
     }
-    private suspend fun openWithPolicy(source:PhotoSource,parameters:EditorState,preferRegion:Boolean,initialRegion:PixelRect?=null):EditorDetailSession {
-        val session = provider.open(source, parameters, 1536,preferRegion=preferRegion,initialRegion=initialRegion?.let{DetailRect(it.left,it.top,it.width,it.height)})
+    override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession =
+        openWithPolicy(source,parameters,true,initialRegion,originalGrid=true)
+    private suspend fun openWithPolicy(source:PhotoSource,parameters:EditorState,preferRegion:Boolean,
+        initialRegion:PixelRect?=null,originalGrid:Boolean=false):EditorDetailSession {
+        val session = provider.open(source, parameters, 1536,preferRegion=preferRegion,initialRegion=initialRegion?.let{DetailRect(it.left,it.top,it.width,it.height)},originalGrid=originalGrid)
         try { return object : EditorDetailSession {
             override val regionOutput=session.regionOutput
             override val diagnosticContext=session.diagnosticContext
-            override val key = session.key.toRenderKey(regionOutput)
+            override val key = session.key.toRenderKey(regionOutput,originalGrid)
             override suspend fun tile(x: Int, y: Int): TileResult {
                 val tile = session.tile(x,y)
-                try { return TileResult(tile.key.toRenderKey(regionOutput), tile.core.toPixels(), tile.sample.toPixels(), tile.bitmap, TileQuality.Exact,tile.diagnosticTiming) }
+                try { return TileResult(tile.key.toRenderKey(regionOutput,originalGrid), tile.core.toPixels(), tile.sample.toPixels(), tile.bitmap, TileQuality.Exact,tile.diagnosticTiming) }
                 catch(t:Throwable) { if(!tile.bitmap.isRecycled)tile.bitmap.recycle();throw t }
             }
             override suspend fun region(rect:PixelRect,cancelled:()->Boolean):TileResult {
                 val tile=session.region(DetailRect(rect.left,rect.top,rect.width,rect.height),cancelled)
-                try{return TileResult(tile.key.toRenderKey(regionOutput),tile.core.toPixels(),tile.sample.toPixels(),tile.bitmap,TileQuality.Exact,tile.diagnosticTiming)}
+                try{return TileResult(tile.key.toRenderKey(regionOutput,originalGrid),tile.core.toPixels(),tile.sample.toPixels(),tile.bitmap,TileQuality.Exact,tile.diagnosticTiming)}
                 catch(t:Throwable){if(!tile.bitmap.isRecycled)tile.bitmap.recycle();throw t}
             }
             override fun onRetired(listener: () -> Unit) = session.setRetirementListener(listener)
@@ -58,7 +67,7 @@ class RealEditorDetailProvider(private val provider: OwnedDetailProvider) : Edit
         }
     }
 }
-private fun DetailKey.toRenderKey(region:Boolean) = RenderKey(source,parameters,if(region)"owned-roi-api-v2-visible-region-cap1536" else "owned-roi-api-v1-grid256-cap1536",data,mapping,width,height)
+private fun DetailKey.toRenderKey(region:Boolean,original:Boolean) = RenderKey(source,parameters,if(original)ORIGINAL_REGION_REVISION else if(region)"owned-roi-api-v2-visible-region-cap1536" else "owned-roi-api-v1-grid256-cap1536",data,mapping,width,height)
 private fun DetailRect.toPixels() = PixelRect(x,y,x+width,y+height)
 
 /** Main-confined editor owner. Native context creation and retirement never run on main.
@@ -98,13 +107,20 @@ class EditorDetailController(
     private var retryJob:Job?=null
     private var retryAttempts=0
     private var forceLegacy=false
+    private var originalGrid=false
+    val displayingOriginalGrid get()=originalGrid && session!=null && allowed && foreground && !comparing
     private val retirementJobs=mutableListOf<Job>()
     val status:DetailStatus get() {
         if(!foreground || disposed)return DetailStatus(DetailPhase.Paused)
         if(comparing)return DetailStatus(DetailPhase.Comparing)
         if(!allowed || source==null)return DetailStatus(DetailPhase.WaitingForPreview)
         if(effectiveZoom()<1.15)return DetailStatus(DetailPhase.ZoomRequired)
-        if(failedGeneration==generation)return DetailStatus(DetailPhase.Fallback,failure=fallbackReason ?: DetailFailure.RenderFailed)
+        // A skipped speculative overlay leaves the already complete zoom frame visible.
+        if(failedGeneration==generation) {
+            if(originalGrid && fallbackReason!=DetailFailure.GpuCompletionUncertain)return DetailStatus(DetailPhase.Ready)
+            return DetailStatus(DetailPhase.Fallback,failure=fallbackReason ?: DetailFailure.RenderFailed)
+        }
+        if(originalGrid && session==null && opening==null)return DetailStatus(DetailPhase.ZoomRequired)
         val active=session
         if(active!=null){
             val ready=scheduler?.drawableTiles()?.size ?: 0
@@ -116,18 +132,18 @@ class EditorDetailController(
     val key get() = if(comparing)null else session?.key
     val cacheBytes get() = scheduler?.cacheBytes ?: 0L
     val viewportRevision get() = scheduler?.viewportRevision ?: 0L
-    fun bind(photo: PhotoSource?, params: EditorState, eligible: Boolean, compareOriginal:Boolean=false) {
+    fun bind(photo: PhotoSource?, params: EditorState, eligible: Boolean, compareOriginal:Boolean=false, originalGrid:Boolean=false) {
         if (disposed) return
         // Compare exactly the parameter representation sent to native. Imprint,
         // framing, crop and output preferences do not invalidate scientific work.
         val nextScience=if(parameters==params)science ?: params.json("preview",includePresentation=false) else params.json("preview",includePresentation=false)
-        val scienceChanged=source !== photo || science != nextScience
+        val scienceChanged=source !== photo || science != nextScience || this.originalGrid!=originalGrid
         if (scienceChanged || allowed != eligible) {
             if(scienceChanged){retryAttempts=0;forceLegacy=false}
             retire(reason=when {source !== photo->DetailRetirementReason.SOURCE_CHANGED;scienceChanged->DetailRetirementReason.SCIENCE_CHANGED;else->DetailRetirementReason.ELIGIBILITY_CHANGED})
         }
         source=photo;parameters=params;science=nextScience;allowed=eligible
-        comparing=compareOriginal
+        comparing=compareOriginal;this.originalGrid=originalGrid
         demand(latestMoving);changed()
     }
     fun foreground(value: Boolean) {
@@ -141,6 +157,10 @@ class EditorDetailController(
         if (disposed) return
         if (!allowed || !foreground || source == null) {
             if (session != null || opening != null) retire(reason=DetailRetirementReason.ELIGIBILITY_CHANGED)
+            return
+        }
+        if(originalGrid && (comparing || effectiveZoom()<ORIGINAL_MIN_ZOOM || initialRegion(checkNotNull(source))==null)) {
+            if(session!=null || opening!=null)retire(reason=DetailRetirementReason.ZOOM_OUT)
             return
         }
         if(effectiveZoom() < 1.15) {
@@ -181,17 +201,24 @@ class EditorDetailController(
             try {
                 delay(settleMillis)
                 timing.mark(DetailTimingPoint.SETTLE_END)
-                if(forceLegacy)while(!retirementReady()){retirementJobs.toList().forEach{it.join()}}
+                if(forceLegacy || originalGrid)while(!retirementReady()){retirementJobs.toList().forEach{it.join()}}
                 ensureActive()
                 openingStarted=true;changed()
                 // Resolve the current viewport after settling, on Main. This key
                 // carries geometry only and is never published or used in a cache.
                 val firstRegion=initialRegion(photo)
-                opened=if(forceLegacy)provider.openLegacy(photo,params) else provider.openWithInitialRegion(photo,params,firstRegion)
+                opened=when {
+                    originalGrid -> provider.openOriginal(photo,params,firstRegion ?: return@launch)
+                    forceLegacy -> provider.openLegacy(photo,params)
+                    else -> provider.openWithInitialRegion(photo,params,firstRegion)
+                }
                 ensureActive()
                 if (disposed || request != generation || !foreground || !allowed) return@launch
                 val adopted=opened
-                require(maxOf(adopted.key.virtualFullWidth,adopted.key.virtualFullHeight)<=1536)
+                if(originalGrid) {
+                    require(adopted.regionOutput && adopted.key.algorithmRevision==ORIGINAL_REGION_REVISION &&
+                        adopted.key.virtualFullWidth==photo.originalWidth && adopted.key.virtualFullHeight==photo.originalHeight)
+                } else require(maxOf(adopted.key.virtualFullWidth,adopted.key.virtualFullHeight)<=1536)
                 session=adopted; opened=null
                 timing.finish(DetailTimingTerminal.OPEN_READY)
                 firstPresentation=timing.presentation()
@@ -204,11 +231,11 @@ class EditorDetailController(
                         check(k == adopted.key)
                         return runBlocking(timing ?: EmptyCoroutineContext) { if(adopted.regionOutput)adopted.region(rect,cancelled) else adopted.tile(rect.left/256,rect.top/256) }
                     }
-                },regionOutput=adopted.regionOutput,onChanged={
+                },regionOutput=adopted.regionOutput,originalGrid=originalGrid,onChanged={
                     // A provider failure (including native pressure retirement) releases idle ownership.
                     if (scheduler?.lastError != null) {
                         val failure=scheduler?.lastFailure
-                        if(session?.regionOutput==true && failure is NativeWorkUnavailable)forceLegacy=true
+                        if(!originalGrid && session?.regionOutput==true && failure is NativeWorkUnavailable)forceLegacy=true
                         fallbackReason=detailFailure(failure);failedGeneration=generation;retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)
                     }
                     changed()
@@ -222,7 +249,17 @@ class EditorDetailController(
                     }
                 }
                 changed()
-            } catch(c: CancellationException) { timing.failed(c);throw c }
+            } catch(c: CancellationException) {
+                timing.failed(c)
+                // An idle child (e.g. the JPEG stripe reader) can be preempted
+                // while its owner remains active. Clear Preparing and permit a
+                // bounded retry only for that still-current viewport.
+                if(originalGrid && isActive && request==generation && opening===currentCoroutineContext()[Job]) {
+                    fallbackReason=DetailFailure.MemoryPressure
+                    retire(resetFailure=false,reason=DetailRetirementReason.RESOURCE_PRESSURE)
+                }
+                throw c
+            }
             catch(e: Exception) { timing.failed(e);if(request==generation) {fallbackReason=detailFailure(e);retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)} }
             catch(e: LinkageError) { timing.failed(e);if(request==generation) {fallbackReason=detailFailure(e);retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)} }
             catch(e: OutOfMemoryError) { timing.failed(e);if(request==generation) {fallbackReason=detailFailure(e);retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)} }
@@ -230,9 +267,18 @@ class EditorDetailController(
         }.also(timing::monitor)
     }
     private fun initialRegion(photo:PhotoSource):PixelRect? {
-        val size=photo.outputSize(1536)
+        val size=if(originalGrid) {
+            if(!PhotoLimits.validSource(photo.originalWidth,photo.originalHeight) ||
+                maxOf(photo.originalWidth,photo.originalHeight)<=1536)return null
+            PhotoLimits.Dimensions(photo.originalWidth,photo.originalHeight)
+        } else photo.outputSize(1536)
         val geometry=RenderKey("open-hint","open-hint","open-hint","open-hint","open-hint",size.width,size.height)
-        return visibleRegion(geometry)?.takeIf{it.left>=0 && it.top>=0 && it.right<=size.width && it.bottom<=size.height && it.width>0 && it.height>0}
+        val visible=visibleRegion(geometry)?.takeIf{it.left>=0 && it.top>=0 && it.right<=size.width && it.bottom<=size.height && it.width>0 && it.height>0} ?: return null
+        if(originalGrid) {
+            val sample=visible.sampleRect(geometry)
+            if(!originalSampleFits(sample.width,sample.height))return null
+        }
+        return visible
     }
     fun onTileDrawn(output:DetailTiming?=null){firstPresentation?.let{it.drawnOutput(output);it.drawn()};firstPresentation=null}
     fun forEachDrawable(draw: (TileResult)->Unit) { if(!comparing)scheduler?.forEachDrawable(draw) }

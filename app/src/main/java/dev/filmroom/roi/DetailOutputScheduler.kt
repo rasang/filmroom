@@ -1,8 +1,8 @@
 package dev.filmroom.roi
 
 /** A session chooses its budgeted output strategy once. Panning never upgrades or flips it. */
-internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,onChanged:()->Unit):AutoCloseable {
-    private val region=if(regionOutput)RegionScheduler(provider,onChanged=onChanged) else null
+internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,originalGrid:Boolean=false,onChanged:()->Unit):AutoCloseable {
+    private val region=if(regionOutput)RegionScheduler(provider,byteBudget=if(originalGrid)dev.filmroom.engine.ORIGINAL_DETAIL_PIXELS*4 else 12L*1024*1024,onChanged=onChanged) else null
     private val cells=if(regionOutput)null else TileScheduler(provider,onChanged=onChanged)
     private var demand:PixelRect?=null
     val key get()=region?.key ?: cells?.key

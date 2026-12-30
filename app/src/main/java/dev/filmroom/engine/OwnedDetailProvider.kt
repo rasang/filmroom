@@ -22,6 +22,29 @@ data class DetailKey(val source:String,val mapping:String,val data:String,val pa
 data class DetailTile(val key:DetailKey,val core:DetailRect,val sample:DetailRect,val bitmap:Bitmap,val cpuFallback:Boolean,
     val actualBackend:String="cpu",val backendReason:String="",val quality:String="ExactSameWorkingGrid",val diagnosticTiming:DetailTiming?=null)
 
+internal const val ORIGINAL_DETAIL_PIXELS=9L*1024*512
+internal fun originalSampleFits(width:Int,height:Int)=
+    width in 1..4096 && height in 1..4096 && width.toLong()*height<=ORIGINAL_DETAIL_PIXELS
+private fun DetailRect.withGutter(fullWidth:Int,fullHeight:Int):DetailRect {
+    val sx=(x-1).coerceAtLeast(0)
+    val sy=(y-1).coerceAtLeast(0)
+    return DetailRect(sx,sy,minOf(fullWidth,x+width+1)-sx,minOf(fullHeight,y+height+1)-sy)
+}
+
+/** A passive reservation persists across pans. Building and rendering borrow
+ * only an idle worker. Foreground work preempts via nativeDestroy, but the
+ * source, buffers and charge live until the synchronous worker has drained. */
+private fun retainOriginalDetail(bytes:Long,memory:()->NativeMemorySnapshot,onPressure:()->Unit):RetainedNativeWork {
+    val held=NativeWorkReservations.retainWithHeadroom(bytes,memory(),NativeWorkReservations.quickAdmissionBytes(),onPressure)
+    return object:RetainedNativeWork {
+        override fun close()=held.close()
+        override suspend fun <T> run(memory:()->NativeMemorySnapshot,work:suspend ()->T):T =
+            (NativeWorkReservations.tryRunIdle(1L,memory,onPressure,
+                minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes()){Result.success(work())}
+                ?: throw NativeWorkUnavailable()).getOrThrow()
+    }
+}
+
 /** Experimental adapter; constructing it does not enable UI. No export APIs/checkpoints are used. */
 class OwnedDetailProvider internal constructor(
     private val suppliedRoot:File,private val suppliedApi:DetailNativeApi?,private val memory:()->NativeMemorySnapshot
@@ -41,27 +64,57 @@ class OwnedDetailProvider internal constructor(
             try{api.nativeDestroy(temporary)}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")}
         }
     }
-    suspend fun open(photo:PhotoSource,parameters:EditorState,maxEdge:Int=1536,preferRegion:Boolean=false,initialRegion:DetailRect?=null):OwnedDetailSession {
+    suspend fun open(photo:PhotoSource,parameters:EditorState,maxEdge:Int=1536,preferRegion:Boolean=false,initialRegion:DetailRect?=null,originalGrid:Boolean=false):OwnedDetailSession {
         val timing=currentCoroutineContext()[DetailTiming] ?: DetailTiming(DetailAttemptKind.OPEN)
         var owned:OwnedDetailSession?=null
         try { return withContext(Dispatchers.IO+timing) {
         timing.mark(DetailTimingPoint.OPEN_STARTED)
+        val originalBudget=if(originalGrid) {
+            if(!preferRegion || !parameters.useGpu || initialRegion==null ||
+                !dev.filmroom.io.PhotoLimits.validSource(photo.originalWidth,photo.originalHeight) ||
+                initialRegion.width<=0 || initialRegion.height<=0 ||
+                initialRegion.x<0 || initialRegion.y<0 ||
+                initialRegion.x.toLong()+initialRegion.width>photo.originalWidth ||
+                initialRegion.y.toLong()+initialRegion.height>photo.originalHeight)throw DetailUnavailable("UNSUPPORTED")
+            val sample=initialRegion.withGutter(photo.originalWidth,photo.originalHeight)
+            if(!originalSampleFits(sample.width,sample.height))throw DetailUnavailable("BUDGET_EXCEEDED")
+            val snapshot=memory()
+            val budget=NativeMemoryPolicy.chooseZoomBudgetMiB(snapshot) ?: throw NativeWorkUnavailable()
+            if(snapshot.lowRamDevice || budget<512)throw NativeWorkUnavailable()
+            val caps=status(api.nativeCapabilities(),"capabilities")
+            if(caps.optInt("originalGridAbi")!=1 || !DetailNativeContract.rgba8Available(caps))
+                throw DetailUnavailable("UNSUPPORTED")
+            // Up to 512 MiB execution plus a 32 MiB tile cache and a bounded viewport.
+            minOf(budget,672)
+        } else null
         sources.cleanupOrphans()
         val dataRoot=File(root,"files/engine-data")
         if(!dataRoot.isDirectory)throw DetailUnavailable("DATA_NOT_READY") // ordinary engine owns installing immutable bundled data
         val job=currentCoroutineContext()
         timing.mark(DetailTimingPoint.DATA_HASH_START)
-        val digest=MessageDigest.getInstance("SHA-256")
-        dataRoot.walkTopDown().filter{it.isFile}.sortedBy{it.relativeTo(dataRoot).path}.forEach {
-            digest.update(it.relativeTo(dataRoot).path.toByteArray());digest.update(DetailSourceFactory.sha256(it,job).toByteArray())
+        val dataRevision=if(originalGrid) {
+            DetailSourceFactory.sha256(File(dataRoot,".prepared-v2"),job)
+        } else {
+            val digest=MessageDigest.getInstance("SHA-256")
+            dataRoot.walkTopDown().filter{it.isFile}.sortedBy{it.relativeTo(dataRoot).path}.forEach {
+                digest.update(it.relativeTo(dataRoot).path.toByteArray());digest.update(DetailSourceFactory.sha256(it,job).toByteArray())
+            }
+            digest.digest().joinToString(""){"%02x".format(it)}
         }
-        val dataRevision=digest.digest().joinToString(""){"%02x".format(it)}
         timing.mark(DetailTimingPoint.DATA_HASH_END)
         timing.mark(DetailTimingPoint.METERING_START)
-        val metering=if(parameters.autoExposure)PreviewMetering.resolve(photo,suppliedRoot,parameters.metering,memory)else null
+        // A stable underlay already owns the full-photo meter. Never queue
+        // foreground metering on behalf of speculative high-resolution work.
+        val metering=when {
+            !parameters.autoExposure -> null
+            originalGrid -> photo.previewMetering.peek(parameters.metering)?.takeIf {
+                it.sourceRevision==photo.previewSourceRevision() && it.dataRevision=="linear-srgb-matrix-v1:$dataRevision"
+            } ?: throw DetailUnavailable("METERING_UNAVAILABLE")
+            else -> PreviewMetering.resolve(photo,suppliedRoot,parameters.metering,memory)
+        }
         timing.mark(DetailTimingPoint.METERING_END)
         timing.mark(DetailTimingPoint.SOURCE_START)
-        val source=sources.prepare(photo,maxEdge,timing)
+        val source=if(originalGrid)sources.prepareOriginal(photo,timing) else sources.prepare(photo,maxEdge,timing)
         timing.sourceCache(source.cacheHit)
         timing.mark(DetailTimingPoint.SOURCE_END)
         var session:OwnedDetailSession?=null
@@ -78,6 +131,12 @@ class OwnedDetailProvider internal constructor(
                 .put("parameters",JSONObject(params)).put("memoryBudgetBytes",512L*1024*1024)
                 .put("diskBudgetBytes",(root.usableSpace-64L*1024*1024).coerceAtLeast(0))
                 .put("stageCacheBytes",16L*1024*1024).put("spectrumCacheBytes",32L*1024*1024)
+            if(originalBudget!=null) {
+                request.put("originalGrid",true)
+                    .put("memoryBudgetBytes",originalBudget*NativeMemoryPolicy.MIB)
+                    .put("stageCacheBytes",32L*NativeMemoryPolicy.MIB)
+                    .put("spectrumCacheBytes",0L)
+            }
             initialRegion?.let { hint ->
                 require(hint.x>=0 && hint.y>=0 && hint.width>0 && hint.height>0 && hint.x.toLong()+hint.width<=key.width && hint.y.toLong()+hint.height<=key.height)
                 request.put("initialRegion",JSONObject().put("x",hint.x).put("y",hint.y).put("w",hint.width).put("h",hint.height))
@@ -89,7 +148,11 @@ class OwnedDetailProvider internal constructor(
                 status(api.nativePlan(json),"plan").getJSONObject("plan").also {
                     if(it.getLong("diskReservedBytes")>root.usableSpace-64L*1024*1024)throw DetailUnavailable("STORAGE_BUDGET")
                 }
-            },retain={ bytes -> NativeWorkReservations.retainForDetail(bytes,memory){pressureRequested.set(true);pressureOwner.get()?.close()} })
+            },retain={ bytes ->
+                val onPressure:()->Unit={pressureRequested.set(true);pressureOwner.get()?.close()}
+                if(originalGrid)retainOriginalDetail(bytes,memory,onPressure)
+                else NativeWorkReservations.retainForDetail(bytes,memory,onPressure)
+            })
             timing.mark(DetailTimingPoint.PLAN_END)
             retained=admission.reservation
             timing.mark(DetailTimingPoint.CONTEXT_CREATE_START)
@@ -97,7 +160,11 @@ class OwnedDetailProvider internal constructor(
             timing.mark(DetailTimingPoint.CONTEXT_CREATE_END)
             val capabilities=status(api.nativeCapabilities(),"capabilities")
             val rgba8=DetailNativeContract.rgba8Available(capabilities)
-            session=OwnedDetailSession(api,sessionId,key,parameters.useGpu,retained,source,memory,regionOutput=admission.regionOutput,rgba8Output=rgba8,diagnosticContext=timing.context)
+            if(originalGrid && !rgba8)throw DetailUnavailable("UNSUPPORTED")
+            session=OwnedDetailSession(api,sessionId,key,parameters.useGpu,retained,source,memory,
+                regionOutput=admission.regionOutput,rgba8Output=rgba8,diagnosticContext=timing.context,
+                outputPool=PreviewBufferPool((if(originalGrid)18L else 32L)*NativeMemoryPolicy.MIB),
+                originalGrid=originalGrid)
             pressureOwner.set(session)
             retained=null // ownership transferred, including failures/cancellation during build
             owned=session
@@ -129,7 +196,8 @@ class OwnedDetailSession internal constructor(
     val regionOutput:Boolean=false,
     internal val rgba8Output:Boolean=false,
     private val outputPool:PreviewBufferPool=PreviewBufferPool(32L*1024*1024),
-    val diagnosticContext:Long?=null
+    val diagnosticContext:Long?=null,
+    private val originalGrid:Boolean=false
 ):AutoCloseable {
     private val lock=Any()
     @Volatile private var closed=false
@@ -175,8 +243,9 @@ class OwnedDetailSession internal constructor(
     }
     private suspend fun render(core:DetailRect,cancelled:(()->Boolean)?):DetailTile {
         val timing=currentCoroutineContext()[DetailTiming] ?: DetailTiming(if(cancelled==null)DetailAttemptKind.TILE else DetailAttemptKind.REGION,diagnosticContext)
-        val sx=(core.x-1).coerceAtLeast(0);val sy=(core.y-1).coerceAtLeast(0)
-        val sample=DetailRect(sx,sy,minOf(key.width,core.x+core.width+1)-sx,minOf(key.height,core.y+core.height+1)-sy)
+        val sample=core.withGutter(key.width,key.height)
+        if(originalGrid && (cancelled==null || !originalSampleFits(sample.width,sample.height)))
+            throw DetailUnavailable("BUDGET_EXCEEDED")
         lateinit var output:ByteBuffer
         var outputLease:PreviewBufferPool.Lease?=null
         var ownedBitmap:Bitmap?=null
@@ -237,11 +306,11 @@ class OwnedDetailSession internal constructor(
     }
     private fun validateIdentity(response:JSONObject) {
         val j=response.getJSONObject("identity")
-        DetailBackendContract.validate(response,requestedGpu)
+        DetailBackendContract.validate(response,requestedGpu,originalGrid)
         if(j.getString("sourceRevision")!=key.source || j.getString("mappingRevision")!=key.mapping || j.getString("dataRevision")!=key.data || j.getInt("width")!=key.width || j.getInt("height")!=key.height)throw DetailUnavailable("INVALID_RESULT")
         // Native serializes defaults too; every explicitly requested field must survive unchanged.
         val actual=JSONObject(j.getString("parameters"));val expected=JSONObject(key.parameters)
-        expected.keys().forEach { k -> if(!jsonEquivalent(expected.get(k),actual.opt(k)))throw DetailUnavailable("INVALID_RESULT") }
+        expected.keys().forEach { k -> if(!detailParameterEquivalent(k,expected.get(k),actual.opt(k)))throw DetailUnavailable("INVALID_RESULT") }
     }
     private suspend fun operation(name:String,cancelled:(()->Boolean)?=null,work:(Long,()->Unit)->String):JSONObject =
         operationWithResult(name,cancelled,work=work){it}
@@ -283,6 +352,23 @@ internal fun status(raw:String,operation:String?):JSONObject {
 }
 internal fun positiveId(j:JSONObject,name:String):Long=j.getString(name).toLongOrNull()?.takeIf{it>0} ?: throw DetailUnavailable("INVALID_RESULT")
 private fun rect(j:JSONObject)=DetailRect(j.getInt("x"),j.getInt("y"),j.getInt("w"),j.getInt("h"))
+/** nativeMeasurePreview embeds an f32 EV into a JSON value as an exact widened
+ * double. The typed Rust identity emits the shortest f32 decimal instead. Only
+ * that field may change decimal spelling; require identical finite f32 bits. */
+internal fun detailParameterEquivalent(name:String,expected:Any?,actual:Any?):Boolean {
+    if(name!="previewMetering" || expected !is JSONObject || actual !is JSONObject)
+        return jsonEquivalent(expected,actual)
+    return expected.length()==actual.length() && expected.keys().asSequence().all { field ->
+        val a=expected.get(field)
+        val b=actual.opt(field)
+        when {
+            !actual.has(field) -> false
+            field!="ev" -> jsonEquivalent(a,b)
+            a !is Number || b !is Number -> false
+            else -> a.toFloat().isFinite() && a.toFloat().toRawBits()==b.toFloat().toRawBits()
+        }
+    }
+}
 internal fun jsonEquivalent(a:Any?,b:Any?):Boolean=when {
     a is Number && b is Number -> a.toDouble()==b.toDouble()
     a is JSONObject && b is JSONObject -> a.length()==b.length() && a.keys().asSequence().all { b.has(it) && jsonEquivalent(a.get(it),b.get(it)) }

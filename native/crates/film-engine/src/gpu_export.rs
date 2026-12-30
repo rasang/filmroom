@@ -67,12 +67,35 @@ fn tile_cost(width:u32,height:u32,halo:u32,core_w:u32,core_h:u32)->TileCost {
 /// Maximum live rectangular allocation, including both halo axes. All global
 /// fields remain charged while every tile executes; storage is independently bounded.
 pub(crate) fn tile_plan(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64,fields:u64)->Result<TilePlan> {
-    if width==0||height==0||width>40000||height>40000||!(128..=512).contains(&budget_mib){return Err(err("INVALID_BUDGET"));}
+    if !(128..=512).contains(&budget_mib){return Err(err("INVALID_BUDGET"));}
+    plan_rectangles(width,height,halo,budget_mib,binding,fields,u64::MAX)
+}
+pub(crate) const ZOOM_DISPATCH_PIXELS:u64=1024*1024;
+/// Larger envelopes cover the whole zoom input and output. Keep each
+/// dispatch at most 1 MP, including its halo, so foreground work can preempt.
+pub(crate) fn zoom_tile_plan(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64,fields:u64)->Result<TilePlan> {
+    if !crate::mobile::refined::extended_budget(budget_mib) ||
+        width.max(height)>crate::mobile::refined::ZOOM_MAX_EDGE {return Err(err("INVALID_BUDGET"));}
+    plan_rectangles(width,height,halo,budget_mib,binding,fields,ZOOM_DISPATCH_PIXELS)
+}
+/// The original-grid preview owns only a rectangle. Keep the same 60 B/px
+/// allowance for its input/output and scanner scratch as the whole-frame
+/// preview, in addition to the shared GPU envelope and global field charge.
+pub(crate) fn original_tile_plan(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64,fields:u64)->Result<TilePlan> {
+    if !(128..=512).contains(&budget_mib) {return Err(err("INVALID_BUDGET"));}
+    let available=(u64::from(budget_mib)<<20).checked_sub(FIXED_BYTES)
+        .and_then(|n|n.checked_sub(fields)).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
+    let limit=(available/(BAND_BYTES_PER_PIXEL+60)).min(ZOOM_DISPATCH_PIXELS)
+        .min(u64::from(width)*u64::from(height));
+    plan_rectangles(width,height,halo,budget_mib,binding,fields+60*limit,limit)
+}
+fn plan_rectangles(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64,fields:u64,dispatch_limit:u64)->Result<TilePlan> {
+    if width==0||height==0||width>40000||height>40000{return Err(err("INVALID_BUDGET"));}
     let fixed=FIXED_BYTES.checked_add(fields).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
     let available=(budget_mib as u64*1024*1024).checked_sub(fixed).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
     let memory_pixels=available/BAND_BYTES_PER_PIXEL;
     let binding_pixels=binding.saturating_mul(9)/10/12;
-    let pixels=memory_pixels.min(binding_pixels);
+    let pixels=memory_pixels.min(binding_pixels).min(dispatch_limit);
     if width as u64*height as u64<=pixels{return Ok(TilePlan{width,rows:height,expanded_width:width,expanded_rows:height,estimated_bytes:fixed+width as u64*height as u64*BAND_BYTES_PER_PIXEL,whole:true});}
     let pad=halo as u64*2;
     let mut best:Option<TilePlan>=None;

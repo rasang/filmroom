@@ -59,6 +59,13 @@ class EditorDetailControllerTest {
         var tileBlock:CountDownLatch?=null
         var openGate:CompletableDeferred<Unit>?=null
         override suspend fun open(source:PhotoSource,parameters:EditorState):EditorDetailSession = openMode(source,parameters,regionOutput)
+        override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession {
+            initialRegions+=initialRegion
+            openCalls++
+            openFailure?.let{throw it}
+            return FakeSession(RenderKey(source.cacheKey,parameters.json(),ORIGINAL_REGION_REVISION,"d","original",
+                source.originalWidth,source.originalHeight)).also{it.block=tileBlock;it.failure=tileFailure;sessions+=it}
+        }
         override suspend fun openWithInitialRegion(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect?):EditorDetailSession {initialRegions+=initialRegion;return open(source,parameters)}
         override suspend fun openLegacy(source:PhotoSource,parameters:EditorState):EditorDetailSession {legacyCalls++;return openMode(source,parameters,false)}
         private suspend fun openMode(source:PhotoSource,parameters:EditorState,region:Boolean):EditorDetailSession {
@@ -71,6 +78,92 @@ class EditorDetailControllerTest {
     private fun photo(id:String="source")=PhotoSource(File(id),id,"image/jpeg",4001,3001,0)
     private fun viewport()=Viewport().apply{size(400,300);sourceAspect(4.0/3);pinch(3.0,200.0,150.0)}
     private fun await(test:()->Boolean){repeat(1000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(test())return;Thread.sleep(2)};error("Timed out")}
+    @Test fun editorIdentityCropBindsAfterStableZoomAndRetiresWhenCropChanges() {
+        val view=dev.filmroom.ui.PhotoView(org.robolectric.RuntimeEnvironment.getApplication())
+        val provider=FakeProvider()
+        val source=photo()
+        val settings=EditorState()
+        val base=Bitmap.createBitmap(1536,1152,Bitmap.Config.ARGB_8888)
+        val zoom=Bitmap.createBitmap(3072,2304,Bitmap.Config.ARGB_8888)
+        try {
+            view.configureDetail(provider)
+            view.layout(0,0,400,300)
+            view.bitmap=base
+            // MainActivity supplies presentedBorder=true for any CropSnapshot.
+            view.bindDetail(source,settings,true,presentedBorder=true)
+            view.pinch(3.0,200.0,150.0)
+            view.zoomFrame=zoom
+            view.setWholeFrameDetailActive(true,allowNativeDetail=true)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+            assertEquals(0,provider.openCalls)
+            val snapshot=dev.filmroom.crop.CropSnapshot.create(base.width,base.height,source.originalWidth,source.originalHeight)
+            view.bindCrop(snapshot,base,settings.crop,false){_,_->}
+            await{view.detailCacheBytes>0}
+            val session=provider.sessions.single()
+            assertEquals(ORIGINAL_REGION_REVISION,session.key.algorithmRevision)
+            assertEquals(view.viewport.visibleRect(session.key),provider.initialRegions.single())
+            val cropped=settings.crop.copy(transform=dev.filmroom.model.CompositionTransform(zoom=1.5))
+            view.bindCrop(dev.filmroom.crop.CropSnapshot.create(base.width,base.height,source.originalWidth,source.originalHeight,cropped),
+                base,cropped,false){_,_->}
+            assertNull(view.detailKey)
+            assertSame(zoom,view.zoomFrame)
+            await{session.closed}
+        } finally {view.close();zoom.recycle();base.recycle()}
+    }
+
+    @Test fun originalGridPreemptedChildStopsPreparingButGpuUncertaintyRemainsVisible() {
+        for(failure in listOf(CancellationException("Idle preempted"),dev.filmroom.engine.DetailUnavailable("GPU_COMPLETION_UNCERTAIN"))) {
+            val provider=FakeProvider().apply{openFailure=failure}
+            val controller=EditorDetailController(provider,viewport(),{},retryDelays=emptyList())
+            controller.bind(photo(),EditorState(),true,originalGrid=true)
+            await{provider.openCalls==1}
+            if(failure is CancellationException)assertEquals(DetailPhase.Ready,controller.status.phase)
+            else {
+                assertEquals(DetailPhase.Fallback,controller.status.phase)
+                assertEquals(DetailFailure.GpuCompletionUncertain,controller.status.failure)
+            }
+            controller.close()
+        }
+    }
+
+    @Test fun originalGridWaitsForDeepZoomAndFullCoverageThenRetiresOnCompare() {
+        val provider=FakeProvider()
+        val source=PhotoSource(File("50mp"),"source","image/x-adobe-dng",8192,6144,0)
+        val viewport=Viewport().apply{size(1080,2400);sourceAspect(4.0/3);pinch(3.0,540.0,1200.0)}
+        val controller=EditorDetailController(provider,viewport,{})
+        controller.bind(source,EditorState(),true,originalGrid=true)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+        assertEquals(0,provider.openCalls) // padded viewport still exceeds the sample budget
+        viewport.pinch(2.0,540.0,1200.0)
+        controller.demand(true)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+        assertEquals(0,provider.openCalls)
+        controller.demand(false)
+        await{controller.cacheBytes>0}
+        val session=provider.sessions.single()
+        assertTrue(controller.displayingOriginalGrid)
+        assertEquals(viewport.visibleRect(session.key),provider.initialRegions.single())
+        assertTrue(controller.cacheBytes in (12L*1024*1024+1)..(18L*1024*1024))
+        controller.bind(source,EditorState(),true,compareOriginal=true,originalGrid=true)
+        assertFalse(controller.displayingOriginalGrid)
+        assertNull(controller.key)
+        assertEquals(0L,controller.cacheBytes)
+        await{session.closed}
+        controller.close()
+    }
+
+    @Test fun originalGridAdmissionFailureNeverRetriesAnUnboundedFallback() {
+        val provider=FakeProvider().apply{tileFailure=dev.filmroom.engine.NativeWorkUnavailable()}
+        val controller=EditorDetailController(provider,viewport(),{},retryDelays=emptyList())
+        controller.bind(photo(),EditorState(),true,originalGrid=true)
+        await{provider.sessions.firstOrNull()?.closed==true}
+        assertNull(controller.key)
+        assertEquals(0L,controller.cacheBytes)
+        assertEquals(DetailPhase.Ready,controller.status.phase)
+        assertEquals(0,provider.legacyCalls)
+        controller.close()
+    }
+
     @Test fun settleOnlyAndPanReusesContextAndCachedCells(){
         val p=FakeProvider();val v=viewport();val c=EditorDetailController(p,v,{})
         c.bind(photo(),EditorState(),true)

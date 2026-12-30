@@ -3,6 +3,7 @@ package dev.filmroom.io
 import dev.filmroom.diagnostics.*
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.engine.NativeWorkReservations
+import dev.filmroom.engine.NativeWorkUnavailable
 import kotlinx.coroutines.*
 import java.io.File
 import java.io.RandomAccessFile
@@ -145,7 +146,38 @@ class DetailSourceFactory(
         }
     }
 
-    private suspend fun prepareUncached(source:PhotoSource,maxEdge:Int,timing:DetailTiming?):DetailSource {
+    /** Borrow the existing oriented linear source under a reader lease. Never copy
+     * or hash an entire RAW/HEIC spool while the editor is waiting for detail.
+     * Region-decodable encoded sources use one private, bounded striped spool. */
+    internal suspend fun prepareOriginal(source:PhotoSource,timing:DetailTiming?=null):DetailSource {
+        val w=source.originalWidth
+        val h=source.originalHeight
+        require(PhotoLimits.validSource(w,h) && maxOf(w,h)>1536)
+        val linear=source.linearFile ?: return prepareUncached(source,1536,timing,originalGrid=true)
+        var owned:DetailSource?=null
+        try {
+            return withContext(Dispatchers.IO) {
+                val reader=source.retainDetailSource()
+                try {
+                    val revision=source.previewSourceRevision()
+                    val file=checkedSourceFile(linear)
+                    require(file.parentFile==File(appRoot,"cache/photo-sources") &&
+                        file.name.matches(Regex("""(?:raw|heic)-source-[a-fA-F0-9-]{36}\.rgb""")) &&
+                        file.length()==w.toLong()*h*12)
+                    ownedDirectory("cache/detail-preview/sources",true)
+                    ownedDirectory("cache/detail-preview/sessions",true)
+                    timing?.source(true,w,h)
+                    check(source.previewSourceRevision()==revision)
+                    val mapping="oriented-original-v1:${source.mimeType}:${w}x${h}:linear=true:snapshot=$revision:bilinear-center-v1:${w}x${h}:original-v1"
+                    DetailSource(w,h,revision,mapping,"photo-sources/${file.name}",cacheHit=true) {
+                        reader.close()
+                    }.also{owned=it}
+                } catch(t:Throwable) {reader.close();throw t}
+            }
+        } catch(t:Throwable) {withContext(NonCancellable+Dispatchers.IO){owned?.close()};throw t}
+    }
+
+    private suspend fun prepareUncached(source:PhotoSource,maxEdge:Int,timing:DetailTiming?,originalGrid:Boolean=false):DetailSource {
         var owned:DetailSource?=null
         try { return withContext(Dispatchers.IO) {
         require(maxEdge in 1..1536)
@@ -164,15 +196,29 @@ class DetailSourceFactory(
                 val lease=RandomAccessFile(File(dir,".lease"),"rw").also{acquiredLease=it}
                 val lock=lease.channel.lock().also{acquiredLock=it}
                 writeOwnershipMarker(File(dir,".owned-detail-source-v1"))
-                val size=source.outputSize(maxEdge)
+                val size=if(originalGrid)PhotoLimits.Dimensions(source.originalWidth,source.originalHeight) else source.outputSize(maxEdge)
                 timing?.source(source.linearFile!=null,size.width,size.height)
                 val originalBytes=source.originalWidth.toLong()*source.originalHeight*12
                 val gridBytes=size.width.toLong()*size.height*12
-                if(dir.usableSpace<=gridBytes+(if(source.linearFile==null)originalBytes else 0)+64L*1024*1024)throw dev.filmroom.engine.DetailUnavailable("STORAGE_BUDGET")
+                if(dir.usableSpace<=gridBytes+(if(!originalGrid && source.linearFile==null)originalBytes else 0)+64L*1024*1024)throw dev.filmroom.engine.DetailUnavailable("STORAGE_BUDGET")
                 val original=linearFile ?: File(dir,"original.f32le")
                 val target=File(dir,"grid.f32le")
                 timing?.mark(DetailTimingPoint.SOURCE_RESERVATION_REQUESTED)
-                NativeWorkReservations.run(128L*1024*1024,memory) {
+                if(originalGrid) {
+                    check(linearFile==null)
+                    coroutineScope {
+                        val decode=currentCoroutineContext()
+                        NativeWorkReservations.tryRunIdle(128L*1024*1024,memory,{decode.cancel()},
+                            minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes()) {
+                            timing?.mark(DetailTimingPoint.SOURCE_RESERVATION_ACQUIRED)
+                            timing?.mark(DetailTimingPoint.DECODE_START)
+                            OriginalSpool.write(originalFile,size.width,size.height,target,decode)
+                            timing?.mark(DetailTimingPoint.DECODE_END)
+                            Unit
+                        } ?: throw NativeWorkUnavailable()
+                    }
+                    check(target.length()==gridBytes)
+                } else NativeWorkReservations.run(128L*1024*1024,memory) {
                     timing?.mark(DetailTimingPoint.SOURCE_RESERVATION_ACQUIRED)
                     if(source.linearFile==null){
                         timing?.mark(DetailTimingPoint.DECODE_START)
@@ -184,9 +230,10 @@ class DetailSourceFactory(
                     timing?.mark(DetailTimingPoint.RESIZE_END)
                 }
                 timing?.mark(DetailTimingPoint.SOURCE_HASH_START)
-                val revision=sha256(linearFile ?: originalFile,job)
-                if(source.linearFile==null)original.delete()
-                val mapping="oriented-original-v1:${source.mimeType}:${source.originalWidth}x${source.originalHeight}:linear=${source.linearFile!=null}:snapshot=$snapshotRevision:bilinear-center-v1:${size.width}x${size.height}:grid=${sha256(target,job)}"
+                val revision=if(originalGrid)snapshotRevision else sha256(linearFile ?: originalFile,job)
+                if(!originalGrid && source.linearFile==null)original.delete()
+                val suffix=if(originalGrid)"original-v1" else "grid=${sha256(target,job)}"
+                val mapping="oriented-original-v1:${source.mimeType}:${source.originalWidth}x${source.originalHeight}:linear=${source.linearFile!=null}:snapshot=$snapshotRevision:bilinear-center-v1:${size.width}x${size.height}:$suffix"
                 timing?.mark(DetailTimingPoint.SOURCE_HASH_END)
                 job.ensureActive()
                 check(source.previewSourceRevision()==snapshotRevision){"Source changed during detail preparation"}

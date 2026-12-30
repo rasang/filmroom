@@ -4,9 +4,10 @@
 use super::{CancellationToken, DetailConfig, DetailError, DetailPerformance, PregrainMetrics, Rect, ResourcePlan, CELL, MIB};
 use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext};
 use spektrafilm_gpu::wgpu_backend::WgpuBackend;
-use std::{collections::BTreeMap, fs::File, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf},
+use std::{collections::BTreeMap, fs::File, io::{Read, Seek, SeekFrom},
     sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Instant};
 
+pub(super) const ORIGINAL_ALGORITHM: &str = "owned-detail-v3-original-preview-f32-gutter1";
 pub(super) const ALGORITHM: &str = "owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1";
 
 pub(super) enum BuildFailure { Fallback(&'static str), Fatal(DetailError) }
@@ -23,7 +24,9 @@ struct CachedTile { values: Vec<f32>, touched: u64 }
 struct Cache { tiles: BTreeMap<(usize, usize), CachedTile>, bytes: usize, clock: u64 }
 
 pub(super) struct GpuDetail {
-    source: PathBuf,
+    // Single-worker context. Keep the same inode across all prepass and ROI reads.
+    source: File,
+    original_grid: bool,
     backend: &'static WgpuBackend,
     fields: DiffusionScatteredFields,
     width: usize, height: usize,
@@ -40,7 +43,7 @@ pub(super) struct GpuDetail {
     pub(super) performance: DetailPerformance,
 }
 
-fn read_rect(source: &Path, full_width: usize, full_height: usize, rect: Rect,
+fn read_rect(source: &File, full_width: usize, full_height: usize, rect: Rect,
              cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
     check_completion(cancel)?;
     if !rect.valid(full_width, full_height) {return Err(DetailError::InvalidGeometry("GPU source rectangle".into()));}
@@ -49,7 +52,7 @@ fn read_rect(source: &Path, full_width: usize, full_height: usize, rect: Rect,
     let mut values: Vec<f32> = Vec::new();
     values.try_reserve_exact(len).map_err(|_|DetailError::Processing("GPU source allocation failed".into()))?;
     values.resize(len, 0.);
-    let mut file = File::open(source)?;
+    let mut file = source;
     if file.metadata()?.len() != full_width as u64 * full_height as u64 * 12 {
         return Err(DetailError::InvalidGeometry("GPU source length changed".into()));
     }
@@ -92,7 +95,7 @@ fn initial_cell(region:Option<Rect>,width:usize,height:usize,core_width:usize,co
 }
 
 impl GpuDetail {
-    pub(super) fn build(pipe: &Pipeline, source: &Path, config: &DetailConfig,
+    pub(super) fn build(pipe: &Pipeline, source: File, config: &DetailConfig,
                         plan: &ResourcePlan, cancel: &CancellationToken) -> Result<Self, BuildFailure> {
         check_completion(cancel)?;
         // Never derive AE from the visible crop or fold it into the user's
@@ -107,28 +110,55 @@ impl GpuDetail {
         let started=Instant::now();
         let pitch=pipe.params.camera.pixel_size_um_override
             .ok_or(BuildFailure::Fallback("gpu_full_grid_pitch_required"))?;
-        let halo=pipe.banded_halo_pixels(pitch);
+        let halo=if config.original_grid {pipe.gpu_preview_halo_pixels(pitch)} else {pipe.banded_halo_pixels(pitch)};
         let field_bytes=pipe.gpu_diffusion_working_bytes(config.width,config.height)
             .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
         let field_bytes=field_bytes.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64)
             .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
-        let tile=crate::gpu_export::tile_plan(config.width,config.height,halo,budget,
-            backend.max_storage_buffer_binding_size(),field_bytes)
-            .map_err(|_|BuildFailure::Fallback("gpu_detail_halo_or_binding_budget"))?;
+        let binding=backend.max_storage_buffer_binding_size();
+        let admit = |radius, bytes| {
+            let planner=if config.original_grid {crate::gpu_export::original_tile_plan} else {crate::gpu_export::tile_plan};
+            planner(config.width, config.height, radius, budget, binding, bytes)
+                .map_err(|_|BuildFailure::Fallback("gpu_detail_halo_or_binding_budget"))
+        };
+        // The front/maximum pass is pointwise. Only the print diffusion tap
+        // needs composed halos. Its construction scratch drops before the
+        // main pass, which still pays for every retained field and PSF.
+        let (prepass, tile, main_bytes)=if config.original_grid {
+            let print=pipe.gpu_diffusion_plans(config.width,config.height).1.is_some();
+            let prepass=admit(if print {halo} else {0}, field_bytes)?;
+            let main=pipe.gpu_diffusion_retained_bytes(config.width,config.height)
+                .and_then(|n|n.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64))
+                .filter(|&n|n<=field_bytes).ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
+            (prepass, admit(halo,main)?, main)
+        } else {
+            let tile=admit(halo,field_bytes)?;
+            (tile,tile,field_bytes)
+        };
         // Canonical bounded cells, not independently rescaled/metered crops.
         // Smaller cores cannot exceed the planner's expanded allocations.
-        let core_width=tile.width.min(CELL as u32);
-        let core_height=tile.rows.min(CELL as u32);
+        let edge = if config.original_grid { 512 } else { CELL as u32 };
+        let core_width=tile.width.min(edge);
+        let core_height=tile.rows.min(edge);
         let before=backend.thread_submits();
         let fields_started=Instant::now();
         let mut read_error=None;
         let mut bytes_read=0;
-        let fields=pipe.diffusion_scattered_fields_gpu_tiled_controlled(
-            config.width,config.height,core_width,core_height,
-            |x,y,w,h| match read_rect(source,config.width as usize,config.height as usize,
+        let limit = u64::from(prepass.expanded_width) * u64::from(prepass.expanded_rows);
+        let read = |x:u32,y:u32,w:u32,h:u32| {
+            if config.original_grid && u64::from(w)*u64::from(h) > limit { return None; }
+            match read_rect(&source,config.width as usize,config.height as usize,
                 Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize},cancel) {
                 Ok(v)=>{bytes_read+=v.len() as u64*4;Some(v)}, Err(e)=>{read_error=Some(e);None}
-            }, ||check_completion(cancel).is_ok(), backend);
+            }
+        };
+        let fields = if config.original_grid {
+            pipe.diffusion_scattered_fields_gpu_preview_bounded([config.width,config.height],
+                [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend)
+        } else {
+            pipe.diffusion_scattered_fields_gpu_tiled_controlled(config.width,config.height,
+                core_width,core_height,read,||check_completion(cancel).is_ok(),backend)
+        };
         check_completion(cancel)?;
         if let Some(e)=read_error {return Err(e.into());}
         let fields=fields.ok_or(BuildFailure::Fallback("gpu_global_field_execution_failed"))?;
@@ -136,12 +166,16 @@ impl GpuDetail {
         // not just dimensions. Failure drops fields before CPU work can begin.
         let retained=fields.retained_working_bytes()
             .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
-        if retained > field_bytes.max(std::mem::size_of::<DiffusionScatteredFields>() as u64) {
+        let psf=if config.original_grid {
+            pipe.gpu_halation_working_bytes(config.width,config.height)
+                .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?
+        } else {0};
+        if retained.checked_add(psf).is_none_or(|bytes|bytes>main_bytes) {
             return Err(BuildFailure::Fallback("gpu_global_field_capacity_exceeded"));
         }
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
         let mut ctx=Self {
-            source:source.to_owned(), backend, fields,
+            source, original_grid:config.original_grid, backend, fields,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
             expanded_width:tile.expanded_width as usize,expanded_height:tile.expanded_rows as usize,
@@ -151,7 +185,7 @@ impl GpuDetail {
             brightness:2f64.powf(config.params.brightness_ev),pitch,
             metered_ev:if pipe.params.camera.auto_exposure {pipe.params.camera.preview_metered_ev} else {None},
             metrics:PregrainMetrics{elapsed_ms:0.,peak_logical_scratch_bytes:config.width as u64*config.height as u64*12,
-                spatial_peak_buffer_bytes:tile.estimated_bytes,spatial_bytes_read:bytes_read,spatial_bytes_written:0},
+                spatial_peak_buffer_bytes:tile.estimated_bytes.max(prepass.estimated_bytes),spatial_bytes_read:bytes_read,spatial_bytes_written:0},
         };
         // Confirm a complete real scientific chain before publishing this
         // backend/algorithm identity. Availability or a prepass submit is not proof.
@@ -198,10 +232,17 @@ impl GpuDetail {
         *performance.source_read_ms.get_or_insert(0.)+=source_started.elapsed().as_secs_f64()*1000.;
         let chain_started=Instant::now();
         let before=self.backend.thread_submits();
-        let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-            pipe.process_gpu_resident_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,
-                TileContext{full_width:self.width as u32,full_height:self.height as u32,x:outer.x as u32,y:outer.y as u32},
-                self.backend,Some(&self.fields),||check_completion(cancel).is_ok())));
+        let tile = TileContext{full_width:self.width as u32,full_height:self.height as u32,
+            x:outer.x as u32,y:outer.y as u32};
+        let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.original_grid {
+                pipe.process_gpu_preview_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,tile,
+                    self.backend,Some(&self.fields),||check_completion(cancel).is_ok())
+            } else {
+                pipe.process_gpu_resident_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,tile,
+                    self.backend,Some(&self.fields),||check_completion(cancel).is_ok())
+            }
+        }));
         // Unconfirmed work is fatal, including after a panic. It never authorizes
         // fallback, cache publication or another scientific allocation.
         check_completion(cancel)?;
@@ -291,7 +332,7 @@ fn copy_core(values:&[f32],core:Rect,sample:Rect,output:&mut[f32],cancel:&Cancel
 mod tests {
     use super::*;
     use crate::{detail::DetailContext, mobile::{MobileParams, PreviewMetering, PREVIEW_METERING_ALGORITHM}};
-    use std::{fs, sync::atomic::AtomicU64};
+    use std::{fs, path::{Path, PathBuf}, sync::atomic::AtomicU64};
     struct Root(PathBuf);
     impl Drop for Root {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn config(w:u32,h:u32)->DetailConfig {
@@ -303,7 +344,7 @@ mod tests {
             mapping_revision:"oriented-original-v1:snapshot=gpu-fixture:meter-grid:linear-bilinear-center-v1".into(),
             data_revision:"bundled-v1".into(),owner:"owner-v1".into(),method:params.metering.clone(),width:256,height:181,ev:1.25,
         });
-        DetailConfig{gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params,
+        DetailConfig{original_grid:false,gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params,
             source_revision:"gpu-fixture".into(),mapping_revision:"oriented-original-v1:snapshot=gpu-fixture:bilinear-center-v1:working".into(),
             data_revision:"bundled-v1".into(),memory_budget_bytes:512*MIB,disk_budget_bytes:1024*1024*1024,
             stage_cache_bytes:CELL*CELL*24,spectrum_cache_bytes:128*1024}
@@ -322,6 +363,112 @@ mod tests {
         let path=root.join("source.f32le");fs::write(&path,data.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>()).unwrap();(path,data)
     }
     fn data_dir()->PathBuf {PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")}
+
+    fn original_config(w: u32, h: u32) -> DetailConfig {
+        let mut c = config(w, h);
+        c.original_grid = true;
+        c.memory_budget_bytes = 672 * MIB;
+        c.stage_cache_bytes = 32 * MIB;
+        c.spectrum_cache_bytes = 0;
+        c.params.diffusion_filter = "black_pro_mist".into();
+        c.initial_region = Some(Rect {x: 497, y: 0, w: 64, h: 53});
+        c
+    }
+
+    #[test]
+    fn original_grid_12mp_24mp_50mp_are_gpu_only_and_viewport_bounded() {
+        for (w, h) in [(4032, 3024), (6000, 4000), (8192, 6144)] {
+            let c = original_config(w, h);
+            let plan = DetailContext::preflight(&c).unwrap();
+            assert!(plan.gpu_attempt && plan.region_output);
+            assert_eq!(plan.cpu_peak_reserved_bytes, 0);
+            assert_eq!(plan.disk_reserved_bytes, 0);
+            assert!(plan.peak_reserved_bytes <= c.memory_budget_bytes);
+            assert_eq!(execution_budget(&c, &plan), Some(512));
+            let mut bad = c.clone();
+            bad.original_grid = false;
+            assert!(DetailContext::preflight(&bad).is_err());
+            bad = c.clone();
+            bad.params.preview_metering = None;
+            assert!(DetailContext::preflight(&bad).is_err());
+            bad = c.clone();
+            bad.gpu_attempt = false;
+            assert!(DetailContext::preflight(&bad).is_err());
+            bad = c.clone();
+            bad.initial_region = None;
+            assert!(DetailContext::preflight(&bad).is_err());
+            // The core fits exactly, but it must leave room for the sampling gutter.
+            bad.initial_region = Some(Rect { x: 10, y: 10, w: 2304, h: 2048 });
+            assert!(DetailContext::preflight(&bad).is_err());
+            bad = c.clone();
+            bad.memory_budget_bytes = 128 * MIB;
+            assert!(DetailContext::preflight(&bad).is_err());
+        }
+        let mut wide = original_config(8192, 6144);
+        wide.initial_region = Some(Rect {x: 1, y: 0, w: 4095, h: 1});
+        assert!(DetailContext::preflight(&wide).is_err());
+        wide.initial_region = Some(Rect {x: 1, y: 0, w: 4094, h: 1});
+        assert!(DetailContext::preflight(&wide).is_ok());
+        let mut nested = original_config(4032, 3024);
+        nested.params.zoom_refinement_edge=Some(3072);
+        nested.params.memory_budget_mi_b=1024;
+        assert!(DetailContext::preflight(&nested).is_err());
+        for (w,h,halo,budget) in [(4032,3024,150,512),(6000,4000,250,512),(8192,6144,348,512)] {
+            let tile=crate::gpu_export::original_tile_plan(w,h,halo,budget,128<<20,32<<20).unwrap();
+            let pixels=u64::from(tile.expanded_width)*u64::from(tile.expanded_rows);
+            assert!(pixels<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
+            assert!(tile.estimated_bytes<=u64::from(budget)<<20);
+            assert!(tile.estimated_bytes>=(128<<20)+pixels*(crate::adreno::BAND_BYTES_PER_PIXEL+60));
+        }
+        assert!(crate::gpu_export::original_tile_plan(4032,3024,105,768,128<<20,0).is_err());
+        assert!(DetailContext::preflight(&original_config(30_001, 100)).is_err());
+        assert!(DetailContext::preflight(&original_config(16_384, 12_288)).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_grid_matches_whole_preview_at_seams_and_corners() {
+        let root = root();
+        let (w, h) = (1601, 337);
+        let (path, input) = source(&root.0, w, h);
+        let token = CancellationToken::new();
+        let mut c = original_config(w, h);
+        c.params.print_diffusion_filter = "black_pro_mist".into();
+        c.params.scan_blur = 0.5;
+        c.params.scan_sharpen_amount = 0.3;
+        c.params.scan_glare_percent = 0.7;
+        let ctx = DetailContext::build(c.clone(), &data_dir(), &path, &root.0, &token).unwrap();
+        assert_eq!(ctx.identity().algorithm, ORIGINAL_ALGORITHM);
+        assert_eq!(ctx.metered_ev(), Some(1.25));
+        assert!(!ctx._root.0.join("source.f32le").exists());
+        fs::remove_file(path).unwrap(); // borrowed descriptor outlives the source name
+        let gpu = ctx.gpu.as_ref().unwrap();
+        let full = ctx.pipe.process_gpu_preview_tile_f32_controlled(&input, w, h,
+            TileContext {full_width: w, full_height: h, x: 0, y: 0},
+            gpu.backend, Some(&gpu.fields), || true).unwrap();
+        let mut max = 0f32;
+        for rect in [c.initial_region.unwrap(), Rect{x:790,y:154,w:266,h:35},
+            Rect{x:0,y:0,w:32,h:16}, Rect{x:1580,y:320,w:21,h:17}] {
+            let roi = ctx.render_region(rect, &token).unwrap();
+            let s = roi.sample_rect;
+            for y in 0..s.h {
+                for x in 0..s.w {
+                    let begin=((s.y+y)*w as usize+s.x+x)*3;
+                    let p = &full.data[begin..begin+3];
+                    let expected = spektrafilm_core::output_color::to_linear_srgb(
+                        [p[0] as f64,p[1] as f64,p[2] as f64], &ctx.pipe.params.io.output_color_space);
+                    for (i, value) in expected.iter().enumerate() {
+                        let linear = (*value * 2f64.powf(c.params.brightness_ev)) as f32;
+                        max = max.max((linear-roi.rgb[(y*s.w+x)*3+i]).abs());
+                    }
+                }
+            }
+        }
+        eprintln!("ORIGINAL_PREVIEW_GRID max={max} submits={}",ctx.backend_info().gpu_batches);
+        assert!(max < 2e-4, "Original GPU ROI/global mismatch: {max}");
+        token.cancel();
+        assert!(matches!(ctx.render_region(c.initial_region.unwrap(),&token),Err(DetailError::Cancelled)));
+    }
 
     #[test]
     fn proof_hint_selects_an_intersecting_canonical_cell_and_preserves_default() {

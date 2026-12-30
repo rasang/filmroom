@@ -20,6 +20,55 @@ class DetailSourceScopeHostTest {
     private fun expectRejected(block:()->Unit) {
         try { block();fail("Untrusted path must be rejected") } catch(_:IllegalArgumentException) {}
     }
+    @Test fun originalJpegYieldsBeforeDecodeAndRemovesThePrivateGridOnBusy()=runBlocking {
+        val root=Files.createTempDirectory("owned-original-jpeg").toFile().canonicalFile
+        try {
+            val files=File(root,"cache/photo-sources").apply{mkdirs()}
+            val original=File(files,"source.jpg").apply{writeText("decoding must never start")}
+            val photo=PhotoSource(original,"source","image/jpeg",4032,3024,original.length())
+            dev.filmroom.engine.NativeWorkReservations.run(16L*1024*1024,memory) {
+                try {DetailSourceFactory(root,memory).prepareOriginal(photo);fail("JPEG decoded during foreground work")}
+                catch(_:dev.filmroom.engine.NativeWorkUnavailable) {}
+            }
+            assertTrue(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty())
+            assertTrue(original.exists())
+            photo.discardWhenUnused()
+            assertFalse(original.exists())
+        } finally {root.deleteRecursively()}
+        Unit
+    }
+
+    @Test fun originalGridPinsRawSpoolWithoutFullCopyAndDefersDiscard()=runBlocking {
+        val root=Files.createTempDirectory("owned-original-detail").toFile().canonicalFile
+        try {
+            val files=File(root,"cache/photo-sources").apply{mkdirs()}
+            val original=File(files,"source.dng").apply{writeText("original")}
+            val linear=File(files,"raw-source-${java.util.UUID.randomUUID()}.rgb")
+            val factory=DetailSourceFactory(root,memory)
+            val w=8192
+            val h=6144
+            val photo=PhotoSource(original,"source","image/x-adobe-dng",w,h,original.length(),linearFile=linear)
+            linear.writeText("incomplete")
+            try {factory.prepareOriginal(photo);fail("Truncated linear source accepted")}
+            catch(_:IllegalArgumentException) {}
+            java.io.RandomAccessFile(linear,"rw").use{it.setLength(w.toLong()*h*12)}
+            val leased=factory.prepareOriginal(photo)
+            try {
+                assertEquals(w,leased.width)
+                assertEquals(h,leased.height)
+                assertEquals("photo-sources/${linear.name}",leased.relativePath)
+                assertTrue(leased.mappingRevision.contains(":snapshot=${photo.previewSourceRevision()}:bilinear-center-v1:"))
+                assertTrue(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty())
+                photo.discardWhenUnused()
+                assertTrue(original.exists())
+                assertTrue(linear.exists())
+            } finally {leased.close()}
+            assertFalse(original.exists())
+            assertFalse(linear.exists())
+        } finally {root.deleteRecursively()}
+        Unit
+    }
+
     @Test fun trustedAndroidStyleRootAliasIsAcceptedAndCanonicalSourceAlsoWorks()=runBlocking {
         val outer=Files.createTempDirectory("detail-root-alias").toFile().canonicalFile
         try {

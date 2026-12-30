@@ -133,6 +133,8 @@ pub struct DetailIdentity {
 }
 #[derive(Clone, Debug)]
 pub struct DetailConfig {
+    /// Opt-in, GPU-only original source. No full-frame working allocation or CPU fallback.
+    pub original_grid: bool,
     /// Operational admission only; never rewrites scientific params.use_gpu.
     pub gpu_attempt: bool,
     pub region_output: bool,
@@ -275,9 +277,25 @@ pub struct DetailContext {
     worker: Mutex<Worker>,
     _root: PrivateRoot,
 }
+const ORIGINAL_MAX_EDGE: u32 = 30_000;
+const ORIGINAL_SAMPLE_PIXELS: usize = 9 * 1024 * 512; // 4.5 Mi pixels, including the gutter.
+
+fn checked_region_sample(core: Rect, w: usize, h: usize, original_grid: bool) -> Result<Rect, DetailError> {
+    if !core.valid(w, h) {
+        return Err(DetailError::InvalidGeometry("Region outside working grid".into()));
+    }
+    let sample = core.expand(1, w, h);
+    if original_grid && (sample.w.max(sample.h) > 4096 ||
+        sample.w.saturating_mul(sample.h) > ORIGINAL_SAMPLE_PIXELS) {
+        return Err(DetailError::InvalidGeometry("Original sample exceeds viewport budget".into()));
+    }
+    Ok(sample)
+}
 /// Native output stays outside the execution envelope and persistent caches.
 fn gpu_output_bytes(config: &DetailConfig) -> usize {
-    if config.region_output {config.width as usize * config.height as usize * 16 + 128 * 1024}
+    // Padded viewport only: float RGB + packed RGBA + direct buffer + display bitmap.
+    if config.original_grid {ORIGINAL_SAMPLE_PIXELS * 24 + 128 * 1024}
+    else if config.region_output {config.width as usize * config.height as usize * 16 + 128 * 1024}
     else {(CELL+2)*(CELL+2)*16 + 128 * 1024}
 }
 /// Same diffusion model/grid as Pipeline::gpu_diffusion_working_bytes. Stock
@@ -356,13 +374,25 @@ impl DetailContext {
                 "Reversal stocks require their direct route, not print".into(),
             ));
         }
+        if config.params.zoom_refinement_edge.is_some() {
+            return Err(DetailError::Unsupported("Whole-frame zoom parameters cannot be used for detail".into()));
+        }
         if config.params.pre_imaging.is_some() {return Err(DetailError::Unsupported("Pre-imaging composite is not supported by detail ROI ownership".into()));}
         config
             .params
             .validate()
             .map_err(|e| DetailError::Processing(e.to_string()))?;
         let (w, h) = (config.width as usize, config.height as usize);
-        if w == 0 || h == 0 || w.max(h) > 1536 {
+        if config.original_grid {
+            if w.max(h) <= 1536 || config.width.max(config.height) > ORIGINAL_MAX_EDGE
+                || w.saturating_mul(h) > 150_000_000 || !config.region_output
+                || config.params.mode != "preview" {
+                return Err(DetailError::InvalidGeometry("Invalid original preview grid".into()));
+            }
+            let region = config.initial_region.ok_or_else(||
+                DetailError::InvalidGeometry("Original preview requires a viewport".into()))?;
+            checked_region_sample(region, w, h, true)?;
+        } else if w == 0 || h == 0 || w.max(h) > 1536 {
             return Err(DetailError::InvalidGeometry("Explicit working grid must be nonempty and <=1536; no implicit original-size allocation".into()));
         }
         if config.initial_region.is_some_and(|r| !r.valid(w,h)) {
@@ -387,13 +417,25 @@ impl DetailContext {
         }
         if (p.output_route != "print"
             && !(p.output_route == "direct" && crate::profile_catalog::is_reversal(&p.film_stock)))
-            || p.scan_blur != 0.
-            || p.scan_sharpen_amount != 0.
-            || p.scan_glare_percent != 0.
+            || (!config.original_grid && (p.scan_blur != 0. || p.scan_sharpen_amount != 0. || p.scan_glare_percent != 0.))
         {
             return Err(DetailError::Unsupported(
                 "Route/scanner/glare requires exact global-stage escalation".into(),
             ));
+        }
+        if config.original_grid {
+            // The source has its own immutable lease. Do not price or instantiate the
+            // full-grid CPU planes, spectra and disk copy for this optional overlay.
+            let (peak, execution, reason) = planned_execution_reservation(config, 0)?;
+            if execution == 0 {
+                return Err(DetailError::Unsupported(reason.into()));
+            }
+            return Ok(ResourcePlan {
+                region_output: true, gpu_attempt: true, gpu_execution_budget_bytes: execution,
+                gpu_plan_reason: reason, cpu_peak_reserved_bytes: 0, peak_reserved_bytes: peak,
+                disk_reserved_bytes: 0, stage_cache_bytes: config.stage_cache_bytes,
+                spectrum_cache_bytes: config.spectrum_cache_bytes, max_dimension: ORIGINAL_MAX_EDGE,
+            });
         }
         // Bounded descriptor/scope/path/entry metadata; no spectrum payload
         // minimum is needed because oversized spectra stream from private disk.
@@ -476,6 +518,8 @@ impl DetailContext {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700))?;
         }
+        // Original preview pins a descriptor from the app-owned source lease.
+        // Each requested rectangle is length/finite checked on read.
         let owned = root.0.join("source.f32le");
         let mut input = File::open(source)?;
         let expected = config.width as u64 * config.height as u64 * 12;
@@ -484,27 +528,29 @@ impl DetailContext {
                 "Source byte length does not match virtual grid".into(),
             ));
         }
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&owned)?;
-        let mut left = expected;
-        let mut buf = vec![0u8; 32768 * 12];
-        while left > 0 {
-            cancel.check()?;
-            let len = left.min(buf.len() as u64) as usize;
-            input.read_exact(&mut buf[..len])?;
-            if buf[..len]
-                .chunks_exact(4)
-                .any(|v| !f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_finite())
-            {
-                return Err(DetailError::Processing("Nonfinite source".into()));
+        if !config.original_grid {
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&owned)?;
+            let mut left = expected;
+            let mut buf = vec![0u8; 32768 * 12];
+            while left > 0 {
+                cancel.check()?;
+                let len = left.min(buf.len() as u64) as usize;
+                input.read_exact(&mut buf[..len])?;
+                if buf[..len]
+                    .chunks_exact(4)
+                    .any(|v| !f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_finite())
+                {
+                    return Err(DetailError::Processing("Nonfinite source".into()));
+                }
+                output.write_all(&buf[..len])?;
+                left -= len as u64;
             }
-            output.write_all(&buf[..len])?;
-            left -= len as u64;
+            drop(output);
         }
-        drop(output);
-        drop(input);
+        let _original_source = config.original_grid.then_some(input);
         cancel.check()?;
         let profile_started=Instant::now();
         let film = load_profile_by_name(data_dir, &config.params.film_stock)
@@ -541,14 +587,18 @@ impl DetailContext {
         if config.params.use_gpu && !plan.gpu_attempt {backend.reason = plan.gpu_plan_reason;}
         #[cfg(feature = "adreno-gpu")]
         if plan.gpu_attempt {
+            let gpu_source = match _original_source {
+                Some(file) => file,
+                None => File::open(&owned)?,
+            };
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                gpu::GpuDetail::build(&pipe, &owned, &config, &plan, cancel)));
+                gpu::GpuDetail::build(&pipe, gpu_source, &config, &plan, cancel)));
             gpu::check_completion(cancel)?;
             match attempt {
                 Ok(Ok(mut gpu)) => {
                     gpu.performance.profile_prepare_ms=Some(_profile_prepare_ms);
                     gpu.performance.pipeline_prepare_ms=Some(_pipeline_prepare_ms);
-                    identity.algorithm = gpu::ALGORITHM;
+                    identity.algorithm = if config.original_grid { gpu::ORIGINAL_ALGORITHM } else { gpu::ALGORITHM };
                     backend = DetailBackendInfo {actual_backend: "wgpu", requested_gpu: true,
                         cpu_fallback: false, reason: "approximate_resident_detail",
                         accelerated_stage: "full-resident-detail-chain", gpu_batches: gpu.completed_submits()};
@@ -569,6 +619,9 @@ impl DetailContext {
             }
             // Failed attempt and all of its fields/cache have dropped here. The
             // private source still belongs to root and is needed by CPU setup.
+        }
+        if config.original_grid {
+            return Err(DetailError::Unsupported(backend.reason.into()));
         }
         let support = global::grain_support(&pipe, pitch)?;
         let prepared = pipe
@@ -692,6 +745,13 @@ impl DetailContext {
             .map_err(|_| DetailError::Processing("Worker lock poisoned".into()))?;
         Ok(w.bytes)
     }
+    fn region_sample(&self, core: Rect) -> Result<Rect, DetailError> {
+        if !self.plan.region_output {
+            return Err(DetailError::Unsupported("Context uses legacy cell output budget".into()));
+        }
+        checked_region_sample(core, self.identity.width as usize, self.identity.height as usize,
+            self.plan.max_dimension == ORIGINAL_MAX_EDGE)
+    }
     /// One visible-region result. Internal samples remain <=258 per axis so FFT
     /// scratch does not grow with viewport size. Large views reuse full canonical
     /// cell samples (including offscreen parts); only the ROI is published.
@@ -700,10 +760,7 @@ impl DetailContext {
     ) -> Result<OwnedDetailTile, DetailError> {
         crate::mobile::gpu_completion_guard().map_err(|_|DetailError::GpuCompletionUncertain)?;
         cancel.check()?;
-        if !self.plan.region_output {return Err(DetailError::Unsupported("Context uses legacy cell output budget".into()));}
-        let (w,h)=(self.identity.width as usize,self.identity.height as usize);
-        if !core.valid(w,h) { return Err(DetailError::InvalidGeometry("Region outside working grid".into())); }
-        let sample=core.expand(1,w,h);
+        let sample=self.region_sample(core)?;
         let mut rgb=vec![0f32;sample.w*sample.h*3];
         self.render_region_into(core,&mut rgb,cancel)?;
         Ok(OwnedDetailTile{identity:self.identity.clone(),backend:self.backend_info(),core_rect:core,sample_rect:sample,rgb})
@@ -718,16 +775,14 @@ impl DetailContext {
         crate::mobile::gpu_completion_guard().map_err(|_|DetailError::GpuCompletionUncertain)?;
         cancel.check()?;
         let _render_guard=self.render_guard.try_lock().map_err(|_|DetailError::Processing("Context already has an active worker".into()))?;
-        if !self.plan.region_output {return Err(DetailError::Unsupported("Context uses legacy cell output budget".into()));}
-        let (w,h)=(self.identity.width as usize,self.identity.height as usize);
-        if !core.valid(w,h) {return Err(DetailError::InvalidGeometry("Region outside working grid".into()));}
-        let sample=core.expand(1,w,h);
+        let sample=self.region_sample(core)?;
         if rgb.len()!=sample.w*sample.h*3 {return Err(DetailError::InvalidGeometry("Region output shape".into()));}
         #[cfg(feature = "adreno-gpu")]
         if let Some(gpu) = &self.gpu {
             let _interactive=crate::export_execution::interactive_work();
             return gpu.render_into(&self.pipe, sample, rgb, cancel).map(Some);
         }
+        let (w,h)=(self.identity.width as usize,self.identity.height as usize);
         let mut copy_sample=|part:Rect,owned:Rect|->Result<(),DetailError>{
             cancel.check()?;
             let output=self.render_sample(part,part,cancel)?;
@@ -975,7 +1030,7 @@ fn crop(
 mod tests {
     use super::*;
     fn config(w: u32, h: u32) -> DetailConfig {
-        DetailConfig{gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params:MobileParams::parse(r#"{"paperStock":"kodak_2383","useGpu":false,"autoExposure":true,"metering":"partial","diffusionFilter":"black_pro_mist","printDiffusionFilter":"black_pro_mist","brightnessEv":0.859999895}"#).unwrap(),source_revision:"fixture-v1".into(),mapping_revision:"oriented-v1".into(),data_revision:"bundled-v1".into(),memory_budget_bytes:512*MIB,disk_budget_bytes:1024*1024*1024,stage_cache_bytes:CELL*CELL*24,spectrum_cache_bytes:64*MIB}
+        DetailConfig{original_grid:false,gpu_attempt:true,region_output:true,initial_region:None,width:w,height:h,params:MobileParams::parse(r#"{"paperStock":"kodak_2383","useGpu":false,"autoExposure":true,"metering":"partial","diffusionFilter":"black_pro_mist","printDiffusionFilter":"black_pro_mist","brightnessEv":0.859999895}"#).unwrap(),source_revision:"fixture-v1".into(),mapping_revision:"oriented-v1".into(),data_revision:"bundled-v1".into(),memory_budget_bytes:512*MIB,disk_budget_bytes:1024*1024*1024,stage_cache_bytes:CELL*CELL*24,spectrum_cache_bytes:64*MIB}
     }
     #[test]
     fn cinestill_detail_kernel_preflight_matches_resolved_pipeline() {

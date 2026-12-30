@@ -481,6 +481,50 @@ fn acquire(session: u64, operation: u64) -> Result<OperationLease> {
 pub fn plan(config: &DetailConfig) -> Result<ResourcePlan> {
     DetailContext::preflight(config).map_err(Into::into)
 }
+fn scoped_source(sources: &Path, source: &Path, original_grid: bool) -> Result<PathBuf> {
+    if source.is_absolute()
+        || source
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(BridgeError::InvalidScope);
+    }
+    let normalized: PathBuf = source.components().collect();
+    if normalized.as_os_str() != source.as_os_str() {
+        return Err(BridgeError::InvalidScope);
+    }
+    let source = if let Ok(relative) = source.strip_prefix("sources") {
+        if relative.as_os_str().is_empty() { return Err(BridgeError::InvalidScope); }
+        strict_path(&sources.join(relative), false)?
+    } else if original_grid {
+        // Borrow only the private, immutable RAW/HEIC linear spool. A relative path
+        // elsewhere in cache (or a sibling of the expected leaf) is never accepted.
+        let name = source.strip_prefix("photo-sources").ok().and_then(Path::to_str)
+            .and_then(|s| s.strip_suffix(".rgb"))
+            .and_then(|s| s.strip_prefix("raw-source-").or_else(|| s.strip_prefix("heic-source-")))
+            .ok_or(BridgeError::InvalidScope)?;
+        if name.len() != 36 || !name.bytes().enumerate().all(|(i,b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        }) { return Err(BridgeError::InvalidScope); }
+        let cache = sources.parent().and_then(Path::parent).ok_or(BridgeError::InvalidScope)?;
+        strict_path(&cache.join(source), false)?
+    } else {
+        return Err(BridgeError::InvalidScope);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(&source)
+            .map_err(|_| BridgeError::InvalidScope)?
+            .nlink()
+            != 1
+        {
+            return Err(BridgeError::InvalidScope);
+        }
+    }
+    Ok(source)
+}
 pub fn build(
     session: u64,
     operation: u64,
@@ -498,38 +542,7 @@ pub fn build(
     {
         return Err(BridgeError::InvalidRequest);
     }
-    if source.is_absolute()
-        || source
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(BridgeError::InvalidScope);
-    }
-    let relative = source
-        .strip_prefix("sources")
-        .map_err(|_| BridgeError::InvalidScope)?;
-    if relative.as_os_str().is_empty() {
-        return Err(BridgeError::InvalidScope);
-    }
-    let normalized: PathBuf = source.components().collect();
-    if normalized.as_os_str() != source.as_os_str() {
-        return Err(BridgeError::InvalidScope);
-    }
-    let source = strict_path(&lease.session.sources.join(relative), false)?;
-    if !source.starts_with(&lease.session.sources) || source == lease.session.sources {
-        return Err(BridgeError::InvalidScope);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fs::metadata(&source)
-            .map_err(|_| BridgeError::InvalidScope)?
-            .nlink()
-            != 1
-        {
-            return Err(BridgeError::InvalidScope);
-        }
-    }
+    let source = scoped_source(&lease.session.sources, source, config.original_grid)?;
     let context = DetailContext::build(
         config,
         &lease.session.data,
@@ -593,7 +606,7 @@ pub fn region_layout(session:u64, core:super::Rect) -> Result<(super::Rect,super
     if !context.resource_plan().region_output {return Err(BridgeError::Unsupported);}
     let (w,h)=(context.identity().width as usize,context.identity().height as usize);
     if !core.valid(w,h) { return Err(BridgeError::InvalidRequest); }
-    Ok((core,core.expand(1,w,h)))
+    Ok((core,context.region_sample(core).map_err(BridgeError::from)?))
 }
 /// Cheap tile shape query; does not begin/allocate an operation or output plane.
 pub fn tile_layout(session: u64, x: usize, y: usize) -> Result<(super::Rect, super::Rect)> {
@@ -634,6 +647,7 @@ mod tests {
         let mut p = crate::mobile::MobileParams::default();
         p.use_gpu = false;
         DetailConfig {
+            original_grid: false,
             gpu_attempt: true,
             region_output: true,
             initial_region: None,
@@ -648,6 +662,30 @@ mod tests {
             stage_cache_bytes: 2 * 1024 * 1024,
             spectrum_cache_bytes: 64 * 1024 * 1024,
         }
+    }
+    #[test]
+    fn original_grid_allows_only_leased_linear_spools_and_rejects_links() {
+        let root = root();
+        let sources = root.join("cache/detail-preview/sources");
+        let dir = root.join("cache/photo-sources");
+        fs::create_dir(&dir).unwrap();
+        for kind in ["raw", "heic"] {
+            let relative = PathBuf::from(format!("photo-sources/{kind}-source-01234567-89ab-cdef-abcd-0123456789ab.rgb"));
+            let file = root.join("cache").join(&relative);
+            fs::write(&file, b"test").unwrap();
+            assert!(scoped_source(&sources, &relative, false).is_err());
+            assert_eq!(scoped_source(&sources, &relative, true).unwrap(), file);
+            #[cfg(unix)]
+            {
+                fs::hard_link(&file, file.with_extension("linked")).unwrap();
+                assert!(scoped_source(&sources, &relative, true).is_err());
+            }
+        }
+        fs::write(dir.join("other.rgb"), b"test").unwrap();
+        for bad in ["photo-sources/other.rgb", "photo-sources/../other.rgb", "other.rgb"] {
+            assert!(scoped_source(&sources, Path::new(bad), true).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn precancel_is_preserved_and_operation_is_single_use() {

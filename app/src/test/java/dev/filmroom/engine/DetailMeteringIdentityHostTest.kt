@@ -18,6 +18,22 @@ class DetailMeteringIdentityHostTest {
             "linear-srgb-matrix-v1:assets","source-owner","partial",2,1,0.75
         ).json())
 
+    @Test fun onlyMeterEvAcceptsTheSameFloatBitsInShortAndWidenedDecimalForm() {
+        for((wide,short) in listOf(8.940812110900879 to 8.940812, 1.5399999618530273 to 1.54, (-0.11999988555908203) to (-0.119999886))) {
+            val expected=parameters().getJSONObject("previewMetering").put("ev",wide)
+            val actual=JSONObject(expected.toString()).put("ev",short)
+            assertFalse(jsonEquivalent(expected,actual))
+            assertTrue(detailParameterEquivalent("previewMetering",expected,actual))
+            for(key in listOf("filmExposureEv","brightnessEv","diffusionStrength"))
+                assertFalse(detailParameterEquivalent(key,wide,short))
+            actual.put("ev",Math.nextUp(wide.toFloat()).toDouble())
+            assertFalse(detailParameterEquivalent("previewMetering",expected,actual))
+            actual.put("ev",short.toString())
+            assertFalse(detailParameterEquivalent("previewMetering",expected,actual))
+            actual.put("ev",short).put("width",2.000000001)
+            assertFalse(detailParameterEquivalent("previewMetering",expected,actual))
+        }
+    }
     @Test fun independentlyParsedNestedMeteringIdentityIsEquivalentAcrossNumericTypesAndKeyOrder() {
         val expected=parameters();val original=expected.getJSONObject("previewMetering")
         val reversed=JSONObject();original.keys().asSequence().toList().reversed().forEach{reversed.put(it,original.get(it))}

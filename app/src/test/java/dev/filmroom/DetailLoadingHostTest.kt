@@ -92,7 +92,13 @@ class DetailLoadingHostTest {
                 photo.configureDetail(EditorDetailProvider{_,_->kotlinx.coroutines.awaitCancellation()})
                 photo.bindDetail(vm.state.value.photo,vm.state.value.parameters,true)
                 photo.pinch(3.0,photo.width/2.0,photo.height/2.0)
-                repeat(50){shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(10));Thread.sleep(2)}
+                // The whole-frame worker must relinquish the viewport before ROI
+                // can settle. Its dispatcher runs on a different clock from the looper.
+                for(attempt in 0 until 500){
+                    if(photo.detailStatus.phase==DetailPhase.Preparing)break
+                    shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(10))
+                    Thread.sleep(2)
+                }
                 assertEquals(DetailPhase.Preparing,photo.detailStatus.phase)
                 val render=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);root.draw(Canvas(render))
                 shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300));root.draw(Canvas(render))

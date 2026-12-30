@@ -56,6 +56,13 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeCreate(mu
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeCancel(_env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong) {let _=catch_unwind(AssertUnwindSafe(||mobile::cancel(handle)));}
+/// Capture before registering the idle callback. Cancellation immediately
+/// before JNI entry must not be mistaken for the start of a fresh frame.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeZoomGeneration(_env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong)->jlong {
+    catch_unwind(AssertUnwindSafe(||mobile::get(handle)
+        .map(|e|e.cancel_generation.load(Ordering::Acquire) as jlong).unwrap_or(-1))).unwrap_or(-1)
+}
 /// Best-effort cache retirement before the existing queue disk admission.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeTrimExportReuse(_env:JNIEnv<'_>,_this:JObject<'_>,handle:jlong,reserve:jlong) {
@@ -88,7 +95,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeZoomFrame
         let bytes=u64::try_from(external).map_err(|_|EngineError::new("INVALID_PARAMS","Invalid external size"))?;
         let engine=mobile::get(handle)?;
         let _guard=engine.render_lock.try_lock().map_err(|_|EngineError::new("ENGINE_BUSY","Render already active"))?;
-        let generation=engine.cancel_generation.load(Ordering::Acquire);
+        let generation=params.zoom_generation.unwrap_or_else(||engine.cancel_generation.load(Ordering::Acquire));
         mobile::refined::zoom_frame_fits(&engine,generation,width,height,bytes,&params)
     }));
     match result {
@@ -369,7 +376,7 @@ fn render_bitmap(mut env:JNIEnv<'_>,handle:jlong,src:JObject<'_>,dst:JObject<'_>
         }
         stage="acquire_handle";let engine=mobile::get(handle)?;
         let _guard=engine.render_lock.try_lock().map_err(|_|EngineError::new("ENGINE_BUSY","Only one render may run per handle"))?;
-        let generation=engine.cancel_generation.load(Ordering::Acquire);
+        let generation=params.zoom_generation.unwrap_or_else(||engine.cancel_generation.load(Ordering::Acquire));
         progress_job=Some(mobile::progress_begin(&engine,"preview"));mobile::progress_update(&engine,"preview",0,1);
         mobile::check_cancellation(&engine,generation)?;
         stage="validate_bitmaps";
@@ -477,7 +484,7 @@ fn render_linearbitmap(mut env:JNIEnv<'_>,handle:jlong,input:JByteBuffer<'_>,dst
         }
         stage="acquire_handle";let engine=mobile::get(handle)?;
         let _guard=engine.render_lock.try_lock().map_err(|_|EngineError::new("ENGINE_BUSY","Only one render may run per handle"))?;
-        let generation=engine.cancel_generation.load(Ordering::Acquire);
+        let generation=params.zoom_generation.unwrap_or_else(||engine.cancel_generation.load(Ordering::Acquire));
         progress_job=Some(mobile::progress_begin(&engine,"preview"));mobile::progress_update(&engine,"preview",0,1);
         mobile::check_cancellation(&engine,generation)?;
         stage="validate_buffers";let input_ptr=buffer(&mut env,&input,required,false)?;
@@ -587,7 +594,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeGetProgre
 }
 
 fn native_capabilities_json()->String {
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
 }
 #[cfg(test)]
 #[test]

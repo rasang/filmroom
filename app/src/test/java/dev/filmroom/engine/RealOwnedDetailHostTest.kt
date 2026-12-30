@@ -18,6 +18,54 @@ import java.nio.file.Files
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],manifest=Config.NONE)
 class RealOwnedDetailHostTest {
+    @Test fun actualOriginalGridJniBuildViewportAndRetirement()=runBlocking {
+        assumeTrue(System.getenv("FILMROOM_HOST_JNI_DIR")!=null && System.getenv("FILMROOM_REQUIRE_DETAIL_GPU")=="1")
+        val data=System.getenv("FILMROOM_DETAIL_DATA") ?: error("FILMROOM_DETAIL_DATA required")
+        val root=Files.createTempDirectory("real-original-detail").toFile().canonicalFile
+        try {
+            val dataDir=File(root,"files/engine-data")
+            File(data).copyRecursively(dataDir)
+            File(dataDir,".prepared-v2").writeText("test-assets")
+            val files=File(root,"cache/photo-sources").apply{mkdirs()}
+            val original=File(files,"original.dng").apply{writeText("immutable original marker")}
+            val linear=File(files,"raw-source-${java.util.UUID.randomUUID()}.rgb")
+            val w=4032
+            val h=3024
+            // A sparse 12MP input, with a non-uniform patch crossing both tile axes.
+            java.io.RandomAccessFile(linear,"rw").use {file->
+                file.setLength(w.toLong()*h*12)
+                val row=ByteBuffer.allocate(128*12).order(ByteOrder.LITTLE_ENDIAN)
+                repeat(128){i->row.putFloat(.1f+i/256f);row.putFloat(.18f);row.putFloat(.4f)}
+                for(y in 960 until 1088){
+                    file.seek((y.toLong()*w+960)*12)
+                    file.write(row.array())
+                }
+            }
+            val photo=PhotoSource(original,"source.dng","image/x-adobe-dng",w,h,original.length(),linearFile=linear)
+            val memory={NativeMemorySnapshot(6L*1024*1024*1024,0,false,8L*1024*1024*1024)}
+            val provider=OwnedDetailProvider(root,NativeDetailBridge,memory)
+            val parameters=EditorState(autoExposure=true,brightness=.25f)
+            PreviewMetering.resolve(photo,root,parameters.metering,memory)
+            val core=DetailRect(982,987,91,81)
+            val session=provider.open(photo,parameters,preferRegion=true,initialRegion=core,originalGrid=true)
+            try {
+                assertEquals(w,session.key.width)
+                assertEquals(h,session.key.height)
+                assertTrue(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty())
+                val tile=session.region(core){false}
+                assertEquals("wgpu",tile.actualBackend)
+                assertFalse(tile.cpuFallback)
+                assertEquals(DetailRect(981,986,93,83),tile.sample)
+                assertEquals(93,tile.bitmap.width)
+                assertEquals(83,tile.bitmap.height)
+                tile.bitmap.recycle()
+            } finally {session.close();session.awaitRetired()}
+            assertTrue(linear.isFile)
+            assertTrue(original.isFile)
+        } finally {root.deleteRecursively()}
+        Unit
+    }
+
     @Test fun actualOwnedJniBuildTileIdentityAndRetirement()=runBlocking {
         assumeTrue(System.getenv("FILMROOM_HOST_JNI_DIR")!=null)
         val data=System.getenv("FILMROOM_DETAIL_DATA") ?: error("FILMROOM_DETAIL_DATA required")
@@ -51,8 +99,14 @@ class RealOwnedDetailHostTest {
                 for(y in 0 until region.sample.height)for(x in 0 until region.sample.width)
                     assertEquals(tile.bitmap.getPixel(x+4,y+5),region.bitmap.getPixel(x,y))
                 region.bitmap.recycle();tile.bitmap.recycle()
-            } finally {session.close()}
-            withTimeout(5000){while(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isNotEmpty())delay(10)}
+            } finally {
+                session.close()
+                // A successful working grid is retained by the photo, not the session.
+                // Retire both owners before asserting that no leased file survives.
+                photo.clearLinearPreview()
+                withTimeout(5000){session.awaitRetired();photo.detailGridCache.awaitRetirements()}
+            }
+            assertTrue(File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty())
             assertTrue(original.exists());assertTrue(linear.exists())
             assertTrue(File(root,"cache/detail-preview/sessions").listFiles().orEmpty().isEmpty())
         }finally{root.deleteRecursively()}

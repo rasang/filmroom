@@ -15,6 +15,23 @@ object NativeMemoryPolicy {
     const val REFINED_PREVIEW_EDGE=1536
     /** Explicit zoom-only tier. Does not alter ordinary previews or admission budgets. */
     const val ZOOM_REFINED_MAX_EDGE=3072
+    const val MAX_ZOOM_BUDGET_MIB=1024
+    /** Only the optional 3072 grid may use these larger envelopes. Requiring
+     * both physical RAM and four times the requested free headroom keeps a
+     * large device under pressure on exactly the ordinary admission policy.
+     * Thresholds allow for firmware reservations on 6 and 8 GiB devices. */
+    fun chooseZoomBudgetMiB(memory:NativeMemorySnapshot):Int? {
+        val ordinary=chooseBudgetMiB(memory.availableBytes,memory.thresholdBytes,memory.lowMemory) ?: return null
+        if(memory.lowRamDevice || memory.totalBytes<memory.availableBytes)return ordinary
+        val headroom=(memory.availableBytes-memory.thresholdBytes)/MIB
+        return when {
+            memory.totalBytes>=7L*1024*MIB && headroom>=4L*MAX_ZOOM_BUDGET_MIB -> MAX_ZOOM_BUDGET_MIB
+            memory.totalBytes>=5L*1024*MIB && headroom>=4L*768 -> 768
+            else -> ordinary
+        }
+    }
+    internal fun validRefinementBudget(budgetMiB:Int,edge:Int):Boolean =
+        budgetMiB in 128..512 || (edge==ZOOM_REFINED_MAX_EDGE && (budgetMiB==768 || budgetMiB==MAX_ZOOM_BUDGET_MIB))
     /** Both JNI paths write RGBA. Input is either a second RGBA bitmap or
      * RGB f32 (including every pre-imaging composite). Native rechecks real
      * strides and buffer capacities once those allocations exist. */
@@ -26,7 +43,7 @@ object NativeMemoryPolicy {
      * addition to the 60 B/px full-frame working set and external buffers.
      * The native planner also admits the actual halo, field and tile sizes. */
     fun zoomFrameFloorFits(width:Int,height:Int,budgetMiB:Int,linearInput:Boolean=true):Boolean {
-        require(budgetMiB in 128..512)
+        require(validRefinementBudget(budgetMiB,ZOOM_REFINED_MAX_EDGE))
         val external=zoomExternalFloorBytes(width,height,linearInput)
         return 96L*MIB+width.toLong()*height*60L+external+272L<=budgetMiB.toLong()*MIB
     }

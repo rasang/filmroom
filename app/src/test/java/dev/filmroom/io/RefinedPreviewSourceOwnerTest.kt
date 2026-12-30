@@ -46,6 +46,19 @@ class RefinedPreviewSourceOwnerTest {
         old();next.close();assertFalse(current.isRecycled);assertTrue(h.reserved>0)
         h.owner.close();assertTrue(current.isRecycled);assertEquals(0L,h.reserved)
     }
+    @Test fun retiringMaximumInputPinsTheBorrowAndNeverRetiresANewerWarmInput()=runBlocking {
+        val h=Harness();val photo=photo()
+        val hd=h.owner.acquire(photo,3072);val image=hd.input.bitmap!!
+        h.owner.retire(hd.sourceToken)
+        assertFalse(image.isRecycled);assertTrue(h.reserved>0)
+        val warm=h.owner.acquire(photo,2048);val current=warm.input.bitmap!!
+        h.owner.retire(hd.sourceToken)
+        hd.close();warm.close()
+        assertTrue(image.isRecycled);assertFalse(current.isRecycled)
+        h.owner.acquire(photo,2048).use{assertSame(current,it.input.bitmap)}
+        assertEquals(2,h.loads)
+        h.owner.close();assertTrue(current.isRecycled);assertEquals(0L,h.reserved)
+    }
     @Test fun cacheDenialKeepsActiveBorrowButRetainsNothingAfterIt()=runBlocking {
         val h=Harness();h.reject=true;val photo=photo()
         val first=h.owner.acquire(photo);val image=first.input.bitmap!!

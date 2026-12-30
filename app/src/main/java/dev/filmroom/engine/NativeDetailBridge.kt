@@ -44,7 +44,8 @@ internal object DetailNativeContract {
 internal object DetailBackendContract {
     const val CPU_ALGORITHM="owned-detail-v1-f64-fixed256-gutter1"
     const val GPU_ALGORITHM="owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1"
-    fun validate(response:org.json.JSONObject,requestedGpu:Boolean) {
+    const val ORIGINAL_ALGORITHM="owned-detail-v3-original-preview-f32-gutter1"
+    fun validate(response:org.json.JSONObject,requestedGpu:Boolean,originalGrid:Boolean=false) {
         val b=response.getJSONObject("backend")
         val algorithm=response.getJSONObject("identity").getString("algorithm")
         val quality=response.getString("quality")
@@ -52,9 +53,9 @@ internal object DetailBackendContract {
         val batches=if(count is Int || count is Long)(count as Number).toLong() else -1L
         val reason=b.opt("reason")
         val valid=b.opt("requestedGpu")==requestedGpu && reason is String && reason.matches(Regex("[a-z0-9_]{1,96}")) && when(b.optString("actualBackend")) {
-            "cpu" -> algorithm==CPU_ALGORITHM && quality=="ExactSameWorkingGrid" &&
+            "cpu" -> !originalGrid && algorithm==CPU_ALGORITHM && quality=="ExactSameWorkingGrid" &&
                 b.opt("cpuFallback")==requestedGpu && b.optString("acceleratedStage")=="none" && batches==0L
-            "wgpu" -> requestedGpu && algorithm==GPU_ALGORITHM && quality=="ApproximateSameWorkingGrid" &&
+            "wgpu" -> requestedGpu && algorithm==(if(originalGrid)ORIGINAL_ALGORITHM else GPU_ALGORITHM) && quality=="ApproximateSameWorkingGrid" &&
                 b.opt("cpuFallback")==false && b.optString("acceleratedStage")=="full-resident-detail-chain" && batches>0L
             else -> false
         }

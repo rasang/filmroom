@@ -12,6 +12,7 @@ internal fun admitDetailOutput(
     base:JSONObject,preferRegion:Boolean,
     plan:(String)->JSONObject,retain:(Long)->RetainedNativeWork
 ):DetailOutputAdmission {
+    val original=base.optBoolean("originalGrid",false)
     fun attempt(region:Boolean,gpuAttempt:Boolean):DetailOutputAdmission {
         val request=JSONObject(base.toString()).also {
             if(region)it.put("regionOutput",true) else it.remove("regionOutput")
@@ -19,10 +20,18 @@ internal fun admitDetailOutput(
             if(gpuAttempt)it.remove("gpuAttempt") else it.put("gpuAttempt",false)
         }.toString()
         val p=plan(request);val peak=p.getLong("peakReservedBytes")
-        if(p.getInt("maxDimension")!=1536 || peak<=0 || p.optBoolean("regionOutput",false)!=region ||
+        if(p.getInt("maxDimension")!=(if(original)dev.filmroom.io.PhotoLimits.MAX_SOURCE_EDGE else 1536) ||
+            (original && (!p.optBoolean("gpuAttempt") || peak>base.getLong("memoryBudgetBytes"))) ||
+            peak<=0 || p.optBoolean("regionOutput",false)!=region ||
             (!gpuAttempt && p.optBoolean("gpuAttempt",false)))throw DetailUnavailable("INVALID_RESULT")
-        val reservation=retain(Math.addExact(peak,(if(region)12L else 8L)*1024*1024))
+        val reservation=retain(Math.addExact(peak,(if(original)18L else if(region)12L else 8L)*1024*1024))
         try{return DetailOutputAdmission(request,region,reservation)}catch(t:Throwable){runCatching{reservation.close()};throw t}
+    }
+    // An original-size CPU or legacy plan must never be attempted after rejection.
+    if(original) {
+        if(!preferRegion || !base.getJSONObject("parameters").optBoolean("useGpu") ||
+            !base.optBoolean("gpuAttempt",true))throw DetailUnavailable("UNSUPPORTED")
+        return attempt(true,true)
     }
     val regions=if(preferRegion)listOf(true,false) else listOf(false)
     val gpuRequested=base.getJSONObject("parameters").optBoolean("useGpu",true)

@@ -39,7 +39,9 @@ class RegionScheduler(
     val hasDemand get()=demand!=null
     fun update(k:RenderKey,visible:PixelRect?) {
         mainOnly();check(!closed)
-        require(maxOf(k.virtualFullWidth,k.virtualFullHeight)<=1536)
+        if(k.algorithmRevision==ORIGINAL_REGION_REVISION) {
+            require(dev.filmroom.io.PhotoLimits.validSource(k.virtualFullWidth,k.virtualFullHeight))
+        } else require(maxOf(k.virtualFullWidth,k.virtualFullHeight)<=1536)
         visible?.let{require(it.left>=0 && it.top>=0 && it.right<=k.virtualFullWidth && it.bottom<=k.virtualFullHeight && it.width>0 && it.height>0)}
         if(k!=key || visible!=demand){
             token.set(true);token=AtomicBoolean(false);failed=null;lastError=null;lastFailure=null
@@ -51,6 +53,10 @@ class RegionScheduler(
     fun setPaused(value:Boolean){mainOnly();if(closed)return;paused=value;if(!paused)pump()}
     fun drawableTiles():List<TileResult>{
         mainOnly();val d=demand ?: return emptyList()
+        // Only a complete visible area can replace the stable underlay. A
+        // partial overlap would make a hard seam between two sampling grids.
+        if(key?.algorithmRevision==ORIGINAL_REGION_REVISION)
+            return listOfNotNull(coveringKey()?.let{cache[it]})
         // Reuse one same-science overlapping region while its replacement is pending;
         // uncovered pixels continue to show the underlay, never a stretched crop.
         val hit=coveringKey() ?: cache.keys.maxByOrNull { r ->

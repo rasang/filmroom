@@ -3,8 +3,8 @@
 The optional ABI 1 entry points `nativeRenderRefinedBitmap` and
 `nativeRenderRefinedLinearBitmap` accept at most 1536 on each axis for ordinary preview.
 Explicit zoom requests retain their separate 2048 and 3072 limits. They retain
-ordinary preview JSON and sRGB RGBA8 output. Existing preview caps, budget
-checks, 512 quick frames, export/detail APIs and 33-cube calibration are unchanged.
+ordinary preview settings and sRGB RGBA8 output. The 512 quick path, export
+limits and 33-cube calibration are unchanged.
 
 The high-resolution route requires healthy GPU execution and, when enabled,
 shared whole-photo AE. Admission or execution failure returns an error and leaves
@@ -18,9 +18,22 @@ A 3072 request first checks the minimum full-frame charge. On libraries with
 `zoomPlanAbi=1`, the worker probes the actual halo, global fields and GPU binding
 limits before decoding a new source. A definite rejection leaves a completed
 2048 frame available. Render admission still checks the real input, strides and
-capacities. Zoom-out hides the result immediately. A matching photo revision,
-settings and aspect may reuse it for three seconds. Pressure, export, changing
-photos and leaving the foreground revoke the relevant leases.
+capacities. An eligible still at fit can keep the matching higher-resolution
+frame visible. With the idle upgrade disabled, zoom-out hides it and permits
+three seconds of warm reuse. Pressure, export, changing photos and leaving
+the foreground revoke the relevant leases. A 3072 input retires after its
+borrow, independently of the displayed bitmap.
+
+The fit upgrade waits for a completed 1536 base and 650 ms of quiet. A pinch
+requests 2048 after 250 ms of settling, then 3072 at 2x. These operations
+borrow an idle worker and cannot queue behind a foreground request. A busy
+worker permits two delayed retries. Cancellation advances the generation of
+the independent zoom handle. The generation captured before registration is
+checked at JNI entry, so a late start cannot miss cancellation.
+Automatic 2048 work, extended 3072 work and original-grid detail check for
+a further 259 MiB of spare capacity for the next interactive frame. The
+check includes a possible stage candidate and safety margin. The ledger
+does not charge the spare twice.
 
 A read-only direct `LinearPreview` stays pinned and immutable through the
 synchronous refined JNI call. The sole writable owner finishes constructing it
@@ -46,13 +59,19 @@ can borrow the result once ready. Other foreground work can preempt the read.
 Source replacement, pressure, lifecycle changes and timeout cancel it.
 Platform bitmap decodes and pre-imaging borders retain their on-demand path.
 
-The active budget remains 128–512 MiB. The initial admission uses
-`gpu_export::tile_plan`. Plan ABI 3 gives the prepass and main grids separately.
+Ordinary work keeps the 128–512 MiB budget. Only an explicit maximum
+zoom request with `zoomBudgetAbi=1` can use 768 or 1024 MiB. The two tiers
+require at least 5 or 7 GiB total and 3 or 4 GiB available above the system
+threshold, respectively. Low-RAM devices retain ordinary admission. A fresh
+snapshot, live reservations and the actual GPU plan must all admit the work.
+Extended plans limit an expanded tile to 1,048,576 pixels and prepay the
+tile-local scanner planes. Plan ABI 3 reports separate prepass and main grids.
 Both Rust and Kotlin count the largest clipped expansion and actual overlap of
 each grid. The pointwise camera prepass can regroup independent, complete
 GPU boxes within that pixel limit. It keeps the summation order inside each
 box and clips only at image edges. Highlight and print prepasses keep the
-original grid. Only completed fields enter the main pass. At 2048 the planner
+original grid. Only completed fields enter the main pass. At 2048 and in
+extended 3072 plans the planner
 also checks the transposed grid under the same binding and memory limits. It
 uses it only for strictly fewer tiles without additional expanded work or
 loss of an existing cache level. Image coordinates never transpose.
@@ -83,6 +102,17 @@ retain their own separate charges. After the full stage lease succeeds,
 the zoom engine may request a revocable 8 MiB lease for prepared spectral
 data at 2048. It can reuse that preparation from a successful 3072 probe
 through the matching render. A rejected probe leaves the 2048 result intact.
+
+## Original-resolution visible region
+
+`originalGridAbi=1` enables a separate GPU-only layer from 3x on an
+untransformed still. A complete matching zoom frame remains visible during
+preparation. The viewport must fit within 4,718,592 samples including its
+gutter and 4096 per axis. Use the whole-photo meter and global optical
+fields, full sensor geometry and absolute grain positions. The original
+source stays leased through native drain. Failed original-grid admission
+keeps the whole frame visible. It cannot switch to a differently sampled
+grid or to a full-size CPU render.
 
 ## Reusing completed stages
 

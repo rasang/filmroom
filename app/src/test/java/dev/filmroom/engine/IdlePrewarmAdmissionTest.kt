@@ -6,6 +6,112 @@ import org.junit.Test
 
 class IdlePrewarmAdmissionTest {
     private val roomy=NativeMemorySnapshot(4L*1024*1024*1024,0,false)
+    @Test fun highZoomLeavesRoomForQuickWithoutChargingItsBytesTwice()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val mib=NativeMemoryPolicy.MIB
+        val quick=NativeWorkReservations.quickAdmissionBytes()
+        assertEquals(259L*mib,quick)
+        val capacity=(roomy.availableBytes-64L*mib)/2
+        val nominal=1024L*mib
+        val charge=nominal+NativeWorkReservations.SAFETY_BYTES
+        var evictions=0
+        val retained=limiter.retain(capacity-charge-quick,roomy){evictions++}
+        limiter.retain(1L,roomy).use {
+            assertNull(limiter.tryRunIdle(nominal,roomy,{},quick){error("not enough room for QUICK")})
+            assertEquals("usual",limiter.tryRunIdle(512L*mib,roomy,{}){"usual"})
+        }
+        var preemptions=0
+        withTimeout(5000) {
+            limiter.tryRunIdle(nominal,roomy,{preemptions++},quick){
+                assertEquals(capacity-quick,limiter.reservedBytes())
+                assertThrows(NativeWorkUnavailable::class.java) {
+                    limiter.retainWithHeadroom(1L,roomy,quick){evictions++}
+                }
+                limiter.run(quick-NativeWorkReservations.SAFETY_BYTES,{roomy}){
+                    assertEquals(2,limiter.activeCount())
+                    assertEquals(capacity,limiter.reservedBytes())
+                }
+                assertEquals(1,preemptions)
+            }
+        }
+        assertEquals(0,evictions)
+        retained.close()
+        assertEquals(0L,limiter.reservedBytes())
+    }
+    @Test fun automatic2048CacheRechecksSpareWithoutConstrainingManualWork()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val mib=NativeMemoryPolicy.MIB
+        val threshold=NativeMemorySnapshot(1664L*mib,0L,false) // 416 MiB active, 800 MiB ledger
+        val quick=NativeWorkReservations.quickAdmissionBytes()
+        val size=416L*mib
+        assertEquals("fit",limiter.tryRunIdle(size,threshold,{},quick){
+            limiter.retainWithHeadroom(109L*mib,threshold,quick).use {
+                assertEquals(541L*mib,limiter.reservedBytes())
+                assertThrows(NativeWorkUnavailable::class.java){
+                    limiter.retainWithHeadroom(1L,threshold,quick)
+                }
+            }
+            "fit"
+        })
+        assertEquals("manual",limiter.tryRunIdle(size,threshold,{}){
+            limiter.retain(110L*mib,threshold).use {assertEquals(542L*mib,limiter.reservedBytes())}
+            "manual"
+        })
+        assertEquals(0L,limiter.reservedBytes())
+    }
+    @Test fun zoomYieldsOnlyItsWorkerAndRetainsChargeThroughDrain()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        val started=CompletableDeferred<Unit>()
+        val drained=CompletableDeferred<Unit>()
+        val cancellations=java.util.concurrent.atomic.AtomicInteger()
+        val owner=async {
+            try {
+                withContext(Dispatchers.Default) {
+                    val gate=ZoomPreemption(currentCoroutineContext().job){cancellations.incrementAndGet()}
+                    try {
+                        limiter.tryRunIdle(1024L*NativeMemoryPolicy.MIB,roomy,gate::preempt){
+                            started.complete(Unit)
+                            withContext(NonCancellable){drained.await()}
+                            currentCoroutineContext().ensureActive()
+                        }
+                    } finally {gate.close()}
+                }
+                fail("expected preemption")
+            } catch(_:ZoomPreempted) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        started.await()
+        try {
+            limiter.run(256L*NativeMemoryPolicy.MIB,{roomy}) {
+                limiter.preemptIdle()
+                assertEquals(1,cancellations.get())
+                assertTrue(owner.isActive)
+                assertEquals(2,limiter.activeCount())
+                assertEquals((1040L+272)*NativeMemoryPolicy.MIB,limiter.reservedBytes())
+            }
+            assertEquals(1040L*NativeMemoryPolicy.MIB,limiter.reservedBytes())
+        } finally {drained.complete(Unit)}
+        owner.await()
+        assertFalse(owner.isCancelled)
+        assertEquals(0,limiter.activeCount())
+        assertEquals(0L,limiter.reservedBytes())
+    }
+    @Test fun delayedPreemptionCannotInvalidateTheFollowingFrame()=runBlocking {
+        val limiter=NativeWorkLimiter()
+        var cancellations=0
+        val gate=ZoomPreemption(currentCoroutineContext().job){cancellations++}
+        val delayed=gate::preempt
+        try {
+            assertEquals("old",limiter.tryRunIdle(768L*NativeMemoryPolicy.MIB,roomy,delayed){"old"})
+        } finally {gate.close()}
+        assertEquals("new",limiter.tryRunIdle(768L*NativeMemoryPolicy.MIB,roomy,{}){
+            delayed()
+            currentCoroutineContext().ensureActive()
+            "new"
+        })
+        assertEquals(0,cancellations)
+    }
     @Test fun idleUsesSamePassiveAndActiveBudgetWithoutEvicting()=runBlocking {
         val limiter=NativeWorkLimiter();var pressure=0
         val retained=limiter.retain(8L*NativeMemoryPolicy.MIB,roomy){pressure++}

@@ -9,7 +9,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Admission estimates, not allocator caps or a guarantee against Android killing the process. */
-data class NativeMemorySnapshot(val availableBytes:Long,val thresholdBytes:Long,val lowMemory:Boolean)
+data class NativeMemorySnapshot(val availableBytes:Long,val thresholdBytes:Long,val lowMemory:Boolean,
+    val totalBytes:Long=0L,val lowRamDevice:Boolean=false)
 class NativeWorkUnavailable:Exception("Native working-memory admission unavailable")
 /** Full peak + safety are prepaid; a run borrows only one worker slot. */
 interface RetainedNativeWork:AutoCloseable {
@@ -28,12 +29,14 @@ object NativeWorkReservations {
     /** Read-only retry gate; does not raise capacity or alter reservation accounting. */
     fun detailRetryIdle():Boolean=limiter.activeCount()==0
     fun preemptIdle()=limiter.preemptIdle()
-    suspend fun <T:Any> tryRunIdle(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPreempt:()->Unit,work:suspend ()->T):T? = limiter.tryRunIdle(estimatedBytes,memory(),onPreempt,work)
+    suspend fun <T:Any> tryRunIdle(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPreempt:()->Unit,
+        minimumSpareBytes:Long=0L,work:suspend ()->T):T? =
+        limiter.tryRunIdle(estimatedBytes,memory(),onPreempt,minimumSpareBytes,work)
     val unavailableMemory=NativeMemorySnapshot(0,0,true)
     fun snapshot(context:Context):NativeMemorySnapshot {
         val manager=context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info=ActivityManager.MemoryInfo();manager.getMemoryInfo(info)
-        return NativeMemorySnapshot(info.availMem,info.threshold,info.lowMemory)
+        return NativeMemorySnapshot(info.availMem,info.threshold,info.lowMemory,info.totalMem,manager.isLowRamDevice)
     }
     suspend fun <T> run(estimatedBytes:Long,memory:()->NativeMemorySnapshot,work:suspend ()->T):T = limiter.run(estimatedBytes,memory,work)
     internal fun <T : Any> tryRunOptional(estimatedBytes: Long, memory: NativeMemorySnapshot, work: () -> T): T? =
@@ -41,12 +44,19 @@ object NativeWorkReservations {
     /** Passive contexts consume bytes, never worker slots. Admission fails instead of waiting on itself. */
     fun retainForDetail(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPressure:(()->Unit)?=null):RetainedNativeWork = limiter.retainForWork(estimatedBytes,memory(),onPressure)
     fun retain(estimatedBytes:Long,memory:()->NativeMemorySnapshot,onPressure:(()->Unit)?=null):AutoCloseable = limiter.retain(estimatedBytes,memory(),onPressure)
+    internal fun retainWithHeadroom(bytes:Long,memory:NativeMemorySnapshot,minimumSpareBytes:Long,
+        onPressure:(()->Unit)?=null):AutoCloseable = limiter.retainWithHeadroom(bytes,memory,minimumSpareBytes,onPressure)
     fun previewEstimate(width:Int,height:Int):Long {
         require(width in 1..NativeMemoryPolicy.DETAIL_PREVIEW_EDGE && height in 1..NativeMemoryPolicy.DETAIL_PREVIEW_EDGE)
         // Matches native MEMORY_FIXED_ESTIMATE_BYTES + MEMORY_ESTIMATE_BYTES_PER_PIXEL.
         // Include direct float input/output and displayed result, although allocated
         // before JNI. The limiter adds another per-operation safety allowance.
         return 96L*NativeMemoryPolicy.MIB+width.toLong()*height*(512L+24L+4L)
+    }
+    /** Same maximum active charge as the editor, including a new stage candidate. */
+    internal fun quickAdmissionBytes():Long {
+        val edge=NativeMemoryPolicy.QUICK_PREVIEW_EDGE
+        return previewEstimate(edge,edge)+PreviewStageCacheOwner.candidateBytes(edge,edge)+SAFETY_BYTES
     }
 }
 
@@ -86,9 +96,11 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
      * owner. A real admission first invalidates this work outside the ledger lock.
      * Bytes and slot remain charged until the synchronous native call returns. */
     fun preemptIdle(){val callback=synchronized(lock){idlePreempt};runCatching{callback?.invoke()}}
-    suspend fun <T:Any> tryRunIdle(estimate:Long,memory:NativeMemorySnapshot,onPreempt:()->Unit,work:suspend ()->T):T? {
+    suspend fun <T:Any> tryRunIdle(estimate:Long,memory:NativeMemorySnapshot,onPreempt:()->Unit,
+        minimumSpareBytes:Long=0L,work:suspend ()->T):T? {
         val lease=synchronized(lock) {
             require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
+            require(minimumSpareBytes>=0L)
             // Read only atomics/StateFlow here. Queue activity is published before
             // preemptIdle takes this same lock, closing check/register races.
             if(!idleAllowed())return null
@@ -96,6 +108,9 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)memory.availableBytes-memory.thresholdBytes else 0L
             val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
             if(memory.lowMemory || count!=0 || foregroundWaiters!=0 || idlePreempt!=null || evicting.isNotEmpty() || charge>capacity || reserved>capacity-charge)return null
+            // Check free room only. Foreground work must be able to use these
+            // bytes while a cancelled, synchronous GPU call is still draining.
+            if(minimumSpareBytes>capacity-charge-reserved)return null
             count++;reserved+=charge;idlePreempt=onPreempt
             Lease {release {idlePreempt=null;count--;reserved-=charge;check(count>=0&&reserved>=0)}}
         }
@@ -104,17 +119,23 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     private fun foregroundWaiting(){synchronized(lock){foregroundWaiters++};preemptIdle()}
     private fun foregroundReady(){release {foregroundWaiters--;check(foregroundWaiters>=0)}}
     fun retain(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):AutoCloseable {
-        val unreserve = reserve(estimate, memory, onPressure)
+        return retainWithHeadroom(estimate,memory,0L,onPressure)
+    }
+    internal fun retainWithHeadroom(estimate:Long,memory:NativeMemorySnapshot,minimumSpareBytes:Long,
+        onPressure:(()->Unit)?=null):AutoCloseable {
+        val unreserve = reserve(estimate, memory, onPressure, minimumSpareBytes)
         return Lease { release(unreserve) }
     }
     /** Return the locked part of release so a retained worker can return both
      * its slot and its bytes atomically, then wake listeners outside the lock. */
-    private fun reserve(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?):()->Unit=synchronized(lock) {
+    private fun reserve(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?,minimumSpareBytes:Long=0L):()->Unit=synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
+        require(minimumSpareBytes>=0L)
         val headroom=if(memory.thresholdBytes>=0 && memory.availableBytes>memory.thresholdBytes)
             memory.availableBytes-memory.thresholdBytes else 0L
         val capacity=(headroom-64L*NativeMemoryPolicy.MIB).coerceAtLeast(0)/2
-        if(memory.lowMemory || estimate>capacity || reserved>capacity-estimate)throw NativeWorkUnavailable()
+        if(memory.lowMemory || estimate>capacity || reserved>capacity-estimate ||
+            minimumSpareBytes>capacity-estimate-reserved)throw NativeWorkUnavailable()
         reserved+=estimate
         val id=++passiveSerial;if(onPressure!=null)passive[id]=onPressure
         return@synchronized { reserved-=estimate;passive.remove(id);evicting.remove(id);check(reserved>=0) }

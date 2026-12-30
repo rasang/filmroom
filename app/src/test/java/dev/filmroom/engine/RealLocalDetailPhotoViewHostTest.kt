@@ -58,6 +58,7 @@ class RealLocalDetailPhotoViewHostTest {
             File("build/ui-host-renders/local-detail-real-jni.png").apply{parentFile?.mkdirs()}.outputStream().use{rendered.compress(Bitmap.CompressFormat.PNG,100,it)}
             val key=view.detailKey;view.pan(-30.0,0.0);assertEquals(key,view.detailKey)
             view.setForeground(false);assertNull(view.detailKey)
+            source.clearLinearPreview() // release the source-owned grid as well
             await{File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty()}
             assertTrue(original.exists());assertTrue(linear.exists());assertFalse(underlay.isRecycled)
         }finally{view.close();root.deleteRecursively();Files.deleteIfExists(trustedAlias.toPath());aliasParent.delete()}

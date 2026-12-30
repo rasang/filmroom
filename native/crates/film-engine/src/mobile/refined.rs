@@ -9,6 +9,7 @@ pub(crate) use cache::{Cache, MAX_CACHE_BYTES};
 use super::*;
 pub const MAX_EDGE:u32=1536;
 pub const ZOOM_MAX_EDGE:u32=3072;
+pub(crate) fn extended_budget(mib:u32)->bool {matches!(mib,768|1024)}
 const FULL_FRAME_BYTES_PER_PIXEL:u64=60;
 #[derive(Clone,Copy,Debug,Default,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -276,6 +277,10 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             for yy in y..y+h {let begin=((yy*width+x)*3)as usize;out.extend_from_slice(&input[begin..begin+w as usize*3]);}
             Some(out)
         };
+        // A drained, preempted zoom can report None at a controlled GPU
+        // checkpoint. Preserve the completion guard ahead of cancellation.
+        let interrupted=||check_cancellation(engine,generation).err()
+            .unwrap_or_else(||error("GPU_EXECUTION_FAILED"));
         let field_start=Instant::now();
         let fields=if replay {
             DiffusionScatteredFields::default()
@@ -285,7 +290,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             reused
         } else {
             pipe.diffusion_scattered_fields_gpu_preview_bounded([width,height],[prepass.width,prepass.rows],limit,
-                read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(||error("GPU_EXECUTION_FAILED"))?
+                read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(interrupted)?
         };
         prepass_us=field_start.elapsed().as_micros() as u64;
         check_cancellation(engine,generation)?;
@@ -317,7 +322,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             let mut tile=source.tile([left,top,w,h],[x,y,endx-x,endy-y],&mut pixels)
                 .ok_or_else(||error("INVALID_DIMENSIONS"))?;
             pipe.process_gpu_preview_into(&mut tile,gpu,Some(&fields),
-                ||check_cancellation(engine,generation).is_ok()).ok_or_else(||error("GPU_EXECUTION_FAILED"))?;
+                ||check_cancellation(engine,generation).is_ok()).ok_or_else(interrupted)?;
             check_cancellation(engine,generation)?;
         }}
         check_cancellation(engine,generation)?;
@@ -443,6 +448,44 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         assert_eq!(outside_bytes(2048,1536,2048*1536*16).unwrap(),2048*1536*76);
         assert!(outside_bytes(3072,3072,u64::MAX).is_err());
     }
+    #[test]
+    fn extra_budgets_are_reserved_for_the_explicit_maximum_zoom() {
+        for budget in [513, 767, 768, 769, 1023, 1024, 1025] {
+            let mut p=MobileParams::default();
+            p.memory_budget_mi_b=budget;
+            assert!(p.validate().is_err());
+            p.zoom_refinement_edge=Some(2048);
+            assert!(p.validate().is_err());
+            p.zoom_refinement_edge=Some(3072);
+            assert_eq!(p.validate().is_ok(),matches!(budget,768|1024));
+            assert!(p.check_preview_budget(64).is_err());
+            p.mode="export".into();
+            assert!(p.validate().is_err());
+            #[cfg(feature="adreno-gpu")]
+            assert!(crate::gpu_export::tile_plan(2304,3072,184,budget,128<<20,0).is_err());
+        }
+        let stamp=r#"{"zoomRefinementEdge":3072,"zoomGeneration":42,"memoryBudgetMiB":768}"#;
+        let p=MobileParams::parse(stamp).unwrap();
+        assert_eq!(p.zoom_generation,Some(42));
+        assert!(!serde_json::to_string(&p).unwrap().contains("zoomGeneration"));
+        assert!(MobileParams::parse(r#"{"zoomGeneration":0}"#).is_err());
+    }
+    #[cfg(feature="adreno-gpu")]
+    #[test]
+    fn zoom_tile_envelope_never_lifts_normal_export_or_binding_limits() {
+        let (w,h,halo)=(2304,3072,184);
+        let arrays=76*u64::from(w)*u64::from(h);
+        let fields=64<<20;
+        for budget in [768,1024] {
+            let plan=crate::gpu_export::zoom_tile_plan(w,h,halo,budget,128<<20,arrays+fields).unwrap();
+            let pixels=u64::from(plan.expanded_width)*u64::from(plan.expanded_rows);
+            assert!(pixels<=1024*1024);
+            assert_eq!(plan.estimated_bytes,arrays+fields+MEMORY_FIXED_ESTIMATE_BYTES+272*pixels);
+            assert!(plan.estimated_bytes<=u64::from(budget)<<20);
+            assert!(crate::gpu_export::zoom_tile_plan(w,h,halo,budget,1024,arrays+fields).is_err());
+            assert!(crate::gpu_export::zoom_tile_plan(w,h,halo,budget,128<<20,u64::MAX).is_err());
+        }
+    }
     #[test] fn refined_geometry_is_separate_from_legacy(){assert_eq!(required_bytes(1536,1536).unwrap(),1536*1536*12);assert!(super::super::required_bytes(1536,1536).is_err());for (w,h) in [(0,1),(1,0),(1537,1),(1,1537),(-1,1)]{assert!(required_bytes(w,h).is_err());}}
     #[test] fn external_buffers_and_overflow_are_charged(){assert_eq!(outside_bytes(1536,1536,1536*1536*16).unwrap(),1536*1536*76);assert!(outside_bytes(1,1,u64::MAX).is_err());}
     #[cfg(feature="adreno-gpu")]
@@ -492,6 +535,60 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         assert!(full_chain_gpu().unwrap().is_healthy());
         eprintln!("actual refined {width}x{height} diffusion={diffusion} ms={} batches={} plan={plan:?}",result.elapsed_ms,result.gpu.gpu_batches);
         drop(lock);destroy(id);
+    }
+    #[cfg(feature="adreno-gpu")]
+    #[test]
+    #[ignore="Explicit 3072 GPU execution, run alone"]
+    fn actual_zoom_3072_portra_mist_and_cancel_reentry() {
+        assert_eq!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(),Ok("1"));
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let id=create(path.to_str().unwrap()).unwrap();
+        let engine=get(id).unwrap();
+        let lock=engine.render_lock.lock().unwrap();
+        for (w,h,budget) in [(2304u32,3072u32,768u32),(3072,2048,1024),(3072,2304,1024),(3072,3072,1024)] {
+            let mut p=MobileParams::default();
+            p.zoom_refinement_edge=Some(3072);
+            p.diffusion_filter="black_pro_mist".into();
+            p.diffusion_strength=1.54;
+            p.print_exposure_ev=-0.12;
+            p.metering="average".into();
+            p.auto_exposure=true;
+            p.preview_metering=Some(PreviewMetering{
+                algorithm:PREVIEW_METERING_ALGORITHM.into(),source_revision:"photo".into(),
+                mapping_revision:"full".into(),data_revision:"bundled".into(),owner:"fixture".into(),
+                method:p.metering.clone(),width:256,height:192,ev:2.1253903,
+            });
+            let external=u64::from(w)*u64::from(h)*16;
+            let stale=engine.cancel_generation.load(Ordering::Acquire);
+            p.memory_budget_mi_b=512;
+            let probe=|generation:u64,p:&MobileParams|zoom_frame_fits(&engine,generation,w as i32,h as i32,external,p);
+            assert_eq!(probe(stale,&p).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");
+            p.memory_budget_mi_b=budget;
+            cancel(id);
+            assert_eq!(probe(stale,&p).unwrap_err().code,"CANCELLED");
+            let generation=engine.cancel_generation.load(Ordering::Acquire);
+            probe(generation,&p).unwrap();
+            let input:Vec<f32>=(0..w*h*3).map(|i|if i%211==0{1.4}else{0.02+(i%149)as f32/500.}).collect();
+            let output=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,external,|pixels|{
+                assert_eq!(pixels.len(),input.len());
+                assert!(pixels.iter().all(|v|v.is_finite()));
+                assert!(pixels.windows(2).any(|w|w[0]!=w[1]));
+                Ok(())
+            }).unwrap();
+            let plan=output.refined_plan.unwrap();
+            assert!(output.gpu.active && output.gpu.gpu_batches>0);
+            assert_eq!(output.gpu.cpu_fallbacks,0);
+            assert_eq!(plan.external_bytes,external);
+            assert!(plan.estimated_peak_bytes>512<<20 && plan.estimated_peak_bytes<=u64::from(budget)<<20);
+            assert_eq!(plan.cache_reserve_bytes,0);
+            assert_eq!(plan.cache_mode,"off");
+            assert_eq!(output.metered_ev,Some(2.1253903));
+            eprintln!("zoom {w}x{h} budget={budget} peak={} batches={} ms={:.1} halo={} prepass={}x{} main={}x{} prepass_us={} tiles_us={}",
+                plan.estimated_peak_bytes,output.gpu.gpu_batches,output.elapsed_ms,plan.halo,
+                plan.prepass_width,plan.prepass_height,plan.core_width,plan.core_height,plan.prepass_us,plan.tiles_us);
+        }
+        drop(lock);
+        destroy(id);
     }
     #[cfg(feature="adreno-gpu")]
     #[test] #[ignore="Explicit 1536 GPU execution, run alone after bounded unit/oracle tests"]

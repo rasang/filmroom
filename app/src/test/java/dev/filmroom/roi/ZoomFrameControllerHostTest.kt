@@ -23,16 +23,20 @@ import java.time.Duration
 class ZoomFrameControllerHostTest {
     private class Provider : ZoomFrameProvider {
         val calls=mutableListOf<Int>()
+        val automaticCalls=mutableListOf<Int>()
         val results=mutableListOf<Bitmap>()
         var gate:CompletableDeferred<Unit>?=null
         var prepare:suspend (PhotoSource,String)->Unit={_,_->}
         override suspend fun prepareSource(photo:PhotoSource,revision:String)=prepare(photo,revision)
         var failEdge:Int?=null
+        var busyAttempts=0
         var cancelled=0
         var trims=0
         @Volatile var closed=false
-        override suspend fun render(photo:PhotoSource,parameters:EditorState,baseBitmap:Bitmap,edge:Int):Bitmap {
+        override suspend fun render(photo:PhotoSource,parameters:EditorState,baseBitmap:Bitmap,edge:Int,automatic:Boolean):Bitmap {
             calls+=edge
+            if(automatic)automaticCalls+=edge
+            if(busyAttempts>0){busyAttempts--;throw dev.filmroom.engine.ZoomWorkBusy()}
             gate?.let{withContext(NonCancellable){it.await()}}
             if(edge==failEdge)error("budget")
             val size=dev.filmroom.io.PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
@@ -42,10 +46,10 @@ class ZoomFrameControllerHostTest {
         override fun trimCaches(){trims++}
         override fun close(){closed=true}
     }
-    private class Fixture(timeout:Long=8_000,width:Int=4000,height:Int=3000) {
+    private class Fixture(timeout:Long=8_000,width:Int=4000,height:Int=3000,baseWidth:Int=64) {
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
         val provider=Provider()
-        val base=Bitmap.createBitmap(64,(64*height+width/2)/width,Bitmap.Config.ARGB_8888)
+        val base=Bitmap.createBitmap(baseWidth,(baseWidth*height+width/2)/width,Bitmap.Config.ARGB_8888)
         val photo=PhotoSource(File("zoom"),"zoom","image/jpeg",width,height,0)
         val params=EditorState(filmBorder=true,filmBorderStage=1,useGpu=true)
         var leases=0
@@ -261,7 +265,7 @@ class ZoomFrameControllerHostTest {
         val linear=PhotoSource(File("l"),"l","image/heic",6000,4000,0,linearFile=File("spool"))
         val plain=EditorState(useGpu=true)
         assertEquals(3072,ZoomFramePolicy.target(3.0,rgba,plain,1536))
-        assertEquals(2048,ZoomFramePolicy.target(3.0,linear,plain,1536))
+        assertEquals(3072,ZoomFramePolicy.target(3.0,linear,plain,1536))
         assertEquals(3072,ZoomFramePolicy.target(3.0,linear,plain.copy(filmBorder=true,filmBorderStage=1),1536))
         val policy=dev.filmroom.engine.NativeMemoryPolicy
         assertEquals(8L*3072*2048,policy.zoomExternalFloorBytes(3072,2048,false))
@@ -273,17 +277,140 @@ class ZoomFrameControllerHostTest {
         assertTrue(policy.zoomFrameFloorFits(3072,1728,512,true))
         assertTrue(policy.zoomFrameFloorFits(1728,3072,512,true))
         assertFalse(policy.zoomFrameFloorFits(3072,2304,512,false))
+        for(linearInput in listOf(false,true)){
+            assertTrue(policy.zoomFrameFloorFits(3072,2304,768,linearInput))
+            assertTrue(policy.zoomFrameFloorFits(2304,3072,1024,linearInput))
+        }
         assertEquals(2048,ZoomFramePolicy.target(3.0,PhotoSource(File("s"),"s","image/jpeg",1744,1308,0),plain,1536))
         assertNull(ZoomFramePolicy.target(3.0,PhotoSource(File("s"),"s","image/jpeg",1744,1308,0),plain,1744))
     }
-    @Test fun impossibleOrSourceLimitedMaximumDoesNotStartOrAdvertiseAFailedTier(){
-        for(f in listOf(Fixture(),Fixture(width=1800,height=1350)))try {
+    @Test fun sourceLimitedMaximumDoesNotStartOrAdvertiseAFailedTier(){
+        for(f in listOf(Fixture(width=2048,height=1536),Fixture(width=1800,height=1350)))try {
             f.controller.bind(f.photo,EditorState(useGpu=true),f.base,true)
             f.controller.viewport(3.0);await{f.controller.bitmap!=null}
             repeat(10){f.controller.viewport(3.0);pump(300)}
             assertEquals(listOf(2048),f.provider.calls)
             assertEquals(minOf(2048,f.photo.originalWidth),f.controller.bitmap!!.width)
             assertFalse(f.controller.loading);assertFalse(f.controller.failed)
+        }finally{f.close()}
+    }
+    @Test fun fittedHdRunsOnceSilentlyAfter1536AndSurvivesRebindAndZoomOut(){
+        val f=Fixture(baseWidth=1536)
+        val gate=CompletableDeferred<Unit>()
+        try {
+            f.provider.gate=gate
+            val plain=EditorState(useGpu=true)
+            fun bind()=f.controller.bind(f.photo,plain,f.base,true)
+            bind();pump(649)
+            assertTrue(f.provider.calls.isEmpty())
+            pump(2);assertEquals(listOf(2048),f.provider.calls)
+            assertEquals(listOf(2048),f.provider.automaticCalls)
+            assertFalse(f.controller.loading);assertNull(f.controller.bitmap)
+            gate.complete(Unit);await{f.controller.bitmap!=null}
+            val shown=f.controller.bitmap!!
+            assertEquals(2048,shown.width);assertEquals(1,f.leases)
+            f.controller.viewport(1.5);f.controller.viewport(1.0)
+            repeat(10){bind();pump(700)}
+            assertSame(shown,f.controller.bitmap)
+            assertEquals(listOf(2048),f.provider.calls)
+            assertFalse(f.controller.allowNativeDetail)
+            f.controller.releaseForPressure()
+            repeat(4){bind();f.controller.viewport(1.0);pump(1200)}
+            assertEquals(0,f.leases);assertNull(f.controller.bitmap)
+            assertEquals(listOf(2048),f.provider.calls)
+        } finally {gate.complete(Unit);f.close()}
+    }
+    @Test fun fitDoesNotCompeteWithQuickFallbackOrLiveOrRenderDuringEdits(){
+        val f=Fixture(baseWidth=1536)
+        try {
+            val p=EditorState(useGpu=true)
+            for(edge in listOf(512,768)){
+                val quick=Bitmap.createBitmap(edge,edge*3/4,Bitmap.Config.ARGB_8888)
+                f.controller.bind(f.photo,p,quick,true);pump(2000)
+                assertTrue(f.provider.calls.isEmpty());quick.recycle()
+            }
+            f.controller.bind(f.photo,p,f.base,true,idleUpgrade=false);pump(1800)
+            f.controller.bind(f.photo,p,f.base,true);pump(400)
+            f.controller.setParameterEditing(true);pump(1200)
+            assertTrue(f.provider.calls.isEmpty())
+            f.controller.bind(f.photo,p.copy(brightness=0.4f),f.base,true)
+            pump(1700);assertTrue(f.provider.calls.isEmpty())
+            f.controller.setParameterEditing(false);pump(640)
+            assertTrue(f.provider.calls.isEmpty())
+            await{f.controller.bitmap!=null};assertEquals(listOf(2048),f.provider.calls)
+        } finally {f.close()}
+    }
+    @Test fun unzoomedSourceReadDoesNotStartOnEditsAndPinchPromotesPendingWork(){
+        val f=Fixture(baseWidth=1536)
+        try {
+            val p=EditorState(useGpu=true)
+            var reads=0
+            f.provider.prepare={_,_->reads++}
+            val raw=linear()
+            repeat(12){
+                f.controller.bind(raw,p.copy(brightness=it*0.05f),f.base,true)
+                pump(220)
+            }
+            assertEquals(0,reads);assertTrue(f.provider.calls.isEmpty())
+            f.controller.viewport(2.5,true)
+            pump(700);assertEquals(1,reads);assertTrue(f.provider.calls.isEmpty())
+            f.controller.viewport(2.5,false);pump(260)
+            assertEquals(listOf(2048),f.provider.calls)
+            assertFalse(f.controller.allowNativeDetail)
+            await{f.controller.allowNativeDetail}
+            assertEquals(listOf(2048,3072),f.provider.calls)
+            assertTrue(f.provider.automaticCalls.isEmpty())
+            assertEquals(3072,f.controller.bitmap!!.width)
+            f.controller.setParameterEditing(true)
+            assertFalse(f.controller.allowNativeDetail)
+            f.controller.setParameterEditing(false)
+            f.controller.viewport(1.0)
+            assertFalse(f.controller.allowNativeDetail)
+            assertEquals(1,f.leases)
+        } finally {f.close()}
+    }
+    @Test fun lateHdCannotReplaceNewParametersOrBlockTheirBase(){
+        val f=Fixture(baseWidth=1536)
+        val gate=CompletableDeferred<Unit>()
+        try {
+            f.provider.gate=gate
+            f.bind();pump(700);assertEquals(1,f.provider.calls.size)
+            f.controller.setParameterEditing(true)
+            f.controller.bind(f.photo,f.params.copy(brightness=1f),f.base,false)
+            assertEquals(1,f.provider.cancelled)
+            assertNull(f.controller.bitmap);assertFalse(f.controller.loading)
+            gate.complete(Unit);await{f.provider.results.isNotEmpty()}
+            assertTrue(f.provider.results.single().isRecycled);assertEquals(0,f.leases)
+            assertFalse(f.base.isRecycled)
+        }finally{gate.complete(Unit);f.close()}
+    }
+    @Test fun transientBusyRetriesAreBoundedAndNeverDiscardTheBase(){
+        val f=Fixture(baseWidth=1536)
+        try {
+            f.provider.busyAttempts=10
+            f.bind();pump(4000)
+            assertEquals(3,f.provider.calls.size)
+            assertTrue(f.controller.failed);assertNull(f.controller.bitmap)
+            repeat(10){f.bind();f.controller.viewport(1.0);pump(900)}
+            assertEquals(3,f.provider.calls.size)
+            f.provider.busyAttempts=0
+            f.controller.viewport(1.5);await{f.controller.bitmap!=null}
+            assertFalse(f.controller.failed);assertFalse(f.base.isRecycled)
+        }finally{f.close()}
+    }
+    @Test fun realZoomSurvivesRejected3072AndEnablesOnlyAlignedSourceDetail(){
+        val f=Fixture(baseWidth=1536)
+        try {
+            f.provider.failEdge=3072
+            f.controller.bind(linear(),EditorState(useGpu=true),f.base,true)
+            f.controller.viewport(3.0)
+            await{f.controller.failed}
+            assertEquals(2048,f.controller.bitmap!!.width)
+            assertTrue(f.controller.allowNativeDetail)
+            f.controller.setPickerCovered(true);assertFalse(f.controller.allowNativeDetail)
+            f.controller.setPickerCovered(false);assertTrue(f.controller.allowNativeDetail)
+            f.controller.foreground(false);assertFalse(f.controller.allowNativeDetail)
+            assertEquals(0,f.leases)
         }finally{f.close()}
     }
     @Test fun cleanZoomPlanCancellationPreservesTheLowerTierOnlyBeforeHandoff(){
@@ -437,6 +564,25 @@ class ZoomFrameControllerHostTest {
             assertEquals(2048,f.controller.bitmap!!.width);assertFalse(f.controller.loading)
             repeat(10){f.bind();f.controller.viewport(3.0)};pump(1000)
             assertEquals(2,f.provider.calls.size);assertEquals(1,f.leases)
+        }finally{f.close()}
+    }
+    @Test fun aNewDeepPinchRechecksBudgetWithoutRepeating2048OrRetryingOnPan(){
+        val f=Fixture(baseWidth=1536)
+        try {
+            f.provider.failEdge=3072
+            f.bind();f.controller.viewport(2.3);await{f.controller.failed}
+            f.provider.failEdge=null
+            repeat(5){f.bind();f.controller.viewport(2.4,true);f.controller.viewport(2.5,false)}
+            pump(1500)
+            assertEquals(listOf(2048,3072),f.provider.calls)
+            f.controller.viewport(1.8,true);f.controller.viewport(2.1,true)
+            pump(1500);assertEquals(2048,f.controller.bitmap?.width)
+            f.controller.viewport(2.1,false)
+            await{f.controller.bitmap?.width==3072}
+            assertEquals(listOf(2048,3072,3072),f.provider.calls)
+            f.controller.releaseForPressure()
+            f.controller.viewport(1.8);f.controller.viewport(2.1);pump(1500)
+            assertEquals(3,f.provider.calls.size)
         }finally{f.close()}
     }
     @Test fun failureCanRetryAfterLeavingZoomButNotOnRepeatedBind(){

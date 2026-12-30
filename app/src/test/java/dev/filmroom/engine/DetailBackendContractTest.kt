@@ -21,6 +21,17 @@ class DetailBackendContractTest {
         try {DetailBackendContract.validate(value,requested);fail("Malformed or dishonest backend accepted")}
         catch(e:DetailUnavailable){assertEquals("INVALID_RESULT",e.code)}
     }
+    @Test fun originalGridRequiresItsOwnGpuAlgorithmAndNeverAcceptsCpu() {
+        val original=packet()
+        original.getJSONObject("identity").put("algorithm",DetailBackendContract.ORIGINAL_ALGORITHM)
+        DetailBackendContract.validate(original,true,originalGrid=true)
+        reject(original)
+        for(p in listOf(packet(),packet(false))) {
+            try {DetailBackendContract.validate(p,true,originalGrid=true);fail()}
+            catch(e:DetailUnavailable){assertEquals("INVALID_RESULT",e.code)}
+        }
+    }
+
     @Test fun acceptsExplicitGpuAndCpuFallback() {
         DetailBackendContract.validate(packet(),true);DetailBackendContract.validate(packet(false),true)
         val cpu=packet(false);cpu.getJSONObject("backend").put("requestedGpu",false).put("cpuFallback",false).put("reason","disabled_by_user")

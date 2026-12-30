@@ -33,6 +33,12 @@ class PreviewNativeContractHostTest {
         assertTrue(PreviewNativeContract.supportsZoomRefinedBitmap(c,3072))
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(c,4096))
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(JSONObject(c.toString()).put("zoomRefinedPreviewAbi","1"),2048))
+        assertFalse(PreviewNativeContract.supportsZoomBudget(c))
+        c.put("zoomPlanAbi",1)
+        assertFalse(PreviewNativeContract.supportsZoomBudget(c))
+        for(invalid in listOf(0,2,"1",1.0,true))assertFalse(PreviewNativeContract.supportsZoomBudget(c.put("zoomBudgetAbi",invalid)))
+        assertTrue(PreviewNativeContract.supportsZoomBudget(c.put("zoomBudgetAbi",1)))
+        assertFalse(PreviewNativeContract.supportsZoomBudget(c.put("zoomPlanAbi",0)))
         assertFalse(PreviewNativeContract.supportsZoomRefinedBitmap(JSONObject(c.toString()).put("refinedPreviewMaxEdge",3072),2048))
     }
     @Test fun onlyConfirmedTerminalNativeCancellationCanKeepQuickState() {
@@ -52,6 +58,33 @@ class PreviewNativeContractHostTest {
         assertFalse(NativeMemoryPolicy.zoomFrameFloorFits(2048,1365,128))
         assertTrue(NativeMemoryPolicy.zoomFrameFloorFits(3072,1024,512))
         assertEquals(1536,NativeMemoryPolicy.REFINED_PREVIEW_EDGE)
+    }
+    @Test fun highZoomRequiresMatchingTierChargedPeakAndBoundedBatches() {
+        val width=3072;val height=2304
+        val external=width.toLong()*height*16
+        val full=width.toLong()*height*60
+        fun accepts(budget:Int,reported:Int=budget,tile:Int=512,abi:Int=3,peakDelta:Long=0L):Boolean {
+            val peak=96L*NativeMemoryPolicy.MIB+external+full+128L+tile.toLong()*tile*272+peakDelta
+            val plan=JSONObject().put("abi",abi).put("estimatedPeakBytes",peak).put("externalBytes",external)
+                .put("fullFrameReserveBytes",full).put("globalFieldReserveBytes",128).put("coreWidth",tile).put("coreHeight",tile)
+                .put("halo",0).put("expandedWidth",tile).put("expandedHeight",tile)
+                .put("prepassWidth",tile).put("prepassHeight",tile).put("prepassFieldBytes",128)
+                .put("negativeBytes",0).put("linearBytes",0).put("opticsBytes",0).put("cacheReserveBytes",0).put("cacheMode","off")
+            val gpu=JSONObject().put("backend","wgpu").put("requested",true).put("active",true)
+                .put("numericGuardPassed",true).put("cpuFallbacks",0).put("gpuBatches",42)
+            val result=JSONObject().put("ok",true).put("outputValid",true).put("width",width).put("height",height)
+                .put("outputEncoding","srgb-rgba8").put("refinedPlan",plan).put("gpu",gpu)
+                .put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",reported).put("maxPixels",3072*3072)
+            return PreviewNativeContract.refinedOutputMatches(result,width,height,budget,external,3072)
+        }
+        assertTrue(accepts(768))
+        assertTrue(accepts(1024,tile=1024))
+        assertFalse(accepts(768,tile=1024))
+        assertFalse(accepts(1024,tile=1025))
+        assertFalse(accepts(1024,abi=2))
+        assertFalse(accepts(768,reported=1024))
+        assertFalse(accepts(768,peakDelta=-1))
+        for(invalid in listOf(512,513,767,769,1025))assertFalse(accepts(invalid))
     }
     @Test fun stageCacheRequiresMatchingReservationContract() {
         fun caps(abi:Any,bytes:Any)=JSONObject().put("previewStageCacheAbi",abi).put("previewStageCandidateBytesPerPixel",bytes)

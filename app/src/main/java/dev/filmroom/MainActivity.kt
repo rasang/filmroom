@@ -212,7 +212,12 @@ class MainActivity:ComponentActivity() {
     private var expandedToolId:String?=null
     private var exportAnimation:ProcessingAnimationView?=null
     private var exportCancelButton:Button?=null
-    private val invalidateDetail:()->Unit={if(::photo.isInitialized)photo.releaseDetail()}
+    private val invalidateDetail:()->Unit={
+        // Invalidate on the input callback, before StateFlow can schedule the
+        // next draw. The foreground preview never waits for HD to finish.
+        dev.filmroom.engine.NativeWorkReservations.preemptIdle()
+        if(::photo.isInitialized)photo.releaseDetail()
+    }
     private lateinit var detailLoading:ProgressBar
     private var detailFeedback=dev.filmroom.ui.DetailFeedback()
     private var detailForeground=false
@@ -524,14 +529,13 @@ class MainActivity:ComponentActivity() {
         zoomFrames=dev.filmroom.roi.ZoomFrameController(object:dev.filmroom.roi.ZoomFrameProvider {
             override suspend fun prepareSource(photo:dev.filmroom.io.PhotoSource,revision:String)=
                 zoomEngine.prepareZoomSource(photo,revision)
-            override suspend fun render(source:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int)=
-                zoomEngine.renderZoom(baseBitmap,source,parameters,edge)
+            override suspend fun render(photo:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int,automatic:Boolean)=
+                zoomEngine.renderZoom(baseBitmap,photo,parameters,edge,automatic)
             override fun cancel()=zoomEngine.cancel()
             override fun trimCaches()=zoomEngine.trimRefinedCache()
             override fun close()=zoomEngine.close()
         },lifecycleScope,changed={
-            photo.zoomFrame=zoomFrames?.bitmap
-            photo.setWholeFrameDetailActive(zoomFrames?.ownsDetail==true)
+            presentZoomFrame()
             refreshHomeMotionDetail()
             updateDetailStatus(photo.detailStatus)
         },retain={bitmap,evict->dev.filmroom.engine.NativeWorkReservations.retain(bitmap.allocationByteCount.toLong(),
@@ -908,17 +912,23 @@ class MainActivity:ComponentActivity() {
         }
     }
 
+    private fun presentZoomFrame() {
+        val frames=zoomFrames
+        photo.zoomFrame=frames?.bitmap
+        photo.setWholeFrameDetailActive(frames?.ownsDetail==true,
+            frames?.allowNativeDetail==true && !liveOwnsViewport() && !zoomExporting && !dragging)
+    }
     private fun bindZoomFrame(s:EditorUiState) {
         val allowed=model.localDetailEnabled && s.startupReady && s.busy==null && !s.updating && !s.previewRefining &&
             !s.compositionEditing && s.rendered!=null && s.parameters==s.renderedParameters
-        zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed,s.compare,s.exporting || zoomExporting)
+        zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed,s.compare,s.exporting || zoomExporting,
+            idleUpgrade=!liveOwnsViewport())
         if(::photo.isInitialized) {
             // A state rebind during a pinch must not tell the zoom worker
             // that the gesture settled before ACTION_UP / ACTION_CANCEL.
             if(liveOwnsViewport())zoomFrames?.viewport(homeMotion!!.viewportScale.toDouble(),homeMotionViewportMoving)
             else zoomFrames?.viewport(photo.viewport.zoom,photo.zoomViewportMoving)
-            photo.zoomFrame=zoomFrames?.bitmap
-            photo.setWholeFrameDetailActive(zoomFrames?.ownsDetail==true)
+            presentZoomFrame()
         }
         refreshHomeMotionDetail()
     }
@@ -2352,12 +2362,13 @@ class MainActivity:ComponentActivity() {
         val neutralProgress=((control.neutral-control.min)/(control.max-control.min)*seek.max).roundToInt()
         val detents=HapticDetents(0,seek.max,seek.max/RulerSeekBar.DIVISIONS,neutralProgress)
         var previousProgress=seek.progress
-        seek.setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
+        val tracking=object:SeekBar.OnSeekBarChangeListener,View.OnAttachStateChangeListener{
             private var gesture:EditorViewModel.ParameterDrag?=null
             override fun onStartTrackingTouch(bar:SeekBar){
                 finishCompositionForParameterEdit()
                 gesture=model.beginParameterDrag()
                 sliderDrag=gesture
+                zoomFrames?.setParameterEditing(true)
             }
             override fun onProgressChanged(bar:SeekBar,n:Int,user:Boolean){
                 val previous=previousProgress
@@ -2378,14 +2389,26 @@ class MainActivity:ComponentActivity() {
                 }
             }
             override fun onStopTrackingTouch(bar:SeekBar){
+                finishTracking(seek.handlingTouchUp,rebuild=true)
+            }
+            override fun onViewAttachedToWindow(view:View) {}
+            override fun onViewDetachedFromWindow(view:View) {
+                // Replacing a control can omit UP. End only its own drag and
+                // do not rebuild the view hierarchy while it is detaching.
+                finishTracking(touchUp=false,rebuild=false)
+            }
+            private fun finishTracking(touchUp:Boolean,rebuild:Boolean) {
                 val released=gesture ?: return
                 gesture=null
                 if(sliderDrag!==released)return
                 sliderDrag=null
-                model.finishParameterDrag(released,touchUp=seek.handlingTouchUp)
-                buildTools()
+                if(!isDestroyed && !isFinishing)model.finishParameterDrag(released,touchUp)
+                zoomFrames?.setParameterEditing(false)
+                if(rebuild)buildTools()
             }
-        })
+        }
+        seek.addOnAttachStateChangeListener(tracking)
+        seek.setOnSeekBarChangeListener(tracking)
     }
     private fun confirmPresetReset(){
         val state=model.state.value

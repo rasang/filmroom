@@ -17,6 +17,9 @@ internal object PreviewNativeContract {
     fun supportsZoomRefinedBitmap(capabilities:JSONObject,edge:Int):Boolean = supportsRefinedBitmap(capabilities) &&
         edge in setOf(2048,3072) && capabilities.opt("zoomRefinedPreviewAbi")==1 &&
         capabilities.opt("zoomRefinedPreviewMaxEdge")==NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE
+    fun supportsZoomBudget(capabilities:JSONObject):Boolean =
+        supportsZoomRefinedBitmap(capabilities,NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE) &&
+            capabilities.opt("zoomPlanAbi")==1 && capabilities.opt("zoomBudgetAbi")==1
     fun supportsBitmap(capabilities:JSONObject):Boolean {
         val revision=when(val raw=capabilities.opt("nativeAbiRevision")){is Int->raw.toLong();is Long->raw;else->return false}
         return revision>=2 && capabilities.opt("bitmapPreview")==true
@@ -50,9 +53,11 @@ internal object PreviewNativeContract {
         maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE,cacheAuthorized:Boolean=false,
         cacheLimit:Long=if(maxEdge==2048)PreviewStageCacheOwner.ZOOM_MAX_BYTES else PreviewStageCacheOwner.REFINED_MAX_BYTES):Boolean = runCatching {
         if(maxEdge !in setOf(1536,2048,3072) || !outputMatches(result,width,height) || width !in 1..maxEdge ||
-            height !in 1..maxEdge || budgetMiB !in 128..512 || externalBytes<0)return@runCatching false
+            height !in 1..maxEdge || !NativeMemoryPolicy.validRefinementBudget(budgetMiB,maxEdge) ||
+            externalBytes<0)return@runCatching false
         fun count(source:JSONObject,key:String):Long?=when(val value=source.opt(key)){is Int->value.toLong();is Long->value;else->null}?.takeIf{it>=0}
         val plan=result.optJSONObject("refinedPlan") ?: return@runCatching false
+        if(budgetMiB>512 && plan.opt("abi")!=3)return@runCatching false
         val gpu=result.optJSONObject("gpu") ?: return@runCatching false
         val coreWidth=count(plan,"coreWidth") ?: return@runCatching false
         val coreHeight=count(plan,"coreHeight") ?: return@runCatching false
@@ -111,6 +116,7 @@ internal object PreviewNativeContract {
                 if(construction !in fields..budget)return@runCatching false
                 val prePixels=expandedAxis(width.toLong(),pw,halo).largest*expandedAxis(height.toLong(),ph,halo).largest
                 val mainPixels=x.largest*y.largest
+                if(budgetMiB>512 && maxOf(prePixels,mainPixels)>1024L*1024)return@runCatching false
                 val neg=count(plan,"negativeBytes") ?: return@runCatching false
                 val linear=count(plan,"linearBytes") ?: return@runCatching false
                 val optical=count(plan,"opticsBytes") ?: return@runCatching false

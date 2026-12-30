@@ -115,7 +115,9 @@ class RealCompositionDetailHostTest {
             params=params.copy(filmStock="kodak_portra_160");present(true)
             await{creates.get()==3 && builds.get()==3 && destroys.get()==2 && view.detailCacheBytes>0}
             assertEquals(3,creates.get());assertEquals(3,builds.get());assertEquals(2,destroys.get())
-            view.close();await{destroys.get()==3 && File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty()}
+            view.close()
+            source.clearLinearPreview() // release the source-owned grid as well
+            await{destroys.get()==3 && File(root,"cache/detail-preview/sources").listFiles().orEmpty().isEmpty()}
             assertTrue(original.exists());assertEquals("immutable source marker",original.readText());assertEquals(w*h*12L,linear.length())
         }finally{view.close();await{destroys.get()==creates.get()};ownedBitmaps.distinct().forEach{if(!it.isRecycled)it.recycle()};root.deleteRecursively()}
     }

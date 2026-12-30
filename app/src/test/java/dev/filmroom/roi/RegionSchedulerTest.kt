@@ -11,6 +11,26 @@ import org.robolectric.annotation.Config
 @Config(sdk=[29])
 class RegionSchedulerTest {
     private fun key()=RenderKey("s","p","region-v2","d","map",1536,1024)
+    @Test fun originalGridPublishesOnlyCompleteCurrentViewports() {
+        val worker=ProgressiveTilesTest.Controlled()
+        val provider=ProgressiveTilesTest.Fake()
+        val scheduler=RegionScheduler(provider,worker=worker)
+        val k=key().copy(algorithmRevision=ORIGINAL_REGION_REVISION,virtualFullWidth=8192,virtualFullHeight=6144)
+        scheduler.update(k,PixelRect(5000,2000,5300,2300))
+        worker.drain()
+        val first=scheduler.drawableTiles().single()
+        scheduler.update(k,PixelRect(5100,2050,5200,2200))
+        assertSame(first,scheduler.drawableTiles().single())
+        scheduler.update(k,PixelRect(5150,2100,5450,2400))
+        assertFalse(scheduler.ready)
+        assertTrue(scheduler.drawableTiles().isEmpty())
+        scheduler.update(k,PixelRect(5500,2300,5800,2600))
+        worker.drain()
+        assertTrue(provider.results[1].bitmap.isRecycled)
+        assertEquals(PixelRect(5500,2300,5800,2600),scheduler.drawableTiles().single().coreRect)
+        scheduler.close()
+    }
+
     @Test fun fourCellsAreOneTightRequestAndContainedViewportReusesResult(){
         val worker=ProgressiveTilesTest.Controlled();val provider=ProgressiveTilesTest.Fake();val s=RegionScheduler(provider,worker=worker)
         val k=key();val r=PixelRect(250,250,270,270)

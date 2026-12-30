@@ -50,7 +50,8 @@ internal class RefinedPreviewSourceOwner(
     }
     private fun borrow(entry:Entry,prefetched:Boolean=false)=Borrow(entry.input,entry.token,prefetched){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
     private fun retireLocked(){current?.let {current=null;it.retired=true;disposeIfUnused(it)}}
-    private fun retire(token:Long){synchronized(lock){if(current?.token==token)retireLocked()}}
+    /** Retire exactly one decode. Its final borrower owns the pixels through JNI. */
+    fun retire(token:Long){synchronized(lock){if(current?.token==token)retireLocked()}}
     /** A speculative read can only populate an empty slot. It must not evict
      * another tier, bypass the usual source lease or trigger a platform decode. */
     suspend fun prefetchLinear(photo:PhotoSource,maxEdge:Int,revision:String)=mutex.withLock {

@@ -19,6 +19,29 @@ class DetailOutputAdmissionTest {
         override suspend fun <T> run(memory:()->NativeMemorySnapshot,work:suspend ()->T):T=work()
         override fun close(){}
     }
+    @Test fun originalViewportAdmissionChargesItsCacheAndNeverRetriesCpuOrCells() {
+        val request=base().put("originalGrid",true).put("memoryBudgetBytes",672*mib)
+        request.getJSONObject("parameters").put("useGpu",true)
+        val native=plan(true).put("maxDimension",30_000).put("gpuAttempt",true).put("peakReservedBytes",652*mib)
+        var attempts=0
+        try {
+            admitDetailOutput(request,true,plan={json->
+                attempts++
+                val body=JSONObject(json)
+                assertTrue(body.getBoolean("regionOutput"))
+                assertTrue(body.optBoolean("gpuAttempt",true))
+                native
+            },retain={bytes->assertEquals(670*mib,bytes);throw NativeWorkUnavailable()})
+            fail()
+        } catch(_:NativeWorkUnavailable) {}
+        assertEquals(1,attempts)
+        for(bad in listOf(JSONObject(native.toString()).put("gpuAttempt",false),
+            JSONObject(native.toString()).put("peakReservedBytes",673*mib))) {
+            try {admitDetailOutput(request,true,{bad},{lease()});fail()}
+            catch(e:DetailUnavailable){assertEquals("INVALID_RESULT",e.code)}
+        }
+    }
+
     @Test fun regionAdmissionFailureSelectsOriginalCellBudgetExactlyOnce(){
         val requests=mutableListOf<JSONObject>();val charges=mutableListOf<Long>();val base=base()
         val result=admitDetailOutput(base,true,plan={json->val r=JSONObject(json);requests+=r;plan(r.optBoolean("regionOutput"))},retain={bytes->charges+=bytes;if(bytes==14*mib)throw NativeWorkUnavailable() else lease()})

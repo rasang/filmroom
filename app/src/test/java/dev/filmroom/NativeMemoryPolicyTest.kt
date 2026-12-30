@@ -1,8 +1,47 @@
 package dev.filmroom
 import dev.filmroom.engine.NativeMemoryPolicy as P
+import dev.filmroom.engine.NativeMemorySnapshot
+import dev.filmroom.diagnostics.SafeInfo
 import org.junit.Assert.*
 import org.junit.Test
 class NativeMemoryPolicyTest {
+ @Test fun zoomRequiresDeviceCapacityAndFourfoldAvailableHeadroom(){
+  fun memory(extra:Long,ram:Long=8192)=NativeMemorySnapshot((extra+256)*P.MIB,256*P.MIB,false,ram*P.MIB)
+  assertEquals(512,P.chooseZoomBudgetMiB(memory(3071)))
+  assertEquals(512,P.chooseZoomBudgetMiB(memory(4096,5119)))
+  assertEquals(768,P.chooseZoomBudgetMiB(memory(3072,5120)))
+  assertEquals(768,P.chooseZoomBudgetMiB(memory(4096,7167)))
+  assertEquals(768,P.chooseZoomBudgetMiB(memory(4095)))
+  assertEquals(1024,P.chooseZoomBudgetMiB(memory(4096,7168)))
+  assertEquals(1024,P.chooseZoomBudgetMiB(memory(7500)))
+  val ample=memory(4096)
+  assertEquals(512,P.chooseBudgetMiB(ample.availableBytes,ample.thresholdBytes,false))
+  assertEquals(512,P.chooseZoomBudgetMiB(ample.copy(lowRamDevice=true)))
+  assertEquals(512,P.chooseZoomBudgetMiB(ample.copy(totalBytes=0)))
+  assertEquals(512,P.chooseZoomBudgetMiB(memory(7500,7168)))
+  assertEquals(416,P.chooseZoomBudgetMiB(memory(1664)))
+  assertNull(P.chooseZoomBudgetMiB(memory(511)))
+  assertNull(P.chooseZoomBudgetMiB(ample.copy(lowMemory=true)))
+  assertNull(P.chooseZoomBudgetMiB(ample.copy(thresholdBytes=-1)))
+ }
+ @Test fun largerEnvelopesOnlyApplyToMaximumZoomAndSurviveDiagnostics(){
+  assertFalse(P.zoomFrameFloorFits(3072,3072,768))
+  assertTrue(P.zoomFrameFloorFits(3072,3072,1024))
+  for(budget in listOf(768,1024)){
+   assertTrue(P.validRefinementBudget(budget,3072))
+   assertFalse(P.validRefinementBudget(budget,2048))
+   assertFalse(P.validRefinementBudget(budget,1536))
+   assertThrows(IllegalArgumentException::class.java){P.previewEdge(budget,true)}
+   assertThrows(IllegalArgumentException::class.java){P.previewFitsBudget(512,512,budget)}
+   assertEquals(budget,SafeInfo.parse(SafeInfo(memoryBudgetMiB=budget).fields()).memoryBudgetMiB)
+   assertTrue(P.zoomFrameFloorFits(3072,2304,budget))
+   assertTrue(P.zoomFrameFloorFits(2048,3072,budget))
+  }
+  for(budget in listOf(127,513,767,769,1023,1025)){
+   assertFalse(P.validRefinementBudget(budget,3072))
+   assertFalse(SafeInfo(memoryBudgetMiB=budget).fields().containsKey("memoryBudgetMiB"))
+  }
+ }
  @Test fun refusesLowOrInsufficientMemoryRatherThanClampingUp(){assertNull(P.chooseBudgetMiB(4096*P.MIB,256*P.MIB,true));assertNull(P.chooseBudgetMiB(767*P.MIB,256*P.MIB,false));assertNull(P.chooseBudgetMiB(128*P.MIB,256*P.MIB,false))}
  @Test fun budgetBoundaryAndCeiling(){assertEquals(128,P.chooseBudgetMiB(768*P.MIB,256*P.MIB,false));assertEquals(512,P.chooseBudgetMiB(8192*P.MIB,256*P.MIB,false));assertEquals(512,P.previewEdge(128));assertEquals(512,P.previewEdge(223));assertEquals(512,P.previewEdge(224))}
  @Test fun detailIsConditionalAndInteractiveRemainsSmall(){

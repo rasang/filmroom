@@ -70,7 +70,9 @@ fn zoom_alternative(
     binding: u64, reserved: u64,
 ) -> Option<Layout> {
     if original.count < 2 { return None; }
-    let base = crate::gpu_export::tile_plan(height, width, halo, budget, binding, reserved).ok()?;
+    let planner=if super::extended_budget(budget) {crate::gpu_export::zoom_tile_plan}
+        else {crate::gpu_export::tile_plan};
+    let base = planner(height, width, halo, budget, binding, reserved).ok()?;
     let mut alt = Layout::choose(base, height, width, halo, true);
     if alt.count >= original.count || alt.expanded_pixels > original.expanded_pixels {
         return None;
@@ -79,6 +81,16 @@ fn zoom_alternative(
     std::mem::swap(&mut t.width, &mut t.rows);
     std::mem::swap(&mut t.expanded_width, &mut t.expanded_rows);
     Some(alt)
+}
+
+/// The two scanner planes (24 B/px) are tile-local during the main pass.
+/// Prepay their largest possible footprint, then charge the actual clipped
+/// footprint in Stages::new. Round up so the 272 B/px planner cannot admit
+/// even a single pixel whose extra 24 B are missing from the reservation.
+fn zoom_scanner_pixels(full:u64,reserved:u64,budget:u64)->Option<u64> {
+    let resident=reserved.checked_sub(24*full)?;
+    let bytes=budget.checked_sub(super::MEMORY_FIXED_ESTIMATE_BYTES)?.checked_sub(resident)?;
+    Some(full.min(crate::gpu_export::ZOOM_DISPATCH_PIXELS).min(bytes.div_ceil(BAND_BYTES_PER_PIXEL+24)))
 }
 
 
@@ -148,17 +160,25 @@ impl Stages {
         let main_fields=pipe.gpu_diffusion_retained_bytes(width,height)
             .and_then(|v|v.checked_add(metadata)).ok_or_else(budget_err)?;
         if main_fields>prepass_fields {return Err(budget_err());}
-        let tile=|fields:u64|crate::gpu_export::tile_plan(width,height,halo,params.memory_budget_mi_b,
-            binding,outside.checked_add(fields).ok_or_else(budget_err)?)
+        let hd=params.zoom_refinement_edge==Some(super::ZOOM_MAX_EDGE) && params.memory_budget_mi_b>512;
+        let planner=if hd {
+            crate::gpu_export::zoom_tile_plan
+        } else { crate::gpu_export::tile_plan };
+        let tile=|reserved:u64|planner(width,height,halo,params.memory_budget_mi_b,binding,reserved)
             .map_err(|e|if e.code=="GPU_MEMORY_BUDGET"{budget_err()}else{e});
-        let initial=tile(prepass_fields)?;
+        let initial=tile(outside.checked_add(prepass_fields).ok_or_else(budget_err)?)?;
         // This is the charged prepass grid, independent of the main pass.
         // Pointwise camera work can regroup complete boxes under its limit.
         // Each box and every spatial pass preserve their reduction order.
         let prepass=Layout::choose(initial,width,height,halo,params.zoom_refinement_edge.is_none());
-        let later=if prepass_fields==main_fields {initial} else {tile(main_fields)?};
-        let original=Layout::choose(later,width,height,halo,true);
         let full=u64::from(width)*u64::from(height);
+        let budget=u64::from(params.memory_budget_mi_b)<<20;
+        let reserved=outside.checked_add(main_fields).ok_or_else(budget_err)?;
+        let scanner_pixels=if hd {zoom_scanner_pixels(full,reserved,budget).ok_or_else(budget_err)?}
+            else {full};
+        let reserved=reserved.checked_sub(24*(full-scanner_pixels)).ok_or_else(budget_err)?;
+        let later=if !hd && prepass_fields==main_fields {initial} else {tile(reserved)?};
+        let original=Layout::choose(later,width,height,halo,true);
         let zoom=params.zoom_refinement_edge==Some(2048);
         let camera_grid=if zoom && main_fields>metadata {
             match pipe.gpu_diffusion_plans(width,height) {
@@ -170,22 +190,21 @@ impl Stages {
             let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
             let upload=camera_grid.and_then(|grid|CameraUpload::for_layout(grid,width,height,halo,main));
             let saved=upload.map_or(0,|c|c.saved);
-            let base=(main.tile.estimated_bytes-24*(full-expanded)).checked_sub(saved)?;
+            let unused=24*scanner_pixels.checked_sub(expanded)?;
+            let base=main.tile.estimated_bytes.checked_sub(unused)?.checked_sub(saved)?;
             Some((base,upload,main_fields.checked_sub(saved)?))
         };
         let mut main=original;
         let mut charges=account(&main).ok_or_else(budget_err)?;
-        let budget=u64::from(params.memory_budget_mi_b)<<20;
         let old_bytes=original.expanded_pixels*12;
         let original_negative=(original.count<=256 && charges.0+old_bytes+super::cache::OVERHEAD<=budget)
             .then_some(old_bytes);
         // Require room for the complete post-grain planes even when the
         // current call did not obtain a lease. Never trade a warm negative
         // or linear replay for fewer cold tiles.
-        if zoom {
-            let reserved=outside.checked_add(main_fields).ok_or_else(budget_err)?;
+        if zoom || hd {
             if let Some(alt)=zoom_alternative(original,width,height,halo,params.memory_budget_mi_b,binding,reserved) {
-                if let Some(candidate)=account(&alt).filter(|c|c.0+alt.expanded_pixels*12+super::cache::OVERHEAD<=budget) {
+                if let Some(candidate)=account(&alt).filter(|c|hd || c.0+alt.expanded_pixels*12+super::cache::OVERHEAD<=budget) {
                     main=alt;
                     charges=candidate;
                 }
@@ -221,6 +240,37 @@ impl Stages {
 mod tests {
     use super::*;
     use crate::{gpu_export::tile_plan, mobile::MEMORY_FIXED_ESTIMATE_BYTES};
+    #[test]
+    fn maximum_zoom_prepays_two_scanner_planes_for_each_actual_tile() {
+        use crate::gpu_export::{zoom_tile_plan, ZOOM_DISPATCH_PIXELS};
+        for (w,h) in [(2304u32,3072u32),(3072,2048),(3072,3072)] {
+            let full=u64::from(w)*u64::from(h);
+            let reserve=full*76+(24<<20);
+            for mib in [768u32,1024] {
+                let budget=u64::from(mib)<<20;
+                let scanner=zoom_scanner_pixels(full,reserve,budget).unwrap();
+                let main=reserve-24*(full-scanner);
+                let raw=zoom_tile_plan(w,h,184,mib,128<<20,main).unwrap();
+                let original=Layout::choose(raw,w,h,184,true);
+                let best=zoom_alternative(original,w,h,184,mib,128<<20,main).unwrap_or(original);
+                let expanded=u64::from(best.tile.expanded_width)*u64::from(best.tile.expanded_rows);
+                assert!(expanded<=scanner && scanner<=ZOOM_DISPATCH_PIXELS);
+                let actual=best.tile.estimated_bytes-24*(scanner-expanded);
+                assert_eq!(actual,MEMORY_FIXED_ESTIMATE_BYTES+reserve-24*full+296*expanded);
+                assert!(actual<=budget);
+                if w==2304 && mib==768 {
+                    let cold=zoom_tile_plan(w,h,184,mib,128<<20,reserve).unwrap();
+                    assert!(best.count<Layout::choose(cold,w,h,184,true).count);
+                }
+            }
+        }
+        for extra in 0..296 {
+            let n=536_871;
+            let bytes=n*296+extra;
+            let scanner=zoom_scanner_pixels(1<<20,24<<20,MEMORY_FIXED_ESTIMATE_BYTES+bytes).unwrap();
+            assert!((bytes-24*scanner)/272<=scanner);
+        }
+    }
     #[test]
     fn landscape_zoom_charges_both_crop_buffers_and_the_whole_host_field() {
         use spektrafilm_core::pipeline::{DiffusionScattered,DiffusionScatteredFields};

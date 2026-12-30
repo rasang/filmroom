@@ -16,7 +16,14 @@ import dev.filmroom.roi.*
 class PhotoView(context: Context): View(context), AutoCloseable {
     val viewport = Viewport()
     /** Complete scientific frame; coordinates are the entire frame, not aperture. Caller must match presentation. */
-    var zoomFrame:Bitmap?=null;set(value){field=value;invalidate()}
+    var zoomFrame:Bitmap?=null
+        set(value){
+            if(field===value)return
+            field=value
+            // A new underlay must explicitly re-authorize the original layer.
+            if(nativeDetailAllowed){nativeDetailAllowed=false;bindDetailState()}
+            invalidate()
+        }
     var onZoomViewportChanged:((Double,Boolean)->Unit)?=null
     var bitmap: Bitmap?=null; set(value) {
         val previous=transform();field=value
@@ -225,6 +232,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private var detailEligible=false
     private var detailComparing=false
     private var detailPresentedBorder=false
+    private var plainPhotoRequested=false
     private var disposed=false
     private var foreground=true
     var onDetailStatusChanged:((DetailStatus)->Unit)?=null
@@ -247,7 +255,11 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     init { contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_c85ef88eb1b1);isFocusable=true;setBackgroundColor(FilmroomPalette.background) }
     fun configureDetail(provider: EditorDetailProvider) {
         check(!disposed)
-        detail?.close(); detail=EditorDetailController(provider,viewport,{invalidate();onDetailStatusChanged?.invoke(detailStatus)},visibleRegion=::compositionVisibleRect,effectiveZoom=::compositionDetailZoom,retainContextWhileEditing={compositionEditing}).also{it.foreground(foreground)}
+        detail?.close()
+        detail=EditorDetailController(provider,viewport,{invalidate();onDetailStatusChanged?.invoke(detailStatus)},
+            visibleRegion={if(canOverlayOriginal())viewport.visibleRect(it) else compositionVisibleRect(it)},
+            effectiveZoom={if(canOverlayOriginal())viewport.zoom else compositionDetailZoom()},
+            retainContextWhileEditing={compositionEditing}).also{it.foreground(foreground)}
     }
     fun disableDetail(){detail?.close();detail=null;logicalAspect=null;bitmap?.let{viewport.sourceAspect(it.width.toDouble()/it.height)}}
     fun bindDetail(source: PhotoSource?, parameters: EditorState, eligible: Boolean, compareOriginal:Boolean=false, presentedBorder:Boolean=parameters.filmBorder && !compareOriginal) {
@@ -257,17 +269,38 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         applyPendingTransform()
         detailSource=source;detailParameters=parameters.copy(filmBorder=false,negativeWhiteHoles=true,composition=CompositionTransform(),crop=CropSettings())
         detailEligible=eligible;detailComparing=compareOriginal;detailPresentedBorder=framed
+        plainPhotoRequested=!parameters.filmBorder && ZoomFramePolicy.usesWholeFrame(parameters)
         bindDetailState()
         invalidate()
     }
     private var wholeFrameDetailActive=false
-    /** Suppress the old grid only while a whole frame is pending/ready. A failed tier
-     * relinquishes ownership after native drain, allowing the existing ROI fallback. */
-    fun setWholeFrameDetailActive(value:Boolean){
-        if(wholeFrameDetailActive==value)return
-        wholeFrameDetailActive=value;bindDetailState();invalidate()
+    private var nativeDetailAllowed=false
+    /** A stable, matching underlay may opt into a bounded original-grid overlay.
+     * A pending whole frame always suppresses the legacy 1536 grid. */
+    fun setWholeFrameDetailActive(value:Boolean,allowNativeDetail:Boolean=false){
+        val allow=value && allowNativeDetail && zoomFrame?.isRecycled==false
+        if(wholeFrameDetailActive==value && nativeDetailAllowed==allow)return
+        wholeFrameDetailActive=value;nativeDetailAllowed=allow
+        bindDetailState();invalidate()
     }
-    private fun bindDetailState(){detail?.bind(detailSource,detailParameters,!wholeFrameDetailActive && detailEligible && (!detailPresentedBorder || presentation!=null || cropPresentation!=null),detailComparing)}
+    private fun canOverlayOriginal():Boolean {
+        val frame=zoomFrame ?: return false
+        val source=detailSource ?: return false
+        if(!nativeDetailAllowed || frame.isRecycled || detailComparing || !detailEligible || !plainPhotoRequested ||
+            compositionEditing || isLiveComposition || presentation!=null || imprintDraftPreview ||
+            maxOf(source.originalWidth,source.originalHeight)<=maxOf(frame.width,frame.height))return false
+        // The editor also supplies a snapshot for an uncropped photo and marks it
+        // as presented. Wait for bindCrop to confirm the exact source transform.
+        val crop=cropPresentation ?: return !detailPresentedBorder
+        return crop.isIdentity && crop.canonicalWidth==source.originalWidth && crop.canonicalHeight==source.originalHeight &&
+            bitmap?.width==crop.outputWidth && bitmap?.height==crop.outputHeight
+    }
+    private fun bindDetailState(){
+        val original=canOverlayOriginal()
+        val legacy=!wholeFrameDetailActive && detailEligible &&
+            (!detailPresentedBorder || presentation!=null || cropPresentation!=null)
+        detail?.bind(detailSource,detailParameters,legacy || original,detailComparing,originalGrid=original)
+    }
     fun setForeground(value: Boolean) { if(!value)finishCompositionGesture();foreground=value; detail?.foreground(value) }
     fun releaseDetail() { detail?.releaseForPressure() }
     fun transform()=pendingTransform ?: floatArrayOf(viewport.zoom.toFloat(),((.5-viewport.centerX)*viewport.imageWidth).toFloat(),((.5-viewport.centerY)*viewport.imageHeight).toFloat())
@@ -310,7 +343,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         fullDetail?.let{canvas.drawBitmap(it,null,target,paint)}
         onNextPreviewDraw?.also{onNextPreviewDraw=null}?.invoke(b)
         // An older 1536-grid ROI must never cover a newer full-frame refinement.
-        if(fullDetail!=null)return
+        if(fullDetail!=null && (detail?.displayingOriginalGrid!=true || !canOverlayOriginal()))return
+        if(fullDetail==null && detail?.displayingOriginalGrid==true)return
         if(isLiveComposition || freeEdit || (imprintDraftPreview && usableInteractiveFrame() && compositionGeometryReady)){
             if(preImagingCompositionPreview){
                 drawProcessedComposition(canvas)
@@ -345,7 +379,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         }
         // Canvas is a transient interaction approximation. Exact shared-renderer output is canonical
         // after matching crop/source/asset handoff; detail uses the currently visible photo mapping.
-        val aperture=compositionAperture();val photoRect=presentedPhotoRect()
+        val aperture=if(fullDetail==null)compositionAperture() else null
+        val photoRect=if(fullDetail==null)presentedPhotoRect() else null
         val key=detail?.key
         if(key==null){if(compositionEditing)drawAlignmentGrid(canvas);if(freeEdit)drawCropHandles(canvas);return}
         val save=canvas.save()
