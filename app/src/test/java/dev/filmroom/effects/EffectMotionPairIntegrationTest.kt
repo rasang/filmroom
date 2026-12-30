@@ -177,22 +177,36 @@ class EffectMotionPairIntegrationTest {
         } finally { shadowOf(context as Application).denyPermissions(android.Manifest.permission.READ_MEDIA_VIDEO) }
     }
     @Test fun activityCannotStartEitherExportDuringAssociation() {
+        verifyBothExportActionsBlocked("pairAssociating",true)
+    }
+
+    @Test fun activityCannotExportWhileVideoPermissionDialogIsPending() {
+        verifyBothExportActionsBlocked("pairPermissionSource","content://fixture/image")
+    }
+
+    private fun verifyBothExportActionsBlocked(field:String,pending:Any) {
         val activity=PhotoEffectActivity()
-        fun set(name:String,value:Any)=PhotoEffectActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.set(activity,value)
+        val type=PhotoEffectActivity::class.java
+        fun set(name:String,value:Any)=type.getDeclaredField(name).apply{isAccessible=true}.set(activity,value)
         val bitmap=android.graphics.Bitmap.createBitmap(1,1,android.graphics.Bitmap.Config.ARGB_8888)
         try {
-            set("source",bitmap);set("result",bitmap);set("pairAssociating",true)
-            // Without the entry guard these would touch uninitialized UI or start work.
-            for(name in listOf("export","exportLivePhoto"))PhotoEffectActivity::class.java.getDeclaredMethod(name).apply{isAccessible=true}.invoke(activity)
-            assertFalse(PhotoEffectActivity::class.java.getDeclaredField("working").apply{isAccessible=true}.getBoolean(activity))
+            set("source",bitmap)
+            set("result",bitmap)
+            set(field,pending)
+            // Both buttons now enter chooseExport. Leave the effect kind unset so
+            // crossing the guard into the media preflight fails this test.
+            set("exportButton",android.widget.Button(context))
+            set("livePhotoButton",android.widget.Button(context))
+            val choose=type.getDeclaredMethod("chooseExport",Boolean::class.javaPrimitiveType).apply{isAccessible=true}
+            for(live in listOf(false,true)){
+                choose.invoke(activity,live)
+                for(name in listOf("working","exportChecking")){
+                    assertFalse(name,type.getDeclaredField(name).apply{isAccessible=true}.getBoolean(activity))
+                }
+            }
         } finally {bitmap.recycle()}
     }
-    @Test fun activityCannotExportWhileVideoPermissionDialogIsPending() {
-        val activity=PhotoEffectActivity()
-        PhotoEffectActivity::class.java.getDeclaredField("pairPermissionSource").apply{isAccessible=true}.set(activity,"content://fixture/image")
-        for(name in listOf("export","exportLivePhoto"))PhotoEffectActivity::class.java.getDeclaredMethod(name).apply{isAccessible=true}.invoke(activity)
-        assertFalse(PhotoEffectActivity::class.java.getDeclaredField("working").apply{isAccessible=true}.getBoolean(activity))
-    }
+
     @Test fun cancelledCandidateCopyDoesNotRetainFiles()=fixture { image,video,_->
         EffectMotionPairAccess.rememberSelected(context,image,video){true}
         assertThrows(CancellationException::class.java){EffectMotionInput.prepareWithDiagnostics(context,image,{

@@ -9,6 +9,39 @@ internal fun archivalBorderFixture(path:String)=
     listOf(File("src/main/assets"),File("app/src/main/assets"))
         .map{File(it,path)}.first{it.isFile}.inputStream()
 
+/** Only the two Activity fixtures that explicitly enable an archived film
+ * border use this source. Preserve production snapshots, admission, hashes,
+ * cancellation and compositing. Independent templates still use the APK. */
+internal class ArchivedToolbarBorders(private val memory:()->dev.filmroom.engine.NativeMemorySnapshot) :
+    BorderProvider by BorderCatalog,AutoCloseable {
+    private val fixed=lazy {
+        LazyBorderRegistry(
+            CandidateBorderDefinitions.definitions + CandidateBorderDefinitions.legacyDefinitions +
+                DirectBorderDefinitions.definitions,
+            CandidateBorderDefinitions.profiles
+        ) { definition,checkActive ->
+            check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())
+            BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,memory) {
+                StraightAlphaBorderLoader.load(definition.spec,{archivalBorderFixture(definition.assetPath)},checkActive)
+            }
+        }
+    }
+    private fun clearFixed(){if(fixed.isInitialized())fixed.value.clearCache()}
+    override fun close()=clearFixed()
+    override fun resolve(snapshot:BorderSnapshot)=resolve(snapshot) {}
+    override fun resolve(snapshot:BorderSnapshot,checkActive:()->Unit):BorderRaster {
+        if(snapshot.geometryVersion in 2..4 && fixed.value.available(snapshot.stock)) {
+            MediumStripProvider.clearCache()
+            return fixed.value.resolve(snapshot,checkActive)
+        }
+        clearFixed()
+        if(snapshot.geometryVersion==5)return BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,memory) {
+            Archived120.resolve(snapshot,checkActive)
+        }
+        return BorderCatalog.resolve(snapshot,checkActive)
+    }
+}
+
 // Keep the real frozen 120 snapshot validation, strip decoder, file hashes,
 // cancellation checks and compositor. Only the retired artwork source differs.
 internal object Archived120 : BorderProvider by BorderCatalog {

@@ -24,6 +24,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowToast
 import java.io.File
 
@@ -114,7 +115,7 @@ class DetailLoadingHostTest {
         }
         RuntimeEnvironment.setFontScale(1f)
     }
-    @Test fun activityToastsAreDeduplicatedAndNeverEmittedInBackground(){
+    @Test(timeout=60000) fun activityToastsAreDeduplicatedAndNeverEmittedInBackground(){
         val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
         try{
             val activity=controller.get();install(activity);ShadowToast.reset()
@@ -125,8 +126,21 @@ class DetailLoadingHostTest {
             repeat(20){update(activity,next)};assertEquals(1,ShadowToast.shownToastCount())
             update(activity,DetailStatus(DetailPhase.Preparing));assertEquals(View.INVISIBLE,(field(activity,"detailLoading") as View).visibility)
             controller.resume();update(activity,next);assertEquals(2,ShadowToast.shownToastCount())
-            controller.recreate();install(controller.get());update(controller.get(),next)
+            // ActivityController.recreate() drains the main queue. Auto-advancing
+            // vsync can keep it busy forever while a loading animation repeats.
+            val wasPaused = ShadowChoreographer.isPaused()
+            ShadowChoreographer.setPaused(true)
+            try {
+                controller.recreate()
+                install(controller.get())
+                update(controller.get(),next)
+            } finally {
+                ShadowChoreographer.setPaused(wasPaused)
+            }
             assertEquals("Rotation must not repeat a previously shown photo/reason",2,ShadowToast.shownToastCount())
+            val different=failure.copy(failure=DetailFailure.EngineUnavailable)
+            repeat(2){update(controller.get(),different)}
+            assertEquals("A new reason still reaches the recreated activity exactly once",3,ShadowToast.shownToastCount())
         }finally{dispose(controller)}
     }
     @Test fun detachStopsTicksAndDisabledAnimationsKeepAVisibleStaticIcon(){

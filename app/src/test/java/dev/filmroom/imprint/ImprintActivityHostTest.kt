@@ -222,7 +222,7 @@ class ImprintActivityHostTest {
             vm.localDetailEnabled=false;photo(a).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(RuntimeEnvironment.getApplication().assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={input,params,photo,_->dev.filmroom.toolbarPreview(input,params,photo)}
+            dev.filmroom.installArchivedToolbarPreview(vm)
             vm.detailPreviewEdge={384}
             val original=Bitmap.createBitmap(384,256,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val p=EditorState()

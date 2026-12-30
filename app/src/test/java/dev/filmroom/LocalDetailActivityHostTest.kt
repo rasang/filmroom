@@ -141,7 +141,7 @@ class LocalDetailActivityHostTest {
             assertEquals(3,fake.openCalls)
         } finally {controller.pause().stop().destroy();RuntimeEnvironment.setQualifiers("w360dp-h780dp-port-mdpi")}
     }
-    @Test fun actualActivityGesturesCompareParametersSourceRotationBackgroundAndExportCoexist(){
+    @Test(timeout=60000) fun actualActivityGesturesCompareParametersSourceRotationBackgroundAndExportCoexist(){
         RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")
         RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()
         org.robolectric.shadows.ShadowStatFs.registerStats(RuntimeEnvironment.getApplication().filesDir.path,4096,1_000_000,1_000_000)

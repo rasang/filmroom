@@ -181,6 +181,8 @@ val verifySavedPresetCompatibility by tasks.registering(Test::class) {
 val verifyPreviewContinuity by tasks.registering(Test::class) {
     description = "Protect interactive preview, original detail, scheduling and memory ownership before packaging."
     requireHostSuites(setOf(
+        "dev.filmroom.DetailLoadingHostTest",
+        "dev.filmroom.LocalDetailActivityHostTest",
         "dev.filmroom.engine.PreviewAdmissionGuardTest",
         "dev.filmroom.engine.OriginalReuseAdmissionTest",
         "dev.filmroom.engine.OwnedDetailProviderTest",
