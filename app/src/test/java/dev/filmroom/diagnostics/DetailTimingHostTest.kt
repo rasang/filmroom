@@ -16,6 +16,36 @@ class DetailTimingHostTest {
         .put("quality",if(gpu)"ApproximateSameWorkingGrid" else "ExactSameWorkingGrid")
         .put("identity",JSONObject().put("width",1152).put("height",1536))
         .put("backend",JSONObject().put("actualBackend",if(gpu)"wgpu" else "cpu").put("requestedGpu",true).put("cpuFallback",!gpu).put("reason",reason).put("gpuBatches",if(gpu)12 else 0))
+    @Test fun originalViewportCollectsFirstAndCompleteDrawWithoutPerPatchRecords() {
+        var now=100L
+        val records=mutableListOf<DetailTimingSnapshot>()
+        fun patch()=DetailTiming(DetailAttemptKind.REGION,7,now={now},record=records::add)
+        val viewport=patch().viewport(28,4)
+        repeat(24) { index->
+            now+=10
+            val output=patch()
+            output.collectAsPatch()
+            output.validatedBackend(native(true)
+                .put("identity",JSONObject().put("width",8192).put("height",6144))
+                .put("detailPerformance",JSONObject().put("tileCacheMisses",1).put("gpuSubmitDelta",6)))
+            output.returned()
+            viewport.includePatch(output)
+            output.drawn()
+            if(index==0)viewport.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
+        }
+        viewport.drawn()
+        val summary=records.single()
+        assertEquals(DetailAttemptKind.VIEWPORT,summary.kind)
+        assertEquals(10L,summary.offsets[DetailTimingPoint.FIRST_PATCH_DRAW])
+        assertEquals(240L,summary.offsets[DetailTimingPoint.FIRST_DRAW])
+        assertEquals(144.0,summary.nativeMetrics[DetailNativeMetric.GPU_SUBMIT_DELTA]!!,0.0)
+        val parsed=DetailTimingSnapshot.parse(summary.fields().mapValues{it.value.toString()})!!
+        assertEquals(28,parsed.viewportCells)
+        assertEquals(4,parsed.reusedCells)
+        assertEquals(8192,parsed.width)
+        assertEquals(6144,parsed.height)
+        assertEquals(summary.nativeMetrics,parsed.nativeMetrics)
+    }
     @Test fun timestampsSeparateQueueReservationNativeAndDrawAndFinishOnce(){
         var time=100L;val out=mutableListOf<DetailTimingSnapshot>()
         val t=DetailTiming(DetailAttemptKind.REGION,8,now={time},record=out::add)

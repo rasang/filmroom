@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit
 @Config(sdk=[29],application=Application::class)
 class EditorDetailControllerTest {
     class FakeSession(override val key: RenderKey,override val regionOutput:Boolean=true) : EditorDetailSession {
+        override var regionGrid:dev.filmroom.engine.OriginalRegionGrid?=null
         @Volatile var closed=false
         var retire:(()->Unit)?=null
         var retirementGate:CompletableDeferred<Unit>?=null
@@ -43,7 +44,9 @@ class EditorDetailControllerTest {
             failure?.let{throw it};check(Looper.myLooper()!=Looper.getMainLooper())
             calls+=rect.left to rect.top;entered.countDown();block?.await(10,TimeUnit.SECONDS)
             val sample=rect.sampleRect(key)
-            return TileResult(key,rect,sample,Bitmap.createBitmap(sample.width,sample.height,Bitmap.Config.ARGB_8888),TileQuality.Exact).also{results+=it}
+            val bitmap=Bitmap.createBitmap(sample.width,sample.height,Bitmap.Config.ARGB_8888)
+            if(regionGrid!=null)bitmap.eraseColor(android.graphics.Color.GREEN)
+            return TileResult(key,rect,sample,bitmap,TileQuality.Exact).also{results+=it}
         }
         override fun close(){check(Looper.myLooper()!=Looper.getMainLooper());closed=true}
     }
@@ -54,6 +57,7 @@ class EditorDetailControllerTest {
         var openCalls=0
         val initialRegions=CopyOnWriteArrayList<PixelRect?>()
         var regionOutput=true
+        var regionGrid:dev.filmroom.engine.OriginalRegionGrid?=null
         var legacyCalls=0
         var retirementGate:CompletableDeferred<Unit>?=null
         var tileBlock:CountDownLatch?=null
@@ -64,7 +68,7 @@ class EditorDetailControllerTest {
             openCalls++
             openFailure?.let{throw it}
             return FakeSession(RenderKey(source.cacheKey,parameters.json(),ORIGINAL_REGION_REVISION,"d","original",
-                source.originalWidth,source.originalHeight)).also{it.block=tileBlock;it.failure=tileFailure;sessions+=it}
+                source.originalWidth,source.originalHeight)).also{it.regionGrid=regionGrid;it.block=tileBlock;it.failure=tileFailure;sessions+=it}
         }
         override suspend fun openWithInitialRegion(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect?):EditorDetailSession {initialRegions+=initialRegion;return open(source,parameters)}
         override suspend fun openLegacy(source:PhotoSource,parameters:EditorState):EditorDetailSession {legacyCalls++;return openMode(source,parameters,false)}
@@ -109,6 +113,34 @@ class EditorDetailControllerTest {
             assertSame(zoom,view.zoomFrame)
             await{session.closed}
         } finally {view.close();zoom.recycle();base.recycle()}
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun downsampledOriginalCellsNeverRevealUnderlayAtSharedEdges() {
+        val view=dev.filmroom.ui.PhotoView(org.robolectric.RuntimeEnvironment.getApplication())
+        val provider=FakeProvider().apply {regionGrid=dev.filmroom.engine.OriginalRegionGrid(502,502)}
+        val source=PhotoSource(File("original"),"original","image/jpeg",4032,3024,0)
+        val base=Bitmap.createBitmap(1536,1152,Bitmap.Config.ARGB_8888)
+        val zoom=Bitmap.createBitmap(3072,2304,Bitmap.Config.ARGB_8888).apply{eraseColor(android.graphics.Color.MAGENTA)}
+        val output=Bitmap.createBitmap(400,300,Bitmap.Config.ARGB_8888)
+        try {
+            view.configureDetail(provider)
+            view.layout(0,0,400,300)
+            view.bitmap=base
+            view.zoomFrame=zoom
+            view.setWholeFrameDetailActive(true,true)
+            view.bindDetail(source,EditorState(),true,presentedBorder=false)
+            view.pinch(3.0,200.0,150.0)
+            for(i in 0..2) {
+                if(i>0)view.pan(-24.0,-11.0)
+                await{view.detailStatus.phase==DetailPhase.Ready && view.detailStatus.readyCells>1}
+                view.draw(android.graphics.Canvas(output))
+                val pixels=IntArray(400*300)
+                output.getPixels(pixels,0,400,0,0,400,300)
+                assertEquals("underlay visible on pan $i",0,pixels.count{it!=android.graphics.Color.GREEN})
+            }
+        } finally {view.close();output.recycle();zoom.recycle();base.recycle()}
     }
 
     @Test fun originalGridPreemptedChildStopsPreparingButGpuUncertaintyRemainsVisible() {

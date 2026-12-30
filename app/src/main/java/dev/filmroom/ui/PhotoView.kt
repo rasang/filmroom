@@ -222,6 +222,10 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private val target=RectF()
     private val sampleTarget=RectF()
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    // An original-pixel gutter can be less than half a screen pixel at 3x. AA
+    // on the bitmap outline then blends the underlay through shared edges.
+    // Keep bilinear filtering and let the non-overlapping core clips own coverage.
+    private val originalCellPaint=Paint(Paint.FILTER_BITMAP_FLAG)
     private var lastX=0f; private var lastY=0f
     private var moving=false
     internal val zoomViewportMoving get()=moving
@@ -408,12 +412,13 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         }
         canvas.translate(sourceBounds.left,sourceBounds.top)
         canvas.scale(sourceBounds.width()/key.virtualFullWidth,sourceBounds.height()/key.virtualFullHeight)
+        val cellPaint=if(detail?.displayingOriginalGrid==true)originalCellPaint else paint
         detail?.forEachDrawable { tile ->
             if(tile.key==key && !tile.bitmap.isRecycled){
                 val tileSave=canvas.save();val core=tile.coreRect;val sample=tile.sampleRect
                 canvas.clipRect(core.left,core.top,core.right,core.bottom)
                 sampleTarget.set(sample.left.toFloat(),sample.top.toFloat(),sample.right.toFloat(),sample.bottom.toFloat())
-                canvas.drawBitmap(tile.bitmap,null,sampleTarget,paint)
+                canvas.drawBitmap(tile.bitmap,null,sampleTarget,cellPaint)
                 tile.diagnosticTiming?.drawn();detail?.onTileDrawn(tile.diagnosticTiming)
                 canvas.restoreToCount(tileSave)
             }

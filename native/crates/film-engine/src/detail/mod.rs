@@ -120,6 +120,17 @@ impl Rect {
             && self.y.checked_add(self.h).is_some_and(|v| v <= h)
     }
 }
+/// Session-local geometry, in oriented source pixels. Cells start at (0,0);
+/// the last row/column are clipped. A requested core gets its normal one-pixel
+/// sampling gutter without asking the client to request adjacent cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginalGrid {
+    pub core_width: usize,
+    pub core_height: usize,
+    pub halo: usize,
+    pub proof_rect: Rect,
+}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetailIdentity {
@@ -689,6 +700,11 @@ impl DetailContext {
         if let Some(gpu)=&self.gpu {return DetailBackendInfo {gpu_batches:gpu.completed_submits(),..self.backend};}
         self.backend
     }
+    pub fn original_grid(&self) -> Option<OriginalGrid> {
+        #[cfg(feature = "adreno-gpu")]
+        if let Some(gpu)=&self.gpu { return gpu.original_grid(); }
+        None
+    }
     pub fn build_performance(&self) -> Option<DetailPerformance> {
         #[cfg(feature = "adreno-gpu")]
         if let Some(gpu)=&self.gpu {return Some(gpu.performance.clone());}
@@ -780,7 +796,7 @@ impl DetailContext {
         #[cfg(feature = "adreno-gpu")]
         if let Some(gpu) = &self.gpu {
             let _interactive=crate::export_execution::interactive_work();
-            return gpu.render_into(&self.pipe, sample, rgb, cancel).map(Some);
+            return gpu.render_into(&self.pipe, core, sample, rgb, cancel).map(Some);
         }
         let (w,h)=(self.identity.width as usize,self.identity.height as usize);
         let mut copy_sample=|part:Rect,owned:Rect|->Result<(),DetailError>{
@@ -854,7 +870,7 @@ impl DetailContext {
         #[cfg(feature = "adreno-gpu")]
         if let Some(gpu) = &self.gpu {
             let mut rgb=vec![0.; sample.w*sample.h*3];
-            gpu.render_into(&self.pipe, sample, &mut rgb, cancel)?;
+            gpu.render_into(&self.pipe, core, sample, &mut rgb, cancel)?;
             return Ok(OwnedDetailTile {identity:self.identity.clone(), backend:self.backend_info(),
                 core_rect:core, sample_rect:sample, rgb});
         }

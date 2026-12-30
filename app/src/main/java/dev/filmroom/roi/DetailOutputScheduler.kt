@@ -1,8 +1,11 @@
 package dev.filmroom.roi
 
 /** A session chooses its budgeted output strategy once. Panning never upgrades or flips it. */
-internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,originalGrid:Boolean=false,onChanged:()->Unit):AutoCloseable {
-    private val region=if(regionOutput)RegionScheduler(provider,byteBudget=if(originalGrid)dev.filmroom.engine.ORIGINAL_DETAIL_PIXELS*4 else 12L*1024*1024,onChanged=onChanged) else null
+internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,originalGrid:Boolean=false,
+    grid:dev.filmroom.engine.OriginalRegionGrid?=null,onChanged:()->Unit):AutoCloseable {
+    private val region=if(regionOutput)RegionScheduler(provider,
+        byteBudget=if(originalGrid)dev.filmroom.engine.ORIGINAL_DETAIL_PIXELS*4 else 12L*1024*1024,
+        grid=if(originalGrid)grid else null,onChanged=onChanged) else null
     private val cells=if(regionOutput)null else TileScheduler(provider,onChanged=onChanged)
     private var demand:PixelRect?=null
     val key get()=region?.key ?: cells?.key
@@ -11,7 +14,7 @@ internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,
     val runningCount get()=region?.runningCount ?: cells?.runningCount ?: 0
     val lastError get()=region?.lastError ?: cells?.lastError
     val lastFailure get()=region?.lastFailure ?: cells?.lastFailure
-    val hasDemand get()=demand!=null
+    val hasDemand get()=region?.hasDemand ?: (demand!=null)
     val ready get()=region?.ready ?: (cells?.let{it.drawableTiles().size==it.admittedTiles().size && it.admittedTiles().isNotEmpty()} ?: false)
     fun update(key:RenderKey,rect:PixelRect?){
         demand=rect
@@ -19,6 +22,7 @@ internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,
     }
     fun setPaused(value:Boolean){region?.setPaused(value);cells?.setPaused(value)}
     fun drawableTiles():List<TileResult> = region?.drawableTiles() ?: cells?.drawableTiles() ?: emptyList()
+    fun onTileDrawn(){region?.onTileDrawn()}
     fun forEachDrawable(draw:(TileResult)->Unit){region?.forEachDrawable(draw);cells?.forEachDrawable(draw)}
     override fun close(){region?.close();cells?.close();demand=null}
 }

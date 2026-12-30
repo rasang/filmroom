@@ -1,6 +1,7 @@
 package dev.filmroom.diagnostics
 
 import android.os.SystemClock
+import dev.filmroom.io.PhotoLimits
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
@@ -9,8 +10,8 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /** Local attempt counters, dimensions and fixed enums only. No photo IDs, hashes, positions or raw strings. */
-enum class DetailAttemptKind { OPEN, REGION, TILE, FIRST_PRESENTATION }
-enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED }
+enum class DetailAttemptKind { OPEN, REGION, TILE, FIRST_PRESENTATION, VIEWPORT }
+enum class DetailTimingPoint { REQUESTED, SETTLE_END, OPEN_STARTED, DATA_HASH_START, DATA_HASH_END, METERING_START, METERING_END, SOURCE_START, SOURCE_RESERVATION_REQUESTED, SOURCE_RESERVATION_ACQUIRED, DECODE_START, DECODE_END, RESIZE_START, RESIZE_END, SOURCE_HASH_START, SOURCE_HASH_END, SOURCE_END, PLAN_START, PLAN_END, CONTEXT_CREATE_START, CONTEXT_CREATE_END, RENDER_QUEUED, WORKER_STARTED, RESERVATION_REQUESTED, RESERVATION_ACQUIRED, OUTPUT_ALLOCATION_START, OUTPUT_ALLOCATION_END, JNI_ENTER, JNI_EXIT, VALIDATION_START, VALIDATION_END, CONVERSION_START, CONVERSION_END, RETURNED, ADOPTED, FIRST_DRAW, FIRST_REGION_QUEUED, FIRST_REGION_JNI_ENTER, FIRST_REGION_JNI_EXIT, FIRST_REGION_ADOPTED, FIRST_PATCH_DRAW }
 enum class DetailTimingTerminal { OPEN_READY, DRAW_CALLBACK, DRAW_NOT_OBSERVED, CANCELLED, FAILED, STALE, RETIRED }
 enum class DetailActualBackend { CPU, WGPU }
 enum class DetailActualQuality { EXACT_SAME_WORKING_GRID, APPROXIMATE_SAME_WORKING_GRID }
@@ -34,6 +35,7 @@ data class DetailTimingSnapshot(
     val requestedGpu:Boolean?=null,val cpuFallback:Boolean?=null,val confirmedSubmits:Long?=null,
     val sourceRoute:DetailSourceRoute?=null,val width:Int?=null,val height:Int?=null,val failure:DetailDiagnosticFailure?=null,val suppressed:Long=0,
     val sourceCacheHit:Boolean?=null,val retirementReason:DetailRetirementReason?=null,val nativeMetrics:Map<DetailNativeMetric,Double> = emptyMap(),
+    val viewportCells:Int?=null,val reusedCells:Int?=null,
 ) {
     fun fields():Map<String,Any> = buildMap {
         if(attempt>0)put("detailAttempt",attempt);if(context>0)put("detailContext",context)
@@ -43,8 +45,16 @@ data class DetailTimingSnapshot(
         requestedGpu?.let{put("detailRequestedGpu",it)};cpuFallback?.let{put("detailCpuFallback",it)}
         confirmedSubmits?.takeIf{it in 0..1_800_000_000L}?.let{put("detailConfirmedSubmits",it)}
         sourceRoute?.let{put("detailSourceRoute",it.name)}
-        width?.takeIf{it in 1..1536}?.let{put("detailGridWidth",it)};height?.takeIf{it in 1..1536}?.let{put("detailGridHeight",it)}
+        if(width!=null && height!=null && PhotoLimits.validSource(width,height)) {
+            put("detailGridWidth",width)
+            put("detailGridHeight",height)
+        }
         sourceCacheHit?.let{put("detailSourceCacheHit",it)};retirementReason?.let{put("detailRetirementReason",it.name)}
+        if(kind==DetailAttemptKind.VIEWPORT && viewportCells!=null && viewportCells in 1..128 &&
+            reusedCells!=null && reusedCells in 0..viewportCells) {
+            put("detailViewportCells",viewportCells)
+            put("detailReusedCells",reusedCells)
+        }
         nativeMetrics.forEach{(k,v)->if(k.accepts(v))put("detailNative"+k.name,if(k.count)v.toLong() else v)}
         failure?.let{put("detailFailure",it.name)};if(suppressed in 1..1_000_000)put("detailSuppressed",suppressed)
     }
@@ -54,13 +64,18 @@ data class DetailTimingSnapshot(
             val terminal=DetailTimingTerminal.entries.firstOrNull{it.name==f["detailTerminal"]} ?: return null
             val attempt=f["detailAttempt"]?.toLongOrNull()?.takeIf{it>0} ?: return null
             val context=f["detailContext"]?.toLongOrNull()?.takeIf{it>0} ?: return null
+            val w=f["detailGridWidth"]?.toIntOrNull()
+            val h=f["detailGridHeight"]?.toIntOrNull()
+            val valid=w!=null && h!=null && PhotoLimits.validSource(w,h)
+            val cells=f["detailViewportCells"]?.toIntOrNull()?.takeIf{kind==DetailAttemptKind.VIEWPORT && it in 1..128}
+            val reused=f["detailReusedCells"]?.toIntOrNull()?.takeIf{cells!=null && it in 0..cells}
             return DetailTimingSnapshot(attempt,context,kind,DetailTimingPoint.entries.mapNotNull{k->f["detailTiming"+k.name]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it}}.toMap(),terminal,
                 DetailActualBackend.entries.firstOrNull{it.name==f["detailActualBackend"]},DetailActualQuality.entries.firstOrNull{it.name==f["detailActualQuality"]},f["detailBackendReason"]?.let(DetailBackendReason::fromId),
                 f["detailRequestedGpu"]?.toBooleanStrictOrNull(),f["detailCpuFallback"]?.toBooleanStrictOrNull(),f["detailConfirmedSubmits"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000L},
-                DetailSourceRoute.entries.firstOrNull{it.name==f["detailSourceRoute"]},f["detailGridWidth"]?.toIntOrNull()?.takeIf{it in 1..1536},f["detailGridHeight"]?.toIntOrNull()?.takeIf{it in 1..1536},
+                DetailSourceRoute.entries.firstOrNull{it.name==f["detailSourceRoute"]},w.takeIf{valid},h.takeIf{valid},
                 DetailDiagnosticFailure.entries.firstOrNull{it.name==f["detailFailure"]},f["detailSuppressed"]?.toLongOrNull()?.takeIf{it in 0..1_000_000} ?: 0,
                 f["detailSourceCacheHit"]?.toBooleanStrictOrNull(),DetailRetirementReason.entries.firstOrNull{it.name==f["detailRetirementReason"]},
-                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap())
+                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused)
         }
     }
 }
@@ -95,17 +110,47 @@ class DetailTiming(
         quality=when(result.getString("quality")){"ExactSameWorkingGrid"->DetailActualQuality.EXACT_SAME_WORKING_GRID;"ApproximateSameWorkingGrid"->DetailActualQuality.APPROXIMATE_SAME_WORKING_GRID;else->null}
         requested=b.getBoolean("requestedGpu");fallback=b.getBoolean("cpuFallback");reason=DetailBackendReason.fromId(b.getString("reason"))
         val count=b.opt("gpuBatches");submits=if(count is Int || count is Long)(count as Number).toLong().takeIf{it in 0..1_800_000_000L}else null
-        val identity=result.getJSONObject("identity");width=identity.optInt("width").takeIf{it in 1..1536};height=identity.optInt("height").takeIf{it in 1..1536}
+        val identity=result.getJSONObject("identity")
+        val w=identity.optInt("width")
+        val h=identity.optInt("height")
+        if(PhotoLimits.validSource(w,h)){width=w;height=h}
         val performance=result.optJSONObject("detailPerformance")
         nativeMetrics=DetailNativeMetric.entries.mapNotNull { metric ->
             (performance?.opt(metric.id) as? Number)?.toDouble()?.takeIf(metric::accepts)?.let{metric to it}
         }.toMap()
     }}
+    // One aggregate per stationary view. A patch still supplies first-draw evidence to the
+    // session, but must not create a disk record or a timeout coroutine per native cell.
+    private var patchOnly=false
+    internal fun collectAsPatch(){patchOnly=true}
+    private var viewportCells:Int?=null
+    private var reusedCells:Int?=null
+    internal fun viewport(cells:Int,reused:Int)=DetailTiming(DetailAttemptKind.VIEWPORT,context,now,started,record).also{
+        it.viewportCells=cells
+        it.reusedCells=reused
+    }
+    internal fun includePatch(output:DetailTiming?) {
+        val observed=output?.outputObservation() ?: return
+        synchronized(this) {
+            if(finished || kind!=DetailAttemptKind.VIEWPORT || observed.context!=context)return
+            backend=observed.backend
+            quality=observed.quality
+            reason=observed.reason
+            requested=observed.requested
+            fallback=observed.fallback
+            submits=observed.submits
+            width=observed.width
+            height=observed.height
+            val sum=nativeMetrics.toMutableMap()
+            for((metric,value) in observed.metrics)sum[metric]=(sum[metric] ?: 0.0)+value
+            nativeMetrics=sum
+        }
+    }
     @Synchronized fun presentation():DetailTiming=DetailTiming(DetailAttemptKind.FIRST_PRESENTATION,context,now,started,record).also{
         it.points.putAll(points);it.backend=backend;it.quality=quality;it.reason=reason;it.requested=requested;it.fallback=fallback;it.submits=submits;it.sourceRoute=sourceRoute;it.width=width;it.height=height;it.sourceCacheHit=sourceCacheHit;it.nativeMetrics=nativeMetrics
     }
-    private data class OutputObservation(val context:Long,val started:Long,val points:Map<DetailTimingPoint,Long>,val backend:DetailActualBackend?,val quality:DetailActualQuality?,val reason:DetailBackendReason?,val requested:Boolean?,val fallback:Boolean?,val submits:Long?,val metrics:Map<DetailNativeMetric,Double>)
-    @Synchronized private fun outputObservation()=OutputObservation(context,started,points.toMap(),backend,quality,reason,requested,fallback,submits,nativeMetrics)
+    private data class OutputObservation(val context:Long,val started:Long,val points:Map<DetailTimingPoint,Long>,val backend:DetailActualBackend?,val quality:DetailActualQuality?,val reason:DetailBackendReason?,val requested:Boolean?,val fallback:Boolean?,val submits:Long?,val width:Int?,val height:Int?,val metrics:Map<DetailNativeMetric,Double>)
+    @Synchronized private fun outputObservation()=OutputObservation(context,started,points.toMap(),backend,quality,reason,requested,fallback,submits,width,height,nativeMetrics)
     /** The first actually drawn output, not the old OPEN_READY cumulative snapshot.
      * Snapshot the other accumulator before locking this one, avoiding lock-order cycles. */
     fun drawnOutput(output:DetailTiming?) {
@@ -127,11 +172,12 @@ class DetailTiming(
         if(terminal==DetailTimingTerminal.DRAW_NOT_OBSERVED){
             if(drawDeadlineReported)return;drawDeadlineReported=true
         }else finished=true
-        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics))
+        if(patchOnly)return
+        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells))
     }
     fun monitor(job:Job){job.invokeOnCompletion{cause->if(cause!=null)failed(cause)}}
     fun failed(error:Throwable){finish(if(error is CancellationException)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,detailDiagnosticFailure(error))}
-    fun returned(){mark(DetailTimingPoint.RETURNED);scope.launch{delay(1000);finish(DetailTimingTerminal.DRAW_NOT_OBSERVED)}}
+    fun returned(){mark(DetailTimingPoint.RETURNED);if(patchOnly)return;scope.launch{delay(1000);finish(DetailTimingTerminal.DRAW_NOT_OBSERVED)}}
     @Synchronized fun drawn(){mark(DetailTimingPoint.FIRST_DRAW);finish(DetailTimingTerminal.DRAW_CALLBACK)}
     companion object Key:CoroutineContext.Key<DetailTiming> {
         private val tokens=AtomicLong();private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)

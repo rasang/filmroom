@@ -293,9 +293,13 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeBuild(
         let result =
             bridge::build(session, operation, config, Path::new(&source)).map_err(|e| e.code())?;
         result.check_publish().map_err(|e| e.code())?;
-        Ok(
-            json!({"ok":true,"code":"OK","outputValid":false,"identity":result.context().identity(),"backend":result.context().backend_info(),"plan":result.context().resource_plan(),"meteredEv":result.context().metered_ev(),"quality":result.context().backend_info().quality(),"detailPerformance":result.context().build_performance()}),
-        )
+        let ctx=result.context();
+        let mut value=json!({"ok":true,"code":"OK","outputValid":false,
+            "identity":ctx.identity(),"backend":ctx.backend_info(),"plan":ctx.resource_plan(),
+            "meteredEv":ctx.metered_ev(),"quality":ctx.backend_info().quality(),
+            "detailPerformance":ctx.build_performance()});
+        if let Some(grid)=ctx.original_grid() { value["originalGrid"]=json!(grid); }
+        Ok(value)
     })
 }
 #[unsafe(no_mangle)]

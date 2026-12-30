@@ -114,6 +114,27 @@ source stays leased through native drain. Failed original-grid admission
 keeps the whole frame visible. It cannot switch to a differently sampled
 grid or to a full-size CPU render.
 
+The optional `originalGrid` build result describes the fixed logical core
+size and proof rectangle. The first viewport may choose a shape with fewer
+cells within the existing expanded-pixel bound. A later pan never changes
+this shape. Each GPU job reserves the real display gutter before adding
+the scientific halo. Request only cells intersecting the logical rectangle.
+The outermost cells supply the extra sampling pixels. Keep the existing
+1,048,576 expanded-pixel limit and cap a viewport at 128 logical cells.
+
+Android publishes the center proof first and retains overlapping bitmap
+cells while the viewport moves. The 18 MiB cache charges the actual sample
+size and pins accepted cells for the active viewport. A tight single output
+remains available if the sum of all gutters exceeds that budget. The canvas
+clips cores on the same global transform and bilinearly samples the gutter
+without antialiasing bitmap outlines.
+
+Original windows borrow packed input and return only core plus gutter.
+Eligible paths limit optical work to the required FIR support and pack the
+DIR finish window using global grain coordinates. Heavy or nonlocal effects
+keep their full support and cancellation boundaries. No changes to the
+interactive preview tiers, export policy or memory ceiling are required.
+
 ## Reusing completed stages
 
 `refinedPreviewCacheAbi=2` permits one pressure-revocable lease per engine.

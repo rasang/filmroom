@@ -1,6 +1,5 @@
-//! Typed views for one refined frame. The only constructor checks the entire
-//! immutable source before any tile can use it. Its rows can be copied straight
-//! into a GPU upload, including narrow windows that used to need packing.
+//! Typed views for a refined frame or a single original-image rectangle.
+//! Both validate all supplied samples before uploading from the borrowed rows.
 use crate::PreviewBands;
 
 // The host can reuse the same two bounded workers for hashing, upload,
@@ -28,6 +27,20 @@ pub struct PreviewSource<'a> {
 pub struct PreviewInput<'a> {
     source: PreviewSource<'a>,
     rect: [u32; 4],
+    // The source owns exactly rect and the destination owns exactly core.
+    // Their logical coordinates still refer to the full-resolution image.
+    local: bool,
+}
+
+/// Reuse only the finite check of the exact immutable allocation. The field's
+/// dimensions, footprint and mix strength still require per-tile validation.
+#[derive(Clone, Copy)]
+pub struct PreviewCameraField<'a>(&'a [f32]);
+
+impl<'a> PreviewCameraField<'a> {
+    pub fn new(field: &'a [f32]) -> Option<Self> {
+        (!field.is_empty() && field.len() % 3 == 0 && finite_source(field)).then_some(Self(field))
+    }
 }
 
 /// Unpublished destination. A failed tile invalidates the whole frame.
@@ -64,7 +77,7 @@ impl<'a> PreviewSource<'a> {
         let [width, height] = self.size;
         if pixels.len() != self.data.len() || !contains([0, 0, width, height], rect)
             || !contains(rect, core) { return None; }
-        Some(PreviewOutput { input: PreviewInput { source: *self, rect }, core, pixels })
+        Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false }, core, pixels })
     }
 }
 
@@ -79,8 +92,9 @@ impl PreviewInput<'_> {
 
     #[cfg(any(test, feature = "wgpu-backend"))]
     pub(crate) fn write_upload(&self, dest: &mut [u8]) {
-        let [x, y, w, h] = self.rect.map(|n| n as usize);
-        let stride = self.source.size[0] as usize * 3;
+        let [left, top, w, h] = self.rect.map(|n| n as usize);
+        let (x, y, stride) = if self.local { (0, 0, w * 3) }
+            else { (left, top, self.source.size[0] as usize * 3) };
         let rows = &self.source.data[y * stride..(y + h) * stride];
         assert_eq!(dest.len(), w * h * 12);
         let n = h / 3;
@@ -101,11 +115,37 @@ impl PreviewInput<'_> {
 }
 
 impl<'a> PreviewOutput<'a> {
+    /// Process a tightly packed original-image window without materializing the
+    /// whole frame. Both rectangles use absolute [x, y, width, height]. Input
+    /// includes every halo, output is a private, tightly packed RGB core.
+    pub fn for_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
+        core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
+        let area = |r: [u32; 4]| u64::from(r[2]) * u64::from(r[3]);
+        if full[0].checked_mul(full[1])? == 0 || !contains([0, 0, full[0], full[1]], rect)
+            || !contains(rect, core) || area(rect) > 1024 * 1024
+            || data.len() != area(rect) as usize * 3 || pixels.len() != area(core) as usize * 3
+            || !finite_source(data) { return None; }
+        let source = PreviewSource { data, size: full, camera_field: None };
+        Some(Self { input: PreviewInput { source, rect, local: true }, core, pixels })
+    }
+
+    pub fn set_camera_field(&mut self, field: PreviewCameraField<'a>) {
+        self.input.source.camera_field = Some(field.0);
+    }
+
     pub fn input(&self) -> PreviewInput<'a> { self.input }
+
+    /// Only original-image rectangles own an independent output. Whole-frame
+    /// previews can capture a negative containing the entire expanded tile.
+    #[cfg(any(test, feature = "wgpu-backend"))]
+    pub(crate) fn region_core(&self) -> Option<[u32; 4]> {
+        let [x, y, w, h] = self.core;
+        self.input.local.then(|| [x - self.input.rect[0], y - self.input.rect[1], w, h])
+    }
 
     #[cfg(feature = "wgpu-backend")]
     pub(crate) fn matches(&self, image: PreviewInput<'_>) -> bool {
-        self.input.rect == image.rect && self.input.size() == image.size()
+        self.input.rect == image.rect && self.input.size() == image.size() && self.input.local == image.local
             && std::ptr::eq(self.input.source.data, image.source.data)
     }
 
@@ -114,12 +154,29 @@ impl<'a> PreviewOutput<'a> {
     #[cfg(any(test, feature = "wgpu-backend"))]
     pub(crate) fn read_mapped(&mut self, mapped: &[f32]) -> bool {
         if mapped.len() != self.input.sample_count() { return false; }
-        let [left, top, w, _] = self.input.rect.map(|v| v as usize);
-        let [x, y, cw, ch] = self.core.map(|v| v as usize);
-        let stride = self.input.size()[0] as usize * 3;
-        let offset = (x - left) * 3;
+        self.read_window(mapped, self.input.rect)
+    }
+
+    /// The packed finish is relative to the expanded tile. Validate the
+    /// complete mapped window, including the unreturned grain halo.
+    #[cfg(any(test, feature = "wgpu-backend"))]
+    pub(crate) fn read_compact(&mut self, mapped: &[f32], window: [u32; 4]) -> bool {
+        let [left, top, w, h] = self.input.rect;
+        let Some(core) = self.region_core() else { return false; };
+        if !contains([0, 0, w, h], window) || !contains(window, core)
+            || mapped.len() != window[2] as usize * window[3] as usize * 3 { return false; }
+        self.read_window(mapped, [left + window[0], top + window[1], window[2], window[3]])
+    }
+
+    #[cfg(any(test, feature = "wgpu-backend"))]
+    fn read_window(&mut self, mapped: &[f32], rect: [u32; 4]) -> bool {
+        let [left, top, w, _] = rect.map(|v| v as usize);
+        let [core_x, core_y, cw, ch] = self.core.map(|v| v as usize);
+        let (x, y, stride) = if self.input.local { (0, 0, cw * 3) }
+            else { (core_x, core_y, self.input.size()[0] as usize * 3) };
+        let offset = (core_x - left) * 3;
         let count = cw * 3;
-        let (before, rest) = mapped.split_at((y - top) * w * 3);
+        let (before, rest) = mapped.split_at((core_y - top) * w * 3);
         let (body, after) = rest.split_at(ch * w * 3);
         // Split only whole rows. The outer workers also validate the top
         // and bottom halos, which never enter the destination. All three
@@ -155,6 +212,100 @@ impl<'a> PreviewOutput<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_region_upload_and_core_keep_absolute_coordinates_and_all_sample_bits() {
+        let full = [8192, 6144];
+        for (rect, core) in [
+            ([0, 0, 17, 13], [0, 0, 9, 12]),
+            ([8191, 6143, 1, 1], [8191, 6143, 1, 1]),
+            ([8155, 6123, 37, 21], [8163, 6126, 29, 18]),
+            ([3039, 2091, 903, 651], [3225, 2258, 512, 473]),
+        ] {
+            let [left, top, w, h] = rect;
+            let [x, y, cw, ch] = core;
+            let input: Vec<f32> = (0..w*h*3).map(|i| if i%17==0 { -0. } else { i as f32-42. }).collect();
+            let mut upload = vec![f32::NAN; input.len()];
+            let mut output = vec![f32::NAN; (cw*ch*3) as usize];
+            let mut tile = PreviewOutput::for_region(&input, full, rect, core, &mut output).unwrap();
+            assert_eq!(tile.input().size(), full);
+            assert_eq!(tile.input().rect(), rect);
+            tile.input().write_upload(bytemuck::cast_slice_mut(&mut upload));
+            assert!(input.iter().zip(&upload).all(|(a,b)| a.to_bits() == b.to_bits()));
+            assert!(tile.read_mapped(&upload));
+            for row in 0..ch {
+                let index = (((y-top+row)*w+x-left)*3) as usize;
+                let start = (row*cw*3) as usize;
+                assert!(output[start..start+(cw*3) as usize].iter().zip(&input[index..])
+                    .all(|(a,b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+
+    #[test]
+    fn original_region_reads_only_a_checked_compact_finish_window() {
+        let input = [0.; 10 * 9 * 3];
+        let mut output = [0.; 3 * 2 * 3];
+        let mut tile = PreviewOutput::for_region(&input, [6000, 4000],
+            [5000, 1750, 10, 9], [5004, 1752, 3, 2], &mut output).unwrap();
+        assert_eq!(tile.region_core(), Some([4, 2, 3, 2]));
+        let window = [2, 1, 6, 5];
+        let pixels = std::array::from_fn::<f32, 90, _>(|i| i as f32);
+        for bad in [[5,1,6,5], [3,3,6,5], [4,0,6,3], [0,0,6,5], [u32::MAX,0,6,5]] {
+            assert!(!tile.read_compact(&pixels, bad));
+        }
+        assert!(!tile.read_compact(&pixels[..89], window));
+        for i in 0..pixels.len() {
+            let mut bad = pixels;
+            bad[i] = f32::INFINITY;
+            assert!(!tile.read_compact(&bad, window));
+        }
+        assert!(tile.read_compact(&pixels, window));
+        assert_eq!(&output[..9], &pixels[24..33]);
+        assert_eq!(&output[9..], &pixels[42..51]);
+        let source = PreviewSource::new(&input, 10, 9).unwrap();
+        let mut whole = [0.; 10 * 9 * 3];
+        let mut regular = source.tile([0, 0, 10, 9], [4, 2, 3, 2], &mut whole).unwrap();
+        assert!(regular.region_core().is_none());
+        assert!(!regular.read_compact(&pixels, window));
+    }
+
+    #[test]
+    fn original_region_rejects_malformed_frames_and_checks_the_entire_halo() {
+        let full = [6000, 4000];
+        let rect = [5000, 1750, 5, 4];
+        let core = [5001, 1751, 3, 2];
+        let input = [1.0; 60];
+        let mut output = [0.0; 18];
+        for bad in [[0, 0], [u32::MAX, 2], [5004, 4000], [6000, 1753]] {
+            assert!(PreviewOutput::for_region(&input, bad, rect, core, &mut output).is_none());
+        }
+        for bad in [[5000, 1750, 5, 0], [u32::MAX, 0, 5, 4], [5000, 1750, u32::MAX, 4]] {
+            assert!(PreviewOutput::for_region(&input, full, bad, core, &mut output).is_none());
+        }
+        for bad in [[4999, 1751, 3, 2], [5003, 1751, 3, 2], [5001, 1753, 3, 2]] {
+            assert!(PreviewOutput::for_region(&input, full, rect, bad, &mut output).is_none());
+        }
+        assert!(PreviewOutput::for_region(&input[..59], full, rect, core, &mut output).is_none());
+        assert!(PreviewOutput::for_region(&input, full, rect, core, &mut output[..17]).is_none());
+        let over = vec![1.; 1025*1024*3];
+        assert!(PreviewOutput::for_region(&over, full, [0,0,1025,1024], [0,0,3,2], &mut output).is_none());
+        for i in 0..input.len() {
+            let mut bad = input;
+            bad[i] = f32::NAN;
+            assert!(PreviewOutput::for_region(&bad, full, rect, core, &mut output).is_none());
+            let mut tile = PreviewOutput::for_region(&input, full, rect, core, &mut output).unwrap();
+            assert!(!tile.read_mapped(&bad));
+        }
+        let field = [0.25; 12];
+        assert!(PreviewCameraField::new(&[f32::INFINITY; 3]).is_none());
+        assert!(PreviewCameraField::new(&field[..11]).is_none());
+        let checked = PreviewCameraField::new(&field).unwrap();
+        let mut tile = PreviewOutput::for_region(&input, full, rect, core, &mut output).unwrap();
+        tile.set_camera_field(checked);
+        assert!(tile.input().checked_field(&field));
+        assert!(!tile.input().checked_field(&field[3..]));
+    }
 
     #[test]
     fn preview_windows_upload_only_borrowed_rows_and_return_only_core() {

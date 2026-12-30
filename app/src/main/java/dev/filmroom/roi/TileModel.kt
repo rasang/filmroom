@@ -37,7 +37,7 @@ fun interface TileProvider {
     fun startTiming():DetailTiming?=null
     fun renderTimed(key:RenderKey,outputRect:PixelRect,cancelled:()->Boolean,timing:DetailTiming?):TileResult=render(key,outputRect,cancelled)
     /** Only worker calls this. Return the requested core and its 1px valid-image sampleRect.
-     * RegionScheduler requests a tight visible rectangle; legacy TileScheduler requests fixed cells.
+     * RegionScheduler may request one native-aligned part of the visible area at a time.
      * Render gutter from the SAME global coordinates/phase, not replicated core edges.
      * Read cancellation cooperatively; no global engine.cancel(). */
     fun render(key: RenderKey, outputRect: PixelRect, cancelled: () -> Boolean): TileResult

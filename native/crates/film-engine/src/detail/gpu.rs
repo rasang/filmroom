@@ -3,8 +3,12 @@
 //! This is not CPU exactness, full-resolution export, or an RGBA-upload shortcut.
 use super::{CancellationToken, DetailConfig, DetailError, DetailPerformance, PregrainMetrics, Rect, ResourcePlan, CELL, MIB};
 use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext};
-use spektrafilm_gpu::wgpu_backend::WgpuBackend;
-use std::{collections::BTreeMap, fs::File, io::{Read, Seek, SeekFrom},
+use spektrafilm_gpu::{PreviewCameraField, PreviewOutput, wgpu_backend::WgpuBackend};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
+use std::{collections::BTreeMap, fs::File,
     sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Instant};
 
 pub(super) const ORIGINAL_ALGORITHM: &str = "owned-detail-v3-original-preview-f32-gutter1";
@@ -27,6 +31,7 @@ pub(super) struct GpuDetail {
     // Single-worker context. Keep the same inode across all prepass and ROI reads.
     source: File,
     original_grid: bool,
+    proof_key: (usize, usize),
     backend: &'static WgpuBackend,
     fields: DiffusionScatteredFields,
     width: usize, height: usize,
@@ -52,15 +57,22 @@ fn read_rect(source: &File, full_width: usize, full_height: usize, rect: Rect,
     let mut values: Vec<f32> = Vec::new();
     values.try_reserve_exact(len).map_err(|_|DetailError::Processing("GPU source allocation failed".into()))?;
     values.resize(len, 0.);
+    #[cfg(not(unix))]
     let mut file = source;
-    if file.metadata()?.len() != full_width as u64 * full_height as u64 * 12 {
+    if source.metadata()?.len() != full_width as u64 * full_height as u64 * 12 {
         return Err(DetailError::InvalidGeometry("GPU source length changed".into()));
     }
     for row in 0..rect.h {
         check_completion(cancel)?;
-        file.seek(SeekFrom::Start((((rect.y+row)*full_width+rect.x)*12) as u64))?;
+        let position=(((rect.y+row)*full_width+rect.x)*12) as u64;
         let offset=row*rect.w*3;
-        file.read_exact(bytemuck::cast_slice_mut(&mut values[offset..offset+rect.w*3]))?;
+        let target=bytemuck::cast_slice_mut(&mut values[offset..offset+rect.w*3]);
+        // A narrow tile skips the full source stride on every row. A positional
+        // read avoids one lseek per row and never mutates the leased file offset.
+        #[cfg(unix)]
+        source.read_exact_at(target,position)?;
+        #[cfg(not(unix))]
+        {file.seek(SeekFrom::Start(position))?; file.read_exact(target)?;}
     }
     if cfg!(target_endian="big") {for value in &mut values {*value=f32::from_bits(value.to_bits().swap_bytes());}}
     if values.iter().any(|v|!v.is_finite()) {return Err(DetailError::Processing("GPU source is nonfinite".into()));}
@@ -92,6 +104,74 @@ fn initial_cell(region:Option<Rect>,width:usize,height:usize,core_width:usize,co
         Some(r) if r.valid(width,height)=>Ok(((r.x+r.w/2)/core_width,(r.y+r.h/2)/core_height)),
         Some(_)=>Err(DetailError::InvalidGeometry("Initial region outside working grid".into())),
     }
+}
+
+const MAX_ORIGINAL_CELLS:usize=128;
+const MAX_CACHE_ENTRIES:usize=256;
+
+fn axis_count(start:usize,len:usize,step:usize)->usize {
+    (start+len-1)/step-start/step+1
+}
+fn original_count(r:Rect,w:usize,h:usize)->usize {
+    axis_count(r.x,r.w,w)*axis_count(r.y,r.h,h)
+}
+
+/// Compare complete first viewports, including their edge clipping, plus four
+/// quarter-viewport pans. All arguments refer to a validated source rectangle.
+fn original_cost(view:Rect,full:[usize;2],step:[usize;2],pad:usize)->(usize,usize,u64,u64) {
+    let axis=|start:usize,len:usize,limit:usize,s:usize| {
+        let n=axis_count(start,len,s);
+        let extent=|i:usize| ((i+1)*s).saturating_add(pad).min(limit)-(i*s).saturating_sub(pad);
+        let proof=extent((start+len/2)/s);
+        let pans=axis_count(start.saturating_sub(len/4),len,s)
+            +axis_count((start+len/4).min(limit-len),len,s);
+        // Only an admissible view needs an exact sum. Avoid loops over
+        // pathological near-zero cores even when considering the baseline.
+        let work=if n>MAX_ORIGINAL_CELLS {u32::MAX as u64} else {
+            (start/s..start/s+n).map(|i|extent(i) as u64).sum()
+        };
+        (n,pans,work,proof as u64)
+    };
+    let (nx,px,wx,bx)=axis(view.x,view.w,full[0],step[0]);
+    let (ny,py,wy,by)=axis(view.y,view.h,full[1],step[1]);
+    (nx*ny,px*ny+py*nx,wx*wy,bx*by)
+}
+
+/// Choose once at build, never re-grid a live session. The export planner
+/// minimizes work for the whole source. A tight viewport often straddles an
+/// extra row or column. Trade width for height within the very same expanded
+/// area, preserving the full scientific halo and one display pixel per side.
+fn original_shape(view:Rect,full:[usize;2],base:[usize;2],halo:usize)->Option<[usize;2]> {
+    let [w,h]=base;
+    let pad=halo.checked_add(1)?;
+    let border=pad.checked_mul(2)?;
+    let mut best=base;
+    if w>=48 && h>=48 && (w<512 || h<512) && w+border<=full[0] && h+border<=full[1] {
+        let initial=original_cost(view,full,base,pad);
+        let pixels=(w+border)*(h+border);
+        let mut score=initial;
+        // Sample the area frontier in both directions. A future arbitrary pan
+        // keeps at least 98% of the old useful area. Require a strict reduction
+        // in initial cells with no extra proof work, full view work or pan count.
+        for transpose in [false,true] {
+            let side=if transpose {h} else {w};
+            for a in side*5/6..=(side*7/6).min(512) {
+                let b=(pixels/(a+border)).saturating_sub(border).min(512);
+                let next=if transpose {[b,a]} else {[a,b]};
+                let [cw,ch]=next;
+                if cw*ch*100<w*h*98 || cw.abs_diff(w)*6>w || ch.abs_diff(h)*6>h ||
+                    cw+border>full[0] || ch+border>full[1] {continue;}
+                let count=original_count(view,cw,ch);
+                if count>=initial.0 || count>MAX_ORIGINAL_CELLS {continue;}
+                let cost=original_cost(view,full,next,pad);
+                if cost<score && cost.1<=initial.1 && cost.2<=initial.2 && cost.3<=initial.3 {
+                    best=next;
+                    score=cost;
+                }
+            }
+        }
+    }
+    (original_count(view,best[0],best[1])<=MAX_ORIGINAL_CELLS).then_some(best)
 }
 
 impl GpuDetail {
@@ -137,9 +217,31 @@ impl GpuDetail {
         };
         // Canonical bounded cells, not independently rescaled/metered crops.
         // Smaller cores cannot exceed the planner's expanded allocations.
-        let edge = if config.original_grid { 512 } else { CELL as u32 };
-        let core_width=tile.width.min(edge);
-        let core_height=tile.rows.min(edge);
+        // Reserve the display gutter *inside* the admitted core. Keep the
+        // scientific halo outside this payload and never enlarge a GPU dispatch.
+        let axis=|limit:u32,full:u32| {
+            if !config.original_grid {return Ok(limit.min(CELL as u32));}
+            if limit==full && full<=512 {return Ok(full);}
+            limit.checked_sub(2).filter(|n|*n>0).map(|n|n.min(512))
+                .ok_or(BuildFailure::Fallback("gpu_detail_display_gutter_budget"))
+        };
+        let core_width=axis(tile.width,config.width)?;
+        let core_height=axis(tile.rows,config.height)?;
+        let full=[config.width as usize,config.height as usize];
+        let (core_width,core_height,expanded_width,expanded_height)=if config.original_grid {
+            let view=config.initial_region.filter(|r|r.valid(full[0],full[1]))
+                .ok_or(BuildFailure::Fallback("gpu_detail_initial_region"))?;
+            let [cw,ch]=original_shape(view,full,[core_width as usize,core_height as usize],halo as usize)
+                .ok_or(BuildFailure::Fallback("gpu_detail_cell_count_budget"))?;
+            let border=(halo as usize+1)*2;
+            let ew=(cw+border).min(full[0]);
+            let eh=(ch+border).min(full[1]);
+            if ew*eh>tile.expanded_width as usize*tile.expanded_rows as usize {
+                return Err(BuildFailure::Fallback("gpu_detail_display_gutter_budget"));
+            }
+            (cw as u32,ch as u32,ew,eh)
+        } else {(core_width,core_height,tile.expanded_width as usize,tile.expanded_rows as usize)};
+        let key=initial_cell(config.initial_region,full[0],full[1],core_width as usize,core_height as usize)?;
         let before=backend.thread_submits();
         let fields_started=Instant::now();
         let mut read_error=None;
@@ -175,10 +277,10 @@ impl GpuDetail {
         }
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
         let mut ctx=Self {
-            source, original_grid:config.original_grid, backend, fields,
+            source, original_grid:config.original_grid, proof_key:key, backend, fields,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
-            expanded_width:tile.expanded_width as usize,expanded_height:tile.expanded_rows as usize,
+            expanded_width,expanded_height,
             cache_limit:plan.stage_cache_bytes,cache:Mutex::new(Cache::default()),
             performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),..Default::default()},
             failed:AtomicBool::new(false),completed_submits:AtomicU64::new(backend.thread_submits().saturating_sub(before)),
@@ -189,10 +291,9 @@ impl GpuDetail {
         };
         // Confirm a complete real scientific chain before publishing this
         // backend/algorithm identity. Availability or a prepass submit is not proof.
-        let key=initial_cell(config.initial_region,ctx.width,ctx.height,ctx.core_width,ctx.core_height)?;
-        let core=ctx.core(key.0,key.1);
+        let core=ctx.payload(ctx.core(key.0,key.1));
         let proof_started=Instant::now();
-        let values=match ctx.render_one(pipe,core,cancel,&mut DetailPerformance::default()) {
+        let values=match ctx.render_one(pipe,core,None,cancel,&mut DetailPerformance::default()) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -210,10 +311,19 @@ impl GpuDetail {
     pub(super) fn completed_submits(&self) -> u64 {self.completed_submits.load(Ordering::Acquire)}
     fn core(&self,x:usize,y:usize)->Rect {let x=x*self.core_width;let y=y*self.core_height;
         Rect{x,y,w:self.core_width.min(self.width-x),h:self.core_height.min(self.height-y)}}
+    fn payload(&self,core:Rect)->Rect {
+        if self.original_grid {core.expand(1,self.width,self.height)} else {core}
+    }
+    pub(super) fn original_grid(&self)->Option<super::OriginalGrid> {
+        self.original_grid.then(||super::OriginalGrid {
+            core_width:self.core_width,core_height:self.core_height,halo:self.halo,
+            proof_rect:self.core(self.proof_key.0,self.proof_key.1),
+        })
+    }
     fn insert(&self,cache:&mut Cache,key:(usize,usize),values:Vec<f32>) {
         let bytes=values.capacity()*4;
         if bytes>self.cache_limit {return;}
-        while cache.bytes+bytes>self.cache_limit {
+        while cache.bytes+bytes>self.cache_limit || (self.original_grid && cache.tiles.len()>=MAX_CACHE_ENTRIES) {
             let Some(old)=cache.tiles.iter().min_by_key(|(_,v)|v.touched).map(|(k,_)|*k) else {break};
             if let Some(v)=cache.tiles.remove(&old) {cache.bytes-=v.values.capacity()*4;}
         }
@@ -222,7 +332,8 @@ impl GpuDetail {
         cache.bytes+=bytes;
         cache.tiles.insert(key,CachedTile{values,touched:cache.clock});
     }
-    fn render_one(&self,pipe:&Pipeline,core:Rect,cancel:&CancellationToken,performance:&mut DetailPerformance)->Result<Vec<f32>,DetailError> {
+    fn render_one(&self,pipe:&Pipeline,core:Rect,camera:Option<PreviewCameraField<'_>>,
+                  cancel:&CancellationToken,performance:&mut DetailPerformance)->Result<Vec<f32>,DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
         let outer=core.expand(self.halo,self.width,self.height);
@@ -232,39 +343,68 @@ impl GpuDetail {
         *performance.source_read_ms.get_or_insert(0.)+=source_started.elapsed().as_secs_f64()*1000.;
         let chain_started=Instant::now();
         let before=self.backend.thread_submits();
-        let tile = TileContext{full_width:self.width as u32,full_height:self.height as u32,
-            x:outer.x as u32,y:outer.y as u32};
+        let mut values=Vec::with_capacity(core.w*core.h*3);
+        let mut resident=None;
         let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.original_grid {
-                pipe.process_gpu_preview_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,tile,
-                    self.backend,Some(&self.fields),||check_completion(cancel).is_ok())
+                // Same preview schedule and finite checks as a whole frame. Both
+                // slices are compact: outer source and core+gutter destination.
+                values.resize(core.w*core.h*3,0.);
+                let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
+                let mut tile=PreviewOutput::for_region(&input,[self.width as u32,self.height as u32],
+                    rect(outer),rect(core),&mut values)?;
+                if let Some(field)=camera {tile.set_camera_field(field);}
+                pipe.process_gpu_preview_into(&mut tile,self.backend,Some(&self.fields),
+                    ||check_completion(cancel).is_ok())?;
             } else {
-                pipe.process_gpu_resident_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,tile,
-                    self.backend,Some(&self.fields),||check_completion(cancel).is_ok())
+                let tile=TileContext{full_width:self.width as u32,full_height:self.height as u32,
+                    x:outer.x as u32,y:outer.y as u32};
+                let image=pipe.process_gpu_resident_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,tile,
+                    self.backend,Some(&self.fields),||check_completion(cancel).is_ok())?;
+                if image.width as usize!=outer.w || image.height as usize!=outer.h ||
+                    image.data.len()!=outer.w*outer.h*3 || !image.data.iter().all(|x|x.is_finite()) {
+                    return None;
+                }
+                resident=Some(image);
             }
+            Some(())
         }));
         // Unconfirmed work is fatal, including after a panic. It never authorizes
         // fallback, cache publication or another scientific allocation.
         check_completion(cancel)?;
         let submits=self.backend.thread_submits().saturating_sub(before);
-        let image=match attempt {
-            Ok(Some(v)) if submits>0 && v.width as usize==outer.w && v.height as usize==outer.h
-                && v.data.len()==outer.w*outer.h*3 && v.data.iter().all(|x|x.is_finite())=>v,
-            _=>{self.failed.store(true,Ordering::Release);return Err(DetailError::GpuExecutionFailed);}
-        };
+        if !matches!(attempt,Ok(Some(()))) || submits==0 {
+            self.failed.store(true,Ordering::Release);
+            return Err(DetailError::GpuExecutionFailed);
+        }
         *performance.chain_ms.get_or_insert(0.)+=chain_started.elapsed().as_secs_f64()*1000.;
         self.completed_submits.fetch_add(submits,Ordering::AcqRel);
         let copy_started=Instant::now();
-        let mut values=Vec::with_capacity(core.w*core.h*3);
-        for y in core.y..core.y+core.h {
-            check_completion(cancel)?;
-            let offset=((y-outer.y)*outer.w+core.x-outer.x)*3;
-            for pixel in image.data[offset..offset+core.w*3].chunks_exact(3) {
-                let linear=spektrafilm_core::output_color::to_linear_srgb(
-                    [pixel[0] as f64,pixel[1] as f64,pixel[2] as f64],&pipe.params.io.output_color_space);
-                for v in linear {let v=(v*self.brightness) as f32;
-                    if !v.is_finite() {self.failed.store(true,Ordering::Release);return Err(DetailError::GpuExecutionFailed);}
-                    values.push(v);
+        let display=|rgb:[f64;3]| {
+            let linear=spektrafilm_core::output_color::to_linear_srgb(rgb,&pipe.params.io.output_color_space);
+            let pixel=linear.map(|v|(v*self.brightness) as f32);
+            if !pixel.iter().all(|v|v.is_finite()) {
+                self.failed.store(true,Ordering::Release);
+                return Err(DetailError::GpuExecutionFailed);
+            }
+            Ok(pixel)
+        };
+        if let Some(image)=resident {
+            for y in core.y..core.y+core.h {
+                check_completion(cancel)?;
+                let offset=((y-outer.y)*outer.w+core.x-outer.x)*3;
+                for pixel in image.data[offset..offset+core.w*3].chunks_exact(3) {
+                    values.extend_from_slice(&display([pixel[0] as f64,pixel[1] as f64,pixel[2] as f64])?);
+                }
+            }
+        } else if self.brightness!=1. || pipe.params.io.output_color_space!="sRGB" {
+            // PreviewOutput already checked all expanded values. Preserve the
+            // original double-precision color/exposure order only on this core.
+            for row in values.chunks_exact_mut(core.w*3) {
+                check_completion(cancel)?;
+                for pixel in row.chunks_exact_mut(3) {
+                    let rgb=display([pixel[0] as f64,pixel[1] as f64,pixel[2] as f64])?;
+                    pixel.copy_from_slice(&rgb);
                 }
             }
         }
@@ -272,7 +412,7 @@ impl GpuDetail {
         *performance.result_copy_ms.get_or_insert(0.)+=copy_started.elapsed().as_secs_f64()*1000.;
         Ok(values)
     }
-    pub(super) fn render_into(&self,pipe:&Pipeline,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<DetailPerformance,DetailError> {
+    pub(super) fn render_into(&self,pipe:&Pipeline,request:Rect,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<DetailPerformance,DetailError> {
         check_completion(cancel)?;
         if !sample.valid(self.width,self.height) || output.len()!=sample.w*sample.h*3 {
             return Err(DetailError::InvalidGeometry("GPU detail output shape".into()));
@@ -282,29 +422,72 @@ impl GpuDetail {
         let mut performance=DetailPerformance{tile_cache_hits:Some(0),tile_cache_misses:Some(0),
             source_read_ms:Some(0.),chain_ms:Some(0.),result_copy_ms:Some(0.),..Default::default()};
         let mut cache=self.cache.try_lock().map_err(|_|DetailError::Processing("GPU detail already rendering".into()))?;
-        for cy in sample.y/self.core_height..=(sample.y+sample.h-1)/self.core_height {
-            for cx in sample.x/self.core_width..=(sample.x+sample.w-1)/self.core_width {
+        // Each original cell has an independent one-pixel display gutter.
+        // Only its logical core participates in grid selection. For legacy
+        // contexts adjacent cells still supply the external sampling pixels.
+        let demand=if self.original_grid {request} else {sample};
+        let first=(demand.x/self.core_width,demand.y/self.core_height);
+        let last=((demand.x+demand.w-1)/self.core_width,(demand.y+demand.h-1)/self.core_height);
+        let columns=last.0-first.0+1;
+        let total=columns*(last.1-first.1+1);
+        // A very broad filter can leave almost no usable core. A later pan or
+        // zoom-out must obey the same limit that guarded the initial prepass.
+        if self.original_grid && total>MAX_ORIGINAL_CELLS {
+            return Err(DetailError::Unsupported("Original detail cell limit".into()));
+        }
+        let group=if self.original_grid {total} else {1};
+        let mut missing=Vec::with_capacity(group);
+        let mut scope=None;
+        let mut camera=None;
+        for start in (0..total).step_by(group) {
+            missing.clear();
+            // Consume all current hits before inserting any misses. Otherwise
+            // early misses could evict the proof or an overlapping pan before use.
+            for i in start..(start+group).min(total) {
                 check_completion(cancel)?;
-                let key=(cx,cy);let core=self.core(cx,cy);
-                if !cache.tiles.contains_key(&key) {
-                    *performance.tile_cache_misses.as_mut().unwrap()+=1;
-                    let values=self.render_one(pipe,core,cancel,&mut performance)?;
-                    // CPU-side copying cannot be replaced by another numerical
-                    // renderer when a canonical tile does not fit the cache.
-                    if values.capacity()*4>self.cache_limit {
-                        let started=Instant::now();
-                        copy_core(&values,core,sample,output,cancel)?;
-                        *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;continue;
+                let key=(first.0+i%columns,first.1+i/columns);
+                cache.clock=cache.clock.wrapping_add(1);
+                let touched=cache.clock;
+                if let Some(tile)=cache.tiles.get_mut(&key) {
+                    *performance.tile_cache_hits.as_mut().unwrap()+=1;
+                    let started=Instant::now();
+                    tile.touched=touched;
+                    let cell=self.core(key.0,key.1);
+                    copy_core(&tile.values,self.payload(cell),cell,demand,sample,output,cancel)?;
+                    *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
+                } else {missing.push(key);}
+            }
+            if missing.is_empty() {continue;}
+            if self.original_grid {
+                if scope.is_none() {
+                    // One synchronous worker, no capture/replay. The scope drops
+                    // its scratch on every exit, including cancellation and panic.
+                    scope=Some(self.backend.preview_tile_scope(total,0,None));
+                    if let Some(field)=self.fields.camera.as_ref().filter(|f|f.disk.is_none()) {
+                        camera=Some(PreviewCameraField::new(&field.field).ok_or(DetailError::GpuExecutionFailed)?);
                     }
-                    self.insert(&mut cache,key,values);
-                } else {*performance.tile_cache_hits.as_mut().unwrap()+=1;}
-                cache.clock=cache.clock.wrapping_add(1);let touched=cache.clock;
-                let tile=cache.tiles.get_mut(&key).ok_or(DetailError::GpuExecutionFailed)?;
+                }
+                missing.sort_unstable_by_key(|&(x,y)| {
+                    let cell=self.core(x,y);
+                    let dx=(2*cell.x+cell.w).abs_diff(2*demand.x+demand.w) as u64;
+                    let dy=(2*cell.y+cell.h).abs_diff(2*demand.y+demand.h) as u64;
+                    (dx*dx+dy*dy,y,x)
+                });
+            }
+            for &key in &missing {
+                check_completion(cancel)?;
+                let cell=self.core(key.0,key.1);
+                let payload=self.payload(cell);
+                *performance.tile_cache_misses.as_mut().unwrap()+=1;
+                let values=self.render_one(pipe,payload,camera,cancel,&mut performance)?;
                 let started=Instant::now();
-                tile.touched=touched;copy_core(&tile.values,core,sample,output,cancel)?;
+                copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                 *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
+                check_completion(cancel)?;
+                self.insert(&mut cache,key,values);
             }
         }
+        drop(scope);
         check_completion(cancel)?;
         performance.gpu_submit_delta=Some(self.backend.thread_submits().saturating_sub(before));
         Ok(performance)
@@ -317,11 +500,18 @@ impl GpuDetail {
         Ok(self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?.bytes)
     }
 }
-fn copy_core(values:&[f32],core:Rect,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<(),DetailError> {
-    let left=core.x.max(sample.x);let right=(core.x+core.w).min(sample.x+sample.w);
-    let top=core.y.max(sample.y);let bottom=(core.y+core.h).min(sample.y+sample.h);
+/// The first and last cells supply the outer gutter. Interior overlaps never
+/// overwrite a neighbour's logical pixels, independent of cache or draw order.
+fn copy_core(values:&[f32],payload:Rect,cell:Rect,demand:Rect,sample:Rect,output:&mut[f32],
+             cancel:&CancellationToken)->Result<(),DetailError> {
+    let left=if cell.x<=demand.x {sample.x} else {cell.x};
+    let right=if cell.x+cell.w>=demand.x+demand.w {sample.x+sample.w} else {cell.x+cell.w};
+    let top=if cell.y<=demand.y {sample.y} else {cell.y};
+    let bottom=if cell.y+cell.h>=demand.y+demand.h {sample.y+sample.h} else {cell.y+cell.h};
+    debug_assert!(left>=payload.x && right<=payload.x+payload.w);
+    debug_assert!(top>=payload.y && bottom<=payload.y+payload.h);
     for y in top..bottom {check_completion(cancel)?;
-        let src=((y-core.y)*core.w+left-core.x)*3;
+        let src=((y-payload.y)*payload.w+left-payload.x)*3;
         let dst=((y-sample.y)*sample.w+left-sample.x)*3;
         output[dst..dst+(right-left)*3].copy_from_slice(&values[src..src+(right-left)*3]);
     }
@@ -373,6 +563,195 @@ mod tests {
         c.params.diffusion_filter = "black_pro_mist".into();
         c.initial_region = Some(Rect {x: 497, y: 0, w: 64, h: 53});
         c
+    }
+
+    #[test]
+    fn original_grid_adapts_only_inside_the_admitted_area_and_pan_cost() {
+        let full=[8192,6144];
+        let base=[330,322];
+        let view=Rect{x:3396,y:2172,w:1400,h:1800};
+        let selected=original_shape(view,full,base,348).unwrap();
+        let old=original_cost(view,full,base,349);
+        let new=original_cost(view,full,selected,349);
+        assert_eq!((old.0,new.0),(35,28));
+        assert!(new.1<=old.1 && new.2<=old.2 && new.3<=old.3);
+        assert_eq!(selected,original_shape(view,full,base,348).unwrap());
+        for (full,base) in [(full,base),([6144,8192],[322,330])] {
+            for zoom in 3..=6 {
+                let w=full[0]/zoom;
+                let h=full[1]/zoom;
+                for x in [0,(full[0]-w)/2,full[0]-w] {
+                    for y in [0,(full[1]-h)/2,full[1]-h] {
+                        let view=Rect{x,y,w,h};
+                        let [cw,ch]=original_shape(view,full,base,348).unwrap();
+                        assert!((cw+698)*(ch+698)<=(base[0]+698)*(base[1]+698));
+                        assert!(cw*ch*100>=base[0]*base[1]*98);
+                        let old=original_cost(view,full,base,349);
+                        let new=original_cost(view,full,[cw,ch],349);
+                        assert!(new.1<=old.1 && new.2<=old.2 && new.3<=old.3);
+                        assert!(new.0<old.0 || [cw,ch]==base);
+                    }
+                }
+            }
+        }
+        // Near-vanishing useful cores cannot turn a viewport into an
+        // unbounded sequence of GPU jobs. The exact limit remains usable.
+        let narrow=Rect{x:15,y:12,w:16,h:8};
+        assert_eq!(original_shape(narrow,full,[1,1],510),Some([1,1]));
+        assert!(original_shape(Rect{w:17,..narrow},full,[1,1],510).is_none());
+        assert!(original_shape(view,full,[19,19],500).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn original_grid_positional_reads_preserve_cursor_and_cancellation() {
+        use std::io::{Seek,SeekFrom};
+        let root=root();
+        let (path,data)=source(&root.0,61,43);
+        let mut file=File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(113)).unwrap();
+        let r=Rect{x:9,y:8,w:17,h:23};
+        let got=read_rect(&file,61,43,r,&CancellationToken::new()).unwrap();
+        for row in 0..r.h {
+            let start=((r.y+row)*61+r.x)*3;
+            assert_eq!(got[row*r.w*3..(row+1)*r.w*3],data[start..start+r.w*3]);
+        }
+        assert_eq!(file.stream_position().unwrap(),113);
+        let interrupted=CancellationToken::new();
+        interrupted.cancel_after_checks(5);
+        assert!(matches!(read_rect(&file,61,43,r,&interrupted),Err(DetailError::Cancelled)));
+        assert_eq!(file.stream_position().unwrap(),113);
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(96).unwrap();
+        assert!(read_rect(&file,61,43,r,&CancellationToken::new()).is_err());
+    }
+
+    #[test]
+    fn original_grid_gutter_ownership_is_complete_at_every_crop_and_order() {
+        let token=CancellationToken::new();
+        let (w,h,cw,ch)=(11usize,8usize,4usize,3usize);
+        for y in 0..h {for x in 0..w {for bottom in y+1..=h {for right in x+1..=w {
+            let request=Rect{x,y,w:right-x,h:bottom-y};
+            let sample=request.expand(1,w,h);
+            let mut output=vec![f32::NAN;sample.w*sample.h*3];
+            // Give every cell a distinct label, including the overlaps.
+            // Reverse order detects an earlier gutter overwriting a later core.
+            for cy in (y/ch..=(bottom-1)/ch).rev() {for cx in (x/cw..=(right-1)/cw).rev() {
+                let cell=Rect{x:cx*cw,y:cy*ch,w:cw.min(w-cx*cw),h:ch.min(h-cy*ch)};
+                let payload=cell.expand(1,w,h);
+                let mut values=Vec::new();
+                for py in payload.y..payload.y+payload.h {for px in payload.x..payload.x+payload.w {
+                    values.extend([px as f32,py as f32,(cy*10+cx) as f32]);
+                }}
+                copy_core(&values,payload,cell,request,sample,&mut output,&token).unwrap();
+            }}
+            for row in 0..sample.h {for col in 0..sample.w {
+                let px=sample.x+col;
+                let py=sample.y+row;
+                let owner=(py.clamp(y,bottom-1)/ch)*10+px.clamp(x,right-1)/cw;
+                let offset=(row*sample.w+col)*3;
+                assert_eq!(output[offset..offset+3],[px as f32,py as f32,owner as f32]);
+            }}
+        }}}}
+    }
+
+    #[test]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_grid_50mp_mist_matches_packed_and_reuses_proof() {
+        use std::io::{Seek,SeekFrom,Write};
+        let root=root();
+        let (w,h)=(8192u32,6144u32);
+        // Sparse backing file: exercise true full-grid pitch and camera
+        // reduction without holding a 576 MiB fixture in the test process.
+        let path=root.0.join("sensor.f32le");
+        {
+            let mut file=File::create(&path).unwrap();
+            file.set_len(u64::from(w)*u64::from(h)*12).unwrap();
+            let mut row=Vec::with_capacity(3072*12);
+            for y in 2048..4096 {
+                row.clear();
+                for x in 2560..5632 {
+                    for value in [0.01+(x%127) as f32*0.008,0.1+(y%91) as f32*0.004,
+                        if x==4096 && y==3072 {6.} else {0.24+((3*x+y)%17) as f32*0.086}] {
+                        row.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                file.seek(SeekFrom::Start((y as u64*u64::from(w)+2560)*12)).unwrap();
+                file.write_all(&row).unwrap();
+            }
+        }
+        let token=CancellationToken::new();
+        let mut c=original_config(w,h);
+        c.params=MobileParams::default();
+        c.params.diffusion_filter="black_pro_mist".into();
+        c.initial_region=Some(Rect{x:3396,y:2172,w:1400,h:1800});
+        let ctx=DetailContext::build(c,&data_dir(),&path,&root.0,&token).unwrap();
+        let grid=ctx.original_grid().unwrap();
+        let json=serde_json::to_value(grid).unwrap();
+        let proof=grid.proof_rect;
+        assert_eq!(json["coreWidth"],proof.w);
+        assert_eq!(json["coreHeight"],proof.h);
+        assert_eq!(json["proofRect"]["x"],proof.x);
+        assert_eq!(json["proofRect"]["y"],proof.y);
+        assert_eq!(json["halo"],grid.halo);
+        assert!(proof.x<=4096 && 4096<proof.x+proof.w && proof.y<=3072 && 3072<proof.y+proof.h);
+        let gpu=ctx.gpu.as_ref().unwrap();
+        assert!(gpu.fields.camera.is_some());
+        let read=|r:Rect| {
+            let sample=r.expand(1,w as usize,h as usize);
+            let mut pixels=vec![f32::NAN;sample.w*sample.h*3];
+            let stats=ctx.render_region_into_measured(r,&mut pixels,&token).unwrap().unwrap();
+            assert!(pixels.iter().all(|v|v.is_finite()));
+            (pixels,stats)
+        };
+        let before=gpu.backend.thread_submits();
+        let (warm,stats)=read(proof);
+        assert_eq!((stats.tile_cache_hits,stats.tile_cache_misses,stats.gpu_submit_delta),(Some(1),Some(0),Some(0)));
+        let (_,sub)=read(Rect{x:proof.x+proof.w-1,y:proof.y,w:1,h:proof.h});
+        assert_eq!(sub.gpu_submit_delta,Some(0));
+        assert_eq!(gpu.backend.thread_submits(),before);
+        let payload=gpu.payload(proof);
+        let outer=payload.expand(grid.halo,w as usize,h as usize);
+        assert!(outer.w*outer.h<=1024*1024);
+        let input=read_rect(&gpu.source,w as usize,h as usize,outer,&token).unwrap();
+        let packed=ctx.pipe.process_gpu_preview_tile_f32_controlled(&input,outer.w as u32,outer.h as u32,
+            TileContext{full_width:w,full_height:h,x:outer.x as u32,y:outer.y as u32},
+            gpu.backend,Some(&gpu.fields),||true).unwrap();
+        let old_submits=gpu.backend.thread_submits()-before;
+        for y in 0..payload.h {
+            let offset=((payload.y+y-outer.y)*outer.w+payload.x-outer.x)*3;
+            for x in 0..payload.w*3 {
+                assert_eq!(warm[y*payload.w*3+x].to_bits(),(packed.data[offset+x] as f32).to_bits(),
+                    "packed/preview mismatch at row {y}, channel {x}");
+            }
+        }
+        ctx.clear_cache().unwrap();
+        let (cold,stats)=read(proof);
+        assert_eq!(cold,warm);
+        assert_eq!(stats.tile_cache_misses,Some(1));
+        let new_submits=stats.gpu_submit_delta.unwrap();
+        eprintln!("ORIGINAL_GRID_50MP core={}x{} halo={} packed={} preview={} ms={:?}",
+            proof.w,proof.h,grid.halo,old_submits,new_submits,stats.chain_ms);
+        // Change the source alignment independently of the new grid: the
+        // overlapping interior must keep the same phase for optical grids,
+        // grain RNG, camera diffusion and compact finish.
+        let shifted=Rect{x:outer.x+25,y:outer.y+19,..outer};
+        let shifted_input=read_rect(&gpu.source,w as usize,h as usize,shifted,&token).unwrap();
+        let shifted_image=ctx.pipe.process_gpu_preview_tile_f32_controlled(&shifted_input,shifted.w as u32,shifted.h as u32,
+            TileContext{full_width:w,full_height:h,x:shifted.x as u32,y:shifted.y as u32},
+            gpu.backend,Some(&gpu.fields),||true).unwrap();
+        for y in 19..payload.h {
+            let offset=((payload.y+y-shifted.y)*shifted.w+payload.x+25-shifted.x)*3;
+            for x in 0..(payload.w-25)*3 {
+                assert_eq!(warm[(y*payload.w+25)*3+x].to_bits(),(shifted_image.data[offset+x] as f32).to_bits(),
+                    "grid-phase mismatch at row {y}, channel {x}");
+            }
+        }
+        let mut tiny=Cache::default();
+        for i in 0..=MAX_CACHE_ENTRIES {gpu.insert(&mut tiny,(i,0),vec![0.;3]);}
+        assert_eq!(tiny.tiles.len(),MAX_CACHE_ENTRIES);
+        assert!(!tiny.tiles.contains_key(&(0,0)));
+        assert!(tiny.tiles.contains_key(&(MAX_CACHE_ENTRIES,0)));
+        assert!(new_submits>0 && new_submits<=old_submits);
     }
 
     #[test]
@@ -437,6 +816,8 @@ mod tests {
         c.params.scan_blur = 0.5;
         c.params.scan_sharpen_amount = 0.3;
         c.params.scan_glare_percent = 0.7;
+        // This fits exactly one full logical cell, including the clipped vertical gutter.
+        c.stage_cache_bytes=514*h as usize*12;
         let ctx = DetailContext::build(c.clone(), &data_dir(), &path, &root.0, &token).unwrap();
         assert_eq!(ctx.identity().algorithm, ORIGINAL_ALGORITHM);
         assert_eq!(ctx.metered_ev(), Some(1.25));
@@ -446,8 +827,23 @@ mod tests {
         let full = ctx.pipe.process_gpu_preview_tile_f32_controlled(&input, w, h,
             TileContext {full_width: w, full_height: h, x: 0, y: 0},
             gpu.backend, Some(&gpu.fields), || true).unwrap();
+        let grid=ctx.original_grid().unwrap();
+        let proof=grid.proof_rect;
+        assert!(proof.x>0);
+        // One-cell cache: an earlier miss must not evict a later hit before use.
+        let crossing=Rect{x:proof.x-1,y:proof.y,w:proof.w+1,h:proof.h};
+        let sample=crossing.expand(1,w as usize,h as usize);
+        let mut out=vec![0.;sample.w*sample.h*3];
+        let stats=ctx.render_region_into_measured(crossing,&mut out,&token).unwrap().unwrap();
+        assert_eq!((stats.tile_cache_hits,stats.tile_cache_misses),(Some(1),Some(1)));
+        assert!(ctx.cache_bytes().unwrap()<=c.stage_cache_bytes);
+        let interrupted=CancellationToken::new();
+        interrupted.cancel_after_checks(15);
+        let submissions=gpu.backend.thread_submits();
+        assert!(matches!(ctx.render_region(proof,&interrupted),Err(DetailError::Cancelled)));
+        assert_eq!(gpu.backend.thread_submits(),submissions);
         let mut max = 0f32;
-        for rect in [c.initial_region.unwrap(), Rect{x:790,y:154,w:266,h:35},
+        for rect in [crossing, proof, c.initial_region.unwrap(), Rect{x:790,y:154,w:266,h:35},
             Rect{x:0,y:0,w:32,h:16}, Rect{x:1580,y:320,w:21,h:17}] {
             let roi = ctx.render_region(rect, &token).unwrap();
             let s = roi.sample_rect;

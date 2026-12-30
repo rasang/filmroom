@@ -124,6 +124,12 @@ pub(super) struct Tile {
 }
 
 impl Tile {
+    /// A capture/replay always refers to the full expanded plane, even when
+    /// the caller only publishes a small center rectangle.
+    pub(super) fn scratch_only(&self) -> bool {
+        self.capture.is_none() && self.replay.is_none()
+    }
+
     /// Claim the next tile before any checkpoint. A failed command leaves
     /// in_flight set, so even an accidental finish() cannot publish the frame.
     pub(super) fn begin(device: &Device, p: &crate::FilmChainParams<'_>) -> Option<Self> {

@@ -25,6 +25,34 @@ data class DetailTile(val key:DetailKey,val core:DetailRect,val sample:DetailRec
 internal const val ORIGINAL_DETAIL_PIXELS=9L*1024*512
 internal fun originalSampleFits(width:Int,height:Int)=
     width in 1..4096 && height in 1..4096 && width.toLong()*height<=ORIGINAL_DETAIL_PIXELS
+
+/** Original pixel coordinates. Evidence about the execution plan only, never part of the recipe. */
+data class OriginalRegionGrid(val coreWidth:Int,val coreHeight:Int) {
+    init { require(coreWidth in 1..1024 && coreHeight in 1..1024) }
+    companion object {
+        internal fun read(result:JSONObject,width:Int,height:Int):OriginalRegionGrid? {
+            // Older providers still support a single tight region.
+            if(!result.has("originalGrid"))return null
+            fun invalid():Nothing=throw DetailUnavailable("INVALID_RESULT")
+            fun JSONObject.number(name:String,range:IntRange):Int {
+                val value=opt(name)
+                if(value !is Int && value !is Long)invalid()
+                val n=(value as Number).toLong()
+                if(n<range.first || n>range.last)invalid()
+                return n.toInt()
+            }
+            val hint=result.optJSONObject("originalGrid") ?: invalid()
+            val w=hint.number("coreWidth",1..minOf(width,1024))
+            val h=hint.number("coreHeight",1..minOf(height,1024))
+            val proof=hint.optJSONObject("proofRect") ?: invalid()
+            val x=proof.number("x",0 until width)
+            val y=proof.number("y",0 until height)
+            if(x%w!=0 || y%h!=0 || proof.number("w",1..w)!=minOf(width-x,w) ||
+                proof.number("h",1..h)!=minOf(height-y,h))invalid()
+            return OriginalRegionGrid(w,h)
+        }
+    }
+}
 private fun DetailRect.withGutter(fullWidth:Int,fullHeight:Int):DetailRect {
     val sx=(x-1).coerceAtLeast(0)
     val sy=(y-1).coerceAtLeast(0)
@@ -225,9 +253,12 @@ class OwnedDetailSession internal constructor(
             runCatching{listener?.invoke()}
         }
     }
+    var regionGrid:OriginalRegionGrid?=null
+        private set
     internal suspend fun build(request:String) {
         val result=operation("build") { op,enter -> enter();api.nativeBuild(id,op,source.relativePath,request) }
         validateIdentity(result)
+        if(originalGrid)regionGrid=OriginalRegionGrid.read(result,key.width,key.height)
         currentCoroutineContext()[DetailTiming]?.validatedBackend(result)
         identity=canonical(result.getJSONObject("identity"))
     }

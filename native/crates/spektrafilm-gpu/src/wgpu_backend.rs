@@ -272,6 +272,74 @@ fn fir_blur_radius(sigma: f32) -> u32 {
     ((3.0_f32 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS)
 }
 
+/// A large original can have a very wide third bounce yet two cheap scatter
+/// kernels. Join those two, plus the first bounce only when the three actual
+/// FIRs fit the existing preview limit of 3 × 49 taps per axis. Every later
+/// bounce keeps its own cancellation point. Never apply this to physical PSF.
+fn original_scatter_group(h: &crate::HalationGpuParams) -> u32 {
+    if h.back_reflection.is_some() || !h.scatter_amount.is_finite() || h.scatter_amount <= 0.
+        || !(0.0..=8.0).contains(&h.scatter_core_px)
+        || !(0.0..=8.0).contains(&h.scatter_tail_px) { return 1; }
+    let taps = |sigma: f32| 2 * fir_blur_radius(sigma.max(0.01)) + 1;
+    if h.halation_amount > 0. && h.halation_n_bounces > 0
+        && (0.0..=24.0).contains(&h.halation_first_sigma_px)
+        && taps(h.scatter_core_px) + taps(h.scatter_tail_px)
+            + taps(h.halation_first_sigma_px) <= 3 * 49 { 3 } else { 2 }
+}
+
+// Shared with the original-image support calculation. These are the actual
+// unnormalized exponential DIR weights and Gaussian width multipliers.
+const TAIL_FIT: [(f32, f32); 3] =
+    [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
+
+/// Keep the original stride and clamping edges. Only the number and origin
+/// of independent output invocations change. Scatter still writes all of C/D
+/// before the pointwise accumulator consumes either plane.
+#[derive(Clone, Copy)]
+struct OriginalBounceGrid {
+    origin_xy: u32,
+    horizontal: (u32, u32),
+    vertical: (u32, u32),
+}
+
+impl OriginalBounceGrid {
+    fn plan(p: &crate::FilmChainParams<'_>, finish: FinishRegion) -> Option<Self> {
+        let hp = p.halation.as_ref()?;
+        let size = [p.image.width(), p.image.height()];
+        if hp.export_optics || hp.back_reflection.is_some() || hp.scatter_amount <= 0.
+            || hp.halation_amount <= 0. || !hp.scatter_amount.is_finite()
+            || !hp.halation_amount.is_finite() || !hp.halation_first_sigma_px.is_finite()
+            || !(1..=4).contains(&hp.halation_n_bounces)
+            || size.iter().any(|&axis| axis > u16::MAX as u32) { return None; }
+        // DIR uses direct FIR or box reduction, a bounded FIR, and bilinear
+        // expansion. The reduced radius times its factor never exceeds the
+        // original FIR radius. Add two whole cells for both boundary taps,
+        // including the full-width phase. Keep even zero-weight tail jobs.
+        let pad = if let Some(d) = &p.dir_couplers {
+            if !d.diffusion_size_px.is_finite() || !d.diffusion_tail_px.is_finite() {
+                return None;
+            }
+            let support = |sigma: f32| {
+                let sigma = sigma.max(0.01);
+                fir_blur_radius(sigma) + 2 * crate::optical_blur_factor(sigma)
+            };
+            TAIL_FIT.iter().fold(support(d.diffusion_size_px), |n, &(_, ratio)|
+                n.max(support(ratio * d.diffusion_tail_px)))
+        } else { 0 };
+        let [x, y, w, h] = finish.window;
+        let (left, top) = (x.saturating_sub(pad), y.saturating_sub(pad));
+        let width = (x + w + pad).min(size[0]) - left;
+        let height = (y + h + pad).min(size[1]) - top;
+        if [width, height] == size { return None; }
+        // H must supply rows for every V tap. Compute a common upper bound
+        // using the widest bounce. Each shader still uses its own radius.
+        let sigma = hp.halation_first_sigma_px * (hp.halation_n_bounces as f32).sqrt();
+        let (origin_xy, horizontal, vertical) = dir_blur_grid(
+            [left, top, width, height], size, [0, 0], 1, fir_blur_radius(sigma.max(0.01)));
+        Some(Self { origin_xy, horizontal, vertical })
+    }
+}
+
 /// DIR reads the whole input. Only the finish window and any density taps
 /// need its corrected output.
 /// The remaining local blur is the grain FIR. Keep its complete support and
@@ -288,10 +356,29 @@ struct FinishRegion {
 
 impl FinishRegion {
     fn plan(p: &crate::FilmChainParams<'_>, core: [u32; 4]) -> Option<Self> {
-        if !p.stage_batched || (!p.defer_gamut_to_cpu && p.start_at != crate::ChainStart::FilmLog)
+        if (!p.defer_gamut_to_cpu && p.start_at != crate::ChainStart::FilmLog)
             || p.image.f32_data().is_none()
             || !matches!(p.start_at, crate::ChainStart::Rgb | crate::ChainStart::FilmLog)
-            || p.stop_after != crate::ChainStop::Full || p.neutral_media.is_some()
+        {
+            return None;
+        }
+        Self::for_core(p, core)
+    }
+
+    // A local preview keeps the RGB-to-DIR prefix, full original-image
+    // coordinates, preview optics and GPU gamut. Reuse only the exact window
+    // after DIR. A whole-frame preview never enters this schedule.
+    fn original(p: &crate::FilmChainParams<'_>, out: &crate::PreviewOutput<'_>,
+        tile: &preview_tiles::Tile) -> Option<Self> {
+        let core = out.region_core()?;
+        if cfg!(feature = "resource-audit") || !tile.scratch_only() || p.defer_gamut_to_cpu
+            || p.start_at != crate::ChainStart::Rgb || p.multiscale_origin.is_none()
+            || !matches!(p.image, crate::ChainImage::Preview(_)) { return None; }
+        Self::for_core(p, core)
+    }
+
+    fn for_core(p: &crate::FilmChainParams<'_>, core: [u32; 4]) -> Option<Self> {
+        if !p.stage_batched || p.stop_after != crate::ChainStop::Full || p.neutral_media.is_some()
             || p.enlarger_diffusion.is_some() || p.enlarger_scattered.is_some()
             || p.glare.is_some() || p.scanner_lens_blur_px.is_some() || p.unsharp.is_some()
         {
@@ -1575,8 +1662,8 @@ impl WgpuBackend {
         preview: Option<&mut preview_tiles::Tile>,
         preview_out: Option<&mut crate::PreviewOutput<'_>>,
         mut quick: Option<&mut crate::QuickCapture>) -> Option<ChainReadback> {
-        // This route cannot capture a density tail, compact the tile, or consume
-        // an unrelated prepared upload. All other callers require packed pixels.
+        // This route cannot accept an external crop, capture a density tail
+        // or consume an unrelated upload. All other callers need packed pixels.
         let preview_in = match (p.image, preview_out.as_ref()) {
             (crate::ChainImage::Preview(input), Some(dest)) if dest.matches(input)
                 && preview.is_some() && compact.is_none() && partial.is_none()
@@ -1584,6 +1671,8 @@ impl WgpuBackend {
             (crate::ChainImage::Preview(_), _) | (_, Some(_)) => return None,
             _ => None,
         };
+        let compact = compact.or_else(|| FinishRegion::original(p,
+            preview_out.as_deref()?, preview.as_deref()?));
         let preview_readback = preview.is_some();
         let pool = preview.as_ref().is_some_and(|t| t.pool);
         let replay = preview.as_ref().is_some_and(|t| t.replay.is_some());
@@ -2317,6 +2406,13 @@ impl WgpuBackend {
         let preview_batches = if preview_readback {
             preview_tiles::Batches::for_tile(p, n_pixels)
         } else { preview_tiles::Batches::default() };
+        // Compact + typed input identifies a checked <=1 MP original region.
+        // A normal preview or export never opts into these additional joins.
+        let original_batches = preview_in.is_some() && compact.is_some()
+            && p.camera_lens_blur_px.is_none()
+            && p.halation.as_ref().is_none_or(|h| h.back_reflection.is_none());
+        let bounce_grid = compact.filter(|_| original_batches)
+            .and_then(|finish| OriginalBounceGrid::plan(p, finish));
         let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
             && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
@@ -2335,6 +2431,7 @@ impl WgpuBackend {
                     &buf_b,
                     self,
                     p.multiscale_origin, export_optics, phase_pool || fast_prefix && upload.is_some(),
+                    bounce_grid,
                 )
             })
         } else {
@@ -2718,13 +2815,16 @@ impl WgpuBackend {
         if let Some(hs) = halation_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
             let mut optical_steps = 0;
+            let scatter_group = if original_batches {
+                p.halation.as_ref().map_or(1, original_scatter_group)
+            } else { 1 };
             if !hs.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy, stop == crate::ChainStop::ScatteredRaw,
                 &mut |enc| {
                     if preview_batches.optics_to_density { return true; }
+                    optical_steps += 1;
                     if fast_prefix || preview_batches.optics {
-                        optical_steps += 1;
                         if optical_steps % 3 != 0 { return true; }
-                    }
+                    } else if optical_steps < scatter_group { return true; }
                     finish_batch(enc, ResidentStage::Halation)
                 }) { return None; }
         }
@@ -2777,8 +2877,10 @@ impl WgpuBackend {
         //     re-interps density curve back into buf_a).
         if let Some(ds) = dir_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
+            let join_dir = fast_finish || preview_batches.dir
+                || (original_batches && ds.bounded_original_work());
             if !ds.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy,
-                &mut |enc| if fast_finish || preview_batches.dir { true } else { finish_batch(enc, ResidentStage::Dir) }) { return None; }
+                &mut |enc| if join_dir { true } else { finish_batch(enc, ResidentStage::Dir) }) { return None; }
         }
         // Preserve the CPU stage-4 preview semantics: corrected density,
         // BEFORE grain and before print overwrites buf_a.
@@ -3191,7 +3293,10 @@ impl WgpuBackend {
         let readback_start = std::time::Instant::now();
         let mapped_pixels: &[f32] = bytemuck::cast_slice(&data[..img_bytes]);
         let owned = preview_out.is_none().then(|| mapped_pixels.to_vec());
-        let valid = preview_out.is_none_or(|dest| dest.read_mapped(mapped_pixels));
+        let valid = preview_out.is_none_or(|dest| match compact {
+            Some(region) => dest.read_compact(mapped_pixels, region.window),
+            None => dest.read_mapped(mapped_pixels),
+        });
         if let (Some(request), Some(_tap)) = (capture.as_deref_mut(), density_capture.as_ref()) {
             request.result = decode_density_samples(&request.samples, &data[img_bytes..]);
             // RESOURCE_AUDIT_BEGIN
@@ -4045,6 +4150,7 @@ struct HalationState {
     buf_d: AuditBuffer,
     scatter_blurs: Vec<BlurJob>, // [core, tail]
     scatter_mix: Option<DispatchJob>,
+    bounce_grid: Option<OriginalBounceGrid>,
     physical_contexts: Vec<BlurWaitContext>,
     halation_blurs: Vec<BlurJob>,          // one per bounce
     halation_accumulate: Vec<DispatchJob>, // one add_scaled per bounce
@@ -4186,7 +4292,9 @@ fn build_halation_state(
     backend: &WgpuBackend,
     origin: Option<[u32; 2]>, fast: bool,
     recycle: bool,
+    bounce_grid: Option<OriginalBounceGrid>,
 ) -> HalationState {
+    debug_assert!(bounce_grid.is_none() || (!fast && hp.back_reflection.is_none() && hp.scatter_amount > 0.));
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
@@ -4273,7 +4381,11 @@ fn build_halation_state(
                 width,
                 height,
                 radius,
-                _pad: u32::from(full_support && sigma < 3.0) | (channel << 1),
+                // Physical PSF uses the fourth word for channel metadata.
+                // Only ordinary reflection bounces have a mixture target.
+                _pad: if mix.is_some() && !full_support {
+                    bounce_grid.map_or(0, |grid| grid.origin_xy)
+                } else { u32::from(full_support && sigma < 3.0) | (channel << 1) },
             };
             let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("halation_blur_params_{label}")),
@@ -4658,6 +4770,7 @@ fn build_halation_state(
         buf_d,
         scatter_blurs,
         scatter_mix,
+        bounce_grid,
         physical_contexts,
         halation_blurs,
         halation_accumulate,
@@ -4683,10 +4796,12 @@ impl HalationState {
         finish_batch: &mut dyn FnMut(&mut AuditCommandEncoder) -> bool,
     ) -> bool {
         let _ = (&self.buf_c, &self.buf_d); // owned, just keepalive
-        let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob, physical: bool, output: &AuditBuffer| {
+        let dispatch_blur = |enc: &mut AuditCommandEncoder, job: &BlurJob, bounce: bool, output: &AuditBuffer| {
             let groups = job.reduce(enc, wg_xy);
-            let h = if physical { self.physical_blur_pipe_h.as_ref().unwrap_or(&self.blur_pipe_h) } else { &self.blur_pipe_h };
-            let v = if physical { self.physical_blur_pipe_v.as_ref().unwrap_or(&self.blur_pipe_v) } else { &self.blur_pipe_v };
+            let (horizontal, vertical) = self.bounce_grid.filter(|_| bounce)
+                .map_or((groups, groups), |grid| (grid.horizontal, grid.vertical));
+            let h = if bounce { self.physical_blur_pipe_h.as_ref().unwrap_or(&self.blur_pipe_h) } else { &self.blur_pipe_h };
+            let v = if bounce { self.physical_blur_pipe_v.as_ref().unwrap_or(&self.blur_pipe_v) } else { &self.blur_pipe_v };
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("halation_blur_h"),
@@ -4694,7 +4809,7 @@ impl HalationState {
                 });
                 pass.set_pipeline(&h.pipeline);
                 pass.set_bind_group(0, &job.bg_h, &[]);
-                pass.dispatch_workgroups(groups.0, groups.1, 1);
+                pass.dispatch_workgroups(horizontal.0, horizontal.1, 1);
             }
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -4703,7 +4818,7 @@ impl HalationState {
                 });
                 pass.set_pipeline(&v.pipeline);
                 pass.set_bind_group(0, &job.bg_v, &[]);
-                pass.dispatch_workgroups(groups.0, groups.1, 1);
+                pass.dispatch_workgroups(vertical.0, vertical.1, 1);
             }
             job.expand(enc, mid, output);
         };
@@ -5938,6 +6053,7 @@ fn build_post_scan_state(
 #[cfg(feature = "wgpu-backend")]
 struct DirBlur {
     job: BlurJob,
+    radius: u32,
     horizontal: (u32, u32),
     vertical: (u32, u32),
 }
@@ -6232,7 +6348,7 @@ fn build_dir_state(
                 bg_h,
                 bg_v,
             };
-            DirBlur { job, horizontal, vertical }
+            DirBlur { job, radius, horizontal, vertical }
         };
     // ── 2. Exponential tail as a sum of 3 Gaussians ───────────────────
     // CPU `exponential_filter_channel` (spektrafilm-math/gaussian.rs)
@@ -6243,8 +6359,6 @@ fn build_dir_state(
     // result stays bit-comparable with the CPU reference. All three tail
     // blurs read buf_correction and write buf_gaussian as a temp; each is
     // folded into buf_mix (below) before the next blur overwrites it.
-    const TAIL_FIT: [(f32, f32); 3] =
-        [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
     let blur_tail = [
         make_blur_job(
             TAIL_FIT[0].1 * dp.diffusion_tail_px,
@@ -6460,6 +6574,19 @@ fn build_dir_state(
 
 #[cfg(feature = "wgpu-backend")]
 impl DirState {
+    /// Count actual dispatched FIR work, including H support, phase, padding,
+    /// bilinear cells and workgroup rounding. The 64 Mi-tap ceiling is below
+    /// just two 1 MP, sigma-4 FIRs (2 × 2 axes × 25 taps) already allowed by
+    /// preview batching. Reserve the remainder for reduction and expansion.
+    /// Expensive cases still fence *every* blur axis. DIR exit always fences.
+    fn bounded_original_work(&self) -> bool {
+        let groups = |(x,y): (u32,u32)| u64::from(x) * u64::from(y);
+        self.blur_tail.iter().chain([&self.blur_gaussian]).map(|blur| {
+            (groups(blur.horizontal) + groups(blur.vertical)) * 16 * 16
+                * u64::from(2 * blur.radius + 1)
+        }).sum::<u64>() <= 64 * 1024 * 1024
+    }
+
     fn encode_passes_batched(
         &self,
         encoder: &mut AuditCommandEncoder,
@@ -8312,6 +8439,194 @@ mod resident_dispatch_tests {
         assert!(!Batches::for_tile(&p, 1).grain_to_tail);
         p.multiscale_origin = None;
         assert_eq!(Batches::for_tile(&p, 1), Batches::default());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    fn original_region_keeps_long_bounces_and_physical_kernels_separate() {
+        let mut p = glare_fence_fixture(&[0.;3],1,1);
+        let h = p.halation.as_mut().unwrap();
+        h.scatter_core_px = 2.2 * 8192. / 35000.;
+        h.scatter_tail_px = 9.7 * 8192. / 35000.;
+        h.halation_first_sigma_px = 65. * 8192. / 35000.;
+        assert_eq!(original_scatter_group(h), 3);
+        h.halation_first_sigma_px = 24.;
+        assert_eq!(original_scatter_group(h), 2);
+        h.scatter_amount = 0.;
+        assert_eq!(original_scatter_group(h), 1);
+        h.scatter_amount = 0.5;
+        h.scatter_tail_px = 8.01;
+        assert_eq!(original_scatter_group(h), 1);
+        h.scatter_tail_px = 1.;
+        h.back_reflection = Some([crate::HalationComponentGpu {
+            sigma_px: [0.5; 3], weight: [0.25; 3],
+        }; 4]);
+        assert_eq!(original_scatter_group(h), 1);
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    fn original_region_compacts_only_the_bounded_grain_finish() {
+        let (w,h) = (1024,1024);
+        let data = vec![0.; (w*h*3) as usize];
+        let mut pixels = vec![0.; 328*328*3];
+        let tile = crate::PreviewOutput::for_region(&data, [8192,6144],
+            [2041,1573,w,h], [2389,1921,328,328], &mut pixels).unwrap();
+        let mut p = glare_fence_fixture(&data,w,h);
+        p.image = crate::ChainImage::Preview(tile.input());
+        p.multiscale_origin = Some([2041,1573]);
+        p.defer_gamut_to_cpu = false;
+        let scratch = preview_tiles::Tile::default();
+        let window = FinishRegion::original(&p, &tile, &scratch).unwrap();
+        assert_eq!(window.window, [344,344,336,336]);
+        assert_eq!(window.core, [4,4,328,328]);
+        p.halation.as_mut().unwrap().halation_first_sigma_px = 65. * 8192. / 35000.;
+        p.dir_couplers.as_mut().unwrap().diffusion_tail_px = 200. * 8192. / 35000.;
+        let grid = OriginalBounceGrid::plan(&p, window).unwrap();
+        assert_eq!(grid.origin_xy, 80 | (80 << 16));
+        assert_eq!(grid.horizontal, (54,64));
+        assert_eq!(grid.vertical, (54,54));
+        p.halation.as_mut().unwrap().scatter_amount = 0.;
+        assert!(OriginalBounceGrid::plan(&p, window).is_none());
+        p.halation.as_mut().unwrap().scatter_amount = 0.25;
+        p.halation.as_mut().unwrap().back_reflection = Some([crate::HalationComponentGpu {
+            sigma_px: [0.5; 3], weight: [0.25; 3],
+        }; 4]);
+        assert!(OriginalBounceGrid::plan(&p, window).is_none());
+        assert!(FinishRegion::plan(&p, [348,348,328,328]).is_none());
+        p.grain.as_mut().unwrap().microstructure = Some([0.1,1.]);
+        assert!(FinishRegion::original(&p, &tile, &scratch).is_none());
+        p.grain = None;
+        p.scanner_lens_blur_px = Some(1.);
+        assert!(FinishRegion::original(&p, &tile, &scratch).is_none());
+        p.scanner_lens_blur_px = None;
+        p.multiscale_origin = None;
+        assert!(FinishRegion::original(&p, &tile, &scratch).is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_region_cropped_bounces_keep_every_dir_phase_and_edge() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (fw,fh) = (8192,6144);
+        let (w,h) = (241,213);
+        let input: Vec<_> = (0..w*h*3).map(|i| if i%113 == 0 { 4. }
+            else { 0.01 + (i*97%211) as f32/154. }).collect();
+        for (phase,tail) in [(0,1.3), (1,5.4), (2,8.9), (3,9.0)] {
+            let (x,y) = (2336+phase, 1824+3-phase);
+            let mut p = glare_fence_fixture(&input, w, h);
+            p.camera_lens_blur_px = None;
+            p.defer_gamut_to_cpu = false;
+            p.multiscale_origin = Some([x,y]);
+            p.halation.as_mut().unwrap().halation_first_sigma_px = 15.2;
+            p.dir_couplers.as_mut().unwrap().diffusion_tail_px = tail;
+            let grain = p.grain.as_mut().unwrap();
+            grain.pixel_offset = y*fw+x;
+            grain.full_width = fw;
+            let baseline = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
+            let scope = gpu.preview_tile_scope(3, 0, None);
+            for [l,t,cw,ch] in [[0,0,35,25], [113,97,17,13], [212,193,29,20]] {
+                let mut values = vec![f32::NAN; (cw*ch*3) as usize];
+                let mut target = crate::PreviewOutput::for_region(&input, [fw,fh],
+                    [x,y,w,h], [x+l,y+t,cw,ch], &mut values).unwrap();
+                let mut work = p.clone();
+                work.image = crate::ChainImage::Preview(target.input());
+                let window = FinishRegion::original(&work, &target,
+                    &preview_tiles::Tile::default()).unwrap();
+                let grid = OriginalBounceGrid::plan(&work, window).unwrap();
+                assert!(grid.vertical.0 * grid.vertical.1 < w.div_ceil(16) * h.div_ceil(16));
+                gpu.try_preview_into(&work, &mut target, &mut || true).unwrap();
+                for row in 0..ch {
+                    let offset = (((t + row) * w + l) * 3) as usize;
+                    let start = (row * cw * 3) as usize;
+                    for (a,b) in values[start..start+(cw*3) as usize].iter().zip(&baseline.data[offset..]) {
+                        assert_eq!(a.to_bits(), (*b as f32).to_bits(),
+                            "phase={phase} tail={tail} origin=({l},{t}) row={row}");
+                    }
+                }
+            }
+            assert!(scope.finish().is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "resource-audit"))]
+    #[ignore = "requires serialized real Vulkan execution window"]
+    fn real_gpu_original_region_keeps_absolute_grain_and_drains_before_reentry() {
+        use ResidentStage::{CameraOptics, Halation, FilmDensity, Dir, Output};
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let (fw,fh) = (131,89);
+        let (x,y,w,h) = (19,11,83,59);
+        let rect = [x,y,w,h];
+        let core = [x+5,y+7,65,41];
+        let input: Vec<f32> = (0..w*h*3).map(|i| 0.01 + (i%127) as f32/91.).collect();
+        let field: Vec<f32> = (0..66*45*3).map(|i| (i%37) as f32/27.).collect();
+        let checked = crate::PreviewCameraField::new(&field).unwrap();
+        let mut p = glare_fence_fixture(&input, w, h);
+        p.camera_lens_blur_px = None;
+        p.defer_gamut_to_cpu = false;
+        p.multiscale_origin = Some([x,y]);
+        p.halation.as_mut().unwrap().scatter_tail_px = 0.5;
+        let grain = p.grain.as_mut().unwrap();
+        grain.pixel_offset = y*fw+x;
+        grain.full_width = fw;
+        p.diffusion_scattered = Some(crate::DiffusionScatteredGpu {
+            field: &field, crop: [0,0,66,45], small_w: 66, small_h: 45,
+            band_x0: x, band_y0: y, d: 2, p_s: 0.25,
+        });
+        p.print_grid = Some(crate::SpectralGrid { size: 17, low: [0.; 3], high: [2.; 3] });
+        p.scan_grid = p.print_grid;
+        for (edge, expected) in [(0, 4), (4096, 7), (8192, 7)] {
+            if edge != 0 {
+                let scale = edge as f32 / 35000.;
+                let h = p.halation.as_mut().unwrap();
+                h.scatter_core_px = 2.2 * scale;
+                h.scatter_tail_px = 9.7 * scale;
+                h.halation_first_sigma_px = 65. * scale;
+                let d = p.dir_couplers.as_mut().unwrap();
+                d.diffusion_size_px = 20. * scale;
+                d.diffusion_tail_px = 200. * scale;
+            }
+            let before = gpu.thread_submits();
+            let baseline = gpu.run_film_chain_controlled(&p, &mut || true).unwrap();
+            let reference = gpu.thread_submits() - before;
+            for stop in [Some(CameraOptics), Some(Halation), Some(FilmDensity), Some(Dir), Some(Output), None] {
+                if edge == 0 && stop == Some(Halation) { continue; }
+                let mut out = vec![f32::NAN; (core[2]*core[3]*3) as usize];
+                let mut tile = crate::PreviewOutput::for_region(&input, [fw,fh], rect, core, &mut out).unwrap();
+                tile.set_camera_field(checked);
+                let mut window = p.clone();
+                window.image = crate::ChainImage::Preview(tile.input());
+                let compact = FinishRegion::original(&window, &tile, &preview_tiles::Tile::default()).unwrap();
+                assert_eq!(compact.window, [1,3,73,49]);
+                let scope = gpu.preview_tile_scope(1, 0, None);
+                let before = gpu.thread_submits();
+                let mut cancelled = false;
+                let result = gpu.try_preview_into(&window, &mut tile, &mut || {
+                    assert!(gpu.execution.try_lock().is_ok());
+                    cancelled = gpu.thread_resident_progress().is_some_and(|s| Some(s.stage)==stop);
+                    !cancelled
+                });
+                assert!(scope.finish().is_none());
+                assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+                if stop.is_some() {
+                    assert!(cancelled && result.is_none());
+                    continue;
+                }
+                result.unwrap();
+                let submits = gpu.thread_submits() - before;
+                assert_eq!(submits, expected);
+                assert!(submits < reference);
+                for row in 0..core[3] {
+                    let offset = (((core[1]-y+row)*w+core[0]-x)*3) as usize;
+                    let start = (row*core[2]*3) as usize;
+                    assert!(out[start..start+(core[2]*3) as usize].iter()
+                        .zip(&baseline.data[offset..]).all(|(a,b)| a.to_bits()==(*b as f32).to_bits()));
+                }
+                eprintln!("original ROI optical edge={edge} submits {reference} -> {submits}, core matches packed input");
+            }
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ private const val ORIGINAL_MIN_ZOOM=3.0
 interface EditorDetailSession : AutoCloseable {
     val key: RenderKey
     val regionOutput:Boolean get()=false
+    val regionGrid:OriginalRegionGrid? get()=null
     val diagnosticContext:Long? get()=null
     fun onRetired(listener: () -> Unit) {}
     suspend fun awaitRetired() {}
@@ -46,6 +47,7 @@ class RealEditorDetailProvider(private val provider: OwnedDetailProvider) : Edit
         val session = provider.open(source, parameters, 1536,preferRegion=preferRegion,initialRegion=initialRegion?.let{DetailRect(it.left,it.top,it.width,it.height)},originalGrid=originalGrid)
         try { return object : EditorDetailSession {
             override val regionOutput=session.regionOutput
+            override val regionGrid=session.regionGrid
             override val diagnosticContext=session.diagnosticContext
             override val key = session.key.toRenderKey(regionOutput,originalGrid)
             override suspend fun tile(x: Int, y: Int): TileResult {
@@ -231,7 +233,7 @@ class EditorDetailController(
                         check(k == adopted.key)
                         return runBlocking(timing ?: EmptyCoroutineContext) { if(adopted.regionOutput)adopted.region(rect,cancelled) else adopted.tile(rect.left/256,rect.top/256) }
                     }
-                },regionOutput=adopted.regionOutput,originalGrid=originalGrid,onChanged={
+                },regionOutput=adopted.regionOutput,originalGrid=originalGrid,grid=adopted.regionGrid,onChanged={
                     // A provider failure (including native pressure retirement) releases idle ownership.
                     if (scheduler?.lastError != null) {
                         val failure=scheduler?.lastFailure
@@ -280,7 +282,11 @@ class EditorDetailController(
         }
         return visible
     }
-    fun onTileDrawn(output:DetailTiming?=null){firstPresentation?.let{it.drawnOutput(output);it.drawn()};firstPresentation=null}
+    fun onTileDrawn(output:DetailTiming?=null) {
+        firstPresentation?.let{it.drawnOutput(output);it.drawn()}
+        firstPresentation=null
+        scheduler?.onTileDrawn()
+    }
     fun forEachDrawable(draw: (TileResult)->Unit) { if(!comparing)scheduler?.forEachDrawable(draw) }
     fun releaseForPressure() { fallbackReason=DetailFailure.MemoryPressure;retire(resetFailure=false,reason=DetailRetirementReason.EXTERNAL_INVALIDATION) }
     private fun closeOffMain(value: EditorDetailSession) {

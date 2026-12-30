@@ -5,7 +5,7 @@ pub mod cpu_backend;
 mod preview_bands;
 pub use preview_bands::Bands as PreviewBands;
 mod preview_io;
-pub use preview_io::{PreviewInput, PreviewOutput, PreviewSource};
+pub use preview_io::{PreviewCameraField, PreviewInput, PreviewOutput, PreviewSource};
 #[cfg(feature = "resource-audit")]
 pub mod resource_audit;
 #[cfg(feature = "cuda-backend")]
