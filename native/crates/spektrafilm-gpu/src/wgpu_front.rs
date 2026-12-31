@@ -149,13 +149,15 @@ pub(super) mod boxes {
         gpu: &'a WgpuBackend,
         front: &crate::FrontPass<'a>,
         factor: u32,
+        maximum: bool,
     ) -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
         if !gpu.is_healthy() || !(2..=32).contains(&factor) {
             return None;
         }
         let _guard = gpu.acquire_dispatch();
         let downsample = gpu.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl"),
+            if maximum { include_str!("../../spektrafilm-shaders/wgsl/front_maximum.wgsl") }
+            else { include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl") },
             &[
                 Uniform,
                 Storage { read_only: true },
@@ -224,11 +226,7 @@ pub(super) mod boxes {
                 return None;
             }
 
-            let _guard = if checked.is_some() {
-                gpu.acquire_dispatch_while(checkpoint)?
-            } else {
-                gpu.acquire_dispatch()
-            };
+            let _guard = gpu.acquire_dispatch_while(&mut *checkpoint)?;
             if !gpu.is_healthy() { return None; }
             let setup = Instant::now();
             let mapped = gpu

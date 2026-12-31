@@ -36,6 +36,33 @@ class PreviewFilmLogDiagnosticsTest {
         assertFalse(fields.values.contains("private"))
         assertEquals(info,SafeInfo.parse(info.fields()))
     }
+    @Test fun wideFrameKeepsOriginalSupportSeparateFromTheRenderedTileAndRecordsActualRetention() {
+        val mib=1024L*1024
+        val plan=JSONObject().put("abi",5).put("cacheReserveBytes",104*mib)
+            .put("sourceHalo",312).put("halo",102).put("filmLogWorkBytes",224*mib)
+            .put("filmLogUs",420_000).put("tilesUs",702_000).put("name","private")
+        val result=JSONObject().put("gpu",JSONObject().put("backend","wgpu")).put("refinedPlan",plan)
+            .put("maxPixels",2048*2048).put("previewCache",JSONObject().put("retainedBytes",80*mib))
+        val info=GpuRuntimeInfo.fromNativeResult(result)
+        val fields=info.typedFields()
+        assertEquals(102L,info.gpuHalo)
+        assertEquals(312L,fields["previewRefinedSourceHalo"])
+        assertEquals(224*mib,fields["previewRefinedFilmLogWorkBytes"])
+        assertEquals(420_000L,fields["previewRefinedFilmLogUs"])
+        assertEquals(80*mib,info.previewScienceCacheBytes)
+        assertFalse(fields.values.contains("private"))
+        assertEquals(info,SafeInfo.parse(info.fields()))
+        result.put("maxPixels",3072*3072)
+        assertNull(GpuRuntimeInfo.fromNativeResult(result).previewScienceCacheBytes)
+        plan.put("filmLogWorkBytes",0).remove("filmLogUs")
+        val unsplit=GpuRuntimeInfo.fromNativeResult(result).typedFields()
+        assertEquals(0L,unsplit["previewRefinedFilmLogWorkBytes"])
+        assertFalse(unsplit.containsKey("previewRefinedFilmLogUs"))
+        assertNull(RefinedPreviewDiagnostics.fromNative(JSONObject().put("sourceHalo",65_537)
+            .put("filmLogWorkBytes",224*mib+1).put("filmLogUs","4")))
+        assertNull(RefinedPreviewDiagnostics.parse(mapOf("previewRefinedSourceHalo" to "-1",
+            "previewRefinedFilmLogUs" to "-1","previewRefinedFilmLogWorkBytes" to "100")))
+    }
     @Test fun refinedPlanDiagnosticsRejectUntrustedFieldsAndDoNotCoerceNativeNumbers() {
         val plan=JSONObject().put("cacheMode","unknown").put("cacheReserveBytes",105L*1024*1024)
             .put("frontUs","100").put("grainUs",1.5).put("dirUs",-1).put("printUs",Long.MAX_VALUE)

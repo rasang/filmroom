@@ -506,25 +506,6 @@ class FilmEngine(private val context: Context) {
         finally { if(!delivered && !rendered.isRecycled)rendered.recycle() }
         } finally {compositeLease?.close()}
     } } } }
-    /** Geometry is cheap and independent of AE, the native handle and image pixels.
-     * Work out the complete canvas before any of those are requested. */
-    private class RefinedGrid(val sourceEdge:Int,val size:PhotoLimits.Dimensions,val frame:BorderSnapshot?) {
-        val width get()=frame?.outputWidth ?: size.width
-        val height get()=frame?.outputHeight ?: size.height
-    }
-    private fun refinedGrid(photo:PhotoSource,parameters:EditorState,frameEdge:Int):RefinedGrid {
-        var sourceEdge=frameEdge
-        for(pass in 0..8) {
-            val size=PhotoLimits.fit(photo.originalWidth,photo.originalHeight,sourceEdge)
-            val frame=if(parameters.preImagingBorder)PreImagingInput.snapshot(parameters,size.width,size.height,
-                photo.originalWidth,photo.originalHeight)else null
-            val grid=RefinedGrid(sourceEdge,size,frame)
-            val edge=maxOf(grid.width,grid.height)
-            if(edge<=frameEdge)return grid
-            sourceEdge=(sourceEdge.toLong()*frameEdge/edge).toInt().coerceAtLeast(1)
-        }
-        throw EngineException(EngineFailure.BUDGET)
-    }
     /** Dedicated GPU-only refinement. Its bounded native planner includes source,
      * result and tile working memory inside the SAME budget used by ordinary work.
      * Budget rejection may use the ordinary settled tier. Other failures keep QUICK. */
@@ -535,7 +516,7 @@ class FilmEngine(private val context: Context) {
         val sourceRevision=photo.previewSourceRevision()
         val zoom=frameEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE
         val preImaging=parameters.preImagingBorder
-        val grid=refinedGrid(photo,parameters,frameEdge)
+        val grid=refinedGrid(photo.originalWidth,photo.originalHeight,parameters,frameEdge)
         val sourceEdge=grid.sourceEdge
         val linearInput=preImaging || photo.linearFile!=null
         fun fits(budget:Int)=NativeMemoryPolicy.zoomFrameFloorFits(grid.width,grid.height,budget,linearInput)
@@ -706,11 +687,11 @@ class FilmEngine(private val context: Context) {
                     val externalBytes=(composite?.buffer()?.capacity()?.toLong() ?: input.bitmap?.let{it.rowBytes.toLong()*it.height} ?: checkNotNull(input.linear).buffer().capacity().toLong())+destination.rowBytes.toLong()*height
                     // ABI 3 only drops scanner planes for two active fields.
                     // Match MobileParams::runtime's paper and direct-route gate.
-                    val dual=parameters.hasPaper && (!parameters.hasFilm || parameters.outputRoute!="direct") &&
-                        parameters.diffusionFilter!="off" && parameters.diffusionStrength>0f &&
+                    val printActive=parameters.hasPaper && (!parameters.hasFilm || parameters.outputRoute!="direct") &&
                         parameters.printDiffusionFilter!="off" && parameters.printDiffusionStrength>0f
+                    val dual=printActive && parameters.diffusionFilter!="off" && parameters.diffusionStrength>0f
                     check(PreviewNativeContract.refinedOutputMatches(result,width,height,budget,externalBytes,frameEdge,
-                        cacheAuthorized,cacheLimit,stagedZoom=staged,dualDiffusion=dual)){"Invalid native refined-preview result/plan"}
+                        cacheAuthorized,cacheLimit,stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)){"Invalid native refined-preview result/plan"}
                     // The verified native writer fills every RGBA pixel with alpha 255.
                     // Mark only an unframed zoom surface opaque so PhotoView can
                     // skip drawing a completely covered underlying bitmap.
@@ -1016,5 +997,25 @@ class FilmEngine(private val context: Context) {
 
 }
 
-/** Legacy Bitmap export has sRGB storage; wide-gamut exports must use the linear spool path. */
+/** Geometry is cheap and independent of AE, the native handle and image pixels.
+ * Work out the complete canvas before any of those are requested. */
+internal class RefinedGrid(val sourceEdge:Int,val size:PhotoLimits.Dimensions,val frame:BorderSnapshot?) {
+    val width get()=frame?.outputWidth ?: size.width
+    val height get()=frame?.outputHeight ?: size.height
+}
+internal fun refinedGrid(originalWidth:Int,originalHeight:Int,parameters:EditorState,frameEdge:Int):RefinedGrid {
+    var sourceEdge=frameEdge
+    for(pass in 0..8) {
+        val size=PhotoLimits.fit(originalWidth,originalHeight,sourceEdge)
+        val frame=if(parameters.preImagingBorder)PreImagingInput.snapshot(parameters,size.width,size.height,
+            originalWidth,originalHeight)else null
+        val grid=RefinedGrid(sourceEdge,size,frame)
+        val edge=maxOf(grid.width,grid.height)
+        if(edge<=frameEdge)return grid
+        sourceEdge=(sourceEdge.toLong()*frameEdge/edge).toInt().coerceAtLeast(1)
+    }
+    throw EngineException(EngineFailure.BUDGET)
+}
+
+/** Legacy Bitmap export stores sRGB. Wide-gamut exports use the linear spool. */
 internal fun requireBitmapOutputColor(color:String) { require(color=="sRGB") { dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_84fe057f0854) } }

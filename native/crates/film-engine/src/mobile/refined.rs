@@ -24,6 +24,14 @@ pub struct PlanMetrics {
     pub prepass_field_bytes:u64, pub prepass_width:u32, pub prepass_height:u32,
     #[serde(skip_serializing_if="Option::is_none")]
     pub prepass_frame_reserve_bytes:Option<u64>,
+    /// ABI 5 uses a zero-halo Front grid. The recorded tile halo applies
+    /// to the suffix alone if a separate FilmLog prefix was admitted.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub source_halo:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub film_log_work_bytes:Option<u64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub film_log_us:Option<u64>,
     pub negative_bytes:u64, pub linear_bytes:u64, pub optics_bytes:u64, pub prepass_us:u64,
     // Main tiles exclude the prepass. Setup includes the input upload.
     // The old per-stage counters cover the entire frame, including prepass.
@@ -132,6 +140,15 @@ pub(crate) fn zoom_frame_fits(engine:&Engine,generation:u64,width:i32,height:i32
     check_cancellation(engine,generation)
 }
 
+#[cfg(all(test,feature="adreno-gpu"))]
+pub(crate) fn matrix_plan(pipe:&Pipeline,width:u32,height:u32,halo:u32,
+    params:&MobileParams,binding:u64,external:u64)->Option<(usize,usize)> {
+    let stages=plan::Stages::new(pipe,width,height,halo,params,binding,external).ok()?;
+    let peak=stages.peak(&cache::Ticket::default());
+    assert!(peak<=u64::from(params.memory_budget_mi_b)<<20);
+    Some((stages.prepass.count,stages.main.count))
+}
+
 #[cfg(not(feature="adreno-gpu"))]
 pub fn render(_engine:&Engine,_generation:u64,_input:&[f32],_width:u32,_height:u32,_params:&MobileParams,_external:u64)->Result<RenderOutput> {Err(error("GPU_UNAVAILABLE"))}
 #[cfg(feature="adreno-gpu")]
@@ -222,8 +239,10 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         calibration_build_nanoseconds:after.calibration_build_nanoseconds.saturating_sub(before.calibration_build_nanoseconds),cache:after};
     let planning=Instant::now();
     let gpu=full_chain_gpu().filter(|g|g.is_healthy()).ok_or_else(||error("GPU_UNAVAILABLE"))?;
-    let halo=pipe.gpu_preview_halo_pixels(pitch);
-    let stages=plan::Stages::new(&pipe,width,height,halo,params,gpu.max_storage_buffer_binding_size(),external)?;
+    let source_halo=pipe.gpu_preview_halo_pixels(pitch);
+    let stages=plan::Stages::new(&pipe,width,height,source_halo,params,gpu.max_storage_buffer_binding_size(),external)?;
+    let halo=stages.halo;
+    let separate=stages.film_log_peak.is_some();
     let layout=stages.main;
     let plan=layout.tile;
     let prepass=stages.prepass.tile;
@@ -231,7 +250,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     let key_start=Instant::now();
     // A change in print light can change enlarger diffusion. Retain only
     // pre-brightness RGB for that route.
-    let allow_negative = pipe.gpu_diffusion_plans(width,height).1.is_none()
+    let allow_negative = !separate && pipe.gpu_diffusion_plans(width,height).1.is_none()
         && !pipe.params.gpu_render_mode.is_reference();
     let mut ticket=cache::acquire(engine,gpu,params,input,width,height,&stages,&pipe,allow_negative);
     let estimated_peak=stages.peak(&ticket);
@@ -248,6 +267,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     // gamut conversion, clamping or rounding may enter the cache.
     let direct=bitmap && ticket.linear_bytes!=0 && exposure==1. && params.output_color_space=="sRGB";
     let mut prepass_us=0;
+    let mut film_log_us=separate.then_some(0);
     let (mut allocate_us,mut finish_us,mut tiles_us)=(0,0,0);
     let mut tile_transfer=[0u64;3];
     let mut tile_wait_us=0;
@@ -258,9 +278,15 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             if let Some(linear)=surfaces.linear.take() { return Ok((linear,surfaces)); }
         }
         let allocate=Instant::now();
-        let mut pixels=ticket.workspace.take().unwrap_or_default();
+        // ABI 5 charges native input alone during Front. Retire any
+        // recycled workspace first. A linear hit skips both GPU passes.
+        let defer_output=stages.pointwise && surfaces.linear.is_none();
+        let mut pixels=if defer_output {
+            drop(ticket.workspace.take());
+            Vec::new()
+        } else {ticket.workspace.take().unwrap_or_default()};
         let stride=width as usize*3;
-        if pixels.is_empty() {
+        if !defer_output && pixels.is_empty() {
             pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
             if surfaces.linear.is_none() {pixels.resize(input.len(),0.);}
         }
@@ -304,15 +330,35 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         }
         // No cache scope in the diffusion prepass. A replay must be confirmed
         // before the first tile so missing camera data cannot reach cold RGB.
+        let log=if separate {
+            if replay || ticket.negative_bytes!=0 {return Err(error("GPU_EXECUTION_FAILED"));}
+            let started=Instant::now();
+            let result=crate::wide_preview::film_log(&pipe,gpu,&fields,[width,height],input,
+                &mut ||check_cancellation(engine,generation).is_ok()).ok_or_else(interrupted)?;
+            film_log_us=Some(started.elapsed().as_micros() as u64);
+            check_cancellation(engine,generation)?;
+            if result.len()!=input.len() || result.capacity()>input.len() {
+                return Err(error("MEMORY_BUDGET_TOO_SMALL"));
+            }
+            Some(result)
+        } else {None};
+        if defer_output {
+            let allocate=Instant::now();
+            pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
+            pixels.resize(input.len(),0.);
+            allocate_us+=allocate.elapsed().as_micros() as u64;
+        }
         let tile_start=Instant::now();
-        // The immutable camera scatter is shared by all main tiles. Keep
-        // checking each footprint, without rescanning an entire field per tile.
-        let source=match fields.camera.as_ref().filter(|f|f.disk.is_none()) {
-            Some(f)=>source.with_camera_field(&f.field).ok_or_else(||error("GPU_EXECUTION_FAILED"))?,
-            None=>source,
-        };
         let before_transfer=gpu.thread_transfer_ms();
         let before_wait=gpu.thread_batch_ms()[0];
+        // The immutable camera scatter is shared by all main tiles. Keep
+        // checking each footprint, without rescanning an entire field per tile.
+        let source=if let Some(data)=log.as_deref() {
+            spektrafilm_gpu::PreviewSource::new(data,width,height).ok_or_else(||error("NONFINITE_OUTPUT"))?
+        } else {match fields.camera.as_ref().filter(|f|f.disk.is_none()) {
+            Some(f)=>source.with_camera_field(&f.field).ok_or_else(||error("GPU_EXECUTION_FAILED"))?,
+            None=>source,
+        }};
         let scope=gpu.preview_tile_scope(layout.count,ticket.negative_bytes,previous);
         if scope.replaying()!=replay {return Err(error("GPU_EXECUTION_FAILED"));}
         for y in (0..height).step_by(plan.rows as usize) {for x in (0..width).step_by(plan.width as usize) {
@@ -325,13 +371,20 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             // into our private output, with full expanded-tile validation.
             let mut tile=source.tile([left,top,w,h],[x,y,endx-x,endy-y],&mut pixels)
                 .ok_or_else(||error("INVALID_DIMENSIONS"))?;
-            pipe.process_gpu_preview_into(&mut tile,gpu,Some(&fields),
-                ||check_cancellation(engine,generation).is_ok()).ok_or_else(interrupted)?;
+            let check=||check_cancellation(engine,generation).is_ok();
+            if separate {
+                // The input already includes the global camera scatter
+                // and complete optical support. Never apply it twice.
+                pipe.process_gpu_preview_from_log_into(&mut tile,gpu,None,check)
+            } else {
+                pipe.process_gpu_preview_into(&mut tile,gpu,Some(&fields),check)
+            }.ok_or_else(interrupted)?;
             check_cancellation(engine,generation)?;
         }}
         check_cancellation(engine,generation)?;
         // Never overlap the second full-frame surface with the tile pool.
         surfaces.negative=scope.finish();
+        drop(log);
         tiles_us=tile_start.elapsed().as_micros() as u64;
         let after_transfer=gpu.thread_transfer_ms();
         tile_transfer=std::array::from_fn(|i|((after_transfer[i]-before_transfer[i])*1000.).round() as u64);
@@ -372,7 +425,10 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     let after = gpu.thread_preview_ms();
     let us = |i: usize| ((after[i] - timings[i])*1000.).round() as u64;
     let mut plan_metrics=PlanMetrics {
-        abi:if params.zoom_staged_budget_abi==Some(1){4}else{3},
+        abi:if stages.pointwise {5}else if params.zoom_staged_budget_abi==Some(1){4}else{3},
+        source_halo:stages.pointwise.then_some(source_halo),
+        film_log_work_bytes:stages.pointwise.then_some(if separate {crate::wide_preview::WORK_BYTES}else{0}),
+        film_log_us,
         estimated_peak_bytes:estimated_peak, external_bytes:external,
         full_frame_reserve_bytes:width as u64*height as u64*FULL_FRAME_BYTES_PER_PIXEL,
         prepass_frame_reserve_bytes:stages.prepass_frame_reserve_bytes,
@@ -624,7 +680,17 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             assert_eq!(plan.cache_reserve_bytes,0);
             assert_eq!(plan.cache_mode,"off");
             assert_eq!(output.metered_ev,Some(2.1253903));
-            assert_eq!(plan.abi,if budget==768 {3}else{4});
+            // At 3072 square the camera field crosses the staged threshold.
+            // Retain the exact old ABIs for all other geometries in this test.
+            if w==h {
+                assert_eq!(plan.abi,5);
+                assert_eq!(plan.prepass_frame_reserve_bytes,Some(u64::from(w)*u64::from(h)*12));
+                assert_eq!(plan.source_halo,Some(plan.halo));
+                assert_eq!(plan.film_log_work_bytes,Some(0));
+                assert!(plan.film_log_us.is_none());
+            } else {
+                assert_eq!(plan.abi,if budget==768 {3}else{4});
+            }
             if budget==768 {
                 baseline=Some(output.pixels);
             } else if budget==736 {
@@ -637,6 +703,112 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             eprintln!("zoom {w}x{h} budget={budget} peak={} batches={} ms={:.1} halo={} prepass={}x{} main={}x{} prepass_us={} tiles_us={}",
                 plan.estimated_peak_bytes,output.gpu.gpu_batches,output.elapsed_ms,plan.halo,
                 plan.prepass_width,plan.prepass_height,plan.core_width,plan.core_height,plan.prepass_us,plan.tiles_us);
+        }
+        drop(lock);
+        destroy(id);
+    }
+    #[cfg(feature="adreno-gpu")]
+    #[test]
+    #[ignore="requires a serialized full-size Vulkan execution window"]
+    fn real_gpu_wide_hd_bitmap_cancel_reentry_and_stage_timings() {
+        use std::{sync::atomic::AtomicBool,time::Duration};
+        let gpu=full_chain_gpu().filter(|g|g.is_healthy()).expect("Vulkan required");
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let id=create(path.to_str().unwrap()).unwrap();
+        let engine=get(id).unwrap();
+        let lock=engine.render_lock.lock().unwrap();
+        for (w,h,budget) in [(1536u32,2048u32,512u32),(2304,3072,768)] {
+            let full=u64::from(w)*u64::from(h);
+            let external=16*full;
+            let input:Vec<f32>=(0..w*h*3).map(|i|
+                if i%337==0 {2.} else {0.02+((i*13+i/(w*3)*7)%251) as f32/300.}).collect();
+            for (stock,paper,route,mm) in [
+                ("cinestill_800t","kodak_2383","print",35.),
+                ("kodak_trix","kodak_2302","direct",8.),
+                ("kodak_portra_400","kodak_portra_endura","print",120.),
+            ] {
+                let mut p=MobileParams::default();
+                p.zoom_refinement_edge=Some(h);
+                p.zoom_staged_budget_abi=(h==3072).then_some(1);
+                p.memory_budget_mi_b=budget;
+                p.film_stock=stock.into();
+                p.paper_stock=paper.into();
+                p.output_route=route.into();
+                p.film_format_mm=mm;
+                p.diffusion_filter="black_pro_mist".into();
+                if h==2048 {
+                    set_refined_cache_budget(id,MAX_CACHE_BYTES).unwrap();
+                    p.preview_source=Some(PreviewSourceIdentity{source_revision:"wide-test".into(),
+                        mapping_revision:"1536x2048".into(),data_revision:"bundled".into()});
+                }
+                // Cancel after the first real submission, without assuming
+                // anything about shader compile time or machine speed.
+                let stale=engine.cancel_generation.load(Ordering::Acquire);
+                let initial=gpu.submits();
+                let done=AtomicBool::new(false);
+                let cancelled=std::thread::scope(|s| {
+                    let watcher=s.spawn(|| {
+                        let start=Instant::now();
+                        while gpu.submits()==initial && !done.load(Ordering::Acquire) {
+                            assert!(start.elapsed()<Duration::from_secs(120));
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if !done.load(Ordering::Acquire) {cancel(id);}
+                    });
+                    let result=render_for_bitmap(&engine,stale,input.as_slice().into(),w,h,&p,external,
+                        |_|panic!("cancelled frame reached bitmap publication"));
+                    done.store(true,Ordering::Release);
+                    watcher.join().unwrap();
+                    result
+                });
+                assert_eq!(cancelled.err().unwrap().code,"CANCELLED");
+                assert!(gpu.submits()>initial && gpu.is_healthy());
+                let generation=engine.cancel_generation.load(Ordering::Acquire);
+                if h==3072 {zoom_frame_fits(&engine,generation,w as i32,h as i32,external,&p).unwrap();}
+                let before=gpu.thread_submits();
+                let mut samples=Vec::new();
+                let output=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,external,|rgb| {
+                    assert_eq!(rgb.len(),input.len());
+                    assert!(rgb.iter().all(|v|v.is_finite()) && rgb.windows(2).any(|v|v[0]!=v[1]));
+                    samples.extend(rgb.iter().step_by(8191).copied());
+                    Ok(())
+                }).unwrap_or_else(|e|panic!("{stock} {mm}mm {w}x{h} failed: {e:?}"));
+                let plan=output.refined_plan.unwrap();
+                let submits=gpu.thread_submits()-before;
+                assert_eq!(plan.abi,5);
+                assert_eq!(plan.external_bytes,external);
+                assert_eq!(plan.prepass_frame_reserve_bytes,Some(12*full));
+                assert!(plan.estimated_peak_bytes<=u64::from(budget)<<20);
+                assert!(gpu.is_healthy() && output.gpu.active && submits>0);
+                assert_eq!(output.gpu.gpu_batches,submits);
+                assert_eq!(output.gpu.cpu_fallbacks,0);
+                let split=mm!=120.;
+                assert_eq!(plan.film_log_work_bytes,Some(if split {crate::wide_preview::WORK_BYTES}else{0}));
+                assert_eq!(plan.film_log_us.is_some(),split);
+                assert_eq!(plan.source_halo.unwrap()>plan.halo,split);
+                let front=w.div_ceil(plan.prepass_width)*h.div_ceil(plan.prepass_height);
+                let main=w.div_ceil(plan.core_width)*h.div_ceil(plan.core_height);
+                let expanded=|n:u32,step:u32|(0..n).step_by(step as usize).map(|x|
+                    u64::from((x+step+plan.halo).min(n)-x.saturating_sub(plan.halo))).sum::<u64>();
+                let work=expanded(w,plan.core_width)*expanded(h,plan.core_height);
+                eprintln!("wide HD {stock} {mm}mm {w}x{h} budget={budget} peak={} submits={submits} elapsed_ms={:.1} halo={}->{} front_grid={front} front_us={} log_pixels={} log_us={} main_tiles={main} expanded_pixels={work} tiles_us={} finish_us={} cache={}",
+                    plan.estimated_peak_bytes,output.elapsed_ms,plan.source_halo.unwrap(),plan.halo,
+                    plan.prepass_us,if split {full}else{0},plan.film_log_us.unwrap_or(0),plan.tiles_us,
+                    plan.finish_us,plan.cache_mode);
+                if plan.linear_bytes!=0 {
+                    assert_eq!(plan.cache_mode,"miss");
+                    p.brightness_ev=0.5;
+                    let hit=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,external,|rgb|{
+                        for (v,&prior) in rgb.iter().step_by(8191).zip(&samples) {
+                            assert_eq!(v.to_bits(),((prior as f64*2f64.powf(0.5)) as f32).to_bits());
+                        }
+                        Ok(())
+                    }).unwrap();
+                    assert_eq!(hit.refined_plan.unwrap().cache_mode,"brightness");
+                    assert_eq!(hit.gpu.gpu_batches,0);
+                }
+                set_refined_cache_budget(id,0).unwrap();
+            }
         }
         drop(lock);
         destroy(id);

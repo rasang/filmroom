@@ -1880,8 +1880,28 @@ impl Pipeline {
         let [full_width, full_height] = input.size();
         let [x, y, _, _] = input.rect();
         let tile = TileContext { full_width, full_height, x, y };
-        self.with_preview_tile(spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
+        self.preview_range(spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields, spektrafilm_gpu::ChainStart::Rgb,
             backend.replaying_preview_negative(), &mut checkpoint,
+            |_, params, check| backend.try_preview_into(params, out, check))
+    }
+
+
+    /// Resume a verified FilmLog rectangle on the same preview grid. The
+    /// camera mix and global highlight have already run. Preserve the preview
+    /// gamut and post-scan contract through the private destination.
+    pub fn process_gpu_preview_from_log_into(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<()> {
+        if !backend.resident_chain_applies_post_scan() || backend.replaying_preview_negative()
+            || self.donor_grain.is_some() || fields.is_some_and(|f| f.enlarger.is_some()) { return None; }
+        let input = out.input();
+        let [full_width, full_height] = input.size();
+        let [x, y, _, _] = input.rect();
+        let tile = TileContext { full_width, full_height, x, y };
+        self.preview_range(spektrafilm_gpu::ChainImage::Preview(input), tile, backend, None,
+            spektrafilm_gpu::ChainStart::FilmLog, false, &mut checkpoint,
             |_, params, check| backend.try_preview_into(params, out, check))
     }
 
@@ -1892,13 +1912,24 @@ impl Pipeline {
         replaying_negative: bool, checkpoint: &mut dyn FnMut() -> bool,
         run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
     ) -> Option<R> {
+        self.preview_range(image, tile, backend, fields, spektrafilm_gpu::ChainStart::Rgb,
+            replaying_negative, checkpoint, run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preview_range<R>(
+        &self, image: spektrafilm_gpu::ChainImage<'_>, tile: TileContext,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        entry: spektrafilm_gpu::ChainStart, replaying_negative: bool, checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
         backend.reset_thread_resident_progress();
         if !checkpoint() { return None; }
         // Only a device-bound, post-grain preview replay can omit the
         // camera fields. Keep full RGB parameters for normal RGB execution.
         // The print/enlarger side and the exact RGB input are still checked.
         let start = if replaying_negative { spektrafilm_gpu::ChainStart::CorrectedDensity }
-            else { spektrafilm_gpu::ChainStart::Rgb };
+            else { entry };
         let stop = spektrafilm_gpu::ChainStop::Full;
         match image {
             spektrafilm_gpu::ChainImage::F32(data, w, h) =>
@@ -1923,7 +1954,7 @@ impl Pipeline {
             image, &color_ref,
             false, Some(BandContext { full_width: tile.full_width,
                 pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None }),
-            spektrafilm_gpu::ChainStop::Full, spektrafilm_gpu::ChainStart::Rgb, fields,
+            spektrafilm_gpu::ChainStop::Full, entry, fields,
             checkpoint, |params, check| run(pipe, params, check))
     }
 
@@ -2343,9 +2374,8 @@ impl Pipeline {
             else {(ChainStart::Rgb,ChainStop::ScatteredRaw)};
         self.validate_gpu_tile_range(data,width,height,tile,fields,stop,start)?;
         if !checkpoint(){return None;}
-        let mut params=self.params.clone();
-        params.camera.pixel_size_um_override=Some(self.full_image_pitch(tile.full_width,tile.full_height));
-        let pipe=self.clone().with_params(params);
+        let pinned=self.pinned_export_pipeline(tile.full_width,tile.full_height);
+        let pipe=pinned.as_ref().unwrap_or(self);
         let color_ref=crate::color_reference::ColorReference::compute(&pipe.film,&pipe.print,
             &pipe.params,&pipe.print_illuminant,pipe.print_exposure_factor);
         let out=pipe.try_gpu_resident_range_controlled(spektrafilm_gpu::ChainImage::F32(data,width,height),
@@ -2632,6 +2662,18 @@ impl Pipeline {
             params.film_render.halation.boost_ev = 0.0;
             params.film_render.halation.headroom_ev = 0.0;
             let unboosted = self.clone().with_params(params);
+            // This is a reduction of the exact same full-grid exposure,
+            // including clipped boundary pixels. Keep the original route
+            // for export, small/interactive previews and omitted media.
+            let mut maxima = if preview && width.max(height)>1536
+                && u64::from(width.min(front_width))*u64::from(height.min(front_height))<=1024*1024
+                && !self.params.gpu_render_mode.is_reference()
+                && !self.film.is_omitted() && !self.print.is_omitted() {
+                let color=crate::color_reference::ColorReference::compute(&unboosted.film,&unboosted.print,
+                    &unboosted.params,&unboosted.print_illuminant,unboosted.print_exposure_factor);
+                let front=unboosted.resident_front(None,&color,None,spektrafilm_gpu::ChainStart::Rgb)?;
+                backend.prepare_front_maxima(&front)
+            } else {None};
             let mut maximum = 0.0f32;
             let mut y = 0;
             while y < height {
@@ -2641,9 +2683,17 @@ impl Pipeline {
                     if !checkpoint() { return None; }
                     let w = front_width.min(width - x);
                     let data = read_rect(x, y, w, h)?;
-                    let tap = unboosted.tap_gpu_resident_tile_f32_controlled(&data, w, h,
-                        TileContext { full_width: width, full_height: height, x, y }, backend,
-                        None, spektrafilm_gpu::ChainStop::Front, &mut checkpoint)?;
+                    let tap = if let Some(pass)=maxima.as_mut() {
+                        let result=pass.run(&data,[w,h],&mut checkpoint)?;
+                        if result.width!=w.div_ceil(8) || result.height!=h.div_ceil(8)
+                            || result.data.len()!=result.width as usize*result.height as usize*3
+                            || result.data.iter().any(|v| !v.is_finite() || *v < 0.) || !checkpoint() {return None;}
+                        result
+                    } else {
+                        unboosted.tap_gpu_resident_tile_f32_controlled(&data, w, h,
+                            TileContext { full_width: width, full_height: height, x, y }, backend,
+                            None, spektrafilm_gpu::ChainStop::Front, &mut checkpoint)?
+                    };
                     for &v in &tap.data { maximum = maximum.max(v as f32); }
                     completed += 1; progress(completed, total);
                     x += w;
@@ -2733,7 +2783,10 @@ impl Pipeline {
             let small = match small { Some(s) => s, None => acc.as_ref()?.finish() };
             drop(acc);
             let progress = || { completed += 1; progress(completed, total); };
-            let field = if preview {
+            let field = if preview && stop == spektrafilm_gpu::ChainStop::Front && enl_plan.is_none() {
+                spektrafilm_model::diffusion::preview_camera::blur(
+                    width.max(height), backend, &small, plan, &mut checkpoint, progress)?
+            } else if preview {
                 spektrafilm_model::diffusion::blur_preview_field_controlled_progress(
                     backend, &small, plan, &mut checkpoint, progress)?
             } else {
@@ -2777,13 +2830,24 @@ impl Pipeline {
         self.diffusion_working_bytes(width, height, true)
     }
 
+    /// Only the preview camera-only prepass uses bounded filter scratch.
+    pub fn gpu_bounded_camera(&self, width: u32, height: u32) -> bool {
+        let (camera, enlarger) = self.gpu_diffusion_plans(width, height);
+        enlarger.is_none() && camera.is_some_and(|p| {
+            spektrafilm_model::diffusion::preview_camera::tiled(
+                width.max(height), u64::from(p.small_w) * u64::from(p.small_h))
+        })
+    }
+
     fn diffusion_working_bytes(&self, width: u32, height: u32, serial: bool) -> Option<u64> {
         let (camera, enlarger) = self.gpu_diffusion_plans(width, height);
         let pixels = |plan: Option<spektrafilm_gpu::DiffusionGpuPlan>| {
             plan.map_or(0, |p| u64::from(p.small_w) * u64::from(p.small_h))
         };
         let camera = pixels(camera);
-        let front = camera.checked_mul(192)?;
+        let front = if serial && enlarger.is_none() {
+            spektrafilm_model::diffusion::preview_camera::working_bytes(width.max(height), camera)?
+        } else { camera.checked_mul(192)? };
         let print = pixels(enlarger).checked_mul(192)?;
         let bytes = if serial {
             let len = camera.checked_mul(3)?;
@@ -2841,6 +2905,11 @@ impl Pipeline {
     pub fn gpu_preview_halo_pixels(&self, pitch_um: f32) -> u32 {
         let (prefix, suffix) = self.gpu_split_halo_pixels_impl(pitch_um, true);
         prefix.saturating_add(suffix).saturating_sub(2)
+    }
+
+    /// Include the preview-only DIR tail even with a zero core radius.
+    pub fn gpu_preview_split_halos(&self, pitch_um: f32) -> (u32, u32) {
+        self.gpu_split_halo_pixels_impl(pitch_um, true)
     }
 
     /// Independent supports for RGB-to-film-log and film-log-to-output passes.

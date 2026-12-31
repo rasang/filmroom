@@ -113,6 +113,46 @@ class ZoomFrameControllerHostTest {
             assertEquals(3072,f.controller.bitmap?.width)
         }finally{f.close()}
     }
+    @Test fun repeatedExpensiveInterruptionsWaitForIdleThenRecoverWithoutReplacingThePaidTier() {
+        val f=Fixture(baseWidth=1536,timeout=1_000)
+        try {
+            f.controller.bind(linear(),f.params.copy(filmBorder=false),f.base,true,viewportZoom=1.5)
+            pump(260)
+            val paid=checkNotNull(f.controller.bitmap)
+            assertEquals(2048,paid.width)
+            repeat(2) { index->
+                val gate=CompletableDeferred<Unit>()
+                f.provider.gate=gate
+                f.controller.viewport(2.4)
+                pump(810)
+                assertEquals(index+2,f.provider.calls.size)
+                assertTrue(f.controller.loading)
+                f.controller.viewport(1.6,true)
+                assertEquals(index+1,f.provider.cancelled)
+                gate.complete(Unit)
+                f.provider.gate=null
+                f.controller.viewport(1.6)
+                pump(30)
+                assertSame(paid,f.controller.bitmap)
+                assertFalse(f.controller.failed)
+            }
+            f.controller.viewport(2.4)
+            pump(350)
+            assertFalse(f.controller.loading)
+            assertSame(paid,f.controller.bitmap)
+            // One more pan cancels a pending quiet interval, not a render.
+            f.controller.viewport(2.4,true)
+            pump(500)
+            f.controller.viewport(2.4,false)
+            pump(645)
+            assertEquals(listOf(2048,3072,3072),f.provider.calls)
+            assertSame(paid,f.controller.bitmap)
+            pump(10)
+            assertEquals(listOf(2048,3072,3072,3072),f.provider.calls)
+            assertEquals(3072,f.controller.bitmap?.width)
+            assertEquals(2,f.provider.cancelled)
+        }finally{f.provider.gate?.complete(Unit);f.close()}
+    }
     @Test fun settledPinchRetriesOnlyAnActualMissAndOnlyOnceBeforeRendering() {
         for(hit in listOf(true,false)) {
             val f=Fixture(baseWidth=1536)
@@ -244,6 +284,90 @@ class ZoomFrameControllerHostTest {
             assertFalse(f.controller.ownsDetail)
             assertNull(f.controller.bitmap)
         }finally{f.close()}
+    }
+    @Test fun firstBudgetRefusalAllowsOneSettledVisibleOriginalAfterRetirementWithoutRetryingHd(){
+        val f=Fixture(baseWidth=1536,direct=true)
+        val photo=linear()
+        val params=f.params.copy(filmBorder=false)
+        val retired=CompletableDeferred<Unit>()
+        try {
+            f.provider.failEdge=2048
+            f.provider.failure=EngineException(EngineFailure.BUDGET)
+            f.provider.retire={retired.await()}
+            f.controller.bind(photo,params,f.base,true,viewportZoom=1.5)
+            await{f.controller.failed}
+            assertFalse(f.controller.ownsDetail)
+            f.controller.viewport(2.5)
+            f.controller.viewport(3.5,true)
+            f.controller.setParameterEditing(true)
+            f.controller.viewport(3.5,false)
+            pump(1000)
+            assertEquals(0,f.provider.retirements)
+            assertNull(f.controller.originalBase)
+            f.controller.setParameterEditing(false)
+            await{f.provider.retirements==1}
+            assertFalse(f.controller.allowNativeDetail)
+            retired.complete(Unit)
+            await{f.controller.originalBase===f.base}
+            assertTrue(f.controller.ownsDetail)
+            assertTrue(f.controller.allowNativeDetail)
+            assertFalse(f.controller.allowFallbackWarmup)
+            repeat(3){f.controller.bind(photo,params,f.base,true,viewportZoom=3.5)}
+            assertSame(f.base,f.controller.originalBase)
+            f.controller.originalFailed(DetailFailure.MemoryAdmission)
+            repeat(3){f.controller.viewport(1.8);f.controller.viewport(3.5)}
+            pump(1000)
+            assertNull(f.controller.originalBase)
+            assertFalse(f.controller.ownsDetail)
+            assertEquals(1,f.provider.retirements)
+            assertEquals(listOf(2048),f.provider.calls)
+        }finally{retired.complete(Unit);f.close()}
+    }
+    @Test fun firstWatchdogFallbackCannotStartBeforeTheCancelledRenderDrains(){
+        val f=Fixture(timeout=500,baseWidth=1536,direct=true)
+        val gate=CompletableDeferred<Unit>()
+        try {
+            f.provider.gate=gate
+            f.controller.bind(f.photo,f.params.copy(filmBorder=false),f.base,true,viewportZoom=1.5)
+            await{f.controller.loading}
+            pump(600)
+            f.controller.viewport(3.5)
+            pump(600)
+            assertTrue(f.controller.failed)
+            assertTrue(f.controller.ownsDetail)
+            assertEquals(1,f.provider.cancelled)
+            assertEquals(0,f.provider.retirements)
+            assertNull(f.controller.originalBase)
+            gate.complete(Unit)
+            await{f.controller.originalBase===f.base}
+            assertEquals(1,f.provider.retirements)
+            assertTrue(f.provider.results.all{it.isRecycled})
+            assertEquals(listOf(2048),f.provider.calls)
+        }finally{gate.complete(Unit);f.close()}
+    }
+    @Test fun firstFailureNeverBypassesPressureInvalidViewportUncertainGpuOrCleanupFailure(){
+        for(reason in listOf("pressure","viewport","uncertain","cleanup","render","retirement")) {
+            val f=Fixture(baseWidth=1536,direct=reason!="viewport")
+            try {
+                f.provider.failEdge=2048
+                f.provider.failure=when(reason) {
+                    "uncertain"->EngineException(EngineFailure.GPU_COMPLETION_UNCERTAIN)
+                    "render"->EngineException(EngineFailure.INTERNAL)
+                    "cleanup"->EngineException(EngineFailure.BUDGET).apply{addSuppressed(IllegalStateException())}
+                    else->EngineException(EngineFailure.BUDGET)
+                }
+                if(reason=="retirement")f.provider.retire={error("retirement failed")}
+                f.controller.bind(f.photo,f.params.copy(filmBorder=false),f.base,true,viewportZoom=1.5)
+                await{f.controller.failed}
+                if(reason=="pressure")f.controller.releaseForPressure()
+                repeat(3){f.controller.viewport(3.5,true);f.controller.viewport(3.5)}
+                pump(1000)
+                assertNull(reason,f.controller.originalBase)
+                assertFalse(reason,f.controller.allowNativeDetail)
+                assertEquals(reason,if(reason=="retirement")1 else 0,f.provider.retirements)
+                assertEquals(reason,listOf(2048),f.provider.calls)
+            }finally{f.close()}
+        }
     }
     @Test fun timeoutDoesNotReleaseRoiOwnershipUntilNativeDrain(){
         val f=Fixture(timeout=500);val gate=CompletableDeferred<Unit>();f.provider.gate=gate

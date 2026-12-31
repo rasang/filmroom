@@ -72,6 +72,15 @@ also use 640 through 752 MiB in 16 MiB increments on a device with at least
 5 GiB of RAM. Allow at most one quarter of free headroom and leave the
 interactive reserve intact. Each grid at an intermediate tier must fit in
 64 jobs and at most five times the full pixel count including halos.
+
+Plan ABI 5 runs a pointwise camera prepass. A large camera field or a
+2048 frame whose legacy budget cannot accommodate a 6 by 6 grid can use
+this prepass while keeping the entire original halo for rendering.
+For wide kernels it can also split at FilmLog. The physical kernel keeps
+its full support, global coordinates and original signed channel weights.
+The scanner uses the reduced halo only after the log is complete. Large
+camera-only fields use padded tiles with the same filtering coefficients.
+
 Plan ABI 4 reports 36 B/px for the front or print prepass because neither
 uses the scanner planes. The main pass still pays for both scanner planes
 per expanded tile and the final frame retains the full 60 B/px charge.
@@ -91,15 +100,18 @@ Absolute grain coordinates, pitch, full-image metering, highlight maximum and
 spatial support always refer to the whole grid.
 
 The fixed charge in each phase is 96 MiB plus the actual external source and
-destination bytes. Add the largest of the three phase charges below.
+destination bytes. Add the largest applicable phase charge below.
 
 | Phase | Additional memory in bytes |
 | --- | --- |
-| Field construction | 60 × image pixels + peak construction fields + 272 × largest expanded prepass tile |
-| Rendering | 36 × image pixels + retained fields + 296 × largest expanded main tile + reserved negative planes and entry metadata |
+| Field construction | Frame reserve × image pixels + peak construction fields + 272 × largest expanded prepass tile |
+| Optional FilmLog | 24 × image pixels + retained fields + 224 MiB |
+| Rendering | Render reserve × image pixels + retained fields + 296 × largest expanded main tile + reserved negative planes and entry metadata |
 | Final conversion | 60 × image pixels + total retained stage reservation |
 
-The 36 bytes cover native input and output plus allocation slack. Scanner
+Frame reserve is 12 B/px for ABI 5, 36 B/px for ABI 4 or a negotiated
+dual-filter prepass and 60 B/px otherwise. Render reserve is 24 B/px for
+ABI 5 without FilmLog and 36 B/px otherwise. Scanner
 blur and unsharp need two more RGB planes per expanded tile, included in
 296. Field construction reserves up to 192 bytes per small-grid pixel.
 The main stage reserves up to 36 for the retained field, upload and GPU copy.
@@ -162,8 +174,10 @@ interactive preview tiers, export policy or memory ceiling are required.
 ### Reusing work during deep zoom
 
 A continued inward pinch above 2x can lend the idle slot to a linear
-original while the matching base is displayed. The controller keeps a
-running 2048 render, gives a prediction on 2048 up to 768 ms to finish
+original while the matching base is displayed. A prediction alone keeps a
+running 2048 render. A validated visible inward pinch may interrupt it,
+wait for drain and take over the slot. The controller gives a prediction
+on 2048 up to 768 ms to finish
 after motion stops and drains it before resuming 3072. Only an eligible
 visible demand at 3x or higher can display original pixels.
 A settled 3072 frame with a leased linear source can prepare an original-grid

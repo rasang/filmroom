@@ -136,6 +136,10 @@ impl CameraUpload {
 /// fence and after all tile scratch is retired.
 pub(super) struct Stages {
     pub halo: u32,
+    pub pointwise: bool,
+    /// ABI 5 runs pointwise Front then the bounded wide FilmLog pass
+    /// before allocating the output. Only the suffix sees `self.halo`.
+    pub film_log_peak: Option<u64>,
     pub prepass: Layout,
     pub main: Layout,
     pub prepass_fields: u64,
@@ -173,6 +177,51 @@ impl Stages {
         // Legacy callers only deducted scanner planes for dual diffusion.
         let full=u64::from(width)*u64::from(height);
         let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
+        // Limit the extra transfer to opt-in zoom frames with genuinely
+        // wide optics. PrintLinear still needs the complete upstream halo.
+        // QUICK, ordinary 1536, narrow zoom and dual-filter routes retain
+        // their existing tile and cache contracts.
+        let can_split = params.zoom_refinement_edge==Some(2048)
+            || (hd && params.zoom_staged_budget_abi==Some(1));
+        if can_split && full>crate::gpu_export::ZOOM_DISPATCH_PIXELS && enlarger.is_none()
+            && !pipe.params.gpu_render_mode.is_reference() {
+            let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
+                spektrafilm_core::stages::filming::pixel_size_um(
+                    pipe.params.camera.film_format_mm,width,height));
+            let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
+            let exact=prefix.saturating_add(suffix).saturating_sub(2)==halo;
+            let heavy=halo>=250 || (halo>=200 && pipe.gpu_physical_components(width,height).is_some());
+            let separate=exact && heavy && suffix<halo && binding>=12<<20
+                && crate::wide_preview::supported(pipe,[width,height]);
+            // Even a smaller PSF can exceed the remaining tile budget
+            // when the camera field changes from d=3 to d=2 or d=1.
+            // A near-square 2048 frame can leave less than one 512²
+            // dispatch for Front even on d=3. Don't pay for a halo there.
+            let legacy_front=outside-if hd {24*full} else {0};
+            let constrained=legacy_front.saturating_add(super::MEMORY_FIXED_ESTIMATE_BYTES)
+                .saturating_add(prepass_fields).saturating_add(512*512*BAND_BYTES_PER_PIXEL)
+                >u64::from(params.memory_budget_mi_b)<<20;
+            let large_front=exact && camera.is_some() && prepass_fields>=64<<20 &&
+                (constrained || halo>=160 || pipe.gpu_bounded_camera(width,height));
+            // At 2048 a near-square image may leave too little room
+            // for even a 6x6 grid, including with a small or absent
+            // field. Use the same admission test on the Android side.
+            // Change the frame lifetimes, never the main optical radius.
+            let span=|n:u32|u64::from(n.div_ceil(6).saturating_add(halo.saturating_mul(2)).min(n));
+            let fragmented=exact && !hd &&
+                outside.saturating_add(super::MEMORY_FIXED_ESTIMATE_BYTES)
+                    .saturating_add(prepass_fields)
+                    .saturating_add(span(width)*span(height)*BAND_BYTES_PER_PIXEL)
+                    >u64::from(params.memory_budget_mi_b)<<20;
+            let pointwise=|radius,log|Self::pointwise(width,height,radius,log,
+                params.memory_budget_mi_b,binding,external,prepass_fields,main_fields);
+            if separate && let Some(split)=pointwise(suffix,true) {
+                return Ok(split);
+            }
+            // A large field and a full-frame log may not coexist. Keep
+            // every optical tap in the main pass when only Front can split.
+            if (large_front || fragmented) && let Some(front)=pointwise(halo,false) {return Ok(front);}
+        }
         let dual=camera.is_some() && enlarger.is_some();
         let scanner_free=dual || (hd && params.zoom_staged_budget_abi==Some(1));
         let prepass_outside=if scanner_free {
@@ -236,8 +285,57 @@ impl Stages {
         // a long tail of tiny jobs. Reject at the probe, before decoding.
         if hd && params.memory_budget_mi_b<768 && [prepass,main].iter()
             .any(|g|g.count>64 || g.expanded_pixels>5*full) {return Err(budget_err());}
-        Ok(Self{halo,prepass,main,prepass_fields,prepass_frame_reserve_bytes,
+        Ok(Self{halo,pointwise:false,film_log_peak:None,prepass,main,prepass_fields,prepass_frame_reserve_bytes,
             main_fields,main_base,finish_base,camera_upload,original_negative})
+    }
+
+    /// Independent lifetimes. The FilmLog scratch includes every internal
+    /// GPU tile, but not the full RGB input, host log, or optical fields.
+    /// Keep the full camera upload charged even when its actual crop is small.
+    /// Only the suffix holds input, FilmLog and output simultaneously.
+    #[allow(clippy::too_many_arguments)]
+    fn pointwise(width:u32, height:u32, suffix:u32, separate:bool, mib:u32, binding:u64, external:u64,
+        prepass_fields:u64, main_fields:u64) -> Option<Self> {
+        use crate::gpu_export::ZOOM_DISPATCH_PIXELS;
+        let full=u64::from(width)*u64::from(height);
+        let budget=u64::from(mib)<<20;
+        let fixed=super::MEMORY_FIXED_ESTIMATE_BYTES;
+        // Input only during Front. Output allocation is deferred until
+        // all construction and optional FilmLog scratch has been retired.
+        let front=external.checked_add(12*full)?;
+        let log_peak=if separate {Some(fixed.checked_add(front)?.checked_add(12*full)?.checked_add(main_fields)?
+            .checked_add(crate::wide_preview::WORK_BYTES)?)} else {None};
+        let finish_base=fixed.checked_add(external)?.checked_add(60*full)?;
+        if log_peak.unwrap_or(0).max(finish_base)>budget {return None;}
+        let layout=|halo:u32,charge:u64| {
+            // The ordinary tile planner enforces memory/binding but does
+            // not know the interactive 1 MP ceiling. Apply it to both grids.
+            let reserve=charge.max(budget.saturating_sub(fixed+ZOOM_DISPATCH_PIXELS*BAND_BYTES_PER_PIXEL));
+            let planner=if super::extended_budget(mib) {crate::gpu_export::zoom_tile_plan}
+                else {crate::gpu_export::tile_plan};
+            let tile=planner(width,height,halo,mib,binding,reserve).ok()?;
+            let grid=Layout::choose(tile,width,height,halo,true);
+            let mut grid=zoom_alternative(grid,width,height,halo,mib,binding,reserve).unwrap_or(grid);
+            grid.tile.estimated_bytes-=reserve-charge;
+            (u64::from(grid.tile.expanded_width)*u64::from(grid.tile.expanded_rows)
+                <=ZOOM_DISPATCH_PIXELS).then_some(grid)
+        };
+        // Maximum and camera scatter taps are pointwise. The complete
+        // spatial support is applied exactly once by the subsequent prefix.
+        let prepass=layout(0,front.checked_add(prepass_fields)?)?;
+        // The JNI bitmap path owns or borrows exactly one native RGB
+        // input. Charge it even for a borrowed buffer. Conversion cannot
+        // start until scope.finish() and drop(log) have both completed.
+        let resident=external.checked_add(if separate {36*full}else{24*full})?.checked_add(main_fields)?;
+        let scanner=zoom_scanner_pixels(full,resident.checked_add(24*full)?,budget)?;
+        let main=layout(suffix,resident.checked_add(24*scanner)?)?;
+        let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
+        let main_base=main.tile.estimated_bytes.checked_sub(24*scanner.checked_sub(expanded)?)?;
+        if mib>512 && mib<768 && [prepass,main].iter()
+            .any(|g|g.count>64 || g.expanded_pixels>5*full) {return None;}
+        Some(Self{halo:suffix,pointwise:true,film_log_peak:log_peak,prepass,main,prepass_fields,
+            prepass_frame_reserve_bytes:Some(12*full),main_fields,camera_upload:None,
+            main_base,original_negative:None,finish_base})
     }
 
     pub fn fields_fit(&self,fields:&spektrafilm_core::pipeline::DiffusionScatteredFields,psf:u64)->bool {
@@ -256,6 +354,7 @@ impl Stages {
     pub fn peak(&self,ticket:&super::cache::Ticket)->u64 {
         let overhead=if ticket.reserve==0{0}else{super::cache::OVERHEAD};
         self.prepass.tile.estimated_bytes
+            .max(self.film_log_peak.unwrap_or(0))
             .max(self.main_base+ticket.negative_bytes+overhead)
             .max(self.finish_base+ticket.reserve)
     }
@@ -265,6 +364,251 @@ impl Stages {
 mod tests {
     use super::*;
     use crate::{gpu_export::tile_plan, mobile::MEMORY_FIXED_ESTIMATE_BYTES};
+    use crate::mobile::MobileParams;
+    use spektrafilm_core::pipeline::Pipeline;
+
+    fn zoom_fixture(stock:&str,mm:f64,edge:u32,spectral:bool)->(MobileParams,Pipeline) {
+        use spektrafilm_core::profile::load_profile_by_name;
+        let mut p=MobileParams::default();
+        p.film_stock=stock.into();
+        if stock=="kodak_trix" {
+            p.paper_stock="kodak_2302".into();
+            p.output_route="direct".into();
+        } else if stock=="cinestill_800t" {p.paper_stock="kodak_2383".into();}
+        p.film_format_mm=mm;
+        p.diffusion_filter="black_pro_mist".into();
+        p.zoom_refinement_edge=(edge>1536).then_some(edge);
+        p.memory_budget_mi_b=if edge==3072 {768}else{512};
+        p.zoom_staged_budget_abi=(edge==3072).then_some(1);
+        p.validate().unwrap();
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=load_profile_by_name(&data,stock).unwrap();
+        let paper=load_profile_by_name(&data,&p.paper_stock).unwrap();
+        let mut runtime=p.preview_runtime_for_film(&film);
+        runtime.camera.pixel_size_um_override=Some(mm as f32*1000./edge as f32);
+        let pipe=if spectral {Pipeline::new_with_spectral(film,paper,runtime,&data).unwrap()}
+            else {Pipeline::new(film,paper,runtime)};
+        (p,pipe)
+    }
+
+    #[test]
+    fn wide_zoom_replaces_overlapping_front_taps_and_charges_every_phase() {
+        const MIB:u64=1<<20;
+        for (stock,mm) in [("cinestill_800t",35.),("cinestill_800t",50.),("kodak_trix",8.)] {
+            for edge in [2048,3072] {
+                let (p,pipe)=zoom_fixture(stock,mm,edge,false);
+                let pitch=pipe.params.camera.pixel_size_um_override.unwrap();
+                let halo=pipe.gpu_preview_halo_pixels(pitch);
+                let (_,suffix)=pipe.gpu_preview_split_halos(pitch);
+                for (w,h) in [(edge*3/4,edge),(edge,edge*3/4)] {
+                    let full=u64::from(w)*u64::from(h);
+                    let st=Stages::new(&pipe,w,h,halo,&p,128*MIB,16*full).unwrap();
+                    assert!(st.pointwise && st.halo==suffix && st.halo<halo);
+                    assert_eq!(st.prepass.expanded_pixels,full);
+                    let base=MEMORY_FIXED_ESTIMATE_BYTES+52*full;
+                    assert_eq!(st.film_log_peak,Some(base-12*full+st.main_fields+224*MIB));
+                    let pixels=|g:Layout|u64::from(g.tile.expanded_width)*u64::from(g.tile.expanded_rows);
+                    assert!(pixels(st.prepass).max(pixels(st.main))<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
+                    assert_eq!(st.prepass_frame_reserve_bytes,Some(12*full));
+                    assert_eq!(st.prepass.tile.estimated_bytes,base-24*full+st.prepass_fields+272*pixels(st.prepass));
+                    assert_eq!(st.main_base,base+st.main_fields+296*pixels(st.main));
+                    assert_eq!(st.finish_base,base+24*full);
+                    let peak=st.peak(&super::super::cache::Ticket::default());
+                    assert!(peak<=u64::from(p.memory_budget_mi_b)*MIB);
+                    assert!(st.original_negative.is_none());
+                    if edge==2048 && mm!=50. {
+                        let old=tile_plan(w,h,halo,512,128*MIB,76*full+st.main_fields).unwrap();
+                        let old=Layout::choose(old,w,h,halo,true);
+                        assert!(st.main.count<old.count && st.main.expanded_pixels<old.expanded_pixels);
+                    }
+                    eprintln!("wide {stock} {mm}mm {w}x{h} halo={halo}->{suffix} front={} suffix={} peak={peak}",
+                        st.prepass.count,st.main.count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_zoom_bounds_front_and_keeps_the_whole_psf_if_a_log_will_not_fit() {
+        for (stock,mm) in [("cinestill_800t",35.),("cinestill_800t",50.),
+            ("cinestill_800t",8.),("kodak_trix",8.),("kodak_portra_400",35.),
+            ("kodak_portra_400",72.),("kodak_portra_400",120.)] {
+            for edge in [2048,3072] {
+                let (mut p,pipe)=zoom_fixture(stock,mm,edge,false);
+                if edge==3072 {p.memory_budget_mi_b=1024;}
+                let full=u64::from(edge)*u64::from(edge);
+                let budget=u64::from(p.memory_budget_mi_b)<<20;
+                let pitch=pipe.params.camera.pixel_size_um_override.unwrap();
+                let halo=pipe.gpu_preview_halo_pixels(pitch);
+                let st=Stages::new(&pipe,edge,edge,halo,&p,128<<20,16*full)
+                    .unwrap_or_else(|e|panic!("{stock} {mm}mm {edge}² halo={halo}: {e:?}"));
+                let peak=st.peak(&super::super::cache::Ticket::default());
+                assert!(peak<=budget);
+                assert_eq!(st.halo,if st.film_log_peak.is_some() {
+                    pipe.gpu_preview_split_halos(pitch).1
+                } else {halo});
+                if edge==2048 {
+                    assert!(st.pointwise,"{stock} {mm}mm {edge}²");
+                    assert_eq!(st.prepass_frame_reserve_bytes,Some(12*full));
+                    assert_eq!(st.prepass.expanded_pixels,full);
+                    if stock=="cinestill_800t" && mm==50. {
+                        assert!(st.film_log_peak.is_none());
+                        assert!(MEMORY_FIXED_ESTIMATE_BYTES+40*full+st.main_fields+
+                            crate::wide_preview::WORK_BYTES>budget);
+                    }
+                }
+                eprintln!("square {stock} {mm}mm {edge}² halo={halo}->{} front={} main={} peak={peak}",
+                    st.halo,st.prepass.count,st.main.count);
+            }
+        }
+    }
+
+    #[test]
+    fn square_2048_small_or_absent_fields_do_not_fragment_the_grid() {
+        use spektrafilm_core::profile::load_profile_by_name;
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let (w,h)=(2048,2048);
+        let full=u64::from(w)*u64::from(h);
+        for (paper,filter) in [("kodak_portra_endura","off"),("none","off"),
+            ("none","black_pro_mist"),("kodak_portra_endura","black_pro_mist")] {
+            let mut p=MobileParams::default();
+            p.paper_stock=paper.into();
+            p.diffusion_filter=filter.into();
+            if paper=="none" { p.print_diffusion_filter="black_pro_mist".into(); }
+            p.memory_budget_mi_b=512;
+            p.zoom_refinement_edge=Some(2048);
+            p.film_format_mm=24.;
+            p.validate().unwrap();
+            let film=load_profile_by_name(&data,&p.film_stock).unwrap();
+            let sheet=load_profile_by_name(&data,paper).unwrap();
+            let mut runtime=p.preview_runtime_for_film(&film);
+            let pitch=24000./2048.;
+            runtime.camera.pixel_size_um_override=Some(pitch);
+            let pipe=Pipeline::new_with_spectral(film,sheet,runtime,&data).unwrap();
+            let halo=pipe.gpu_preview_halo_pixels(pitch);
+            assert!((158..250).contains(&halo),"{paper} {filter} {halo}");
+            let (camera,print)=pipe.gpu_diffusion_plans(w,h);
+            assert_eq!(camera.is_some(),filter!="off");
+            assert!(print.is_none());
+            let st=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            assert!(st.pointwise && st.film_log_peak.is_none());
+            assert_eq!(st.halo,halo);
+            assert!(st.prepass_fields<64<<20);
+            assert_eq!(st.prepass.expanded_pixels,full);
+            assert!(st.prepass.count<=8 && st.main.count<=36);
+            let old=tile_plan(w,h,halo,512,128<<20,76*full+st.main_fields).unwrap();
+            assert!(st.main.count<Layout::choose(old,w,h,halo,true).count);
+            assert!(st.peak(&super::super::cache::Ticket::default())<=512<<20);
+            if filter=="off" {
+                let ordinary=Stages::new(&pipe,1536,2048,halo,&p,128<<20,16*1536*2048).unwrap();
+                assert!(!ordinary.pointwise);
+            }
+        }
+    }
+
+    #[test]
+    fn two_pixel_camera_boxes_do_not_force_hundreds_of_front_jobs() {
+        // At d=2 the legacy field allowance leaves ~44 MiB for a full
+        // optical tile. The Front taps themselves have zero spatial halo.
+        let (p,pipe)=zoom_fixture("cinestill_800t",72.,2048,false);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        for (w,h) in [(1536,2048),(2048,1536)] {
+            let full=u64::from(w)*u64::from(h);
+            assert_eq!(pipe.gpu_diffusion_plans(w,h).0.unwrap().d,2);
+            let st=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            assert!(st.pointwise && st.film_log_peak.is_none());
+            assert_eq!(st.halo,halo);
+            assert_eq!(st.prepass.expanded_pixels,full);
+            assert!(st.prepass.count<=8 && st.main.count<=20);
+            let main=st.main.tile;
+            assert_eq!(st.main_base,MEMORY_FIXED_ESTIMATE_BYTES+40*full+st.main_fields+
+                296*u64::from(main.expanded_width)*u64::from(main.expanded_rows));
+        }
+    }
+
+    #[test]
+    fn wide_zoom_respects_front_binding_and_excludes_unrelated_routes() {
+        for (stock,mm,edge) in [("cinestill_800t",35.,1536),("kodak_portra_400",35.,2048),
+            ("kodak_portra_400",35.,3072),("kodak_portra_400",120.,2048),("kodak_portra_400",120.,3072)] {
+            let (p,pipe)=zoom_fixture(stock,mm,edge,false);
+            let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+            let (w,h)=(edge*3/4,edge);
+            let full=u64::from(w)*u64::from(h);
+            let st=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            assert!(st.film_log_peak.is_none());
+            assert_eq!(st.pointwise,mm==120.);
+            assert_eq!(st.halo,halo);
+            assert!(st.peak(&super::super::cache::Ticket::default())<=u64::from(p.memory_budget_mi_b)<<20);
+            if st.pointwise {
+                assert_eq!(st.prepass.expanded_pixels,full);
+                assert_eq!(st.prepass_frame_reserve_bytes,Some(full*12));
+                assert!(st.prepass_fields>=128<<20);
+            }
+        }
+        let (p,pipe)=zoom_fixture("cinestill_800t",35.,2048,false);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        assert!(Stages::new(&pipe,1536,2048,halo,&p,1024,16*1536*2048).is_err());
+        assert!(Stages::new(&pipe,1536,2048,halo,&p,128<<20,u64::MAX).is_err());
+    }
+
+    #[test]
+    #[ignore="requires serialized real Vulkan execution window"]
+    fn real_gpu_wide_zoom_prefix_and_suffix_match_unsplit_preview() {
+        use spektrafilm_core::pipeline::{TileContext,TileCore};
+        use spektrafilm_gpu::{PreviewSource,wgpu_backend::WgpuBackend};
+        let gpu=WgpuBackend::new().expect("Vulkan required");
+        // A partial source box and an interior prefix seam at x=512.
+        let (w,h)=(553u32,139u32);
+        let input:Vec<f32>=(0..w*h*3).map(|i|
+            if i%337==0 {2.0} else {0.02+((i*13+i/(3*w)*7)%251) as f32/300.}
+        ).collect();
+        for (film,mm) in [("cinestill_800t",35.),("kodak_trix",8.)] {
+            let (_,pipe)=zoom_fixture(film,mm,3072,true);
+            let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded([w,h],[w,h],
+                u64::from(w)*u64::from(h),|x,y,tw,th|{
+                    let mut rect=Vec::new();
+                    for row in y..y+th {
+                        let off=((row*w+x)*3) as usize;
+                        rect.extend_from_slice(&input[off..off+tw as usize*3]);
+                    }
+                    Some(rect)
+                },||true,&gpu).unwrap();
+            let mut original=vec![0.;input.len()];
+            let source=PreviewSource::new(&input,w,h).unwrap();
+            let source=source.with_camera_field(&fields.camera.as_ref().unwrap().field).unwrap();
+            let entire=[0,0,w,h];
+            let mut tile=source.tile(entire,entire,&mut original).unwrap();
+            pipe.process_gpu_preview_into(&mut tile,&gpu,Some(&fields),||true).unwrap();
+            let log=crate::wide_preview::film_log(&pipe,&gpu,&fields,[w,h],&input,&mut ||true).unwrap();
+            // Independently render the complete export prefix. Checking
+            // the unclamped FilmLog catches errors hidden by paper or scan.
+            let reference=pipe.clone().with_export_optics().tap_export_log_core(
+                &input,w,h,TileContext{full_width:w,full_height:h,x:0,y:0},
+                TileCore{x:0,y:0,width:w,height:h},&gpu,Some(&fields),||true).unwrap();
+            assert_eq!(log.len(),reference.data.len());
+            let differences=||reference.data.iter().zip(&log).map(|(a,b)|(*a as f32-*b).abs());
+            let log_peak=differences().fold(0f32,f32::max);
+            let log_mean=differences().map(f64::from).sum::<f64>()/log.len() as f64;
+            eprintln!("wide preview vs export FilmLog {film} {mm}mm max={log_peak} mean={log_mean}");
+            assert!(log_mean<0.00002 && log_peak<0.002);
+            let source=PreviewSource::new(&log,w,h).unwrap();
+            let mut staged=vec![0.;input.len()];
+            let scope=gpu.preview_tile_scope(2,0,None);
+            let halo=pipe.gpu_preview_split_halos(pipe.params.camera.pixel_size_um_override.unwrap()).1;
+            for core in [[0,0,277,h],[277,0,w-277,h]] {
+                let left=core[0].saturating_sub(halo);
+                let right=(core[0]+core[2]+halo).min(w);
+                let mut tile=source.tile([left,0,right-left,h],core,&mut staged).unwrap();
+                pipe.process_gpu_preview_from_log_into(&mut tile,&gpu,None,||true).unwrap();
+            }
+            assert!(scope.finish().is_none());
+            let peak=original.iter().zip(&staged).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+            let mean=original.iter().zip(&staged).map(|(a,b)|(a-b).abs() as f64).sum::<f64>()/input.len() as f64;
+            eprintln!("wide preview {film} {mm}mm max={peak} mean={mean}");
+            assert!(gpu.is_healthy() && mean<0.00002 && peak<0.002);
+        }
+    }
+
     fn dual_zoom() -> (crate::mobile::MobileParams, spektrafilm_core::pipeline::Pipeline) {
         use crate::mobile::{MobileParams, PreImaging};
         use spektrafilm_core::{pipeline::Pipeline, profile::load_profile_by_name};
@@ -530,7 +874,7 @@ mod tests {
             u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows))
             +main.expanded_pixels*12+super::super::cache::OVERHEAD;
         assert!(live>512<<20 && live-upload.saved<=512<<20);
-        let plan=Stages{halo,prepass:main,main,prepass_fields:fields,prepass_frame_reserve_bytes:None,main_fields:fields-upload.saved,
+        let plan=Stages{halo,pointwise:false,film_log_peak:None,prepass:main,main,prepass_fields:fields,prepass_frame_reserve_bytes:None,main_fields:fields-upload.saved,
             camera_upload:Some(upload),main_base:0,finish_base:0,original_negative:None};
         let mut rendered=DiffusionScatteredFields{
             camera:Some(DiffusionScattered{small_w:sw,small_h:sh,d,field:vec![0.;(sw*sh*3) as usize],

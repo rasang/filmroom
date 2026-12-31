@@ -575,6 +575,29 @@ class OwnedDetailProviderTest {
     }
 
 
+    @Test fun progressTracksOnlyTheOriginalBuildCallEvenOnFailure()=runBlocking {
+        for(original in listOf(false,true)) {
+            val progress=OriginalBuildProgress()
+            val api=object:Fake(key) {
+                override fun nativeBeginOperation(sessionId:Long):String {
+                    assertFalse(progress.inNativeBuild)
+                    return super.nativeBeginOperation(sessionId)
+                }
+                override fun nativeBuild(sessionId:Long,operationId:Long,sourceRelative:String,requestJson:String):String {
+                    assertEquals(original,progress.inNativeBuild)
+                    throw DetailUnavailable("UNSUPPORTED")
+                }
+            }
+            val session=OwnedDetailSession(api,1,key,true,retained{},
+                DetailSource(key.width,key.height,"source","mapping","sources/test"){},memory,
+                regionOutput=true,originalGrid=original)
+            try {
+                try {withContext(progress){session.build("{}")};fail()}
+                catch(e:DetailUnavailable){assertEquals("UNSUPPORTED",e.code)}
+                assertFalse(progress.inNativeBuild)
+            } finally {session.close();session.awaitRetired()}
+        }
+    }
     @Test fun oversizedPatchIncludingClippedImageEdgesIsRejectedBeforeJni()=runBlocking {
         val k=key.copy(width=6144,height=8192)
         val f=Fake(k)

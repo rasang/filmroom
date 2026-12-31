@@ -12,10 +12,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.Executors
 
-/** Current reviewed revisions, unchanged stocks and push aliases.
- * 300 supported combinations; exhaustive preview-vs-float-export pixels.
- * No external master fixture, JNI codec, image files, or absolute paths required.
- * This is rendering parity, not real-film authenticity or final JPEG/TIFF validation.
+/** Frozen stock-linked 120 strips use the archived source assets. The APK
+ * ships independent templates. Compare every composite pixel before file encoding,
+ * including stock aliases, restricted routes and both orientations.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],application=Application::class)
@@ -25,10 +24,6 @@ class MediumFormatCurrentParityHostTest {
         val app=ApplicationProvider.getApplicationContext<Application>()
         BorderCatalog.initialize(app.assets){dev.filmroom.engine.NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
         BorderCatalog.clearCache()
-    }
-    private fun resolve(s:BorderSnapshot):BorderRaster {
-        val worker=Executors.newSingleThreadExecutor()
-        return try {worker.submit<BorderRaster>{BorderCatalog.resolve(s)}.get()}finally{worker.shutdown()}
     }
     private val acceptedVersions=mapOf(
         "kodak_gold_200" to "mf120-v4-gold200-6fad2b869ee0",
@@ -45,13 +40,23 @@ class MediumFormatCurrentParityHostTest {
         "kodak_tri_x_400" to "mf120-v11-trix400-imprint-4eeb6adc6f6e",
         "cinestill_800t" to "mf120-v8-cinestill800t-a041a70e696f",
         "fujifilm_neopan_acros_100_ii" to "mf120-v9-acrosii-5d8eb4aa9d8f",
+        "kodak_ektachrome_e100g" to "mf120-v13-e100g-a9e53068808a",
+        "fujifilm_velvia_50" to "mf120-v12-velvia50-417da11bfa57",
+        "kodak_vericolor_iii" to "mf120-v14-vps6006-e17e06f11719",
+        "fujifilm_pro_160s" to "mf120-v15-pro160s-51c5204c6eb2",
+        "fujifilm_velvia_100f" to "mf120-v16-rvp100f-a6a04c69de0c",
+        "kodak_ektachrome_100_plus" to "mf120-v17-epp6005-468fae49735b",
+        "fujifilm_64t_type_ii" to "mf120-v18-rtp2-709-40921e488b42",
+        "kodak_portra_100t" to "mf120-v19-portra100t-eb91f660c096",
+        "kodak_ektachrome_400x" to "mf120-v20-epl6075-2f264a42fac6",
         "kodak_kodachrome_64" to "mf120-v10-kodachrome64-42ed192f4558"
     )
     @Test fun allCurrentProfilesAndSupportedRoutesMatchFloatExport(){
         initialize()
         var completedCases=0
         var comparedPixels=0L
-        assertEquals(17,MediumFormatStocks.profiles.size)
+        assertEquals(26,MediumFormatStocks.profiles.size)
+        assertEquals(acceptedVersions.keys,MediumFormatStocks.profiles.values.toSet())
         assertEquals(5,MediumFormat.values().size)
         val width=181;val height=137
         val photo=android.graphics.Bitmap.createBitmap(width,height,android.graphics.Bitmap.Config.ARGB_8888)
@@ -60,6 +65,7 @@ class MediumFormatCurrentParityHostTest {
             (0xff shl 24)or(((x*3+y*7+11)%256)shl 16)or(((x*11+y*2+37)%256)shl 8)or((x*x+y*13+71)%256)}
         photo.setPixels(pixels,0,width,0,0,width,height)
         val dir=java.nio.file.Files.createTempDirectory("medium120-parity").toFile()
+        val worker=Executors.newSingleThreadExecutor()
         try {
             val bytes=java.nio.ByteBuffer.allocate(width*height*12).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             val linear=FloatArray(width*height*3)
@@ -68,13 +74,28 @@ class MediumFormatCurrentParityHostTest {
                 linear[i*3+c]=value;bytes.putFloat(value)
             }
             val input=java.io.File(dir,"input.rgb");input.writeBytes(bytes.array())
-            for(stock in MediumFormatStocks.profiles.keys)for(route in if(stock in listOf("kodak_ektachrome_100","fujifilm_provia_100f","fujifilm_velvia_100","kodak_kodachrome_64"))listOf("direct") else listOf("print","direct"))for(f in MediumFormat.values())for(p in listOf(false,true)){
+            // Resolve the same aliases and route-specific artwork as the editor.
+            val routes=FrameProfileCatalog.kinds.flatMap { (film,kind) ->
+                val options=if(kind==FrameAppearanceContext.FilmKind.REVERSAL)
+                    listOf("direct") else listOf("print","direct")
+                options.mapNotNull { route ->
+                    val state=dev.filmroom.model.EditorState(filmStock=film,outputRoute=route)
+                    if(state.frameFormats.has120)Triple(film,state.frameStock,route) else null
+                }
+            }
+            assertEquals(40,routes.size)
+            assertEquals(40,routes.map { it.first to it.third }.toSet().size)
+            assertEquals(27,routes.map { it.first }.toSet().size)
+            assertEquals(39,routes.map { it.second to it.third }.toSet().size)
+            assertEquals(35,routes.map { MediumFormatStocks.physicalStock(it.second) to it.third }.toSet().size)
+            for((film,stock,route) in routes)for(f in MediumFormat.entries)for(p in listOf(false,true)){
                 val composition=CompositionTransform(centerX=.63,centerY=.38,zoom=1.7)
                 val s=BorderCatalog.snapshot(stock,width,height,width,height,composition,true,route,f,p)
                 assertEquals("Current accepted asset for $stock",acceptedVersions[MediumFormatStocks.physicalStock(stock)],s.assetVersion)
                 assertEquals(.63,s.composition.centerX,0.0);assertEquals(.38,s.composition.centerY,0.0)
                 assertEquals(1.7,s.composition.zoom,0.0)
-                val raster=resolve(s);val preview=BorderPreview.compose(photo,s,raster)
+                val raster=worker.submit<BorderRaster>{Archived120.resolve(s)}.get()
+                val preview=BorderPreview.compose(photo,s,raster)
                 try {
                     val output=java.io.File(dir,"output.rgb")
                     BorderCompositor.composite(input,output,s,raster,dev.filmroom.io.OutputColorSpace.SRGB)
@@ -95,19 +116,23 @@ class MediumFormatCurrentParityHostTest {
                             assertEquals("Independent crop $f portrait=$p x=$x y=$y channel=$c",expected,values.get((y*s.outputWidth+x)*3+c).toDouble(),1e-6)
                         }
                     }
+                    val actual=IntArray(s.outputWidth*s.outputHeight)
+                    preview.getPixels(actual,0,s.outputWidth,0,0,s.outputWidth,s.outputHeight)
                     for(y in 0 until s.outputHeight)for(x in 0 until s.outputWidth){
                         val r=dev.filmroom.io.OutputColorSpace.SRGB.encode8(values.get())
                         val g=dev.filmroom.io.OutputColorSpace.SRGB.encode8(values.get())
                         val b=dev.filmroom.io.OutputColorSpace.SRGB.encode8(values.get())
-                        assertEquals("Preview/export $stock $route $f portrait=$p x=$x y=$y",(0xff shl 24)or(r shl 16)or(g shl 8)or b,preview.getPixel(x,y))
+                        val expected=(0xff shl 24) or (r shl 16) or (g shl 8) or b
+                        val pixel=actual[y*s.outputWidth+x]
+                        if(expected!=pixel)assertEquals("Preview/export $film $route $f portrait=$p x=$x y=$y",expected,pixel)
                     }
                 completedCases++;comparedPixels+=s.outputWidth.toLong()*s.outputHeight
-                println("CURRENT120 PARITY PASS stock=$stock route=$route format=$f portrait=$p pixels=${s.outputWidth*s.outputHeight}")
+                println("CURRENT120 PARITY PASS film=$film stock=$stock route=$route format=$f portrait=$p pixels=${s.outputWidth*s.outputHeight}")
                 }finally{preview.recycle()}
             }
-            assertEquals("All supported combinations exercised",300,completedCases)
-            assertEquals("Every output pixel compared",5986530L,comparedPixels)
-        }finally{photo.recycle();dir.deleteRecursively()}
+            assertEquals("All supported combinations exercised",400,completedCases)
+            assertEquals("Every output pixel compared",7982040L,comparedPixels)
+        }finally{worker.shutdown();photo.recycle();dir.deleteRecursively()}
     }
 
 }

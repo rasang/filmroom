@@ -147,6 +147,82 @@ class PreviewNativeContractHostTest {
         assertFalse(accepts(512,768,512,2048,3,false,dual=true){it.remove("prepassFrameReserveBytes")})
         assertFalse(accepts(512,768,512,2048,4,true))
     }
+    @Test fun pointwiseFrontChargesFilmLogAndOutputInTheirActualPhases() {
+        val mib=NativeMemoryPolicy.MIB
+        fun accepts(edge:Int=2048,pre:Int=768,core:Int=568,wide:Boolean=true,
+                    staged:Boolean=edge==3072,budget:Int=if(edge==3072)768 else 512,dual:Boolean=false,
+                    printActive:Boolean=dual,square:Boolean=false,delta:Long=0,halo:Int=100,
+                    smallD:Int?=null,bpp:Int=16,change:(JSONObject)->Unit={}):Boolean {
+            val w=if(square)edge else edge*3/4
+            val pixels=w.toLong()*edge
+            val external=pixels*bpp
+            val base=96*mib+external
+            val work=if(wide)224*mib else 0L
+            val construction=when(smallD) {
+                0->128L
+                4->48*mib+128L
+                else->(if(wide)64L else if(square)252L else 216L)*mib
+            }
+            val fields=when(smallD) {
+                0->128L
+                4->9*mib+128L
+                else->(if(wide)12L else if(square)144L else 108L)*mib
+            }
+            val expanded=core+2*halo
+            val peak=base+maxOf(pixels*12+construction+pre*pre*272L,if(wide)pixels*24+fields+work else 0L,
+                pixels*(if(wide)36 else 24)+fields+expanded*expanded*296L,pixels*60)+delta
+            val plan=JSONObject().put("abi",5).put("estimatedPeakBytes",peak).put("externalBytes",external)
+                .put("fullFrameReserveBytes",pixels*60).put("prepassFrameReserveBytes",pixels*12)
+                .put("globalFieldReserveBytes",fields).put("coreWidth",core).put("coreHeight",core)
+                .put("halo",halo).put("expandedWidth",expanded).put("expandedHeight",expanded)
+                .put("prepassWidth",pre).put("prepassHeight",pre).put("prepassFieldBytes",construction)
+                .put("filmLogWorkBytes",work).put("sourceHalo",if(wide)312 else halo)
+                .put("negativeBytes",0).put("linearBytes",0).put("opticsBytes",0)
+                .put("cacheReserveBytes",0).put("cacheMode","off")
+            change(plan)
+            val gpu=JSONObject().put("backend","wgpu").put("requested",true).put("active",true)
+                .put("numericGuardPassed",true).put("cpuFallbacks",0).put("gpuBatches",42)
+            val result=JSONObject().put("ok",true).put("outputValid",true).put("width",w).put("height",edge)
+                .put("outputEncoding","srgb-rgba8").put("refinedPlan",plan).put("gpu",gpu)
+                .put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",budget).put("maxPixels",edge*edge)
+            return PreviewNativeContract.refinedOutputMatches(result,w,edge,budget,external,edge,
+                stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)
+        }
+        assertTrue(accepts(core=312)) // optical prefix peak
+        assertTrue(accepts(square=true,core=312))
+        assertTrue(accepts(square=true,wide=false,pre=384,core=180)) // Front peak
+        assertFalse(accepts(square=true,wide=false,pre=460,core=180)) // Front alone exceeds 512 MiB
+        assertFalse(accepts(square=true,wide=false,pre=384,core=180,delta=-1))
+        assertFalse(accepts(square=true,core=312,delta=-1))
+        assertTrue(accepts(edge=3072)) // suffix peak includes the log and output
+        assertTrue(accepts(wide=false,pre=384,core=480)) // bounded large-field construction
+        // A filter-free square crosses the old 6x6 budget at 158px.
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=157,core=400))
+        assertTrue(accepts(square=true,wide=false,smallD=0,halo=158,core=400))
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=158,core=400,bpp=8))
+        assertTrue(accepts(square=true,wide=false,smallD=4,halo=100,core=400))
+        assertFalse(accepts(square=true,wide=false,smallD=4,halo=100,core=400,printActive=true))
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=158,core=400){it.put("sourceHalo",160)})
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=158,core=400,delta=-1))
+        assertFalse(accepts(edge=3072,staged=false))
+        assertFalse(accepts(dual=true))
+        assertFalse(accepts(printActive=true))
+        assertFalse(accepts(edge=1536))
+        assertFalse(accepts(delta=-1))
+        assertFalse(accepts(edge=3072,delta=-1))
+        assertFalse(accepts(edge=3072,budget=640,core=640))
+        assertFalse(accepts(edge=3072,pre=1025,budget=1024))
+        assertFalse(accepts(edge=3072,core=825,budget=1024))
+        assertFalse(accepts {it.remove("sourceHalo")})
+        assertFalse(accepts {it.remove("filmLogWorkBytes")})
+        assertFalse(accepts {it.remove("prepassFrameReserveBytes")})
+        assertFalse(accepts {it.put("prepassFrameReserveBytes",36L*1536*2048)})
+        assertFalse(accepts {it.put("sourceHalo",100)})
+        assertFalse(accepts {it.put("filmLogWorkBytes",224*mib-1)})
+        assertFalse(accepts {it.put("negativeBytes",1)})
+        assertFalse(accepts {it.put("abi",3)})
+    }
+
     @Test fun refinedOutputRequiresAccountedPlanAndConfirmedGpuWork() {
         val width=512;val height=512;val external=width.toLong()*height*16
         val full=width.toLong()*height*60

@@ -190,6 +190,8 @@ val verifyPreviewContinuity by tasks.registering(Test::class) {
         "dev.filmroom.engine.PreviewNativeContractHostTest",
         "dev.filmroom.diagnostics.DetailTimingHostTest",
         "dev.filmroom.diagnostics.PreviewFailureDiagnosticsHostTest",
+        "dev.filmroom.diagnostics.PreviewFilmLogDiagnosticsTest",
+        "dev.filmroom.FrameFormatCapabilitiesHostTest",
         "dev.filmroom.roi.OriginalWarmupTest",
         "dev.filmroom.roi.EditorDetailControllerTest",
         "dev.filmroom.engine.OwnedDetailProviderTest",
