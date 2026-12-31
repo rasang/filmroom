@@ -1,0 +1,165 @@
+//! Catalog and admission tests, without a GPU or photo allocation. Keep the
+//! separate Vulkan comparison for actual numerical equivalence of field tiles.
+use super::{DetailConfig, DetailContext, MIB, MobileParams, Rect, gpu, planned_gpu_field_bytes};
+use crate::{gpu_export, mobile, profile_catalog, wide_preview};
+use spektrafilm_core::{
+    pipeline::{DiffusionScatteredFields, Pipeline},
+    profile::load_profile_by_name,
+};
+use std::collections::HashMap;
+
+const SOURCE: [u32; 2] = [6144, 8192];
+const BINDING: u64 = 128 << 20;
+const VIEW: Rect = Rect { x: 2039, y: 2981, w: 2048, h: 2200 };
+const META: u64 = std::mem::size_of::<DiffusionScatteredFields>() as u64;
+
+fn config(params: MobileParams) -> DetailConfig {
+    DetailConfig {
+        original_grid: true, original_patch_only: true, region_output: true, gpu_attempt: true,
+        width: SOURCE[0], height: SOURCE[1], initial_region: Some(VIEW), params,
+        source_revision: "catalog".into(), mapping_revision: "oriented".into(), data_revision: "v1".into(),
+        memory_budget_bytes: 551*MIB, disk_budget_bytes: 0, stage_cache_bytes: 32*MIB,
+        spectrum_cache_bytes: 0,
+    }
+}
+
+fn original(pipe: &Pipeline, halo: u32, suffix: u32, work: u64, fields: u64) -> Option<(usize,usize)> {
+    let [w, h] = SOURCE;
+    let plan = |radius, bytes| gpu_export::original_tile_plan(w, h, radius, 512, BINDING, bytes).ok();
+    let prepass = plan(0, work)?;
+    let ordinary = plan(halo, fields);
+    let (tile, radius) = if halo >= 395 || ordinary.is_none() {
+        (wide_preview::original_plan(pipe, SOURCE, 512, BINDING, fields)?, suffix)
+    } else {
+        (ordinary?, halo)
+    };
+    for t in [prepass, tile] {
+        assert!(t.estimated_bytes <= 512 << 20);
+        assert!(u64::from(t.expanded_width)*u64::from(t.expanded_rows) <= gpu_export::ZOOM_DISPATCH_PIXELS);
+    }
+    let base = [tile.width.checked_sub(2)?.min(512) as usize, tile.rows.checked_sub(2)?.min(512) as usize];
+    if base.contains(&0) { return None; }
+    let full = [w as usize, h as usize];
+    let [cw, ch] = gpu::original_shape(VIEW, full, base, radius as usize)?;
+    let pad = 2 * (radius as usize + 1);
+    assert!((cw+pad)*(ch+pad) <= tile.expanded_width as usize * tile.expanded_rows as usize);
+    let cells = ((VIEW.x%cw+VIEW.w).div_ceil(cw))*((VIEW.y%ch+VIEW.h).div_ceil(ch));
+    assert!((1..=128).contains(&cells));
+    Some(((w.div_ceil(prepass.width) * h.div_ceil(prepass.rows)) as usize, cells))
+}
+
+#[test]
+fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
+    // MainActivity.singleSlider uses Float arithmetic and max=200. Reset to
+    // 35 mm is a separate value. The 135/120 print border is not optical pitch.
+    let formats: Vec<f32> = (0..=200).map(|n| 8.0 + 112.0*n as f32/200.0)
+        .chain([35.0]).collect();
+    assert!(!formats[..201].contains(&35.0));
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let mut routes = 0;
+    let mut stocks = 0;
+    let mut attempts = [0; 3];
+    let mut denied = [0; 3];
+    let mut max_work = [(0,0); 3];
+    let mut old_halo_limit = 0;
+    let mut old_field_limit = 0;
+    // Re-run all stock-specific calculations. Only memoize the integer tile
+    // search for identical planner inputs, including the two phase supports,
+    // camera grid, live bytes, route, physical PSF and tier.
+    let mut plans = HashMap::new();
+    for stock in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&stock.id.as_str()) { continue; }
+        stocks += 1;
+        let film = load_profile_by_name(&data, &stock.id).unwrap();
+        let paper = load_profile_by_name(&data, &stock.default_paper).unwrap();
+        for route in ["print", "direct"] {
+            if !profile_catalog::valid_route(&stock.id, &stock.default_paper, route) { continue; }
+            routes += 1;
+            for filter in ["off", "black_pro_mist"] {
+                let mut c = config(MobileParams {
+                    film_stock: stock.id.clone(), paper_stock: stock.default_paper.clone(),
+                    output_route: route.into(), diffusion_filter: filter.into(),
+                    diffusion_strength: 0.5, memory_budget_mi_b: 512, ..MobileParams::default()
+                });
+                let params = c.params.preview_runtime_for_film(&film);
+                let mut pipe = Pipeline::new(film.clone(), paper.clone(), params.clone()).with_params(params);
+                for &mm in &formats {
+                    c.params.film_format_mm = f64::from(mm);
+                    pipe.params.camera.film_format_mm = mm;
+                    for (i, edge) in [8192_u32, 2048, 3072].into_iter().enumerate() {
+                        let w = edge*3/4;
+                        let pitch = mm*1000./edge as f32;
+                        pipe.params.camera.pixel_size_um_override = Some(pitch);
+                        let halo = pipe.gpu_preview_halo_pixels(pitch);
+                        let (prefix, suffix) = pipe.gpu_preview_split_halos(pitch);
+                        assert_eq!(halo, prefix+suffix-2);
+                        // For stock defaults, DIR's physical core is enabled.
+                        assert_eq!(halo, pipe.banded_halo_pixels(pitch));
+                        let camera = pipe.gpu_diffusion_plans(w, edge).0.map(|p| p.d);
+                        let work = pipe.gpu_preview_diffusion_working_bytes(w, edge).unwrap() + META;
+                        let fields = pipe.gpu_diffusion_retained_bytes(w, edge).unwrap() + META;
+                        let physical = pipe.params.film_render.halation.back_reflection;
+                        let key = (edge, prefix, suffix, camera, work, fields, physical, route);
+                        if i == 0 {
+                            let plan = DetailContext::preflight(&c).unwrap_or_else(|e|
+                                panic!("{} {route} {mm} {filter}: {e:?}", stock.id));
+                            assert_eq!(plan.gpu_execution_budget_bytes, 512*MIB);
+                            assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64, work);
+                            old_halo_limit += usize::from(halo >= 512);
+                            let prior = pipe.gpu_diffusion_working_bytes(w, edge).unwrap()+META;
+                            old_field_limit += usize::from(prior >= 416<<20);
+                        }
+                        let result = *plans.entry(key).or_insert_with(|| {
+                            if i == 0 { return original(&pipe, halo, suffix, work, fields); }
+                            let mut p = c.params.clone();
+                            p.zoom_refinement_edge = Some(edge);
+                            if edge == 3072 {
+                                p.memory_budget_mi_b = 768;
+                                p.zoom_staged_budget_abi = Some(1);
+                            }
+                            p.validate().unwrap();
+                            mobile::refined::matrix_plan(&pipe, w, edge, halo, &p, BINDING,
+                                u64::from(w)*u64::from(edge)*16)
+                        });
+                        attempts[i] += 1;
+                        if let Some((pre, main)) = result {
+                            assert!(pre>0 && main>0);
+                            max_work[i] = (max_work[i].0.max(pre), max_work[i].1.max(main));
+                        } else {
+                            denied[i] += 1;
+                            if denied[i] <= 6 {
+                                eprintln!("rejected {} {route} {mm}mm {filter} {edge} halo={halo} work={work} fields={fields}",stock.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(stocks, profile_catalog::FILMS.len());
+    assert_eq!(routes, 216);
+    assert_eq!(attempts, [routes * formats.len() * 2; 3]);
+    eprintln!("stock matrix: {stocks} films, {routes} routes, {} formats, 2 camera settings, {} distinct plans, old 1MP halo failures={old_halo_limit}, old global field failures={old_field_limit}, original/2048/3072 attempts={attempts:?} rejected={denied:?} max(prepass,main)={max_work:?}", formats.len(), plans.len());
+    assert!(old_halo_limit>0 && old_field_limit>0);
+    assert_eq!(denied, [0; 3]);
+}
+
+#[test]
+#[ignore = "requires serialized real Vulkan execution window"]
+fn real_gpu_original_large_camera_field_matches_whole_export_at_every_seam() {
+    use spektrafilm_math::{image::ImageBuf, precision::from_f64};
+    use spektrafilm_model::diffusion::{blur_scattered_field_controlled, preview_camera};
+    let backend = mobile::full_chain_gpu().expect("Vulkan backend");
+    let (w, h) = (1539, 1025);
+    let small = ImageBuf::from_data(w, h,
+        (0..w*h*3).map(|i| from_f64((i % 157) as f64 / 73. - 0.2)).collect());
+    let plan = spektrafilm_gpu::DiffusionGpuPlan {
+        small_w:w, small_h:h, d:1, p_s:0.3,
+        sigmas:vec![0.51, 4.215, 18.], coeffs:vec![[0.1,0.3,0.2],[0.7,0.3,0.5],[0.2,0.4,0.3]],
+    };
+    assert!(preview_camera::tiled(2048, u64::from(w)*u64::from(h)));
+    let expected = blur_scattered_field_controlled(backend, &small, &plan, || true).unwrap();
+    let actual = preview_camera::blur(2048, backend, &small, &plan, || true, || {}).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits()==b.to_bits()));
+}

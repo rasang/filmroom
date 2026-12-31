@@ -1139,7 +1139,8 @@ fn crop(
     }
     Ok(ImageBuf::from_data(dst.w as u32, dst.h as u32, v))
 }
-
+#[cfg(all(test, feature="adreno-gpu"))]
+mod format_matrix;
 
 #[cfg(test)]
 mod tests {

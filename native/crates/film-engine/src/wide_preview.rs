@@ -19,7 +19,7 @@ fn cache_bytes(budget: u32) -> u64 {
     if budget >= 448 { 48 * MIB } else { 4 * MIB }
 }
 
-fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32)> {
+fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32)> {
     if full.contains(&0) || pipe.donor_grain.is_some() || pipe.params.gpu_render_mode.is_reference()
         || pipe.gpu_diffusion_plans(full[0],full[1]).1.is_some() { return None; }
     let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
@@ -29,7 +29,7 @@ fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32)> {
     let margin=if physical {pipe.gpu_scattered_raw_halo(full[0],full[1]).checked_add(80)?} else {front};
     let step=SIDE.checked_sub(margin.checked_mul(2)?)?.min(PATCH)/4*4;
     if step<32 {return None;}
-    Some((physical,step))
+    Some((physical,step,front))
 }
 
 pub(crate) fn supported(pipe:&Pipeline, full:[u32;2])->bool {
@@ -140,6 +140,11 @@ impl Cache {
         Self { log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget) as usize }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.log=Blocks::default();
+        self.boxes=Blocks::default();
+    }
+
     // This cache is private to a single source stamp, pipeline and optical
     // field. It is never handed to a different session or a different grade.
     #[allow(clippy::too_many_arguments)]
@@ -156,7 +161,7 @@ impl Cache {
         full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
         if !check() || fields.enlarger.is_some() || pipe.params.gpu_render_mode.is_reference() {return None;}
-        let (physical,step)=layout(pipe,full)?;
+        let (physical,step,front)=layout(pipe,full)?;
         let mut out=zeros(dest.len()*3)?;
         let mut pass=Pass{pipe,gpu,fields,full,read,check,boxes:&mut self.boxes};
         for cell in dest.grid(full,step) {
@@ -239,7 +244,10 @@ impl Pass<'_> {
     /// integer multiple of four in the source, including at clipped edges.
     fn box_strip(&mut self, area:Area, channel:usize, dst:&mut[f32])->Option<()> {
         let size=self.full.map(|v|v.div_ceil(4));
-        for b in area.grid(size,PATCH/4) {
+        let halo=self.pipe.gpu_scattered_raw_halo(self.full[0],self.full[1]);
+        let step=SIDE.checked_sub(halo.checked_mul(2)?)?.min(PATCH)/4;
+        if step==0 {return None;}
+        for b in area.grid(size,step) {
             if !(self.check)() {return None;}
             if self.boxes.get(b).is_none() {
                 let cell=Area { x:b.x*4, y:b.y*4, w:(b.w*4).min(self.full[0]-b.x*4),
@@ -387,4 +395,50 @@ fn sample_axis(px:u32,n:u32,d:u32)->(u32,u32,f32) {
     let p=((px as f32+0.5)/d as f32-0.5).clamp(0.,(n-1) as f32);
     let i=p as u32;
     (i,(i+1).min(n-1),p-i as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_and_clipped_regions_have_one_absolute_box_grid() {
+        let full=[1235,581];
+        let frame=Area{x:0,y:0,w:full[0],h:full[1]};
+        let input:Vec<_>=(0..frame.len()*3).map(|i|(i%151) as f32/127.).collect();
+        for target in [frame,Area{x:453,y:95,w:551,h:417},Area{x:1226,y:574,w:9,h:7}] {
+            let mut out=vec![f32::NAN;target.len()*3];
+            for cell in target.grid(full,512) {
+                let mut partial=zeros(cell.len()*3).unwrap();
+                copy_rgb(&input,frame,&mut partial,cell);
+                copy_rgb(&partial,cell,&mut out,target);
+                for d in [1,2,4] {
+                    for y in cell.y/d..cell.end_y().div_ceil(d) {
+                        for x in cell.x/d..cell.end_x().div_ceil(d) {
+                            let a=reduce(&partial,cell,x,y,d,1);
+                            assert_eq!(a,reduce(&input,frame,x,y,d,1));
+                        }
+                    }
+                }
+            }
+            for y in target.y..target.end_y() {
+                for x in target.x..target.end_x() {
+                    assert_eq!(input[frame.index(x,y)*3+1],out[target.index(x,y)*3+1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_lru_uses_allocated_capacity_and_drops_both_surfaces() {
+        let mut cache=Cache::new(512);
+        let cell=|x|Area{x,y:0,w:1,h:1};
+        for x in 0..300 {cache.log.put(cell(x),vec![0.;3],768);}
+        assert_eq!(cache.log.bytes,768);
+        assert!(cache.log.get(cell(0)).is_none());
+        assert!(cache.log.get(cell(299)).is_some());
+        cache.boxes.put(cell(0),vec![1.;3],32);
+        cache.clear();
+        assert_eq!(cache.log.bytes+cache.boxes.bytes,0);
+    }
 }

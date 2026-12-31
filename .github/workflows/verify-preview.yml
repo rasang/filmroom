@@ -31,8 +31,14 @@ jobs:
       - run: |
           cd native
           cargo test --locked -p spektrafilm-model --features precision-f64 --lib preview_camera -- --nocapture
+      - if: always()
+        run: |
+          cd native
           cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- detail::format_matrix wide_preview mobile::refined::plan:: --nocapture
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_wide real_gpu_format --nocapture
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_wide real_gpu_original_large_camera_field_matches_whole_export_at_every_seam --nocapture
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -60,4 +66,4 @@ jobs:
                   (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
           PYEOF
           rm -f /tmp/ref-release.apk
-      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --max-workers=2 --no-daemon
+      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*PreviewFilmLogDiagnosticsTest*' --max-workers=2 --no-daemon

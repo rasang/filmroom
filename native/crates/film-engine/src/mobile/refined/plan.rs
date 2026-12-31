@@ -338,6 +338,140 @@ impl Stages {
 mod tests {
     use super::*;
     use crate::{gpu_export::tile_plan, mobile::MEMORY_FIXED_ESTIMATE_BYTES};
+    use crate::mobile::MobileParams;
+    use spektrafilm_core::pipeline::Pipeline;
+
+    fn zoom_fixture(stock:&str,mm:f64,edge:u32,spectral:bool)->(MobileParams,Pipeline) {
+        use spektrafilm_core::profile::load_profile_by_name;
+        let mut p=MobileParams::default();
+        p.film_stock=stock.into();
+        if stock=="kodak_trix" {
+            p.paper_stock="kodak_2302".into();
+            p.output_route="direct".into();
+        } else if stock=="cinestill_800t" {p.paper_stock="kodak_2383".into();}
+        p.film_format_mm=mm;
+        p.diffusion_filter="black_pro_mist".into();
+        p.zoom_refinement_edge=(edge>1536).then_some(edge);
+        p.memory_budget_mi_b=if edge==3072 {768}else{512};
+        p.zoom_staged_budget_abi=(edge==3072).then_some(1);
+        p.validate().unwrap();
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=load_profile_by_name(&data,stock).unwrap();
+        let paper=load_profile_by_name(&data,&p.paper_stock).unwrap();
+        let mut runtime=p.preview_runtime_for_film(&film);
+        runtime.camera.pixel_size_um_override=Some(mm as f32*1000./edge as f32);
+        let pipe=if spectral {Pipeline::new_with_spectral(film,paper,runtime,&data).unwrap()}
+            else {Pipeline::new(film,paper,runtime)};
+        (p,pipe)
+    }
+
+    #[test]
+    fn wide_zoom_replaces_overlapping_front_taps_and_charges_every_phase() {
+        const MIB:u64=1<<20;
+        for (stock,mm) in [("cinestill_800t",35.),("cinestill_800t",50.),("kodak_trix",8.)] {
+            for edge in [2048,3072] {
+                let (p,pipe)=zoom_fixture(stock,mm,edge,false);
+                let pitch=pipe.params.camera.pixel_size_um_override.unwrap();
+                let halo=pipe.gpu_preview_halo_pixels(pitch);
+                let (_,suffix)=pipe.gpu_preview_split_halos(pitch);
+                for (w,h) in [(edge*3/4,edge),(edge,edge*3/4)] {
+                    let full=u64::from(w)*u64::from(h);
+                    let st=Stages::new(&pipe,w,h,halo,&p,128*MIB,16*full).unwrap();
+                    assert!(st.pointwise && st.halo==suffix && st.halo<halo);
+                    assert_eq!(st.prepass.expanded_pixels,full);
+                    let base=MEMORY_FIXED_ESTIMATE_BYTES+52*full;
+                    assert_eq!(st.film_log_peak,Some(base+st.main_fields+224*MIB));
+                    let pixels=|g:Layout|u64::from(g.tile.expanded_width)*u64::from(g.tile.expanded_rows);
+                    assert!(pixels(st.prepass).max(pixels(st.main))<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
+                    assert_eq!(st.prepass.tile.estimated_bytes,base+st.prepass_fields+272*pixels(st.prepass));
+                    assert_eq!(st.main_base,base+12*full+st.main_fields+296*pixels(st.main));
+                    assert_eq!(st.finish_base,base+24*full);
+                    let peak=st.peak(&super::super::cache::Ticket::default());
+                    assert!(peak<=u64::from(p.memory_budget_mi_b)*MIB);
+                    assert!(st.original_negative.is_none());
+                    if edge==2048 && mm!=50. {
+                        let old=tile_plan(w,h,halo,512,128*MIB,76*full+st.main_fields).unwrap();
+                        let old=Layout::choose(old,w,h,halo,true);
+                        assert!(st.main.count<old.count && st.main.expanded_pixels<old.expanded_pixels);
+                    }
+                    eprintln!("wide {stock} {mm}mm {w}x{h} halo={halo}->{suffix} front={} suffix={} peak={peak}",
+                        st.prepass.count,st.main.count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_zoom_respects_front_binding_and_excludes_unrelated_routes() {
+        for (stock,mm,edge) in [("cinestill_800t",35.,1536),("kodak_portra_400",35.,2048),
+            ("kodak_portra_400",35.,3072),("kodak_portra_400",120.,2048),("kodak_portra_400",120.,3072)] {
+            let (p,pipe)=zoom_fixture(stock,mm,edge,false);
+            let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+            let (w,h)=(edge*3/4,edge);
+            let full=u64::from(w)*u64::from(h);
+            let st=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            assert!(st.film_log_peak.is_none());
+            assert_eq!(st.pointwise,mm==120.);
+            assert_eq!(st.halo,halo);
+            assert!(st.peak(&super::super::cache::Ticket::default())<=u64::from(p.memory_budget_mi_b)<<20);
+            if st.pointwise {
+                assert_eq!(st.prepass.expanded_pixels,full);
+                assert_eq!(st.prepass_frame_reserve_bytes,Some(full*36));
+                assert!(st.prepass_fields>=128<<20);
+            }
+        }
+        let (p,pipe)=zoom_fixture("cinestill_800t",35.,2048,false);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        assert!(Stages::new(&pipe,1536,2048,halo,&p,1024,16*1536*2048).is_err());
+        assert!(Stages::new(&pipe,1536,2048,halo,&p,128<<20,u64::MAX).is_err());
+    }
+
+    #[test]
+    #[ignore="requires serialized real Vulkan execution window"]
+    fn real_gpu_wide_zoom_prefix_and_suffix_match_unsplit_preview() {
+        use spektrafilm_gpu::{PreviewSource,wgpu_backend::WgpuBackend};
+        let gpu=WgpuBackend::new().expect("Vulkan required");
+        // A partial source box and an interior prefix seam at x=512.
+        let (w,h)=(553u32,139u32);
+        let input:Vec<f32>=(0..w*h*3).map(|i|
+            if i%337==0 {2.0} else {0.02+((i*13+i/(3*w)*7)%251) as f32/300.}
+        ).collect();
+        for (film,mm) in [("cinestill_800t",35.),("kodak_trix",8.)] {
+            let (_,pipe)=zoom_fixture(film,mm,3072,true);
+            let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded([w,h],[w,h],
+                u64::from(w)*u64::from(h),|x,y,tw,th|{
+                    let mut rect=Vec::new();
+                    for row in y..y+th {
+                        let off=((row*w+x)*3) as usize;
+                        rect.extend_from_slice(&input[off..off+tw as usize*3]);
+                    }
+                    Some(rect)
+                },||true,&gpu).unwrap();
+            let mut original=vec![0.;input.len()];
+            let source=PreviewSource::new(&input,w,h).unwrap();
+            let source=source.with_camera_field(&fields.camera.as_ref().unwrap().field).unwrap();
+            let entire=[0,0,w,h];
+            let mut tile=source.tile(entire,entire,&mut original).unwrap();
+            pipe.process_gpu_preview_into(&mut tile,&gpu,Some(&fields),||true).unwrap();
+            let log=crate::wide_preview::film_log(&pipe,&gpu,&fields,[w,h],&input,&mut ||true).unwrap();
+            let source=PreviewSource::new(&log,w,h).unwrap();
+            let mut staged=vec![0.;input.len()];
+            let scope=gpu.preview_tile_scope(2,0,None);
+            let halo=pipe.gpu_preview_split_halos(pipe.params.camera.pixel_size_um_override.unwrap()).1;
+            for core in [[0,0,277,h],[277,0,w-277,h]] {
+                let left=core[0].saturating_sub(halo);
+                let right=(core[0]+core[2]+halo).min(w);
+                let mut tile=source.tile([left,0,right-left,h],core,&mut staged).unwrap();
+                pipe.process_gpu_preview_from_log_into(&mut tile,&gpu,None,||true).unwrap();
+            }
+            assert!(scope.finish().is_none());
+            let peak=original.iter().zip(&staged).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+            let mean=original.iter().zip(&staged).map(|(a,b)|(a-b).abs() as f64).sum::<f64>()/input.len() as f64;
+            eprintln!("wide preview {film} {mm}mm max={peak} mean={mean}");
+            assert!(gpu.is_healthy() && mean<0.00002 && peak<0.002);
+        }
+    }
+
     fn dual_zoom() -> (crate::mobile::MobileParams, spektrafilm_core::pipeline::Pipeline) {
         use crate::mobile::{MobileParams, PreImaging};
         use spektrafilm_core::{pipeline::Pipeline, profile::load_profile_by_name};

@@ -857,6 +857,9 @@ impl GpuDetail {
     }
     pub(super) fn clear_cache(&self)->Result<(),DetailError> {
         let mut c=self.cache.lock().map_err(|_|DetailError::Processing("GPU cache lock".into()))?;
+        if let Some(state)=&self.split {
+            state.lock().map_err(|_|DetailError::Processing("FilmLog cache lock".into()))?.clear();
+        }
         c.tiles.clear();c.input=None;c.scratch=None;c.bytes=0;Ok(())
     }
     pub(super) fn cache_bytes(&self)->Result<usize,DetailError> {
@@ -939,6 +942,71 @@ mod tests {
         c
     }
 
+
+    #[test]
+    #[ignore="serialized Vulkan: real original source, proof, shifted ROI, export and cache eviction"]
+    fn real_gpu_wide_original_matches_export_and_keeps_global_phase() {
+        let token=CancellationToken::new();
+        for (stock,route,w,h,mm) in [
+            ("cinestill_800t","print",2053u32,83u32,8.),
+            ("kodak_trix","direct",8192,73,8.),
+            ("kodak_portra_400","direct",6147,87,9.),
+        ] {
+            let dir=root();
+            let (path,input)=source(&dir.0,w,h);
+            let mut c=original_config(w,h);
+            c.original_patch_only=true;
+            c.memory_budget_bytes=551*MIB;
+            c.params.film_stock=stock.into();
+            c.params.output_route=route.into();
+            c.params.film_format_mm=mm;
+            c.params.diffusion_strength=0.5;
+            c.params.paper_stock=if stock=="kodak_trix" {"kodak_2302"} else {"kodak_2383"}.into();
+            c.initial_region=Some(Rect{x:w as usize/2-47,y:1,w:128,h:h as usize-3});
+            let ctx=DetailContext::build(c.clone(),&data_dir(),&path,&dir.0,&token).unwrap();
+            let gpu=ctx.gpu.as_ref().unwrap();
+            assert!(gpu.split.is_some(),"{stock}");
+            let full=ctx.pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
+                TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,Some(&gpu.fields),||true).unwrap();
+            let mut max=0f32;
+            let mut sum=0f64;
+            let mut count=0;
+            let grid=ctx.original_grid().unwrap();
+            let proof=grid.proof_rect;
+            let submissions=gpu.backend.thread_submits();
+            let _=ctx.render_region(proof,&token).unwrap();
+            assert_eq!(submissions,gpu.backend.thread_submits());
+            for r in [proof,c.initial_region.unwrap(),Rect{x:496,y:0,w:89,h:h as usize},
+                      Rect{x:w as usize-83,y:3,w:83,h:h as usize-3}] {
+                let region=ctx.render_region(r,&token).unwrap();
+                let a=region.sample_rect;
+                for y in 0..a.h {
+                    for x in 0..a.w {
+                        let i=((a.y+y)*w as usize+a.x+x)*3;
+                        let v=&full.data[i..i+3];
+                        let rgb=spektrafilm_core::output_color::to_linear_srgb(
+                            [v[0] as f64,v[1] as f64,v[2] as f64],&ctx.pipe.params.io.output_color_space);
+                        for channel in 0..3 {
+                            let reference=(rgb[channel]*2f64.powf(c.params.brightness_ev)) as f32;
+                            let err=(reference-region.rgb[(y*a.w+x)*3+channel]).abs();
+                            max=max.max(err);
+                            sum+=err as f64;
+                            count+=1;
+                        }
+                    }
+                }
+            }
+            let mean=sum/count as f64;
+            eprintln!("WIDE_ORIGINAL {stock} samples={count} peak={max} mean={mean}");
+            assert!(max<0.002 && mean<0.00002);
+            ctx.clear_cache().unwrap();
+            let cut=CancellationToken::new();
+            cut.cancel_after_checks(18);
+            assert!(matches!(ctx.render_region(proof,&cut),Err(DetailError::Cancelled)));
+            assert_eq!(ctx.cache_bytes().unwrap(),0);
+            assert!(ctx.render_region(proof,&token).is_ok());
+        }
+    }
 
     #[cfg(unix)]
     #[test]
