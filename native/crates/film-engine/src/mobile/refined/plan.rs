@@ -177,12 +177,11 @@ impl Stages {
         // Legacy callers only deducted scanner planes for dual diffusion.
         let full=u64::from(width)*u64::from(height);
         let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
-        // Only consider a full FilmLog split on the settled 1536 route
-        // when the optical footprint is exceptionally wide. Never move
-        // narrow previews, QUICK or dual diffusion onto the extra pass.
-        let heavy_refined=crate::preview_experiment::hd() && params.zoom_refinement_edge.is_none()
-            && width.max(height)==super::MAX_EDGE && halo>=300 && params.memory_budget_mi_b<=512;
-        let can_split = heavy_refined || params.zoom_refinement_edge==Some(2048)
+        // Limit the extra transfer to opt-in zoom frames with genuinely
+        // wide optics. PrintLinear still needs the complete upstream halo.
+        // QUICK, ordinary 1536, narrow zoom and dual-filter routes retain
+        // their existing tile and cache contracts.
+        let can_split = params.zoom_refinement_edge==Some(2048)
             || (hd && params.zoom_staged_budget_abi==Some(1));
         if can_split && full>crate::gpu_export::ZOOM_DISPATCH_PIXELS && enlarger.is_none()
             && !pipe.params.gpu_render_mode.is_reference() {
@@ -221,7 +220,7 @@ impl Stages {
             }
             // A large field and a full-frame log may not coexist. Keep
             // every optical tap in the main pass when only Front can split.
-            if !heavy_refined && (large_front || fragmented) && let Some(front)=pointwise(halo,false) {return Ok(front);}
+            if (large_front || fragmented) && let Some(front)=pointwise(halo,false) {return Ok(front);}
         }
         let dual=camera.is_some() && enlarger.is_some();
         let scanner_free=dual || (hd && params.zoom_staged_budget_abi==Some(1));

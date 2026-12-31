@@ -318,9 +318,6 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             .and_then(|(old,key)| old.reuse(key)) {
             mode="optics";
             reused
-        } else if crate::preview_experiment::fields() && stages.pointwise {
-            pipe.diffusion_scattered_fields_gpu_preview_bounded_optimized([width,height],[prepass.width,prepass.rows],limit,
-                read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(interrupted)?
         } else {
             pipe.diffusion_scattered_fields_gpu_preview_bounded([width,height],[prepass.width,prepass.rows],limit,
                 read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(interrupted)?
@@ -815,64 +812,6 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         }
         drop(lock);
         destroy(id);
-    }
-    #[cfg(feature="adreno-gpu")]
-    #[test]
-    #[ignore="explicit full-size A/B, requires a serialized Vulkan queue"]
-    fn real_gpu_wide_hd_legacy_and_candidate_agree_on_every_pixel() {
-        let gpu=full_chain_gpu().filter(|g|g.is_healthy()).expect("Vulkan required");
-        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let srgb=|v:f32|{
-            let x=f64::from(v.clamp(0.,1.));
-            ((if x<=0.0031308{x*12.92}else{1.055*x.powf(1./2.4)-0.055})*255.+0.5) as u8
-        };
-        for (w,h,mm,mist) in [(1152u32,1536u32,18.08,true),(1536,1153,18.64,false),
-                (1536,2048,35.,true),(2304,3072,35.,true)] {
-            let full=u64::from(w)*u64::from(h);
-            let input:Vec<f32>=(0..w*h*3).map(|i| {
-                let x=i/3%w;
-                if x%512==0 && i%5==0 {2.7}
-                else if i%89==0 {0.} else {0.005+((i*13+i/(w*3)*7)%251) as f32/300.}
-            }).collect();
-            let mut p=MobileParams::default();
-            if h>1536 { p.zoom_refinement_edge=Some(h); }
-            p.zoom_staged_budget_abi=(h==3072).then_some(1);
-            p.memory_budget_mi_b=if h==3072 {768}else{512};
-            p.film_stock="cinestill_800t".into();
-            p.paper_stock="kodak_2383".into();
-            p.film_format_mm=mm;
-            p.diffusion_filter=if mist {"black_pro_mist"} else {"off"}.into();
-            p.diffusion_strength=0.5;
-            let run=|mask|crate::preview_experiment::with_mask(mask,|| {
-                let id=create(path.to_str().unwrap()).unwrap();
-                let engine=get(id).unwrap();
-                let lock=engine.render_lock.lock().unwrap();
-                let generation=engine.cancel_generation.load(Ordering::Acquire);
-                let mut image=Vec::new();
-                let before=gpu.thread_submits();
-                let frame=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,16*full,
-                    |rgb|{image.extend_from_slice(rgb);Ok(())}).unwrap();
-                let plan=frame.refined_plan.unwrap();
-                assert!(frame.gpu.active && frame.gpu.cpu_fallbacks==0 && gpu.is_healthy());
-                assert!(plan.estimated_peak_bytes<=u64::from(p.memory_budget_mi_b)<<20);
-                if w.max(h)==1536 {assert_eq!(plan.abi,if mask==0{3}else{5});}
-                assert_eq!(image.len(),input.len());
-                drop(lock);destroy(id);
-                (image,gpu.thread_submits()-before)
-            });
-            let (old,a)=run(0);
-            let (new,b)=run(31);
-            let (mut max,mut total,mut levels)=(0f32,0f64,0u8);
-            for (&x,&y) in old.iter().zip(&new) {
-                assert!(x.is_finite() && y.is_finite());
-                let d=(x-y).abs();
-                max=max.max(d);total+=f64::from(d);
-                levels=levels.max(srgb(x).abs_diff(srgb(y)));
-            }
-            let mean=total/old.len() as f64;
-            eprintln!("A/B HD {w}x{h} {mm} mist={mist} submits={a}->{b} max={max} mean={mean} srgb={levels}");
-            assert!(max<0.002 && mean<0.00002 && levels<=1);
-        }
     }
     #[cfg(feature="adreno-gpu")]
     #[test] #[ignore="Explicit 1536 GPU execution, run alone after bounded unit/oracle tests"]

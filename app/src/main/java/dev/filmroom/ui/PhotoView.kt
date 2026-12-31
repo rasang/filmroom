@@ -692,7 +692,9 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         if(!zoom.isFinite() || zoom<1.0-1e-9 || zoom>16.0+1e-9)return
         editComposition(CropSettings.fromRect(CompositionTransform.Rect(l,top,rw,rh),canonicalWidth,canonicalHeight,straightenDegrees=composition.straightenDegrees).transform)
     }
+    private var gestureSequence=0L
     private fun beginViewportGesture() {
+        gestureSequence++
         clearGestureTime()
         gestureRevision=gestureSource()?.previewSourceRevision()
         warmFocus=null
@@ -732,16 +734,17 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         if(!acceptsTestGesture(zoom,focusX,focusY) || zoom<ORIGINAL_MIN_ZOOM || viewport.zoom!=1.0)return false
         val source=detailSource
         beginViewportGesture()
+        val sequence=gestureSequence
         var completed=false
         try {
             pinch(2.6,focusX*width,focusY*height)
             kotlinx.coroutines.delay(holdMillis)
-            if(!PreviewExperiment.running || source!==gestureSource() || gestureRevision==null || !moving)return false
+            if(!PreviewExperiment.running || sequence!=gestureSequence || source!==gestureSource() || gestureRevision==null || !moving)return false
             pinch(zoom/viewport.zoom,focusX*width,focusY*height)
             completed=true
             return true
         } finally {
-            if(moving)endViewportGesture(completed)
+            if(moving && sequence==gestureSequence)endViewportGesture(completed)
         }
     }
     internal fun forEachTestTile(visit:(TileResult)->Unit) {

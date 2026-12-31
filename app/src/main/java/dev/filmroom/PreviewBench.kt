@@ -44,6 +44,7 @@ internal class PreviewBench(
     private var drawListener:((String,EditorState?,Long)->Unit)?=null
     private val results=linkedMapOf<String,MutableList<TrialSample>>()
     private var pending=StringBuilder()
+    private val evidence=TrialEvidence()
     private var failures=0
     private val active get()=task?.isCompleted==false
     init {
@@ -87,6 +88,7 @@ internal class PreviewBench(
             Toast.makeText(activity,"请先导入长边超过 3072 的原图，退出引导并等待预览完成",Toast.LENGTH_LONG).show()
             return
         }
+        val viewer=photo.viewerState()
         task=activity.lifecycleScope.launch {
             var restore:(()->Unit)?=null
             var outcome="已完成"
@@ -123,7 +125,11 @@ internal class PreviewBench(
                             .onFailure {line("drain=${it.javaClass.simpleName}");failures++}
                     }
                     if(PreviewExperiment.running)runCatching{PreviewExperiment.end()}
-                    runCatching { restore?.invoke() }.onFailure {line("restore=${it.javaClass.simpleName}");failures++}
+                    runCatching {
+                        restore?.invoke()
+                        if(!activity.isDestroyed && !activity.isFinishing && model.state.value.photo===source)
+                            photo.restoreViewerState(viewer)
+                    }.onFailure {line("restore=${it.javaClass.simpleName}");failures++}
                     if(saved) {
                         line("SUMMARY $outcome issues=$failures")
                         results.forEach{(k,v)->line("$k ${TrialStats.summary(v)}")}
@@ -157,8 +163,8 @@ internal class PreviewBench(
         pending.clear()
     }
     private suspend fun drain(coldSource:Boolean=false) {
-        photo.resetTestViewport(zoom,coldSource)
-        model.drainPreviewTrial()
+        evidence.clear()
+        try {photo.resetTestViewport(zoom,coldSource)} finally {model.drainPreviewTrial()}
     }
     private suspend fun select(arm:TrialArm,coldSource:Boolean=false) {
         drain(coldSource)
@@ -223,12 +229,18 @@ internal class PreviewBench(
                     received.add(event)
                     if(event.kind.name=="VIEWPORT" && event.terminal.name=="DRAW_CALLBACK") {
                         val f=event.fields()
-                        entry=f["detailEntry"]?.toString()?:"no-UP"
-                        val fallback=received.any{it.cpuFallback==true || it.backend?.name=="CPU" ||
-                            it.quality?.name=="APPROXIMATE_SAME_WORKING_GRID"}
+                        val same=received.filter{it.context==event.context}
+                        val sourceHit=same.firstNotNullOfOrNull{it.sourceCacheHit}
+                        val opticsHit=same.any{e->e.nativeMetrics.any{(m,v)->
+                            m.name in setOf("MAXIMUM_HITS","CAMERA_FRONT_HITS","CAMERA_FIELD_HITS") && v>0}}
+                        val route=f["detailEntry"]?.toString() ?: if(f["detailPan"]==true)"PAN" else "unknown"
+                        entry="$route srcHit=$sourceHit opticsHit=$opticsHit"
+                        val cold=action=="cold" || action=="cold-source"
+                        val checked=evidence.accepts(received,source.originalWidth,source.originalHeight) &&
+                            (!cold || (route=="DIRECT" && !opticsHit)) && (action!="cold-source" || sourceHit!=true)
                         val basis=if(action=="switch")"detailRequest" else "detailUp"
                         sample=TrialSample((f[basis+"ToCenterMs"] as? Number)?.toLong(),
-                            (f[basis+"ToCompleteMs"] as? Number)?.toLong(),!fallback && dropped.get()==0)
+                            (f[basis+"ToCompleteMs"] as? Number)?.toLong(),checked && dropped.get()==0)
                         if(capture)pixels=runCatching{PreviewPixels.capture(photo,source)}.getOrNull()
                         break
                     }
@@ -317,9 +329,9 @@ internal class PreviewBench(
         }
         // Pressure testing uses the same retirement entry points as onTrimMemory,
         // without posting a fake system notification to the process.
-        check(photo.testViewport(1.0))
         zoom?.releaseForPressure()
         photo.releaseDetail()
+        photo.resetZoom()
         model.trimRefinedCache()
         delay(250)
         line("pressure handoff requested")
@@ -330,7 +342,13 @@ internal class PreviewBench(
         settle(p)
         val hd=axis=="brightness"
         check(photo.testViewport(if(hd)2.0 else 6.0))
-        delay(if(hd)210 else 175)
+        val underway=withTimeoutOrNull(3500) {
+            while(if(hd)zoom?.testRendering!=true else
+                photo.detailStatus.phase.name !in setOf("Preparing","Refining"))delay(8)
+            true
+        }==true
+        if(!underway)failures++
+        line("preemptionWindow=$underway")
         val draw=mutableListOf<Long>()
         val frames=mutableListOf<Long>()
         var watching=true
@@ -339,11 +357,15 @@ internal class PreviewBench(
         }
         val down=elapsedRealtime()
         var up=0L
-        var final=0L
+        var final:Long?=null
+        var quick:Long?=null
         var target=p
-        drawListener={_,s,time->
+        drawListener={kind,s,time->
             if(up==0L)draw.add(time-down)
-            else if(s==target)final=time-up
+            else if(s==target)when(kind) {
+                "QUICK" -> if(quick==null)quick=time-up
+                "REFINED" -> if(final==null)final=time-up
+            }
         }
         var late=0
         val canceled=Channel<DetailTimingSnapshot>(64)
@@ -371,8 +393,8 @@ internal class PreviewBench(
                 zoom?.setParameterEditing(false)
             }
             settle(target,false)
-            if(final==0L)withTimeoutOrNull(1500){while(final==0L)delay(16)}
-            if(draw.isEmpty() || final==0L)failures++
+            if(final==null)withTimeoutOrNull(1500){while(final==null)delay(16)}
+            if(draw.isEmpty() || final==null)failures++
             val intervals=draw.zipWithNext{a,b->b-a}
             val gaps=(listOf(0L)+draw+(up-down)).zipWithNext{a,b->b-a}
             val frameTimes=frames.zipWithNext{a,b->b-a}
@@ -383,7 +405,7 @@ internal class PreviewBench(
             }
             line("drag=$axis from=${if(hd)"HD" else "original"} feedback=${draw.firstOrNull()} frames=${draw.size} "+
                 "p50=${TrialStats.percentile(intervals,50)} p95=${TrialStats.percentile(intervals,95)} longestGap=${gaps.maxOrNull()} "+
-                "upFinal=$final UIover32=${frameTimes.count{it>32}} maxUI=${frameTimes.maxOrNull()} viewportDraws=$late grid=${source.originalWidth}")
+                "upQuick=$quick upRefined=$final UIover32=${frameTimes.count{it>32}} maxUI=${frameTimes.maxOrNull()} viewportDraws=$late grid=${source.originalWidth}")
         } finally {
             drawListener=null
             PreviewViewportEvents.listener=null
@@ -413,7 +435,15 @@ internal class PreviewBench(
     private suspend fun execute(source:PhotoSource,corrections:Boolean,longRun:Boolean) {
         val heavy=PreviewTrial.heavy
         val p=heavy.parameters(corrections)
-        compare(source,heavy,corrections,0,coldSource=true,diagnose=false)
+        if(source.linearFile==null)compare(source,heavy,corrections,0,coldSource=true,diagnose=false)
+        else line("cold-source not applicable: existing full linear input")
+        repeat(2) { index->
+            attempt("A/A 计时波动 ${index+1}/2") {
+                select(TrialArm.A)
+                settle(p)
+                viewport(TrialArm.A,heavy,"repeat-baseline",source){photo.testViewport(6.0)}
+            }
+        }
         for((i,c) in PreviewTrial.common.withIndex()) {
             compare(source,c,corrections,i,diagnose=i<4)
         }

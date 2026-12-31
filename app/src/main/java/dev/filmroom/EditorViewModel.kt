@@ -575,9 +575,18 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     internal suspend fun drainPreviewTrial() {
         check(trialActive)
-        renderJob?.join()
-        engine.retireRefinedCaches()
-        clearProcessedCache()
+        // Completion may install another request from the single-slot mailbox.
+        // Wait past main-thread handoff as well as native cache retirement.
+        while(!previewSchedulerClosed) {
+            val rendering=renderJob
+            rendering?.join()
+            yield()
+            if(renderJob!=null || pendingScientificRender!=null)continue
+            engine.retireRefinedCaches()
+            if(renderJob!=null || pendingScientificRender!=null)continue
+            clearProcessedCache()
+            break
+        }
     }
     private fun saveSession() {
         if(trialActive)return

@@ -7,6 +7,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
 import android.view.MotionEvent
+import dev.filmroom.PreviewExperiment
+import dev.filmroom.diagnostics.DetailTiming
+import dev.filmroom.diagnostics.DetailAttemptKind
+import dev.filmroom.diagnostics.DetailTimingSnapshot
+import dev.filmroom.diagnostics.DetailTimingTerminal
 import dev.filmroom.crop.CropSnapshot
 import dev.filmroom.engine.DetailUnavailable
 import dev.filmroom.engine.NativeWorkUnavailable
@@ -806,5 +811,80 @@ class DirectOriginalHostTest {
             cache.evictOriginal()
             assertEquals(2,releases)
         } finally {cache.close()}
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun benchGestureDrainsAndReopensWithRealCanvasAndNoJni() {
+        // Only the product app-ID and native arm switch are bypassed. Keep the
+        // production Main-thread, eligibility, worker, draw and observer paths.
+        val flag=PreviewExperiment::class.java.getDeclaredField("running").apply{isAccessible=true}
+        val output=Bitmap.createBitmap(225,300,Bitmap.Config.ARGB_8888)
+        val canvas=Canvas(output)
+        flag.setBoolean(null,true)
+        try {
+            Fixture().use { f->
+                f.view.configureDetail(object:EditorDetailProvider by f.fake {
+                    override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession {
+                        val token=checkNotNull(currentCoroutineContext()[DetailTiming]).context
+                        val delegate=f.fake.openOriginal(source,parameters,initialRegion)
+                        return object:EditorDetailSession by delegate { override val diagnosticContext=token }
+                    }
+                })
+                fun runOnMain(block:suspend ()->Unit) {
+                    var failure:Throwable?=null
+                    val task=f.scope.launch{try{block()}catch(t:Throwable){failure=t}}
+                    await{task.isCompleted}
+                    failure?.let{throw it}
+                }
+                val draws=mutableListOf<DetailTimingSnapshot>()
+                var panAccepted=false
+                PreviewViewportEvents.listener={event->
+                    if(event.kind==DetailAttemptKind.VIEWPORT && event.terminal==DetailTimingTerminal.DRAW_CALLBACK) {
+                        draws.add(event)
+                        if(draws.size==1)panAccepted=f.view.testViewport(6.0,panX=.14)
+                    }
+                }
+                f.bind()
+                runOnMain{f.view.resetTestViewport(f.zoom,coldSource=true)}
+                assertTrue(f.view.testViewport(6.0))
+                await{f.view.draw(canvas);draws.size>=2}
+                assertTrue(panAccepted)
+                assertEquals(draws.first().context,draws.last().context)
+                assertNotEquals(draws.first().viewportRevision,draws.last().viewportRevision)
+                assertTrue(draws.all{"detailUpToCompleteMs" in it.fields()})
+                assertNull(draws.last().visibleRequest)
+                assertEquals(true,draws.last().fields()["detailPan"])
+                var tiles=0
+                f.view.forEachTestTile{tiles++}
+                assertTrue(tiles>0)
+                assertTrue(f.view.testViewport(1.0))
+                f.zoom.releaseForPressure()
+                f.view.releaseDetail()
+                runOnMain{f.view.resetTestViewport(f.zoom)}
+                assertEquals(0L,f.view.detailCacheBytes)
+                assertTrue(f.fake.sessions.all{it.closed})
+                f.firstGate=CompletableDeferred()
+                assertTrue(f.view.testViewport(2.0))
+                assertFalse(f.zoom.testRendering)
+                advance(280)
+                assertTrue(f.zoom.testRendering)
+                assertNull(f.zoom.testSettledEdge)
+                f.firstGate!!.complete(Unit)
+                await{f.zoom.testSettledEdge==3072}
+                var drawn=0
+                f.view.onTestHdDraw={edge,_->drawn=edge}
+                f.view.draw(canvas)
+                assertEquals(3072,drawn)
+                runOnMain{f.view.resetTestViewport(f.zoom)}
+                runOnMain{check(f.view.testWarmViewport(6.0,.41,.55))}
+                await{f.view.draw(canvas);draws.size>=3}
+                assertNotEquals(draws.first().context,draws.last().context)
+                assertTrue("detailUpToCompleteMs" in draws.last().fields())
+            }
+        } finally {
+            PreviewViewportEvents.listener=null
+            flag.setBoolean(null,false)
+            output.recycle()
+        }
     }
 }

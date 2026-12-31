@@ -293,6 +293,8 @@ class ZoomFrameController(
         invalidate(clear=true)
         trimCaches()
     }
+    internal val testRendering:Boolean get()=dev.filmroom.PreviewExperiment.running && started &&
+        inFlight>0 && attemptEdge!=null && !handingOff && !closed && !resettingTestSession
     internal val testSettledEdge:Int? get() {
         val target=desired ?: return null
         if(!dev.filmroom.PreviewExperiment.running || moving || direct || interactionPaused || gpuUncertain ||
@@ -311,12 +313,18 @@ class ZoomFrameController(
             preparation?.cancelAndJoin()
             check(!closed && !zoomed && inFlight==0 && !handingOff && !gpuUncertain)
             provider.retireForOriginalDetail()
+            currentCoroutineContext().ensureActive()
+            check(!closed && !zoomed && inFlight==0 && !handingOff && !gpuUncertain)
             cachesInUse=false
             sourceAttempts=0
             firstFallbackAvailable=false
             fallbackGeneration=null
             warmWindowSpent=false
             declined=false
+            // A deliberate pressure trial can leave ownsDetail false at fit.
+            // Lift only that latch, after the old native jobs have drained.
+            pressureBlocked=false
+            changed()
         } finally {
             resettingTestSession=false
         }

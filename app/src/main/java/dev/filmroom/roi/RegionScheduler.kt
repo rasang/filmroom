@@ -287,16 +287,21 @@ class RegionScheduler(
         val count=drawnCells
         drawnCells=0
         if(paused || closed || !ready || count==0 || count!=pinned.size)return
-        viewportTiming?.drawn()
+        val completed=viewportTiming
         viewportTiming=null
-        if(plan==null || drawnRevision==viewportRevision)return
-        drawnRevision=viewportRevision
-        val view=checkNotNull(demand)
-        val previous=lastDrawn
-        lastDrawn=view
-        val adaptive=grid?.patchOnly==true && PreviewExperiment.scheduling()
-        if(adaptive && previous==null && predictionLimit(1,costMs,0L,false,false)==0)return
-        prefetch=Prefetch(checkNotNull(key),view,previous,adaptive).also{main.postDelayed(it,PREFETCH_IDLE_MS)}
+        if(plan!=null && drawnRevision!=viewportRevision) {
+            drawnRevision=viewportRevision
+            val view=checkNotNull(demand)
+            val previous=lastDrawn
+            lastDrawn=view
+            val adaptive=grid?.patchOnly==true && PreviewExperiment.scheduling()
+            if(!adaptive || previous!=null || predictionLimit(1,costMs,0L,false,false)>0) {
+                prefetch=Prefetch(checkNotNull(key),view,previous,adaptive).also{main.postDelayed(it,PREFETCH_IDLE_MS)}
+            }
+        }
+        // A listener on Main.immediate can synchronously start the next gesture.
+        // Finish all state transitions above before notifying it.
+        completed?.drawn()
     }
 
     /** A single speculative batch after a complete Canvas draw. Each cell borrows

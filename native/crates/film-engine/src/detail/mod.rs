@@ -56,43 +56,27 @@ impl From<std::io::Error> for DetailError {
         }
     }
 }
-#[derive(Default)]
-struct OperationSignals {
-    cancelled: AtomicBool,
-    // A new build can consume a late original-grid center before issuing its proof.
-    // Store both coordinates atomically. A zero word retracts the optional hint.
-    proof_center: AtomicU64,
-    #[cfg(test)]
-    checks: std::sync::atomic::AtomicUsize,
-}
 #[derive(Clone, Default)]
-pub struct CancellationToken(Arc<OperationSignals>);
+pub struct CancellationToken(
+    Arc<AtomicBool>,
+    // Deterministic unit-test cancellation injection; absent from production/JNI builds.
+    #[cfg(test)] Arc<std::sync::atomic::AtomicUsize>,
+);
 impl CancellationToken {
-    fn update_proof_center(&self, center: Option<(u32, u32)>) {
-        let value = center.map_or(0, |(x, y)| ((x as u64 + 1) << 32) | y as u64);
-        self.0.proof_center.store(value, Ordering::Release);
-    }
-    #[cfg(any(feature = "adreno-gpu", test))]
-    fn latest_proof_region(&self, width: usize, height: usize) -> Option<Rect> {
-        let value = self.0.proof_center.load(Ordering::Acquire);
-        let x = ((value >> 32) as usize).checked_sub(1)?;
-        let y = value as u32 as usize;
-        (x < width && y < height && !self.cancelled()).then_some(Rect { x, y, w: 1, h: 1 })
-    }
     pub fn new() -> Self {
         Self::default()
     }
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release)
+        self.0.store(true, Ordering::Release)
     }
     pub fn cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire)
     }
     #[cfg(test)]
-    fn cancel_after_checks(&self, count: usize) { self.0.checks.store(count, Ordering::Release); }
+    fn cancel_after_checks(&self, count: usize) { self.1.store(count, Ordering::Release); }
     pub fn check(&self) -> Result<(), DetailError> {
         #[cfg(test)]
-        if self.0.checks.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).ok() == Some(1) { self.cancel(); }
+        if self.1.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).ok() == Some(1) { self.cancel(); }
         if self.cancelled() {
             Err(DetailError::Cancelled)
         } else {
@@ -255,20 +239,6 @@ pub struct DetailPerformance {
     pub camera_field_hits: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_front_hits: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub maximum_hits: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub film_log_blocks: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub film_log_pixels: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub film_log_hit_pixels: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scatter_pixels: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub box_pixels: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reused_rows: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linear_tiles_restored: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

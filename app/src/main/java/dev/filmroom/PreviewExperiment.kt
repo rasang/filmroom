@@ -80,3 +80,22 @@ internal object TrialStats {
     fun delta(a:Int,b:Int)=maxOf(abs((a shr 16 and 255)-(b shr 16 and 255)),
         abs((a shr 8 and 255)-(b shr 8 and 255)),abs((a and 255)-(b and 255)))
 }
+
+/** The backend contract calls the f32 GPU route approximate on the same
+ * working grid. Exact TileQuality separately guarantees complete coverage. */
+internal class TrialEvidence {
+    private var contextId:Long?=null
+    fun clear(){contextId=null}
+    fun accepts(records:List<dev.filmroom.diagnostics.DetailTimingSnapshot>,width:Int,height:Int):Boolean {
+        val end=records.lastOrNull() ?: return false
+        if(end.context<=0 || end.kind.name!="VIEWPORT" || end.terminal.name!="DRAW_CALLBACK")return false
+        val same=records.filter{it.context==end.context}
+        val evidence=same.filter{it.backend!=null}
+        if(evidence.any{it.backend?.name!="WGPU" || it.quality?.name!="APPROXIMATE_SAME_WORKING_GRID" ||
+                it.requestedGpu!=true || it.cpuFallback!=false || (it.confirmedSubmits ?: 0L)<=0L ||
+                it.width!=width || it.height!=height})return false
+        if(evidence.isNotEmpty())contextId=end.context
+        return contextId==end.context && (evidence.isNotEmpty() ||
+            (end.viewportCells!=null && end.viewportCells>0 && end.reusedCells==end.viewportCells))
+    }
+}

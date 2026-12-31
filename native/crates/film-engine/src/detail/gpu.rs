@@ -257,17 +257,6 @@ fn initial_cell(region:Option<Rect>,width:usize,height:usize,core_width:usize,co
     }
 }
 
-/// The final focus can change only the selected canonical cell. Preflight,
-/// optical parameters, cell shape and all cache identities remain unchanged.
-fn late_proof_cell(predicted:(usize,usize),full:[usize;2],core:[usize;2],
-                   cancel:&CancellationToken,enabled:bool)->Result<(usize,usize),DetailError> {
-    if enabled && let Some(point)=cancel.latest_proof_region(full[0],full[1]) {
-        initial_cell(Some(point),full[0],full[1],core[0],core[1])
-    } else {
-        Ok(predicted)
-    }
-}
-
 const MAX_ORIGINAL_CELLS:usize=128;
 const MAX_CACHE_ENTRIES:usize=256;
 
@@ -490,7 +479,7 @@ impl GpuDetail {
                         config.width.max(config.height),backend,&small,&plan,||check_completion(cancel).is_ok(),||{})?;
                     Some(DiffusionScatteredFields{camera:Some(spektrafilm_core::pipeline::DiffusionScattered{
                         disk:None,field,small_w:plan.small_w,small_h:plan.small_h,d:plan.d,p_s:plan.p_s,crop:None,
-                    }),highlight_max_raw:incoming.maximum,..Default::default()})
+                    }),..Default::default()})
                 });
             if let Some(owner)=&lease {owner.capture_front(small);}
             result
@@ -498,27 +487,16 @@ impl GpuDetail {
             let size=[config.width,config.height];
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
             let h=&pipe.params.film_render.halation;
-            let highlight=h.boost_ev!=0. || h.headroom_active();
-            let optimized=crate::preview_experiment::fields() && highlight && print.is_none();
             let stream=config.original_patch_only && prepass.width==config.width && prepass.rows<config.height
-                && (!highlight || optimized) && print.is_none()
+                && h.boost_ev==0. && !h.headroom_active() && print.is_none()
                 && camera.is_some_and(|p|(2..=32).contains(&p.d))
                 && strips::admitted(plan.stage_cache_bytes,incoming.tiles.is_empty(),limit)
                 && std::thread::available_parallelism().is_ok_and(|n|n.get()>=4);
             let (result,bytes)=strips::with_reader(stream,&source,size,limit,cancel,
                 |v|backend.preupload_export(v),
-                |provider|{
-                    let capture=|small|if let Some(owner)=&lease {owner.capture_front(small);};
-                    let check=||check_completion(cancel).is_ok();
-                    let grid=[prepass.width,prepass.rows];
-                    if optimized {
-                        pipe.diffusion_scattered_fields_gpu_preview_streamed_optimized(size,grid,limit,read,
-                            check,backend,capture,provider,incoming.maximum)
-                    } else {
-                        pipe.diffusion_scattered_fields_gpu_preview_streamed(size,grid,limit,read,
-                            check,backend,capture,provider)
-                    }
-                })?;
+                |provider|pipe.diffusion_scattered_fields_gpu_preview_streamed(size,
+                    [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend,
+                    |small|if let Some(owner)=&lease {owner.capture_front(small);},provider))?;
             streamed_bytes=bytes;
             result
         } else {
@@ -555,7 +533,6 @@ impl GpuDetail {
             performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),
                 camera_field_hits:lease.as_ref().map(|_|u64::from(field_hit)),
                 camera_front_hits:lease.as_ref().map(|_|u64::from(front_hit)),
-                maximum_hits:lease.as_ref().map(|_|u64::from(incoming.maximum.is_some() && !field_hit)),
                 ..Default::default()},
             failed:AtomicBool::new(false),completed_submits:AtomicU64::new(backend.thread_submits().saturating_sub(before)),
             brightness:2f64.powf(config.params.brightness_ev),pitch,
@@ -565,29 +542,13 @@ impl GpuDetail {
         };
         // Confirm a complete real scientific chain before publishing this
         // backend/algorithm identity. Availability or a prepass submit is not proof.
-        let key=late_proof_cell(key,full,[ctx.core_width,ctx.core_height],cancel,
-            config.original_grid && crate::preview_experiment::scheduling())?;
-        ctx.proof_key=key;
-        if let Some(split)=&mut ctx.split && let Some(view)=config.initial_region {
-            // Estimate only the work of actual display cells, including
-            // their gutters and suffix support. A later pan does not change
-            // the chosen lattice or invalidate any cached rectangle.
-            let x=view.x/ctx.core_width*ctx.core_width;
-            let y=view.y/ctx.core_height*ctx.core_height;
-            let w=((view.x+view.w).div_ceil(ctx.core_width)*ctx.core_width).min(ctx.width)-x;
-            let h=((view.y+view.h).div_ceil(ctx.core_height)*ctx.core_height).min(ctx.height)-y;
-            let r=Rect{x,y,w,h}.expand(ctx.halo+1,ctx.width,ctx.height);
-            split.get_mut().map_err(|_|DetailError::GpuExecutionFailed)?
-                .set_visible([r.x as u32,r.y as u32,r.w as u32,r.h as u32]);
-        }
         let proof=ctx.core(key.0,key.1);
         let core=ctx.payload(proof);
         let proof_started=Instant::now();
         let pixels=expanded_width*expanded_height;
         let scope=(config.original_grid && ctx.split.is_none()).then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
-        let mut proof_work=DetailPerformance::default();
-        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window) {
+        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut DetailPerformance::default(),&mut window) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -617,12 +578,6 @@ impl GpuDetail {
          cache.input=window;
          cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
          ctx.insert(&mut cache,proof,values);}
-        ctx.performance.film_log_blocks=proof_work.film_log_blocks;
-        ctx.performance.film_log_pixels=proof_work.film_log_pixels;
-        ctx.performance.film_log_hit_pixels=proof_work.film_log_hit_pixels;
-        ctx.performance.scatter_pixels=proof_work.scatter_pixels;
-        ctx.performance.box_pixels=proof_work.box_pixels;
-        ctx.performance.reused_rows=proof_work.reused_rows;
         ctx.performance.proof_tile_ms=Some(proof_started.elapsed().as_secs_f64()*1000.);
         ctx.performance.gpu_submit_delta=Some(backend.thread_submits().saturating_sub(before));
         if config.original_grid {ctx.performance.batches=Some(build_batches.finish(backend));}
@@ -692,15 +647,7 @@ impl GpuDetail {
             check_completion(cancel)?;
             if let Some(e)=error {return Err(e);}
             match input {
-                Ok(Some(v))=>{
-                    *performance.film_log_blocks.get_or_insert(0)+=log.work.film_log_blocks;
-                    *performance.film_log_pixels.get_or_insert(0)+=log.work.film_log_pixels;
-                    *performance.film_log_hit_pixels.get_or_insert(0)+=log.work.film_log_hit_pixels;
-                    *performance.scatter_pixels.get_or_insert(0)+=log.work.scatter_pixels;
-                    *performance.box_pixels.get_or_insert(0)+=log.work.box_pixels;
-                    *performance.reused_rows.get_or_insert(0)+=log.work.reused_rows;
-                    v
-                },
+                Ok(Some(v))=>v,
                 _=>{ self.failed.store(true,Ordering::Release); return Err(DetailError::GpuExecutionFailed); }
             }
         } else {
@@ -1029,17 +976,12 @@ mod tests {
         }
         drop(file);
         let view=Rect{x:2372,y:3196,w:1400,h:1800};
-        let mut reference=BTreeMap::new();
-        let mut prior_proof=None;
-        for (stock,route,mm,mask) in [
-            ("kodak_portra_400","print",35.,31),
-            ("cinestill_800t","print",35.,31),
-            ("cinestill_800t","print",18.08,0),
-            ("cinestill_800t","print",18.08,31),
-            ("kodak_trix","direct",8.,31),
-            ("kodak_portra_400","direct",120.,31),
+        for (stock,route,mm) in [
+            ("kodak_portra_400","print",35.),
+            ("cinestill_800t","print",35.),
+            ("kodak_trix","direct",8.),
+            ("kodak_portra_400","direct",120.),
         ] {
-          crate::preview_experiment::with_mask(mask,|| {
             let token=CancellationToken::new();
             let mut c=original_config(w,h);
             c.original_patch_only=true;
@@ -1061,48 +1003,13 @@ mod tests {
             assert_eq!(before,gpu.backend.thread_submits());
             assert!(spektrafilm_gpu::finite_f32(&proof.rgb));
             let center=start.elapsed();
-            let collect=|m:&DetailPerformance|[
-                m.film_log_blocks,m.film_log_pixels,m.film_log_hit_pixels,
-                m.scatter_pixels,m.box_pixels,m.reused_rows,m.gpu_submit_delta
-            ].map(|n|n.unwrap_or(0));
-            let mut work=collect(&gpu.performance);
-            let proof_work=work;
-            if mm==18.08 {
-                assert!(gpu.split.is_some() && work[0]>0 && work[3]>0 && work[4]>0);
-                if mask==0 {prior_proof=Some((work[0],work[1]));}
-                else {
-                    let (blocks,pixels)=prior_proof.unwrap();
-                    assert!(work[0]<=blocks && work[1]<=pixels);
-                }
-            }
             let mut covered=0;
             let mut cells=0;
-            let (mut peak,mut sum,mut samples,mut levels)=(0f32,0f64,0usize,0u8);
-            let srgb=|v:f32| {
-                let x=f64::from(v.clamp(0.,1.));
-                ((if x<=0.0031308 {12.92*x} else {1.055*x.powf(1./2.4)-0.055})*255.+0.5) as u8
-            };
             for y in view.y/gpu.core_height..=(view.y+view.h-1)/gpu.core_height {
                 for x in view.x/gpu.core_width..=(view.x+view.w-1)/gpu.core_width {
                     let core=gpu.core(x,y);
-                    let r=gpu.payload(core);
-                    let mut tile=vec![f32::NAN;r.w*r.h*3];
-                    let report=ctx.render_region_into_measured(core,&mut tile,&token).unwrap().unwrap();
-                    for (n,amount) in work.iter_mut().zip(collect(&report)) {*n+=amount;}
-                    assert!(spektrafilm_gpu::finite_f32(&tile));
-                    if mm==18.08 && mask==0 {
-                        assert!(reference.insert(core,tile).is_none());
-                    } else if mm==18.08 {
-                        let old=reference.remove(&core).unwrap();
-                        assert_eq!(old.len(),tile.len());
-                        for (a,b) in old.into_iter().zip(tile) {
-                            let delta=(a-b).abs();
-                            peak=peak.max(delta);
-                            sum+=f64::from(delta);
-                            samples+=1;
-                            levels=levels.max(srgb(a).abs_diff(srgb(b)));
-                        }
-                    }
+                    let tile=ctx.render_region(core,&token).unwrap();
+                    assert!(spektrafilm_gpu::finite_f32(&tile.rgb));
                     covered+=((core.x+core.w).min(view.x+view.w)-core.x.max(view.x))
                         *((core.y+core.h).min(view.y+view.h)-core.y.max(view.y));
                     cells+=1;
@@ -1110,15 +1017,8 @@ mod tests {
             }
             assert_eq!(covered,view.w*view.h);
             assert!(cells<=128 && gpu.backend.is_healthy());
-            eprintln!("COLD_NATIVE_50MP {stock} {mm}mm {route} mask={mask} split={} cells={cells} center={center:?} complete={:?} field={:?} proof={:?} [blocks,log_px,hit_px,scatter_px,box_px,rows,submits] proof_work={proof_work:?} complete_work={work:?}",
+            eprintln!("COLD_NATIVE_50MP {stock} {mm}mm {route} split={} cells={cells} center={center:?} complete={:?} field={:?} proof={:?}",
                 gpu.split.is_some(),start.elapsed(),gpu.performance.global_fields_ms,gpu.performance.proof_tile_ms);
-            if mm==18.08 && mask!=0 {
-                assert!(reference.is_empty() && samples>=covered*3);
-                let mean=sum/samples as f64;
-                eprintln!("A/B original 800T 18.08 samples={samples} peak={peak} mean={mean} srgb={levels}");
-                assert!(peak<0.002 && mean<0.00002 && levels<=1);
-            }
-          });
         }
     }
 
@@ -1129,7 +1029,6 @@ mod tests {
         for (stock,route,w,h,mm) in [
             ("cinestill_800t","print",2053u32,83u32,8.),
             ("cinestill_800t","print",4099,297,8.),
-            ("cinestill_800t","print",4099,297,18.08),
             ("kodak_trix","direct",8192,147,8.),
             ("kodak_portra_400","direct",6147,189,9.),
         ] {
@@ -1289,37 +1188,6 @@ mod tests {
         assert_eq!(resized.pregrain_metrics().spatial_bytes_read,0);
         assert_eq!(read(&resized).0,expected(&c));
         drop(resized);
-        // A physical stock needs the full-frame maximum even without
-        // diffusion. Neither toggling mist nor a late brightness edit may
-        // force another scan or substitute an unboosted optical field.
-        let mut heavy=c.clone();
-        heavy.params.film_stock="cinestill_800t".into();
-        heavy.params.diffusion_filter="off".into();
-        let clear=build(&heavy,true);
-        assert!(clear.pregrain_metrics().spatial_bytes_read>0);
-        assert_eq!(clear.build_performance().unwrap().maximum_hits,Some(0));
-        let maximum=clear.gpu.as_ref().unwrap().fields.highlight_max_raw.unwrap();
-        assert!(maximum.is_finite());
-        drop(clear);
-        heavy.params.diffusion_filter="black_pro_mist".into();
-        let mist=build(&heavy,true);
-        assert_eq!(mist.build_performance().unwrap().maximum_hits,Some(1));
-        assert_eq!(mist.gpu.as_ref().unwrap().fields.highlight_max_raw,Some(maximum));
-        assert_eq!(read(&mist).0,expected(&heavy));
-        drop(mist);
-        heavy.params.diffusion_filter="off".into();
-        heavy.params.brightness_ev-=0.1;
-        let clear=build(&heavy,true);
-        assert_eq!(clear.build_performance().unwrap().maximum_hits,Some(1));
-        assert_eq!(clear.pregrain_metrics().spatial_bytes_read,0);
-        assert_eq!(read(&clear).0,expected(&heavy));
-        drop(clear);
-        heavy.params.diffusion_filter="black_pro_mist".into();
-        let again=build(&heavy,true);
-        assert_eq!(again.build_performance().unwrap().camera_field_hits,Some(1));
-        assert_eq!(again.pregrain_metrics().spatial_bytes_read,0);
-        assert_eq!(read(&again).0,expected(&heavy));
-        drop(again);
         c.params.film_exposure_ev+=0.25;
         let cold=build(&c,true);
         assert_eq!(cold.build_performance().unwrap().camera_field_hits,Some(0));
@@ -2011,26 +1879,6 @@ mod tests {
         assert!(max < 2e-4, "Original GPU ROI/global mismatch: {max}");
         token.cancel();
         assert!(matches!(ctx.render_region(c.initial_region.unwrap(),&token),Err(DetailError::Cancelled)));
-    }
-
-    #[test]
-    fn original_late_proof_respects_final_gesture_cell_and_admitted_edges() {
-        let token=CancellationToken::new();
-        let target=token.clone();
-        let pick=|enabled|late_proof_cell((1,2),[8192,6144],[384,256],&token,enabled).unwrap();
-        assert_eq!(pick(true),(1,2));
-        for (x,y) in [(0,0),(383,255),(384,256),(8191,6143),(5500,2788)] {
-            target.update_proof_center(Some((x,y)));
-            assert_eq!(pick(false),(1,2));
-            assert_eq!(pick(true),(x as usize/384,y as usize/256));
-        }
-        for bad in [None,Some((8192,1)),Some((1,6144))] {
-            target.update_proof_center(bad);
-            assert_eq!(pick(true),(1,2));
-        }
-        target.update_proof_center(Some((0,0)));
-        token.cancel();
-        assert_eq!(pick(true),(1,2));
     }
 
     #[test]
