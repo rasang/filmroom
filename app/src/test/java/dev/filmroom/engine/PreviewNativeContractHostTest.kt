@@ -151,23 +151,32 @@ class PreviewNativeContractHostTest {
         val mib=NativeMemoryPolicy.MIB
         fun accepts(edge:Int=2048,pre:Int=768,core:Int=568,wide:Boolean=true,
                     staged:Boolean=edge==3072,budget:Int=if(edge==3072)768 else 512,dual:Boolean=false,
-                    printActive:Boolean=dual,square:Boolean=false,delta:Long=0,change:(JSONObject)->Unit={}):Boolean {
+                    printActive:Boolean=dual,square:Boolean=false,delta:Long=0,halo:Int=100,
+                    smallD:Int?=null,bpp:Int=16,change:(JSONObject)->Unit={}):Boolean {
             val w=if(square)edge else edge*3/4
             val pixels=w.toLong()*edge
-            val external=pixels*16
+            val external=pixels*bpp
             val base=96*mib+external
             val work=if(wide)224*mib else 0L
-            val construction=(if(wide)64L else if(square)252L else 216L)*mib
-            val fields=(if(wide)12L else if(square)144L else 108L)*mib
-            val expanded=core+200
+            val construction=when(smallD) {
+                0->128L
+                4->48*mib+128L
+                else->(if(wide)64L else if(square)252L else 216L)*mib
+            }
+            val fields=when(smallD) {
+                0->128L
+                4->9*mib+128L
+                else->(if(wide)12L else if(square)144L else 108L)*mib
+            }
+            val expanded=core+2*halo
             val peak=base+maxOf(pixels*12+construction+pre*pre*272L,if(wide)pixels*24+fields+work else 0L,
                 pixels*(if(wide)36 else 24)+fields+expanded*expanded*296L,pixels*60)+delta
             val plan=JSONObject().put("abi",5).put("estimatedPeakBytes",peak).put("externalBytes",external)
                 .put("fullFrameReserveBytes",pixels*60).put("prepassFrameReserveBytes",pixels*12)
                 .put("globalFieldReserveBytes",fields).put("coreWidth",core).put("coreHeight",core)
-                .put("halo",100).put("expandedWidth",expanded).put("expandedHeight",expanded)
+                .put("halo",halo).put("expandedWidth",expanded).put("expandedHeight",expanded)
                 .put("prepassWidth",pre).put("prepassHeight",pre).put("prepassFieldBytes",construction)
-                .put("filmLogWorkBytes",work).put("sourceHalo",if(wide)312 else 100)
+                .put("filmLogWorkBytes",work).put("sourceHalo",if(wide)312 else halo)
                 .put("negativeBytes",0).put("linearBytes",0).put("opticsBytes",0)
                 .put("cacheReserveBytes",0).put("cacheMode","off")
             change(plan)
@@ -187,6 +196,14 @@ class PreviewNativeContractHostTest {
         assertFalse(accepts(square=true,core=312,delta=-1))
         assertTrue(accepts(edge=3072)) // suffix peak includes the log and output
         assertTrue(accepts(wide=false,pre=384,core=480)) // bounded large-field construction
+        // A filter-free square crosses the old 6x6 budget at 158px.
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=157,core=400))
+        assertTrue(accepts(square=true,wide=false,smallD=0,halo=158,core=400))
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=158,core=400,bpp=8))
+        assertTrue(accepts(square=true,wide=false,smallD=4,halo=100,core=400))
+        assertFalse(accepts(square=true,wide=false,smallD=4,halo=100,core=400,printActive=true))
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=158,core=400){it.put("sourceHalo",160)})
+        assertFalse(accepts(square=true,wide=false,smallD=0,halo=158,core=400,delta=-1))
         assertFalse(accepts(edge=3072,staged=false))
         assertFalse(accepts(dual=true))
         assertFalse(accepts(printActive=true))

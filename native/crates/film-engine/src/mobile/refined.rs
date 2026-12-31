@@ -680,7 +680,17 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             assert_eq!(plan.cache_reserve_bytes,0);
             assert_eq!(plan.cache_mode,"off");
             assert_eq!(output.metered_ev,Some(2.1253903));
-            assert_eq!(plan.abi,if budget==768 {3}else{4});
+            // At 3072 square the camera field crosses the staged threshold.
+            // Retain the exact old ABIs for all other geometries in this test.
+            if w==h {
+                assert_eq!(plan.abi,5);
+                assert_eq!(plan.prepass_frame_reserve_bytes,Some(u64::from(w)*u64::from(h)*12));
+                assert_eq!(plan.source_halo,Some(plan.halo));
+                assert_eq!(plan.film_log_work_bytes,Some(0));
+                assert!(plan.film_log_us.is_none());
+            } else {
+                assert_eq!(plan.abi,if budget==768 {3}else{4});
+            }
             if budget==768 {
                 baseline=Some(output.pixels);
             } else if budget==736 {

@@ -15,6 +15,57 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29])
 class FrameFormatCapabilitiesHostTest {
+    @Test fun allFilmRoutesKeepTheSameApertureAndOpticalPitchAtBothZoomTiersAndExport() {
+        val app=org.robolectric.RuntimeEnvironment.getApplication()
+        val profiles=app.assets.open("engine-data/profile_catalog.json").bufferedReader().use {
+            org.json.JSONObject(it.readText()).getJSONArray("profiles")
+        }
+        var routes=0
+        var fixed=0
+        var medium=0
+        var bare=0
+        for(i in 0 until profiles.length()) {
+            val profile=profiles.getJSONObject(i)
+            val stock=profile.getString("id")
+            val kind=FrameProfileCatalog.kinds[stock] ?: continue
+            val outputs=if(kind==dev.filmroom.border.FrameAppearanceContext.FilmKind.REVERSAL)
+                listOf("direct") else listOf("print","direct")
+            for(route in outputs) {
+                routes++
+                val p=EditorState(filmStock=stock,paperStock=profile.getString("defaultPaper"),outputRoute=route,
+                    filmFormatMm=if(stock=="kodak_trix")8f else 35f)
+                assertTrue(dev.filmroom.roi.ZoomFramePolicy.supportsPresentation(p))
+                if(!p.frameFormats.available) {
+                    assertFalse(p.selectFilmBorder(true).filmBorder)
+                    bare++
+                }
+                for(format in p.frameFormats.formats)for(portrait in listOf(false,true)) {
+                    val frame=p.selectMediumFormat(format,portrait).selectFilmBorder(true)
+                    val id="$stock $route $format $portrait"
+                    assertEquals(id,p.json(includePresentation=false),frame.json(includePresentation=false))
+                    assertTrue(id,dev.filmroom.roi.ZoomFramePolicy.supportsPresentation(frame))
+                    val width=if(portrait)6144 else 8192
+                    val height=if(portrait)8192 else 6144
+                    val export=dev.filmroom.border.PreImagingInput.snapshot(frame,width,height,width,height)
+                    assertEquals(id,format,export.mediumFormat)
+                    for(edge in listOf(2048,3072)) {
+                        val preview=dev.filmroom.border.PreImagingInput.snapshot(frame,
+                            width*edge/8192,height*edge/8192,width,height)
+                        assertEquals(id,export.assetVersion,preview.assetVersion)
+                        assertEquals(id,export.appearance,preview.appearance)
+                        assertEquals(id,export.mediumFormat,preview.mediumFormat)
+                        assertEquals(id,export.mediumPortrait,preview.mediumPortrait)
+                        assertEquals(id,export.composition,preview.composition)
+                    }
+                    if(format==null)fixed++ else medium++
+                }
+            }
+        }
+        println("FRAME_ROUTES routes=$routes fixed=$fixed medium=$medium bare=$bare")
+        assertEquals(216,routes)
+        assertTrue(fixed>0 && medium>0)
+    }
+
     @Test fun allFourCapabilityCombinationsOfferOnlySupportedFormats() {
         for(has135 in listOf(false,true))for(has120 in listOf(false,true)) {
             val policy=FrameFormatCapabilities(has135,has120)

@@ -135,10 +135,13 @@ internal object PreviewNativeContract {
                     val source=count(plan,"sourceHalo") ?: return@runCatching false
                     if(pixels<=1024L*1024 || source>65536L)return@runCatching false
                     if(bytes==0L) {
-                        // The non-split variant is reserved for large
-                        // camera-field construction scratch.
-                        if(source!=halo || construction<64L*NativeMemoryPolicy.MIB ||
-                            construction<=fields)return@runCatching false
+                        // Mirror native's 2048 threshold for a 6x6 grid
+                        // under the previous full-frame reservation.
+                        fun span(n:Int)=minOf(n.toLong(),(n+5L)/6+2*halo)
+                        val fragmented=maxEdge==2048 && base+full+construction+
+                            span(width)*span(height)*REFINED_TILE_BYTES_PER_PIXEL>budget
+                        val largeField=construction>=64L*NativeMemoryPolicy.MIB && construction>fields
+                        if(source!=halo || (!largeField && !fragmented))return@runCatching false
                     } else if(bytes!=WIDE_WORK_BYTES || source<200L || source<=halo)return@runCatching false
                     bytes
                 } else 0L

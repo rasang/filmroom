@@ -322,7 +322,7 @@ fn real_gpu_original_large_camera_field_matches_whole_export_at_every_seam() {
 #[ignore="serialized Vulkan: stock-by-stock preview and export color comparison"]
 fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
     use spektrafilm_core::{pipeline::TileContext,output_color::to_linear_srgb};
-    use spektrafilm_gpu::PreviewOutput;
+    use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput};
     let gpu=mobile::full_chain_gpu().expect("Vulkan required");
     let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let (w,h)=(67u32,45u32);
@@ -331,7 +331,16 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
         let y=i/3/w;
         (0.003+((x*7+y*19+i%3*31)%137) as f32/142.).powi(2)
     }).collect();
+    let read=|x:u32,y:u32,tw:u32,th:u32| {
+        let mut v=Vec::with_capacity((tw*th*3) as usize);
+        for j in y..y+th {
+            let i=((j*w+x)*3) as usize;
+            v.extend_from_slice(&input[i..i+(tw*3) as usize]);
+        }
+        Some(v)
+    };
     let mut count=0;
+    let mut comparisons=0;
     let mut worst_peak=0f64;
     let mut worst_mean=0f64;
     let mut failures=0;
@@ -354,54 +363,68 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
                 pipe.params.camera.film_format_mm=mm;
                 pipe.params.camera.pixel_size_um_override=Some(mm*1000./8192.);
                 let label=||format!("{} {route} {mm}mm",stock.id);
-                let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded([w,h],[w,h],u64::from(w*h),
-                    |x,y,tw,th|{
-                        let mut v=Vec::new();
-                        for j in y..y+th {
-                            let i=((j*w+x)*3) as usize;
-                            v.extend_from_slice(&input[i..i+(tw*3) as usize]);
-                        }
-                        Some(v)
-                    },||true,gpu).unwrap_or_else(||panic!("field {}",label()));
+                // Separate construction and readbacks. A preview reduction
+                // error must not be copied into the export reference.
+                let export_fields=pipe.diffusion_scattered_fields_gpu_tiled_controlled(
+                    w,h,w,h,read,||true,gpu).unwrap_or_else(||panic!("export fields {}",label()));
                 let reference=pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
-                    TileContext{full_width:w,full_height:h,x:0,y:0},gpu,Some(&fields),||true)
+                    TileContext{full_width:w,full_height:h,x:0,y:0},gpu,Some(&export_fields),||true)
                     .unwrap_or_else(||panic!("export {}",label()));
+                let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded(
+                    [w,h],[w,h],u64::from(w*h),read,||true,gpu)
+                    .unwrap_or_else(||panic!("preview fields {}",label()));
+                assert_eq!(fields.highlight_max_raw,export_fields.highlight_max_raw,"{}",label());
+                let fields=CheckedPreviewFields::new(fields,|f|f.camera.as_ref()
+                    .filter(|cam|cam.disk.is_none()).map(|cam|&cam.field)).unwrap();
                 let log=wide_preview::film_log(&pipe,gpu,&fields,[w,h],&input,&mut ||true)
                     .unwrap_or_else(||panic!("prefix {}",label()));
-                let mut out=vec![f32::NAN;input.len()];
-                let r=[0,0,w,h];
-                let mut tile=PreviewOutput::for_original_proof(&log,[w,h],r,r,&mut out).unwrap();
-                let scope=gpu.original_tile_scope(1,(w*h) as usize,None);
-                pipe.process_gpu_preview_from_log_into(&mut tile,gpu,None,||true)
-                    .unwrap_or_else(||panic!("suffix {}",label()));
-                drop(scope);
-                assert_eq!(reference.data.len(),out.len());
-                let mut peak=0f64;
-                let mut sum=0f64;
-                let display=|rgb|to_linear_srgb(rgb,&pipe.params.io.output_color_space);
-                for (a,b) in reference.data.chunks_exact(3).zip(out.chunks_exact(3)) {
-                    let old=display([a[0] as f64,a[1] as f64,a[2] as f64]);
-                    let new=display([b[0] as f64,b[1] as f64,b[2] as f64]);
-                    for (u,v) in old.into_iter().zip(new) {
-                        let error=(u-v).abs();
-                        assert!(error.is_finite(),"{}",label());
-                        peak=peak.max(error);
-                        sum+=error;
+                for split in [false,true] {
+                    let pixels=if split {&log} else {&input};
+                    let mut out=vec![f32::NAN;input.len()];
+                    let r=[0,0,w,h];
+                    let mut tile=PreviewOutput::for_original_proof(pixels,[w,h],r,r,&mut out).unwrap();
+                    let before=gpu.thread_submits();
+                    let scope=gpu.original_tile_scope(1,(w*h) as usize,None);
+                    if split {
+                        pipe.process_gpu_preview_from_log_into(&mut tile,gpu,None,||true)
+                            .unwrap_or_else(||panic!("suffix {}",label()));
+                    } else {
+                        if let Some(field)=fields.camera_field() {tile.set_camera_field(field);}
+                        pipe.process_gpu_preview_into(&mut tile,gpu,Some(&fields),||true)
+                            .unwrap_or_else(||panic!("ordinary {}",label()));
                     }
+                    drop(scope);
+                    assert!(gpu.thread_submits()>before,"{} split={split}",label());
+                    assert_eq!(reference.data.len(),out.len());
+                    let mut peak=0f64;
+                    let mut sum=0f64;
+                    let display=|rgb|to_linear_srgb(rgb,&pipe.params.io.output_color_space);
+                    for (a,b) in reference.data.chunks_exact(3).zip(out.chunks_exact(3)) {
+                        let old=display([a[0] as f64,a[1] as f64,a[2] as f64]);
+                        let new=display([b[0] as f64,b[1] as f64,b[2] as f64]);
+                        for (u,v) in old.into_iter().zip(new) {
+                            let error=(u-v).abs();
+                            assert!(error.is_finite(),"{} split={split}",label());
+                            peak=peak.max(error);
+                            sum+=error;
+                        }
+                    }
+                    let mean=sum/out.len() as f64;
+                    if peak>=0.002 || mean>=0.00002 {
+                        failures+=1;
+                        eprintln!("mismatch {} split={split} peak={peak} mean={mean}",label());
+                    }
+                    worst_peak=worst_peak.max(peak);
+                    worst_mean=worst_mean.max(mean);
+                    comparisons+=1;
                 }
-                let mean=sum/out.len() as f64;
-                if peak>=0.002 || mean>=0.00002 {
-                    failures+=1;
-                    eprintln!("mismatch {} peak={peak} mean={mean}",label());
-                }
-                worst_peak=worst_peak.max(peak);
-                worst_mean=worst_mean.max(mean);
                 count+=1;
             }
         }
     }
-    eprintln!("CATALOG_RGB {count} cases failures={failures} peak={worst_peak} worst_mean={worst_mean}");
+    eprintln!("CATALOG_RGB {count} cases comparisons={comparisons} failures={failures} peak={worst_peak} worst_mean={worst_mean}");
     assert!(gpu.is_healthy());
     assert_eq!(count,216*3);
+    assert_eq!(comparisons,count*2);
     assert_eq!(failures,0);
 }

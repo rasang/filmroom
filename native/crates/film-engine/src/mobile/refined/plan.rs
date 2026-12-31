@@ -203,6 +203,16 @@ impl Stages {
                 >u64::from(params.memory_budget_mi_b)<<20;
             let large_front=exact && camera.is_some() && prepass_fields>=64<<20 &&
                 (constrained || halo>=160 || pipe.gpu_bounded_camera(width,height));
+            // At 2048 a near-square image may leave too little room
+            // for even a 6x6 grid, including with a small or absent
+            // field. Use the same admission test on the Android side.
+            // Change the frame lifetimes, never the main optical radius.
+            let span=|n:u32|u64::from(n.div_ceil(6).saturating_add(halo.saturating_mul(2)).min(n));
+            let fragmented=exact && !hd &&
+                outside.saturating_add(super::MEMORY_FIXED_ESTIMATE_BYTES)
+                    .saturating_add(prepass_fields)
+                    .saturating_add(span(width)*span(height)*BAND_BYTES_PER_PIXEL)
+                    >u64::from(params.memory_budget_mi_b)<<20;
             let pointwise=|radius,log|Self::pointwise(width,height,radius,log,
                 params.memory_budget_mi_b,binding,external,prepass_fields,main_fields);
             if separate && let Some(split)=pointwise(suffix,true) {
@@ -210,7 +220,7 @@ impl Stages {
             }
             // A large field and a full-frame log may not coexist. Keep
             // every optical tap in the main pass when only Front can split.
-            if large_front && let Some(front)=pointwise(halo,false) {return Ok(front);}
+            if (large_front || fragmented) && let Some(front)=pointwise(halo,false) {return Ok(front);}
         }
         let dual=camera.is_some() && enlarger.is_some();
         let scanner_free=dual || (hd && params.zoom_staged_budget_abi==Some(1));
@@ -449,6 +459,49 @@ mod tests {
                 }
                 eprintln!("square {stock} {mm}mm {edge}² halo={halo}->{} front={} main={} peak={peak}",
                     st.halo,st.prepass.count,st.main.count);
+            }
+        }
+    }
+
+    #[test]
+    fn square_2048_small_or_absent_fields_do_not_fragment_the_grid() {
+        use spektrafilm_core::profile::load_profile_by_name;
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let (w,h)=(2048,2048);
+        let full=u64::from(w)*u64::from(h);
+        for (paper,filter) in [("kodak_portra_endura","off"),("none","off"),
+            ("none","black_pro_mist"),("kodak_portra_endura","black_pro_mist")] {
+            let mut p=MobileParams::default();
+            p.paper_stock=paper.into();
+            p.diffusion_filter=filter.into();
+            if paper=="none" { p.print_diffusion_filter="black_pro_mist".into(); }
+            p.memory_budget_mi_b=512;
+            p.zoom_refinement_edge=Some(2048);
+            p.film_format_mm=24.;
+            p.validate().unwrap();
+            let film=load_profile_by_name(&data,&p.film_stock).unwrap();
+            let sheet=load_profile_by_name(&data,paper).unwrap();
+            let mut runtime=p.preview_runtime_for_film(&film);
+            let pitch=24000./2048.;
+            runtime.camera.pixel_size_um_override=Some(pitch);
+            let pipe=Pipeline::new_with_spectral(film,sheet,runtime,&data).unwrap();
+            let halo=pipe.gpu_preview_halo_pixels(pitch);
+            assert!((158..250).contains(&halo),"{paper} {filter} {halo}");
+            let (camera,print)=pipe.gpu_diffusion_plans(w,h);
+            assert_eq!(camera.is_some(),filter!="off");
+            assert!(print.is_none());
+            let st=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            assert!(st.pointwise && st.film_log_peak.is_none());
+            assert_eq!(st.halo,halo);
+            assert!(st.prepass_fields<64<<20);
+            assert_eq!(st.prepass.expanded_pixels,full);
+            assert!(st.prepass.count<=8 && st.main.count<=36);
+            let old=tile_plan(w,h,halo,512,128<<20,76*full+st.main_fields).unwrap();
+            assert!(st.main.count<Layout::choose(old,w,h,halo,true).count);
+            assert!(st.peak(&super::super::cache::Ticket::default())<=512<<20);
+            if filter=="off" {
+                let ordinary=Stages::new(&pipe,1536,2048,halo,&p,128<<20,16*1536*2048).unwrap();
+                assert!(!ordinary.pointwise);
             }
         }
     }
