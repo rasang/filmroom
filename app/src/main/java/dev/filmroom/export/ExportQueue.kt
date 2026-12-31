@@ -78,7 +78,49 @@ class ExportQueue internal constructor(private val context:Context,private val p
 
     private val captures=java.util.concurrent.ConcurrentHashMap<String,Deferred<ExportJob>>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
-    suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null,liveExportQuality:EffectExportQuality=EffectExportQuality.ORIGINAL):ExportJob=withContext(Dispatchers.IO) {
+    // An explicit group cancel also closes the gate for photos not yet submitted by the editor.
+    private val cancellingBatches = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val batchGates = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
+    private val intakeIds = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
+    internal val batchIntakes: kotlinx.coroutines.flow.StateFlow<Set<String>> = intakeIds
+
+    @Synchronized private fun batchGate(id: String): java.util.concurrent.atomic.AtomicBoolean =
+        batchGates.getOrPut(id) { java.util.concurrent.atomic.AtomicBoolean(false) }
+            .also { intakeIds.value = intakeIds.value + id }
+
+    fun isBatchCancelled(id: String): Boolean = batchGates[id]?.get() == true
+
+    @Synchronized fun finishBatchIntake(id: String) {
+        batchGates.remove(id)
+        intakeIds.value = intakeIds.value - id
+    }
+
+    suspend fun cancelBatch(id: String, allowResume: Boolean = false) = withContext(NonCancellable + Dispatchers.IO) {
+        batchGates[id]?.set(true)
+        if (!cancellingBatches.add(id)) return@withContext
+        try {
+            // Stop the current render promptly. The worker below cannot pick up the next
+            // child while this loop is cancelling the rest of the same batch.
+            val remaining = jobs.value.filter { it.batch?.id == id && it.batchCancellable }
+                .sortedByDescending { it.state == ExportJobState.RUNNING }
+            // Intake owns storageLock while copying. Interrupt the copy first,
+            // before any cancellation can wait for that same lock.
+            for (job in remaining) captures[job.id]?.cancel()
+            var failure: Exception? = null
+            for (job in remaining) {
+                try {
+                    if (store.get(job.id)?.batchCancellable == true) cancelWork(job.id, allowResume)
+                } catch (e: Exception) {
+                    if (failure == null) failure = e
+                }
+            }
+            failure?.let { throw it }
+        } finally { cancellingBatches.remove(id) }
+    }
+
+    suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null,liveExportQuality:EffectExportQuality=EffectExportQuality.ORIGINAL,batch:BatchTag?=null):ExportJob=withContext(Dispatchers.IO) {
+        val stop = batch?.let { batchGate(it.id) }
+        if (stop?.get() == true) throw CancellationException("Batch cancelled")
         require(quality in 1..100)
         require(format!=ExportFormat.ULTRA_HDR || liveEffect==null)
         require(source.rawProfileCorrections==null || source.rawProfileCorrections==parameters.profileCorrections)
@@ -103,12 +145,15 @@ class ExportQueue internal constructor(private val context:Context,private val p
         val generation=currentCoroutineContext()[ExportIntakeGeneration]?.generation ?: pauseGeneration.get()
         intakes.incrementAndGet()
         val task=captureScope.async(start=CoroutineStart.LAZY) {storageLock.withLock {
+            if (stop?.get() == true) throw CancellationException("Batch cancelled")
             val dir=store.directory(id);check(dir.mkdirs())
             val snapshot=File(dir,when(kind){"LINEAR"->"input.rgb";"LINEAR_SOURCE"->"source.rgb";else->"source.image"})
             var durable=false;var accepted=false
-            val draft=ExportJob(id,maxOf(System.currentTimeMillis(),(jobs.value.maxOfOrNull{it.createdAt} ?: 0L)+1),parameters.copy(),size.width,size.height,format,quality,state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_544c342feaf0),messageUi=UiMessage.of(R.string.text_544c342feaf0),inputReady=false,inputKind=kind,sourceWidth=source.originalWidth,sourceHeight=source.originalHeight,maxEdge=maxEdge,requestGeneration=generation,photoMetadata=source.photoMetadata.toJson(),metadataWarning=source.photoMetadata.warning,border=border,crop=crop,originalUri=source.originalUri,liveEffect=liveEffect?.name,liveExportQuality=liveExportQuality)
+            val draft=ExportJob(id,maxOf(System.currentTimeMillis(),(jobs.value.maxOfOrNull{it.createdAt} ?: 0L)+1),parameters.copy(),size.width,size.height,format,quality,state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_544c342feaf0),messageUi=UiMessage.of(R.string.text_544c342feaf0),inputReady=false,inputKind=kind,sourceWidth=source.originalWidth,sourceHeight=source.originalHeight,maxEdge=maxEdge,requestGeneration=generation,photoMetadata=source.photoMetadata.toJson(),metadataWarning=source.photoMetadata.warning,border=border,crop=crop,originalUri=source.originalUri,liveEffect=liveEffect?.name,liveExportQuality=liveExportQuality,batch=batch)
             try {
-                store.update(draft);accepted=true;runCatching{onAccepted(draft)};beforeCapture(draft)
+                store.update(draft);accepted=true;runCatching{onAccepted(draft)}
+                if (stop?.get() == true) throw CancellationException("Batch cancelled")
+                beforeCapture(draft)
                 val bytes=opened.channel.size()
                 val captureReserve=bytes+64L*1024*1024+reservedBytes.get()
                 encodedCache.trimForReserve(captureReserve){android.os.StatFs(dir.path).availableBytes}
@@ -138,7 +183,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 draft.copy(state=if(paused)ExportJobState.PAUSED else ExportJobState.PENDING,message=if(startupBlocked)STARTUP_BLOCKED_MESSAGE else if(paused)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b)else null,messageUi=if(startupBlocked)UiMessage.of(R.string.text_31912f0eff0f)else if(paused)UiMessage.of(R.string.text_bb72ee12ba8b)else null,inputReady=true).also{ready->store.completeInput(ready);durable=true;runCatching{onEnqueued(ready)}}
             } catch(t:Throwable) {
                 if(!durable)withContext(NonCancellable) {
-                    if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
+                    if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else if(stop?.get()==true)old.copy(state=ExportJobState.CANCELLED,message=null,messageUi=null) else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
                     else dir.deleteRecursively()
                 }
                 throw t
@@ -162,23 +207,26 @@ class ExportQueue internal constructor(private val context:Context,private val p
     }}}
     fun start(context:Context) {context.startForegroundService(Intent(context,ExportService::class.java))}
     fun retry(id:String,generation:Long=pauseGeneration.get()) {
-        if(store.get(id)?.let{it.canRetry && it.state in setOf(ExportJobState.PAUSED,ExportJobState.FAILED)}==true)ExportPresentationStore.clear(context,id)
+        if(store.get(id)?.let{it.batchRetryable}==true)ExportPresentationStore.clear(context,id)
         val startupBlocked=startupGate?.state?.value is StartupRecoveryGate.State.Failed
-        store.change(id){if(it.canRetry && it.state in setOf(ExportJobState.PAUSED,ExportJobState.FAILED))it.copy(
+        store.change(id){if(it.batchRetryable)it.copy(
+            retainedBatchInput=false,
             state=if(!startupBlocked && generation==pauseGeneration.get())ExportJobState.RETRY else ExportJobState.PAUSED,
             message=if(startupBlocked)STARTUP_BLOCKED_MESSAGE else if(generation==pauseGeneration.get())null else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b),messageUi=if(startupBlocked)UiMessage.of(R.string.text_31912f0eff0f)else if(generation==pauseGeneration.get())null else UiMessage.of(R.string.text_bb72ee12ba8b),requestGeneration=generation)else it}
     }
-    suspend fun cancel(id:String) {
+    suspend fun cancel(id:String) = cancelWork(id, allowResume = false)
+    private suspend fun cancelWork(id: String, allowResume: Boolean) {
+        fun retain(job: ExportJob) = allowResume && job.batch != null && job.canRetry
         if(store.historyReserved(id))return
         captures[id]?.cancelAndJoin()
         storageLock.withLock {
         val task=synchronized(activeLock) {
             if(store.get(id)?.state==ExportJobState.COMPLETED)return@synchronized null
             if(activeId==id) {
-                runCatching{store.change(id){it.copy(state=ExportJobState.CANCELLED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0b58e0113da6),messageUi=UiMessage.of(R.string.text_0b58e0113da6))}}.onFailure{store.cancelInMemory(id)}
+                runCatching{store.change(id){it.copy(state=ExportJobState.CANCELLED,retainedBatchInput=retain(it),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0b58e0113da6),messageUi=UiMessage.of(R.string.text_0b58e0113da6))}}.onFailure{store.cancelInMemory(id)}
                 activeTask?.also{it.cancel();processing.cancel()}
             } else {
-                runCatching{store.change(id){if(it.state==ExportJobState.COMPLETED)it else it.copy(state=ExportJobState.CANCELLED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a37778f17c5f),messageUi=UiMessage.of(R.string.text_a37778f17c5f))}}.onFailure{store.cancelInMemory(id)}
+                runCatching{store.change(id){if(it.state==ExportJobState.COMPLETED)it else it.copy(state=ExportJobState.CANCELLED,retainedBatchInput=retain(it),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a37778f17c5f),messageUi=UiMessage.of(R.string.text_a37778f17c5f))}}.onFailure{store.cancelInMemory(id)}
                 null
             }
         }
@@ -218,6 +266,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             repository.cleanupPendingExports()
             while(currentCoroutineContext().isActive) {
                 val job=store.next()
+                if (job?.batch?.let { it.id in cancellingBatches } == true) { delay(40); continue }
                 if(job==null){if(intakes.get()>0){delay(100);continue}else break}
                 coroutineScope {
                     val task=launch(start=CoroutineStart.LAZY) {runOne(job,onChanged)}
@@ -669,9 +718,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
         catch(_:OutOfMemoryError){save(240,4L*1024*1024)}
     }
     private fun cleanup(id:String):Boolean {
-        if(store.get(id)?.state in setOf(ExportJobState.CANCELLED,ExportJobState.FAILED))ExportPresentationStore.clear(context,id)
+        val current = store.get(id)
+        if(current?.state in setOf(ExportJobState.CANCELLED,ExportJobState.FAILED))ExportPresentationStore.clear(context,id)
+        // Resume reuses this exact frozen input. Never keep intermediate renders, and
+        // never mark a partially copied source or a single-photo cancel as resumable.
+        val retained = current?.takeIf { it.retainedAfterStop }?.let {
+            when (it.inputKind) {
+                "LINEAR" -> "input.rgb"
+                "LINEAR_SOURCE", "RAW" -> "source.rgb"
+                else -> "source.image"
+            }
+        }
         val dir=store.directory(id)
-        return dir.listFiles()?.filter{it.name !in setOf("manifest.json","manifest.json.bak","original-preview.jpg","negative-preview.jpg","negative-preview.png","final-preview.jpg") && !(store.get(id)?.state!=ExportJobState.CANCELLED && RawSourcePreviewStore.retained(it.name)) && !(store.get(id)?.state!=ExportJobState.CANCELLED && CleanResultStore.retained(it.name)) && !(store.get(id)?.state==ExportJobState.COMPLETED && ScanPreviewStore.select(dir)?.name==it.name) && !NegativePreviewStore.retain(dir,it)}
+        return dir.listFiles()?.filter{it.name != retained && it.name !in setOf("manifest.json","manifest.json.bak","original-preview.jpg","negative-preview.jpg","negative-preview.png","final-preview.jpg") && !(store.get(id)?.state!=ExportJobState.CANCELLED && RawSourcePreviewStore.retained(it.name)) && !(store.get(id)?.state!=ExportJobState.CANCELLED && CleanResultStore.retained(it.name)) && !(store.get(id)?.state==ExportJobState.COMPLETED && ScanPreviewStore.select(dir)?.name==it.name) && !NegativePreviewStore.retain(dir,it)}
             ?.map{if(it.isDirectory)it.deleteRecursively()else it.delete()}?.all{it} ?: false
     }
     class IntakeLease internal constructor(val generation:Long,private val release:()->Unit):java.io.Closeable {

@@ -37,6 +37,8 @@ import dev.filmroom.ui.ExportStageRail
 import dev.filmroom.ui.ExportPreviewView
 import dev.filmroom.ui.ExportContourCache
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collect
 import java.io.File
 
 /** A durable task list, independent of the editor Activity and its preview engine. */
@@ -81,6 +83,16 @@ class ExportQueueActivity : ComponentActivity() {
     private fun pendingPresentation(id:String)=ExportPresentationStore.pending(this,id,presentationAttempt(id))
     private fun rememberPresentation(id:String,active:Boolean)=ExportPresentationStore.remember(this,id,presentationAttempt(id),active)
     private val cards=linkedMapOf<String,JobCard>()
+    private val batches=linkedMapOf<String,BatchCard>()
+    private val orderedRows=linkedMapOf<String,View>()
+    private val busyBatches=mutableSetOf<String>()
+    private var receiving=emptySet<String>()
+    private var protectedBatches = emptySet<String>()
+    private fun updateVisibleImages() {
+        cards.values.forEach { it.updateThumbnailVisibility() }
+        batches.values.forEach { it.updateVisibility() }
+    }
+    private fun releaseBatchImages() { batches.values.forEach { it.release() } }
     private data class LeavingCard(val createdAt:Long,val view:View,val animator:android.animation.Animator)
     private val leavingCards=linkedMapOf<String,LeavingCard>()
     private fun finishCompletionAnimations(){if(::rows.isInitialized)android.transition.TransitionManager.endTransitions(rows)}
@@ -93,8 +105,10 @@ class ExportQueueActivity : ComponentActivity() {
         // One scene-root transition batches simultaneous completions, including following rows.
         // The completed status/actions bind now; only bounds interpolate on the next frame.
         val bounds=android.transition.ChangeBounds().apply {
-            duration=320L
-            interpolator=android.view.animation.PathInterpolator(.2f,0f,0f,1f)
+            val batch = card.tag?.toString()?.startsWith("export-batch:") == true
+            duration=if (batch) 180L else 320L
+            interpolator=if (batch) android.view.animation.DecelerateInterpolator()
+                else android.view.animation.PathInterpolator(.2f,0f,0f,1f)
             if(details) {
                 // Only the tapped subtree changes shape. Following rows just move as
                 // units, including the ones that will enter the viewport on collapse.
@@ -143,10 +157,10 @@ class ExportQueueActivity : ComponentActivity() {
         historyFlow.consumedRemovalAnimation(id)
         val view=card.container;card.pauseVisuals();view.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         fun disable(v:View){v.isEnabled=false;if(v is android.view.ViewGroup)(0 until v.childCount).forEach{disable(v.getChildAt(it))}};disable(view)
-        val scrollAnchor=if(view.bottom<=scroll.scrollY)cards.entries.firstOrNull{it.key!=id && it.value.container.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.container.top)}else null
+        val scrollAnchor=if(view.bottom<=scroll.scrollY)orderedRows.entries.firstOrNull{it.key!=id && it.value.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.top)}else null
         val height=view.height;val originalMargin=(view.layoutParams as LinearLayout.LayoutParams).bottomMargin
         val slide=android.animation.ObjectAnimator.ofFloat(view,View.TRANSLATION_X,view.translationX,-(scroll.width+dp(32)).toFloat()).apply{duration=180;interpolator=android.view.animation.AccelerateInterpolator()}
-        val collapse=android.animation.ValueAnimator.ofFloat(1f,0f).apply{duration=160;interpolator=android.view.animation.DecelerateInterpolator();addUpdateListener{a->val fraction=a.animatedValue as Float;view.layoutParams=(view.layoutParams as LinearLayout.LayoutParams).apply{this.height=(height*fraction).toInt();bottomMargin=(originalMargin*fraction).toInt()};scrollAnchor?.let{anchor->afterRowsLayout{cards[anchor.first]?.let{scroll.scrollTo(0,it.container.top+anchor.second)}}}}}
+        val collapse=android.animation.ValueAnimator.ofFloat(1f,0f).apply{duration=160;interpolator=android.view.animation.DecelerateInterpolator();addUpdateListener{a->val fraction=a.animatedValue as Float;view.layoutParams=(view.layoutParams as LinearLayout.LayoutParams).apply{this.height=(height*fraction).toInt();bottomMargin=(originalMargin*fraction).toInt()};scrollAnchor?.let{anchor->afterRowsLayout{orderedRows[anchor.first]?.let{scroll.scrollTo(0,it.top+anchor.second)}}}}}
         val sequence=android.animation.AnimatorSet().apply{playSequentially(slide,collapse)}
         var finished=false
         sequence.addListener(object:android.animation.AnimatorListenerAdapter(){override fun onAnimationEnd(animation:android.animation.Animator){if(finished)return;finished=true;leavingCards.remove(id);rows.removeView(view);if(!isDestroyed)render(renderedJobs)}})
@@ -161,7 +175,8 @@ class ExportQueueActivity : ComponentActivity() {
         // onDraw proves the completed status has reached a foreground frame. Layout,
         // prefetch margins, Activity creation and offscreen binding are not a view.
         if(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && hasWindowFocus()) {
-            val displayed=cards.values.mapNotNull{it.visibleCompletion()}.filter{it.id !in acknowledging}
+            val displayed=(cards.values.mapNotNull{it.visibleCompletion()} +
+                batches.values.flatMap { it.visibleCompletions() }).filter{it.id !in acknowledging}
             if(displayed.isNotEmpty()) {
                 acknowledging.addAll(displayed.map{it.id})
                 scroll.post {
@@ -196,8 +211,8 @@ class ExportQueueActivity : ComponentActivity() {
         background=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.argb(35,255,255,255)),surface(if(primary)ink else Color.TRANSPARENT,8),null)
         setOnClickListener{action()}
     }
-    override fun onResume(){foregroundSince=previewWallClock();super.onResume();if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate();if(::scroll.isInitialized)scroll.post{cards.values.forEach{it.updateThumbnailVisibility()}}}
-    override fun onPause(){finishCompletionAnimations();cards.values.forEach{it.pauseVisuals()};super.onPause()}
+    override fun onResume(){foregroundSince=previewWallClock();super.onResume();if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate();if(::scroll.isInitialized)scroll.post{updateVisibleImages()}}
+    override fun onPause(){releaseBatchImages();finishCompletionAnimations();cards.values.forEach{it.pauseVisuals()};super.onPause()}
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){effectEntry?.close();effectEntry=null;ExportContourCache.clear()}}
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
@@ -273,8 +288,8 @@ class ExportQueueActivity : ComponentActivity() {
         placeholder.addView(label(dev.filmroom.i18n.L10n.text(R.string.text_f361f0328380)))
         rows.addView(placeholder, LinearLayout.LayoutParams(-1, -2))
         scroll.addView(rows)
-        scroll.setOnScrollChangeListener { _,_,_,_,_->cards.values.forEach{it.updateThumbnailVisibility()} }
-        rows.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->cards.values.forEach{it.updateThumbnailVisibility()}}
+        scroll.setOnScrollChangeListener { _,_,_,_,_->updateVisibleImages() }
+        rows.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->updateVisibleImages()}
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f));setContentView(root)
         scroll.viewTreeObserver.addOnDrawListener(completionDrawObserver)
         loadQueue()
@@ -289,7 +304,8 @@ class ExportQueueActivity : ComponentActivity() {
                 val loaded=withContext(Dispatchers.IO){ExportQueue.get(applicationContext)};queue=loaded;historyFlow.attach(loaded)
                 repeatOnLifecycle(Lifecycle.State.STARTED){
                     var previous=emptyList<ExportJob>()
-                    loaded.jobs.collect{jobs->
+                    loaded.jobs.combine(loaded.batchIntakes) { jobs, ids -> jobs to ids }.collect { (jobs, ids) ->
+                        receiving = ids
                         if(hasWindowFocus() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                             previous.any{old->old.state==ExportJobState.RUNNING && jobs.any{it.id==old.id && it.state==ExportJobState.COMPLETED}}){
                             scroll.haptic(Haptic.CONFIRM)
@@ -341,8 +357,8 @@ class ExportQueueActivity : ComponentActivity() {
         historyFlow.save(out)
         out.putStringArrayList("previewIntros",ArrayList(cards.keys.filter{seenIntro.get(it)==true}))
         out.putInt("scrollY",scroll.scrollY)
-        cards.entries.firstOrNull{it.value.container.bottom>scroll.scrollY}?.let{(id,card)->
-            out.putString("scrollAnchor",id);out.putInt("scrollOffset",scroll.scrollY-card.container.top)
+        orderedRows.entries.firstOrNull{it.value.bottom>scroll.scrollY}?.let{(id,card)->
+            out.putString("scrollAnchor",id);out.putInt("scrollOffset",scroll.scrollY-card.top)
         }
         out.putString("focus",focusId);out.putStringArrayList("expanded",ArrayList(expandedIds));super.onSaveInstanceState(out)
     }
@@ -365,25 +381,54 @@ class ExportQueueActivity : ComponentActivity() {
         val readOnlyChange=jobs!=renderedJobs && jobs.map{it.copy(completionViewed=false)}==renderedJobs.map{it.copy(completionViewed=false)}
         val previousJobs=renderedJobs
         renderedJobs=jobs
+        // A global clear must not cut completed children out of a still active batch.
+        protectedBatches = receiving + jobs.mapNotNull { job ->
+            job.batch?.id?.takeIf { job.batchCancellable || job.batchRetryable }
+        }
         clearHistory.isEnabled=!historyFlow.busy && jobs.any{historyRemovable(it)}
         clearHistory.alpha=if(clearHistory.isEnabled)1f else .35f
-        if(readOnlyChange && focusId==null && restoreScroll==null){jobs.forEach{cards[it.id]?.bind(it)};return}
+        if (readOnlyChange && focusId == null && restoreScroll == null) {
+            jobs.groupBy { it.queueRowId }.forEach { (id, members) ->
+                if (members.first().batch == null) cards[id]?.bind(members.first())
+                else batches[id]?.updateReadStatus(members)
+            }
+            return
+        }
 
-        val anchor=cards.entries.firstOrNull{it.value.container.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.container.top)}
+        val anchor=orderedRows.entries.firstOrNull{it.value.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.top)}
         val processing=jobs.count{it.state==ExportJobState.RUNNING}
         val waiting=jobs.count{it.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY)}
         val paused=jobs.count{it.state==ExportJobState.PAUSED}
         summary.text=listOfNotNull(if(processing>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f44ac2035ae, processing)else null,if(waiting>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_24d163f0f56e, waiting)else null,if(paused>0)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e982159d21f2, paused)else null).joinToString(" · ")
         summary.visibility=if(summary.text.isEmpty())View.GONE else View.VISIBLE
-        val ids=jobs.map{it.id}.toSet()
+        val grouped = jobs.groupBy { it.queueRowId }
+        val ids = grouped.keys
         cards.keys.filter{it !in ids}.toList().forEach{id->cards.remove(id)?.let{card->ExportPresentationStore.clear(this,id);ExportContourCache.removeJob(id);if(!animateRemovedCard(id,card,previousJobs.firstOrNull{it.id==id}?.createdAt ?: 0L)){card.pauseVisuals();rows.removeView(card.container)}}}
+        batches.keys.filter { it !in ids }.toList().forEach { id ->
+            batches.remove(id)?.let { it.release(); rows.removeView(it.container) }
+            expandedIds.remove(id)
+        }
         showEmptyQueue(jobs.isEmpty() && leavingCards.isEmpty())
-        jobs.forEachIndexed{index,job->cards.getOrPut(job.id){JobCard(job.id,index+1).also{rows.addView(it.container)}}.bind(job)}
-        // Display newest additions first without changing the store's FIFO processing order.
-        // Stable sort retains the store's deterministic order for equal creation timestamps.
-        val displayCards=jobs.sortedByDescending{it.createdAt}.associateTo(linkedMapOf()){it.id to cards.getValue(it.id)}
-        // Include departing stable-ID rows until collapse ends, so incoming jobs/progress cannot move the wrong view.
-        val orderedViews=(jobs.map{Triple(it.id,it.createdAt,cards.getValue(it.id).container as View)}+leavingCards.map{(id,leaving)->Triple(id,leaving.createdAt,leaving.view)}).sortedByDescending{it.second}
+        val focusRow = focusId?.let { target -> jobs.firstOrNull { it.id == target }?.queueRowId }
+        if (focusRow != null) expandedIds.add(focusRow)
+        val views = grouped.entries.mapIndexed { index, (id, children) ->
+            val first = children.first()
+            val view = if (first.batch == null) {
+                val single = cards.getOrPut(id) { JobCard(id,index+1).also { rows.addView(it.container) } }
+                single.bind(first)
+                single.container
+            } else {
+                val batch = batches.getOrPut(id) { BatchCard(id,index+1).also { rows.addView(it.container) } }
+                batch.bind(BatchQueueRow(children))
+                batch.container
+            }
+            Triple(id,first.createdAt,view as View)
+        }
+        // Keep FIFO underneath. The first accepted member anchors a batch as more photos arrive.
+        orderedRows.clear()
+        views.sortedByDescending { it.second }.forEach { orderedRows[it.first] = it.third }
+        val displayCards = orderedRows.keys.mapNotNull { id -> cards[id]?.let { id to it } }.toMap()
+        val orderedViews=(views+leavingCards.map{(id,leaving)->Triple(id,leaving.createdAt,leaving.view)}).sortedByDescending{it.second}
         orderedViews.forEachIndexed{index,entry->val position=index+1;val view=entry.third
             if(rows.indexOfChild(view)!=position){rows.removeView(view);rows.addView(view,position)}
         }
@@ -392,14 +437,22 @@ class ExportQueueActivity : ComponentActivity() {
         if(jobs.isNotEmpty())restoreScroll?.let{y->
             val anchor=restoreAnchor;val offset=restoreOffset;restoreScroll=null
             afterRowsLayout{
-                val restored=anchor?.let{cards[it]}?.container?.let{it.top+offset.coerceIn(-dp(20),(it.height-1).coerceAtLeast(0))} ?: y
-                scroll.scrollTo(0,restored);cards.values.forEach{it.updateThumbnailVisibility()}
+                val restored=anchor?.let{orderedRows[it]}?.let{it.top+offset.coerceIn(-dp(20),(it.height-1).coerceAtLeast(0))} ?: y
+                scroll.scrollTo(0,restored);updateVisibleImages()
             }
         }
-        if(restoreScroll==null && focusId==null && anchor!=null && scroll.scrollY>0)afterRowsLayout{cards[anchor.first]?.let{scroll.scrollTo(0,it.container.top+anchor.second.coerceIn(-dp(20),(it.container.height-1).coerceAtLeast(0)))}}
-        focusId?.let{id->cards[id]?.let{card->afterRowsLayout{scroll.smoothScrollTo(0,card.container.top)};focusId=null}}
+        if(restoreScroll==null && focusId==null && anchor!=null && scroll.scrollY>0)afterRowsLayout{orderedRows[anchor.first]?.let{scroll.scrollTo(0,it.top+anchor.second.coerceIn(-dp(20),(it.height-1).coerceAtLeast(0)))}}
+        if (focusRow != null) {
+            val target = focusId
+            focusId = null
+            afterRowsLayout {
+                val row = orderedRows[focusRow] ?: return@afterRowsLayout
+                val child = batches[focusRow]?.tileOffset(target) ?: 0
+                scroll.smoothScrollTo(0, row.top + child)
+            }
+        }
     }
-    private fun historyRemovable(job:ExportJob)=job.state in setOf(ExportJobState.COMPLETED,ExportJobState.FAILED,ExportJobState.CANCELLED)
+    private fun historyRemovable(job:ExportJob)=job.batch?.let { it.id in protectedBatches || job.queueRowId in busyBatches } != true && job.state in setOf(ExportJobState.COMPLETED,ExportJobState.FAILED,ExportJobState.CANCELLED)
     private fun historyDialog(job:ExportJob?) {
         val q=queue ?: return
         val ids=if(job==null)renderedJobs.filter{historyRemovable(it)}.map{it.id}.toSet()else setOf(job.id)
@@ -447,6 +500,290 @@ class ExportQueueActivity : ComponentActivity() {
             }
         }
     }
+    private inner class BatchCard(private val key: String, number: Int) {
+        private val host = this@ExportQueueActivity
+        private lateinit var model: BatchQueueRow
+        private val serial = number.toString().padStart(2, '0')
+        val container = LinearLayout(host).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "export-$key"
+            background = surface(FilmroomPalette.surface, 12)
+            setPadding(0, 0, 0, dp(12))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(20) }
+        }
+        private val title = label("", 12f).apply { letterSpacing = .035f }
+        private val status = label("", 20f)
+        private val meta = label("", 13f).apply { setTextColor(muted) }
+        private val rail = BatchQueueRail(host)
+        private val grid = BatchQueueGrid(host).apply {
+            setPadding(dp(12), dp(13), dp(12), 0)
+            visibility = View.GONE
+        }
+        private val covers = List(3) { tile(true) }
+        private val tiles = linkedMapOf<String, BatchQueueTile>()
+        private val more = button("") { toggle() }.apply { setTextColor(accent) }
+        private val remove = button(HistoryText.DELETE.text(host)) { deleteRecords() }.apply {
+            setCompoundDrawablesRelative(HistoryActionIcon(muted,false).apply { setBounds(0,0,dp(18),dp(18)) },null,null,null)
+            compoundDrawablePadding = dp(6)
+        }
+        private val resume = button(getString(R.string.batch_queue_resume),true) { runBatchAction(true) }
+        private val cancel = button(getString(R.string.batch_queue_cancel)) {
+            android.app.AlertDialog.Builder(host).setTitle(R.string.batch_queue_confirm)
+                .setMessage(R.string.batch_queue_message)
+                .setNegativeButton(getString(R.string.text_670ec25af841),null)
+                .setPositiveButton(R.string.batch_queue_cancel) { _,_ -> runBatchAction(false) }
+                .show()
+        }
+
+        init {
+            val stack = FrameLayout(host)
+            for (i in covers.indices.reversed()) {
+                stack.addView(covers[i], FrameLayout.LayoutParams(dp(82),dp(90)).apply {
+                    leftMargin = dp(i * 5)
+                    topMargin = dp(10 - i * 5)
+                })
+            }
+            val info = LinearLayout(host).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14),0,0,0)
+                addView(title)
+                addView(status)
+                addView(meta)
+                addView(rail, LinearLayout.LayoutParams(-1,dp(4)).apply { topMargin = dp(8) })
+            }
+            val head = LinearLayout(host).apply {
+                val stacked = resources.configuration.fontScale >= 1.5f && resources.configuration.screenWidthDp < 600
+                orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+                setPadding(dp(12),dp(12),dp(16),0)
+                addView(stack, LinearLayout.LayoutParams(dp(92),dp(100)))
+                if (stacked) info.setPadding(0,dp(8),0,0)
+                addView(info, if (stacked) LinearLayout.LayoutParams(-1,-2) else LinearLayout.LayoutParams(0,-2,1f))
+                setOnClickListener { toggle() }
+                isFocusable = true
+            }
+            container.addView(head, LinearLayout.LayoutParams(-1,-2))
+            container.addView(grid, LinearLayout.LayoutParams(-1,-2))
+            val actions = WrappingActionLayout(host,dp(4)).apply {
+                setPadding(dp(8),dp(6),dp(8),0)
+                for (b in listOf(resume,more,remove,cancel)) {
+                    b.setPadding(dp(9),dp(8),dp(9),dp(8))
+                    b.setSingleLine(false)
+                    b.ellipsize = null
+                    addView(b)
+                }
+            }
+            container.addView(actions, LinearLayout.LayoutParams(-1,-2))
+            container.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> updateVisibility() }
+        }
+
+        private fun tile(cover: Boolean) = BatchQueueTile(host,cover,{ queue?.store?.directory(it) }) { drawn ->
+            val current = queue?.store?.get(drawn.id) ?: return@BatchQueueTile
+            if (current.state != ExportJobState.COMPLETED || current.createdAt != drawn.createdAt ||
+                current.mediaUri != drawn.mediaUri || current.batch != drawn.batch ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@BatchQueueTile
+            val intent = current.batchPhotoIntent() ?: return@BatchQueueTile
+            container.haptic()
+            try {
+                startActivity(intent)
+            } catch (_: Exception) { toast(getString(R.string.toast_open)) }
+        }
+
+        private fun toggle() {
+            animateCardBounds(container,details=true)
+            val opening = expandedIds.add(key)
+            if (!opening) expandedIds.remove(key)
+            bind(model)
+            grid.animate().cancel()
+            grid.alpha = 1f
+            grid.translationY = 0f
+            if (opening && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                grid.alpha = .15f
+                grid.translationY = -dp(6).toFloat()
+                grid.animate().alpha(1f).translationY(0f).setDuration(180L)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            }
+        }
+
+        fun bind(row: BatchQueueRow) {
+            model = row
+            val receivingMore = row.tag.id in receiving
+            val working = key in busyBatches || historyFlow.busy
+            val active = row.running
+            val open = key in expandedIds
+            val ongoing = active != null || row.waiting || row.capturing || receivingMore
+            title.setTextColor(if (active == null) muted else accent)
+            val titleText = serial + "　" + getString(R.string.batch_queue_title, row.tag.total)
+            if (title.text != titleText) title.text = titleText
+            val statusText = when {
+                row.complete -> getString(R.string.batch_queue_done)
+                row.saved == 0 && active == null && row.waiting -> getString(R.string.text_8fb3a3261b43)
+                row.saved == 0 && row.cancelled == row.jobs.size -> getString(R.string.batch_queue_cancelled,row.cancelled)
+                else -> getString(R.string.batch_queue_saved,row.saved,row.tag.total)
+            }
+            if (status.text != statusText) status.text = statusText
+            val first = row.first
+            val format = when (first.format) {
+                dev.filmroom.io.ExportFormat.TIFF16 -> "TIFF"
+                dev.filmroom.io.ExportFormat.ULTRA_HDR -> "Ultra HDR"
+                else -> first.format.name
+            }
+            val size = when (row.edge) {
+                null -> getString(R.string.batch_queue_original)
+                2560 -> getString(R.string.text_6bea77acefb3)
+                4096 -> getString(R.string.flow_larger)
+                else -> "${row.edge} px"
+            }
+            val details = buildList {
+                if (active != null) add(getString(R.string.batch_queue_current,requireNotNull(active.batch).index+1,active.progress.label))
+                else if (row.capturing || (receivingMore && !row.complete)) add(getString(R.string.text_544c342feaf0))
+                if (row.paused > 0) add(getString(R.string.batch_queue_paused,row.paused))
+                if (row.failed > 0) add(getString(R.string.batch_queue_failed,row.failed))
+                if (row.failed + row.paused > 0) {
+                    val reasons = mutableSetOf<String>()
+                    for (item in row.jobs) {
+                        if (item.state != ExportJobState.FAILED &&
+                            !(item.state == ExportJobState.PAUSED && item.inputReady)) continue
+                        val reason = item.localizedMessage?.takeIf { it.isNotBlank() } ?: continue
+                        if (!reasons.add(reason)) continue
+                        add(getString(R.string.batch_queue_current,requireNotNull(item.batch).index+1,reason))
+                        if (!open) break
+                    }
+                }
+                if (row.cancelled > 0 && row.cancelled != row.jobs.size) add(getString(R.string.batch_queue_cancelled,row.cancelled))
+                if (!receivingMore && row.jobs.size < row.tag.total) add(getString(R.string.batch_queue_partial,row.tag.total-row.jobs.size))
+                if (isEmpty()) add("$format · $size · ${first.parameters.outputColorSpace}")
+            }.joinToString(" · ")
+            if (meta.text != details) meta.text = details
+            rail.visibility = if (ongoing && !row.complete) View.VISIBLE else View.GONE
+            rail.show(row.fraction)
+            for ((i,cover) in covers.withIndex()) {
+                val job = row.jobs.getOrNull(i)
+                cover.visibility = if (job == null) View.GONE else View.VISIBLE
+                if (job == null) cover.release() else cover.bind(job)
+            }
+            grid.visibility = if (open) View.VISIBLE else View.GONE
+            if (open) {
+                val ids = row.jobs.mapTo(hashSetOf()) { it.id }
+                tiles.keys.filterNot { it in ids }.forEach { id ->
+                    tiles.remove(id)?.let { it.release(); grid.removeView(it) }
+                }
+                for ((index, job) in row.jobs.withIndex()) {
+                    val view = tiles.getOrPut(job.id) { tile(false) }
+                    if (grid.getChildAt(index) !== view) {
+                        if (view.parent === grid) grid.removeView(view)
+                        grid.addView(view,index)
+                    }
+                    view.bind(job)
+                }
+            } else if (tiles.isNotEmpty()) {
+                tiles.values.forEach { it.release() }
+                tiles.clear()
+                grid.removeAllViews()
+            }
+            val moreText = if (open) HistoryText.COLLAPSE.text(host) else getString(R.string.batch_queue_expand,row.jobs.size)
+            if (more.text != moreText) {
+                more.text = moreText
+                more.setCompoundDrawablesRelative(BatchQueueChevron(accent,open).apply { setBounds(0,0,dp(18),dp(18)) },null,null,null)
+                more.compoundDrawablePadding = dp(5)
+            }
+            cancel.visibility = if (row.canCancel || receivingMore && !row.complete) View.VISIBLE else View.GONE
+            resume.visibility = if (row.canRetry && !ongoing) View.VISIBLE else View.GONE
+            cancel.isEnabled = !working
+            resume.isEnabled = !working
+            // A recoverable failure survives global clear. Only this group's explicit,
+            // warned record-removal confirmation may discard that retry opportunity.
+            remove.isEnabled = !working && !receivingMore && !row.canCancel
+            remove.alpha = if (remove.isEnabled) 1f else .28f
+            updateVisibility()
+        }
+
+        fun tileOffset(jobId: String?): Int {
+            val tile = jobId?.let { tiles[it] } ?: return 0
+            val lower = grid.top + tile.bottom
+            return if (lower <= scroll.height) 0 else grid.top + tile.top - dp(12)
+        }
+
+        fun updateReadStatus(jobs: List<ExportJob>) {
+            model = BatchQueueRow(jobs)
+        }
+
+        fun visibleCompletions(): List<ExportJob> {
+            if (!::model.isInitialized || model.saved == 0 || !status.isShown) return emptyList()
+            val visible = android.graphics.Rect()
+            val viewport = android.graphics.Rect()
+            if (!status.getGlobalVisibleRect(visible) || !scroll.getGlobalVisibleRect(viewport) ||
+                !visible.intersect(viewport) || visible.height() < minOf(status.height,dp(16))) return emptyList()
+            return model.jobs.filter { it.state == ExportJobState.COMPLETED && !it.completionViewed }
+        }
+
+        fun updateVisibility() {
+            covers.forEach { it.updateVisibility() }
+            tiles.values.forEach { it.updateVisibility() }
+        }
+
+        fun release() {
+            covers.forEach { it.release() }
+            tiles.values.forEach { it.release() }
+        }
+
+        private fun runBatchAction(retry: Boolean) {
+            val q = queue ?: return
+            val row = model
+            if (!busyBatches.add(key)) return
+            bind(row)
+            lifecycleScope.launch {
+                var lease: ExportQueue.IntakeLease? = null
+                try {
+                    if (retry) {
+                        val intake = ExportQueue.beginIntake(host)
+                        lease = intake
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            for (item in row.jobs) if (item.batchRetryable) q.retry(item.id,intake.generation)
+                        }
+                    } else q.cancelBatch(row.tag.id, allowResume = true)
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) { toast(getString(if (retry) R.string.toast_resume else R.string.toast_cancel_failed)) }
+                finally {
+                    lease?.close()
+                    busyBatches.remove(key)
+                    if (!isDestroyed) render(q.jobs.value)
+                }
+            }
+        }
+
+        private fun deleteRecords() {
+            val q = queue ?: return
+            if (!remove.isEnabled) return
+            val snapshots = q.historySnapshot(model.jobs.map { it.id }.toSet())
+            if (snapshots.size != model.jobs.size) { toast(HistoryText.PROTECTED.text(host)); return }
+            val warning = if (model.canRetry) "\n" + HistoryText.RETRY_WARNING.text(host) else ""
+            android.app.AlertDialog.Builder(host).setTitle(R.string.batch_queue_delete)
+                .setMessage(getString(R.string.batch_queue_records) + warning)
+                .setNegativeButton(HistoryText.CANCEL.text(host),null)
+                .setPositiveButton(HistoryText.DELETE.text(host)) { _,_ ->
+                    if (!busyBatches.add(key)) return@setPositiveButton
+                    bind(model)
+                    lifecycleScope.launch {
+                        try {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                val op = q.beginHistoryRemoval(snapshots,deletePhotos=false)
+                                try {
+                                    check(op.targets.size == snapshots.size)
+                                    for (snapshot in op.targets) check(q.removeHistoryRecord(op,snapshot))
+                                    q.store.updateHistoryOperation(op.copy(status="finished"))
+                                } finally { q.store.releaseHistory(op) }
+                            }
+                        } catch (e: CancellationException) { throw e }
+                          catch (_: Exception) { toast(HistoryText.FAILED.text(host)) }
+                        finally {
+                            busyBatches.remove(key)
+                            if (!isDestroyed) render(q.jobs.value)
+                        }
+                    }
+                }.show()
+        }
+    }
+
     private inner class JobCard(private val id:String,private val number:Int) {
         var working=false
         private var latest:ExportJob?=null
@@ -639,7 +976,7 @@ class ExportQueueActivity : ComponentActivity() {
             val concise=job.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY,ExportJobState.COMPLETED,ExportJobState.CANCELLED) && id !in expandedIds && !finishingPresentation
             if(compact!=concise) {
                 val anchor=if(compact!=null && scroll.scrollY>0 && container.bottom<=scroll.scrollY)
-                    cards.entries.firstOrNull{it.value.container.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.container.top)} else null
+                    orderedRows.entries.firstOrNull{it.value.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.top)} else null
                 if(compact==false && concise && job.state==ExportJobState.COMPLETED && facts.visibility!=View.VISIBLE)
                     animateCardBounds(container)
                 compact=concise
@@ -653,7 +990,7 @@ class ExportQueueActivity : ComponentActivity() {
                     if(concise){marginStart=dp(12);topMargin=dp(12);if(!horizontal)marginEnd=dp(12)}
                 }
                 info.layoutParams=if(horizontal)LinearLayout.LayoutParams(0,-2,1f)else LinearLayout.LayoutParams(-1,-2)
-                anchor?.let{saved->afterRowsLayout{cards[saved.first]?.let{scroll.scrollTo(0,it.container.top+saved.second)}}}
+                anchor?.let{saved->afterRowsLayout{orderedRows[saved.first]?.let{scroll.scrollTo(0,it.top+saved.second)}}}
             }
             return concise
         }

@@ -1,0 +1,23 @@
+<resources>
+    <string name="bp_sync">同步</string>
+    <string name="bp_sync_hint">同步当前参数到其他照片</string>
+    <string name="bp_collapse">收起</string>
+    <string name="bp_collapse_hint">收起照片条</string>
+    <string name="bp_expand">展开照片条</string>
+    <string name="bp_add">添加照片</string>
+    <string name="bp_manage">管理照片</string>
+    <string name="bp_first">已经是第一张</string>
+    <string name="bp_last">已经是最后一张</string>
+    <string name="bp_swipe">原始倍率下左右滑动切图</string>
+    <string name="bp_hide_tools">收起调参面板</string>
+    <string name="bp_show_tools">展开调参面板</string>
+    <string name="bp_remove_note">仅从本组移除，原片不受影响。至少保留一张。</string>
+    <string name="bp_pick">选择%1$s</string>
+    <string name="bp_unpick">取消选择%1$s</string>
+    <string name="bp_count">已选 %1$d / %2$d 张</string>
+    <string name="bp_all">全选</string>
+    <string name="bp_clear">取消全选</string>
+    <string name="bp_remove">移除 %1$d 张</string>
+    <string name="bp_removed">已移除 %1$d 张</string>
+    <string name="bp_position">位置</string>
+</resources>

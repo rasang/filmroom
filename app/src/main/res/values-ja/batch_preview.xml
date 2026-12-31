@@ -1,0 +1,23 @@
+<resources>
+    <string name="bp_sync">同期</string>
+    <string name="bp_sync_hint">現在の設定を他の写真に同期</string>
+    <string name="bp_collapse">閉じる</string>
+    <string name="bp_collapse_hint">写真一覧を閉じる</string>
+    <string name="bp_expand">写真一覧を開く</string>
+    <string name="bp_add">写真を追加</string>
+    <string name="bp_manage">写真を管理</string>
+    <string name="bp_first">最初の写真です</string>
+    <string name="bp_last">最後の写真です</string>
+    <string name="bp_swipe">等倍で左右にスワイプして写真を切り替える</string>
+    <string name="bp_hide_tools">調整パネルを閉じる</string>
+    <string name="bp_show_tools">調整パネルを開く</string>
+    <string name="bp_remove_note">このグループからのみ削除します。元の写真は残ります。少なくとも1枚残してください。</string>
+    <string name="bp_pick">%1$s を選択</string>
+    <string name="bp_unpick">%1$s の選択を解除</string>
+    <string name="bp_count">%1$d / %2$d 枚を選択</string>
+    <string name="bp_all">すべて選択</string>
+    <string name="bp_clear">選択を解除</string>
+    <string name="bp_remove">%1$d 枚を外す</string>
+    <string name="bp_removed">%1$d 枚を外しました</string>
+    <string name="bp_position">位置</string>
+</resources>

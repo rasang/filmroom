@@ -1,0 +1,20 @@
+<resources>
+    <string name="batch_queue_title">一括書き出し · %1$d 枚</string>
+    <string name="batch_queue_saved">保存済み %1$d / %2$d 枚</string>
+    <string name="batch_queue_done">すべて保存済み</string>
+    <string name="batch_queue_current">%1$d 枚目 · %2$s</string>
+    <string name="batch_queue_cancelled">%1$d 枚をキャンセル</string>
+    <string name="batch_queue_paused">%1$d 枚を一時停止</string>
+    <string name="batch_queue_failed">%1$d 枚失敗</string>
+    <string name="batch_queue_partial">%1$d 枚はキューに追加されませんでした</string>
+    <string name="batch_queue_expand">%1$d 枚を表示</string>
+    <string name="batch_queue_resume">残りを再開</string>
+    <string name="batch_queue_cancel">残りをキャンセル</string>
+    <string name="batch_queue_confirm">残りの書き出しをキャンセルしますか？</string>
+    <string name="batch_queue_message">保存済みの写真と元画像は残ります。</string>
+    <string name="batch_queue_delete">このグループの履歴を削除しますか？</string>
+    <string name="batch_queue_records">履歴からグループを削除します。写真は残ります。</string>
+    <string name="batch_queue_open">%1$d 枚目をギャラリーで開く</string>
+    <string name="batch_queue_original">元のサイズ</string>
+    <string name="batch_queue_missing">表示不可</string>
+</resources>

@@ -295,7 +295,13 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private val scale=ScaleGestureDetector(context,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){
         override fun onScale(detector:ScaleGestureDetector):Boolean { pinch(detector.scaleFactor.toDouble(),detector.focusX.toDouble(),detector.focusY.toDouble());return true }
     })
+    internal var onPreviewTap:(()->Unit)?=null
     private val taps=GestureDetector(context,object:GestureDetector.SimpleOnGestureListener(){
+        override fun onSingleTapConfirmed(e:MotionEvent):Boolean {
+            if(compositionEditing || disposed || !isAttachedToWindow || viewport.zoom>1.0)return false
+            onPreviewTap?.invoke() ?: return false
+            return true
+        }
         override fun onDown(e:MotionEvent)=true
         override fun onDoubleTap(e:MotionEvent):Boolean {
             if(compositionEditing)return true
