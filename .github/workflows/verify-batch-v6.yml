@@ -1,4 +1,4 @@
-name: Filmroom history restart and preview verification
+name: Filmroom native detail preview verification
 on:
   push:
     branches: ['review/batch-v6-4e956d9']
@@ -53,29 +53,20 @@ jobs:
               done
             done
           done
-      - name: Run opt-in history persistence and rendering tests
+      - name: Build Linux JNI engine
         run: |
-          export HISTORY_RESTART_ROOT="$RUNNER_TEMP/queue-restart"
-          export HISTORY_OUT="$RUNNER_TEMP/queue-ui"
-          export FILMROOM_CROP_VIEW_QA_DIR="$RUNNER_TEMP/crop-ui"
-          mkdir -p "$HISTORY_RESTART_ROOT" "$HISTORY_OUT" "$FILMROOM_CROP_VIEW_QA_DIR"
-          run_test() {
-            bash gradlew --max-workers=2 :app:testDebugUnitTest --tests "$1"
-            python3 - <<'PY'
-          from glob import glob
-          import xml.etree.ElementTree as ET
-          files = glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")
-          assert len(files)==1
-          t=ET.parse(files[0]).getroot()
-          print(t.attrib["name"],t.attrib["tests"],t.attrib["failures"],t.attrib["errors"])
-          assert int(t.attrib["tests"]) > 0 and int(t.attrib["skipped"]) == 0
-          PY
-          }
-          run_test '*ExportHistoryRestartWriteHostTest'
-          run_test '*ExportHistoryRestartReadHostTest'
-          run_test '*CropViewVisualAndRoiHostTest.actualPhotoViewVisualSheetOptional'
-          export HISTORY_PREVIEW_PHOTO="$FILMROOM_CROP_VIEW_QA_DIR/contact-sheet.png"
-          run_test '*ExportHistoryProductionPreviewHostTest'
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install 1.94.0 --profile minimal
+          cd native
+          cargo +1.88.0 build -p film-engine --locked --release --features precision-f64 --lib -j 3
+      - name: Test native preview underlay, zoom and cleanup
+        run: |
+          export FILMROOM_HOST_JNI_DIR="$PWD/native/target/release"
+          export FILMROOM_DETAIL_DATA="$RUNNER_TEMP/engine-data"
+          mkdir -p "$FILMROOM_DETAIL_DATA"
+          cp -R native/data/. "$FILMROOM_DETAIL_DATA/"
+          cp native/DATA_MANIFEST.json "$FILMROOM_DETAIL_DATA/manifest.json"
+          bash gradlew --max-workers=2 -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests '*RealLocalDetailPhotoViewHostTest'
       - name: Test summary
         if: always()
         run: |
