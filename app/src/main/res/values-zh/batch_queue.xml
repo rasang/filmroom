@@ -1,0 +1,19 @@
+<resources>
+    <string name="batch_queue_title">批量导出 · %1$d 张</string>
+    <string name="batch_queue_saved">已保存 %1$d / %2$d 张</string>
+    <string name="batch_queue_done">已全部保存</string>
+    <string name="batch_queue_current">第 %1$d 张 · %2$s</string>
+    <string name="batch_queue_cancelled">已取消 %1$d 张</string>
+    <string name="batch_queue_paused">已暂停 %1$d 张</string>
+    <string name="batch_queue_failed">失败 %1$d 张</string>
+    <string name="batch_queue_partial">仅有 %1$d 条记录</string>
+    <string name="batch_queue_expand">展开 %1$d 张</string>
+    <string name="batch_queue_resume">继续剩余</string>
+    <string name="batch_queue_cancel">取消剩余</string>
+    <string name="batch_queue_confirm">取消剩余导出？</string>
+    <string name="batch_queue_message">已保存的照片会保留，原片不受影响。</string>
+    <string name="batch_queue_delete">删除这组记录？</string>
+    <string name="batch_queue_records">整组记录将从列表移除，照片会保留。</string>
+    <string name="batch_queue_open">在系统相册查看第 %1$d 张</string>
+    <string name="batch_queue_original">原尺寸</string>
+</resources>

@@ -86,9 +86,12 @@ class PhotoSource internal constructor(
         val file=linearFile ?: localFile
         return "$previewSnapshotGeneration:${file.length()}:${file.lastModified()}"
     }
-    internal val originalReuse=dev.filmroom.engine.OriginalReuseOwner()
-    internal val detailGridCache=DetailGridCache()
-    internal val originalGridCache=DetailGridCache(original=true)
+    @Volatile internal var originalReuse=dev.filmroom.engine.OriginalReuseOwner()
+        private set
+    @Volatile internal var detailGridCache=DetailGridCache()
+        private set
+    @Volatile internal var originalGridCache=DetailGridCache(original=true)
+        private set
     private fun releaseDetailCaches(){
         try{detailGridCache.close()}finally{try{originalGridCache.close()}finally{originalReuse.close()}}
     }
@@ -129,6 +132,22 @@ class PhotoSource internal constructor(
             }
         }
     }
+    // The same private source can become current again. Readers that already own
+    // a tile keep their leases; do not unlink the input or retain N preview grids.
+    internal fun parkPreview() {
+        synchronized(previewCacheLock) {
+            cachedLinearPreview = null
+            previousLinearPreview = null
+        }
+        val detail = detailGridCache
+        val original = originalGridCache
+        val reuse = originalReuse
+        detailGridCache = DetailGridCache()
+        originalGridCache = DetailGridCache(original = true)
+        originalReuse = dev.filmroom.engine.OriginalReuseOwner()
+        try { detail.close() } finally { try { original.close() } finally { reuse.close() } }
+    }
+
     /** Drop cache ownership, not native memory: in-flight readers keep their own references. */
     internal fun clearLinearPreview(){try{releaseDetailCaches()}finally{synchronized(previewCacheLock){previewCacheReleased=true;cachedLinearPreview=null;previousLinearPreview=null}}}
 

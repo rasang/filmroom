@@ -477,6 +477,7 @@ class EditHistory(initial: EditorState = EditorState(), initialDrafts: BorderDra
         present = Entry(next, drafts)
         future.clear()
     }
+    internal fun clearRedo() = future.clear()
     fun undo() { if(canUndo) { future.addLast(present); present=previous.removeLast() } }
     fun redo() { if(canRedo) { previous.addLast(present); present=future.removeLast() } }
 }

@@ -1,0 +1,19 @@
+<resources>
+    <string name="batch_queue_title">일괄 내보내기 · %1$d장</string>
+    <string name="batch_queue_saved">%1$d / %2$d장 저장됨</string>
+    <string name="batch_queue_done">모두 저장됨</string>
+    <string name="batch_queue_current">%1$d번째 · %2$s</string>
+    <string name="batch_queue_cancelled">%1$d장 취소됨</string>
+    <string name="batch_queue_paused">%1$d장 일시 중지</string>
+    <string name="batch_queue_failed">%1$d장 실패</string>
+    <string name="batch_queue_partial">기록 %1$d개만 있음</string>
+    <string name="batch_queue_expand">%1$d장 펼치기</string>
+    <string name="batch_queue_resume">나머지 계속</string>
+    <string name="batch_queue_cancel">나머지 취소</string>
+    <string name="batch_queue_confirm">나머지 내보내기를 취소할까요?</string>
+    <string name="batch_queue_message">저장된 사진과 원본이 유지됩니다.</string>
+    <string name="batch_queue_delete">이 그룹의 기록을 삭제할까요?</string>
+    <string name="batch_queue_records">목록에서 그룹만 삭제하고 사진은 유지합니다.</string>
+    <string name="batch_queue_open">갤러리에서 %1$d번째 사진 보기</string>
+    <string name="batch_queue_original">원본 크기</string>
+</resources>

@@ -78,7 +78,35 @@ class ExportQueue internal constructor(private val context:Context,private val p
 
     private val captures=java.util.concurrent.ConcurrentHashMap<String,Deferred<ExportJob>>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
-    suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null,liveExportQuality:EffectExportQuality=EffectExportQuality.ORIGINAL):ExportJob=withContext(Dispatchers.IO) {
+    // An explicit group cancel also closes the gate for photos not yet submitted by the editor.
+    private val batchGates = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
+    private val intakeIds = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
+    internal val batchIntakes: kotlinx.coroutines.flow.StateFlow<Set<String>> = intakeIds
+
+    @Synchronized private fun batchGate(id: String): java.util.concurrent.atomic.AtomicBoolean =
+        batchGates.getOrPut(id) { java.util.concurrent.atomic.AtomicBoolean(false) }
+            .also { intakeIds.value = intakeIds.value + id }
+
+    fun isBatchCancelled(id: String): Boolean = batchGates[id]?.get() == true
+
+    @Synchronized fun finishBatchIntake(id: String) {
+        batchGates.remove(id)
+        intakeIds.value = intakeIds.value - id
+    }
+
+    suspend fun cancelBatch(id: String) = withContext(NonCancellable + Dispatchers.IO) {
+        batchGates[id]?.set(true)
+        // Cancel queued work first so the worker cannot immediately start another after stopping.
+        val remaining = jobs.value.filter { it.batch?.id == id && it.batchCancellable }
+            .sortedBy { it.state == ExportJobState.RUNNING }
+        for (job in remaining) {
+            if (store.get(job.id)?.batchCancellable == true) cancel(job.id)
+        }
+    }
+
+    suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null,liveExportQuality:EffectExportQuality=EffectExportQuality.ORIGINAL,batch:BatchTag?=null):ExportJob=withContext(Dispatchers.IO) {
+        val stop = batch?.let { batchGate(it.id) }
+        if (stop?.get() == true) throw CancellationException("Batch cancelled")
         require(quality in 1..100)
         require(format!=ExportFormat.ULTRA_HDR || liveEffect==null)
         require(source.rawProfileCorrections==null || source.rawProfileCorrections==parameters.profileCorrections)
@@ -103,12 +131,15 @@ class ExportQueue internal constructor(private val context:Context,private val p
         val generation=currentCoroutineContext()[ExportIntakeGeneration]?.generation ?: pauseGeneration.get()
         intakes.incrementAndGet()
         val task=captureScope.async(start=CoroutineStart.LAZY) {storageLock.withLock {
+            if (stop?.get() == true) throw CancellationException("Batch cancelled")
             val dir=store.directory(id);check(dir.mkdirs())
             val snapshot=File(dir,when(kind){"LINEAR"->"input.rgb";"LINEAR_SOURCE"->"source.rgb";else->"source.image"})
             var durable=false;var accepted=false
-            val draft=ExportJob(id,maxOf(System.currentTimeMillis(),(jobs.value.maxOfOrNull{it.createdAt} ?: 0L)+1),parameters.copy(),size.width,size.height,format,quality,state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_544c342feaf0),messageUi=UiMessage.of(R.string.text_544c342feaf0),inputReady=false,inputKind=kind,sourceWidth=source.originalWidth,sourceHeight=source.originalHeight,maxEdge=maxEdge,requestGeneration=generation,photoMetadata=source.photoMetadata.toJson(),metadataWarning=source.photoMetadata.warning,border=border,crop=crop,originalUri=source.originalUri,liveEffect=liveEffect?.name,liveExportQuality=liveExportQuality)
+            val draft=ExportJob(id,maxOf(System.currentTimeMillis(),(jobs.value.maxOfOrNull{it.createdAt} ?: 0L)+1),parameters.copy(),size.width,size.height,format,quality,state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_544c342feaf0),messageUi=UiMessage.of(R.string.text_544c342feaf0),inputReady=false,inputKind=kind,sourceWidth=source.originalWidth,sourceHeight=source.originalHeight,maxEdge=maxEdge,requestGeneration=generation,photoMetadata=source.photoMetadata.toJson(),metadataWarning=source.photoMetadata.warning,border=border,crop=crop,originalUri=source.originalUri,liveEffect=liveEffect?.name,liveExportQuality=liveExportQuality,batch=batch)
             try {
-                store.update(draft);accepted=true;runCatching{onAccepted(draft)};beforeCapture(draft)
+                store.update(draft);accepted=true;runCatching{onAccepted(draft)}
+                if (stop?.get() == true) throw CancellationException("Batch cancelled")
+                beforeCapture(draft)
                 val bytes=opened.channel.size()
                 val captureReserve=bytes+64L*1024*1024+reservedBytes.get()
                 encodedCache.trimForReserve(captureReserve){android.os.StatFs(dir.path).availableBytes}
@@ -138,7 +169,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 draft.copy(state=if(paused)ExportJobState.PAUSED else ExportJobState.PENDING,message=if(startupBlocked)STARTUP_BLOCKED_MESSAGE else if(paused)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b)else null,messageUi=if(startupBlocked)UiMessage.of(R.string.text_31912f0eff0f)else if(paused)UiMessage.of(R.string.text_bb72ee12ba8b)else null,inputReady=true).also{ready->store.completeInput(ready);durable=true;runCatching{onEnqueued(ready)}}
             } catch(t:Throwable) {
                 if(!durable)withContext(NonCancellable) {
-                    if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
+                    if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else if(stop?.get()==true)old.copy(state=ExportJobState.CANCELLED,message=null,messageUi=null) else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
                     else dir.deleteRecursively()
                 }
                 throw t

@@ -40,6 +40,7 @@ data class ExportJob(
     val livePublishedNames:List<String> = emptyList(),
     val liveExportQuality: EffectExportQuality = EffectExportQuality.ORIGINAL,
     val liveOutputSize: EffectExportSize? = null,
+    val batch: BatchTag? = null,
 ) {
     /** Render app-owned messages in the current language; legacy prose is diagnostics only. */
     val localizedMessage:String? get() {
@@ -316,6 +317,7 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
         fun newId()=UUID.randomUUID().toString()
         private fun validId(id:String)=runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false)
         private fun encode(j:ExportJob)=JSONObject().apply {
+            j.batch?.let { put("batchId",it.id); put("batchIndex",it.index); put("batchTotal",it.total) }
             put("originalUri",j.originalUri);put("outputName",j.outputName);put("border",j.border?.json());put("crop",j.crop?.json());put("photoMetadata",j.photoMetadata);put("exportMillis",j.exportMillis);put("metadataWarning",j.metadataWarning);
             put("liveEffect",j.liveEffect);if(j.livePublishedUris.isNotEmpty())put("livePublishedUris",org.json.JSONArray(j.livePublishedUris));if(j.livePublishedNames.isNotEmpty())put("livePublishedNames",org.json.JSONArray(j.livePublishedNames))
             if (j.liveExportQuality != EffectExportQuality.ORIGINAL) put("liveExportQuality", j.liveExportQuality.name)
@@ -364,7 +366,11 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
                 j.optString("metadataWarning").takeIf{it.isNotEmpty()}?.take(256),
                 border,crop,UiMessage.fromJson(j.optJSONObject("messageUi")),j.optString("outputName").takeIf{it.isNotEmpty()},originalUri=dev.filmroom.io.OriginalPhotoUri.sanitize(j.optString("originalUri").takeIf{it.isNotEmpty()}),liveEffect=liveEffect,livePublishedUris=j.optJSONArray("livePublishedUris")?.let{a->(0 until a.length()).map{a.getString(it)}} ?: emptyList(),livePublishedNames=j.optJSONArray("livePublishedNames")?.let{a->(0 until a.length()).map{a.getString(it)}} ?: emptyList(),
                 liveExportQuality=EffectExportQuality.valueOf(j.optString("liveExportQuality",EffectExportQuality.ORIGINAL.name)),
-                liveOutputSize=j.optJSONObject("liveOutputSize")?.let { EffectExportSize(it.getInt("width"), it.getInt("height")) })
+                liveOutputSize=j.optJSONObject("liveOutputSize")?.let { EffectExportSize(it.getInt("width"), it.getInt("height")) },
+                // A corrupt optional grouping field must never invalidate an otherwise recoverable job.
+                batch=if (!j.has("batchId")) null else runCatching {
+                    BatchTag(j.getString("batchId"), j.getInt("batchIndex"), j.getInt("batchTotal"))
+                }.getOrNull())
         }
     }
 }

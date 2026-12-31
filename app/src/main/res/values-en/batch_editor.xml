@@ -1,0 +1,11 @@
+<resources>
+    <string name="batch_import_result">Imported %1$d of %2$d. Other photos could not be read.</string>
+    <string name="batch_queued_result">Queued %1$d of %2$d photos</string>
+    <string name="batch_save_title">Batch export</string>
+    <string name="batch_save_count">%1$d of %2$d selected</string>
+    <string name="batch_save_go">Export %1$d</string>
+    <string name="batch_save_select">Select all</string>
+    <string name="batch_save_clear">Deselect all</string>
+    <string name="batch_save_limit">Long edge up to %1$d px</string>
+    <string name="batch_save_about">Each photo keeps its film, adjustments and crop. Format, quality, color space and size apply to the selection.</string>
+</resources>

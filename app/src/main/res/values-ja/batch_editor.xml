@@ -1,0 +1,11 @@
+<resources>
+    <string name="batch_import_result">%2$d 枚中 %1$d 枚を読み込みました。残りは読み込めませんでした。</string>
+    <string name="batch_queued_result">%2$d 枚中 %1$d 枚をキューに追加</string>
+    <string name="batch_save_title">一括書き出し</string>
+    <string name="batch_save_count">%2$d 枚中 %1$d 枚を選択</string>
+    <string name="batch_save_go">%1$d 枚を書き出す</string>
+    <string name="batch_save_select">すべて選択</string>
+    <string name="batch_save_clear">すべて解除</string>
+    <string name="batch_save_limit">長辺は最大 %1$d px</string>
+    <string name="batch_save_about">フィルム、補正、構図は写真ごとに保持されます。形式、画質、色空間、サイズは選択した写真に共通です。</string>
+</resources>

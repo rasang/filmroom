@@ -43,6 +43,7 @@ data class EditorUiState(
     val exporting:Boolean=false, val cancelling:Boolean=false, val exportSpaceNote:String?=null,
     val exportProgress:ExportDisplayProgress?=null,
     internal val borderDrafts: BorderDrafts = BorderDrafts(),
+    internal val batchRevision: Long = 0,
 ) {
     internal val disabledBorder get() = borderDrafts.disabled
     internal fun draftsFor(next: EditorState) =
@@ -246,6 +247,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     inactive135 = Format135.entries.firstOrNull { it.name == session["inactive135"] },
                     inactive120 = MediumFormat.entries.firstOrNull { it.name == session["inactive120"] })
                 history=EditHistory(restoredParameters,drafts)
+                entries[key] = BatchEntry(p.source, history, null)
                 filmGuide.startOnce()
                 mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,borderDrafts=drafts,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
                 // A changed RAW development policy may have produced a new owned spool.
@@ -273,69 +275,257 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     fun retryRecovery(){if(mutable.value.recoveryFailed)recoveryGate?.retry()}
     fun dismissImportFailure(){mutable.value=mutable.value.copy(importFailure=null)}
-    fun importPhoto(uri: Uri, origin: dev.filmroom.diagnostics.ImportOrigin = dev.filmroom.diagnostics.ImportOrigin.UNKNOWN) {
-        compositionGestureActive=false
-        if(!mutable.value.startupReady||mutable.value.busy!=null) return
-        mutable.value=mutable.value.copy(restoreRetryAvailable=false)
+    private val entries = linkedMapOf<String, BatchEntry>()
+    private val timeline = BatchTimeline()
+    internal var stripExpanded = false
+    internal var toolsCollapsed = false
+    internal val currentPhotoId: String get() = mutable.value.photo?.cacheKey.orEmpty()
+    internal val batchPhotos: List<BatchPhoto> get() {
+        if (entries.isEmpty()) return emptyList()
+        return entries.values.map { it.snapshot() }
+    }
+    private fun entryHistory(id: String) = entries[id]?.history
+    private fun changedBatch() {
+        val state = mutable.value
+        mutable.value = state.copy(batchRevision = state.batchRevision + 1,
+            canUndo = timeline.canUndo, canRedo = timeline.canRedo)
+    }
+
+    internal fun applyBatchSync(changes: Map<String, EditorState>) {
+        val state = mutable.value
+        if (!state.editable || state.compositionEditing || trialActive) return
+        val ids = mutableSetOf<String>()
+        for ((id, params) in changes) {
+            if (id == currentPhotoId) continue
+            val target = entries[id]?.history ?: continue
+            if (params == target.current) continue
+            target.update(params)
+            ids += id
+        }
+        if (ids.isEmpty()) return
+        timeline.commit(ids, ::entryHistory)
+        changedBatch()
+    }
+
+    private fun moveBatchHistory(forward: Boolean) {
+        if (!mutable.value.editable) return
+        if (mutable.value.compositionEditing) { cancelComposition(); return }
+        if (entries.isEmpty()) {
+            if (forward) history.redo() else history.undo()
+            applyHistory()
+            return
+        }
+        val changed = timeline.move(forward, ::entryHistory)
+        if (currentPhotoId in changed) applyHistory() else if (changed.isNotEmpty()) changedBatch()
+    }
+
+    private fun forgetEntries(ids: Set<String>) {
+        timeline.forget(ids)
+        for (id in ids) entries.remove(id)?.let { repository.discard(it.source) }
+        if (entries.size < 2) stripExpanded = false
+    }
+
+    internal fun removeBatchPhoto(id: String) = removeBatchPhotos(setOf(id))
+
+    internal fun removeBatchPhotos(ids: Set<String>) {
+        if (!mutable.value.editable || mutable.value.compositionEditing || trialActive) return
+        val selected = entries.keys.intersect(ids)
+        if (selected.isEmpty() || selected.size >= entries.size) return
+        if (currentPhotoId in selected) {
+            // Do not unlink the current input until its replacement has decoded.
+            switchPhoto(entries.keys.first { it !in selected }, selected)
+        } else {
+            stopSwitch()
+            forgetEntries(selected)
+            changedBatch()
+        }
+    }
+
+    private var switchJob: Job? = null
+    private var selectionEpoch = 0L
+    private fun stopSwitch() {
+        selectionEpoch++
+        switchJob?.cancel()
+        switchJob = null
+    }
+
+    internal fun selectBatchPhoto(id: String) = switchPhoto(id, emptySet())
+
+    private fun switchPhoto(id: String, removing: Set<String>) {
+        val state = mutable.value
+        if (!state.editable || state.compositionEditing || trialActive) return
+        val target = entries[id] ?: return
+        stopSwitch()
+        if (id == currentPhotoId) return
+        val epoch = selectionEpoch
+        switchJob = viewModelScope.launch {
+            var next: Bitmap? = null
+            var interrupted = false
+            try {
+                val source = target.source
+                next = source.retainDetailSource().use { repository.decode(source, ENGINE_EDGE) }
+                ensureActive()
+                if (epoch != selectionEpoch || entries[id] !== target || !mutable.value.editable ||
+                    mutable.value.compositionEditing || trialActive) return@launch
+                detailInvalidator?.invoke()
+                generation++
+                pendingScientificRender = null
+                pendingRefinement = null
+                interrupted = true
+                cancelPreviewEngine()
+                renderJob?.cancelAndJoin()
+                ensureActive()
+                if (epoch != selectionEpoch || !mutable.value.editable || mutable.value.compositionEditing ||
+                    trialActive) return@launch
+                parkCurrent()
+                clearProcessedCache()
+                trimRefinedCache()
+                parameterDrag = null
+                compositionGestureActive = false
+                compositionBaseline = null
+                history = target.history
+                forgetEntries(removing)
+                mutable.value = EditorUiState(photo = source, original = next, parameters = history.current,
+                    borderDrafts = history.borderDrafts, canUndo = timeline.canUndo,
+                    canRedo = timeline.canRedo, engineUnavailable = engine.unavailable,
+                    messageAttempt = mutable.value.messageAttempt, batchRevision = mutable.value.batchRevision + 1)
+                next = null
+                interrupted = false
+                saveSession()
+                renderLoadedPhoto()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (epoch == selectionEpoch) {
+                    val reason = (e as? PhotoException)?.uiMessage
+                        ?: dev.filmroom.i18n.UiMessage.of(R.string.text_c976e3b99689)
+                    mutable.value = mutable.value.copy(messageUi = reason, message = reason.render(),
+                        messageAttempt = mutable.value.messageAttempt + 1)
+                }
+            } finally {
+                next?.recycle()
+                if (interrupted && !previewSchedulerClosed && mutable.value.editable &&
+                    mutable.value.photo === state.photo && renderJob?.isActive != true) renderLoadedPhoto()
+            }
+        }
+    }
+
+    private fun parkCurrent() {
+        val photo = mutable.value.photo ?: return
+        val current = entries[photo.cacheKey] ?: return
+        current.source = photo
+        if (current.thumbnail == null) current.thumbnail = batchThumbnail(mutable.value.original)
+        photo.parkPreview()
+    }
+    fun importPhoto(uri: Uri, origin: ImportOrigin = ImportOrigin.UNKNOWN) =
+        importPhotos(listOf(uri), origin)
+
+    internal fun importPhotos(uris: List<Uri>, origin: ImportOrigin) {
+        if (uris.isEmpty() || !mutable.value.startupReady || mutable.value.busy != null || trialActive) return
+        stopSwitch()
+        compositionGestureActive = false
+        mutable.value = mutable.value.copy(restoreRetryAvailable = false)
         detailInvalidator?.invoke()
-        // Capture the editing preference once. A failed/cancelled import never adopts this state.
-        // A size preview on the composition rail is provisional until confirmed.
-        val previousParameters=compositionBaseline ?: mutable.value.parameters
-        // A fresh photo with reset enabled also starts without a border. Toolbar preset restore
-        // intentionally keeps its existing presentation policy; do not change processingPreset.
+        val previousParameters = compositionBaseline ?: mutable.value.parameters
         val reset = EditorPreferences(getApplication()).resetOnImport
         val drafts = if (reset) BorderDrafts() else mutable.value.borderDrafts
-        val startingParameters = if (reset)
-            processingPreset(previousParameters).selectFilmBorder(false)
-        else previousParameters
+        val startingParameters = if (reset) processingPreset(previousParameters).selectFilmBorder(false)
+            else previousParameters
         val importParameters = startingParameters.forLiveSessionRestore().copy(
             imprint = startingParameters.imprint.forNewPhoto(), composition = CompositionTransform(), crop = CropSettings()
         )
-        operationJob=viewModelScope.launch {
-            mutable.value=mutable.value.copy(importFailure=null,importAttempt=mutable.value.importAttempt+1,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_1663134e88db),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1663134e88db),messageUi=null,messageIsDiagnostic=false,message=null,compare=false,messageAttempt=mutable.value.messageAttempt+1)
-            var loaded: LoadedPhoto?=null
-            var adopted=false
+        operationJob = viewModelScope.launch {
+            val importing = dev.filmroom.i18n.UiMessage.of(R.string.text_1663134e88db)
+            mutable.value = mutable.value.copy(importFailure = null, importAttempt = mutable.value.importAttempt+1,
+                busyUi = importing, busy = importing.render(), messageUi = null, messageIsDiagnostic = false,
+                message = null, compare = false, messageAttempt = mutable.value.messageAttempt + 1)
+            val staged = mutableListOf<BatchEntry>()
+            var firstPreview: Bitmap? = null
+            var adopted = false
+            var failure: Exception? = null
             beginImportPreparation(importParameters)
             try {
-                OperationTrace.run(Operation.IMPORT,SafeInfo(importDiagnostic=dev.filmroom.diagnostics.ImportDiagnosticInfo(origin))) { trace ->
-                val newPhoto=repository.import(uri,ENGINE_EDGE,origin,profileCorrections=importParameters.profileCorrections) { info ->
-                    trace.mark(Stage.IMPORT_INPUT,SafeInfo(importDiagnostic=info))
+                for ((index, uri) in uris.withIndex()) {
+                    ensureActive()
+                    if (uris.size > 1) mutable.value = mutable.value.copy(busyUi = null,
+                        busy = importing.render() + "  " + (index + 1) + " / " + uris.size)
+                    var pending: LoadedPhoto? = null
+                    try {
+                        OperationTrace.run(Operation.IMPORT, SafeInfo(importDiagnostic = ImportDiagnosticInfo(origin))) { trace ->
+                            val loaded = repository.import(uri, if (staged.isEmpty()) ENGINE_EDGE else 152,
+                                origin, profileCorrections = importParameters.profileCorrections) { info ->
+                                trace.mark(Stage.IMPORT_INPUT, SafeInfo(importDiagnostic = info))
+                            }
+                            pending = loaded
+                            val source = loaded.source
+                            trace.mark(Stage.DECODE_HEADER, SafeInfo(width = source.originalWidth, height = source.originalHeight,
+                                metadataIssues = source.photoMetadata.issues, metadataPhase = MetadataIssuePhase.READ_VALIDATION,
+                                captureTimeBasis = source.photoMetadata.diagnosticDateBasis))
+                            val first = staged.isEmpty()
+                            if (first) idlePrewarmer.end()
+                            val thumb = if (!first) loaded.preview else if (entries.isEmpty() && uris.size == 1) null
+                                else batchThumbnail(loaded.preview)
+                            val entry = BatchEntry(source, EditHistory(importParameters, drafts), thumb)
+                            if (first) firstPreview = loaded.preview
+                            staged.add(entry)
+                            pending = null
+                            trace.commitState()
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                val grant = OriginalPhotoAccess.retain(getApplication(), uri, origin)
+                                trace.mark(Stage.IMPORT_INPUT, SafeInfo(importDiagnostic = ImportDiagnosticInfo(originalPhotoGrant = grant)))
+                            }
+                        }
+                    } catch (c: CancellationException) { throw c }
+                    catch (e: Exception) { failure = e }
+                    finally { pending?.let { it.preview.recycle(); repository.discard(it.source) } }
                 }
-                loaded=newPhoto
-                idlePrewarmer.end()
-                trace.mark(Stage.DECODE_HEADER,SafeInfo(width=newPhoto.source.originalWidth,height=newPhoto.source.originalHeight,metadataIssues=newPhoto.source.photoMetadata.issues,metadataPhase=dev.filmroom.diagnostics.MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=newPhoto.source.photoMetadata.diagnosticDateBasis))
-                pendingScientificRender=null;pendingRefinement=null;parameterDrag=null
-                cancelPreviewEngine();renderJob?.cancelAndJoin();clearProcessedCache();trimRefinedCache()
-                val old=mutable.value.photo
-                generation++;compositionBaseline=null;history=EditHistory(importParameters,drafts)
-                mutable.value=EditorUiState(photo=newPhoto.source,original=newPhoto.preview,parameters=history.current,borderDrafts=drafts,engineUnavailable=engine.unavailable,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_6dfdd1fe6561),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_6dfdd1fe6561),messageUi=null,messageIsDiagnostic=false,message=null,messageAttempt=mutable.value.messageAttempt)
-                adopted=true;trace.commitState()
-                saveSession();old?.let { repository.discard(it) }
-                // The picker's temporary grant covers the copy. Only retain the
-                // adopted original, never revoke a grant shared by earlier exports.
-                withContext(NonCancellable + Dispatchers.IO) {
-                    val grant = OriginalPhotoAccess.retain(getApplication(),uri,origin)
-                    trace.mark(Stage.IMPORT_INPUT,SafeInfo(importDiagnostic=ImportDiagnosticInfo(
-                        originalPhotoGrant=grant)))
-                }
-                }
+                ensureActive()
+                val first = staged.firstOrNull() ?: throw (failure ?: IllegalStateException())
+                pendingScientificRender = null
+                pendingRefinement = null
+                parameterDrag = null
+                cancelPreviewEngine()
+                renderJob?.cancelAndJoin()
+                ensureActive()
+                clearProcessedCache()
+                trimRefinedCache()
+                parkCurrent()
+                generation++
+                compositionBaseline = null
+                staged.forEach { entries[it.id] = it }
+                stripExpanded = false
+                history = first.history
+                val partial = if (staged.size == uris.size) null else
+                    dev.filmroom.i18n.L10n.text(R.string.batch_import_result, staged.size, uris.size)
+                mutable.value = EditorUiState(photo = first.source, original = firstPreview, parameters = history.current,
+                    borderDrafts = drafts, engineUnavailable = engine.unavailable, message = partial,
+                    canUndo = timeline.canUndo, canRedo = timeline.canRedo,
+                    batchRevision = mutable.value.batchRevision + 1, messageAttempt = mutable.value.messageAttempt)
+                adopted = true
+                saveSession()
                 filmGuide.startOnce()
-                mutable.value=mutable.value.copy(busyUi=null,busy=null)
                 renderLoadedPhoto()
-            } catch(c: CancellationException) { mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(if(adopted)dev.filmroom.R.string.text_2416623f6d39 else dev.filmroom.R.string.text_d630bd89f6dd),message=if(adopted)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2416623f6d39)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_d630bd89f6dd));throw c }
-            catch(e: OutOfMemoryError) {
-                val reason=dev.filmroom.i18n.UiMessage.of(R.string.text_3052d04d78c2)
-                mutable.value=mutable.value.copy(busyUi=null,busy=null,importFailure=if(adopted)null else reason,
-                    messageUi=reason,message=reason.render())
+            } catch (c: CancellationException) {
+                val reason = dev.filmroom.i18n.UiMessage.of(if (adopted) R.string.text_2416623f6d39 else R.string.text_d630bd89f6dd)
+                mutable.value = mutable.value.copy(busyUi = null, busy = null, messageUi = reason, message = reason.render())
+                throw c
+            } catch (e: OutOfMemoryError) {
+                val reason = dev.filmroom.i18n.UiMessage.of(R.string.text_3052d04d78c2)
+                mutable.value = mutable.value.copy(busyUi = null, busy = null, importFailure = if (adopted) null else reason,
+                    messageUi = reason, message = reason.render())
+            } catch (e: Exception) {
+                val fallback = dev.filmroom.i18n.UiMessage.of(R.string.text_c976e3b99689)
+                val reason = (e as? PhotoException)?.uiMessage ?: fallback
+                mutable.value = mutable.value.copy(busyUi = null, busy = null, importFailure = if (adopted) null else reason,
+                    messageUi = reason, messageIsDiagnostic = false, message = (e as? PhotoException)?.message ?: fallback.render())
+            } finally {
+                idlePrewarmer.end()
+                if (!adopted) {
+                    firstPreview?.recycle()
+                    for (entry in staged) { entry.thumbnail?.recycle(); repository.discard(entry.source) }
+                }
+                resumeDeferredRefinement()
             }
-            catch(e: Exception) {
-                val fallback=dev.filmroom.i18n.UiMessage.of(R.string.text_c976e3b99689)
-                val reason=if(e is PhotoException)e.uiMessage ?: fallback else fallback
-                mutable.value=mutable.value.copy(busyUi=null,busy=null,
-                    importFailure=if(adopted)null else reason,
-                    messageUi=reason,messageIsDiagnostic=false,message=(e as? PhotoException)?.message ?: fallback.render())
-            }
-            finally { idlePrewarmer.end();if(!adopted) loaded?.let { it.preview.recycle(); repository.discard(it.source) };resumeDeferredRefinement() }
         }
     }
     private var compositionBaseline:EditorState?=null
@@ -469,9 +659,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         }
         if(scienceChanged)detailInvalidator?.invoke()
         val drafts = mutable.value.draftsFor(next)
-        if(commit && !trialActive && !mutable.value.compositionEditing) history.update(next,drafts)
+        if (commit && !trialActive && !mutable.value.compositionEditing &&
+            (next != history.current || drafts != history.borderDrafts)) {
+            history.update(next, drafts)
+            if (entries.isNotEmpty()) timeline.commit(setOf(currentPhotoId), ::entryHistory)
+        }
         mutable.value=mutable.value.copy(parameters=next,borderDrafts=drafts,compare=false,
-            canUndo=history.canUndo,canRedo=history.canRedo,messageUi=null,messageIsDiagnostic=false,message=null)
+            canUndo=if (entries.isEmpty()) history.canUndo else timeline.canUndo,canRedo=if (entries.isEmpty()) history.canRedo else timeline.canRedo,messageUi=null,messageIsDiagnostic=false,message=null)
         if(commit) saveSession()
         // Confirming an already exact draft changes history, not pixels or scientific work.
         if(!scienceChanged && !refineOnCommit && mutable.value.renderedParameters==next && mutable.value.rendered!=null &&
@@ -487,15 +681,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted,drag=parameterDrag,earlyStart=earlyStart)
         else if(processedPhoto===mutable.value.photo && processedScience==previewScience(next))scheduleRender(settled=false,presentationOnly=true,requestRefinement=false,inputStarted=inputStarted)
     }
-    fun undo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.undo();applyHistory() }
-    fun redo() { if(!mutable.value.editable)return;if(mutable.value.compositionEditing){cancelComposition();return};history.redo();applyHistory() }
+    fun undo() = moveBatchHistory(false)
+    fun redo() = moveBatchHistory(true)
     private fun applyHistory() {
         parameterDrag=null
         compositionGestureActive=false
         val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(history.current)
         if (scienceChanged) detailInvalidator?.invoke()
         mutable.value=mutable.value.copy(parameters=history.current,borderDrafts=history.borderDrafts,
-            compositionEditing=false,canUndo=history.canUndo,canRedo=history.canRedo,compare=false)
+            compositionEditing=false,canUndo=if (entries.isEmpty()) history.canUndo else timeline.canUndo,canRedo=if (entries.isEmpty()) history.canRedo else timeline.canRedo,compare=false)
         saveSession()
         scheduleRender(requestRefinement=scienceChanged)
     }
@@ -807,6 +1001,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         if(pendingScientificRender?.photo===oldPhoto)pendingScientificRender=pendingScientificRender?.copy(photo=activePhoto)
                         diagnosticPhoto=java.lang.ref.WeakReference(activePhoto)
                         mutable.value=mutable.value.copy(photo=activePhoto,original=source)
+                        entries[oldPhoto.cacheKey]?.source = redeveloped.source
                         adoptedRedevelop=true
                         saveSession()
                         oldPhoto.discardVariantSpoolWhenUnused()
@@ -1063,11 +1258,112 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         queue.enqueue(source,params,format,edge,quality,thumbnail,
             onAccepted={job->onAccepted{queue.requestCancel(job.id)}},onEnqueued={onDurable()})
     }
+    /** Freeze the ordered selection while still in the foreground. One service lease
+     * covers the whole intake; each child has its own durable input and render state. */
+    internal fun exportSelection(ids: Set<String>, format: ExportFormat, edge: Int?, quality: Int, space: String) {
+        val state = mutable.value
+        if (!state.canExport || ids.isEmpty() || format !in availableExportFormats ||
+            quality !in 1..100 || space !in setOf("sRGB", "Display P3", "Adobe RGB (1998)")) return
+        val selection = batchPhotos.filter { it.id in ids }
+        if (selection.size != ids.size) return
+        if (selection.size == 1 && selection.first().id == currentPhotoId) {
+            startExport(format, selection.first().edgeFor(edge), quality, space)
+            return
+        }
+        stopSwitch()
+        detailInvalidator?.invoke()
+        val preparing = dev.filmroom.i18n.UiMessage.of(R.string.text_be0d9af082d8)
+        mutable.value = state.copy(exporting = true, cancelling = false, busyUi = preparing,
+            busy = preparing.render(), exportProgress = ExportDisplayProgress(1),
+            messageUi = null, message = null, messageIsDiagnostic = false, messageAttempt = state.messageAttempt + 1)
+        val cancellation = PendingExportCancellation().also { intakeCancellation = it }
+        val batchId = if (selection.size > 1) java.util.UUID.randomUUID().toString() else null
+        operationJob = viewModelScope.launch {
+            var intake: java.io.Closeable? = null
+            var queue: dev.filmroom.export.ExportQueue? = null
+            var accepted = 0
+            var stopped = false
+            var failure: Exception? = null
+            try {
+                intake = beginExportIntake()
+                val token = (intake as? dev.filmroom.export.ExportQueue.IntakeLease)?.generation
+                    ?: dev.filmroom.export.ExportQueue.currentGeneration()
+                val q = withContext(Dispatchers.IO) { dev.filmroom.export.ExportQueue.get(getApplication<Application>()) }
+                queue = q
+                withContext(dev.filmroom.export.ExportIntakeGeneration(token)) {
+                    for ((i, photo) in selection.withIndex()) {
+                        ensureActive()
+                        if (cancellation.requested || (batchId != null && q.isBatchCancelled(batchId))) {
+                            stopped = true
+                            break
+                        }
+                        mutable.value = mutable.value.copy(busyUi = null,
+                            busy = preparing.render() + "  " + (i + 1) + " / " + selection.size)
+                        val params = photo.parameters.copy(outputColorSpace = space,
+                            outputGamut = photo.parameters.outputGamut && space == "sRGB")
+                        val tag = batchId?.let { dev.filmroom.export.BatchTag(it, i, selection.size) }
+                        try {
+                            // A background photo may have received RAW corrections through sync
+                            // without ever being opened. Capture the corrected spool, not stale RGB.
+                            val original = photo.source
+                            val developed = if (original.rawProfileCorrections != null &&
+                                original.rawProfileCorrections != params.profileCorrections)
+                                repository.redevelopRaw(original, params.profileCorrections, 152) else null
+                            try {
+                                val source = developed?.source ?: original
+                                val thumbnail = developed?.preview ?: photo.thumbnail
+                                q.enqueue(source, params, format, photo.edgeFor(edge), quality, thumbnail,
+                                    onAccepted = { job -> cancellation.accepted { q.requestCancel(job.id) } },
+                                    batch = tag)
+                                accepted++
+                            } finally {
+                                developed?.let {
+                                    it.preview.recycle()
+                                    it.source.discardVariantSpoolWhenUnused()
+                                }
+                            }
+                        } catch (c: CancellationException) { throw c }
+                        catch (e: Exception) { failure = e }
+                    }
+                }
+            } catch (c: CancellationException) {
+                stopped = true
+                throw c
+            } catch (e: Exception) {
+                failure = e
+            } catch (_: OutOfMemoryError) {
+                failure = PhotoException(PhotoException.Reason.TOO_LARGE,
+                    dev.filmroom.i18n.UiMessage.of(R.string.text_aeb3f82f0b35))
+            } finally {
+                val q = queue
+                if (batchId != null && q != null) {
+                    stopped = stopped || q.isBatchCancelled(batchId)
+                    try {
+                        if (cancellation.requested) runCatching { q.cancelBatch(batchId) }
+                    } finally { q.finishBatchIntake(batchId) }
+                }
+                intake?.close()
+                if (intakeCancellation === cancellation) intakeCancellation = null
+                val reason = (failure as? PhotoException)?.uiMessage ?: (failure as? EngineException)?.uiMessage
+                val result = when {
+                    stopped || cancellation.requested -> dev.filmroom.i18n.L10n.text(R.string.text_afb4ebeb2c42)
+                    accepted == 0 && reason != null -> reason.render()
+                    accepted == 0 -> dev.filmroom.i18n.L10n.text(R.string.text_11ee5fdc4a0b)
+                    else -> dev.filmroom.i18n.L10n.text(R.string.batch_queued_result, accepted, selection.size)
+                }
+                if (accepted > 0 && !stopped && !cancellation.requested) mutableExportQueued.tryEmit(Unit)
+                mutable.value = mutable.value.copy(busy = null, busyUi = null, exporting = false,
+                    cancelling = false, exportProgress = null, message = result, messageUi = null)
+                resumeDeferredRefinement()
+            }
+        }
+    }
     private fun startExport(format:ExportFormat,maxEdge:Int?,quality:Int,outputColorSpace:String,liveEffect:dev.filmroom.effects.EffectKind?=null,
                             liveExportQuality:dev.filmroom.effects.EffectExportQuality=dev.filmroom.effects.EffectExportQuality.ORIGINAL) {
         val snapshot=mutable.value
         if(!snapshot.canExport || format !in availableExportFormats)return
         if(outputColorSpace !in setOf("sRGB","Display P3","Adobe RGB (1998)"))return
+        stopSwitch()
         val exportParameters=snapshot.parameters.copy(outputColorSpace=outputColorSpace,
             outputGamut=snapshot.parameters.outputGamut&&outputColorSpace=="sRGB")
         detailInvalidator?.invoke()
@@ -1109,7 +1405,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             finally {intake?.close();if(intakeCancellation===cancellation)intakeCancellation=null;mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=resultUi,messageIsDiagnostic=resultDiagnostic,message=result,exporting=false,cancelling=false,exportProgress=null);resumeDeferredRefinement()}
         }
     }
-    override fun onCleared() { idlePrewarmer.close();previewSchedulerClosed=true;parameterDrag=null;pendingScientificRender=null;pendingRefinement=null;generation++;renderJob?.cancel();engine.close();clearProcessedCache();mutable.value.photo?.clearLinearPreview();super.onCleared() }
+    override fun onCleared() {
+        stopSwitch()
+        // Only the active photo is part of the existing last-session restore preference.
+        for ((id, item) in entries) if (id != currentPhotoId) repository.discard(item.source)
+        entries.clear()
+        idlePrewarmer.close();previewSchedulerClosed=true;parameterDrag=null;pendingScientificRender=null;pendingRefinement=null;generation++;renderJob?.cancel();engine.close();clearProcessedCache();mutable.value.photo?.clearLinearPreview();super.onCleared() }
 }
 
 /** Count only actual cleanup targets; absence is successful, failed deletion never advances done. */
