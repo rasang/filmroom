@@ -1570,24 +1570,24 @@ impl WgpuBackend {
         sigma: f32, horizontal: bool, [start, len]: [u32; 2], budget_bytes: u64,
         checkpoint: &mut dyn FnMut() -> bool, component_channel: Option<(u32, u32)>) -> Option<Vec<f32>> {
         self.cropped_physical_blur_axis(data, width, height, sigma, horizontal, [start, len],
-            budget_bytes.min(32 << 20), checkpoint, component_channel, false)
+            budget_bytes.min(32 << 20), checkpoint, component_channel, false, None)
     }
 
     /// The full-resolution export owns its own band allowance. Only the
     /// input footprint may grow. Keep the preview 64M-tap cancellation cap.
     #[allow(clippy::too_many_arguments)]
     pub fn export_physical_blur_axis(&self, data: &[f32], width: u32, height: u32,
-        sigma: f32, horizontal: bool, window: [u32; 2], budget_bytes: u64,
+        sigma: f32, horizontal: bool, window: [u32; 2], pair: Option<[u32;2]>, budget_bytes: u64,
         checkpoint: &mut dyn FnMut() -> bool, component_channel: (u32, u32)) -> Option<Vec<f32>> {
         self.cropped_physical_blur_axis(data, width, height, sigma, horizontal, window,
-            budget_bytes.min(64 << 20), checkpoint, Some(component_channel), true)
+            budget_bytes.min(64 << 20), checkpoint, Some(component_channel), true, pair)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn cropped_physical_blur_axis(&self, data: &[f32], width: u32, height: u32,
         sigma: f32, horizontal: bool, [start, len]: [u32; 2], budget_bytes: u64,
         checkpoint: &mut dyn FnMut() -> bool, component_channel: Option<(u32, u32)>,
-        export: bool) -> Option<Vec<f32>> {
+        export: bool, pair: Option<[u32;2]>) -> Option<Vec<f32>> {
         if !checkpoint() || !self.is_healthy() || !sigma.is_finite() || sigma < 0.0 { return None; }
         let sigma = sigma.max(0.01);
         let radius = crate::back_reflection_fir_radius(sigma)?;
@@ -1595,8 +1595,14 @@ impl WgpuBackend {
         let pixels = u64::from(width) * u64::from(height);
         if lines == 0 || len == 0 || start.checked_add(len)? > span { return None; }
         if export {
+            let mut work=u64::from(len)*u64::from(lines);
+            if let Some([head,tail])=pair {
+                if horizontal || head>height || tail>height || pixels>1024*1024 { return None; }
+                work+=u64::from(height-head)*u64::from(width);
+                if 4*u64::from(len+tail)*u64::from(width)>self.device.limits().max_buffer_size { return None; }
+            }
             if pixels > 1024 * 1024
-                || u64::from(len) * u64::from(lines) > 64_000_000 / (2 * u64::from(radius) + 1) {
+                || work > 64_000_000 / (2 * u64::from(radius) + 1) {
                 return None;
             }
         } else if lines > Self::preview_halation_axis_lines(span, len, radius)? { return None; }
@@ -1619,10 +1625,16 @@ impl WgpuBackend {
         }
         let (component, channel) = component_channel.unwrap_or((u32::MAX, u32::MAX));
         let _context = ContextGuard(THREAD_BLUR_CONTEXT.with(|v| v.replace(Some(BlurWaitContext {
-            component, channel, radius, width, height, horizontal: Some(horizontal),
+            component, channel, radius, width, height, horizontal: pair.is_none().then_some(horizontal),
         }))));
         failure_trace::reset();
         THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
+        if let Some(rows)=pair {
+            #[cfg(feature="resource-audit")]
+            { let _=rows; return None; }
+            #[cfg(not(feature="resource-audit"))]
+            return self.export_axis_pair(data,&kernel,params,rows,checkpoint);
+        }
         let (source, words) = self.preview_axis_shader();
         #[cfg(not(feature = "resource-audit"))]
         if words == 12 {
@@ -1638,6 +1650,69 @@ impl WgpuBackend {
             count, 3, Some(ResidentStage::Halation));
         if !checkpoint() || output.len() != count as usize || !crate::finite_f32(&output) { return None; }
         Some(output)
+    }
+
+    /// Only new horizontal rows need FIR work. Keep them on device until
+    /// the vertical pass is complete. One map returns V and the live H tail.
+    /// The combined workload was checked against a single cancellation fence.
+    #[cfg(not(feature="resource-audit"))]
+    fn export_axis_pair(&self, data:&[f32], kernel:&[f32], params:[u32;12], [head,tail]:[u32;2],
+        checkpoint:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
+        use wgpu::BufferBindingType::{Storage,Uniform};
+        use wgpu::BufferUsages as U;
+        let source=include_str!("../../spektrafilm-shaders/wgsl/preview_halation_resident.wgsl");
+        let [w,h,r,_,reflect,_,_,kept,_,_,_,_]=params;
+        let fresh=(h-head)*w;
+        if fresh>0 {point_dispatch_groups(u64::from(fresh),self.device.limits().max_compute_workgroups_per_dimension)?;}
+        let execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+        if !self.is_healthy() {return None;}
+        let read=Storage{read_only:true};
+        let pipeline=self.cached_pipeline(source,&[Uniform,read,read,Storage{read_only:false}]);
+        let buffer=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
+            label:Some("export_psf_strip"),size,usage,mapped_at_creation:false});
+        let bytes=|rows:u32| u64::from(rows)*u64::from(w)*4;
+        let a=self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label:Some("export_psf_input"), contents:bytemuck::cast_slice(data),
+            usage:U::STORAGE|U::COPY_SRC});
+        let b=buffer(bytes(h),U::STORAGE|U::COPY_SRC|U::COPY_DST);
+        let readback=buffer(bytes(kept+tail),U::MAP_READ|U::COPY_DST);
+        let k=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+            label:Some("preview_blur_kernel"),contents:bytemuck::cast_slice(kernel),usage:U::STORAGE});
+        let mut encoder=self.device.audit_create_command_encoder(&Default::default());
+        if head>0 {encoder.copy_buffer_to_buffer(&a,0,&b,0,bytes(head));}
+        let pass=|encoder:&mut AuditCommandEncoder,p:[u32;12],src:&AuditBuffer,dst:&AuditBuffer| {
+            let uniform=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                label:Some("preview_axis_params"),contents:bytemuck::cast_slice(&p),usage:U::UNIFORM});
+            let bg=self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label:Some("export_psf_pair"),layout:&pipeline.layout,entries:&[
+                    AuditBindGroupEntry{binding:0,resource:uniform.as_entire_binding()},
+                    AuditBindGroupEntry{binding:1,resource:src.as_entire_binding()},
+                    AuditBindGroupEntry{binding:2,resource:k.as_entire_binding()},
+                    AuditBindGroupEntry{binding:3,resource:dst.as_entire_binding()},
+                ]});
+            let mut pass=encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0,&bg,&[]);
+            pass.dispatch_workgroups(p[9].div_ceil(POINT_WORKGROUP_SIZE),1,1);
+        };
+        if fresh!=0 {pass(&mut encoder,[w,h,r,1,reflect,0,w,h,head*w,fresh,0,0],&a,&b);}
+        pass(&mut encoder,params,&b,&a);
+        encoder.copy_buffer_to_buffer(&a,0,&readback,0,bytes(kept));
+        if tail!=0 {encoder.copy_buffer_to_buffer(&b,bytes(h-tail),&readback,bytes(kept),bytes(tail));}
+        let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
+            start:std::time::Instant::now(),completed:false};
+        let mut submission=self.submit_tracked(encoder.finish());
+        let slice=readback.slice(..);
+        let (tx,rx)=std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
+        self.await_maps(&rx,1);
+        submission.complete();
+        attempt.completed=true;
+        Self::record_batch(ResidentStage::Halation,attempt.start.elapsed().as_secs_f64()*1000.);
+        drop(execution);
+        let values:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        readback.unmap();
+        (checkpoint() && crate::finite_f32(&values)).then_some(values)
     }
 
     /// GPU separable Gaussian blur via two FIR passes (horizontal then vertical).

@@ -26,6 +26,11 @@ pub(crate) struct Shape {pub width:u32,pub height:u32,pub core_width:u32,pub cor
 impl Shape {
     fn image_bytes(self)->Option<u64>{u64::from(self.width).checked_mul(u64::from(self.height))?.checked_mul(12)}
     fn proof_bytes(self)->Option<u64>{self.proof_capacity().ok()}
+    // Proof reader allocates exactly this grid, plus one row and
+    // bounded hash/key scratch. Keep the former cap as an upper bound.
+    pub(crate) fn working_bytes(self)->Option<u64>{
+        self.proof_bytes()?.checked_add(WORKING_BYTES-MAX_PROOF_BYTES)
+    }
     fn proof_capacity(self)->Result<u64,CapacityRejection>{
         if self.width==0||self.height==0||self.width>40_000||self.height>40_000||self.core_width==0||self.core_rows==0||self.core_width>self.width||self.core_rows>self.height{return Err(CapacityRejection::InvalidShape);}
         let n=u64::from(self.height).checked_mul(u64::from(self.width.div_ceil(self.core_width))).and_then(|v|v.checked_mul(32)).ok_or(CapacityRejection::ArithmeticOverflow)?;
@@ -206,7 +211,7 @@ impl<'a> Lease<'a>{
             check(c)?;OWNER.validate(self.root())?;let n=self.shape.proof_bytes().ok_or_else(invalid)?;regular(&self.path(),self.shape.image_bytes().ok_or_else(invalid)?)?;
             let proof=self.root().join("proof.bin");regular(&proof,n)?;let mut file=owned_open(&proof,false,false)?;
             let mut proofs=Vec::new();proofs.try_reserve_exact(n as usize).map_err(|_|invalid())?;
-            if proofs.capacity()as u64>MAX_PROOF_BYTES{return Err(invalid());}proofs.resize(n as usize,0);
+            if proofs.capacity()as u64>n{return Err(invalid());}proofs.resize(n as usize,0);
             let mut hash=Sha256::new();for chunk in proofs.chunks_mut(128*1024){check(c)?;file.read_exact(chunk)?;hash.update(chunk);self.read_bytes+=chunk.len()as u64;}
             if hash.finish()!=entry.proof_digest{return Err(invalid());}
             let file=owned_open(&self.path(),false,false)?;if file.metadata()?.len()!=self.shape.image_bytes().unwrap(){return Err(invalid());}
@@ -312,6 +317,12 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         assert!(Shape{width:10_000,height:6000,core_width:10_000,core_rows:6000}.proof_bytes().is_none());
         assert!(Shape{width:6144,height:8192,core_width:1,core_rows:512}.proof_bytes().is_none());
         for bad in[Shape{core_width:0,..shape()},Shape{core_rows:0,..shape()},Shape{width:0,..shape()},Shape{height:40_001,..shape()}]{assert!(bad.proof_bytes().is_none());}
+    }
+    #[test] fn short_final_core_and_portrait_proof_are_charged_exactly(){
+        let grid=Shape{width:6144,height:8192,core_width:1024,core_rows:896};
+        assert_eq!(grid.working_bytes(),Some((1<<20)+6*8192*32));
+        assert_eq!(Shape{core_width:1023,..grid}.working_bytes(),Some((1<<20)+7*8192*32));
+        assert_eq!(Shape{core_width:1,..grid}.working_bytes(),None);
     }
     #[test] fn proof_indices_cover_short_tails_exactly_once(){let s=shape();let mut indices=Vec::new();for y in(0..s.height).step_by(s.core_rows as usize){for x in(0..s.width).step_by(s.core_width as usize){for row in y..(y+s.core_rows).min(s.height){indices.push(s.index(x,row));}}}assert_eq!(indices,(0..s.proof_bytes().unwrap()/32).collect::<Vec<_>>());}
     #[test]

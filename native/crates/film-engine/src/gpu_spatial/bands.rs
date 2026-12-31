@@ -23,6 +23,9 @@ pub(crate) struct Dispatch {
     pub start: u32,
     pub kept: u32,
     pub radius: u32,
+    // Paired vertical jobs carry a filtered input prefix and return a
+    // filtered suffix alongside the vertical output (both in rows).
+    pub pair: Option<[u32;2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +48,7 @@ struct Coverage {
     filled: u32,
     rows_per_call: u32,
     cols_per_call: u32,
+    paired: Option<u32>,
 }
 
 impl Term {
@@ -62,7 +66,15 @@ impl Term {
         let rows_per_call = (pixels as u32).min(taps) / p.width;
         let cols_per_call = (pixels as u32 / (bottom - top).max(1)).min(taps / (v1-v0).max(1));
         if rows_per_call == 0 || cols_per_call == 0 { return None; }
-        Some(Coverage { v0, v1, top, bottom, filled, rows_per_call, cols_per_call })
+        let separate = (bottom-filled).div_ceil(rows_per_call) + p.width.div_ceil(cols_per_call);
+        // A paired strip keeps its horizontal plane on device. Except at
+        // the very top, the first 2*r rows are already filtered, so only
+        // two outputs (H,V) per fresh input sample count against the fence.
+        let head = if v0==0 {p.radius} else {0};
+        let rows = (pixels as u32 / p.width).saturating_sub(2*p.radius)
+            .min((taps / p.width).saturating_sub(head) / 2);
+        let paired = (v0<v1 && rows!=0 && (v1-v0).div_ceil(rows)<separate).then_some(rows);
+        Some(Coverage { v0, v1, top, bottom, filled, rows_per_call, cols_per_call, paired })
     }
 }
 
@@ -139,6 +151,10 @@ impl Bands {
             let end = (start+self.rows).min(self.height);
             for term in &self.terms {
                 let a = term.coverage(start, end, self.pixels)?;
+                if let Some(rows)=a.paired {
+                    calls=calls.checked_add((a.v1-a.v0).div_ceil(rows))?;
+                    continue;
+                }
                 calls = calls.checked_add((a.bottom - a.filled).div_ceil(a.rows_per_call))?;
                 if a.v0 < a.v1 {
                     calls = calls.checked_add(term.grid.width.div_ceil(a.cols_per_call))?;
@@ -291,18 +307,19 @@ impl History {
         let p = term.grid;
         let w = p.width as usize;
         let c = term.channel as usize;
-        let Coverage {v0,v1,top,bottom,filled,rows_per_call,cols_per_call} = cover;
+        let Coverage {v0,v1,top,bottom,filled,rows_per_call,cols_per_call,paired} = cover;
         let pos = |row:u32| (row-top) as usize * w;
         // Slide the overlap rather than regenerating it on the next band.
         let skip = (top - self.top) as usize * w;
         self.horizontal.copy_within(skip..skip+pos(filled), 0);
         self.top = top;
         let template = Dispatch { component:term.component, channel:term.channel, sigma:p.sigma,
-            axis:Axis::Horizontal, width:p.width, height:0, start:0, kept:p.width, radius:p.radius };
+            axis:Axis::Horizontal, width:p.width, height:0, start:0, kept:p.width, radius:p.radius, pair:None };
         let mut submit = |v:&[f32], job:Dispatch| -> io::Result<Vec<f32>> {
             let count = job.kept as usize * if job.axis==Axis::Horizontal {
                 job.height as usize
             } else { job.width as usize };
+            let count=count + job.pair.map_or(0,|[_,tail]| tail as usize*w);
             let values = blur(v,job)?;
             if values.len() != count || !spektrafilm_gpu::finite_f32(&values) {
                 return Err(invalid("Invalid physical callback output"));
@@ -311,39 +328,63 @@ impl History {
             metrics.directional_tiles += 1;
             Ok(values)
         };
-        for start in (filled..bottom).step_by(rows_per_call as usize) {
-            cancelled(check)?;
-            let n = rows_per_call.min(bottom-start);
-            let mut plane = zeros(w*n as usize)?;
-            for (dst,row) in plane.chunks_exact_mut(w).zip(start..start+n) {
-                for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
-            }
-            let values = submit(&plane,Dispatch { height:n,..template })?;
-            self.horizontal[pos(start)..pos(start+n)].copy_from_slice(&values);
-        }
         let first = if p.factor == 1 {y} else {(y/p.factor).saturating_sub(1)};
         let saved = (v0-first) as usize * w;
         let mut term_rows = zeros((v1-first) as usize*w)?;
         term_rows[..saved].copy_from_slice(&self.carry[2*w-saved..]);
-        if v1 > v0 {
-            for col in (0..p.width).step_by(cols_per_call as usize) {
+        if let Some(rows)=paired {
+            // Forward only the live H suffix to the next pair (or ordinary
+            // strip). It comes back in the same map as the compact V output.
+            for start in (v0..v1).step_by(rows as usize) {
                 cancelled(check)?;
-                let n = cols_per_call.min(p.width-col) as usize;
-                let mut cropped = Vec::new();
-                let plane = if n == w {
-                    &self.horizontal[..pos(bottom)]
-                } else {
-                    cropped.try_reserve_exact((bottom-top) as usize*n)
-                        .map_err(|_|io::Error::other("Unavailable physical strip"))?;
-                    for line in self.horizontal[..pos(bottom)].chunks_exact(w) {
-                        cropped.extend_from_slice(&line[col as usize..col as usize+n]);
+                let end = (start+rows).min(v1);
+                let lo = start.saturating_sub(p.radius);
+                let hi = (end+p.radius).min(p.height);
+                let fresh = if start==0 {0} else {(start+p.radius).min(p.height)};
+                let keep = end.saturating_sub(p.radius);
+                let mut plane=zeros(pos(hi)-pos(lo))?;
+                let prefix = pos(fresh)-pos(lo);
+                plane[..prefix].copy_from_slice(&self.horizontal[pos(lo)..pos(fresh)]);
+                for (dst,row) in plane[prefix..].chunks_exact_mut(w).zip(fresh..hi) {
+                    for (v,rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v=rgb[c]; }
+                }
+                let values=submit(&plane, Dispatch {axis:Axis::Vertical,height:hi-lo,
+                    start:start-lo, kept:end-start, pair:Some([fresh-lo,hi-keep]), ..template})?;
+                let (vertical,tail)=values.split_at(pos(end)-pos(start));
+                term_rows[(start-first) as usize*w..(end-first) as usize*w].copy_from_slice(vertical);
+                self.horizontal[pos(keep)..pos(hi)].copy_from_slice(tail);
+            }
+        } else {
+            for start in (filled..bottom).step_by(rows_per_call as usize) {
+                cancelled(check)?;
+                let n = rows_per_call.min(bottom-start);
+                let mut plane = zeros(w*n as usize)?;
+                for (dst,row) in plane.chunks_exact_mut(w).zip(start..start+n) {
+                    for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
+                }
+                let values = submit(&plane,Dispatch { height:n,..template })?;
+                self.horizontal[pos(start)..pos(start+n)].copy_from_slice(&values);
+            }
+            if v1 > v0 {
+                for col in (0..p.width).step_by(cols_per_call as usize) {
+                    cancelled(check)?;
+                    let n = cols_per_call.min(p.width-col) as usize;
+                    let mut cropped = Vec::new();
+                    let plane = if n == w {
+                        &self.horizontal[..pos(bottom)]
+                    } else {
+                        cropped.try_reserve_exact((bottom-top) as usize*n)
+                            .map_err(|_|io::Error::other("Unavailable physical strip"))?;
+                        for line in self.horizontal[..pos(bottom)].chunks_exact(w) {
+                            cropped.extend_from_slice(&line[col as usize..col as usize+n]);
+                        }
+                        &cropped[..]
+                    };
+                    let values = submit(plane, Dispatch { axis:Axis::Vertical, width:n as u32,
+                        height:bottom-top, start:v0-top, kept:v1-v0,..template })?;
+                    for (dst,src) in term_rows[saved..].chunks_exact_mut(w).zip(values.chunks_exact(n)) {
+                        dst[col as usize..col as usize+n].copy_from_slice(src);
                     }
-                    &cropped[..]
-                };
-                let values = submit(plane, Dispatch { axis:Axis::Vertical, width:n as u32,
-                    height:bottom-top, start:v0-top, kept:v1-v0,..template })?;
-                for (dst,src) in term_rows[saved..].chunks_exact_mut(w).zip(values.chunks_exact(n)) {
-                    dst[col as usize..col as usize+n].copy_from_slice(src);
                 }
             }
         }
@@ -533,6 +574,7 @@ mod tests {
 
     #[test]
     fn streamed_psf_matches_scalar_spools_at_odd_seams_without_duplicate_fir_outputs() {
+        let (mut pairs,mut singles)=(0,0);
         for (w,h,mm,normalize,far) in [
             (33,257,35.,true,false),(17,65,120.,false,false),(31,193,18.08,true,true),
             (7,129,8.,false,true),(43,127,35.,false,false),(1,1,120.,true,false)
@@ -555,9 +597,23 @@ mod tests {
             let mut computed=0;
             let new=plan.render(&input,&output,scale,normalize,&mut ||false,&mut |v,t| {
                 assert!(v.len() as u64<=plan.pixels);
-                let out=probe(v,t.width,t.height,t.sigma,t.axis,t.start,t.kept);
-                computed += out.len();
-                Ok(out)
+                let (w,h)=(t.width,t.height);
+                if let Some([head,tail]) = t.pair {
+                    assert!((h-head+t.kept)*w<=64_000_000/(2*t.radius+1));
+                    let mut horizontal=v[..(w*head) as usize].to_vec();
+                    horizontal.extend(probe(&v[(w*head) as usize..],w,h-head,t.sigma,
+                        Axis::Horizontal,0,w));
+                    let mut result=probe(&horizontal,w,h,t.sigma,Axis::Vertical,t.start,t.kept);
+                    computed += result.len() + (w*(h-head)) as usize;
+                    result.extend_from_slice(&horizontal[(w*(h-tail)) as usize..]);
+                    pairs+=1;
+                    Ok(result)
+                } else {
+                    let out=probe(v,w,h,t.sigma,t.axis,t.start,t.kept);
+                    computed += out.len();
+                    singles+=1;
+                    Ok(out)
+                }
             }).unwrap();
             let got=fs::read(&output).unwrap();
             let reference=fs::read(expected).unwrap();
@@ -569,20 +625,33 @@ mod tests {
             assert_eq!(new.bytes_read,new.bytes_written*(1+u64::from(far)));
             assert!(new.bytes_read+new.bytes_written < old.bytes_read+old.bytes_written);
         }
+        assert!(pairs>0 && singles>0);
     }
 
     #[test]
     fn budgets_and_cancellation_fences_for_50mp_bands() {
-        for mm in [8., 15.28, 18.08, 35., 94.8, 109.92, 120.] {
+        // Every UI slider step and the exact default in both orientations.
+        let mut count = 0;
+        for i in 0..=201 {
+            let mm = if i==201 {35.} else {f64::from(8.0f32 + 112.0*i as f32/200.)};
             for (w,h) in [(6144,8192),(8192,6144)] {
                 let p = Bands::plan(w,h,&film(mm),1024*1024,true).unwrap();
                 assert!(p.peak_bytes <= 272*MIB);
                 assert!(p.calls>0);
-                if mm == 35. && w == 6144 { assert!(!p.far); }
-                eprintln!("PHYSICAL_BAND_PLAN {w}x{h} mm={mm} rows={} far={} calls={} bytes={}",
-                    p.rows,p.far,p.calls,p.peak_bytes);
+                for &t in &p.terms {
+                    let a=t.coverage(0,p.rows,p.pixels).unwrap();
+                    let n=u64::from(t.grid.width)*u64::from(a.rows_per_call);
+                    assert!(n<=p.pixels && n*u64::from(2*t.grid.radius+1)<=64_000_000);
+                }
+                if mm == 35. {
+                    assert!(!p.far);
+                    eprintln!("PHYSICAL_BAND_PLAN {w}x{h} mm={mm} rows={} calls={} bytes={}",
+                        p.rows,p.calls,p.peak_bytes);
+                }
+                count += 1;
             }
         }
+        assert_eq!(count,404);
         assert!(Bands::plan(6144,8192,&film(35.),2048,true).is_none());
         assert!(Bands::plan(6144,8192,&film(35.),1024*1024,false).is_none());
     }
@@ -635,7 +704,7 @@ mod tests {
         let _scope=gpu.preview_constants_scope();
         let b=p.render(&input,&new,scale,true,&mut ||false,&mut |v,t|
             gpu.export_physical_blur_axis(v,t.width,t.height,t.sigma,t.axis==Axis::Horizontal,
-                [t.start,t.kept],8*MIB,&mut ||true,(t.component,t.channel))
+                [t.start,t.kept],t.pair,8*MIB,&mut ||true,(t.component,t.channel))
                 .ok_or_else(||invalid("windowed axis failed"))).unwrap();
         let tb=t.elapsed();
         let (a_bytes,b_bytes)=(fs::read(old).unwrap(),fs::read(new).unwrap());

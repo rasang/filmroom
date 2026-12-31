@@ -2812,7 +2812,12 @@ impl Pipeline {
             && (front_width >= width || front_width % plan.d == 0))
             .map(|plan| {
                 let d = plan.d;
-                let aligned = [front_width / d * d, front_height / d * d];
+                let mut aligned = [front_width / d * d, front_height / d * d];
+                if export_front {
+                    // A clipped final box belongs to this same dispatch.
+                    if front_width>=width {aligned[0]=width;}
+                    if front_height>=height {aligned[1]=height;}
+                }
                 preview_box_grid([width, height], aligned, d, preview_limit.unwrap_or(0))
             });
         // When the immutable reader is used twice, request exactly the
@@ -3013,7 +3018,7 @@ impl Pipeline {
         let mut fields = DiffusionScatteredFields { highlight_max_raw, ..Default::default() };
         if let Some(plan) = cam_plan.as_ref() {
             let camera = run(spektrafilm_gpu::ChainStop::Front, plan, &fields)?;
-            if preview && enl_plan.is_some() && camera.field.capacity() != camera.field.len() {
+            if enl_plan.is_some() && camera.field.capacity() != camera.field.len() {
                 return None;
             }
             fields.camera = Some(camera);
@@ -3032,7 +3037,7 @@ impl Pipeline {
         self.diffusion_working_bytes(width, height, false)
     }
 
-    /// For the serial, in-memory preview prepass only. At PrintLinear the
+    /// For a serial preview, or a dual-filter serial export prepass. At PrintLinear the
     /// camera's accumulator, input and Gaussian workspace have been dropped.
     /// Keep the complete host field plus device and staging copies charged
     /// while the enlarger is built. Both phases reserve the physical PSF.
@@ -5106,6 +5111,7 @@ mod resident_contract_tests {
         dir.diffusion_tail_um = 200.;
         dir.diffusion_size_um = 0.;
         dir.diffusion_tail_weight = 0.;
+        pipe.params.print_render.glare.active = false;
         let legacy = pipe.banded_halo_pixels(pitch);
         pipe.params.film_render.dir_couplers.diffusion_tail_weight = 0.06;
         let halo = pipe.gpu_preview_halo_pixels(pitch);
