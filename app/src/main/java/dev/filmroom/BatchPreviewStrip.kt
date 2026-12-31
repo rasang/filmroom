@@ -4,7 +4,9 @@ import android.animation.ValueAnimator
 import android.app.Dialog
 import android.content.Context
 import android.graphics.*
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.view.*
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
@@ -242,7 +244,14 @@ internal class BatchPreviewStrip(
                     val thumb = FrameLayout(host).apply {
                         contentDescription = item.source.name
                         tag = "batch-photo:" + item.id
-                        addView(host.bpThumb(item, 5), FrameLayout.LayoutParams(-1, -1))
+                        val radius = 5
+                        addView(host.bpThumb(item, radius), FrameLayout.LayoutParams(-1, -1))
+                        // Paint selection over the crop without moving the photo or its edit dot.
+                        foreground = StateListDrawable().apply {
+                            addState(intArrayOf(android.R.attr.state_selected),
+                                host.bpShape(Color.TRANSPARENT, radius, Colors.accent))
+                            addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+                        }
                         addView(View(host).apply { background = host.bpShape(Colors.accent, 4) },
                             FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.START).apply {
                                 leftMargin = dp(4); topMargin = dp(4)
@@ -258,9 +267,6 @@ internal class BatchPreviewStrip(
                 val selected = item.id == id
                 if (selected) currentThumb = thumb
                 thumb.isSelected = selected
-                val inset = if (selected) dp(3) else 0
-                thumb.setPadding(inset, inset, inset, inset)
-                thumb.background = if (selected) host.bpShape(Colors.background, 8, Colors.accent) else null
                 (thumb.getChildAt(0) as ImageView).setImageBitmap(item.thumbnail?.takeUnless { it.isRecycled })
                 thumb.getChildAt(1).visibility = if (item.edited) View.VISIBLE else View.GONE
             }

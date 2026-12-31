@@ -1,0 +1,209 @@
+name: Review thumbnail selection overlay
+on:
+  push:
+    branches: ['review/strip-selection-aca5aed']
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+      - name: Restore verified effect audio from release APK
+        run: |
+          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
+          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          dest = pathlib.Path("app/src/main/assets/effect_audio")
+          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
+              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
+                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
+          PYEOF
+          rm -f /tmp/ref-release.apk
+
+
+      - name: Cache verified Android host platform for Robolectric
+        shell: bash
+        run: |
+          set -eu
+          root=org/robolectric/android-all-instrumented
+          for version in 15-robolectric-12650502-i7 10-robolectric-5803371-i7; do
+            folder="$HOME/.m2/repository/$root/$version"
+            mkdir -p "$folder"
+            for ext in pom jar; do
+              name="android-all-instrumented-$version.$ext"
+              for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2 https://repo1.maven.org/maven2; do
+                url="$base/$root/$version/$name"
+                if curl -fsSL --max-time 15 "$url.sha512" -o "$RUNNER_TEMP/platform.sha512" &&
+                  curl -fsSL --max-time 80 "$url" -o "$RUNNER_TEMP/platform" &&
+                  echo "$(cut -c1-128 "$RUNNER_TEMP/platform.sha512")  $RUNNER_TEMP/platform" | sha512sum -c -; then
+                  mv "$RUNNER_TEMP/platform" "$folder/$name"
+                  echo "Verified $name via $base"
+                  break
+                fi
+              done
+            done
+          done
+      - name: Use a Maven Central mirror for Robolectric native runtime
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/robolectric-runtime.gradle" <<'GRADLE'
+          settingsEvaluated { settings ->
+              settings.dependencyResolutionManagement.repositories {
+                  exclusiveContent {
+                      forRepository { maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") } }
+                      filter { includeModule("org.robolectric", "nativeruntime-dist-compat") }
+                  }
+              }
+          }
+          allprojects { tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { maxHeapSize = "2g" } }
+          GRADLE
+      - name: Draw preview controls for review only
+        run: |
+          cat > app/src/test/java/dev/filmroom/ToolbarVisualHostTest.kt <<'KTFIXTURE'
+          package dev.filmroom
+          import android.app.*
+          import android.view.*
+          import android.graphics.*
+          import android.os.*
+          import dev.filmroom.model.*
+          import dev.filmroom.io.*
+          import dev.filmroom.export.*
+          import dev.filmroom.i18n.L10n
+          import dev.filmroom.ui.*
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import org.junit.*
+          import org.junit.runner.RunWith
+          import org.robolectric.*
+          import org.robolectric.annotation.*
+          import org.robolectric.shadows.ShadowDialog
+          import java.io.File
+          import java.time.Duration
+          
+          @RunWith(RobolectricTestRunner::class)
+          @Config(sdk=[29],application=Application::class,qualifiers="zh-rCN-w390dp-h850dp-port-mdpi")
+          @GraphicsMode(GraphicsMode.Mode.NATIVE)
+          class ToolbarVisualHostTest {
+              private fun pause(ms:Long=490) = Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+              private fun capture(v: View, name:String, w:Int=390, h:Int=850) {
+                  fun exact(n:Int)=View.MeasureSpec.makeMeasureSpec(n,View.MeasureSpec.EXACTLY)
+                  v.measure(exact(w),exact(h))
+                  v.layout(0,0,w,h)
+                  val image=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
+                  val c=Canvas(image)
+                  c.drawColor(0xff151515.toInt())
+                  v.draw(c)
+                  val dir=File(System.getenv("RUNNER_TEMP"),"filmroom-ui")
+                  dir.mkdirs()
+                  val fold = v.findViewWithTag<View>("batch-fold")
+                  val bounds=Rect(0,0,fold.width,fold.height)
+                  (v as ViewGroup).offsetDescendantRectToMyCoords(fold,bounds)
+                  val arrow = v.findViewWithTag<View>("batch-fold-chevron")
+                  val pos=Rect(0,0,arrow.width,arrow.height)
+                  (v as ViewGroup).offsetDescendantRectToMyCoords(arrow,pos)
+                  println("TOOLBAR $name $bounds $pos")
+                  val band = Bitmap.createBitmap(w * 2, (bounds.height()+12)*2, Bitmap.Config.ARGB_8888)
+                  val bandCanvas = Canvas(band)
+                  bandCanvas.drawColor(0xff181818.toInt())
+                  bandCanvas.scale(2f,2f)
+                  bandCanvas.translate(0f,6f-bounds.top)
+                  v.draw(bandCanvas)
+                  File(dir,"$name-band.png").outputStream().use { band.compress(Bitmap.CompressFormat.PNG,100,it) }
+                  File(dir,"$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
+              }
+              @Before fun setup() {
+                  resetAndroidViewModelFactoryForHostTest()
+                  L10n.choose(RuntimeEnvironment.getApplication(),"zh")
+                  RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()
+              }
+              private fun field(x:Any,k:String)=x.javaClass.getDeclaredField(k).apply{isAccessible=true}.get(x)
+              @Test fun phone() = editor(390,850,"phone")
+              @Test @Config(qualifiers="zh-rCN-w690dp-h800dp-port-mdpi") fun fold()=editor(690,800,"fold")
+              @Test @Config(qualifiers="zh-rCN-w1024dp-h720dp-land-mdpi") fun tablet()=editor(1024,720,"tablet")
+              @Suppress("UNCHECKED_CAST")
+              private fun editor(w:Int,h:Int,name:String) {
+                  Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+                      val a=controller.get()
+                      val vm=androidx.lifecycle.ViewModelProvider(a)[EditorViewModel::class.java]
+                      repeat(28) { pause(10);Thread.sleep(5) }
+                      vm.localDetailEnabled=false
+                      val root=field(a,"root") as View
+                      val entries=field(vm,"entries") as MutableMap<String,BatchEntry>
+                      val state=field(vm,"mutable") as MutableStateFlow<EditorUiState>
+                      val params=EditorState()
+                      val colors=listOf(0xffbea05b,0xff587d90,0xffba6346,0xff676953,0xff9b626d,0xff935629,0xff4d8068,0xff68686a,0xff427695)
+                      val bitmap=Bitmap.createBitmap(240,300,Bitmap.Config.ARGB_8888)
+                      colors.forEachIndexed { i,col ->
+                          val image=if(i==2) bitmap else Bitmap.createBitmap(120,150,Bitmap.Config.ARGB_8888)
+                          image.eraseColor(col.toInt())
+                          val lines=Paint().apply {color=Color.WHITE;strokeWidth=image.width/45f}
+                          Canvas(image).apply {
+                              drawLine(0f,0f,image.width.toFloat(),image.height.toFloat(),lines)
+                              drawCircle(width*.5f,height*.5f,width*.1f,lines)
+                              drawLine(0f,height*.76f,width.toFloat(),height*.76f,lines)
+                          }
+                          val src=PhotoSource(File(a.cacheDir,"photo$i"),"IMG_130$i.jpg","image/jpeg",3000,3750,20)
+                          entries[src.cacheKey]=BatchEntry(src,EditHistory(params),image, if (i == 2) params.copy(useGpu=!params.useGpu) else params)
+                      }
+                      val src=entries.values.toList()[2].source
+                      state.value=EditorUiState(photo=src,original=bitmap,rendered=bitmap,parameters=params,renderedParameters=params)
+                      pause()
+                      capture(root,name+"-stack",w,h)
+                      root.findViewWithTag<View>("batch-fold").performClick()
+                      pause()
+                      capture(root,name+"-strip",w,h)
+                      for ((step,index) in listOf(2,3,2).withIndex()) {
+                          state.value=state.value.copy(photo=entries.values.toList()[index].source)
+                          pause()
+                          val strip=root.findViewWithTag<View>("batch-strip")
+                          val tile=root.findViewWithTag<View>("batch-photo:" + src.cacheKey)
+                          for ((part,view) in listOf("row" to strip, "tile" to tile)) {
+                              val bmp=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
+                              view.draw(Canvas(bmp))
+                              File(File(System.getenv("RUNNER_TEMP"),"filmroom-ui"),"$name-$part-$step.png").outputStream().use{
+                                  bmp.compress(Bitmap.CompressFormat.PNG,100,it)
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          
+          KTFIXTURE
+      - name: Test preview gestures, menu, playback, device layouts and copy flow
+        run: |
+          bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
+            --tests '*ToolbarVisualHostTest' --tests '*BatchPreview*' --tests '*BatchSession*' --tests '*BatchSync*' \
+            --tests '*HomeMotion*' --tests '*EffectGeometry*' --tests '*EffectTimeline*' --tests '*PhotoPreviewFrame*' \
+            --tests '*EditorToolbarSpacingHostTest' --tests '*EditorRotationHostTest' --tests '*EditorLayout*'
+      - name: Upload test drawings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolbar-frames
+          path: ${{ runner.temp }}/filmroom-ui/*.png
+          retention-days: 2
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for file in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              t=ET.parse(file).getroot()
+              print(t.attrib['name'], t.attrib['tests'],t.attrib['failures'],t.attrib['errors'])
+              for c in t.iter('testcase'):
+                  if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
+              for f in t.iter('failure'): print(f.text[:1800])
+          PY
+      - name: Recheck playback and long press in a fresh process
+        run: |
+          bash gradlew :app:testDebugUnitTest --max-workers=2 --tests '*BatchPreviewActivityHostTest' --tests '*HomeMotionStageHostTest' --tests '*HomeMotionActivityHostTest'
