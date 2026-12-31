@@ -339,6 +339,32 @@ pub(super) fn original_shape(view:Rect,full:[usize;2],base:[usize;2],halo:usize)
     (original_count(view,best[0],best[1])<=MAX_ORIGINAL_CELLS).then_some(best)
 }
 
+/// Camera taps and the full small-plane blur do not overlap. During the
+/// pointwise pass the only persistent full plane is either the accumulator
+/// or the reduced target (24 bytes/pixel). The last scratch and upload are
+/// dropped before finish and Gaussian blur. Charge the larger peak, not
+/// the sum of a full RGB dispatch and a later blur.
+pub(super) fn original_prepass(pipe:&Pipeline,[w,h]:[u32;2],budget:u32,binding:u64,work:u64)
+    ->Option<crate::gpu_export::TilePlan> {
+    let fixed=96u64*MIB as u64;
+    let peak=fixed.checked_add(work)?;
+    if peak>u64::from(budget)*MIB as u64 {return None;}
+    let (cam,enl)=pipe.gpu_diffusion_plans(w,h);
+    let (halo,live)=if crate::preview_experiment::v18() {
+        let pixels=cam.map_or(0,|p|u64::from(p.small_w)*u64::from(p.small_h));
+        let live=pipe.gpu_halation_working_bytes(w,h)?.checked_add(pixels.checked_mul(24)?)?
+            .checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64)?;
+        if live>work {return None;}
+        (0,live)
+    } else {
+        let halo=if enl.is_some() {pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override?)} else {0};
+        (halo,work)
+    };
+    let mut plan=crate::gpu_export::original_tile_plan(w,h,halo,budget,binding,live).ok()?;
+    plan.estimated_bytes=plan.estimated_bytes.max(peak);
+    Some(plan)
+}
+
 // A halo on its own cannot predict how much of a tile is left after
 // charging a retained diffusion field. Count both display gutters, too.
 // 256x256 cores cover a 4.5 Mi-pixel, 4096-per-axis viewport with at
@@ -415,7 +441,8 @@ impl GpuDetail {
         let mut split=None;
         let (prepass, tile, main_bytes)=if config.original_grid {
             let print=print_plan.is_some();
-            let prepass=admit(if print && !serial_print {halo} else {0}, field_bytes)?;
+            let prepass=original_prepass(pipe,[config.width,config.height],budget,binding,field_bytes)
+                .ok_or(BuildFailure::Fallback("gpu_detail_halo_or_binding_budget"))?;
             let main=print_cost.map_or_else(||pipe.gpu_diffusion_retained_bytes(config.width,config.height),|(_,live)|live.checked_add(psf))
                 .and_then(|n|n.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64))
                 .filter(|&n|n<=field_bytes).ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
@@ -1232,8 +1259,10 @@ mod tests {
             let submissions=gpu.backend.thread_submits();
             let _=ctx.render_region(proof,&token).unwrap();
             assert_eq!(submissions,gpu.backend.thread_submits());
-            for r in [proof,c.initial_region.unwrap(),Rect{x:496,y:0,w:89,h:h as usize},
-                      Rect{x:w as usize-83,y:3,w:83,h:h as usize-3}] {
+            let areas=[proof,c.initial_region.unwrap(),Rect{x:496,y:0,w:89,h:h as usize},
+                       Rect{x:w as usize-83,y:3,w:83,h:h as usize-3}];
+            for r in areas.into_iter().flat_map(|a| (0..a.h).step_by(512).map(move |dy|
+                Rect{y:a.y+dy,h:(a.h-dy).min(512),..a})) {
                 let region=ctx.render_region(r,&token).unwrap();
                 let a=region.sample_rect;
                 let mut reference_rgb=Vec::with_capacity(region.rgb.len());

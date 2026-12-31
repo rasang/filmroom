@@ -40,7 +40,7 @@ fn original(pipe: &Pipeline, c: &DetailConfig, halo: u32, suffix: u32, work: u64
     let view = c.initial_region?;
     let budget = u32::try_from(DetailContext::preflight(c).ok()?.gpu_execution_budget_bytes/MIB).ok()?;
     let plan = |radius, bytes| gpu_export::original_tile_plan(w, h, radius, budget, BINDING, bytes).ok();
-    let prepass = plan(0, work)?;
+    let prepass = gpu::original_prepass(pipe,[w,h],budget,BINDING,work)?;
     let ordinary = plan(halo, fields);
     let staged = if gpu::prefer_split(halo,ordinary.as_ref()) {
         wide_preview::original_plan(pipe, [w,h], budget, BINDING, fields)
@@ -614,7 +614,7 @@ fn serial_print_budget_covers_tap_and_render_without_full_gpu_uploads() {
     let (peak,main)=serial_print_bytes(SOURCE,Some(3),3).unwrap();
     let (n,window)=print_grid(SOURCE,3).unwrap();
     assert_eq!(n,2048*2731);
-    assert!(main>=36*n+24*window && main>=24*n+48*window);
+    assert!(main>=36*n+36*window && main>=24*n+48*window);
     assert!(peak>=48*n+108*1048576 && peak+96*1048576<512*1048576);
     assert!(serial_print_bytes([30001,1],Some(1),3).is_none());
     assert!(serial_print_bytes(SOURCE,None,0).is_none());
@@ -695,9 +695,6 @@ fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
                             assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
                             let prior=crate::preview_experiment::with_mask(31,||{
                                 assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,old);
-                                if pi>0 && gpu_export::original_tile_plan(w,h,halo,512,BINDING,old).is_err() {
-                                    return None;
-                                }
                                 original(&pipe,&c,halo,suffix,old,original_fields)
                             });
                             pipe.params.enlarger.diffusion_filter.active=false;
@@ -724,4 +721,36 @@ fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
     assert_eq!(lost,0);
     assert_eq!(denied,[0;5]);
     assert!(old_denied>0);
+}
+
+#[test]
+fn original_front_releases_its_rgb_tiles_before_large_dual_blurs() {
+    let mut c=config(MobileParams::default());
+    c.params.film_stock="kodak_portra_400".into();
+    c.params.paper_stock="kodak_portra_endura".into();
+    c.params.output_route="print".into();
+    c.params.film_format_mm=120.;
+    c.params.diffusion_filter="glimmerglass".into();
+    c.params.print_diffusion_filter="glimmerglass".into();
+    c.params.diffusion_strength=0.5;
+    c.params.print_diffusion_strength=0.5;
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let film=load_profile_by_name(&data,&c.params.film_stock).unwrap();
+    let paper=load_profile_by_name(&data,&c.params.paper_stock).unwrap();
+    let mut p=c.params.preview_runtime_for_film(&film);
+    p.camera.pixel_size_um_override=Some(120000./8192.);
+    let pipe=Pipeline::new(film,paper,p.clone()).with_params(p).with_export_optics();
+    let [w,h]=SOURCE;
+    let (a,b)=pipe.gpu_diffusion_plans(w,h);
+    assert_eq!((a.unwrap().d,b.unwrap().d),(3,3));
+    let work=planned_gpu_field_bytes(&c).unwrap() as u64;
+    let prior=gpu_export::original_tile_plan(w,h,0,512,BINDING,work).unwrap();
+    let plan=gpu::original_prepass(&pipe,SOURCE,512,BINDING,work).unwrap();
+    let count=|t:gpu_export::TilePlan|w.div_ceil(t.width)*h.div_ceil(t.rows);
+    assert!(count(plan)<count(prior) && count(plan)<=64);
+    assert!(plan.estimated_bytes>=work+(96<<20) && plan.estimated_bytes<=512<<20);
+    assert!(gpu::original_prepass(&pipe,SOURCE,450,BINDING,work).is_none());
+    assert!(gpu::original_prepass(&pipe,SOURCE,512,BINDING,0).is_none());
+    assert!(gpu::original_prepass(&pipe,SOURCE,512,BINDING,u64::MAX).is_none());
+    eprintln!("DUAL_PREPASS old_tiles={} new_tiles={} peak={}",count(prior),count(plan),plan.estimated_bytes);
 }

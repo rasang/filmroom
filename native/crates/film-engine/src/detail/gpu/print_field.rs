@@ -30,6 +30,8 @@ pub(super) fn check_layout(pipe:&Pipeline,[w,h]:[u32;2],fields:&DiffusionScatter
 pub(crate) fn camera_window(f:&DiffusionScatteredFields,full:[u32;2],[x,y,w,h]:[u32;4])
     ->Option<Option<DiffusionScatteredFields>> {
     let Some(a)=f.camera.as_ref() else {return Some(None);};
+    if a.disk.is_some() || a.crop.is_some()
+        || a.field.len()!=(a.small_w as usize).checked_mul(a.small_h as usize)?.checked_mul(3)? {return None;}
     let crop=spektrafilm_gpu::DiffusionScatteredGpu::required_crop(a.small_w,a.small_h,a.d,x,y,w,h)?;
     let [left,top,cw,ch]=crop;
     let n=u64::from(cw)*u64::from(ch);
@@ -125,6 +127,7 @@ fn packed_camera_covers_exact_bilinear_neighbours_at_true_edges_and_interior() {
     let a=input.camera.as_ref().unwrap();
     for r in [[0,0,1,1],[1497,1519,514,34],[1017,77,251,719],[79,17,930,913]] {
         let result=camera_window(&input,full,r).unwrap().unwrap();
+        assert!(camera_window(&result,full,r).is_none());
         let packed=result.camera.unwrap();
         let [x,y,w,h]=packed.crop.unwrap();
         assert_eq!(result.highlight_max_raw,input.highlight_max_raw);

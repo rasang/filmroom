@@ -35,9 +35,10 @@ cargo test --locked -p spektrafilm-core -p spektrafilm-gpu -p spektrafilm-model 
     --include-ignored --test-threads=1 preview_front oversize_unbounded_front prepared_preview \
     preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components \
     original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box \
-    preview_camera preview_halation_axis
+    preview_camera preview_halation_axis preview_exact_boxes core_session preview_core_gaussian \
+    real_gpu_preview_print_linear real_gpu_preview_front_global
 cargo test --locked -p film-engine --features "$features" --lib -- --test-threads=1 \
-    detail:: mobile::refined:: refined_source:: wide_preview::
+    detail:: mobile::refined:: refined_source:: wide_preview:: preview_experiment::
 cargo test --locked -p film-engine --features "$features" --test preview_export_parity \
     --test omitted_media_stream -- --include-ignored --test-threads=1
 # Include the full 50 MP proof, dual-diffusion grid, real seams, reuse,
