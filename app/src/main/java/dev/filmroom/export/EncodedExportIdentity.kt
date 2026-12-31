@@ -30,7 +30,7 @@ internal object EncodedExportIdentity {
             job.width.toString(),job.height.toString(),job.outputWidth.toString(),job.outputHeight.toString(),
             job.parameters.json("export",includePresentation=true),job.border?.json(),job.crop?.json(),
             job.format.name,if(job.format==ExportFormat.TIFF16)"16" else "8",job.quality.toString(),job.parameters.outputColorSpace,dev.filmroom.io.OutputColorSpace.parse(job.parameters.outputColorSpace).profileSha256,
-            metadata.toJson(),EncodedPayloadCache.key(metadata.exifBytes(job.outputWidth,job.outputHeight,job.parameters.outputColorSpace,0).joinToString(",")).digest,
+            metadata.toJson(),EncodedPayloadCache.digestBytes(metadata.exifBytes(job.outputWidth,job.outputHeight,job.parameters.outputColorSpace,0)),
             imprint.date,imprint.fields.joinToString("|"){"${it.kind}:${it.text}:${it.meteringMode}"})
         return Presentation(identity.digest)
     }

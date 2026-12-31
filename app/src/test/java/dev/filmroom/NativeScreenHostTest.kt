@@ -39,7 +39,10 @@ class NativeScreenHostTest {
    assertTrue(permissions.contains("android.permission.READ_MEDIA_IMAGES"))
    assertFalse(permissions.contains("android.permission.RECORD_AUDIO"))
    assertFalse(permissions.contains("android.permission.ACCESS_FINE_LOCATION"))
-   assertFalse(permissions.contains("android.permission.READ_MEDIA_VIDEO"))
+   // Paired Live-photo recovery declares video access. Opening an empty
+   // editor must not ask for this or any other runtime permission.
+   assertTrue(permissions.contains("android.permission.READ_MEDIA_VIDEO"))
+   assertNull(org.robolectric.Shadows.shadowOf(activity).lastRequestedPermission)
   }
  }
  @Test fun activityRecreationDoesNotInventPhotoOrEffect(){

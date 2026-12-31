@@ -1,6 +1,7 @@
 package dev.filmroom.export
 
 import dev.filmroom.diagnostics.ExportStageTime
+import dev.filmroom.diagnostics.ExportDiagnosticContext
 import dev.filmroom.diagnostics.ExportExecutionInfo
 import dev.filmroom.diagnostics.SafeInfo
 import dev.filmroom.engine.ExportDisplayProgress
@@ -87,6 +88,46 @@ class ExportPerformanceTest {
         assertEquals(72.5,times.getValue(ExportStageTime.PRINT_FROM_LOG),0.0)
         assertEquals(0.0,times.getValue(ExportStageTime.CACHE_HIT_ONLY),0.0)
         assertEquals(0.0,times.getValue(ExportStageTime.CACHE_REJECTED_GRID),0.0)
+    }
+
+    @Test fun physicalWorkUsesIndependentAxesFusedPassAndAccumulationWithoutDoubleCounting() {
+        val stages=JSONArray()
+        for((stage,ms) in listOf("in_physical" to 97,"in_physical_h" to 3,"in_physical_v" to 13,
+            "in_physical_hv" to 51,"in_physical_accumulate" to 8)) {
+            stages.put(JSONObject().put("stage",stage).put("elapsedMs",ms))
+        }
+        val values=ExportStageTime.fromNative(JSONObject().put("stages",stages))
+        assertEquals(mapOf(ExportStageTime.PHYSICAL to 97.0, ExportStageTime.PHYSICAL_H to 3.0,
+            ExportStageTime.PHYSICAL_V to 13.0,ExportStageTime.PHYSICAL_HV to 51.0,
+            ExportStageTime.PHYSICAL_ACCUMULATE to 8.0),values)
+    }
+
+    @Test fun diagnosticsLinkOnlyThePhasesOfOneAttempt() {
+        val first=ExportDiagnosticContext()
+        val next=ExportDiagnosticContext()
+        val info=first.enrich(SafeInfo(width=23,height=17))
+        assertEquals(first.attempt,SafeInfo.parse(info.fields()).exportAttempt)
+        assertEquals(next.attempt,next.enrich(info).exportAttempt)
+        assertNotEquals(first.attempt,next.attempt)
+        assertNull(SafeInfo.parse(mapOf("exportAttempt" to "-1")).exportAttempt)
+        assertFalse(SafeInfo(exportAttempt=0L).fields().containsKey("exportAttempt"))
+    }
+
+    @Test fun exactBinaryMetadataHashAndLengthPrefixesRemainStable() {
+        val bytes=ByteArray(256){it.toByte()}
+        fun digest(input:ByteArray)=java.security.MessageDigest.getInstance("SHA-256")
+            .digest(input).joinToString(""){"%02x".format(it)}
+        assertEquals(digest(bytes),EncodedPayloadCache.digestBytes(bytes))
+        val original=listOf(null,"","📷","a|b")
+        val raw=ByteArrayOutputStream()
+        java.io.DataOutputStream(raw).use { output ->
+            original.forEach { value ->
+                val utf8=value?.toByteArray(Charsets.UTF_8)
+                output.writeInt(utf8?.size ?: -1)
+                if(utf8!=null)output.write(utf8)
+            }
+        }
+        assertEquals(digest(raw.toByteArray()),EncodedPayloadCache.key(*original.toTypedArray()).digest)
     }
 
     @Test fun failureDuringRenderKeepsItsTimeAndDoesNotInventCompletionOrSave() {

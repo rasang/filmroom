@@ -286,6 +286,7 @@ data class SafeInfo(
     val grainGreenScale: Double? = null,
     val grainBlueScale: Double? = null,
     val halationColor: HalationColor? = null,
+    val exportAttempt: Long? = null,
     val exportStageTimes: Map<ExportStageTime, Double> = emptyMap(),
     val exportPoolStatus: ExportPoolStatus? = null,
     val exportWorkers: Long? = null,
@@ -503,6 +504,7 @@ data class SafeInfo(
         decimal("grainGreenScale",grainGreenScale,0.25,3.0)
         decimal("grainBlueScale",grainBlueScale,0.25,3.0)
         halationColor?.let{put("halationColor",it.id)}
+        integer("exportAttempt", exportAttempt, Long.MAX_VALUE, 1)
         exportStageTimes.forEach { (stage, ms) -> decimal(stage.field, ms, 0.0, 604_800_000.0) }
         exportPoolStatus?.let { put("exportPoolStatus", it.id) }
         integer("exportWorkers", exportWorkers, 4)
@@ -735,6 +737,7 @@ data class SafeInfo(
             grainGreenScale=fields["grainGreenScale"]?.toDoubleOrNull(),
             grainBlueScale=fields["grainBlueScale"]?.toDoubleOrNull(),
             halationColor=fields["halationColor"]?.let(HalationColor::fromId),
+            exportAttempt=fields["exportAttempt"]?.toLongOrNull()?.takeIf { it > 0 },
             exportStageTimes=ExportStageTime.entries.mapNotNull { key ->
                 fields[key.field]?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }?.let { key to it }
             }.toMap(),

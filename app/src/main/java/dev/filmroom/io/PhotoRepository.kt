@@ -622,11 +622,16 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 onEncodedPayload(encoded)
             currentCoroutineContext().ensureActive()
             // Insert EXIF before the JPEG/R index fixes the byte offsets of both images.
-            applyMetadata(encoded,if(gainMap==null)format else ExportFormat.JPEG,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
+            val layout=if(gainMap==null)
+                prepareMetadataStream(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
+            else {
+                applyMetadata(encoded,ExportFormat.JPEG,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
+                null
+            }
             return@run exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
                 val gain=gainMap
                 if(gain!=null)UltraHdrJpeg.write(encoded,gain,checkNotNull(gainRange),out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
-                else encoded.inputStream().buffered().use{stream->val bytes=ByteArray(64*1024);var written=0L;val total=encoded.length();onWork("copy",0,total,false);while(true){job.ensureActive();val n=stream.read(bytes);if(n<0)break;out.write(bytes,0,n);written+=n;onWork("copy",written,total,false)}}
+                else checkNotNull(layout).writeTo(out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
                 true
             }
         }finally{encoded.delete();gainMap?.delete()}
@@ -681,11 +686,12 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                     };true
                 }
             }
-            applyMetadata(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning){phase,issue->Diagnostics.event(trace.id,Stage.ENCODE_PROGRESS,SafeInfo(metadataIssues=listOf(issue),metadataPhase=phase))}
+            val layout=prepareMetadataStream(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning){phase,issue->Diagnostics.event(trace.id,Stage.ENCODE_PROGRESS,SafeInfo(metadataIssues=listOf(issue),metadataPhase=phase))}
             currentCoroutineContext().ensureActive()
             exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),
                 {result->trace.committed();onCommitted(result)},{},onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
-                encoded.inputStream().buffered().use{input->val bytes=ByteArray(64*1024);var written=0L;val total=encoded.length();onWork("copy",0,total,false);while(true){job.ensureActive();val n=input.read(bytes);if(n<0)break;out.write(bytes,0,n);written+=n;onWork("copy",written,total,false)}};true
+                layout.writeTo(out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
+                true
             }
         }
     }
@@ -830,6 +836,24 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             onMetadataIssue(MetadataIssuePhase.WRITE_VALIDATE,MetadataIssue(MetadataField.METADATA,MetadataIssueReason.OUTPUT_VALIDATION_FAILED))
             onMetadataWarning(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_23fcd93377e5));null
         }
+    }
+
+    /** For ordinary JPEG/TIFF write metadata in the pending-row copy, without
+     * a second full private file. Preserve the injector and its warning policy
+     * for unsupported headers and metadata validation failures. */
+    private fun prepareMetadataStream(file:File,format:ExportFormat,metadata:PhotoMetadata,width:Int,height:Int,
+        colorSpace:String,exportMillis:Long,warn:(String)->Unit,issue:(MetadataIssuePhase,MetadataIssue)->Unit
+    ):PhotoMetadataContainer.StreamPlan {
+        val layout=try {
+            val bytes=metadata.exifBytes(width,height,colorSpace,exportMillis)
+            PhotoMetadataContainer.streamPlan(file,format,bytes)
+        } catch(c:CancellationException){throw c}
+        catch(_:Exception) {
+            applyMetadata(file,format,metadata,width,height,colorSpace,exportMillis,warn,issue)
+            return PhotoMetadataContainer.StreamPlan(file)
+        }
+        metadata.warning?.let(warn)
+        return layout
     }
 
     private fun applyMetadata(file:File,format:ExportFormat,metadata:PhotoMetadata,width:Int,height:Int,colorSpace:String,exportMillis:Long,warn:(String)->Unit,issue:(MetadataIssuePhase,MetadataIssue)->Unit) {

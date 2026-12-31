@@ -53,7 +53,10 @@ internal object DirectLiveExport:DirectLiveProcessing {
     override suspend fun publish(context:Context, job:ExportJob, onProgress:(Float)->Unit, onPrepared:(List<Uri>,List<String>)->Unit, onCommitted:(ConversionResult,EffectExportSize)->Unit) {
         val kind=EffectKind.valueOf(requireNotNull(job.liveEffect))
         val coroutine=currentCoroutineContext()
-        val preflight=EffectLivePhotoExporter.preflight(context)
+        // Link the existing video, audio, packaging and publication phase logs
+        // to the queue attempt without putting a persistent job ID in the log.
+        val attempt=coroutine[dev.filmroom.diagnostics.ExportDiagnosticContext]?.attempt
+        val preflight=EffectLivePhotoExporter.preflight(context,parentCorrelationId=attempt)
         check(!preflight.unsupported){"Live Photo export is unavailable on this device"}
         val clean=requireNotNull(CleanResultStore.resolve(context,job)){"Clean processed photo is unavailable"}
         val composition=EffectSourceComposition.from(job)
@@ -76,7 +79,7 @@ internal object DirectLiveExport:DirectLiveProcessing {
                 readout=EffectCameraReadout.fromSnapshot(job.photoMetadata),
                 motionSource=motion,motionAudioFile=EffectOriginalAudioPreference.source(kind,EffectOriginalAudioPreference.read(context),motionFile),
                 photoMetadata=job.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable(),
-                onCommitted=onCommitted,onPrepared=onPrepared)
+                onCommitted=onCommitted,onPrepared=onPrepared,parentCorrelationId=attempt)
         } finally {
             withContext(NonCancellable){motion?.close();motionFile?.delete()}
         }

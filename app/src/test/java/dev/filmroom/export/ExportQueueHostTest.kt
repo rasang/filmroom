@@ -102,6 +102,8 @@ class ExportQueueHostTest {
     }
     private class Processor(private val nonCooperative:Boolean=false,private val afterRender:(File)->Unit={}):ExportProcessing {
         val started=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>();val order=mutableListOf<Float>();var active=0;var peak=0
+        val trims=mutableListOf<Long>()
+        override fun trimCacheForReserve(bytes:Long){trims+=bytes}
         @Volatile var cancelCalls=0
         override fun cancel(){cancelCalls++;release.complete(Unit)}
         override suspend fun plan(width:Int,height:Int,parameters:EditorState)=NativeExportPlan(width,height,width.toLong()*height*12,width.toLong()*height*12,0,width.toLong()*height*24)
@@ -315,18 +317,31 @@ class ExportQueueHostTest {
         assertArrayEquals(ByteArray(48),File(queue.store.directory(draft.id),"input.rgb").readBytes())
         queue.cancel(draft.id)
     }
+    @Test fun hardLinkedSnapshotDoesNotReserveSpaceForAnExtraCopy()=runBlocking {
+        val app=preparedContext()
+        val photo=source(app)
+        val processor=Processor()
+        val queue=ExportQueue(app,processor)
+        val item=queue.enqueue(photo,EditorState(),ExportFormat.PNG,null,95)
+        val snapshot=File(queue.store.directory(item.id),"input.rgb")
+        assertTrue(Files.isSameFile(snapshot.toPath(),checkNotNull(photo.linearFile).toPath()))
+        assertEquals(listOf(64L*1024*1024),processor.trims)
+        queue.cancel(item.id)
+    }
     @Test fun sameSizePathReplacementFallsBackToTheOpenedDescriptor()=runBlocking {
         val app=preparedContext()
         val photo=source(app)
         val file=checkNotNull(photo.linearFile)
         val original=ByteArray(48){it.toByte()}
         file.writeBytes(original)
-        val queue=ExportQueue(app,Processor(),beforeCapture={
+        val processor=Processor()
+        val queue=ExportQueue(app,processor,beforeCapture={
             check(file.delete())
             file.writeBytes(ByteArray(48){42})
         })
         val job=queue.enqueue(photo,EditorState(),ExportFormat.PNG,null,95)
         val snapshot=File(queue.store.directory(job.id),"input.rgb")
+        assertEquals(listOf(64L*1024*1024+original.size),processor.trims)
         assertArrayEquals(original,snapshot.readBytes())
         assertArrayEquals(ByteArray(48){42},file.readBytes())
         queue.cancel(job.id)

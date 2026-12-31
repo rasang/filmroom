@@ -360,11 +360,14 @@ impl PackedCore {
     }
 }
 
-const IO_STAGES: [&str; 16] = [
+const IO_STAGES: [&str; 20] = [
     "in_io_read", "in_io_tail", "in_io_sync", "in_upload_worker",
     "in_read_worker", "in_write_worker", "in_wait_read", "in_wait_upload",
     "in_wait_write", "in_wait_backup", "in_wait_join", "in_wait_final",
     "in_physical", "in_direct_write", "in_direct_gamut", "in_spatial_endpoints",
+    // Nonoverlapping portions of in_physical. The paired FIR has only
+    // one readback and cannot be charged separately to each axis.
+    "in_physical_h", "in_physical_v", "in_physical_hv", "in_physical_accumulate",
 ];
 thread_local! {
     static TILE_IO_MS: std::cell::Cell<[f64;IO_STAGES.len()]> =
@@ -865,11 +868,14 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
      bands.render(&scattered,&physical,scale,renormalize,
          &mut || (*cancellation.borrow_mut())(), &mut |v, job| {
              let horizontal = job.axis == Axis::Horizontal;
+             let (phase,slot)=if job.pair.is_some() {("physical_halation_hv",18)}
+                 else if horizontal {("physical_halation_h",16)}
+                 else {("physical_halation_v",17)};
              let (w,h) = (job.width,job.height);
              let (cw,ch) = if horizontal {(job.kept,h)} else {(w,job.kept)};
              *index += 1;
              progress.gpu_event(GpuWorkProgress {
-                 tile_phase:Some(if horizontal {"physical_halation_h"} else {"physical_halation_v"}),
+                 tile_phase:Some(phase),
                  tile_index:*index,tile_total:total,core_width:cw,core_height:ch,
                  expanded_width:w,expanded_height:h,halo:job.radius,
                  expanded_ratio:f64::from(w)*f64::from(h)/(f64::from(cw)*f64::from(ch)),
@@ -878,12 +884,14 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                  completed_submits:gpu.thread_submits().saturating_sub(submits),
                  ..GpuWorkProgress::default()
              });
+             let dispatch=Instant::now();
              let out=gpu.export_physical_blur_axis(v,w,h,job.sigma,horizontal,
                  [job.start,job.kept],job.pair,max_pixels*64+1024*1024,
                  &mut|| !(*cancellation.borrow_mut())(), (job.component,job.channel))
                  .ok_or_else(||std::io::Error::new(if (*cancellation.borrow_mut())() {
                      std::io::ErrorKind::Interrupted
                  }else{std::io::ErrorKind::Other},"GPU physical strip failed"))?;
+             record_io(slot,dispatch);
              report_main_tile(progress,"gpu_tiled_chain",u64::from(*index),u64::from(total),*index,total,fraction);
              Ok(out)
          }).map_err(io)?
@@ -907,14 +915,21 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
    let &(directional, radius) = directional_plans.get(&(component, channel, axis == Axis::Horizontal))
        .ok_or_else(||std::io::Error::new(std::io::ErrorKind::Other,"Missing directional plan"))?;
    progress.gpu_event(GpuWorkProgress{tile_phase:Some(stage),tile_index:*index,tile_total:total,core_width:directional.core_width,core_height:directional.core_height,expanded_width:w,expanded_height:h,halo:radius,expanded_ratio:directional.expanded_pixels as f64/(u64::from(width)*u64::from(height))as f64,plan_bytes:plan.estimated_bytes,reserved_bytes:plan.estimated_bytes.saturating_sub(FIXED_BYTES).saturating_sub(max_pixels*BAND_BYTES_PER_PIXEL),completed_submits:gpu.thread_submits().saturating_sub(submits),..GpuWorkProgress::default()});
+   let dispatch=Instant::now();
    let out=gpu.physical_blur_axis_with_context(v,w,h,sigma,axis==crate::gpu_spatial::Axis::Horizontal,max_pixels*64+1024*1024,
     &mut||!(*cancellation.borrow_mut())(),Some((component,channel))).ok_or_else(||std::io::Error::new(if (*cancellation.borrow_mut())(){std::io::ErrorKind::Interrupted}else{std::io::ErrorKind::Other},"GPU physical pass failed"))?;
+   record_io(if axis==Axis::Horizontal {16} else {17},dispatch);
    report_main_tile(progress,"gpu_tiled_chain",u64::from(*index),u64::from(total),*index,total,fraction);
    Ok(out)
   }).map_err(io)?;
  spatial_metrics
  };
  record_io(12, at);
+ TILE_IO_MS.with(|cell| {
+     let mut io=cell.get();
+     io[19]+=spatial_metrics.accumulation.as_secs_f64()*1000.;
+     cell.set(io);
+ });
  drop(_scattered);
  let _physical=OutputGuard{path:physical.clone(),keep:false};
 
@@ -1228,7 +1243,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         && camera_plan.as_ref().is_none_or(|p|front_plan.width>=width || front_plan.width%p.d==0)
         && (pipe.params.film_render.halation.headroom_active()
             || pipe.params.film_render.halation.boost_ev != 0.
-            || camera_plan.as_ref().is_some_and(|p| p.d > 32))
+            || camera_plan.as_ref().is_some_and(|p| (2..=1024).contains(&p.d)))
     {
         let rows = (ZOOM_DISPATCH_PIXELS / u64::from(front_plan.width)) as u32;
         let d=camera_plan.as_ref().map_or(1,|p|p.d.max(1));
@@ -1289,16 +1304,23 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     // Prefix/suffix share one main-render work unit. Split is selected only
     // after construction scratch is gone and retained fields can be charged.
     progress.begin_stage(6,2+u64::from(prepass),"gpu_tiled_chain");
-    // The entire runtime (including RNG, film/print calibration and effective
-    // full-source AE) stays in this conservative key. Only late brightness is
-    // excluded. Tile geometry is included because prepass reduction order matters.
+    // A camera-only prepass stops before density, grain, paper and scanner.
+    // Bind its effective spectral calibration, source pitch and reduction order.
+    // A print field depends on the downstream stages, so it retains the full
+    // runtime key except for post-scan highlight preservation.
     let open_fields = |identity: &Identity| {
-        // The highlight ceiling is applied after PrintLinear and scanning.
-        // Keep all exposure, illuminant, grain, profile and grid inputs.
-        let mut field_params=pipe.params.clone();
-        field_params.io.preserve_output_highlights=false;
-        let config=global_fields_configuration(&field_params,film_stock,paper_stock,ev,pitch,
-            gpu as *const _ as usize,gpu.adapter_name(),prepass_plan,front_plan)?;
+        let backend = gpu as *const _ as usize;
+        let config=if enlarger_plan.is_none() && !film.is_omitted() {
+            let prefix=pipe.gpu_film_log_prefix_key("camera-scatter-v1")?;
+            serde_json::to_string(&("camera-only-global-fields-v1",ALGORITHM,film_stock,
+                prefix,ev.map(f32::to_bits),pitch.to_bits(),backend,gpu.adapter_name(),
+                prepass_plan.width,prepass_plan.rows,front_plan.width,front_plan.rows)).ok()?
+        } else {
+            let mut field_params=pipe.params.clone();
+            field_params.io.preserve_output_highlights=false;
+            global_fields_configuration(&field_params,film_stock,paper_stock,ev,pitch,
+                backend,gpu.adapter_name(),prepass_plan,front_plan)?
+        };
         let key=identity.with_configuration(config).ok()?;
         if companion {crate::export_reuse::Lease::matching(data_dir,key)}
         else {crate::export_reuse::Lease::open(data_dir,key)}
@@ -1342,6 +1364,8 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 match result {
                     Ok((v,n))=>{bytes_read+=n;if n>0 {streamed_ms=Some(started.elapsed().as_secs_f64()*1000.);} v},
                     Err(crate::detail::DetailError::Cancelled)=>{read_error=Some(err("CANCELLED"));None},
+                    Err(crate::detail::DetailError::GpuCompletionUncertain)=>{read_error=Some(err("GPU_COMPLETION_UNCERTAIN"));None},
+                    Err(crate::detail::DetailError::GpuExecutionFailed)=>{read_error=Some(err("GPU_EXECUTION_FAILED"));None},
                     Err(_)=>{read_error=Some(err("IO_ERROR"));None},
                 }
             };
@@ -2188,6 +2212,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
    let(bright,bright_metrics)=run(&base,1.,true,false,false).unwrap();assert!(has(&bright_metrics,"gpu_film_log_cache_hit"));let(oracle,_)=run(&base,1.,false,false,false).unwrap();assert_eq!(bright,oracle,"Original uncached split route is the brightness oracle");
    let mut suffix=base.clone();suffix.scanner.unsharp_mask=[0.5,0.6];
    let(changed,changed_metrics)=run(&suffix,0.,true,false,false).unwrap();assert!(has(&changed_metrics,"gpu_film_log_cache_hit"),"Scanner-only change must reuse FilmLog while using fresh suffix state");let(oracle,_)=run(&suffix,0.,false,false,false).unwrap();assert_eq!(changed,oracle);
+   if route=="direct" { assert!(has(&changed_metrics,"gpu_global_fields_cache_hit")); }
    let image=root.join("cache/film-export-filmlog-reuse-v1/image.bin");
    let(replayed,replayed_metrics)=run(&suffix,0.,true,false,true).unwrap();assert!(has(&replayed_metrics,"gpu_film_log_cache_corrupt_replayed"));assert_eq!(replayed,oracle,"Corruption must replay cold, never mix cached and cold output");
    let mut upstream=suffix.clone();upstream.camera.exposure_compensation_ev+=0.25;
@@ -2591,20 +2616,49 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 4=>p.gpu_render_mode=GpuRenderMode::Reference,_=>p.io.output_color_space="Display P3".into()}
             assert!(!pipe.clone().with_params(p).can_finish_export_on_device());
         }
-        let render=|split,cpu| {
+        let render=|params: &spektrafilm_core::params::RuntimeParams,split,cpu| {
             CPU_FINISH.with(|v|v.set(cpu));
             let output=root.join(format!("{stock}-{split}-{cpu}"));
             let mut reporter=crate::streamed_progress::Reporter::new(|_|{});
-            let metrics=export_with_split(&params,stock,paper_name,&film,&paper,&data,&input,&output,None,
+            let metrics=export_with_split(params,stock,paper_name,&film,&paper,&data,&input,&output,None,
                 w,h,384,0.,&mut||false,&mut reporter,Some(split)).unwrap();
             assert!(metrics.gpu.active);
-            let bytes=fs::read(output).unwrap();
+            let bytes=fs::read(&output).unwrap();
+            fs::remove_file(output).unwrap();
             assert_eq!(bytes.len(),(w*h*12)as usize);
             bytes.chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>()
         };
-        let reference=render(false,false);
-        let transfer=render(true,true);
-        let candidate=render(true,false);
+        let reference=render(&params,false,false);
+        let transfer=render(&params,true,true);
+        let candidate=render(&params,true,false);
+
+        if stock=="kodak_portra_400" {
+            // Exercise the actual WGSL inhibition kernel against a single, uncropped
+            // reference. Odd image height places a short last tile after three seams.
+            struct ResetRows(Option<u32>);
+            impl Drop for ResetRows {
+                fn drop(&mut self){ FILMLOG_TEST_CORE_ROWS.set(self.0); CPU_FINISH.set(false); }
+            }
+            let _rows=ResetRows(FILMLOG_TEST_CORE_ROWS.replace(Some(36)));
+            let mut off=None;
+            for (core,weight) in [(0.,0.),(0.,0.35),(0.00001,0.35)] {
+                let mut tail=params.clone();
+                let dir=&mut tail.film_render.dir_couplers;
+                dir.active=true;
+                dir.diffusion_size_um=core;
+                dir.diffusion_tail_weight=weight;
+                dir.diffusion_tail_um=20.;
+                let whole=render(&tail,false,true);
+                let sliced=render(&tail,true,true);
+                assert!(whole.iter().chain(&sliced).all(|v| v.is_finite()));
+                let worst=whole.iter().zip(&sliced).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+                eprintln!("DIR_SEAMS core={core} weight={weight} max_linear={worst}");
+                assert!(worst < 0.00002);
+                if let Some(ref inactive)=off {
+                    assert_ne!(&whole,inactive,"fixture must actually exercise DIR tails");
+                } else {off=Some(whole);}
+            }
+        }
         let max_transfer=reference.iter().zip(&transfer).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
         eprintln!("DIRECT_TRANSFER stock={stock} max_linear={max_transfer}");
         assert!(max_transfer<0.00002);
@@ -2715,6 +2769,12 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
    let metrics=export_with_split(&params,&m.film_stock,&m.paper_stock,&film,&paper,&data,&input,&output,None,w,h,128,0.,&mut||false,&mut reporter,Some(split)).unwrap();
    assert!(metrics.gpu.active);assert!(metrics.gpu.gpu_batches>0);assert_eq!(fs::metadata(&output).unwrap().len(),w as u64*h as u64*12);
    assert!(!output.with_extension("gpu-film-log.rgb").exists());
+   let duration=|name:&str|metrics.stages.iter().find(|s|s.stage==name).unwrap().elapsed_ms;
+   let axes=duration("in_physical_h")+duration("in_physical_v")+duration("in_physical_hv");
+   let blend=duration("in_physical_accumulate");
+   assert_eq!(axes>0.,split);
+   assert_eq!(blend>0.,split);
+   assert!(axes+blend<=duration("in_physical")+1e-6);
    assert_eq!(metrics.peak_logical_scratch_bytes,if split {w as u64*h as u64*if Pipeline::new(film.clone(),paper.clone(),params.clone()).gpu_physical_components(w,h).is_some(){
        if cfg!(any(feature="resource-audit",target_endian="big")) || params.gpu_render_mode.is_reference(){52}else{36}
    }else{12}}else{0});

@@ -188,10 +188,17 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
             if(!continueHash())return null
             return hex(digest.digest())
         }
+        // Hash exact EXIF bytes without per-byte decimal strings and a second UTF-8 buffer.
+        fun digestBytes(bytes:ByteArray)=hex(MessageDigest.getInstance("SHA-256").digest(bytes))
         /** Length-delimited components cannot alias through separators, nulls or JSON text. */
         fun key(vararg components:String?):Key {
             val digest=MessageDigest.getInstance("SHA-256")
-            components.forEach{value->val bytes=value?.toByteArray(Charsets.UTF_8);digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes?.size ?: -1).array());bytes?.let{digest.update(it)}}
+            val length=java.nio.ByteBuffer.allocate(4)
+            components.forEach { value ->
+                val bytes=value?.toByteArray(Charsets.UTF_8)
+                digest.update(length.putInt(0,bytes?.size ?: -1).array())
+                bytes?.let{digest.update(it)}
+            }
             return Key(hex(digest.digest()))
         }
         private fun copy(source:File,target:FileChannel,size:Long,checkActive:()->Unit,onProgress:((Long,Long)->Unit)?=null):String {
@@ -214,6 +221,13 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
             }
             check(total==size);return hex(digest.digest())
         }
-        private fun hex(bytes:ByteArray)=bytes.joinToString(""){"%02x".format(it)}
+        private const val HEX="0123456789abcdef"
+        private fun hex(bytes:ByteArray)=buildString(bytes.size*2) {
+            for(byte in bytes) {
+                val value=byte.toInt() and 255
+                append(HEX[value ushr 4])
+                append(HEX[value and 15])
+            }
+        }
     }
 }

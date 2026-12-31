@@ -342,6 +342,12 @@ class EncodedExportQueueHostTest {
     }
 
     @Test fun largeColdSnapshotPlansOnceAndWaitsForTheCompleteDigest()=runBlocking {
+        exerciseColdPlan(seedDifferentRecipe=false)
+    }
+    @Test fun changedLargeRecipePlansWithDigestEvenWhenPreviousPayloadIsRetained()=runBlocking {
+        exerciseColdPlan(seedDifferentRecipe=true)
+    }
+    private suspend fun exerciseColdPlan(seedDifferentRecipe:Boolean) {
         val digestStarted = CompletableDeferred<Unit>()
         val f = setup { digestStarted.complete(Unit); 0L }
         val job = ExportJob(ExportJobStore.newId(), System.currentTimeMillis(), EditorState(), 2, 2,
@@ -352,6 +358,15 @@ class EncodedExportQueueHostTest {
         RandomAccessFile(File(dir, "source.rgb"), "rw").use { it.setLength(1024L * 1024 * 12) }
         File(dir, "input.rgb").writeBytes(ByteArray(48))
         f.queue.store.update(job)
+        if(seedDifferentRecipe) {
+            val previous=job.copy(parameters=job.parameters.copy(filmExposure=0.5f))
+            val key=EncodedExportIdentity.key(previous,"old",f.processor.request,f.source.photoMetadata)
+            val payload=File(f.app.cacheDir,"old-recipe.jpg").apply{writeBytes(jpeg())}
+            try {
+                checkNotNull(EncodedPayloadCache.get(f.app.cacheDir).stage(key,payload,
+                    "receipt",0L,{Long.MAX_VALUE}){}).commit{}
+            } finally {payload.delete()}
+        }
         var plans = 0
         var lookups = 0
         f.processor.onLookup = { lookups++ }

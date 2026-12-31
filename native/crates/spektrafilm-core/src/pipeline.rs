@@ -2842,7 +2842,12 @@ impl Pipeline {
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
             && *d<=front_width && *d<=front_height);
         let [front_width,front_height]=boxes.map_or([front_width,front_height],|d| {
-            let aligned=[front_width/d*d,front_height/d*d];
+            // An entire export axis can include its own final clipped
+            // box. Do not create a second GPU dispatch for 1..d-1 columns.
+            let fit=|core:u32,full:u32| if !preview && optimized && core>=full {
+                full
+            } else {core/d*d};
+            let aligned=[fit(front_width,width),fit(front_height,height)];
             preview_box_grid([width,height],aligned,d,preview_limit.unwrap_or(0))
         });
         // The old f64 accumulator visits every cell in row-major order
@@ -4824,6 +4829,36 @@ mod resident_contract_tests {
         assert!(pipe.diffusion_scattered_fields_gpu_preview_bounded_capture(
             [width,height],tile,pixels,|_,_,_,_|panic!("unresolved meter read a tile"),
             ||true,&backend,|_|panic!("unresolved meter reached a capture")).is_none());
+    }
+
+    #[test]
+    fn export_front_streams_odd_clipped_boxes_without_an_extra_column() {
+        let mut pipe=pipe();
+        pipe.params.camera.diffusion_filter.active=true;
+        pipe.params.camera.auto_exposure=false;
+        pipe.params.gpu_render_mode=crate::params::GpuRenderMode::Optimized;
+        let (w,h)=(127,83);
+        pipe.params.camera.pixel_size_um_override=Some(pipe.full_image_pitch(w,h));
+        let d=pipe.gpu_diffusion_plans(w,h).0.unwrap().d;
+        assert!((2..=32).contains(&d) && w%d!=0);
+        let shape=[w,2*d];
+        let backend=Probe{boxes:true,..Default::default()};
+        let serial=|x,y,width,height|Some((y..y+height).flat_map(|r|(x..x+width)
+            .flat_map(move |c|[c as f32,r as f32,0.25])).collect::<Vec<_>>());
+        let expected=pipe.export_scattered_fields([w,h],shape,[w/d*d,2*d],
+            serial,||true,&backend,|_,_|{},None).unwrap().camera.unwrap();
+        let mut rows=0;
+        let mut reader=|[x,y,width,height]:[u32;4],mut data:Vec<f32>|{
+            assert_eq!([x,y,width],[0,rows,w]);
+            rows+=height;
+            data.clear();data.extend(serial(x,y,width,height)?);
+            Some(spektrafilm_gpu::ExportInput::from(data))
+        };
+        let actual=pipe.export_scattered_fields([w,h],shape,shape,
+            |_,_,_,_|panic!("unexpected serial read"),||true,&backend,|_,_|{},Some(&mut reader))
+            .unwrap().camera.unwrap();
+        assert_eq!(rows,h);
+        assert_eq!(actual.field,expected.field);
     }
 
     #[test]

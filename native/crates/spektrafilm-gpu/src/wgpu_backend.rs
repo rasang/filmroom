@@ -942,6 +942,18 @@ impl WgpuBackend {
     }
     pub fn thread_transfer_ms(&self) -> [f64;3] { THREAD_TRANSFER_MS.with(|m|m.get()) }
 
+    // Setup includes upload. Submission-to-map waits and queue admission
+    // are measured separately, including between paired FIR fences.
+    fn record_transfer(setup_ms:f64, upload_ms:f64, readback:std::time::Instant) {
+        THREAD_TRANSFER_MS.with(|v| {
+            let mut t = v.get();
+            t[0] += setup_ms;
+            t[1] += upload_ms;
+            t[2] += readback.elapsed().as_secs_f64()*1000.;
+            v.set(t);
+        });
+    }
+
     /// Cumulative submit-to-map wall time on this calling thread.
     /// Category 0 is all submits and 1..4 are density, DIR, grain, output.
     pub fn thread_batch_ms(&self) -> [f64;5] { THREAD_BATCH_MS.with(|m|m.get()) }
@@ -1494,13 +1506,19 @@ impl WgpuBackend {
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
 
-    // Only aligned full-width vertical clamp passes can use vector loads.
-    // Keep small jobs on the existing scalar pipeline to retain occupancy.
+    // Both vector kernels require full rows, a clamp kernel and aligned
+    // output ranges. Small jobs retain scalar occupancy. The horizontal
+    // specialization never sees an offset or a cropped last column.
     #[cfg(not(feature = "resource-audit"))]
-    fn export_vertical4(params: &[u32; 12]) -> bool {
-        params[3] == 0 && params[4] == 0 && params[2] >= 12
-            && params[0] == params[6] && params[0] % 4 == 0
-            && params[8] % 4 == 0 && params[9] % 4 == 0 && params[9] >= 32768
+    fn export_axis4(p: &[u32; 12]) -> Option<&'static str> {
+        if p[4]!=0 || p[2]<12 || p[0]!=p[6] || p[0]%4!=0
+            || p[8]%4!=0 || p[9]%4!=0 || p[9]<32768 {return None;}
+        match p[3] {
+            0 => Some(include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl")),
+            1 if p[5]==0 && p[1]==p[7] && p[0]>=32 =>
+                Some(include_str!("../../spektrafilm-shaders/wgsl/export_halation_horizontal4.wgsl")),
+            _ => None,
+        }
     }
 
     /// A wide component that cannot keep both axes resident still has one
@@ -1512,18 +1530,21 @@ impl WgpuBackend {
         use wgpu::BufferBindingType::{Storage, Uniform};
         use wgpu::BufferUsages as U;
         let count = params[9];
-        let vector = export && Self::export_vertical4(params);
-        let source = if vector { include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl") }
-            else { source };
+        let packed = if export { Self::export_axis4(params) } else { None };
+        let vector = packed.is_some();
+        let source = packed.unwrap_or(source);
         let bytes = u64::from(count) * 4;
         let execution = self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() { return None; }
+        let setup = export.then(std::time::Instant::now);
         let read = Storage { read_only: true };
         let pipeline = self.cached_pipeline(source, &[Uniform, read, read, Storage { read_only: false }]);
+        let upload = export.then(std::time::Instant::now);
         let input = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("preview_axis_strip_input"), contents: bytemuck::cast_slice(data),
             usage: U::STORAGE,
         });
+        let upload_ms = upload.map(|t|t.elapsed().as_secs_f64()*1000.);
         let weights = self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label: Some("preview_blur_kernel"), contents: bytemuck::cast_slice(kernel),
             usage: U::STORAGE,
@@ -1557,6 +1578,7 @@ impl WgpuBackend {
         if let Some(target) = &staging {
             encoder.copy_buffer_to_buffer(&output, 0, target, 0, bytes);
         }
+        let setup_ms = setup.map(|t|t.elapsed().as_secs_f64()*1000.);
         let mut attempt = ResidentBatchAttempt { stage: ResidentStage::Halation,
             start: std::time::Instant::now(), completed: false };
         let mut submission = self.submit_tracked(encoder.finish());
@@ -1570,8 +1592,12 @@ impl WgpuBackend {
         Self::record_batch(attempt.stage, attempt.start.elapsed().as_secs_f64()*1000.);
         // The private, completed map is not in the shared scratch pool.
         drop(execution);
+        let readback_start = export.then(std::time::Instant::now);
         let result = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()).to_vec();
         readback.unmap();
+        if let (Some(setup),Some(upload),Some(at))=(setup_ms,upload_ms,readback_start) {
+            Self::record_transfer(setup,upload,at);
+        }
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
 
@@ -1678,30 +1704,31 @@ impl WgpuBackend {
         let [w,h,r,_,reflect,_,_,kept,_,_,_,_]=params;
         let fresh=(h-head)*w;
         let total=fresh+kept*w;
-        // Keep the split aligned for the optional four-column V kernel.
+        // Keep the split aligned for both four-column kernels.
         let cap=(64_000_000/(2*r+1)) & !3;
         if fresh>0 {point_dispatch_groups(u64::from(fresh),self.device.limits().max_compute_workgroups_per_dimension)?;}
         let mut execution=self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() {return None;}
+        let mut setup=std::time::Instant::now();
+        let mut setup_ms=0.;
         let read=Storage{read_only:true};
         let layout=[Uniform,read,read,Storage{read_only:false}];
-        let pipeline=self.cached_pipeline(source,&layout);
-        let packed=Self::export_vertical4(&params).then(||self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl"),&layout));
         let buffer=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
             label:Some("export_psf_strip"),size,usage,mapped_at_creation:false});
         let bytes=|rows:u32| u64::from(rows)*u64::from(w)*4;
+        let upload=std::time::Instant::now();
         let a=self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label:Some("export_psf_input"), contents:bytemuck::cast_slice(data),
             usage:U::STORAGE|U::COPY_SRC});
+        let upload_ms=upload.elapsed().as_secs_f64()*1000.;
         let b=buffer(bytes(h),U::STORAGE|U::COPY_SRC|U::COPY_DST);
         let readback=buffer(bytes(kept+tail),U::MAP_READ|U::COPY_DST);
         let fence=(total>cap).then(||buffer(4,U::MAP_READ|U::COPY_DST));
         let k=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label:Some("preview_blur_kernel"),contents:bytemuck::cast_slice(kernel),usage:U::STORAGE});
         let pass=|encoder:&mut AuditCommandEncoder,p:[u32;12],src:&AuditBuffer,dst:&AuditBuffer| {
-            let vector=packed.as_ref().filter(|_| Self::export_vertical4(&p));
-            let pipeline=vector.unwrap_or(&pipeline);
+            let vector=Self::export_axis4(&p);
+            let pipeline=self.cached_pipeline(vector.unwrap_or(source),&layout);
             let uniform=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label:Some("preview_axis_params"),contents:bytemuck::cast_slice(&p),usage:U::UNIFORM});
             let bg=self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
@@ -1745,6 +1772,7 @@ impl WgpuBackend {
             };
             failure_trace::reset();
             THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
+            setup_ms+=setup.elapsed().as_secs_f64()*1000.;
             let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
                 start:std::time::Instant::now(),completed:false};
             let mut submission=self.submit_tracked(encoder.finish());
@@ -1763,10 +1791,13 @@ impl WgpuBackend {
             if !checkpoint() {return None;}
             execution=self.acquire_dispatch_while(&mut *checkpoint)?;
             if !self.is_healthy() {return None;}
+            setup=std::time::Instant::now();
         }
         drop(execution);
+        let readback_start=std::time::Instant::now();
         let values:Vec<f32>=bytemuck::cast_slice(&readback.slice(..).get_mapped_range()).to_vec();
         readback.unmap();
+        Self::record_transfer(setup_ms,upload_ms,readback_start);
         (checkpoint() && crate::finite_f32(&values)).then_some(values)
     }
 
@@ -3570,7 +3601,11 @@ impl WgpuBackend {
             // HD and original compact finishes use the same FIR workload
             // bound. A large original still fences every axis when it cannot
             // fit one batch. HD tiles can join smaller consecutive axes.
-            let mut fences = if fast_finish || preview_batches.dir { 0 }
+            // Retain the original print policy. Newly batched direct and
+            // host-gamut finishes yield on large DIR filters just as HD does.
+            let mut fences = if fast_finish && (p.scan_film || p.defer_gamut_to_cpu) {
+                ds.preview_fences()
+            } else if fast_finish || preview_batches.dir { 0 }
                 else if compact_batches {
                     let mask = ds.preview_fences();
                     if original_region && mask != 0 { u8::MAX } else { mask }
@@ -4095,13 +4130,7 @@ impl WgpuBackend {
         } else {
             ChainReadback::PreviewWritten { supports_original_patch }
         };
-        THREAD_TRANSFER_MS.with(|v| {
-            let mut t = v.get();
-            t[0] += f64::from(cpu_setup_ms);
-            t[1] += upload_ms;
-            t[2] += readback_start.elapsed().as_secs_f64()*1000.;
-            v.set(t);
-        });
+        Self::record_transfer(f64::from(cpu_setup_ms),upload_ms,readback_start);
         // RESOURCE_AUDIT_BEGIN
         #[cfg(feature = "resource-audit")]
         {
@@ -9564,11 +9593,41 @@ mod resident_dispatch_tests {
     #[test]
     fn export_vertical4_only_admits_aligned_clamped_long_passes() {
         let base=[512,256,14,0,0,3,512,128,0,65536,0,0];
-        assert!(WgpuBackend::export_vertical4(&base));
+        assert!(WgpuBackend::export_axis4(&base).is_some());
         for (field,value) in [(0,511),(2,11),(3,1),(4,1),(6,511),(8,1),(9,65535),(9,32764)] {
             let mut bad=base;
             bad[field]=value;
-            assert!(!WgpuBackend::export_vertical4(&bad));
+            assert!(WgpuBackend::export_axis4(&bad).is_none());
+        }
+        let horizontal=[512,256,14,1,0,0,512,256,4,65536,0,0];
+        assert!(WgpuBackend::export_axis4(&horizontal).is_some());
+        for (field,value) in [(0,511),(2,11),(3,2),(4,1),(5,4),(6,511),(7,255),(8,1),(9,65535),(9,32764)] {
+            let mut bad=horizontal;
+            bad[field]=value;
+            assert!(WgpuBackend::export_axis4(&bad).is_none());
+        }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
+    #[ignore = "requires serialized Vulkan execution window"]
+    fn real_gpu_export_halation_axis_rolling_window_matches_every_grid_and_edge() {
+        let gpu=WgpuBackend::new().expect("Vulkan required");
+        let _scope=gpu.preview_constants_scope();
+        const BUDGET:u64=32<<20;
+        // Aligned 1x, 2x and 4x grids, an 8mm lobe spanning both edges,
+        // narrow and odd rows, and both sides of the radius threshold.
+        for (w,h,sigma) in [
+            (6144,9,5.18),(3072,15,7.7),(1536,32,66.35),(1536,23,290.3),
+            (32,1024,66.35),(28,1200,8.),(513,71,8.),(512,73,3.6),(512,73,4.),
+        ] {
+            let data:Vec<f32>=(0..w*h).map(|i| if i%w==0 || i%w==w-1 || i==w*h/2 {256.}
+                else {((i*19+i/w*27)%199) as f32/70.-0.25}).collect();
+            let reference=gpu.physical_blur_axis(&data,w,h,sigma,true,BUDGET,&mut ||true).unwrap();
+            let actual=gpu.export_physical_blur_axis(&data,w,h,sigma,true,[0,w],None,
+                BUDGET,&mut ||true,(3,1)).unwrap();
+            assert!(reference.iter().map(|v|v.to_bits()).eq(actual.iter().map(|v|v.to_bits())),
+                "horizontal FIR mismatch at {w}x{h} sigma={sigma}");
         }
     }
 
@@ -9600,14 +9659,24 @@ mod resident_dispatch_tests {
             let before=gpu.thread_submits();
             assert!(run(&mut || gpu.thread_submits()==before).is_none());
             assert_eq!(gpu.thread_submits(),before+1);
+            let check_transfer=|before:[f64;3]| {
+                let after=gpu.thread_transfer_ms();
+                let delta=std::array::from_fn::<_,3,_>(|i|after[i]-before[i]);
+                assert!(delta.iter().all(|ms|ms.is_finite() && *ms>0.));
+                assert!(delta[0]>=delta[1]);
+            };
+            let transfer=gpu.thread_transfer_ms();
             let got=run(&mut ||true).unwrap();
+            check_transfer(transfer);
             assert_eq!(gpu.thread_submits(),before+1+u64::from(fences));
             let expected=reference[(start*w) as usize..((start+len)*w) as usize].iter()
                 .chain(&hor[((h-tail)*w) as usize..]);
             assert!(got.iter().map(|v|v.to_bits()).eq(expected.map(|v|v.to_bits())));
             let n=len.min(cap/w);
+            let transfer=gpu.thread_transfer_ms();
             let vertical=gpu.export_physical_blur_axis(&hor,w,h,sigma,false,[start,n],None,
                 BUDGET,&mut ||true,(0,1)).unwrap();
+            check_transfer(transfer);
             assert!(vertical.iter().map(|v|v.to_bits()).eq(
                 reference[(start*w) as usize..((start+n)*w) as usize].iter().map(|v|v.to_bits())));
             assert!(gpu.is_healthy());
@@ -10852,7 +10921,8 @@ mod resident_dispatch_tests {
             else {assert!(source.contains(&expected),"{}",path.display());points+=1;}
             let module=wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e|panic!("{}: {}",path.display(),e.emit_to_string(&source)));
             let group=match name {
-                "preview_front_max.wgsl" | "preview_halation_resident.wgsl" | "export_halation_vertical4.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
+                "preview_front_max.wgsl" | "preview_halation_resident.wgsl"
+                | "export_halation_vertical4.wgsl" | "export_halation_horizontal4.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
                 "preview_scatter_boxes.wgsl" => Some([16,16,1]),
                 _ => None,
             };
@@ -10869,7 +10939,7 @@ mod resident_dispatch_tests {
         // Optical resampling is spatial. Both spectral table kernels are point passes.
         // The split FIR is pointwise, the 4x4 scatter pack is spatial
         // and the scalar preview maximum is a second reduction module.
-        assert_eq!((points,spatial,reductions,gathers),(39,10,2,1));
+        assert_eq!((points,spatial,reductions,gathers),(40,10,2,1));
     }
 }
 

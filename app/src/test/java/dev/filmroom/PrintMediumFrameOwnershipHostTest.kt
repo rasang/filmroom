@@ -79,7 +79,7 @@ class PrintMediumFrameOwnershipHostTest {
                 assertTrue(runCatching{oldJob.copy(parameters=p.copy(filmBorder=false))}.isFailure)
             }
             val store=ExportJobStore(root);jobs.forEach(store::update)
-            val reopened=ExportJobStore(root)
+            val reopened=ExportJobStore(root,hasStockAtlases=true)
             assertEquals(8,reopened.jobs.value.size)
             jobs.forEach { before ->
                 val after=requireNotNull(reopened.get(before.id))
@@ -105,7 +105,7 @@ class PrintMediumFrameOwnershipHostTest {
                 val d=if(stock=="kodak_doublex" || stock=="kodak_trix")BwBorderDefinitions.selected(stock,context)
                     else CandidateBorderDefinitions.selectedDefinition(stock,p.negativeWhiteHoles)
                 assertEquals(d.spec.version,s.assetVersion)
-                val r=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+                val r=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
                 val pixels=IntArray(180*120){i-> val c=(i%180)*255/179;0xff000000.toInt() or(c shl 16)or(c shl 8)or c}
                 val photo=Bitmap.createBitmap(pixels,180,120,Bitmap.Config.ARGB_8888)
                 val preview=BorderPreview.compose(photo,s,r)

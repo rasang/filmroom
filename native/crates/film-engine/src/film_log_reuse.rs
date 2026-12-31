@@ -459,7 +459,9 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         let planning=include_str!("../../../../app/src/main/java/dev/filmroom/engine/ExportPlanning.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         let queue=include_str!("../../../../app/src/main/java/dev/filmroom/export/ExportQueue.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         assert!(planning.contains("privateconstvalAPP_RESERVE=64L*1024*1024"));
-        assert!(queue.contains("valcaptureReserve=bytes+64L*1024*1024+reservedBytes.get()"));
+        assert!(queue.contains("vallinked=ExportSnapshotCopy.link(sourceFile,snapshot,sourceKey)"));
+        assert!(queue.contains("valcaptureReserve=Math.addExact(if(linked)0Lelsebytes,64L*1024*1024+reservedBytes.get())"));
+        assert!(queue.contains("if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw"));
         let optional_growth=crate::export_reuse::MAX_DISK_BYTES.checked_add(MAX_PROOF_BYTES).unwrap();
         assert_eq!(optional_growth,20*1024*1024);assert!(optional_growth<64*1024*1024);
         let n=6144u64*8192;let scratch=crate::streamed::estimated_scratch_bytes(6144,8192).unwrap();

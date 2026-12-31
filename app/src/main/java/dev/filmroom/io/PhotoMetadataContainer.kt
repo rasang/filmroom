@@ -25,25 +25,89 @@ object PhotoMetadataContainer {
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { temp.delete() }
     }
+    /** Validated job-private source. Only bounded metadata and header bytes are
+     * held. The pending MediaStore item remains the only destination until commit. */
+    internal class StreamPlan(
+        private val file:File, private val offset:Long=0, private val prefix:ByteArray=byteArrayOf(),
+        private val suffix:ByteArray=byteArrayOf(),
+    ) {
+        private val length=file.length()
+        private val total=prefix.size+length-offset+suffix.size
+        init {require(offset in 0..length && total>0)}
+        fun writeTo(out:OutputStream, checkActive:()->Unit={}, progress:(Long,Long)->Unit={_,_->}) {
+            checkActive()
+            file.inputStream().use { input ->
+                require(input.channel.size()==length) { "Encoded image changed" }
+                input.channel.position(offset)
+                progress(0,total)
+                out.write(prefix)
+                val buffer=ByteArray(64*1024)
+                var remaining=length-offset
+                while(remaining>0) {
+                    checkActive()
+                    val count=input.read(buffer,0,minOf(remaining,buffer.size.toLong()).toInt())
+                    if(count<=0)throw EOFException("Truncated encoded image")
+                    out.write(buffer,0,count)
+                    remaining-=count
+                    if(remaining!=0L)progress(total-suffix.size-remaining,total)
+                }
+                checkActive()
+                require(input.read()==-1 && input.channel.size()==length) { "Encoded image changed" }
+                out.write(suffix)
+                progress(total,total)
+            }
+        }
+    }
+
+    /** Validate before any gallery insertion. An unusually long JPEG header can
+     * still use the file-to-file injector. HDR needs a materialized base image. */
+    internal fun streamPlan(source:File,format:ExportFormat,exif:ByteArray):StreamPlan {
+        require(exif.size in 14..MAX_EXIF)
+        val metadata=Tiff(exif)
+        metadata.validate()
+        return when(format) {
+            ExportFormat.JPEG -> {
+                val header=ByteArrayOutputStream()
+                val offset=DataInputStream(source.inputStream().buffered()).use { input ->
+                    jpegHeader(input,DataOutputStream(header),exif,256L*1024)
+                }
+                StreamPlan(source,offset,header.toByteArray())
+            }
+            ExportFormat.TIFF16 -> tiffPlan(source,metadata)
+            else -> error("Unsupported streaming metadata format")
+        }
+    }
+
     private fun jpeg(source:File, target:File, exif:ByteArray) {
         DataInputStream(BufferedInputStream(source.inputStream())).use { input ->
             DataOutputStream(BufferedOutputStream(target.outputStream())).use { out ->
-                require(input.readUnsignedShort()==0xffd8) { "Invalid JPEG" };out.writeShort(0xffd8)
-                out.writeShort(0xffe1);out.writeShort(exif.size+8);out.write(byteArrayOf(69,120,105,102,0,0));out.write(exif)
-                while(true) {
-                    require(input.readUnsignedByte()==255) { "Invalid JPEG marker" }
-                    var marker=input.readUnsignedByte()
-                    while(marker==255)marker=input.readUnsignedByte()
-                    require(marker!=0 && marker!=0xd8 && marker !in 0xd0..0xd7) { "Invalid JPEG segment" }
-                    if(marker==0xd9) {out.writeShort(0xffd9);require(input.read()==-1);break}
-                    if(marker==1){out.writeShort(0xff01);continue}
-                    val length=input.readUnsignedShort();require(length>=2)
-                    val data=ByteArray(length-2);input.readFully(data)
-                    val isExif=marker==0xe1 && data.size>=6 && data.copyOfRange(0,6).contentEquals(byteArrayOf(69,120,105,102,0,0))
-                    if(!isExif){out.writeShort(0xff00 or marker);out.writeShort(length);out.write(data)}
-                    if(marker==0xda){input.copyTo(out);break} // untouched entropy-coded data, including restart markers
-                }
+                jpegHeader(input,out,exif,Long.MAX_VALUE)
+                input.copyTo(out)
             }
+        }
+    }
+
+    /** Return consumed input bytes, accounting for skipped EXIF and fill markers. */
+    private fun jpegHeader(input:DataInputStream,out:DataOutputStream,exif:ByteArray,limit:Long):Long {
+        require(input.readUnsignedShort()==0xffd8) { "Invalid JPEG" };out.writeShort(0xffd8)
+        out.writeShort(0xffe1);out.writeShort(exif.size+8);out.write(byteArrayOf(69,120,105,102,0,0));out.write(exif)
+        var used=2L
+        while(true) {
+            used+=2
+            require(used<=limit)
+            require(input.readUnsignedByte()==255) { "Invalid JPEG marker" }
+            var marker=input.readUnsignedByte()
+            while(marker==255){used++;require(used<=limit);marker=input.readUnsignedByte()}
+            require(marker!=0 && marker!=0xd8 && marker !in 0xd0..0xd7) { "Invalid JPEG segment" }
+            if(marker==0xd9) {out.writeShort(0xffd9);require(input.read()==-1);return used}
+            if(marker==1){out.writeShort(0xff01);continue}
+            val length=input.readUnsignedShort();require(length>=2)
+            used+=length
+            require(used<=limit)
+            val data=ByteArray(length-2);input.readFully(data)
+            val isExif=marker==0xe1 && data.size>=6 && data.copyOfRange(0,6).contentEquals(byteArrayOf(69,120,105,102,0,0))
+            if(!isExif){out.writeShort(0xff00 or marker);out.writeShort(length);out.write(data)}
+            if(marker==0xda)return used // untouched entropy-coded data, including restart markers
         }
     }
     private fun png(source:File,target:File,exif:ByteArray,exportMillis:Long?) {
@@ -74,9 +138,13 @@ object PhotoMetadataContainer {
         val crc=CRC32();crc.update(type);crc.update(data);out.writeInt(crc.value.toInt())
     }
     private fun tiff(source:File,target:File,metadata:Tiff) {
-        // Preserve all original bytes and their offsets. Append relocated metadata and a new root IFD.
-        source.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
-        RandomAccessFile(target,"rw").use { out ->
+        val plan=tiffPlan(source,metadata)
+        target.outputStream().use {plan.writeTo(it)}
+    }
+    private fun tiffPlan(source:File,metadata:Tiff):StreamPlan {
+        // Preserve all original samples and their offsets. Only the eight-byte
+        // header and the appended directory need to be generated in memory.
+        RandomAccessFile(source,"r").use { out ->
             require(out.length() in 8..0xffffffffL)
             val header=ByteArray(8);out.readFully(header);require(header[0]==73.toByte() && header[1]==73.toByte() && u16(header,2)==42){"Only classic little-endian TIFF output is supported"}
             val originalOffset=u32(header,4);require(originalOffset+2<=out.length());out.seek(originalOffset)
@@ -94,9 +162,14 @@ object PhotoMetadataContainer {
             }
             val rootOffset=append+relocated.size+(relocated.size and 1)
             require(rootOffset+2+entries.size*12L+4<=0xffffffffL)
-            out.seek(append);out.write(relocated);out.seek(rootOffset);writeU16(out,entries.size)
-            entries.toSortedMap().values.forEach { out.write(it) };writeU32(out,0)
-            out.seek(4);writeU32(out,rootOffset)
+            val suffix=ByteArrayOutputStream()
+            if(append!=out.length())suffix.write(0)
+            suffix.write(relocated)
+            if(relocated.size and 1!=0)suffix.write(0)
+            writeU16(suffix,entries.size)
+            entries.toSortedMap().values.forEach { suffix.write(it) };writeU32(suffix,0)
+            put32(header,4,rootOffset)
+            return StreamPlan(source,8,header,suffix.toByteArray())
         }
     }
     private val structural=setOf(254,255,256,257,258,259,262,266,273,277,278,279,284,288,289,292,293,317,320,322,323,324,325,330,338,339,347,513,514,529,530,531,532,34675)
@@ -126,6 +199,6 @@ object PhotoMetadataContainer {
     private fun put32(b:ByteArray,p:Int,v:Long){require(v in 0..0xffffffffL);repeat(4){b[p+it]=(v shr (8*it)).toByte()}}
     private fun readU16(f:RandomAccessFile)=f.readUnsignedByte() or (f.readUnsignedByte() shl 8)
     private fun readU32(f:RandomAccessFile)=(0..3).fold(0L){v,i->v or (f.readUnsignedByte().toLong() shl (8*i))}
-    private fun writeU16(f:RandomAccessFile,v:Int){f.write(v and 255);f.write(v shr 8)}
-    private fun writeU32(f:RandomAccessFile,v:Long){repeat(4){f.write((v shr (8*it)).toInt() and 255)}}
+    private fun writeU16(f:OutputStream,v:Int){f.write(v and 255);f.write(v shr 8)}
+    private fun writeU32(f:OutputStream,v:Long){repeat(4){f.write((v shr (8*it)).toInt() and 255)}}
 }

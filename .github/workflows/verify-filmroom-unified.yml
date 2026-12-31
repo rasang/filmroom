@@ -59,6 +59,7 @@ jobs:
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
       WGPU_BACKEND: vulkan
       FILMROOM_REQUIRE_GPU_SMOKE: '1'
+      FILMROOM_TEST_CANDIDATE_FIRST: "1"
       XDG_RUNTIME_DIR: /tmp
     steps:
       - uses: actions/checkout@v4
@@ -111,7 +112,7 @@ jobs:
           cargo test --locked -p film-engine --features precision-f64,adreno-gpu --test preview_export_parity --test omitted_media_stream -- --include-ignored --test-threads=1
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,7 +138,22 @@ jobs:
           PYEOF
           rm -f /tmp/ref-release.apk
       - run: bash -n native/run-preview-regression.sh
-      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.io.*' --tests '*Preview*' --tests '*Live*' --tests '*CleanResult*' --tests '*Batch*' --tests 'dev.filmroom.export.*' --tests 'dev.filmroom.diagnostics.*' --tests '*Export*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --max-workers=2 --no-daemon
+      - name: Exercise release guard and isolated Robolectric batches
+        run: |
+          cat > /tmp/host.gradle <<'GRADLE'
+          allprojects {
+            tasks.withType(Test).configureEach {
+              if (name == 'testDebugUnitTest') {
+                maxHeapSize = '2304m'
+                maxParallelForks = 1
+                forkEvery = 18
+                jvmArgs '-XX:ActiveProcessorCount=2'
+              }
+            }
+          }
+          GRADLE
+          chmod +x gradlew
+          ./gradlew --init-script /tmp/host.gradle :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.io.*' --tests '*Preview*' --tests '*Live*' --tests '*CleanResult*' --tests '*Batch*' --tests 'dev.filmroom.export.*' --tests 'dev.filmroom.diagnostics.*' --tests '*Export*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*GpuWorkProgress*' --tests '*NativeScreenHostTest' --tests '*PrintMediumFrameOwnershipHostTest' --tests '*MediumFormatActivityHostTest' --tests '*ImprintActivityHostTest' --max-workers=2 --no-daemon
       - name: Count completed JUnit cases
         if: always()
         run: |

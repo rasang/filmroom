@@ -1,6 +1,19 @@
 package dev.filmroom.diagnostics
 
 import org.json.JSONObject
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import java.util.concurrent.atomic.AtomicLong
+
+/** One process-local attempt number. It never survives a restart or identifies
+ * a photo. Retries get a new number even when they reuse the same manifest. */
+internal class ExportDiagnosticContext : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ExportDiagnosticContext> {
+        private val counter = AtomicLong()
+    }
+    val attempt = counter.incrementAndGet()
+    fun enrich(info: SafeInfo) = info.copy(exportAttempt = attempt)
+}
 
 /** Fixed enum/numeric telemetry only. Never retain native policy prose or paths. */
 enum class ExportPoolStatus(val id: String) {
@@ -59,6 +72,11 @@ enum class ExportStageTime(val stage: String, val field: String) {
     CACHE_REJECTED_GRID("gpu_film_log_cache_rejected_grid", "exportFilmLogGridRejectedMs"),
     PRINT_FROM_LOG("in_print_from_log", "exportPrintFromLogMs"),
     PHYSICAL("in_physical", "exportPhysicalMs"),
+    // Nested within PHYSICAL. Fused axes count once, never as two dispatches.
+    PHYSICAL_H("in_physical_h", "exportPhysicalHMs"),
+    PHYSICAL_V("in_physical_v", "exportPhysicalVMs"),
+    PHYSICAL_HV("in_physical_hv", "exportPhysicalHVMs"),
+    PHYSICAL_ACCUMULATE("in_physical_accumulate", "exportPhysicalAccumulateMs"),
     SPATIAL_ENDPOINTS("in_spatial_endpoints", "exportSpatialEndpointsMs"),
     DIRECT_WRITE("in_direct_write", "exportDirectWriteMs"),
     DIRECT_GAMUT("in_direct_gamut", "exportDirectGamutMs"),

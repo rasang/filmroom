@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.exifinterface.media.ExifInterface
+import dev.filmroom.ArchivedToolbarBorders
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.BorderCompositor
 import dev.filmroom.border.PreImagingInput
@@ -270,14 +271,16 @@ class UltraHdrJpegHostTest {
 
     @Test fun actual135FrameKeepsHolesAndDateNeutralBeforeAndAfterImaging() {
         val app = RuntimeEnvironment.getApplication()
-        BorderCatalog.initialize(app.assets) { NativeMemorySnapshot(4L shl 30, 128L shl 20, false) }
+        val memory={ NativeMemorySnapshot(4L shl 30, 128L shl 20, false) }
+        BorderCatalog.initialize(app.assets,memory)
+        val fixture=ArchivedToolbarBorders(memory)
         val source = linear(180, 120) { x -> if (x in 87..92) .88f else .19f }
         val metadata = PhotoMetadata.fromAttributes(mapOf("DateTimeOriginal" to "2025:04:28 12:34:56"))
         try {
             for (aspect in listOf(1.5, 2.0 / 3.0)) {
                 val border = BorderCatalog.snapshot("kodak_portra_400", 180, 120, 180, 120,
                     CompositionTransform(targetAspect = aspect), true, "direct")
-                val raster = runBlocking { withContext(Dispatchers.Default) { BorderCatalog.resolve(border) } }
+                val raster = runBlocking { withContext(Dispatchers.Default) { fixture.resolve(border) } }
                 val width = border.outputWidth
                 val height = border.outputHeight
                 val photo = BorderCompositor.hdrPhotoArea(border, raster)
@@ -322,6 +325,7 @@ class UltraHdrJpegHostTest {
                 }
             }
         } finally {
+            fixture.close()
             BorderCatalog.clearCache()
         }
     }

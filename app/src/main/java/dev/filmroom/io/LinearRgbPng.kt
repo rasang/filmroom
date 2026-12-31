@@ -35,7 +35,7 @@ object LinearRgb {
 /**
  * Standards-compliant non-interlaced RGB8 PNG: IHDR, sRGB or matching iCCP, one zlib stream split
  * over bounded IDAT chunks, IEND. Optional bounded EXIF is supplied by the export pipeline.
- * Working data: one float row (width*12), one RGB row (width*3+1), 64KiB IDAT.
+ * Working data: one float row (width*12), one RGB row (width*3+1), 4KiB transfer scratch, 64KiB IDAT.
  * Input is packed RGB float32 little-endian, already oriented, in the selected linear RGB primaries.
  */
 object LinearRgbPng {

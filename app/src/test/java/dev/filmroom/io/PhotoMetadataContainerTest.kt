@@ -74,4 +74,70 @@ class PhotoMetadataContainerTest {
             for(y in 0..4)for(x in 0..6)assertEquals(get.invoke(before,x,y),get.invoke(after,x,y))
         }
     }
+
+    @Test fun pendingStreamWritesExactlyTheInjectedBytesWithoutEditingTheBareImage() {
+        val jpeg=ByteArrayOutputStream().also { bytes ->
+            DataOutputStream(bytes).use { out ->
+                out.writeShort(0xffd8)
+                out.writeByte(0xff) // fill byte, consumed but not duplicated
+                out.writeShort(0xffe1);out.writeShort(10);out.write(byteArrayOf(69,120,105,102,0,0,1,2))
+                out.writeShort(0xffe2);out.writeShort(8);out.write(byteArrayOf(73,67,67,0,1,2))
+                out.writeShort(0xffda);out.writeShort(2)
+                out.write(ByteArray(180_000){it.toByte()})
+                out.writeShort(0xffd9)
+            }
+        }.toByteArray()
+        for((format,bytes) in listOf(ExportFormat.JPEG to jpeg,ExportFormat.TIFF16 to tiff(),
+            ExportFormat.TIFF16 to (tiff()+byteArrayOf(0))))withFile(bytes) { file ->
+            for(metadata in listOf(exif(),exif()+byteArrayOf(0))) {
+                val plan=PhotoMetadataContainer.streamPlan(file,format,metadata)
+                val actual=ByteArrayOutputStream()
+                val samples=mutableListOf<Pair<Long,Long>>()
+                plan.writeTo(actual){d,t->samples.add(d to t)}
+                assertArrayEquals(bytes,file.readBytes())
+                val size=actual.size().toLong()
+                assertEquals(0L to size,samples.first())
+                assertEquals(size to size,samples.last())
+                assertTrue(samples.zipWithNext().all{(a,b)->a.first<b.first && a.second==b.second})
+                withFile(bytes){reference->
+                    PhotoMetadataContainer.inject(reference,format,metadata)
+                    assertArrayEquals(reference.readBytes(),actual.toByteArray())
+                }
+            }
+        }
+    }
+
+    @Test fun pendingStreamRejectsShortenedOrExtendedSourceAndPropagatesCancellation() {
+        val bytes=byteArrayOf(-1,-40,-1,-38,0,2)+ByteArray(160_000)+byteArrayOf(-1,-39)
+        withFile(bytes) { file ->
+            val plan=PhotoMetadataContainer.streamPlan(file,ExportFormat.JPEG,exif())
+            var active=0
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                plan.writeTo(ByteArrayOutputStream(),{if(++active==3)throw java.util.concurrent.CancellationException()})
+            }
+            assertArrayEquals(bytes,file.readBytes())
+            for(change in listOf(-1L,1L)) {
+                RandomAccessFile(file,"rw").use{it.setLength(bytes.size+change)}
+                val out=ByteArrayOutputStream()
+                assertThrows(IllegalArgumentException::class.java){plan.writeTo(out)}
+                assertEquals(0,out.size())
+            }
+        }
+    }
+
+    @Test fun largeJpegHeadersRemainEligibleForBoundedFileInjection() {
+        val source=ByteArrayOutputStream().also { bytes ->
+            DataOutputStream(bytes).use { out ->
+                out.writeShort(0xffd8)
+                repeat(5){out.writeShort(0xffe2);out.writeShort(60002);out.write(ByteArray(60000))}
+                out.writeShort(0xffd9)
+            }
+        }.toByteArray()
+        withFile(source) { file ->
+            assertThrows(IllegalArgumentException::class.java){PhotoMetadataContainer.streamPlan(file,ExportFormat.JPEG,exif())}
+            assertArrayEquals(source,file.readBytes())
+            PhotoMetadataContainer.inject(file,ExportFormat.JPEG,exif())
+            assertArrayEquals(source.copyOfRange(2,source.size),file.readBytes().copyOfRange(12+exif().size,file.length().toInt()))
+        }
+    }
 }

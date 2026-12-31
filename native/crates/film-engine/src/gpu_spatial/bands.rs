@@ -547,7 +547,9 @@ impl Bands {
                 let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
                 let filtered = state.evaluate(term,&grids[i],y,cover,check,&mut metrics,blur)?;
                 let offset=term.channel as usize*area;
+                let started=std::time::Instant::now();
                 accumulate(term,&filtered,y,self.width,&mut band[offset..offset+area],&columns[i],check)?;
+                metrics.accumulation += started.elapsed();
             }
             if !spektrafilm_gpu::finite_f32(band) { return Err(invalid("Nonfinite physical accumulator")); }
             // The far box is gone, so its four-row allowance is available

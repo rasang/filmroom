@@ -50,6 +50,7 @@ class MediumFormatActivityHostTest {
             photo.disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
+            installArchivedToolbarPreview(vm)
             var scienceCalls=0
             vm.renderPreview={source,_,_,_->scienceCalls++;source.copy(Bitmap.Config.ARGB_8888,false)}
             vm.detailPreviewEdge={96}

@@ -36,7 +36,8 @@ enum class GpuWorkPhase(val id:String,private val nativePhase:NativePhase) {
 enum class GpuTilePhase(val id:String) {
     FULL("full"), FILM_LOG("film_log"), FROM_FILM_LOG("from_film_log"),
     SCATTERED_RAW("scattered_raw"), POST_HALATION_RAW("post_halation_raw"),
-    PHYSICAL_HALATION_H("physical_halation_h"), PHYSICAL_HALATION_V("physical_halation_v");
+    PHYSICAL_HALATION_H("physical_halation_h"), PHYSICAL_HALATION_V("physical_halation_v"),
+    PHYSICAL_HALATION_HV("physical_halation_hv");
     companion object { fun fromId(id:String?)=entries.firstOrNull{it.id==id} }
 }
 
