@@ -1094,6 +1094,10 @@ mod tests {
         }
         drop(file);
         let view=Rect{x:2372,y:3196,w:1400,h:1800};
+        // Keep comparison and transfer encoding outside both clocks. Allow
+        // independent host processes to counterbalance pipeline warm-up.
+        let order=if std::env::var("FILMROOM_TEST_CANDIDATE_FIRST").as_deref()==Ok("1")
+            {[63,31]} else {[31,63]};
         let mut reference=BTreeMap::new();
         let mut prior_proof=None;
         for (stock,route,mm) in [
@@ -1103,7 +1107,7 @@ mod tests {
             ("kodak_trix","direct",8.),
             ("kodak_portra_400","direct",120.),
         ] {
-          for mask in [31,63] {
+          for (arm,mask) in order.into_iter().enumerate() {
           crate::preview_experiment::with_mask(mask,|| {
             let token=CancellationToken::new();
             let mut c=original_config(w,h);
@@ -1117,6 +1121,7 @@ mod tests {
             c.params.output_route=route.into();
             c.params.film_format_mm=mm;
             c.initial_region=Some(view);
+            let mut rendered=BTreeMap::new();
             let start=Instant::now();
             let ctx=DetailContext::build(c,&data_dir(),&path,&dir.0,&token).unwrap();
             let gpu=ctx.gpu.as_ref().unwrap();
@@ -1134,10 +1139,11 @@ mod tests {
             let proof_work=work;
             if mm==18.08 {
                 assert!(gpu.split.is_some() && work[0]>0 && work[3]>0 && work[4]>0);
-                if mask==31 {prior_proof=Some((work[0],work[1]));}
+                if arm==0 {prior_proof=Some((work[0],work[1]));}
                 else {
                     let (blocks,pixels)=prior_proof.unwrap();
-                    assert!(work[0]<=blocks && work[1]<=pixels);
+                    if mask==63 {assert!(work[0]<=blocks && work[1]<=pixels);}
+                    else {assert!(blocks<=work[0] && pixels<=work[1]);}
                 }
             }
             let mut covered=0;
@@ -1155,19 +1161,7 @@ mod tests {
                     let report=ctx.render_region_into_measured(core,&mut tile,&token).unwrap().unwrap();
                     for (n,amount) in work.iter_mut().zip(collect(&report)) {*n+=amount;}
                     assert!(spektrafilm_gpu::finite_f32(&tile));
-                    if mask==31 {
-                        assert!(reference.insert(core,tile).is_none());
-                    } else if mask==63 {
-                        let old=reference.remove(&core).unwrap();
-                        assert_eq!(old.len(),tile.len());
-                        for (a,b) in old.into_iter().zip(tile) {
-                            let delta=(a-b).abs();
-                            peak=peak.max(delta);
-                            sum+=f64::from(delta);
-                            samples+=1;
-                            levels=levels.max(srgb(a).abs_diff(srgb(b)));
-                        }
-                    }
+                    assert!(rendered.insert(core,tile).is_none());
                     covered+=((core.x+core.w).min(view.x+view.w)-core.x.max(view.x))
                         *((core.y+core.h).min(view.y+view.h)-core.y.max(view.y));
                     cells+=1;
@@ -1177,7 +1171,21 @@ mod tests {
             assert!(cells<=128 && gpu.backend.is_healthy());
             eprintln!("COLD_NATIVE_50MP {stock} {mm}mm {route} mask={mask} split={} cells={cells} center={center:?} complete={:?} field={:?} proof={:?} [blocks,log_px,hit_px,scatter_px,box_px,rows,submits] proof_work={proof_work:?} complete_work={work:?}",
                 gpu.split.is_some(),start.elapsed(),gpu.performance.global_fields_ms,gpu.performance.proof_tile_ms);
-            if mask==63 {
+            if arm==0 {
+                assert!(reference.is_empty());
+                reference=rendered;
+            } else {
+                for (core,tile) in rendered {
+                    let old=reference.remove(&core).unwrap();
+                    assert_eq!(old.len(),tile.len());
+                    for (a,b) in old.into_iter().zip(tile) {
+                        let delta=(a-b).abs();
+                        peak=peak.max(delta);
+                        sum+=f64::from(delta);
+                        samples+=1;
+                        levels=levels.max(srgb(a).abs_diff(srgb(b)));
+                    }
+                }
                 assert!(reference.is_empty() && samples>=covered*3);
                 let mean=sum/samples as f64;
                 eprintln!("A/B original {stock} {mm} samples={samples} peak={peak} mean={mean} srgb={levels}");

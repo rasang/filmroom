@@ -5,288 +5,36 @@ on:
 permissions:
   contents: read
 jobs:
-  android:
+  timings:
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [0, 1, 2, 3]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      WGPU_BACKEND: vulkan
+      XDG_RUNTIME_DIR: /tmp
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/cache@v4
         with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: false
-
-      - name: Restore verified effect audio from release APK
-        run: |
-          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
-          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
-          python3 - << 'PYEOF'
-          import pathlib, zipfile
-          dest = pathlib.Path("app/src/main/assets/effect_audio")
-          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
-              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
-                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
-          PYEOF
-          rm -f /tmp/ref-release.apk
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: preview-time-18-${{ github.sha }}-${{ matrix.order }}
+          restore-keys: |
+            preview-matrix-18-
+            preview-rust-18-
+            preview-rust-17-
+      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
       - run: bash -n native/run-preview-regression.sh
-      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests '*PreviewTrialTest*' --tests '*PreviewNativeContractHostTest*' --tests '*DetailTimingHostTest*' --tests '*BatchPreview*Test*' --tests '*BatchSessionTest*' --tests 'dev.filmroom.BatchSessionHostTest' --tests 'dev.filmroom.BatchSourceRecoveryHostTest' --tests 'dev.filmroom.BatchRemovalHostTest' --tests 'dev.filmroom.PresetResetSettingsHostTest' --tests 'dev.filmroom.HomeMotionGesturesHostTest' --tests 'dev.filmroom.BatchGalleryTransitionHostTest' --tests '*BatchSyncTest*' --tests '*NativeWorkReservations*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*FrameFormatCapabilitiesHostTest*' --tests '*FrameAppearanceContextHostTest*' --tests '*Fixed135CompositionHostTest*' --tests '*MediumFormatCurrentParityHostTest*' --tests dev.filmroom.border.IndependentNegativeBorderHostTest --tests dev.filmroom.border.IndependentBorderArtworkHostTest.everyPackagedTemplateResolvesWithARealPhotoAperture --tests '*MediumFormatScanPreviewHostTest*' --tests '*DirectRouteBorderHostTest.allTwentyProfilesSelectRouteAndMatteWithoutChangingPrintContracts' --tests '*PreviewFilmLogDiagnosticsTest*' --max-workers=2 --no-daemon
-      - name: Count completed JUnit cases
-        if: always()
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          for d in Path('app/build/test-results').glob('*'):
-              rows=[ET.parse(p).getroot() for p in d.glob('*.xml')]
-              for r in rows:
-                  for s in r.iter('system-out'):
-                      if s.text and 'FRAME_ROUTES' in s.text:
-                          print([x for x in s.text.splitlines() if 'FRAME_ROUTES' in x])
-                  for s in r.iter('failure'): print(s.text[:600]+s.text[-300:])
-              for r in rows:
-                  for s in r.iter('system-out'):
-                      if s.text and 'CURRENT120 PARITY PASS' in s.text:
-                          a=[x for x in s.text.splitlines() if 'CURRENT120 PARITY PASS' in x]
-                          print('CURRENT120 cases',len(a),'last',a[-1])
-              print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
-          PY
-  jni:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_DEV_OPT_LEVEL: 1
-      XDG_RUNTIME_DIR: /tmp
-      WGPU_BACKEND: vulkan
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: false
-
-      - name: Restore verified effect audio from release APK
-        run: |
-          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
-          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
-          python3 - << 'PYEOF'
-          import pathlib, zipfile
-          dest = pathlib.Path("app/src/main/assets/effect_audio")
-          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
-              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
-                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
-          PYEOF
-          rm -f /tmp/ref-release.apk
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            native/target
-          key: preview-jni-18-${{ github.sha }}
-          restore-keys: |
-            preview-jni-18-
-            preview-rust-18-
-            preview-rust-17-
-      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
       - run: |
           cd native
-          cargo build --locked -p film-engine --features precision-f64,adreno-gpu --lib
-          export FILMROOM_HOST_JNI_DIR="$(cd target/debug && pwd)"
-          export FILMROOM_DETAIL_DATA="$PWD/data" FILMROOM_REQUIRE_DETAIL_GPU=1
-          cd ..
-          chmod +x gradlew
-          ./gradlew -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests dev.filmroom.engine.RealOwnedDetailHostTest --no-daemon --max-workers=2
-
-  bench:
-    timeout-minutes: 55
-    name: Optimized QA app (side by side)
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install CMake, Ninja and Cryptography
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build python3-cryptography
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Android SDK 35 & NDK 27.2.12479018
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)
-          (yes || true) | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-
-      - name: Install Rust toolchains (1.88.0 & 1.94.0)
-        run: |
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup target add --toolchain 1.88.0 aarch64-linux-android x86_64-linux-android
-          rustup toolchain install 1.94.0 --profile minimal
-          rustup target add --toolchain 1.94.0 aarch64-linux-android x86_64-linux-android
-
-      - name: Cache Cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ hashFiles('native/Cargo.lock', 'codecs/Cargo.lock') }}
-
-      - name: Build native engine (arm64-v8a, Rust 1.88.0)
-        env:
-          RUSTUP_TOOLCHAIN: "1.88.0"
-        run: |
-          bash native/build-native.sh --check
-          bash native/build-native.sh arm64-v8a
-
-      - name: Build codecs & libjxl (arm64-v8a, Rust 1.94.0)
-        env:
-          RUSTUP_TOOLCHAIN: "1.94.0"
-        run: bash codecs/build-android.sh arm64-v8a
-
-      - name: Strip only the ARM64 copies packaged in the APK
-        run: |
-          out="app/src/main/jniLibs/arm64-v8a"
-          mkdir -p "$out"
-          strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          "$strip" --strip-unneeded -o "$out/libfilm_engine.so" native/artifacts/jniLibs/arm64-v8a/libfilm_engine.so
-          "$strip" --strip-unneeded -o "$out/libfilm_codecs.so" codecs/artifacts/jniLibs/arm64-v8a/libfilm_codecs.so
-
-      - name: Restore verified effect audio from release APK
-        run: |
-          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
-          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
-          python3 - << 'PYEOF'
-          import pathlib, zipfile
-          dest = pathlib.Path("app/src/main/assets/effect_audio")
-          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
-              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
-                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
-          PYEOF
-          rm -f /tmp/ref-release.apk
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build ARM64 Release APK
-        run: |
-          chmod +x gradlew
-          ./gradlew :app:assembleRelease -PfilmroomPreviewBench=true -PfilmroomAbi=arm64-v8a --no-daemon --max-workers=2
-
-      - name: Validate identity and sign using a disposable QA-only key
-        run: |
-          set -eu
-          SIGN_DIR=$(mktemp -d)
-          trap 'rm -rf "$SIGN_DIR" build-repacked.apk build-aligned.apk' EXIT
-          APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -1)
-          test -n "$APK"
-          tool="$ANDROID_HOME/build-tools/35.0.0"
-          python3 tools/repack-apk-transport.py "$APK" build-repacked.apk
-          "$tool/zipalign" -P 16 -f 4 build-repacked.apk build-aligned.apk
-          export TEMP_SIGN=$(openssl rand -hex 18)
-          keytool -genkeypair -alias lab -keystore "$SIGN_DIR/bench.p12" -storetype PKCS12 -keyalg RSA -keysize 3072 -validity 3650 -storepass:env TEMP_SIGN -dname 'CN=Filmroom Local Preview Bench' >/dev/null
-          "$tool/apksigner" sign --ks "$SIGN_DIR/bench.p12" --ks-pass env:TEMP_SIGN --v1-signing-enabled false --out filmroom-arm64-signed.apk build-aligned.apk
-          unset TEMP_SIGN
-          "$tool/apksigner" verify --verbose --print-certs filmroom-arm64-signed.apk
-          "$tool/zipalign" -c -P 16 4 filmroom-arm64-signed.apk
-          "$tool/aapt" dump badging filmroom-arm64-signed.apk > "$SIGN_DIR/badging"
-          grep -F "package: name='dev.filmroom.previewbench'" "$SIGN_DIR/badging"
-          grep -F "application-label:'Filmroom 测速'" "$SIGN_DIR/badging"
-          unzip -p filmroom-arm64-signed.apk lib/arm64-v8a/libfilm_engine.so > "$SIGN_DIR/engine.so"
-          nm -D "$SIGN_DIR/engine.so" > "$SIGN_DIR/symbols"
-          grep 'Java_dev_filmroom_PreviewExperiment_nativeSelect$' "$SIGN_DIR/symbols"
-          grep 'Java_dev_filmroom_engine_NativeDetailBridge_nativeUpdateOriginalFocus$' "$SIGN_DIR/symbols"
-          python3 tools/effect-audio/verify-package.py filmroom-arm64-signed.apk
-          sha256sum filmroom-arm64-signed.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: filmroom-preview-lab
-          path: filmroom-arm64-signed.apk
-          if-no-files-found: error
-          retention-days: 14
-  arms:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_DEV_OPT_LEVEL: 1
-      XDG_RUNTIME_DIR: /tmp
-      WGPU_BACKEND: vulkan
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: false
-
-      - name: Restore verified effect audio from release APK
-        run: |
-          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
-          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
-          python3 - << 'PYEOF'
-          import pathlib, zipfile
-          dest = pathlib.Path("app/src/main/assets/effect_audio")
-          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
-              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
-                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
-          PYEOF
-          rm -f /tmp/ref-release.apk
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            native/target
-          key: preview-arms-18-${{ github.sha }}
-          restore-keys: |
-            preview-jni-18-
-            preview-rust-18-
-            preview-rust-17-
-      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
-      - run: |
-          cd native
-          cargo build --locked -p film-engine --features precision-f64,adreno-gpu --lib
-          export FILMROOM_HOST_JNI_DIR="$(cd target/debug && pwd)"
-          export FILMROOM_DETAIL_DATA="$PWD/data" FILMROOM_REQUIRE_DETAIL_GPU=1
-          cd ..
-          chmod +x gradlew
-          ./gradlew -PfilmroomPreviewBench=true -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests dev.filmroom.engine.RealOwnedDetailHostTest --no-daemon --max-workers=2
-      - name: Confirm actual JNI suite ran
-        if: always()
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          r=ET.parse(next(Path("app/build/test-results/testDebugUnitTest").glob("*RealOwnedDetailHostTest.xml"))).getroot()
-          print(r.attrib)
-          for node in r.iter("failure"): print(node.text[:800])
-          assert int(r.attrib["tests"])>=3 and all(r.attrib[k]=="0" for k in ["errors","failures","skipped"])
-          PY
+          export FILMROOM_REQUIRE_GPU_SMOKE=1
+          export FILMROOM_TEST_CANDIDATE_FIRST=$(( ${{ matrix.order }} % 2 ))
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 --nocapture real_gpu_wide_cold_50mp_original_proof_and_full_coverage
