@@ -98,7 +98,7 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     let kind = if desc.usage == BufferUsages::UNIFORM {
         0
     } else if desc.usage == BufferUsages::STORAGE && desc.label.is_some_and(|label|
-        label.contains("blur_kernel") || matches!(label, "grain_layers_axis" | "grain_layers_layers" |
+        label.contains("blur_kernel") || matches!(label, "highlight_global_max" | "grain_layers_axis" | "grain_layers_layers" |
             "grain_layers_sl_params" | "dir_density_log_exp" | "dir_density_curves_0")) {
         1
     } else {

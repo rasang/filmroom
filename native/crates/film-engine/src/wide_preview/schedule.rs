@@ -50,25 +50,64 @@ impl Grid {
         }
     }
 
+    // Sum actual expanded input lengths, including repeated margins and the
+    // true first/last photo boundaries. Differences on x and y are separable.
+    fn cost(self, a: Area, axis: usize, full: [u32; 2], halo: u32) -> [u32; 3] {
+        let span = &self.axes(a)[axis];
+        let start = self.edge(*span.start(), axis, full);
+        let end = self.edge(*span.end() + 1, axis, full);
+        let expanded = span.clone().map(|i| {
+            let lo = self.edge(i, axis, full).saturating_sub(halo);
+            let hi = (self.edge(i + 1, axis, full) + halo).min(full[axis]);
+            hi - lo
+        }).sum::<u32>();
+        [*span.end() - *span.start() + 1, end - start, expanded]
+    }
+
+    // Grow only the core, never the convolution support. Compare the actual
+    // scatter/RGB source pixels, not just how many dispatches we can remove.
+    // Keep both proof and projected fill bounded. Do this once per session.
+    fn widen(mut self, max_step: u32, quantum: u32, full: [u32; 2],
+        proof: Area, visible: Area, halo: u32, boxes: bool) -> Self {
+        for axis in 0..2 {
+            let measure = |g: Self| {
+                let [n, p, a] = g.cost(proof, axis, full, halo);
+                let [m, q, b] = g.cost(visible, axis, full, halo);
+                [n, m, a, b, p, q]
+            };
+            let first = measure(self);
+            let mut best = first;
+            // Growing log cores may trade a little more stored output for
+            // less source work. Do not make this trade for shared box rows.
+            let guards = if boxes { 6 } else { 4 };
+            for pitch in ((self.step[axis]+quantum)..=max_step).step_by(quantum as usize) {
+                for a in [proof,visible] {
+                    let start = [a.x,a.y][axis];
+                    let end = [a.end_x(),a.end_y()][axis];
+                    for anchor in [start/quantum*quantum,end.div_ceil(quantum)*quantum] {
+                        let mut candidate = self;
+                        candidate.step[axis] = pitch;
+                        candidate.shift[axis] = (pitch - anchor % pitch) % pitch;
+                        let cost = measure(candidate);
+                        if cost < best && cost[..guards].iter().zip(first).all(|(n,limit)| *n<=limit) {
+                            best=cost;
+                            self=candidate;
+                        }
+                    }
+                }
+            }
+        }
+        self
+    }
+
     // Each axis must improve (or match) both count and work, including
     // clipping. Check the proof and the projected union independently.
     fn choose(step: u32, quantum: u32, full: [u32; 2], proof: Area, visible: Area, halo: u32) -> Self {
         let mut grid = Self::fixed(step);
         for axis in 0..2 {
             let measure = |grid: Self| {
-                let work = |a: Area| {
-                    let span = &grid.axes(a)[axis];
-                    let start = grid.edge(*span.start(), axis, full);
-                    let end = grid.edge(*span.end() + 1, axis, full);
-                    let expanded = span.clone().map(|i| {
-                        let lo = grid.edge(i, axis, full).saturating_sub(halo);
-                        let hi = (grid.edge(i + 1, axis, full) + halo).min(full[axis]);
-                        hi - lo
-                    }).sum::<u32>();
-                    [*span.end() - *span.start() + 1, end - start, expanded]
-                };
-                let [n, p, a] = work(proof);
-                let [m, q, b] = work(visible);
+                let [n, p, a] = grid.cost(proof, axis, full, halo);
+                let [m, q, b] = grid.cost(visible, axis, full, halo);
                 [n, p, a, m, q, b]
             };
             let mut score = measure(grid);
@@ -110,6 +149,15 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
+    pub(super) fn ordinary(full: [u32;2], base: u32, proof: Area, initial: Option<Area>,
+        radius: u32, side: u32, limit: usize) -> Self {
+        let visible=initial.filter(|v|v.clip(proof).len()>0).unwrap_or(proof);
+        let step=(side-2*radius).min(PATCH)/4*4;
+        let log=Grid::choose(base,4,full,proof,visible,radius)
+            .widen(step,4,full,proof,visible,radius,false);
+        Self{log,boxes:Grid::fixed(128),log_bytes:limit,box_bytes:0,row_bytes:0}
+    }
+
     pub(super) fn plan(
         full: [u32; 2], step: u32, proof: Area, initial: Option<Area>,
         radius: Option<u32>, scatter_halo: u32, limit: usize,
@@ -137,6 +185,12 @@ impl Schedule {
             let first = need(proof);
             let view = need(visible);
             boxes = Grid::choose(grid_step, 1, size, first, view, scatter_halo.div_ceil(4));
+            if initial.is_some() && crate::preview_experiment::v18() {
+                // The box endpoint returns only a quarter-grid image. It can
+                // spend the 752-pixel envelope on scatter plus its own halo.
+                boxes = boxes.widen((SIDE-2*scatter_halo)/4, 1, size,
+                    first,view,scatter_halo.div_ceil(4),true);
+            }
             // Charge at most the previous 36 MiB box ceiling. The same
             // total capacity covers all three LRUs, including at 8 mm.
             let estimate = boxes.extent(first, size).len().max(boxes.extent(view, size).len()) * 12;
@@ -207,6 +261,71 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_8mm_reduces_both_proof_and_view_rgb_work() {
+        let full=[6144,8192];
+        let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
+        let view=Area{x:2480,y:2976,w:3*496,h:4*496}.expand(262,full);
+        let old=Grid::fixed(176);
+        let plan=Schedule::ordinary(full,176,proof,Some(view),287,960,64<<20);
+        for a in [proof,view] {
+            let input=|g:Grid|g.cells(a,full).map(|r|r.expand(287,full).len()).sum::<usize>();
+            assert!(input(plan.log)*2<input(old));
+            assert!(plan.log.cells(a,full).count()*2<old.cells(a,full).count());
+        }
+    }
+
+    #[test]
+    fn widening_keeps_absolute_phase_and_cost_guards_on_both_axes() {
+        let full=[6125,8191];
+        for (radius,side) in [(70,960),(133,860),(263,752),(287,960),(350,960)] {
+            let step=((SIDE-2*radius)/4*4).min(PATCH);
+            for (x,y) in [(0,0),(511,127),(3057,3928),(5441,8046)] {
+                let proof=Area{x,y,w:1007.min(full[0]-x),h:1009.min(full[1]-y)};
+                let view=proof.expand(850,full);
+                let reference=Grid::fixed(step);
+                let plan=Schedule::ordinary(full,step,proof,Some(view),radius,side,48<<20);
+                for a in [proof,view] {
+                    for axis in 0..2 {
+                        let [n,_,work]=plan.log.cost(a,axis,full,radius);
+                        let [n0,_,max]=reference.cost(a,axis,full,radius);
+                        assert!(n<=n0 && work<=max);
+                    }
+                    let mut count=0;
+                    for c in plan.log.cells(a,full) {
+                        let r=c.expand(radius,full);
+                        assert!(r.w<=side && r.h<=side && c.x%4==0 && c.y%4==0);
+                        count+=c.clip(a).len();
+                    }
+                    assert_eq!(count,a.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn larger_box_jobs_do_not_inflate_the_center_or_full_footprint() {
+        let full=[6144,8192];
+        let small=full.map(|n:u32|n.div_ceil(4));
+        let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
+        let view=Area{x:2480,y:2976,w:3*496,h:4*496}.expand(262,full);
+        let plan=|mask|crate::preview_experiment::with_mask(mask,||
+            Schedule::plan(full,512,proof,Some(view),Some(386),15,48<<20));
+        let old=plan(31);
+        let new=plan(63);
+        for target in [proof,view] {
+            let box_rect=old.log.extent(target,full).quarter().expand(387,small);
+            for axis in 0..2 {
+                let [n,e,w]=old.boxes.cost(box_rect,axis,small,4);
+                let [m,f,x]=new.boxes.cost(box_rect,axis,small,4);
+                assert!(m<=n && f<=e && x<=w);
+            }
+            for c in new.boxes.cells(box_rect,small) {
+                assert!(c.w*4+30<=SIDE && c.h*4+30<=SIDE);
+            }
+        }
+    }
 
     #[test]
     fn global_phase_and_odd_clipping_cover_every_requested_pixel_once() {

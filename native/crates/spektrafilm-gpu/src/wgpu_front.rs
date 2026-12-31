@@ -137,6 +137,7 @@ pub(super) mod boxes {
     #[derive(Clone, Copy)]
     pub(in super::super) enum Method {
         Mean,
+        Exact,
         Maxima,
         Maximum,
         Boosted(crate::HighlightBoostGpuParams),
@@ -208,11 +209,13 @@ pub(super) mod boxes {
         factor: u32,
         method: Method,
     ) -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
-        if !gpu.is_healthy() || !(2..=32).contains(&factor) {
+        let cpu_fold = matches!(method, Method::Boosted(_) | Method::Exact);
+        if !gpu.is_healthy() || factor < 2 || factor > if cpu_fold { 1024 } else { 32 } {
             return None;
         }
         let _guard = gpu.acquire_dispatch();
         let source = match method {
+            Method::Exact => None,
             Method::Mean => Some(include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl")),
             Method::Maxima => Some(include_str!("../../spektrafilm-shaders/wgsl/front_maximum.wgsl")),
             Method::Maximum => Some(include_str!("../../spektrafilm-shaders/wgsl/preview_front_max.wgsl")),
@@ -365,6 +368,8 @@ pub(super) mod boxes {
                 let state = build_highlight_boost_state(&gpu.device, &hp, n, &b, gpu);
                 state.encode_passes(&mut encoder);
                 bytes
+            } else if matches!(self.method, Method::Exact) {
+                bytes
             } else {
                 let job = self.downsample.as_ref()?;
                 let params = gpu.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -397,7 +402,7 @@ pub(super) mod boxes {
                 plane("front_readback", reduced, Usage::MAP_READ | Usage::COPY_DST, false)
             });
             let target = staging.as_ref().unwrap_or(&b);
-            if matches!(self.method, Method::Boosted(_)) {
+            if matches!(self.method, Method::Boosted(_) | Method::Exact) {
                 if staging.is_some() { encoder.copy_buffer_to_buffer(&b, 0, target, 0, reduced); }
             } else {
                 encoder.copy_buffer_to_buffer(&a, 0, target, 0, reduced);
@@ -433,7 +438,7 @@ pub(super) mod boxes {
                 let guard = slice.get_mapped_range();
                 let pixels: &[f32] = bytemuck::cast_slice(&guard);
                 match self.method {
-                    Method::Boosted(_) => {
+                    Method::Boosted(_) | Method::Exact => {
                         // The only submission and map are confirmed. Only this
                         // pass owns these private bytes. No GPU pool or
                         // callback can see them until after unmap and join.
@@ -449,7 +454,7 @@ pub(super) mod boxes {
                 }
             };
             target.unmap();
-            if matches!(self.method, Method::Boosted(_)) && !gpu.is_healthy() { return None; }
+            if matches!(self.method, Method::Boosted(_) | Method::Exact) && !gpu.is_healthy() { return None; }
             self.scratch = Some(b);
             THREAD_TRANSFER_MS.with(|v| {
                 let [setup, upload, read] = v.get();

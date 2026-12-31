@@ -2744,11 +2744,15 @@ impl Pipeline {
         // The old f64 accumulator visits every cell in row-major order
         // unless a horizontal tile boundary bisects it. In that case keep
         // the old grid and accumulator, including its exact sum order.
-        let boosted_grid = cam_plan.as_ref().filter(|plan| optimized && preview && highlight
+        // d > 32 cannot use the GPU mean shader. Its legacy path added
+        // each f32 Front sample to a row-major f64 accumulator. Only regroup
+        // if the old tile grid never split a cell horizontally.
+        let large_exact = !highlight && cam_plan.as_ref().is_some_and(|p| p.d > 32);
+        let exact_grid = cam_plan.as_ref().filter(|plan| optimized && preview && (highlight || large_exact)
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
             && !(self.params.film_render.halation.headroom_active()
                 && self.params.film_render.halation.boost_ev < 0.)
-            && (2..=32).contains(&plan.d) && plan.d <= front_width && plan.d <= front_height
+            && (2..=1024).contains(&plan.d) && plan.d <= front_width && plan.d <= front_height
             && (front_width >= width || front_width % plan.d == 0))
             .map(|plan| {
                 let d = plan.d;
@@ -2759,7 +2763,7 @@ impl Pipeline {
         // same full-width partition. Include the clipped final strip.
         let whole_strip = |[w,h]: [u32; 2]| w >= width && h > 0
             && u64::from(width) * u64::from(h.min(height)) <= preview_limit.unwrap_or(0).min(1024*1024);
-        let max_strip = boosted_grid.or_else(|| cam_plan.is_none().then_some([front_width, front_height]))
+        let max_strip = exact_grid.or_else(|| cam_plan.is_none().then_some([front_width, front_height]))
             .filter(|&grid| optimized && highlight && enl_plan.is_none() && strips.is_some()
                 && front_width == width && whole_strip(grid));
         let tiles = |w: u32, h: u32| u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h));
@@ -2837,8 +2841,8 @@ impl Pipeline {
         let mut run = |stop: spektrafilm_gpu::ChainStop, plan: &spektrafilm_gpu::DiffusionGpuPlan,
                        fields: &DiffusionScatteredFields| -> Option<DiffusionScattered> {
             let front_tap = stop == spektrafilm_gpu::ChainStop::Front;
-            let boosted = front_tap && boosted_grid.is_some();
-            let factor = boxes.filter(|_| front_tap).or_else(|| boosted.then_some(plan.d));
+            let exact = front_tap && exact_grid.is_some();
+            let factor = boxes.filter(|_| front_tap).or_else(|| exact.then_some(plan.d));
             let mut prepared = if let Some(d) = factor.filter(|_| preview
                 && u64::from(width.min(front_width))*u64::from(height.min(front_height)) <= 1024*1024
                 && !self.film.is_omitted() && !self.print.is_omitted()) {
@@ -2847,7 +2851,9 @@ impl Pipeline {
                 let color = crate::color_reference::ColorReference::compute(
                     &self.film,&self.print,&self.params,&self.print_illuminant,self.print_exposure_factor);
                 let front = self.resident_front(None, &color, None, spektrafilm_gpu::ChainStart::Rgb)?;
-                if boosted {
+                if exact && large_exact {
+                    backend.prepare_front_exact_boxes(&front, d)
+                } else if exact {
                     backend.prepare_front_boosted_boxes(&front, d, self.resident_highlight_boost(Some(fields))?)
                 } else {
                     backend.prepare_front_boxes(&front, d)
@@ -2855,13 +2861,13 @@ impl Pipeline {
             } else { None };
             // The generic CameraBoxes shader sums f32; never use that fallback
             // for boosted boxes. Unsupported drivers retain the full f64 route.
-            let reduced = factor.filter(|_| !boosted || prepared.is_some());
-            let [front_width, front_height] = if boosted && prepared.is_some() {
-                boosted_grid?
+            let reduced = factor.filter(|_| !exact || prepared.is_some());
+            let [front_width, front_height] = if exact && prepared.is_some() {
+                exact_grid?
             } else { [front_width, front_height] };
             // Each reduced pixel belongs to exactly one strip. Store it
             // directly, without a second f64 sum plane and division by 1.
-            let mut small = if boosted && reduced.is_some() {
+            let mut small = if exact && reduced.is_some() {
                 let n = (plan.small_w as usize).checked_mul(plan.small_h as usize)?.checked_mul(3)?;
                 let mut pixels = Vec::new();
                 pixels.try_reserve_exact(n).ok()?;
@@ -2892,7 +2898,7 @@ impl Pipeline {
                         let packed;
                         let checked;
                         let (data, upload) = if prepared.is_some() && tw == width && tx == 0
-                            && (!boosted || whole_strip([front_width, front_height]))
+                            && (!exact || whole_strip([front_width, front_height]))
                             && let Some(read) = strips.as_mut() {
                             checked = Some(read([tx,ty,tw,th], std::mem::take(&mut recycled))?);
                             (checked.as_deref()?, checked.as_ref())

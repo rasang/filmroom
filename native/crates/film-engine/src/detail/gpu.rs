@@ -499,8 +499,11 @@ impl GpuDetail {
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
             let h=&pipe.params.film_render.halation;
             let highlight=h.boost_ev!=0. || h.headroom_active();
-            let optimized=crate::preview_experiment::fields() && highlight && print.is_none();
-            let camera_scan=camera.as_ref().is_some_and(|p|(2..=32).contains(&p.d));
+            let exact_large = crate::preview_experiment::v18() && camera.as_ref().is_some_and(|p|
+                (33..=1024).contains(&p.d) && p.d <= prepass.rows && p.d <= prepass.width
+                    && (prepass.width == config.width || prepass.width % p.d == 0));
+            let optimized=crate::preview_experiment::fields() && (highlight || exact_large) && print.is_none();
+            let camera_scan=exact_large || camera.as_ref().is_some_and(|p|(2..=32).contains(&p.d));
             let maximum_scan=optimized && incoming.maximum.is_none()
                 && config.width.max(config.height)>1536
                 && config.params.film_stock!="none" && config.params.paper_stock!="none";

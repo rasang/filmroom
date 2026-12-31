@@ -283,6 +283,15 @@ fn fir_blur_radius(sigma: f32) -> u32 {
     ((3.0_f32 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS)
 }
 
+// The horizontal shader starts at max(core.y - radius, 0). Cover the
+// vertical dispatch's partial last workgroup too, never sampling stale rows
+// when the next Gaussian reuses the same intermediate with a different radius.
+fn gaussian_core_groups([_, y, w, h]: [u32; 4], rows: u32, radius: u32) -> [u32; 3] {
+    let vertical = h.div_ceil(16);
+    let bottom = y.saturating_add(vertical * 16).saturating_add(radius).min(rows);
+    [w.div_ceil(16), (bottom - y.saturating_sub(radius)).div_ceil(16), vertical]
+}
+
 /// A large original can have a very wide third bounce yet two cheap scatter
 /// kernels. Join those two, plus the first bounce only when the three actual
 /// FIRs fit the existing preview limit of 3 × 49 taps per axis. Every later
@@ -1479,9 +1488,77 @@ impl WgpuBackend {
             if !self.is_healthy() {return None;}
         }
         let slice=target.slice(..size);
+        drop(execution);
         let result:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         target.unmap();
+        (checkpoint() && crate::finite_f32(&result)).then_some(result)
+    }
+
+    /// A wide component that cannot keep both axes resident still has one
+    /// complete, compact output per strip. Upload borrowed samples directly
+    /// and reuse only immutable constants. The output is written in full.
+    #[cfg(not(feature = "resource-audit"))]
+    fn preview_axis_strip(&self, source: &'static str, data: &[f32], kernel: &[f32],
+        params: &[u32; 12], checkpoint: &mut dyn FnMut() -> bool) -> Option<Vec<f32>> {
+        use wgpu::BufferBindingType::{Storage, Uniform};
+        use wgpu::BufferUsages as U;
+        let count = params[9];
+        let bytes = u64::from(count) * 4;
+        let execution = self.acquire_dispatch_while(&mut *checkpoint)?;
+        if !self.is_healthy() { return None; }
+        let read = Storage { read_only: true };
+        let pipeline = self.cached_pipeline(source, &[Uniform, read, read, Storage { read_only: false }]);
+        let input = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("preview_axis_strip_input"), contents: bytemuck::cast_slice(data),
+            usage: U::STORAGE,
+        });
+        let weights = self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+            label: Some("preview_blur_kernel"), contents: bytemuck::cast_slice(kernel),
+            usage: U::STORAGE,
+        });
+        let uniform = self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+            label: Some("preview_axis_params"), contents: bytemuck::cast_slice(params),
+            usage: U::UNIFORM,
+        });
+        let buffer = |usage| self.device.census_create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview_axis_strip_output"), size: bytes, usage, mapped_at_creation: false,
+        });
+        let direct = self.mappable_primary_buffers();
+        let output = buffer(U::STORAGE | if direct { U::MAP_READ } else { U::COPY_SRC });
+        let staging = (!direct).then(|| buffer(U::COPY_DST | U::MAP_READ));
+        let bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+            label: Some("preview_axis_strip"), layout: &pipeline.layout, entries: &[
+                AuditBindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                AuditBindGroupEntry { binding: 1, resource: input.as_entire_binding() },
+                AuditBindGroupEntry { binding: 2, resource: weights.as_entire_binding() },
+                AuditBindGroupEntry { binding: 3, resource: output.as_entire_binding() },
+            ],
+        });
+        let mut encoder = self.device.audit_create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(count.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+        }
+        if let Some(target) = &staging {
+            encoder.copy_buffer_to_buffer(&output, 0, target, 0, bytes);
+        }
+        let mut attempt = ResidentBatchAttempt { stage: ResidentStage::Halation,
+            start: std::time::Instant::now(), completed: false };
+        let mut submission = self.submit_tracked(encoder.finish());
+        let readback = staging.as_ref().unwrap_or(&output);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |status| { let _ = tx.send(status); });
+        self.await_maps(&rx, 1);
+        submission.complete();
+        attempt.completed = true;
+        Self::record_batch(attempt.stage, attempt.start.elapsed().as_secs_f64()*1000.);
+        // The private, completed map is not in the shared scratch pool.
         drop(execution);
+        let result = bytemuck::cast_slice::<_, f32>(&slice.get_mapped_range()).to_vec();
+        readback.unmap();
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
 
@@ -1506,12 +1583,11 @@ impl WgpuBackend {
         let (ow, oh) = if horizontal { (len, height) } else { (width, len) };
         let count = ow * oh;
         if pixels != data.len() as u64 || reserved > budget_bytes.min(32 << 20)
-            || (pixels * 4).max(kernel_bytes) > self.max_storage_buffer_binding_size()
+            || (pixels * 4).max(kernel_bytes) > self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size)
             || point_dispatch_groups(u64::from(count), self.device.limits().max_compute_workgroups_per_dimension).is_none()
             || !crate::finite_f32(data) { return None; }
         let kernel = physical_fir_kernel(sigma, radius);
         let params = [width, height, radius, u32::from(horizontal), u32::from(sigma < 3.0), start, ow, oh, 0, count, 0, 0];
-        let zeros = vec![0u8; count as usize * 4];
         if !checkpoint() { return None; }
         struct ContextGuard(Option<BlurWaitContext>);
         impl Drop for ContextGuard {
@@ -1524,6 +1600,11 @@ impl WgpuBackend {
         failure_trace::reset();
         THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
         let (source, words) = self.preview_axis_shader();
+        #[cfg(not(feature = "resource-audit"))]
+        if words == 12 {
+            return self.preview_axis_strip(source, data, &kernel, &params, checkpoint);
+        }
+        let zeros = vec![0u8; count as usize * 4];
         let output = self.dispatch_compute_locked(
             self.acquire_dispatch_while(&mut *checkpoint)?,
             source,
@@ -1539,11 +1620,11 @@ impl WgpuBackend {
     /// Kernel weights are computed on CPU and uploaded as a storage buffer.
     /// Two ping-pong image buffers minimize allocations.
     pub fn gaussian_blur_gpu(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
-        self.gaussian_component(img, sigma, None)
+        self.gaussian_component(img, sigma, None, [0, 0, img.width, img.height])
     }
 
     fn gaussian_component(&self, img: &ImageBuf, sigma: f32,
-        mut shared: Option<&mut Option<[AuditBuffer; 4]>>) -> ImageBuf {
+        mut shared: Option<&mut Option<[AuditBuffer; 4]>>, core: [u32; 4]) -> ImageBuf {
         // RESOURCE_AUDIT_BEGIN
         #[cfg(feature = "resource-audit")]
         {
@@ -1577,6 +1658,8 @@ impl WgpuBackend {
         let h = img.height;
         let n_pixels = (w as usize) * (h as usize);
         let img_bytes = n_pixels * 3 * 4;
+        let [x, y, cw, ch] = core;
+        let output_bytes = u64::from(cw) * u64::from(ch) * 12;
 
         let make_buf = |label: &str| {
             self.device.census_create_buffer(&wgpu::BufferDescriptor {
@@ -1594,7 +1677,7 @@ impl WgpuBackend {
             make_buf("blur_in"), make_buf("blur_mid"), make_buf("blur_out"),
             self.device.census_create_buffer(&wgpu::BufferDescriptor {
                 label: Some("blur_readback"),
-                size: img_bytes as u64,
+                size: output_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -1637,7 +1720,7 @@ impl WgpuBackend {
             width: w,
             height: h,
             radius,
-            _pad: 0,
+            _pad: x | (y << 16), // origin_xy in both separable shaders
         };
         let params_buf = self
             .device
@@ -1707,8 +1790,7 @@ impl WgpuBackend {
             ],
         });
 
-        let wg_x = w.div_ceil(16);
-        let wg_y = h.div_ceil(16);
+        let [wg_x, wg_h, wg_v] = gaussian_core_groups(core, h, radius);
         let mut encoder = self.device.audit_create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1717,7 +1799,7 @@ impl WgpuBackend {
             });
             pass.set_pipeline(&h_pipe.pipeline);
             pass.set_bind_group(0, &bg_h, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            pass.dispatch_workgroups(wg_x, wg_h, 1);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1726,9 +1808,39 @@ impl WgpuBackend {
             });
             pass.set_pipeline(&v_pipe.pipeline);
             pass.set_bind_group(0, &bg_v, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            pass.dispatch_workgroups(wg_x, wg_v, 1);
         }
-        encoder.copy_buffer_to_buffer(&buf_out, 0, &readback, 0, img_bytes as u64);
+        if cw == w {
+            encoder.copy_buffer_to_buffer(&buf_out, u64::from(y) * u64::from(w) * 12,
+                &readback, 0, output_bytes);
+        } else {
+            // The horizontal intermediate is now idle. Reuse it for a bitwise
+            // RGB gather rather than mapping each padded row or the whole tile.
+            let pack = self.cached_pipeline(PACK_DENSITY, &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ]);
+            let words = [y * w + x, w, cw, cw * ch];
+            let params = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("blur_core_params"), contents: bytemuck::bytes_of(&words),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label: Some("blur_core"), layout: &pack.layout, entries: &[
+                    AuditBindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                    AuditBindGroupEntry { binding: 1, resource: buf_out.as_entire_binding() },
+                    AuditBindGroupEntry { binding: 2, resource: buf_mid.as_entire_binding() },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pack.pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups((cw * ch).div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&buf_mid, 0, &readback, 0, output_bytes);
+        }
         // A non-box Front (highlight boost, dual diffusion, or factor 1)
         // also uses one standalone submission per Gaussian. Include it in
         // telemetry even when the caller cannot reuse the source upload.
@@ -1747,8 +1859,15 @@ impl WgpuBackend {
         submission.complete();
         observed.completed = true;
         Self::record_batch(observed.stage, observed.start.elapsed().as_secs_f64()*1000.);
+        // Only this completed session owns the readback and scratch planes.
+        #[cfg(not(feature = "resource-audit"))]
+        drop(_execution);
         let data = slice.get_mapped_range();
+        #[cfg(feature = "resource-audit")]
         let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        #[cfg(not(feature = "resource-audit"))]
+        let values = bytemuck::cast_slice::<_, f32>(&data).iter()
+            .map(|&v| spektrafilm_math::precision::from_f64(f64::from(v))).collect();
         drop(data);
         readback.unmap();
         if let Some(slot) = shared {
@@ -1761,7 +1880,9 @@ impl WgpuBackend {
             crate::resource_audit::checkpoint("gaussian_blur_readback");
         }
         // RESOURCE_AUDIT_END
-        ImageBuf::from_data(w, h, f32_to_scalars(out_f32))
+        #[cfg(feature = "resource-audit")]
+        let values = f32_to_scalars(out_f32);
+        ImageBuf::from_data(cw, ch, values)
     }
 
     /// Blur `img` with every sigma in `sigmas`, all within a single command
@@ -4028,7 +4149,32 @@ impl ComputeBackend for WgpuBackend {
         let mut planes = None;
         Some(Box::new(move |sigma| {
             if sigma <= 0.0 { return img.clone(); }
-            self.gaussian_component(img, sigma, Some(&mut planes))
+            self.gaussian_component(img, sigma, Some(&mut planes), [0, 0, img.width, img.height])
+        }))
+    }
+    #[cfg(not(feature="resource-audit"))]
+    fn gaussian_blur_core_session<'a>(&'a self, img: &'a ImageBuf, core: [u32; 4])
+        -> Option<Box<dyn FnMut(f32) -> ImageBuf + 'a>> {
+        let [x, y, w, h] = core;
+        let pixels = u64::from(img.width) * u64::from(img.height);
+        if x.checked_add(w)? > img.width || y.checked_add(h)? > img.height
+            || x > 65535 || y > 65535 || w == 0 || h == 0 || !self.is_healthy()
+            || pixels.checked_mul(12)? > self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size)
+            || pixels * 3 != img.data.len() as u64 { return None; }
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        point_dispatch_groups(u64::from(w) * u64::from(h), limit)?;
+        if img.width.div_ceil(16) > limit || img.height.div_ceil(16) > limit { return None; }
+        let mut planes = None;
+        Some(Box::new(move |sigma| {
+            if sigma <= 0.0 {
+                let mut data = Vec::with_capacity((w*h*3) as usize);
+                for row in y..y+h {
+                    let start = (row*img.width + x) as usize * 3;
+                    data.extend_from_slice(&img.data[start..start+w as usize*3]);
+                }
+                return ImageBuf::from_data(w, h, data);
+            }
+            self.gaussian_component(img, sigma, Some(&mut planes), core)
         }))
     }
     fn gaussian_blur_multi(&self, img: &ImageBuf, sigmas: &[f32]) -> Vec<ImageBuf> {
@@ -4469,6 +4615,12 @@ impl ComputeBackend for WgpuBackend {
     fn prepare_front_maximum<'a>(&'a self, front: &crate::FrontPass<'a>)
         -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
         front::boxes::prepare(self, front, 8, front::boxes::Method::Maximum)
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn prepare_front_exact_boxes<'a>(&'a self, front: &crate::FrontPass<'a>, factor: u32)
+        -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
+        front::boxes::prepare(self, front, factor, front::boxes::Method::Exact)
     }
 
     #[cfg(not(feature = "resource-audit"))]
@@ -6143,18 +6295,33 @@ struct HighlightBoostState {
     _buffers: Vec<AuditBuffer>,
     reductions: Vec<(DispatchJob, u32)>,
     boost: DispatchJob,
-    n_values: u32,
+    dispatch_values: u32,
 }
 
 #[cfg(feature = "wgpu-backend")]
-fn build_highlight_boost_state(
+fn highlight_dispatch_values(pixels: u32, headroom_ev: f32) -> u32 {
+    // headroom reads and updates all three channels, ordinary boost one value.
+    // Both shader uniforms still carry the full interleaved RGB length.
+    if headroom_ev != 0. { pixels } else { pixels * 3 }
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn build_highlight_maximum(
     device: &wgpu::Device,
-    hp: &crate::HighlightBoostGpuParams,
-    n_pixels: u32,
+    maximum: Option<f32>,
+    n_values: u32,
     img: &AuditBuffer,
     backend: &WgpuBackend,
-) -> HighlightBoostState {
-    let n_values = n_pixels * 3;
+) -> (Vec<AuditBuffer>, Vec<(DispatchJob, u32)>) {
+    if let Some(maximum) = maximum {
+        // The whole-frame prepass already proved this scalar. Never construct
+        // the tile-local reduction pipeline, levels or bind groups here.
+        let value = device.tile_constant(&wgpu::util::BufferInitDescriptor {
+            label: Some("highlight_global_max"), contents: bytemuck::bytes_of(&maximum),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        return (vec![value], Vec::new());
+    }
     let mut counts = Vec::new();
     let mut values = n_values;
     loop {
@@ -6174,17 +6341,7 @@ fn build_highlight_boost_state(
             wgpu::BufferBindingType::Storage { read_only: false },
         ],
     );
-    let boost_pipe = backend.cached_pipeline(
-        if hp.headroom_ev != 0.0 { include_str!("../../spektrafilm-shaders/wgsl/halation_headroom.wgsl") }
-        else { include_str!("../../spektrafilm-shaders/wgsl/highlight_boost.wgsl") },
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: true },
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
-    );
-
-    let mut buffers: Vec<AuditBuffer> = counts
+    let buffers: Vec<AuditBuffer> = counts
         .iter()
         .enumerate()
         .map(|(i, &c)| {
@@ -6245,6 +6402,30 @@ fn build_highlight_boost_state(
         ));
     }
 
+    (buffers, reductions)
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn build_highlight_boost_state(
+    device: &wgpu::Device,
+    hp: &crate::HighlightBoostGpuParams,
+    n_pixels: u32,
+    img: &AuditBuffer,
+    backend: &WgpuBackend,
+) -> HighlightBoostState {
+    let n_values = n_pixels * 3;
+    let (buffers, reductions) = build_highlight_maximum(
+        device, hp.max_raw_override, n_values, img, backend);
+    let boost_pipe = backend.cached_pipeline(
+        if hp.headroom_ev != 0.0 { include_str!("../../spektrafilm-shaders/wgsl/halation_headroom.wgsl") }
+        else { include_str!("../../spektrafilm-shaders/wgsl/highlight_boost.wgsl") },
+        &[
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
+        ],
+    );
+
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct BoostParams {
@@ -6257,7 +6438,7 @@ fn build_highlight_boost_state(
         headroom_to_ev: f32,
         _pad: f32,
     }
-    let boost_params = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let boost_params = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some("highlight_boost_params"),
         contents: bytemuck::bytes_of(&BoostParams {
             n_values,
@@ -6271,13 +6452,6 @@ fn build_highlight_boost_state(
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    if let Some(maximum) = hp.max_raw_override {
-        reductions.clear();
-        buffers.push(device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("highlight_global_max"), contents: bytemuck::bytes_of(&maximum),
-            usage: wgpu::BufferUsages::STORAGE,
-        }));
-    }
     let final_max = buffers.last().expect("highlight reduction has output");
     let boost_bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
         label: Some("highlight_boost_bg"),
@@ -6306,7 +6480,7 @@ fn build_highlight_boost_state(
             pipeline: boost_pipe,
             bg: boost_bg,
         },
-        n_values,
+        dispatch_values: highlight_dispatch_values(n_pixels, hp.headroom_ev),
     }
 }
 
@@ -6328,7 +6502,7 @@ impl HighlightBoostState {
         });
         pass.set_pipeline(&self.boost.pipeline.pipeline);
         pass.set_bind_group(0, &self.boost.bg, &[]);
-        pass.dispatch_workgroups(self.n_values.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+        pass.dispatch_workgroups(self.dispatch_values.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
     }
 }
 
@@ -8593,6 +8767,92 @@ mod resident_dispatch_tests {
                 }
             }
             for d in [0,1,33] { assert!(gpu.prepare_front_boxes(&front,d).is_none()); }
+        }
+    }
+
+    #[test]
+    fn preview_front_dispatch_and_gaussian_support_cover_short_tails() {
+        for n in [1, 255, 256, 257, 2049] {
+            assert_eq!(highlight_dispatch_values(n, 0.42), n);
+            assert_eq!(highlight_dispatch_values(n, 0.), n * 3);
+        }
+        for h in [1u32, 17, 53, 768] {
+            for y in 0..h {
+                for rows in [1, (h-y).min(17), h-y] {
+                    for radius in [0, 1, 16, 152, 192, 256] {
+                        let [gx, gh, gv] = gaussian_core_groups([1, y, 31, rows], h, radius);
+                        assert_eq!(gx, 2);
+                        assert_eq!(gv, rows.div_ceil(16));
+                        let first = y.saturating_sub(radius);
+                        assert!(first + gh*16 >= (y + gv*16 + radius).min(h));
+                        assert!(gh <= h.div_ceil(16));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature="resource-audit"))]
+    fn real_gpu_preview_front_global_max_equals_local_reduction_at_rgb_tails() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let _scope = gpu.preview_constants_scope();
+        for n in [1u32, 255, 256, 257, 2049] {
+            let mut src: Vec<f32> = (0..n*3).map(|i| (i%61) as f32 * 0.02).collect();
+            *src.last_mut().unwrap() = 2.1;
+            let mut p = glare_fence_fixture(&src, n, 1);
+            p.stop_after = crate::ChainStop::Front;
+            let raw = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+            let m = raw.data.iter().fold(0f32, |a, &v| a.max(v as f32));
+            for (headroom_ev, boost_ev) in [(0., 0.7), (0.42, 0.), (0.42, 0.7)] {
+                let hp = crate::HighlightBoostGpuParams {
+                    max_raw_override: None, headroom_ev, headroom_from_ev: -3.,
+                    headroom_to_ev: -0.1, boost_ev, boost_range: 2., protect_ev: 0.4,
+                };
+                p.highlight_boost = Some(hp);
+                let expected = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+                p.highlight_boost = Some(crate::HighlightBoostGpuParams { max_raw_override: Some(m), ..hp });
+                let actual = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+                assert_eq!(actual.data, expected.data, "n={n} headroom={headroom_ev} boost={boost_ev}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature="resource-audit"))]
+    fn gaussian_session_core_matches_whole_tile_at_edges_and_odd_origins() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let img = ImageBuf::from_data(71, 77, (0..71*77*3).map(|i|
+            spektrafilm_math::precision::from_f64((i%213) as f64 * 0.031 - 0.08)).collect());
+        let initial = gpu.thread_submits();
+        for rect in [[0, 0, 0, 1], [70, 76, 1, 2], [u32::MAX, 2, 5, 5]] {
+            assert!(gpu.gaussian_blur_core_session(&img, rect).is_none());
+        }
+        assert_eq!(initial, gpu.thread_submits());
+        for rect in [[0, 0, 33, 25], [21, 18, 13, 19], [0, 7, 71, 33],
+                     [18, 9, 53, 68], [70, 76, 1, 1]] {
+            let [x, y, w, h] = rect;
+            let mut run = gpu.gaussian_blur_core_session(&img, rect).unwrap();
+            for sigma in [0., 0.4, 6., 64., 2.25] {
+                let whole = gpu.gaussian_blur(&img, sigma);
+                let before = gpu.thread_submits();
+                let got = run(sigma);
+                assert_eq!(gpu.thread_submits()-before, u64::from(sigma > 0.));
+                assert_eq!([got.width, got.height], [w, h]);
+                for row in 0..h {
+                    let start = ((row+y)*img.width+x) as usize*3;
+                    let core = &whole.data[start..start+w as usize*3];
+                    let part = &got.data[(row*w*3) as usize..((row+1)*w*3) as usize];
+                    assert!(core.iter().zip(part).all(|(a,b)| a.to_bits() == b.to_bits()),
+                        "core {rect:?}, sigma {sigma}, row {row}");
+                }
+            }
         }
     }
 

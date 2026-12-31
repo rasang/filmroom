@@ -134,12 +134,22 @@ fn blur_tiles(
                 row.copy_from_slice(&small.data[offset..offset + tw * 3]);
             }
             let last = next_x == w && next_y == h;
-            let result = blur_preview_field_controlled_progress(
-                backend, &tile, plan, &mut checkpoint, || if last { component_complete() },
-            )?;
+            // Each component keeps its exact f64 accumulation order. A capable
+            // GPU can trim the readback to the pixels this tile actually owns.
+            let core = [(x-left) as u32, (y-top) as u32, (next_x-x) as u32, (next_y-y) as u32];
+            let (result, stride, origin) = if let Some(session) = backend.gaussian_blur_core_session(&tile, core) {
+                let result = super::accumulate_shape([core[2], core[3]], plan, &mut checkpoint,
+                    || if last { component_complete() }, session)?;
+                (result, next_x-x, 0)
+            } else {
+                let result = blur_preview_field_controlled_progress(
+                    backend, &tile, plan, &mut checkpoint, || if last { component_complete() },
+                )?;
+                (result, tw, (y-top)*tw + x-left)
+            };
             if !checkpoint() || !spektrafilm_gpu::finite_f32(&result) { return None; }
             for row in y..next_y {
-                let src = ((row - top) * tw + x - left) * 3;
+                let src = (origin + (row-y) * stride) * 3;
                 let dst = (row * w + x) * 3;
                 let len = (next_x - x) * 3;
                 field[dst..dst + len].copy_from_slice(&result[src..src + len]);
