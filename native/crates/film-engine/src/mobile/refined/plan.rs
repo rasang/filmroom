@@ -136,6 +136,10 @@ impl CameraUpload {
 /// fence and after all tile scratch is retired.
 pub(super) struct Stages {
     pub halo: u32,
+    pub pointwise: bool,
+    /// ABI 5 runs pointwise Front then the bounded wide FilmLog pass
+    /// before allocating the output. Only the suffix sees `self.halo`.
+    pub film_log_peak: Option<u64>,
     pub prepass: Layout,
     pub main: Layout,
     pub prepass_fields: u64,
@@ -173,6 +177,31 @@ impl Stages {
         // Legacy callers only deducted scanner planes for dual diffusion.
         let full=u64::from(width)*u64::from(height);
         let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
+        // Limit the extra transfer to opt-in zoom frames with genuinely
+        // wide optics. PrintLinear still needs the complete upstream halo.
+        // QUICK, ordinary 1536, narrow zoom and dual-filter routes retain
+        // their existing tile and cache contracts.
+        let can_split = params.zoom_refinement_edge==Some(2048)
+            || (hd && params.zoom_staged_budget_abi==Some(1));
+        if can_split && full>crate::gpu_export::ZOOM_DISPATCH_PIXELS && enlarger.is_none()
+            && !pipe.params.gpu_render_mode.is_reference() {
+            let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
+                spektrafilm_core::stages::filming::pixel_size_um(
+                    pipe.params.camera.film_format_mm,width,height));
+            let (_,suffix)=pipe.gpu_preview_split_halos(pitch);
+            let heavy=halo>=250 || (halo>=200 && pipe.gpu_physical_components(width,height).is_some());
+            let separate=heavy && suffix<halo && binding>=12<<20
+                && crate::wide_preview::supported(pipe,[width,height]);
+            // Even a smaller PSF can exceed the remaining tile budget
+            // when the camera field changes from d=3 to d=2 or d=1.
+            let large_front=camera.is_some() && prepass_fields>=128<<20
+                && (halo>=160 || pipe.gpu_bounded_camera(width,height));
+            if (separate || large_front)
+                && let Some(split)=Self::pointwise(width,height,if separate {suffix}else{halo},
+                    separate,params.memory_budget_mi_b,binding,external,prepass_fields,main_fields) {
+                return Ok(split);
+            }
+        }
         let dual=camera.is_some() && enlarger.is_some();
         let scanner_free=dual || (hd && params.zoom_staged_budget_abi==Some(1));
         let prepass_outside=if scanner_free {
@@ -236,8 +265,51 @@ impl Stages {
         // a long tail of tiny jobs. Reject at the probe, before decoding.
         if hd && params.memory_budget_mi_b<768 && [prepass,main].iter()
             .any(|g|g.count>64 || g.expanded_pixels>5*full) {return Err(budget_err());}
-        Ok(Self{halo,prepass,main,prepass_fields,prepass_frame_reserve_bytes,
+        Ok(Self{halo,pointwise:false,film_log_peak:None,prepass,main,prepass_fields,prepass_frame_reserve_bytes,
             main_fields,main_base,finish_base,camera_upload,original_negative})
+    }
+
+    /// Independent lifetimes. The FilmLog scratch includes every internal
+    /// GPU tile, but not the full RGB input, host log, or optical fields.
+    /// Keep the full camera upload charged even when its actual crop is small.
+    /// Only the suffix holds input, FilmLog and output simultaneously.
+    #[allow(clippy::too_many_arguments)]
+    fn pointwise(width:u32, height:u32, suffix:u32, separate:bool, mib:u32, binding:u64, external:u64,
+        prepass_fields:u64, main_fields:u64) -> Option<Self> {
+        use crate::gpu_export::ZOOM_DISPATCH_PIXELS;
+        let full=u64::from(width)*u64::from(height);
+        let budget=u64::from(mib)<<20;
+        let fixed=super::MEMORY_FIXED_ESTIMATE_BYTES;
+        let front=external.checked_add(36*full)?;
+        let log_peak=if separate {Some(fixed.checked_add(front)?.checked_add(main_fields)?
+            .checked_add(crate::wide_preview::WORK_BYTES)?)} else {None};
+        let finish_base=fixed.checked_add(external)?.checked_add(60*full)?;
+        if log_peak.unwrap_or(0).max(finish_base)>budget {return None;}
+        let layout=|halo:u32,charge:u64| {
+            // The ordinary tile planner enforces memory/binding but does
+            // not know the interactive 1 MP ceiling. Apply it to both grids.
+            let reserve=charge.max(budget.saturating_sub(fixed+ZOOM_DISPATCH_PIXELS*BAND_BYTES_PER_PIXEL));
+            let planner=if super::extended_budget(mib) {crate::gpu_export::zoom_tile_plan}
+                else {crate::gpu_export::tile_plan};
+            let mut tile=planner(width,height,halo,mib,binding,reserve).ok()?;
+            tile.estimated_bytes-=reserve-charge;
+            let grid=Layout::choose(tile,width,height,halo,true);
+            (u64::from(grid.tile.expanded_width)*u64::from(grid.tile.expanded_rows)
+                <=ZOOM_DISPATCH_PIXELS).then_some(grid)
+        };
+        // Maximum and camera scatter taps are pointwise. The complete
+        // spatial support is applied exactly once by the subsequent prefix.
+        let prepass=layout(0,front.checked_add(prepass_fields)?)?;
+        let resident=front.checked_add(if separate {12*full}else{0})?.checked_add(main_fields)?;
+        let scanner=zoom_scanner_pixels(full,resident.checked_add(24*full)?,budget)?;
+        let main=layout(suffix,resident.checked_add(24*scanner)?)?;
+        let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
+        let main_base=main.tile.estimated_bytes.checked_sub(24*scanner.checked_sub(expanded)?)?;
+        if mib>512 && mib<768 && [prepass,main].iter()
+            .any(|g|g.count>64 || g.expanded_pixels>5*full) {return None;}
+        Some(Self{halo:suffix,pointwise:true,film_log_peak:log_peak,prepass,main,prepass_fields,
+            prepass_frame_reserve_bytes:Some(36*full),main_fields,camera_upload:None,
+            main_base,original_negative:None,finish_base})
     }
 
     pub fn fields_fit(&self,fields:&spektrafilm_core::pipeline::DiffusionScatteredFields,psf:u64)->bool {
@@ -256,6 +328,7 @@ impl Stages {
     pub fn peak(&self,ticket:&super::cache::Ticket)->u64 {
         let overhead=if ticket.reserve==0{0}else{super::cache::OVERHEAD};
         self.prepass.tile.estimated_bytes
+            .max(self.film_log_peak.unwrap_or(0))
             .max(self.main_base+ticket.negative_bytes+overhead)
             .max(self.finish_base+ticket.reserve)
     }
@@ -530,7 +603,7 @@ mod tests {
             u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows))
             +main.expanded_pixels*12+super::super::cache::OVERHEAD;
         assert!(live>512<<20 && live-upload.saved<=512<<20);
-        let plan=Stages{halo,prepass:main,main,prepass_fields:fields,prepass_frame_reserve_bytes:None,main_fields:fields-upload.saved,
+        let plan=Stages{halo,pointwise:false,film_log_peak:None,prepass:main,main,prepass_fields:fields,prepass_frame_reserve_bytes:None,main_fields:fields-upload.saved,
             camera_upload:Some(upload),main_base:0,finish_base:0,original_negative:None};
         let mut rendered=DiffusionScatteredFields{
             camera:Some(DiffusionScattered{small_w:sw,small_h:sh,d,field:vec![0.;(sw*sh*3) as usize],

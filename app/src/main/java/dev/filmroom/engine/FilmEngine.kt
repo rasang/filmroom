@@ -706,11 +706,11 @@ class FilmEngine(private val context: Context) {
                     val externalBytes=(composite?.buffer()?.capacity()?.toLong() ?: input.bitmap?.let{it.rowBytes.toLong()*it.height} ?: checkNotNull(input.linear).buffer().capacity().toLong())+destination.rowBytes.toLong()*height
                     // ABI 3 only drops scanner planes for two active fields.
                     // Match MobileParams::runtime's paper and direct-route gate.
-                    val dual=parameters.hasPaper && (!parameters.hasFilm || parameters.outputRoute!="direct") &&
-                        parameters.diffusionFilter!="off" && parameters.diffusionStrength>0f &&
+                    val printActive=parameters.hasPaper && (!parameters.hasFilm || parameters.outputRoute!="direct") &&
                         parameters.printDiffusionFilter!="off" && parameters.printDiffusionStrength>0f
+                    val dual=printActive && parameters.diffusionFilter!="off" && parameters.diffusionStrength>0f
                     check(PreviewNativeContract.refinedOutputMatches(result,width,height,budget,externalBytes,frameEdge,
-                        cacheAuthorized,cacheLimit,stagedZoom=staged,dualDiffusion=dual)){"Invalid native refined-preview result/plan"}
+                        cacheAuthorized,cacheLimit,stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)){"Invalid native refined-preview result/plan"}
                     // The verified native writer fills every RGBA pixel with alpha 255.
                     // Mark only an unframed zoom surface opaque so PhotoView can
                     // skip drawing a completely covered underlying bitmap.

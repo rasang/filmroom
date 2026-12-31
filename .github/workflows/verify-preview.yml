@@ -24,14 +24,15 @@ jobs:
             native/target
           key: preview-rust-16-${{ github.sha }}
           restore-keys: preview-rust-16-
-      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
       - run: |
           cd native
           cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib --no-run
       - run: |
           cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- detail::format_matrix wide_preview --nocapture
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_original_patch_50mp_stream_matches_serial_field_and_center --nocapture
+          cargo test --locked -p spektrafilm-model --features precision-f64 --lib preview_camera -- --nocapture
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- detail::format_matrix wide_preview mobile::refined::plan:: --nocapture
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_wide real_gpu_format --nocapture
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30

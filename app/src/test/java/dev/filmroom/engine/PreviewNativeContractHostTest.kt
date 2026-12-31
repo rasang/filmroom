@@ -151,7 +151,7 @@ class PreviewNativeContractHostTest {
         val mib=NativeMemoryPolicy.MIB
         fun accepts(edge:Int=2048,pre:Int=768,core:Int=568,wide:Boolean=true,
                     staged:Boolean=edge==3072,budget:Int=if(edge==3072)768 else 512,dual:Boolean=false,
-                    delta:Long=0,change:(JSONObject)->Unit={}):Boolean {
+                    printActive:Boolean=dual,delta:Long=0,change:(JSONObject)->Unit={}):Boolean {
             val w=edge*3/4
             val pixels=w.toLong()*edge
             val external=pixels*16
@@ -177,13 +177,14 @@ class PreviewNativeContractHostTest {
                 .put("outputEncoding","srgb-rgba8").put("refinedPlan",plan).put("gpu",gpu)
                 .put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",budget).put("maxPixels",edge*edge)
             return PreviewNativeContract.refinedOutputMatches(result,w,edge,budget,external,edge,
-                stagedZoom=staged,dualDiffusion=dual)
+                stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)
         }
         assertTrue(accepts()) // optical prefix peak
         assertTrue(accepts(edge=3072)) // suffix peak includes the log and output
         assertTrue(accepts(wide=false,pre=384,core=480)) // bounded large-field construction
         assertFalse(accepts(edge=3072,staged=false))
         assertFalse(accepts(dual=true))
+        assertFalse(accepts(printActive=true))
         assertFalse(accepts(edge=1536))
         assertFalse(accepts(delta=-1))
         assertFalse(accepts(edge=3072,delta=-1))

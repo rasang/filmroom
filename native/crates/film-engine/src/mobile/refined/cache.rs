@@ -181,7 +181,18 @@ pub(super) fn acquire(engine:&Engine, gpu:&WgpuBackend, params:&MobileParams,
     let can_capture=allow_negative && layout.count<=256 && planes<=left
         && planes+OVERHEAD<=budget-plan.main_base;
     if !can_capture && full>left {return Ticket::default();}
-    let digest = input_digest(input);
+    let mut digest = input_digest(input);
+    if plan.pointwise {
+        // A different budget may select the ordinary RGB path for the
+        // same image. Do not share linear RGB, taps or optics across paths
+        // even when the resulting tile dimensions happen to coincide.
+        use sha2::{Digest,Sha256};
+        let mut key=Sha256::new();
+        key.update(b"pointwise-front-v1");
+        key.update([u8::from(plan.film_log_peak.is_some())]);
+        key.update(digest);
+        digest=key.finalize().into();
+    }
     let Some(key)=key(digest,width,height,params,layout,&plan.prepass,plan.halo,gpu.adapter_name())
         else {return Ticket::default()};
     let optics=Optics::key(pipe,digest,width,height,params,&plan.prepass,plan.halo,gpu.adapter_name())

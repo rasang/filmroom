@@ -510,7 +510,7 @@ impl FinishRegion {
         tile: &preview_tiles::Tile) -> Option<Self> {
         let core = out.finish_core()?;
         if cfg!(feature = "resource-audit") || !tile.scratch_only() || p.defer_gamut_to_cpu
-            || p.start_at != crate::ChainStart::Rgb || p.multiscale_origin.is_none()
+            || !matches!(p.start_at, crate::ChainStart::Rgb | crate::ChainStart::FilmLog) || p.multiscale_origin.is_none()
             || !matches!(p.image, crate::ChainImage::Preview(_)) { return None; }
         Self::for_core(p, core)
     }
@@ -4205,7 +4205,8 @@ impl ComputeBackend for WgpuBackend {
     fn try_preview_into(&self, p: &crate::FilmChainParams<'_>, out: &mut crate::PreviewOutput<'_>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<()> {
         out.supports_original_patch = false;
-        if !self.is_healthy() || p.defer_gamut_to_cpu || p.start_at != crate::ChainStart::Rgb
+        if !self.is_healthy() || p.defer_gamut_to_cpu || !matches!(p.start_at, crate::ChainStart::Rgb | crate::ChainStart::FilmLog)
+            || (p.start_at == crate::ChainStart::FilmLog && preview_tiles::replaying(&self.device))
             || p.stop_after != crate::ChainStop::Full { return None; }
         let mut tile = preview_tiles::Tile::begin(&self.device, p)?;
         let ChainReadback::PreviewWritten { supports_original_patch } = self.run_chain_io::<false>(

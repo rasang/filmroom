@@ -366,14 +366,19 @@ fn planned_gpu_field_bytes(config: &DetailConfig) -> Option<usize> {
     let p=config.params.runtime();
     let pitch=p.camera.film_format_mm*1000./config.width.max(config.height) as f32;
     let mut bytes=std::mem::size_of::<spektrafilm_core::pipeline::DiffusionScatteredFields>();
+    let print = !p.io.scan_film && p.enlarger.diffusion_filter.active;
     for (active,filter) in [
         (p.camera.diffusion_filter.active,&p.camera.diffusion_filter),
-        (!p.io.scan_film && p.enlarger.diffusion_filter.active,&p.enlarger.diffusion_filter),
+        (print,&p.enlarger.diffusion_filter),
     ] {
         if !active {continue;}
         if let Some(plan)=spektrafilm_model::diffusion::diffusion_gpu_plan(
             &filter.to_model(),pitch as f64,config.width,config.height) {
-            bytes=bytes.checked_add((plan.small_w as usize).checked_mul(plan.small_h as usize)?.checked_mul(192)?)?;
+            let pixels=u64::from(plan.small_w)*u64::from(plan.small_h);
+            let field=if config.original_grid && !print {
+                spektrafilm_model::diffusion::preview_camera::working_bytes(config.width.max(config.height),pixels)?
+            } else {pixels.checked_mul(192)?};
+            bytes=bytes.checked_add(usize::try_from(field).ok()?)?;
         }
     }
     // The only current physical-PSF opt-in is this exact product stock.
@@ -480,7 +485,8 @@ impl DetailContext {
             return Err(DetailError::InvalidGeometry("Excessive detail metadata".into()));
         }
         if (p.output_route != "print"
-            && !(p.output_route == "direct" && crate::profile_catalog::is_reversal(&p.film_stock)))
+            && !(p.output_route == "direct" && (crate::profile_catalog::is_reversal(&p.film_stock)
+                || (config.original_grid && crate::profile_catalog::FILMS.contains(&p.film_stock.as_str())))))
             || (!config.original_grid && (p.scan_blur != 0. || p.scan_sharpen_amount != 0. || p.scan_glare_percent != 0.))
         {
             return Err(DetailError::Unsupported(
@@ -1133,6 +1139,8 @@ fn crop(
     }
     Ok(ImageBuf::from_data(dst.w as u32, dst.h as u32, v))
 }
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

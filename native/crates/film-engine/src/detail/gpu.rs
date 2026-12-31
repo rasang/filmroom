@@ -72,6 +72,7 @@ pub(super) struct GpuDetail {
     source: File,
     original_grid: bool,
     proof_key: (usize, usize),
+    split: Option<Mutex<crate::wide_preview::Cache>>,
     backend: &'static WgpuBackend,
     fields: CheckedPreviewFields<DiffusionScatteredFields>,
     source_stamp: Option<reuse::Stamp>,
@@ -291,7 +292,7 @@ fn original_cost(view:Rect,full:[usize;2],step:[usize;2],pad:usize)->(usize,usiz
 /// minimizes work for the whole source. A tight viewport often straddles an
 /// extra row or column. Trade width for height within the very same expanded
 /// area, preserving the full scientific halo and one display pixel per side.
-fn original_shape(view:Rect,full:[usize;2],base:[usize;2],halo:usize)->Option<[usize;2]> {
+pub(super) fn original_shape(view:Rect,full:[usize;2],base:[usize;2],halo:usize)->Option<[usize;2]> {
     let [w,h]=base;
     let pad=halo.checked_add(1)?;
     let border=pad.checked_mul(2)?;
@@ -352,9 +353,12 @@ impl GpuDetail {
         let started=Instant::now();
         let pitch=pipe.params.camera.pixel_size_um_override
             .ok_or(BuildFailure::Fallback("gpu_full_grid_pitch_required"))?;
-        let halo=if config.original_grid {pipe.gpu_preview_halo_pixels(pitch)} else {pipe.banded_halo_pixels(pitch)};
-        let field_bytes=pipe.gpu_diffusion_working_bytes(config.width,config.height)
-            .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
+        let mut halo=if config.original_grid {pipe.gpu_preview_halo_pixels(pitch)} else {pipe.banded_halo_pixels(pitch)};
+        let field_bytes=if config.original_grid && pipe.gpu_bounded_camera(config.width,config.height) {
+            pipe.gpu_preview_diffusion_working_bytes(config.width,config.height)
+        } else {
+            pipe.gpu_diffusion_working_bytes(config.width,config.height)
+        }.ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
         let field_bytes=field_bytes.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64)
             .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
         let binding=backend.max_storage_buffer_binding_size();
@@ -366,13 +370,26 @@ impl GpuDetail {
         // The front/maximum pass is pointwise. Only the print diffusion tap
         // needs composed halos. Its construction scratch drops before the
         // main pass, which still pays for every retained field and PSF.
+        let mut split=None;
         let (prepass, tile, main_bytes)=if config.original_grid {
             let print=pipe.gpu_diffusion_plans(config.width,config.height).1.is_some();
             let prepass=admit(if print {halo} else {0}, field_bytes)?;
             let main=pipe.gpu_diffusion_retained_bytes(config.width,config.height)
                 .and_then(|n|n.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64))
                 .filter(|&n|n<=field_bytes).ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
-            (prepass, admit(halo,main)?, main)
+            // Preserve the ordinary single-pass proof and pan path. A
+            // large support otherwise consumes the entire first dispatch,
+            // or leaves so few core pixels that a viewport exceeds 128 cells.
+            let single=admit(halo,main);
+            let staged=if !print && (halo>=395 || single.is_err()) {
+                crate::wide_preview::original_plan(pipe,[config.width,config.height],budget,binding,main)
+            } else {None};
+            let plan=if let Some(plan)=staged {
+                halo=pipe.gpu_preview_split_halos(pitch).1;
+                split=Some(Mutex::new(crate::wide_preview::Cache::new(budget)));
+                plan
+            } else {single?};
+            (prepass,plan,main)
         } else {
             let tile=admit(halo,field_bytes)?;
             (tile,tile,field_bytes)
@@ -448,8 +465,8 @@ impl GpuDetail {
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
             let result=camera.filter(|p|print.is_none() && p.small_w==small.width && p.small_h==small.height)
                 .and_then(|plan|{
-                    let field=spektrafilm_model::diffusion::blur_preview_field_controlled_progress(
-                        backend,&small,&plan,||check_completion(cancel).is_ok(),||{})?;
+                    let field=spektrafilm_model::diffusion::preview_camera::blur(
+                        config.width.max(config.height),backend,&small,&plan,||check_completion(cancel).is_ok(),||{})?;
                     Some(DiffusionScatteredFields{camera:Some(spektrafilm_core::pipeline::DiffusionScattered{
                         disk:None,field,small_w:plan.small_w,small_h:plan.small_h,d:plan.d,p_s:plan.p_s,crop:None,
                     }),..Default::default()})
@@ -497,7 +514,7 @@ impl GpuDetail {
         if let Some(stamp)=source_stamp {stamp.check(&source)?;}
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
         let mut ctx=Self {
-            source, original_grid:config.original_grid, proof_key:key, backend, fields, source_stamp, reuse:None,
+            source, original_grid:config.original_grid, proof_key:key, backend, fields, split, source_stamp, reuse:None,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
             expanded_width,expanded_height,expanded_pixel_limit:expanded_width*expanded_height,
@@ -519,7 +536,7 @@ impl GpuDetail {
         let core=ctx.payload(proof);
         let proof_started=Instant::now();
         let pixels=expanded_width*expanded_height;
-        let scope=config.original_grid.then(||backend.original_tile_scope(1,pixels,None));
+        let scope=(config.original_grid && ctx.split.is_none()).then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
         let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut DetailPerformance::default(),&mut window) {
             Ok(v)=>v,
@@ -533,7 +550,7 @@ impl GpuDetail {
         // threshold. Other stocks, physical PSFs and long chains stay capped.
         let h=&pipe.params.film_render.halation;
         let sigma=h.halation_first_sigma_um.iter().sum::<f64>()/3.*h.halation_spatial_scale/pitch as f64;
-        if can_expand && config.original_grid && !h.back_reflection && h.active
+        if can_expand && ctx.split.is_none() && config.original_grid && !h.back_reflection && h.active
             && h.halation_amount>0. && (1..=3).contains(&h.halation_n_bounces)
             && sigma>=12. && (240..=400).contains(&halo)
             && let Some((limit,bytes))=crate::gpu_export::original_patch_budget(budget,binding,main_bytes) {
@@ -600,17 +617,38 @@ impl GpuDetail {
         if !within_axes && !(self.original_grid && self.patch_fits(outer)) {
             return Err(DetailError::GpuExecutionFailed);
         }
-        let source_started=Instant::now();
-        // The first visible center has no overlapping input yet. Keep the
-        // original single-reader path off the shared fill worker queue.
-        let input=if self.original_grid && phase==TilePhase::Fill {
-            read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?
-        } else {
-            read_rect(&self.source,self.width,self.height,outer,cancel)?
-        };
-        *performance.source_read_ms.get_or_insert(0.)+=source_started.elapsed().as_secs_f64()*1000.;
         let chain_started=Instant::now();
         let before=self.backend.thread_submits();
+        let mut read_ms=0.;
+        let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
+        let full=[self.width as u32,self.height as u32];
+        let input=if let Some(state)=&self.split {
+            let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
+            let mut error=None;
+            let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log.region(pipe,self.backend,&self.fields,full,rect(outer),&mut |[x,y,w,h]|{
+                    let started=Instant::now();
+                    let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
+                    let data=read_rect(&self.source,self.width,self.height,cell,cancel);
+                    read_ms+=started.elapsed().as_secs_f64()*1000.;
+                    data.map_err(|e|error=Some(e)).ok()
+                },&mut ||check_completion(cancel).is_ok())
+            }));
+            check_completion(cancel)?;
+            if let Some(e)=error {return Err(e);}
+            match input {
+                Ok(Some(v))=>v,
+                _=>{ self.failed.store(true,Ordering::Release); return Err(DetailError::GpuExecutionFailed); }
+            }
+        } else {
+            // Keep the first center off the shared fill worker queue.
+            let data=if self.original_grid && phase==TilePhase::Fill {
+                read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?
+            } else {read_rect(&self.source,self.width,self.height,outer,cancel)?};
+            read_ms=chain_started.elapsed().as_secs_f64()*1000.;
+            data
+        };
+        *performance.source_read_ms.get_or_insert(0.)+=read_ms;
         let mut values=Vec::with_capacity(core.w*core.h*3);
         let mut resident=None;
         let mut can_expand=false;
@@ -619,8 +657,6 @@ impl GpuDetail {
                 // Same preview schedule and finite checks as a whole frame. Both
                 // slices are compact: outer source and core+gutter destination.
                 values.resize(core.w*core.h*3,0.);
-                let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
-                let full=[self.width as u32,self.height as u32];
                 let mut tile=if phase==TilePhase::Proof {
                     PreviewOutput::for_original_proof(&input,full,rect(outer),rect(core),&mut values)?
                 } else if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
@@ -628,10 +664,17 @@ impl GpuDetail {
                 } else {
                     PreviewOutput::for_region(&input,full,rect(outer),rect(core),&mut values)?
                 };
-                if let Some(field)=self.fields.camera_field() {tile.set_camera_field(field);}
-                pipe.process_gpu_preview_into(&mut tile,self.backend,Some(&self.fields),
-                    ||check_completion(cancel).is_ok())?;
-                can_expand=tile.supports_original_patch();
+                if self.split.is_some() {
+                    // No prefix and suffix buffer pools alive together.
+                    let _scope=self.backend.original_tile_scope(1,outer.w*outer.h,None);
+                    pipe.process_gpu_preview_from_log_into(&mut tile,self.backend,None,
+                        ||check_completion(cancel).is_ok())?;
+                } else {
+                    if let Some(field)=self.fields.camera_field() {tile.set_camera_field(field);}
+                    pipe.process_gpu_preview_into(&mut tile,self.backend,Some(&self.fields),
+                        ||check_completion(cancel).is_ok())?;
+                    can_expand=tile.supports_original_patch();
+                }
             } else {
                 let tile=TileContext{full_width:self.width as u32,full_height:self.height as u32,
                     x:outer.x as u32,y:outer.y as u32};
@@ -653,7 +696,7 @@ impl GpuDetail {
             self.failed.store(true,Ordering::Release);
             return Err(DetailError::GpuExecutionFailed);
         }
-        *performance.chain_ms.get_or_insert(0.)+=chain_started.elapsed().as_secs_f64()*1000.;
+        *performance.chain_ms.get_or_insert(0.)+=(chain_started.elapsed().as_secs_f64()*1000.-read_ms).max(0.);
         self.completed_submits.fetch_add(submits,Ordering::AcqRel);
         let copy_started=Instant::now();
         let display=|rgb:[f64;3]| {
@@ -680,7 +723,7 @@ impl GpuDetail {
         *performance.result_copy_ms.get_or_insert(0.)+=copy_started.elapsed().as_secs_f64()*1000.;
         // Keep at most one successfully validated expanded input, never more
         // than half the stage cache. Small budgets preserve output tiles only.
-        if self.original_grid && self.halo>0 && input.capacity()*4<=self.cache_limit/2 {
+        if self.original_grid && self.split.is_none() && self.halo>0 && input.capacity()*4<=self.cache_limit/2 {
             *window=Some(SourceWindow{rect:outer,values:input});
         }
         Ok((values,can_expand))
@@ -758,7 +801,7 @@ impl GpuDetail {
             }
             if missing.is_empty() {continue;}
             if self.original_grid {
-                if scope.is_none() {
+                if scope.is_none() && self.split.is_none() {
                     // Exactly one group of original cells. A hit issues no GPU work.
                     // All exits before the last successful check drop the live pool.
                     scope=Some(self.backend.original_tile_scope(missing.len(),pixels,cache.scratch.take()));

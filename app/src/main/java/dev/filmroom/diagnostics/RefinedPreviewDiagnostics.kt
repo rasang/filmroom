@@ -1,6 +1,7 @@
 package dev.filmroom.diagnostics
 
 import dev.filmroom.engine.PreviewStageCacheOwner
+import dev.filmroom.engine.PreviewNativeContract
 import org.json.JSONObject
 
 /** Per-frame native stage measurements. Never retain source keys, driver
@@ -13,7 +14,7 @@ value class RefinedPreviewDiagnostics private constructor(private val values:Map
         private val stageKeys=listOf("frontUs","halationUs","filmDensityUs","dirUs","grainUs",
             "printUs","scanUs","outputUs","readbackUs","keyUs","prepassUs","cacheReserveBytes",
             "planUs","allocateUs","tilesUs","tileSetupUs","tileUploadUs","tileWaitUs",
-            "tileReadbackUs","finishUs","publishUs")
+            "tileReadbackUs","finishUs","publishUs","sourceHalo","filmLogWorkBytes","filmLogUs")
             .associateWith { "previewRefined"+it.replaceFirstChar(Char::uppercaseChar) }
         private const val SOURCE_MS="previewSourceAcquireMs"
         private const val PREFETCHED="previewSourcePrefetched"
@@ -30,8 +31,16 @@ value class RefinedPreviewDiagnostics private constructor(private val values:Map
             val fields=buildMap<String,Any> {
                 when(mode) { "off","miss","negative","brightness","optics" -> put(MODE,mode) }
                 for((native,field) in stageKeys) {
-                    val max=if(native=="cacheReserveBytes")PreviewStageCacheOwner.ZOOM_MAX_BYTES else 604_800_000_000L
-                    number(native,field)?.takeIf { it in 0..max }?.let { put(field,it) }
+                    val value=number(native,field) ?: continue
+                    // gpuHalo measures the actual main tile. The optical radius
+                    // of the original pipeline is distinct on split previews.
+                    val valid=when(native) {
+                        "sourceHalo" -> value in 0..65_536L
+                        "filmLogWorkBytes" -> value==0L || value==PreviewNativeContract.WIDE_WORK_BYTES
+                        "cacheReserveBytes" -> value in 0..PreviewStageCacheOwner.ZOOM_MAX_BYTES
+                        else -> value in 0..604_800_000_000L
+                    }
+                    if(valid)put(field,value)
                 }
             }
             return if(fields.isEmpty())null else RefinedPreviewDiagnostics(fields)

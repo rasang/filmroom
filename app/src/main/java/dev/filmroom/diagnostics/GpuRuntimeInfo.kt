@@ -114,7 +114,8 @@ object GpuRuntimeInfo {
     private fun retainedPreviewBytes(result:JSONObject,cache:JSONObject):Long? {
         val bytes=strictCount(cache,"retainedBytes") ?: return null
         val plan=result.optJSONObject("refinedPlan") ?: return bytes.takeIf{it<=PreviewStageCacheOwner.MAX_BYTES}
-        val zoom=strictCount(plan,"abi")==3L && strictCount(result,"maxPixels")==2048L*2048
+        val abi=strictCount(plan,"abi")
+        val zoom=(abi==3L || abi==5L) && strictCount(result,"maxPixels")==2048L*2048
         val limit=if(zoom)PreviewStageCacheOwner.ZOOM_MAX_BYTES else PreviewStageCacheOwner.REFINED_MAX_BYTES
         if(!plan.has("cacheReserveBytes"))return bytes.takeIf{it<=PreviewStageCacheOwner.REFINED_MAX_BYTES}
         val reserve=strictCount(plan,"cacheReserveBytes") ?: return null

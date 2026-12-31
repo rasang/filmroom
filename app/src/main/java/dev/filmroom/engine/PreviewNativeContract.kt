@@ -8,7 +8,7 @@ internal object PreviewNativeContract {
     private const val REFINED_TILE_BYTES_PER_PIXEL=272L
     // Must match wide_preview::WORK_BYTES. Includes all private optical
     // scratch. The RGB input, FilmLog frame and fields are separate.
-    private const val WIDE_WORK_BYTES=224L*1024*1024
+    internal const val WIDE_WORK_BYTES=224L*1024*1024
     fun supportsStageCache(capabilities:JSONObject):Boolean =
         capabilities.opt("previewStageCacheAbi")==3 &&
             capabilities.opt("previewStageCandidateBytesPerPixel").let { it is Number && (it is Int || it is Long) && it.toLong()==48L }
@@ -57,7 +57,7 @@ internal object PreviewNativeContract {
     fun refinedOutputMatches(result:JSONObject,width:Int,height:Int,budgetMiB:Int,externalBytes:Long,
         maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE,cacheAuthorized:Boolean=false,
         cacheLimit:Long=if(maxEdge==2048)PreviewStageCacheOwner.ZOOM_MAX_BYTES else PreviewStageCacheOwner.REFINED_MAX_BYTES,
-        stagedZoom:Boolean=false,dualDiffusion:Boolean=false):Boolean = runCatching {
+        stagedZoom:Boolean=false,dualDiffusion:Boolean=false,printDiffusionActive:Boolean=dualDiffusion):Boolean = runCatching {
         if(maxEdge !in setOf(1536,2048,3072) || !outputMatches(result,width,height) || width !in 1..maxEdge ||
             height !in 1..maxEdge || !NativeMemoryPolicy.validRefinementBudget(budgetMiB,maxEdge) ||
             externalBytes<0)return@runCatching false
@@ -66,7 +66,7 @@ internal object PreviewNativeContract {
         val abi=count(plan,"abi") ?: return@runCatching false
         val pointwise=abi==5L
         if(pointwise) {
-            if(dualDiffusion || !(maxEdge==2048 && !stagedZoom && budgetMiB<=512 ||
+            if(printDiffusionActive || dualDiffusion || !(maxEdge==2048 && !stagedZoom && budgetMiB<=512 ||
                     maxEdge==3072 && stagedZoom && budgetMiB>512))return@runCatching false
         } else if(stagedZoom) {
             if(maxEdge!=3072 || budgetMiB<=512 || abi!=4L)return@runCatching false
@@ -135,10 +135,11 @@ internal object PreviewNativeContract {
                     val source=count(plan,"sourceHalo") ?: return@runCatching false
                     if(pixels<=1024L*1024 || source>65536L)return@runCatching false
                     if(bytes==0L) {
-                        // The non-split variant is reserved for camera
-                        // fields over one megapixel (host + two uploads).
-                        if(source!=halo || fields<=36L*1024*1024 || construction<=fields)return@runCatching false
-                    } else if(bytes!=WIDE_WORK_BYTES || source<280L || source<=halo)return@runCatching false
+                        // The non-split variant is reserved for large
+                        // camera-field construction scratch.
+                        if(source!=halo || construction<128L*NativeMemoryPolicy.MIB ||
+                            construction<=fields)return@runCatching false
+                    } else if(bytes!=WIDE_WORK_BYTES || source<200L || source<=halo)return@runCatching false
                     bytes
                 } else 0L
                 val frontHalo=if(pointwise)0L else halo

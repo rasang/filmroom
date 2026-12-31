@@ -4,6 +4,9 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f32, from_f64};
 
+#[path = "preview_camera.rs"]
+pub mod preview_camera;
+
 /// Apply unsharp mask to an image. `backend` provides the Gaussian blur
 /// implementation (CPU rayon or wgpu compute shader).
 pub fn apply_unsharp_mask(
