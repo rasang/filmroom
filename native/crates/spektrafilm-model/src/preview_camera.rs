@@ -18,10 +18,15 @@ impl Grid {
         Self { edge, refined }
     }
 
-    /// Only a full-density camera at 1536 can exceed this threshold.
-    /// Leave the smaller fields on the original, single-blur path.
+    /// A settled 1536-tier frame need not have a side of exactly 1536
+    /// (borders, rounding, small sources). Only a full-density camera can
+    /// exceed 1 MP in this tier. Keep the zoom and original policy unchanged.
     pub fn tiled(self, pixels: u64) -> bool {
-        (self.edge > 1536 || (self.refined && self.edge == 1536)) && pixels > 1536 * 1024
+        if self.edge > 1536 {
+            pixels > 1536 * 1024
+        } else {
+            self.refined && pixels > 1024 * 1024
+        }
     }
 
     /// The accumulator and f64 small image overlap briefly at finish (48 B/px).
@@ -65,9 +70,15 @@ pub fn blur(
 #[test]
 fn refined_camera_opt_in_preserves_zoom_and_small_fields() {
     let grid = Grid::new(1536, true);
-    assert!(!grid.tiled(1536 * 1024));
     assert!(!grid.tiled(768 * 768));
-    assert!(!Grid::new(1535, true).tiled(1535 * 1535));
+    assert!(!grid.tiled(1024 * 1024));
+    assert!(grid.tiled(1024 * 1024 + 1));
+    for h in [1023, 1024, 1025] {
+        assert!(grid.tiled(1536 * h));
+        assert!(!tiled(1536, 1536 * h));
+    }
+    assert!(Grid::new(1535, true).tiled(1535 * 1535));
+    assert!(!Grid::new(2048, true).tiled(1536 * 1024));
     assert_eq!(grid.working_bytes(1536 * 1152), Some(168 * 1048576 + 786432));
     assert_eq!(grid.working_bytes(1536 * 1536), Some(189 << 20));
     assert_eq!(working_bytes(1536, 1536 * 1536), Some(432 << 20));

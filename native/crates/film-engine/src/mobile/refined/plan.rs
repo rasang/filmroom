@@ -190,7 +190,7 @@ impl Stages {
         // Legacy callers only deducted scanner planes for dual diffusion.
         let full=u64::from(width)*u64::from(height);
         let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
-        if width.max(height)==super::MAX_EDGE && binding < 768*768*12
+        if width.max(height)<=super::MAX_EDGE && binding < 768*768*12
             && pipe.gpu_bounded_camera(width,height) {return Err(budget_err());}
         // Only consider a full FilmLog split on the settled 1536 route
         // when the optical footprint is exceptionally wide. Never move

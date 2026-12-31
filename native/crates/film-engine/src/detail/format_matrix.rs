@@ -184,7 +184,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
 /// counted as same-source, lower-resolution alternatives after a rejection.
 #[test]
 fn every_stock_extra_grids_and_lower_budget_fallbacks() {
-    const EXTRA: [[u32; 4]; 30] = [
+    const EXTRA: [[u32; 4]; 32] = [
         [1152,1536,512,16], [1536,1152,512,16], [1536,1536,512,16],
         [1152,1536,512,8],  [1536,1152,512,8],  [1536,1536,512,8],
         [1152,1536,384,16], [1536,1152,384,16], [1536,1536,256,8],
@@ -196,6 +196,7 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
         [1536,1024,512,16], [1536,1025,512,16], [1536,1152,416,16],
         [1536,1536,448,16], [2048,1536,416,16], [2048,2048,448,16],
         [1536,1536,511,16], [2048,2048,511,16],
+        [1536,1023,512,16], [1535,1535,512,16],
     ];
     let formats: Vec<f32> = (0..=200).map(|n|8.0 + 112.0*n as f32/200.0).chain([35.0]).collect();
     assert_eq!(formats.len(),202);
@@ -281,7 +282,7 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
                             if edge<=2048 && budget<512 {
                                 assert!(candidate.is_none_or(|(a,b)|a.max(b)<=256));
                             }
-                            if edge==1536 && candidate.is_none() {
+                            if edge<=1536 && candidate.is_none() {
                                 // Preserve every legacy admission except the explicitly
                                 // rejected low-budget grids with >256 jobs per stage.
                                 let old=crate::preview_experiment::with_mask(0,probe);
@@ -319,6 +320,7 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
     }
     assert_eq!(passed[..6],attempts[..6]);
     assert_eq!(passed[22..24],attempts[22..24]);
+    assert_eq!(passed[30..32],attempts[30..32]);
     assert!(passed[15..20].iter().all(|n|*n>0));
     assert!(passed.iter().zip(attempts).any(|(&ok,n)|ok<n));
     eprintln!("EXTRA_MATRIX films={films} routes={routes} formats={} filters=2 grids={} attempts={} passed={} denied={} distinct_plans={}",
