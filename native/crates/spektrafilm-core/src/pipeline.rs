@@ -496,11 +496,71 @@ impl PendingGamut<'_> {
     }
 }
 
+struct PreparedDirStatic {
+    curves: Vec<[f64; 3]>,
+    matrix_f32: [[f32; 3]; 3],
+    density_max: [f32; 3],
+    diffusion_size_px: f32,
+    diffusion_tail_px: f32,
+    diffusion_tail_weight: f32,
+    is_positive: bool,
+    gamma_factor: f64,
+}
+
+struct PreparedGrainStatic {
+    fast_sublayer_sampling: bool,
+    density_min: [f32; 3],
+    density_max: [f32; 3],
+    n_particles_per_pixel: [f32; 3],
+    grain_uniformity: [f32; 3],
+    n_sub_layers: u32,
+    base_seed: u32,
+    grain_blur: f32,
+    microstructure: Option<[f32; 2]>,
+    monochrome: bool,
+    sublayers: Option<spektrafilm_gpu::GrainSublayersGpu>,
+}
+
+struct PreparedGlareStatic {
+    mu: f32,
+    sigma: f32,
+    blur_px: f32,
+    base_seed: u32,
+    rgb_offset: [f32; 3],
+}
+
+struct ResidentStaticParams {
+    pix_um_bits: u32,
+    film_log_exp: Vec<f64>,
+    film_curves_norm: Vec<[f64; 3]>,
+    film_channel_density: Vec<[f64; 3]>,
+    film_base_density: Vec<f64>,
+    print_sens: Vec<[f64; 3]>,
+    print_log_exp: Vec<f64>,
+    print_curves: Vec<[f64; 3]>,
+    print_gamma_eff: f64,
+    print_channel_density: Vec<[f64; 3]>,
+    print_base_density: Vec<f64>,
+    viewing_illu: Vec<f64>,
+    scan_norm: f64,
+    scan_xyz_to_rgb: [[f64; 3]; 3],
+    neutral_media: Option<spektrafilm_gpu::NeutralMediaGpuParams>,
+    back_reflection: Option<[spektrafilm_gpu::HalationComponentGpu; 4]>,
+    dir_prepared: Option<PreparedDirStatic>,
+    // None = grain disabled; Some(None) = malformed sublayers (reject resident);
+    // Some(Some(_)) = ready.
+    grain_static: Option<Option<PreparedGrainStatic>>,
+    glare_static: Option<PreparedGlareStatic>,
+    print_grid: Option<spektrafilm_gpu::SpectralGrid>,
+    scan_grid: Option<spektrafilm_gpu::SpectralGrid>,
+}
+
 /// Immutable, frame-scoped calibration. A session borrows the pinned
 /// pipeline, so it cannot outlive a change of stock, color or exposure.
 pub struct ExportSession<'p> {
     pipe: &'p Pipeline,
     color: crate::color_reference::ColorReference,
+    resident: std::sync::OnceLock<ResidentStaticParams>,
 }
 
 impl<'p> ExportSession<'p> {
@@ -511,7 +571,7 @@ impl<'p> ExportSession<'p> {
         capture:Option<&mut spektrafilm_gpu::FilmDensityCapture>, checkpoint:&mut dyn FnMut()->bool)
         -> Option<spektrafilm_gpu::ExportRgb> {
         self.pipe.export_rgb_endpoint(data, width,height,tile,core,backend,fields,start,stop,
-            false,&self.color,capture,checkpoint)
+            false,&self.color,Some(&self.resident),capture,checkpoint)
     }
 
     /// Read only the scanner core. Preserve the f64 gamut pass for wide
@@ -522,9 +582,60 @@ impl<'p> ExportSession<'p> {
         start:spektrafilm_gpu::ChainStart, capture:Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint:&mut dyn FnMut()->bool) -> Option<PendingGamut<'p>> {
         let v=self.pipe.export_rgb_endpoint(data,width,height,tile,core,backend,fields,start,
-            spektrafilm_gpu::ChainStop::Full,true,&self.color,capture,checkpoint)?;
+            spektrafilm_gpu::ChainStop::Full,true,&self.color,Some(&self.resident),capture,checkpoint)?;
         let pixels=v.data.into_iter().map(|x|spektrafilm_math::precision::from_f64(f64::from(x))).collect();
         Some(PendingGamut {pipeline:self.pipe,rgb:ImageBuf::from_data(core.width,core.height,pixels)})
+    }
+
+    /// Preview tile render reusing this session's color calibration and static resident tables.
+    pub fn preview_into(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<()> {
+        if !backend.resident_chain_applies_post_scan() { return None; }
+        let input = out.input();
+        let [full_width, full_height] = input.size();
+        let [x, y, _, _] = input.rect();
+        let tile = TileContext { full_width, full_height, x, y };
+        self.pipe.preview_range_cached(
+            spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
+            spektrafilm_gpu::ChainStart::Rgb, backend.replaying_preview_negative(),
+            Some((&self.color, &self.resident)), &mut checkpoint,
+            |_, params, check| backend.try_preview_into(params, out, check),
+        )
+    }
+
+    /// FilmLog suffix preview tile reusing this session's color calibration and static resident tables.
+    pub fn preview_from_log_into(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<()> {
+        if !backend.resident_chain_applies_post_scan() || backend.replaying_preview_negative()
+            || self.pipe.donor_grain.is_some() { return None; }
+        let input = out.input();
+        let [full_width, full_height] = input.size();
+        let [x, y, _, _] = input.rect();
+        let tile = TileContext { full_width, full_height, x, y };
+        self.pipe.preview_range_cached(
+            spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
+            spektrafilm_gpu::ChainStart::FilmLog, false,
+            Some((&self.color, &self.resident)), &mut checkpoint,
+            |_, params, check| backend.try_preview_into(params, out, check),
+        )
+    }
+
+    /// Spatial prefix endpoint for original-detail preview reusing this session's static resident tables.
+    pub fn preview_spatial_into(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>, backend: &dyn ComputeBackend,
+        fields: Option<&DiffusionScatteredFields>, resume_post_halation: bool,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<()> {
+        self.pipe.process_gpu_preview_spatial_into_cached(
+            out, backend, fields, resume_post_halation,
+            Some((&self.color, &self.resident)), &mut checkpoint,
+        )
     }
 }
 
@@ -1969,6 +2080,18 @@ impl Pipeline {
         entry: spektrafilm_gpu::ChainStart, replaying_negative: bool, checkpoint: &mut dyn FnMut() -> bool,
         run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
     ) -> Option<R> {
+        self.preview_range_cached(image, tile, backend, fields, entry, replaying_negative, None, checkpoint, run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preview_range_cached<R>(
+        &self, image: spektrafilm_gpu::ChainImage<'_>, tile: TileContext,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        entry: spektrafilm_gpu::ChainStart, replaying_negative: bool,
+        cached: Option<(&crate::color_reference::ColorReference, &std::sync::OnceLock<ResidentStaticParams>)>,
+        checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&Self, &spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
         backend.reset_thread_resident_progress();
         if !checkpoint() { return None; }
         // Only a device-bound, post-grain preview replay can omit the
@@ -1986,21 +2109,29 @@ impl Pipeline {
         }
         let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
         let owned;
-        let pipe = if self.params.camera.pixel_size_um_override == Some(pitch) { self } else {
+        let same_pitch = self.params.camera.pixel_size_um_override == Some(pitch);
+        let pipe = if same_pitch { self } else {
             let mut params = self.params.clone();
             params.camera.pixel_size_um_override = Some(pitch);
             owned = self.clone().with_params(params);
             &owned
         };
         if pipe.spectral.tc_lut.is_none() && pipe.spectral.mallett_core.is_none() { return None; }
-        let color_ref = crate::color_reference::ColorReference::compute(
-            &pipe.film, &pipe.print, &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
+        let owned_color;
+        let (color_ref, resident_cache) = match cached {
+            Some((color, cache)) if same_pitch => (color, Some(cache)),
+            _ => {
+                owned_color = crate::color_reference::ColorReference::compute(
+                    &pipe.film, &pipe.print, &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
+                (&owned_color, None)
+            }
+        };
         if !checkpoint() { return None; }
-        pipe.with_resident_params(
-            image, &color_ref,
+        pipe.with_resident_params_cached(
+            image, color_ref,
             false, Some(BandContext { full_width: tile.full_width,
                 pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None }),
-            spektrafilm_gpu::ChainStop::Full, entry, fields,
+            spektrafilm_gpu::ChainStop::Full, entry, fields, resident_cache,
             checkpoint, |params, check| run(pipe, params, check))
     }
 
@@ -2297,8 +2428,12 @@ impl Pipeline {
     }
 
     pub fn export_session(&self) -> ExportSession<'_> {
-        ExportSession {pipe:self,color:crate::color_reference::ColorReference::compute(&self.film,
-            &self.print,&self.params,&self.print_illuminant,self.print_exposure_factor)}
+        ExportSession {
+            pipe: self,
+            color: crate::color_reference::ColorReference::compute(&self.film,
+                &self.print, &self.params, &self.print_illuminant, self.print_exposure_factor),
+            resident: std::sync::OnceLock::new(),
+        }
     }
 
     /// Also preserve f32 for the two sides of the physical halation pass.
@@ -2307,7 +2442,9 @@ impl Pipeline {
         &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext, core: TileCore,
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
         start: spektrafilm_gpu::ChainStart, stop:spektrafilm_gpu::ChainStop, cpu:bool,
-        color:&crate::color_reference::ColorReference, mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        color:&crate::color_reference::ColorReference,
+        resident_cache: Option<&std::sync::OnceLock<ResidentStaticParams>>,
+        mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
         use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
@@ -2328,9 +2465,9 @@ impl Pipeline {
         let band = BandContext { full_width: tile.full_width,
             pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None };
         if !checkpoint() { return None; }
-        let out = self.with_resident_params(
+        let out = self.with_resident_params_cached(
             ChainImage::F32(data,width,height), color, cpu || stop != ChainStop::Full,
-            Some(band), stop, start, fields, checkpoint,
+            Some(band), stop, start, fields, resident_cache, checkpoint,
             |p, check| backend.try_export_rgb(p, [core.x,core.y,core.width,core.height], data,
                 capture.as_deref_mut(), check),
         );
@@ -2476,6 +2613,17 @@ impl Pipeline {
         fields: Option<&DiffusionScatteredFields>, resume_post_halation: bool,
         mut checkpoint: impl FnMut() -> bool,
     ) -> Option<()> {
+        self.process_gpu_preview_spatial_into_cached(
+            out, backend, fields, resume_post_halation, None, &mut checkpoint,
+        )
+    }
+
+    fn process_gpu_preview_spatial_into_cached(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>, backend: &dyn ComputeBackend,
+        fields: Option<&DiffusionScatteredFields>, resume_post_halation: bool,
+        cached: Option<(&crate::color_reference::ColorReference, &std::sync::OnceLock<ResidentStaticParams>)>,
+        checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<()> {
         use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
         backend.reset_thread_resident_progress();
         if !checkpoint() || backend.replaying_preview_negative() { return None; }
@@ -2491,12 +2639,19 @@ impl Pipeline {
         self.validate_gpu_tile_shape(input.sample_count(), w, h, tile, fields, stop, start, Some(input))?;
         let pinned = self.pinned_export_pipeline(full_width, full_height);
         let pipe = pinned.as_ref().unwrap_or(self);
-        let color = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
-            &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
+        let owned_color;
+        let (color, resident_cache) = match cached {
+            Some((color, cache)) if pinned.is_none() => (color, Some(cache)),
+            _ => {
+                owned_color = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
+                    &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
+                (&owned_color, None)
+            }
+        };
         if !checkpoint() { return None; }
         let band = BandContext { full_width, pixel_offset: y.checked_mul(full_width)?.checked_add(x)?, ae_ev: None };
-        pipe.with_resident_params(ChainImage::Preview(input), &color, true, Some(band), stop,
-            start, fields, &mut checkpoint, |params, check| backend.try_preview_spatial_into(params, out, check))?;
+        pipe.with_resident_params_cached(ChainImage::Preview(input), color, true, Some(band), stop,
+            start, fields, resident_cache, checkpoint, |params, check| backend.try_preview_spatial_into(params, out, check))?;
         checkpoint().then_some(())
     }
 
@@ -3458,35 +3613,19 @@ impl Pipeline {
         Some(front)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_resident_params<R>(
-        &self,
-        image: spektrafilm_gpu::ChainImage<'_>,
-        color_ref: &crate::color_reference::ColorReference,
-        defer_gamut_to_cpu: bool,
-        band: Option<BandContext>,
-        chain_stop: spektrafilm_gpu::ChainStop,
-        chain_start: spektrafilm_gpu::ChainStart,
-        diffusion_fields: Option<&DiffusionScatteredFields>,
-        checkpoint: &mut dyn FnMut() -> bool,
-        run: impl FnOnce(&spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
-    ) -> Option<R> {
-        // The post-boost maximum shortcut assumes monotonic nonnegative boost.
-        // Mobile controls enforce that domain; bare runtime callers may not.
-        if chain_start == spektrafilm_gpu::ChainStart::Rgb
-            && self.params.film_render.halation.headroom_active()
-            && self.params.film_render.halation.boost_ev < 0.0 { return None; }
-        // Banded export: global pixel index of the first input pixel (keeps
-        // the grain/glare RNG seeds continuous across bands). 0 otherwise.
-        let pixel_offset = band.map(|b| b.pixel_offset).unwrap_or(0);
-        let full_width = band.map(|b| b.full_width).filter(|w| *w > 0).unwrap_or(image.width());
-        let front = self.resident_front(Some(image), color_ref, band, chain_start)?;
-
+    fn build_resident_static_params(&self, pix_um: f32) -> ResidentStaticParams {
         // Film density curves: normalized (filming.develop subtracts nanmin).
-        let film_log_exp = if self.film.is_omitted(){vec![-10.,10.]}else{self.film.log_exposure_f64()};
+        let film_log_exp = if self.film.is_omitted() {
+            vec![-10., 10.]
+        } else {
+            self.film.log_exposure_f64()
+        };
         let film_curves = self.film.density_curves_f64();
-        let film_curves_norm = if self.film.is_omitted(){vec![[-10.;3],[10.;3]]}else{
-            spektrafilm_model::density_curves::normalize_density_curves_f64(&film_curves)};
+        let film_curves_norm = if self.film.is_omitted() {
+            vec![[-10.; 3], [10.; 3]]
+        } else {
+            spektrafilm_model::density_curves::normalize_density_curves_f64(&film_curves)
+        };
         let mut film_channel_density: Vec<[f64; 3]> = self
             .film
             .data
@@ -3501,7 +3640,10 @@ impl Pipeline {
             })
             .collect();
         let mut film_base_density = self.film.data.base_density.clone();
-        if self.film.is_omitted(){film_channel_density=vec![[0.;3];81];film_base_density=vec![0.;81];}
+        if self.film.is_omitted() {
+            film_channel_density = vec![[0.; 3]; 81];
+            film_base_density = vec![0.; 81];
+        }
 
         // Print sensitivity (10**log_sensitivity, NaN→0).
         let mut print_sens: Vec<[f64; 3]> = self
@@ -3517,16 +3659,22 @@ impl Pipeline {
                 o
             })
             .collect();
-        let print_log_exp = if self.print.is_omitted(){vec![-10.,10.]}else{self.print.log_exposure_f64()};
-        if self.print.is_omitted(){print_sens=vec![[0.;3];81];}
+        let print_log_exp = if self.print.is_omitted() {
+            vec![-10., 10.]
+        } else {
+            self.print.log_exposure_f64()
+        };
+        if self.print.is_omitted() {
+            print_sens = vec![[0.; 3]; 81];
+        }
         // Print density curves: model-evaluated at gamma 1 whenever the
         // profile carries a fitted `density_curves_model` (identity when the
         // morph is inactive, morphed when active — matching the CPU
         // `develop_print_morph` path); stored RAW curves at the configured
-        // gamma only for model-less profiles. Computed once on CPU here so
-        // the resident print density pass needs no shader change.
+        // gamma only for model-less profiles.
         let morph = &self.params.print_render.density_curves_morph;
-        let (mut print_curves, print_gamma_eff) = match self.print.data.density_curves_model.as_ref() {
+        let (mut print_curves, print_gamma_eff) = match self.print.data.density_curves_model.as_ref()
+        {
             Some(model) => match crate::print_morph::morph_density_curves(
                 &print_log_exp,
                 model,
@@ -3547,7 +3695,9 @@ impl Pipeline {
                 self.params.print_render.density_curve_gamma as f64,
             ),
         };
-        if self.print.is_omitted(){print_curves=vec![[-10.;3],[10.;3]];}
+        if self.print.is_omitted() {
+            print_curves = vec![[-10.; 3], [10.; 3]];
+        }
         let mut print_channel_density: Vec<[f64; 3]> = self
             .print
             .data
@@ -3562,20 +3712,16 @@ impl Pipeline {
             })
             .collect();
         let mut print_base_density = self.print.data.base_density.clone();
-        if self.print.is_omitted(){print_channel_density=vec![[0.;3];81];print_base_density=vec![0.;81];}
+        if self.print.is_omitted() {
+            print_channel_density = vec![[0.; 3]; 81];
+            print_base_density = vec![0.; 81];
+        }
 
-        // Scanning: viewing illuminant + normalization + combined XYZ→RGB
-        // matrix. For scan_film we scan the developed film directly, so the
-        // viewing illuminant and dye-density wavelength count come from the
-        // film, not the print (mirrors the CPU scanning stage, which is
-        // handed `self.film` as its profile when scan_film).
         let scan_profile = if self.params.io.scan_film {
             &self.film
         } else {
             &self.print
         };
-        // Use the same viewing spectrum as CPU scan, including projector
-        // K75P used by 2383/2393. Falling back to D50 changes their colors.
         let viewing_illu_f32 = select_illuminant(&scan_profile.info.viewing_illuminant);
         let viewing_illu: Vec<f64> = viewing_illu_f32.iter().map(|&v| v as f64).collect();
         let n_wl = if self.params.io.scan_film {
@@ -3605,30 +3751,334 @@ impl Pipeline {
             }
         }
 
-        // Digital readout produces linear sRGB, not XYZ. Keep the output
-        // matrix explicit so wide-gamut exports are not merely relabelled.
-        let neutral_media=self.omitted_calibration.as_ref().map(|c| {
-            let bridge=c.negative;
+        let neutral_media = self.omitted_calibration.as_ref().map(|c| {
+            let bridge = c.negative;
             spektrafilm_gpu::NeutralMediaGpuParams {
-                film_omitted:self.film.is_omitted(),paper_omitted:self.print.is_omitted(),
-                negative_readout:bridge.is_some(),paper_gain:c.paper_gain,paper_gray_log:c.paper_gray.unwrap_or(0.),
-                paper_log_min:c.paper_log_bounds[0],paper_log_max:c.paper_log_bounds[1],
-                negative_min:bridge.map_or([0.;3],|b|b.minimum),
-                negative_range:bridge.map_or([1.;3],|b|std::array::from_fn(|i|b.maximum[i]-b.minimum[i])),
-                negative_gamma:bridge.map_or([1.;3],|b|b.gamma),
-                grain_reference:self.donor_grain.as_ref().filter(|_|self.params.film_render.grain.active && self.params.film_render.grain.amount>0.).map(|d|spektrafilm_gpu::NeutralGrainReference{density:d.density.map(|x|x as f32),baseline:d.baseline(&self.params.film_render.grain).map(|x|x as f32),amount:self.params.film_render.grain.amount as f32}),
+                film_omitted: self.film.is_omitted(),
+                paper_omitted: self.print.is_omitted(),
+                negative_readout: bridge.is_some(),
+                paper_gain: c.paper_gain,
+                paper_gray_log: c.paper_gray.unwrap_or(0.),
+                paper_log_min: c.paper_log_bounds[0],
+                paper_log_max: c.paper_log_bounds[1],
+                negative_min: bridge.map_or([0.; 3], |b| b.minimum),
+                negative_range: bridge
+                    .map_or([1.; 3], |b| std::array::from_fn(|i| b.maximum[i] - b.minimum[i])),
+                negative_gamma: bridge.map_or([1.; 3], |b| b.gamma),
+                grain_reference: self
+                    .donor_grain
+                    .as_ref()
+                    .filter(|_| {
+                        self.params.film_render.grain.active
+                            && self.params.film_render.grain.amount > 0.
+                    })
+                    .map(|d| spektrafilm_gpu::NeutralGrainReference {
+                        density: d.density.map(|x| x as f32),
+                        baseline: d.baseline(&self.params.film_render.grain).map(|x| x as f32),
+                        amount: self.params.film_render.grain.amount as f32,
+                    }),
             }
         });
-        if neutral_media.as_ref().is_some_and(|m|m.paper_omitted && (m.film_omitted || m.negative_readout)) {
-            let target=match self.params.io.output_color_space.as_str(){
-                "Display P3"=>crate::output_color::XYZ_TO_P3,
-                "Adobe RGB (1998)"=>crate::output_color::XYZ_TO_ADOBE,
-                _=>spektrafilm_math::colorspace::XYZ_TO_SRGB_F64,
+        if neutral_media
+            .as_ref()
+            .is_some_and(|m| m.paper_omitted && (m.film_omitted || m.negative_readout))
+        {
+            let target = match self.params.io.output_color_space.as_str() {
+                "Display P3" => crate::output_color::XYZ_TO_P3,
+                "Adobe RGB (1998)" => crate::output_color::XYZ_TO_ADOBE,
+                _ => spektrafilm_math::colorspace::XYZ_TO_SRGB_F64,
             };
-            scan_xyz_to_rgb=if self.params.io.output_color_space=="sRGB" {[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]}else{
-                std::array::from_fn(|i|std::array::from_fn(|j|(0..3).map(|k|target[i][k]*spektrafilm_math::colorspace::SRGB_TO_XYZ_F64[k][j]).sum()))
+            scan_xyz_to_rgb = if self.params.io.output_color_space == "sRGB" {
+                [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+            } else {
+                std::array::from_fn(|i| {
+                    std::array::from_fn(|j| {
+                        (0..3)
+                            .map(|k| target[i][k] * spektrafilm_math::colorspace::SRGB_TO_XYZ_F64[k][j])
+                            .sum()
+                    })
+                })
             };
         }
+
+        let h = &self.params.film_render.halation;
+        let back_reflection = if h.active
+            && h.halation_amount > 0.0
+            && h.back_reflection
+            && h.base_thickness_um > 0.0
+        {
+            Some(
+                spektrafilm_math::halation::back_reflection_components(
+                    h.base_thickness_um,
+                    h.halation_spatial_scale,
+                    h.halation_amount,
+                    pix_um as f64,
+                )
+                .map(|c| spektrafilm_gpu::HalationComponentGpu {
+                    weight: c.weight.map(|v| v as f32),
+                    sigma_px: c.sigma_px.map(|v| v as f32),
+                }),
+            )
+        } else {
+            None
+        };
+
+        let dir_prepared = if self.params.film_render.dir_couplers.active {
+            let dir = &self.params.film_render.dir_couplers;
+            let matrix = spektrafilm_model::couplers::compute_dir_couplers_matrix(
+                dir.gamma_samelayer_rgb,
+                dir.gamma_interlayer_r_to_gb,
+                dir.gamma_interlayer_g_to_rb,
+                dir.gamma_interlayer_b_to_rg,
+                dir.inhibition_samelayer,
+                dir.inhibition_interlayer,
+            );
+            let prepared = spektrafilm_model::couplers::prepare_dir(
+                &self.film.log_exposure_f32(),
+                &self.film.density_curves_f32(),
+                matrix,
+                dir.amount,
+                self.film.is_positive(),
+                self.params.film_render.density_curve_gamma,
+            );
+            let m = prepared.matrix;
+            Some(PreparedDirStatic {
+                curves: prepared.curves,
+                matrix_f32: [
+                    [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
+                    [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
+                    [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
+                ],
+                density_max: prepared.density_max,
+                diffusion_size_px: (dir.diffusion_size_um / pix_um as f64) as f32,
+                diffusion_tail_px: (dir.diffusion_tail_um / pix_um as f64) as f32,
+                diffusion_tail_weight: dir.diffusion_tail_weight as f32,
+                is_positive: self.film.is_positive(),
+                gamma_factor: self.params.film_render.density_curve_gamma as f64,
+            })
+        } else {
+            None
+        };
+
+        let grain_static = if self.params.film_render.grain.active
+            && self.params.film_render.grain.amount > 0.
+        {
+            let grain_film = self
+                .donor_grain
+                .as_ref()
+                .map_or(&self.film, |d| &d.profile);
+            let g = &self.params.film_render.grain;
+            let pixel_area = pix_um * pix_um;
+            let n_sub = g.n_sub_layers.max(1);
+            let mut npp = [0.0f32; 3];
+            for c in 0..3 {
+                let particle_area = g.agx_particle_area_um2 * g.agx_particle_scale[c];
+                npp[c] = ((pixel_area as f64 / particle_area) / n_sub as f64) as f32;
+            }
+            let film_curves_f32 = grain_film.density_curves_f32();
+            let norm_curves_f32 =
+                spektrafilm_model::density_curves::normalize_density_curves(&film_curves_f32);
+            let dmax_curves = spektrafilm_model::density_curves::max_density(&norm_curves_f32);
+            let mut density_max = [0.0f32; 3];
+            for c in 0..3 {
+                density_max[c] = dmax_curves[c] + g.density_min[c] as f32;
+            }
+            let built = if g.sublayers_active {
+                build_grain_sublayers(grain_film, g, pixel_area, pix_um).map(Some)
+            } else {
+                Some(None)
+            };
+            Some(built.map(|sublayers| {
+                let dye_variance = sublayers.as_ref().map_or(0.0, |sl| {
+                    if g.blur_dye_clouds_um <= 0.4 {
+                        return 0.0;
+                    }
+                    sl.sl_params
+                        .iter()
+                        .map(|p| {
+                            let sigma = g.blur_dye_clouds_um * p[1].sqrt();
+                            if sigma > 0.1 { sigma * sigma } else { 0.0 }
+                        })
+                        .sum::<f32>()
+                        / 9.0
+                });
+                let final_blur = if g.sublayers_active || g.blur > 0.4 {
+                    g.blur.max(0.0)
+                } else {
+                    0.0
+                };
+                let effective_blur = (final_blur * final_blur + dye_variance).sqrt();
+                let micro_sigma = g.micro_structure[1] * 0.001 / pix_um;
+                let microstructure = (g.sublayers_active && micro_sigma > 0.05)
+                    .then_some([micro_sigma, g.micro_structure[0] / pix_um]);
+                PreparedGrainStatic {
+                    fast_sublayer_sampling: self.params.gpu_render_mode
+                        == crate::params::GpuRenderMode::Fast,
+                    density_min: [
+                        g.density_min[0] as f32,
+                        g.density_min[1] as f32,
+                        g.density_min[2] as f32,
+                    ],
+                    density_max,
+                    n_particles_per_pixel: npp,
+                    grain_uniformity: [
+                        g.uniformity[0] as f32,
+                        g.uniformity[1] as f32,
+                        g.uniformity[2] as f32,
+                    ],
+                    n_sub_layers: n_sub,
+                    base_seed: (g.seed as u32)
+                        ^ ((g.seed >> 32) as u32).rotate_left(13)
+                        ^ if g.coordinate_origin.is_some() {
+                            0x4558_5054
+                        } else {
+                            0x5052_4556
+                        },
+                    grain_blur: effective_blur,
+                    microstructure,
+                    monochrome: g.monochrome,
+                    sublayers,
+                }
+            }))
+        } else {
+            None
+        };
+
+        let glare_params = if self.params.io.scan_film {
+            &self.params.film_render.glare
+        } else {
+            &self.params.print_render.glare
+        };
+        let glare_static = if glare_params.active && glare_params.percent > 0.0 {
+            let g = glare_params;
+            let m = g.percent as f64;
+            let s = (g.roughness * g.percent) as f64;
+            let sigma2 = (1.0 + (s * s) / (m * m)).ln();
+            let sigma = sigma2.sqrt();
+            let mu = m.ln() - sigma2 / 2.0;
+            let mut illu_xyz = [0.0f64; 3];
+            for i in 0..n_wl {
+                illu_xyz[0] += viewing_illu[i] * spektrafilm_math::spectral::CMF_X[i] as f64;
+                illu_xyz[1] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Y[i] as f64;
+                illu_xyz[2] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Z[i] as f64;
+            }
+            for c in 0..3 {
+                illu_xyz[c] /= scan_norm;
+            }
+            let mut offset_rgb = [0.0f32; 3];
+            for i in 0..3 {
+                let v = scan_xyz_to_rgb[i][0] * illu_xyz[0]
+                    + scan_xyz_to_rgb[i][1] * illu_xyz[1]
+                    + scan_xyz_to_rgb[i][2] * illu_xyz[2];
+                offset_rgb[i] = (v / 100.0) as f32;
+            }
+            Some(PreparedGlareStatic {
+                mu: mu as f32,
+                sigma: sigma as f32,
+                blur_px: g.blur,
+                base_seed: 42,
+                rgb_offset: offset_rgb,
+            })
+        } else {
+            None
+        };
+
+        let settings = &self.params.settings;
+        let optical_lut = !self.params.gpu_render_mode.is_reference()
+            && neutral_media.is_none()
+            && (3..=33).contains(&settings.lut_resolution);
+        let grid = |(low, high): ([f64; 3], [f64; 3])| spektrafilm_gpu::SpectralGrid {
+            size: settings.lut_resolution,
+            low: low.map(|x| x as f32),
+            high: high.map(|x| x as f32),
+        };
+        let print_grid = (optical_lut && settings.use_enlarger_lut && !self.params.io.scan_film)
+            .then(|| grid(stages::printing::enlarger_lut_bounds(&self.film, &self.params)));
+        let scan_grid = (optical_lut && settings.use_scanner_lut)
+            .then(|| grid(stages::scanning::scanner_lut_bounds(scan_profile, &self.params)));
+
+        ResidentStaticParams {
+            pix_um_bits: pix_um.to_bits(),
+            film_log_exp,
+            film_curves_norm,
+            film_channel_density,
+            film_base_density,
+            print_sens,
+            print_log_exp,
+            print_curves,
+            print_gamma_eff,
+            print_channel_density,
+            print_base_density,
+            viewing_illu,
+            scan_norm,
+            scan_xyz_to_rgb,
+            neutral_media,
+            back_reflection,
+            dir_prepared,
+            grain_static,
+            glare_static,
+            print_grid,
+            scan_grid,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_resident_params<R>(
+        &self,
+        image: spektrafilm_gpu::ChainImage<'_>,
+        color_ref: &crate::color_reference::ColorReference,
+        defer_gamut_to_cpu: bool,
+        band: Option<BandContext>,
+        chain_stop: spektrafilm_gpu::ChainStop,
+        chain_start: spektrafilm_gpu::ChainStart,
+        diffusion_fields: Option<&DiffusionScatteredFields>,
+        checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
+        self.with_resident_params_cached(
+            image,
+            color_ref,
+            defer_gamut_to_cpu,
+            band,
+            chain_stop,
+            chain_start,
+            diffusion_fields,
+            None,
+            checkpoint,
+            run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_resident_params_cached<R>(
+        &self,
+        image: spektrafilm_gpu::ChainImage<'_>,
+        color_ref: &crate::color_reference::ColorReference,
+        defer_gamut_to_cpu: bool,
+        band: Option<BandContext>,
+        chain_stop: spektrafilm_gpu::ChainStop,
+        chain_start: spektrafilm_gpu::ChainStart,
+        diffusion_fields: Option<&DiffusionScatteredFields>,
+        resident_cache: Option<&std::sync::OnceLock<ResidentStaticParams>>,
+        checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
+        // The post-boost maximum shortcut assumes monotonic nonnegative boost.
+        // Mobile controls enforce that domain; bare runtime callers may not.
+        if chain_start == spektrafilm_gpu::ChainStart::Rgb
+            && self.params.film_render.halation.headroom_active()
+            && self.params.film_render.halation.boost_ev < 0.0
+        {
+            return None;
+        }
+        // Banded export: global pixel index of the first input pixel (keeps
+        // the grain/glare RNG seeds continuous across bands). 0 otherwise.
+        let pixel_offset = band.map(|b| b.pixel_offset).unwrap_or(0);
+        let full_width = band
+            .map(|b| b.full_width)
+            .filter(|w| *w > 0)
+            .unwrap_or(image.width());
+        let front = self.resident_front(Some(image), color_ref, band, chain_start)?;
 
         // Honor the export chunking override (full-image physical pitch)
         // exactly like the CPU stages; falls back to the input dims.
@@ -3639,32 +4089,39 @@ impl Pipeline {
                 image.height(),
             )
         });
+        let owned_static;
+        let st = match resident_cache {
+            Some(lock) => {
+                let cached = lock.get_or_init(|| self.build_resident_static_params(pix_um));
+                if cached.pix_um_bits == pix_um.to_bits() {
+                    cached
+                } else {
+                    owned_static = self.build_resident_static_params(pix_um);
+                    &owned_static
+                }
+            }
+            None => {
+                owned_static = self.build_resident_static_params(pix_um);
+                &owned_static
+            }
+        };
+
+        // Reject resident attempt when requested sublayer curves are malformed,
+        // matching the previous unconditional `build_grain_sublayers(...) ?`.
+        if matches!(st.grain_static, Some(None)) {
+            return None;
+        }
 
         // print_exposure_factor × print_exposure, with the B&W printing
-        // exposure correction folded in (CPU applies it as a further raw
-        // multiply; print_spectral applies the whole product as one
-        // normalization). 1.0 except on a corrected print scan.
+        // exposure correction folded in.
         let print_exposure_scale =
             self.params.enlarger.print_exposure as f64 * color_ref.printing_exposure_correction;
         let print_norm_factor = self.print_exposure_factor * print_exposure_scale;
 
-        // Halation in the resident chain — only built when the halation
-        // stage is active. Mirrors `apply_halation_um`: averages the
-        // per-channel µm sigmas, converts to pixel space, and passes the
-        // resulting scalars to the shaders.
         let h = &self.params.film_render.halation;
-        let reflect = h.halation_amount > 0.0 && chain_stop != spektrafilm_gpu::ChainStop::ScatteredRaw;
+        let reflect =
+            h.halation_amount > 0.0 && chain_stop != spektrafilm_gpu::ChainStop::ScatteredRaw;
         let halation = if h.active && (reflect || h.scatter_amount > 0.0) {
-            // Honor the export chunking override (full-image physical
-            // pitch) exactly like the CPU stages; falls back to input dims.
-            let pix_um = self.params.camera.pixel_size_um_override.unwrap_or_else(|| {
-                stages::filming::pixel_size_um(
-                    self.params.camera.film_format_mm,
-                    image.width(),
-                    image.height(),
-                )
-            });
-            // GPU shaders take f32 — narrow at the boundary.
             let avg_f64 = |a: [f64; 3]| (a[0] + a[1] + a[2]) / 3.0;
             let strength_avg = (avg_f64(h.halation_strength) * h.halation_amount) as f32;
             let a_tot = [
@@ -3674,13 +4131,7 @@ impl Pipeline {
             ];
             Some(spektrafilm_gpu::HalationGpuParams {
                 export_optics: self.export_optics,
-                back_reflection: if reflect && h.back_reflection && h.base_thickness_um > 0.0 {
-                    Some(spektrafilm_math::halation::back_reflection_components(
-                        h.base_thickness_um, h.halation_spatial_scale, h.halation_amount, pix_um as f64,
-                    ).map(|c| spektrafilm_gpu::HalationComponentGpu {
-                        weight: c.weight.map(|v| v as f32), sigma_px: c.sigma_px.map(|v| v as f32),
-                    }))
-                } else { None },
+                back_reflection: if reflect { st.back_reflection } else { None },
                 scatter_amount: h.scatter_amount as f32,
                 scatter_core_px: (avg_f64(h.scatter_core_um) * h.scatter_spatial_scale
                     / pix_um as f64) as f32,
@@ -3705,208 +4156,56 @@ impl Pipeline {
             None
         };
 
-        // DIR couplers in the resident chain. Mirrors CPU
-        // `apply_density_correction`: build the scaled couplers matrix and
-        // pre-compute the "density curves before DIR" once. The shader
-        // re-interpolates these against `log_raw - correction`.
-        // Held in this binding so `&density_curves_0_f64` outlives the
-        // backend call.
-        let dir_inputs = if self.params.film_render.dir_couplers.active {
-            // Honor the export chunking override (full-image physical
-            // pitch) exactly like the CPU stages; falls back to input dims.
-            let pix_um = self.params.camera.pixel_size_um_override.unwrap_or_else(|| {
-                stages::filming::pixel_size_um(
-                    self.params.camera.film_format_mm,
-                    image.width(),
-                    image.height(),
-                )
-            });
-            let dir = &self.params.film_render.dir_couplers;
-            let matrix = spektrafilm_model::couplers::compute_dir_couplers_matrix(
-                dir.gamma_samelayer_rgb,
-                dir.gamma_interlayer_r_to_gb,
-                dir.gamma_interlayer_g_to_rb,
-                dir.gamma_interlayer_b_to_rg,
-                dir.inhibition_samelayer,
-                dir.inhibition_interlayer,
-            );
-            let prepared = spektrafilm_model::couplers::prepare_dir(
-                &self.film.log_exposure_f32(),
-                &self.film.density_curves_f32(),
-                matrix,
-                dir.amount,
-                self.film.is_positive(),
-                self.params.film_render.density_curve_gamma,
-            );
-            Some((
-                prepared.curves,
-                prepared.matrix,
-                prepared.density_max,
-                pix_um,
-                dir.diffusion_size_um,
-                dir.diffusion_tail_um,
-                dir.diffusion_tail_weight,
-                self.film.is_positive(),
-                self.params.film_render.density_curve_gamma as f64,
-            ))
-        } else {
-            None
-        };
-        let dir_couplers = dir_inputs.as_ref().map(|d| {
-            // GPU shader path is f32 — narrow at the boundary.
-            let matrix_f32: [[f32; 3]; 3] = [
-                [d.1[0][0] as f32, d.1[0][1] as f32, d.1[0][2] as f32],
-                [d.1[1][0] as f32, d.1[1][1] as f32, d.1[1][2] as f32],
-                [d.1[2][0] as f32, d.1[2][1] as f32, d.1[2][2] as f32],
-            ];
+        let dir_couplers = st.dir_prepared.as_ref().map(|d| {
             spektrafilm_gpu::DirCouplersGpuParams {
-                couplers_matrix_scaled: matrix_f32,
-                density_max: d.2,
-                is_positive: d.7,
-                diffusion_size_px: (d.4 / d.3 as f64) as f32,
-                diffusion_tail_px: (d.5 / d.3 as f64) as f32,
-                diffusion_tail_weight: d.6 as f32,
-                density_curves_0: &d.0,
-                log_exposure: &film_log_exp,
-                gamma_factor: d.8,
+                couplers_matrix_scaled: d.matrix_f32,
+                density_max: d.density_max,
+                is_positive: d.is_positive,
+                diffusion_size_px: d.diffusion_size_px,
+                diffusion_tail_px: d.diffusion_tail_px,
+                diffusion_tail_weight: d.diffusion_tail_weight,
+                density_curves_0: &d.curves,
+                log_exposure: &st.film_log_exp,
+                gamma_factor: d.gamma_factor,
             }
         });
 
-        // Grain in the resident chain — same per-channel particle math as
-        // `apply_grain_to_density`. The GPU uses normal-approximation
-        // sampling; CPU does the same whenever λ > 30 / var > 9, which is
-        // the typical regime for ≥ 1 MP images.
-        let grain = if self.params.film_render.grain.active && self.params.film_render.grain.amount > 0. {
-            let grain_film=self.donor_grain.as_ref().map_or(&self.film,|d|&d.profile);
-            // Honor the export chunking override (full-image physical
-            // pitch) exactly like the CPU stages; falls back to input dims.
-            let pix_um = self.params.camera.pixel_size_um_override.unwrap_or_else(|| {
-                stages::filming::pixel_size_um(
-                    self.params.camera.film_format_mm,
-                    image.width(),
-                    image.height(),
-                )
-            });
-            let g = &self.params.film_render.grain;
-            let pixel_area = pix_um * pix_um;
-            let n_sub = g.n_sub_layers.max(1);
-            // GPU shaders are f32 — narrow the f64 grain params at the boundary.
-            let mut npp = [0.0f32; 3];
-            for c in 0..3 {
-                let particle_area = g.agx_particle_area_um2 * g.agx_particle_scale[c];
-                npp[c] = ((pixel_area as f64 / particle_area) / n_sub as f64) as f32;
-            }
-            let film_curves_f32 = grain_film.density_curves_f32();
-            let norm_curves_f32 =
-                spektrafilm_model::density_curves::normalize_density_curves(&film_curves_f32);
-            let dmax_curves = spektrafilm_model::density_curves::max_density(&norm_curves_f32);
-            let mut density_max = [0.0f32; 3];
-            for c in 0..3 {
-                density_max[c] = dmax_curves[c] + g.density_min[c] as f32;
-            }
-
-            // Sublayer curve/particle data (`apply_grain_layers`) — the CPU
-            // default (`grain.sublayers_active`). Builds the per-sublayer
-            // curve tables and particle params for `grain_layers.wgsl`;
-            // rejects the resident attempt when requested layer curves
-            // are malformed or degenerate; no silent model switch.
-            let sublayers = if g.sublayers_active {
-                Some(build_grain_sublayers(grain_film, g, pixel_area, pix_um)?)
-            } else {
-                None
-            };
-
-            // Approximate per-sublayer dye-cloud convolution with one RMS
-            // effective blur. The user control remains active; it is not
-            // silently discarded as in the source v41 implementation.
-            let dye_variance = sublayers.as_ref().map_or(0.0, |sl| {
-                if g.blur_dye_clouds_um <= 0.4 { return 0.0; }
-                sl.sl_params.iter().map(|p| {
-                    let sigma = g.blur_dye_clouds_um * p[1].sqrt();
-                    if sigma > 0.1 { sigma * sigma } else { 0.0 }
-                }).sum::<f32>() / 9.0
-            });
-            let final_blur = if g.sublayers_active || g.blur > 0.4 { g.blur.max(0.0) } else { 0.0 };
-            let effective_blur = (final_blur * final_blur + dye_variance).sqrt();
-            let micro_sigma = g.micro_structure[1] * 0.001 / pix_um;
-            let microstructure = (g.sublayers_active && micro_sigma > 0.05)
-                .then_some([micro_sigma, g.micro_structure[0] / pix_um]);
-            Some(spektrafilm_gpu::GrainGpuParams {
-                fast_sublayer_sampling: self.params.gpu_render_mode == crate::params::GpuRenderMode::Fast,
-                density_min: [
-                    g.density_min[0] as f32,
-                    g.density_min[1] as f32,
-                    g.density_min[2] as f32,
-                ],
-                density_max,
-                n_particles_per_pixel: npp,
-                grain_uniformity: [
-                    g.uniformity[0] as f32,
-                    g.uniformity[1] as f32,
-                    g.uniformity[2] as f32,
-                ],
-                n_sub_layers: n_sub,
-                base_seed: (g.seed as u32) ^ ((g.seed >> 32) as u32).rotate_left(13)
-                    ^ if g.coordinate_origin.is_some() { 0x4558_5054 } else { 0x5052_4556 },
-                grain_blur: effective_blur,
-                microstructure,
-                monochrome: g.monochrome,
-                pixel_offset,
-                full_width,
-                sublayers,
+        let needs_grain = matches!(
+            chain_stop,
+            spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::PrintLinear
+        );
+        let grain = if needs_grain {
+            st.grain_static.as_ref().and_then(|opt| {
+                opt.as_ref().map(|g| spektrafilm_gpu::GrainGpuParams {
+                    fast_sublayer_sampling: g.fast_sublayer_sampling,
+                    density_min: g.density_min,
+                    density_max: g.density_max,
+                    n_particles_per_pixel: g.n_particles_per_pixel,
+                    grain_uniformity: g.grain_uniformity,
+                    n_sub_layers: g.n_sub_layers,
+                    base_seed: g.base_seed,
+                    grain_blur: g.grain_blur,
+                    microstructure: g.microstructure,
+                    monochrome: g.monochrome,
+                    pixel_offset,
+                    full_width,
+                    sublayers: g.sublayers.clone(),
+                })
             })
         } else {
             None
         };
 
-        // Glare in the resident chain — applied after scan_spectral on the
-        // final RGB buffer. Mirrors the CPU lognormal + blur + add. The CPU
-        // scanning stage reads `film_render.glare` on the scan_film path and
-        // `print_render.glare` on the print path — follow the same choice.
-        let glare_params = if self.params.io.scan_film {
-            &self.params.film_render.glare
-        } else {
-            &self.params.print_render.glare
-        };
-        let glare = if glare_params.active && glare_params.percent > 0.0 {
-            let g = glare_params;
-            // LogNormal parameters (same derivation as `compute_random_glare_amount`).
-            let m = g.percent as f64;
-            let s = (g.roughness * g.percent) as f64;
-            let sigma2 = (1.0 + (s * s) / (m * m)).ln();
-            let sigma = sigma2.sqrt();
-            let mu = m.ln() - sigma2 / 2.0;
-            // glare_rgb_offset = (XYZ→RGB) · illuminant_xyz / 100.
-            let mut illu_xyz = [0.0f64; 3];
-            for i in 0..n_wl {
-                illu_xyz[0] += viewing_illu[i] * spektrafilm_math::spectral::CMF_X[i] as f64;
-                illu_xyz[1] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Y[i] as f64;
-                illu_xyz[2] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Z[i] as f64;
-            }
-            for c in 0..3 {
-                illu_xyz[c] /= scan_norm;
-            }
-            let mut offset_rgb = [0.0f32; 3];
-            for i in 0..3 {
-                let v = scan_xyz_to_rgb[i][0] * illu_xyz[0]
-                    + scan_xyz_to_rgb[i][1] * illu_xyz[1]
-                    + scan_xyz_to_rgb[i][2] * illu_xyz[2];
-                offset_rgb[i] = (v / 100.0) as f32;
-            }
-            Some(spektrafilm_gpu::GlareGpuParams {
-                mu: mu as f32,
-                sigma: sigma as f32,
-                blur_px: g.blur,
-                base_seed: 42,
-                rgb_offset: offset_rgb,
-                pixel_offset,
-                full_width,
-            })
-        } else {
-            None
-        };
+        let glare = st.glare_static.as_ref().map(|g| spektrafilm_gpu::GlareGpuParams {
+            mu: g.mu,
+            sigma: g.sigma,
+            blur_px: g.blur_px,
+            base_seed: g.base_seed,
+            rgb_offset: g.rgb_offset,
+            pixel_offset,
+            full_width,
+        });
 
-        // Unsharp mask: scanner.unsharp_mask = [sigma, amount].
         let [usm_sigma, usm_amount] = self.params.scanner.unsharp_mask;
         let unsharp = if usm_sigma > 0.0 && usm_amount > 0.0 {
             Some(spektrafilm_gpu::UnsharpGpuParams {
@@ -3931,17 +4230,14 @@ impl Pipeline {
 
         let highlight_boost = self.resident_highlight_boost(diffusion_fields);
 
-        // Camera diffusion filter plan (downsampled sum-of-Gaussians) for the
-        // resident chain. `None` when the filter is a no-op. Plans are only
-        // built for the whole-frame resident chain (no band context, full
-        // chain run): the banded chain consumes precomputed scattered fields
-        // instead, and the pre-pass stop modes run without diffusion.
         let whole_frame_full_chain =
             chain_stop == spektrafilm_gpu::ChainStop::Full && band.is_none();
-        // FilmLog is after camera diffusion too; whole-frame prefix taps must
-        // build the same internal field as a full resident preview.
-        let whole_frame_camera = band.is_none() && chain_start == spektrafilm_gpu::ChainStart::Rgb
-            && matches!(chain_stop, spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::FilmLog);
+        let whole_frame_camera = band.is_none()
+            && chain_start == spektrafilm_gpu::ChainStart::Rgb
+            && matches!(
+                chain_stop,
+                spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::FilmLog
+            );
         let diffusion = if whole_frame_camera && self.params.camera.diffusion_filter.active {
             self.gpu_diffusion_plan(
                 &self.params.camera.diffusion_filter,
@@ -3967,11 +4263,6 @@ impl Pipeline {
             None
         };
 
-        // Banded diffusion: precomputed whole-frame scattered fields, mixed
-        // in per band. The camera field is also mixed during the PrintLinear
-        // pre-pass (so the enlarger tap sees the camera-diffused state); the
-        // Front pre-pass mixes nothing. `band_y0` is the global row of the
-        // band's first (halo) row.
         let band_y0 = pixel_offset / full_width;
         let band_x0 = pixel_offset % full_width;
         let preview = match image {
@@ -3979,67 +4270,80 @@ impl Pipeline {
             _ => None,
         };
         let camera_window = if chain_start == spektrafilm_gpu::ChainStart::Rgb
-            && chain_stop != spektrafilm_gpu::ChainStop::Front {
+            && chain_stop != spektrafilm_gpu::ChainStop::Front
+        {
             match diffusion_fields.and_then(|f| f.camera.as_ref()) {
-                Some(field) => Some(field.window_for_input(band_x0, band_y0, image.width(), image.height(), preview, checkpoint)?),
+                Some(field) => Some(field.window_for_input(
+                    band_x0,
+                    band_y0,
+                    image.width(),
+                    image.height(),
+                    preview,
+                    checkpoint,
+                )?),
                 None => None,
             }
-        } else { None };
+        } else {
+            None
+        };
         let enlarger_window = if chain_stop == spektrafilm_gpu::ChainStop::Full && band.is_some() {
             match diffusion_fields.and_then(|f| f.enlarger.as_ref()) {
-                Some(field) => Some(field.window_for_input(band_x0, band_y0, image.width(), image.height(), preview, checkpoint)?),
+                Some(field) => Some(field.window_for_input(
+                    band_x0,
+                    band_y0,
+                    image.width(),
+                    image.height(),
+                    preview,
+                    checkpoint,
+                )?),
                 None => None,
             }
-        } else { None };
+        } else {
+            None
+        };
         let diffusion_scattered = camera_window.as_deref().map(|s| s.to_gpu(band_x0, band_y0));
         let enlarger_scattered = enlarger_window.as_deref().map(|s| s.to_gpu(band_x0, band_y0));
 
-        // Keep the optical reference and the explicit digital/negative
-        // bridges on their original path. Build the same CMY domain as CPU
-        // only for the stages reached by this tile.
-        let settings = &self.params.settings;
-        let optical_lut = !self.params.gpu_render_mode.is_reference()
-            && neutral_media.is_none() && (3..=33).contains(&settings.lut_resolution);
-        let grid = |(low, high): ([f64; 3], [f64; 3])| spektrafilm_gpu::SpectralGrid {
-            size: settings.lut_resolution,
-            low: low.map(|x| x as f32),
-            high: high.map(|x| x as f32),
-        };
-        let print_grid = (optical_lut && settings.use_enlarger_lut && !self.params.io.scan_film
-            && matches!(chain_stop, spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::PrintLinear))
-            .then(|| grid(stages::printing::enlarger_lut_bounds(&self.film, &self.params)));
-        let scan_grid = (optical_lut && settings.use_scanner_lut
-            && chain_stop == spektrafilm_gpu::ChainStop::Full)
-            .then(|| grid(stages::scanning::scanner_lut_bounds(scan_profile, &self.params)));
+        let print_grid = st.print_grid.filter(|_| {
+            matches!(
+                chain_stop,
+                spektrafilm_gpu::ChainStop::Full | spektrafilm_gpu::ChainStop::PrintLinear
+            )
+        });
+        let scan_grid = st
+            .scan_grid
+            .filter(|_| chain_stop == spektrafilm_gpu::ChainStop::Full);
 
         let mut params = spektrafilm_gpu::FilmChainParams {
             print_grid,
             scan_grid,
-            neutral_media,
-            multiscale_origin: (!self.params.gpu_render_mode.is_reference()).then_some([band_x0, band_y0]),
+            neutral_media: st.neutral_media,
+            multiscale_origin: (!self.params.gpu_render_mode.is_reference())
+                .then_some([band_x0, band_y0]),
             start_at: chain_start,
             // Bounded preview tiles retain GPU gamut but need the same phase-local
             // scratch retirement as export. Ordinary whole preview stays unchanged.
-            stage_batched: (defer_gamut_to_cpu || band.is_some()) && image.pixel_count() > 256 * 256,
+            stage_batched: (defer_gamut_to_cpu || band.is_some())
+                && image.pixel_count() > 256 * 256,
             image,
             front,
-            film_log_exposure: &film_log_exp,
-            film_density_curves_normalized: &film_curves_norm,
+            film_log_exposure: &st.film_log_exp,
+            film_density_curves_normalized: &st.film_curves_norm,
             film_gamma: self.params.film_render.density_curve_gamma as f64,
-            film_channel_density: &film_channel_density,
-            film_base_density: &film_base_density,
+            film_channel_density: &st.film_channel_density,
+            film_base_density: &st.film_base_density,
             print_illuminant: &self.print_illuminant,
-            print_sensitivity: &print_sens,
+            print_sensitivity: &st.print_sens,
             print_normalization_factor: print_norm_factor,
-            print_log_exposure: &print_log_exp,
-            print_density_curves: &print_curves,
-            print_gamma: print_gamma_eff,
-            print_channel_density: &print_channel_density,
-            print_base_density: &print_base_density,
+            print_log_exposure: &st.print_log_exp,
+            print_density_curves: &st.print_curves,
+            print_gamma: st.print_gamma_eff,
+            print_channel_density: &st.print_channel_density,
+            print_base_density: &st.print_base_density,
             preflash: self.preflash_raw,
-            viewing_illuminant: &viewing_illu,
-            scan_normalization: scan_norm,
-            scan_xyz_to_rgb: &scan_xyz_to_rgb,
+            viewing_illuminant: &st.viewing_illu,
+            scan_normalization: st.scan_norm,
+            scan_xyz_to_rgb: &st.scan_xyz_to_rgb,
             bw_xyz_remap: color_ref.xyz_remap(),
             scan_film: self.params.io.scan_film,
             halation,
@@ -4062,21 +4366,34 @@ impl Pipeline {
         };
         if chain_start != spektrafilm_gpu::ChainStart::Rgb {
             if chain_stop != spektrafilm_gpu::ChainStop::Full
-                && !(chain_start == spektrafilm_gpu::ChainStart::FilmLog && (chain_stop == spektrafilm_gpu::ChainStop::CorrectedDensity
-                    || (chain_stop == spektrafilm_gpu::ChainStop::PrintLinear && !self.params.io.scan_film)))
-                && !(chain_start == spektrafilm_gpu::ChainStart::PostHalationRaw && chain_stop == spektrafilm_gpu::ChainStop::FilmLog) { return None; }
+                && !(chain_start == spektrafilm_gpu::ChainStart::FilmLog
+                    && (chain_stop == spektrafilm_gpu::ChainStop::CorrectedDensity
+                        || (chain_stop == spektrafilm_gpu::ChainStop::PrintLinear
+                            && !self.params.io.scan_film)))
+                && !(chain_start == spektrafilm_gpu::ChainStart::PostHalationRaw
+                    && chain_stop == spektrafilm_gpu::ChainStop::FilmLog)
+            {
+                return None;
+            }
             params.halation = None;
             params.camera_lens_blur_px = None;
             params.highlight_boost = None;
             params.diffusion = None;
             params.diffusion_scattered = None;
         }
-        if chain_start == spektrafilm_gpu::ChainStart::CorrectedDensity { params.dir_couplers = None; }
-        if chain_stop == spektrafilm_gpu::ChainStop::CorrectedDensity {
-            params.grain = None; params.glare = None;
-            params.enlarger_diffusion = None; params.enlarger_scattered = None;
+        if chain_start == spektrafilm_gpu::ChainStart::CorrectedDensity {
+            params.dir_couplers = None;
         }
-        if matches!(chain_stop, spektrafilm_gpu::ChainStop::FilmLog | spektrafilm_gpu::ChainStop::ScatteredRaw) {
+        if chain_stop == spektrafilm_gpu::ChainStop::CorrectedDensity {
+            params.grain = None;
+            params.glare = None;
+            params.enlarger_diffusion = None;
+            params.enlarger_scattered = None;
+        }
+        if matches!(
+            chain_stop,
+            spektrafilm_gpu::ChainStop::FilmLog | spektrafilm_gpu::ChainStop::ScatteredRaw
+        ) {
             params.dir_couplers = None;
             params.grain = None;
             params.glare = None;
