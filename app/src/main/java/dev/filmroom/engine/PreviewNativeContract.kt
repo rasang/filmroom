@@ -66,7 +66,10 @@ internal object PreviewNativeContract {
         val abi=count(plan,"abi") ?: return@runCatching false
         val pointwise=abi==5L
         if(pointwise) {
-            if(printDiffusionActive || dualDiffusion || !(maxEdge==1536 && maxOf(width,height)==1536 && !stagedZoom && budgetMiB<=512 ||
+            // The 1536 tier can contain smaller grids after fitting borders.
+            // Dimensions are bounded above. The ABI 5 checks below enforce
+            // a >1 MP input, an actual wide FilmLog and its full peak.
+            if(printDiffusionActive || dualDiffusion || !(maxEdge==1536 && !stagedZoom && budgetMiB<=512 ||
                     maxEdge==2048 && !stagedZoom && budgetMiB<=512 ||
                     maxEdge==3072 && stagedZoom && budgetMiB>512))return@runCatching false
         } else if(stagedZoom) {
