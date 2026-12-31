@@ -69,6 +69,9 @@ class BatchPreviewActivityHostTest {
     @Test @Config(qualifiers = "w320dp-h680dp-port-mdpi")
     fun longPressTargetsOnlyTheHeldThumbnail() = exercise(320, 680, false, checkMenu = true)
 
+    @Test @Config(qualifiers = "w820dp-h660dp-land-mdpi")
+    fun widePaneKeepsThumbnailActionsInOneColumn() = exercise(820, 660, true, checkMenu = true)
+
     @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
     fun openedFoldableAlsoUsesHorizontalMotion() = exercise(680, 810, true)
 
@@ -187,7 +190,13 @@ class BatchPreviewActivityHostTest {
                 val copy = menu().findViewWithTag<TextView>("batch-thumbnail-copy")
                 assertEquals("复制参数…",copy.text.toString())
                 val remove = menu().findViewWithTag<TextView>("batch-thumbnail-delete")
-                assertEquals("从本组删除",remove.text.toString())
+                assertEquals("移除", remove.text.toString())
+                assertSame(copy.parent, remove.parent)
+                assertTrue("Copy above remove", copy.bottom < remove.top)
+                assertEquals(copy.left, remove.left)
+                assertEquals(copy.right, remove.right)
+                assertEquals(copy.compoundPaddingStart, remove.compoundPaddingStart)
+                assertTrue(remove.height >= host.bpDp(48))
                 for (button in listOf(copy,remove)) {
                     val glyph = checkNotNull(button.compoundDrawablesRelative[0])
                     assertTrue(glyph.bounds.width() > 0 && glyph.bounds.height() > 0)

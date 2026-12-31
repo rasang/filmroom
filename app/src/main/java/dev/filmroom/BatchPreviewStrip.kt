@@ -9,6 +9,7 @@ import android.view.*
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.*
+import androidx.core.animation.doOnEnd
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.ui.FilmroomPalette as Colors
 import dev.filmroom.ui.PhotoPreviewFrame
@@ -102,6 +103,18 @@ internal class BatchPreviewStrip(
     private val topPadding = dp(if (heightDp < 490) 0 else 6)
     private val ease = PathInterpolator(.25f, .1f, .25f, 1f)
     private var stripAnimation: ValueAnimator? = null
+    val resizing get() = stripAnimation != null
+    var onResizeChanged: (() -> Unit)? = null
+
+    private fun replaceAnimation(next: ValueAnimator?) {
+        val old = stripAnimation
+        if (old === next) return
+        // Publish the replacement before cancel invokes the old end listener.
+        stripAnimation = next
+        old?.cancel()
+        if (old == null || next == null) onResizeChanged?.invoke()
+        next?.start()
+    }
     private val strip = LinearLayout(host).apply {
         tag = "batch-strip"
         orientation = LinearLayout.HORIZONTAL
@@ -255,7 +268,7 @@ internal class BatchPreviewStrip(
         }
         if (structureChanged || expanded != (many && model.stripExpanded)) {
             expanded = many && model.stripExpanded
-            stripAnimation?.cancel()
+            replaceAnimation(null)
             resize(if (expanded) 1f else 0f)
         }
         if (changed || structureChanged) buildFold()
@@ -306,10 +319,14 @@ internal class BatchPreviewStrip(
 
     private fun resize(value: Float, alpha: Float = value, padding: Float = value) {
         val params = strip.layoutParams
-        params.height = (stripHeight * value).roundToInt()
-        strip.layoutParams = params
+        val height = (stripHeight * value).roundToInt()
+        if (params.height != height) {
+            params.height = height
+            strip.layoutParams = params
+        }
         strip.visibility = if (value == 0f) View.GONE else View.VISIBLE
-        strip.setPadding(0, (topPadding * padding).roundToInt(), 0, 0)
+        val inset = (topPadding * padding).roundToInt()
+        if (strip.paddingTop != inset) strip.setPadding(0, inset, 0, 0)
         strip.alpha = alpha
     }
 
@@ -318,15 +335,16 @@ internal class BatchPreviewStrip(
         expanded = open
         model.stripExpanded = open
         buildFold()
-        stripAnimation?.cancel()
         val end = if (open) 1f else 0f
         for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = open
-        if (!ValueAnimator.areAnimatorsEnabled()) resize(end)
-        else {
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            replaceAnimation(null)
+            resize(end)
+        } else {
             val fromHeight = strip.layoutParams.height.toFloat() / stripHeight
             val fromOpacity = strip.alpha
             val fromPadding = strip.paddingTop.toFloat() / topPadding.coerceAtLeast(1)
-            stripAnimation = ValueAnimator.ofFloat(0f, 200f).apply {
+            val animation = ValueAnimator.ofFloat(0f, 200f).apply {
                 duration = 200L
                 interpolator = LinearInterpolator()
                 addUpdateListener { frame ->
@@ -337,8 +355,14 @@ internal class BatchPreviewStrip(
                     }
                     resize(interpolate(fromHeight, 190f), interpolate(fromOpacity, 150f), interpolate(fromPadding, 200f))
                 }
-                start()
+                doOnEnd { ended ->
+                    if (stripAnimation === ended) {
+                        stripAnimation = null
+                        onResizeChanged?.invoke()
+                    }
+                }
             }
+            replaceAnimation(animation)
         }
         if (open) center()
     }
@@ -386,7 +410,7 @@ internal class BatchPreviewStrip(
 
     fun close() {
         thumbnailPopup?.dismiss()
-        stripAnimation?.cancel()
+        replaceAnimation(null)
         management?.dismiss()
         management = null
     }

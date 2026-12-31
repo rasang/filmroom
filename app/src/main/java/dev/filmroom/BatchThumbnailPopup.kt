@@ -48,7 +48,7 @@ internal class BatchThumbnailPopup(
         icon.setBounds(0, 0, dp(18), dp(18))
         setCompoundDrawablesRelative(icon, null, null, null)
         compoundDrawablePadding = dp(6)
-        gravity = Gravity.CENTER
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
         minimumHeight = dp(48)
         setPadding(dp(14), dp(6), dp(14), dp(6))
         includeFontPadding = false
@@ -62,22 +62,23 @@ internal class BatchThumbnailPopup(
         }
     }
 
-    private val copyAction = action(false, copy)
-    private val deleteAction = action(true, remove)
-    private val divider = View(host).apply { setBackgroundColor(0x33ffffff) }
-    private val button = LinearLayout(host).apply {
-        gravity = Gravity.CENTER
+    private val menu = LinearLayout(host).apply {
+        orientation = LinearLayout.VERTICAL
+        minimumWidth = dp(144)
         background = host.bpShape(surface, 13)
-        addView(copyAction, LinearLayout.LayoutParams(-2, -2))
-        addView(divider, LinearLayout.LayoutParams(dp(1), dp(18)))
-        addView(deleteAction, LinearLayout.LayoutParams(-2, -2))
+        addView(action(false, copy), LinearLayout.LayoutParams(-1, -2))
+        addView(View(host).apply { setBackgroundColor(0x26ffffff) }, LinearLayout.LayoutParams(-1, dp(1)).apply {
+            leftMargin = dp(14)
+            rightMargin = dp(14)
+        })
+        addView(action(true, remove), LinearLayout.LayoutParams(-1, -2))
     }
 
     init {
         tag = "batch-thumbnail-popup"
         setOnClickListener { dismiss() }
         addView(arrow, LayoutParams(dp(12), dp(12)))
-        addView(button, LayoutParams(-2, -2))
+        addView(menu, LayoutParams(-2, -2))
     }
 
     fun show() {
@@ -88,25 +89,8 @@ internal class BatchThumbnailPopup(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         // Use the preview column even when the editor has a separate parameter pane.
         val limit = (minOf(pane.width, MeasureSpec.getSize(widthMeasureSpec)) - dp(16)).coerceAtLeast(1)
-        fun naturalWidth(label: TextView) = android.text.Layout.getDesiredWidth(label.text, label.paint) +
-            label.compoundPaddingLeft + label.compoundPaddingRight
-        val stacked = naturalWidth(copyAction) + dp(2) + naturalWidth(deleteAction) > limit
-        val axis = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        if (button.orientation != axis) {
-            button.orientation = axis
-            (divider.layoutParams as LinearLayout.LayoutParams).apply {
-                width = if (stacked) -1 else dp(1)
-                height = if (stacked) dp(1) else dp(18)
-                leftMargin = if (stacked) dp(12) else 0
-                rightMargin = leftMargin
-            }
-            for (action in listOf(copyAction, deleteAction)) {
-                action.layoutParams.width = if (stacked) -1 else -2
-                action.gravity = if (stacked) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
-            }
-        }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-        if (button.measuredWidth > limit) button.measure(MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST),
+        if (menu.measuredWidth > limit) menu.measure(MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST),
             MeasureSpec.makeMeasureSpec(measuredHeight, MeasureSpec.AT_MOST))
     }
 
@@ -121,14 +105,14 @@ internal class BatchThumbnailPopup(
         getLocationInWindow(origin)
         area.offset(-origin[0], -origin[1])
         target.offset(-origin[0], -origin[1])
-        val w = button.measuredWidth
-        val h = button.measuredHeight
+        val w = menu.measuredWidth
+        val h = menu.measuredHeight
         val start = area.left + dp(8)
         val x = (target.centerX() - w / 2).coerceIn(start, maxOf(start, area.right - dp(8) - w))
         val above = target.top - dp(12) - h
         val below = above < area.top && target.bottom + dp(12) + h <= area.bottom
         val y = if (below) target.bottom + dp(12) else maxOf(0, above)
-        button.layout(x, y, x + w, y + h)
+        menu.layout(x, y, x + w, y + h)
         val inset = minOf(w / 2, dp(16))
         val tip = target.centerX().coerceIn(x + inset, x + w - inset)
         val ax = tip - arrow.measuredWidth / 2

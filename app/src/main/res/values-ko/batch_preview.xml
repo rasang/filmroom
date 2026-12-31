@@ -4,7 +4,7 @@
     <string name="bp_expand">사진 목록 펼치기</string>
     <string name="bp_add">사진 추가</string>
     <string name="bp_manage">사진 관리</string>
-    <string name="bp_group_only">그룹에서 제거</string>
+    <string name="bp_group_only">제거</string>
     <string name="bp_first">첫 번째 사진입니다</string>
     <string name="bp_last">마지막 사진입니다</string>
     <string name="bp_swipe">기본 배율에서 좌우로 밀어 사진 전환</string>

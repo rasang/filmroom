@@ -23,6 +23,14 @@ internal object HomeMotionLayout {
 internal class HomeMotionStage(
     context: Context, private val player: View, private val sceneAspect: () -> Float
 ) : FrameLayout(context) {
+    // Either animation can finish first. A playing viewfinder also needs its
+    // original buffer until the last frame, even after the UI has settled.
+    fun updateResize(toolsMoving: Boolean, stripMoving: Boolean, playing: Boolean, zoom: Float) {
+        // A zoomed surface has already clipped part of the scene. Scaling that
+        // clipped buffer into a larger viewport would expose black margins.
+        deferResize = zoom <= 1f && (toolsMoving || stripMoving || playing)
+    }
+
     var deferResize = false
         set(value) {
             if (field == value) return
@@ -66,9 +74,11 @@ internal class HomeMotionStage(
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         val w = player.measuredWidth
         val h = player.measuredHeight
-        val x = (width - w) / 2
-        val y = (height - h) / 2
-        player.layout(x,y,x+w,y+h)
+        // Keep physical SurfaceView bounds stable. Its matrix moves the buffer
+        // and is also the inverse transform used for a new pinch or tap.
+        player.layout(0, 0, w, h)
+        player.translationX = (width - w) * .5f
+        player.translationY = (height - h) * .5f
         // The surface includes letterboxing. Fit the actual scene, not the outer surface.
         val factor = if (deferResize && w > 0 && h > 0 && width > 0 && height > 0) {
             val aspect = sceneAspect()

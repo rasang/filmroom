@@ -114,7 +114,7 @@ class MainActivity:ComponentActivity() {
         homeMotionKind?.let{playHomeMotion(it)}
     }
     private var homeMotion:HomeMotionPreview?=null
-    private var homeMotionStage:View?=null
+    private var homeMotionStage:HomeMotionStage?=null
     private var homeMotionState:EditorUiState?=null
     private var homeMotionPreparingState:EditorUiState?=null
     private var homeMotionPrepare:Job?=null
@@ -653,9 +653,8 @@ class MainActivity:ComponentActivity() {
                 }
             })
         batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)
-        batchPanel.onResizeChanged = { moving ->
-            (homeMotionStage as? HomeMotionStage)?.deferResize = moving
-        }
+        batchPanel.onResizeChanged = { updateLiveResize() }
+        batchStrip.onResizeChanged = ::updateLiveResize
         photo.onPreviewTap={if(batchPanel.canFoldOnTap() && canSwipePreview())batchStrip.collapse()}
 
         val toolColumn=object : LinearLayout(this) {
@@ -853,13 +852,24 @@ class MainActivity:ComponentActivity() {
         finishComparePress()
     }
 
+    private fun updateLiveResize() {
+        val player = homeMotion ?: return
+        homeMotionStage?.updateResize(batchPanel.resizing, batchStrip.resizing,
+            player.isPlaying, player.saveViewport().scale)
+    }
+
     private fun handleHomeMotionTouch(event:MotionEvent):Boolean {
         if(model.state.value.compare){cancelHomeMotionHold();homeMotion?.cancelViewportGesture();return false}
         val live=homeMotion.takeIf{liveOwnsViewport()}
         live?.handleViewportTouch(event)
         when(event.actionMasked){
             MotionEvent.ACTION_DOWN->{
-                homeMotionRequestedAutoplay=false;homeMotion?.showCover();cancelHomeMotionHold();homeMotionHeld=false
+                // A down can become a panel swipe. Let playback continue until
+                // the tap is confirmed. A claimed swipe ends this stream with CANCEL.
+                homeMotionRequestedAutoplay=false
+                if (live?.isPlaying != true || !canSwipePreview()) homeMotion?.showCover()
+                cancelHomeMotionHold()
+                homeMotionHeld=false
                 homeMotionDownX=event.x;homeMotionDownY=event.y
                 val s = model.state.value
                 val kind = homeMotionKind
@@ -892,9 +902,12 @@ class MainActivity:ComponentActivity() {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (homeMotionHold != null || homeMotionWaiting)
                     HomeMotionLog.record(HomeMotionEvent.REJECT, homeMotionKind, HomeMotionReason.MULTITOUCH)
-                releaseHomeMotionHold()
+                if (!releaseHomeMotionHold() && live?.isPlaying == true) live.showCover()
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (releaseHomeMotionHold()) return true
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (releaseHomeMotionHold()) return true
+                if (event.actionMasked == MotionEvent.ACTION_UP && live?.isPlaying == true) live.showCover()
+            }
         }
         // While a Live cover owns the picture, never pan/zoom an invisible ordinary preview.
         return homeMotionHeld || live!=null
@@ -950,7 +963,7 @@ class MainActivity:ComponentActivity() {
                             homeMotionPreparingState=null
                             if(applied){
                                 homeMotionState=s
-                                if(batchPanel.resizing)homeMotionStage?.requestLayout()
+                                if (homeMotionStage?.deferResize == true) homeMotionStage?.requestLayout()
                                 if(homeMotionRequestedAutoplay)retained.replay()
                             }
                             else toast(dev.filmroom.i18n.L10n.text(R.string.home_motion_error))
@@ -964,14 +977,24 @@ class MainActivity:ComponentActivity() {
                         else if(ok && homeMotion===player)refreshHomeMotionDetail()
                     }
                     restoreHomeMotionViewport(player,s.photo?.cacheKey,kind)
-                    player.onViewportChanged={scale,moving->if(homeMotion===player){homeMotionViewportMoving=moving;if(liveOwnsViewport()){zoomFrames?.viewport(scale.toDouble(),moving);if(!moving)refreshHomeMotionDetail()}}}
+                    player.onPlaybackChanged = { if (homeMotion === player) updateLiveResize() }
+                    player.onViewportChanged = { scale, moving ->
+                        if (homeMotion === player) {
+                            homeMotionViewportMoving = moving
+                            updateLiveResize()
+                            if (liveOwnsViewport()) {
+                                zoomFrames?.viewport(scale.toDouble(),moving)
+                                if (!moving) refreshHomeMotionDetail()
+                            }
+                        }
+                    }
                     transferred=true;homeMotion=player;homeMotionState=s;homeMotionPreparingState=null;homeMotionPhotoKey=s.photo?.cacheKey
                     // Hide ordinary-photo detail and speculative prewarm, not the editor's
                     // whole-frame refinement: the visible Live cover also needs its sharp frame.
                     updateViewportVisibility();model.setPrewarmForeground(false)
                     val stage=HomeMotionStage(this@MainActivity,player) { player.sceneAspect }
-                    stage.deferResize = batchPanel.resizing
                     homeMotionStage=stage
+                    updateLiveResize()
                     homeMotionFrame.addView(stage,1,FrameLayout.LayoutParams(-1,-1).apply{bottomMargin=(photo.layoutParams as FrameLayout.LayoutParams).bottomMargin})
                     player.isClickable=false
                 }
@@ -1101,7 +1124,10 @@ class MainActivity:ComponentActivity() {
                 player.replaceSnapshot(snapshot){applied->
                     if(detailToken==homeMotionDetailToken && epoch==homeMotionEpoch && homeMotion===player){
                         if(homeMotionDetailPending===detail)homeMotionDetailPending=null
-                        if(applied)homeMotionDetailBitmap=detail
+                        if (applied) {
+                            homeMotionDetailBitmap = detail
+                            if (homeMotionStage?.deferResize == true) homeMotionStage?.requestLayout()
+                        }
                         if(zoomFrames?.bitmap!==detail)photo.post{refreshHomeMotionDetail()}
                     }
                 }

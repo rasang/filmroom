@@ -10,6 +10,7 @@ import android.view.ViewGroup
 import dev.filmroom.effects.EffectKind
 import dev.filmroom.effects.HomeMotionPreview
 import dev.filmroom.effects.HomeMotionSnapshot
+import dev.filmroom.effects.HomeMotionStage
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -142,7 +143,7 @@ class HomeMotionActivityHostTest {
         val held get()=field(a,"homeMotionHeld") as Boolean
         fun publish(state:EditorUiState){ flow.value=state;main.idle() }
         fun advance(ms:Long)=main.idleFor(Duration.ofMillis(ms))
-        fun send(action:Int,x:Float=110f) {
+        fun send(action:Int,x:Float=110f, y:Float=100f) {
             val now=SystemClock.uptimeMillis()
             if(action==MotionEvent.ACTION_DOWN)downTime=now
             val event=if(action==MotionEvent.ACTION_POINTER_DOWN) {
@@ -150,8 +151,48 @@ class HomeMotionActivityHostTest {
                 val positions=Array(2){i->MotionEvent.PointerCoords().apply{this.x=x+60f*i;y=100f;pressure=1f;size=1f}}
                 MotionEvent.obtain(downTime,now,action or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,
                     properties,positions,0,0,1f,1f,0,0,0,0)
-            } else MotionEvent.obtain(downTime,now,action,x,100f,0)
+            } else MotionEvent.obtain(downTime,now,action,x,y,0)
             try{assertTrue(photo.dispatchTouchEvent(event))}finally{event.recycle()}
+        }
+    }
+
+    @Test fun livePlaybackContinuesAcrossPanelSwipesAndStopsOnTap() = withReady { a ->
+        val press = Press(a)
+        val player = HomeMotionPreview(a, EffectKind.LIGHT_TABLE,
+            HomeMotionSnapshot.capture(press.ready, EffectKind.LIGHT_TABLE), false) {}
+        set(a, "homeMotionRefreshPosted", true)
+        set(a, "homeMotion", player)
+        set(a, "homeMotionState", press.ready)
+        set(a, "homeMotionPhotoKey", press.ready.photo!!.cacheKey)
+        try {
+            val panel = field(a, "batchPanel") as BatchPreviewPanel
+            val root = field(a, "root") as View
+            fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+            root.measure(exact(360), exact(780))
+            root.layout(0, 0, 360, 780)
+            val open = panel.height
+            assertTrue(open > 0)
+            player.replay()
+            fun swipe(from: Float, to: Float) {
+                press.send(MotionEvent.ACTION_DOWN, y = from)
+                assertTrue("Down can still be a swipe", player.isPlaying)
+                press.advance(30)
+                press.send(MotionEvent.ACTION_MOVE, y = (from + to) / 2)
+                assertTrue(panel.resizing)
+                press.advance(30)
+                press.send(MotionEvent.ACTION_UP, y = to)
+                press.advance(380)
+                assertFalse(press.held || press.waiting)
+                assertTrue(player.isPlaying)
+            }
+            swipe(100f, 210f)
+            swipe(210f, 100f)
+            press.send(MotionEvent.ACTION_DOWN)
+            press.send(MotionEvent.ACTION_UP)
+            assertFalse(player.isPlaying)
+        } finally {
+            set(a, "homeMotion", null)
+            player.close()
         }
     }
 
@@ -291,7 +332,7 @@ class HomeMotionActivityHostTest {
         for(kind in listOf(EffectKind.LIGHT_TABLE,EffectKind.OPTICAL_LEAK))withReady{a->
             val vm=MainActivity::class.java.getDeclaredMethod("getModel").apply{isAccessible=true}.invoke(a) as EditorViewModel
             val frozen=vm.state.value
-            val stage=View(a)
+            val stage=HomeMotionStage(a, View(a)) { 4f/3f }
             val parent=a.findViewById<ViewGroup>(android.R.id.content)
             parent.addView(stage)
             val stageIndex=parent.indexOfChild(stage)
