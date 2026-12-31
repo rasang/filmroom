@@ -26,7 +26,7 @@ jobs:
           path: |
             ~/.cargo/registry
             native/target
-          key: preview-time-18-${{ github.sha }}-${{ matrix.order }}
+          key: preview-proof-18-${{ github.sha }}-${{ matrix.order }}
           restore-keys: |
             preview-matrix-18-
             preview-rust-18-

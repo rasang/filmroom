@@ -1131,6 +1131,10 @@ mod tests {
             assert_eq!(before,gpu.backend.thread_submits());
             assert!(spektrafilm_gpu::finite_f32(&proof.rgb));
             let center=start.elapsed();
+            // The first display tile is already published. Keep those exact
+            // pixels even if later tiles evict the native proof from the LRU.
+            assert_eq!(proof.sample_rect,gpu.payload(grid.proof_rect));
+            assert!(rendered.insert(grid.proof_rect,proof.rgb).is_none());
             let collect=|m:&DetailPerformance|[
                 m.film_log_blocks,m.film_log_pixels,m.film_log_hit_pixels,
                 m.scatter_pixels,m.box_pixels,m.reused_rows,m.gpu_submit_delta
@@ -1156,18 +1160,21 @@ mod tests {
             for y in view.y/gpu.core_height..=(view.y+view.h-1)/gpu.core_height {
                 for x in view.x/gpu.core_width..=(view.x+view.w-1)/gpu.core_width {
                     let core=gpu.core(x,y);
-                    let r=gpu.payload(core);
-                    let mut tile=vec![f32::NAN;r.w*r.h*3];
-                    let report=ctx.render_region_into_measured(core,&mut tile,&token).unwrap().unwrap();
-                    for (n,amount) in work.iter_mut().zip(collect(&report)) {*n+=amount;}
-                    assert!(spektrafilm_gpu::finite_f32(&tile));
-                    assert!(rendered.insert(core,tile).is_none());
+                    if core!=grid.proof_rect {
+                        let r=gpu.payload(core);
+                        let mut tile=vec![f32::NAN;r.w*r.h*3];
+                        let report=ctx.render_region_into_measured(core,&mut tile,&token).unwrap().unwrap();
+                        for (n,amount) in work.iter_mut().zip(collect(&report)) {*n+=amount;}
+                        assert!(spektrafilm_gpu::finite_f32(&tile));
+                        assert!(rendered.insert(core,tile).is_none());
+                    }
                     covered+=((core.x+core.w).min(view.x+view.w)-core.x.max(view.x))
                         *((core.y+core.h).min(view.y+view.h)-core.y.max(view.y));
                     cells+=1;
                 }
             }
             assert_eq!(covered,view.w*view.h);
+            assert_eq!(rendered.len(),cells);
             assert!(cells<=128 && gpu.backend.is_healthy());
             eprintln!("COLD_NATIVE_50MP {stock} {mm}mm {route} mask={mask} split={} cells={cells} center={center:?} complete={:?} field={:?} proof={:?} [blocks,log_px,hit_px,scatter_px,box_px,rows,submits] proof_work={proof_work:?} complete_work={work:?}",
                 gpu.split.is_some(),start.elapsed(),gpu.performance.global_fields_ms,gpu.performance.proof_tile_ms);
