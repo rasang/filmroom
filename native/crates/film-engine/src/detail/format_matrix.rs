@@ -24,6 +24,11 @@ const BINDING: u64 = 128 << 20;
 const VIEW: Rect = Rect { x: 2039, y: 2981, w: 2048, h: 2200 };
 const META: u64 = std::mem::size_of::<DiffusionScatteredFields>() as u64;
 
+fn highlights(pipe:&Pipeline)->bool {
+    let h=&pipe.params.film_render.halation;
+    h.boost_ev!=0. || h.headroom_active()
+}
+
 fn config(params: MobileParams) -> DetailConfig {
     DetailConfig {
         original_grid: true, original_patch_only: true, region_output: true, gpu_attempt: true,
@@ -43,7 +48,15 @@ fn original(pipe: &Pipeline, c: &DetailConfig, halo: u32, suffix: u32, work: u64
     let prepass = gpu::original_prepass(pipe,[w,h],budget,BINDING,work)?;
     let ordinary = plan(halo, fields);
     let staged = if gpu::prefer_split(halo,ordinary.as_ref()) {
-        wide_preview::original_plan(pipe, [w,h], budget, BINDING, fields)
+        if crate::preview_experiment::v18() && pipe.gpu_diffusion_plans(w,h).1.is_some() {
+            // The camera prepass above sees both fields. Only the split front
+            // for print-linear taps receives a pipeline without the enlarger.
+            let mut front=pipe.clone();
+            front.params.enlarger.diffusion_filter.active=false;
+            wide_preview::original_plan(&front,[w,h],budget,BINDING,fields)
+        } else {
+            wide_preview::original_plan(pipe,[w,h],budget,BINDING,fields)
+        }
     } else { None };
     let radius = if staged.is_some() {suffix} else {halo};
     let tile = staged.or(ordinary)?;
@@ -122,7 +135,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                         let work = pipe.gpu_preview_diffusion_working_bytes(w, h).unwrap() + META;
                         let fields = pipe.gpu_diffusion_retained_bytes(w, h).unwrap() + META;
                         let physical = pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
-                        let key = (i, prefix, suffix, camera, work, fields, physical, route);
+                        let key = (i, prefix, suffix, camera, work, fields, physical, route,highlights(&pipe));
                         if edge == 8192 {
                             c.width = w;
                             c.height = h;
@@ -248,7 +261,7 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
                         let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
                         // Only the integer search is memoized, and only when
                         // both phase supports and all admitted charges match.
-                        let key=(i,prefix,suffix,d,work,fields,physical,route);
+                        let key=(i,prefix,suffix,d,work,fields,physical,route,highlights(&pipe));
                         let result=*plans.entry(key).or_insert_with(|| {
                             if bpp==0 {
                                 c.width=w;
@@ -690,16 +703,14 @@ fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
                         } else {(old,original_fields)};
                         assert!(fields<=work && work<=old);
                         let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
-                        let key=(prefix,suffix,a,b,physical,work,old,fields,route);
+                        let key=(prefix,suffix,a,b,physical,work,old,fields,route,highlights(&pipe),cam.as_ref().map(|p|p.d));
                         let (prior,current)=*plans.entry(key).or_insert_with(|| {
                             assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
                             let prior=crate::preview_experiment::with_mask(31,||{
                                 assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,old);
                                 original(&pipe,&c,halo,suffix,old,original_fields)
                             });
-                            pipe.params.enlarger.diffusion_filter.active=false;
                             let current=original(&pipe,&c,halo,suffix,work,fields);
-                            pipe.params.enlarger.diffusion_filter.active=pi>0;
                             (prior,current)
                         });
                         totals[pi]+=1;
@@ -753,4 +764,38 @@ fn original_front_releases_its_rgb_tiles_before_large_dual_blurs() {
     assert!(gpu::original_prepass(&pipe,SOURCE,512,BINDING,0).is_none());
     assert!(gpu::original_prepass(&pipe,SOURCE,512,BINDING,u64::MAX).is_none());
     eprintln!("DUAL_PREPASS old_tiles={} new_tiles={} peak={}",count(prior),count(plan),plan.estimated_bytes);
+}
+
+#[test]
+fn original_camera_keeps_responsive_strips_without_starving_narrow_budgets() {
+    let mut c=config(MobileParams::default());
+    c.params.film_stock="kodak_portra_400".into();
+    c.params.paper_stock="kodak_2383".into();
+    c.params.output_route="direct".into();
+    c.params.film_format_mm=120.;
+    c.params.diffusion_filter="black_pro_mist".into();
+    c.params.diffusion_strength=0.5;
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let film=load_profile_by_name(&data,&c.params.film_stock).unwrap();
+    let paper=load_profile_by_name(&data,&c.params.paper_stock).unwrap();
+    let mut p=c.params.preview_runtime_for_film(&film);
+    p.camera.pixel_size_um_override=Some(120000./8192.);
+    let pipe=Pipeline::new(film,paper,p.clone()).with_params(p).with_export_optics();
+    for [w,h] in [SOURCE,[8192,6144]] {
+        let (cam,enl)=pipe.gpu_diffusion_plans(w,h);
+        assert_eq!(cam.unwrap().d,4);
+        assert!(!highlights(&pipe) && enl.is_none());
+        let work=pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META;
+        for budget in [448,512] {
+            let old=crate::gpu_export::original_tile_plan(w,h,0,budget,BINDING,work).unwrap();
+            let current=gpu::original_prepass(&pipe,[w,h],budget,BINDING,work).unwrap();
+            assert_eq!((old.width,current.width),(w,w));
+            assert!(current.estimated_bytes <= u64::from(budget)<<20);
+            if budget==512 {
+                assert_eq!(current.rows,old.rows);
+            } else {
+                assert!(current.rows>old.rows);
+            }
+        }
+    }
 }

@@ -351,7 +351,7 @@ pub(super) fn original_prepass(pipe:&Pipeline,[w,h]:[u32;2],budget:u32,binding:u
     if peak>u64::from(budget)*MIB as u64 {return None;}
     let (cam,enl)=pipe.gpu_diffusion_plans(w,h);
     let (halo,live)=if crate::preview_experiment::v18() {
-        let pixels=cam.map_or(0,|p|u64::from(p.small_w)*u64::from(p.small_h));
+        let pixels=cam.as_ref().map_or(0,|p|u64::from(p.small_w)*u64::from(p.small_h));
         let live=pipe.gpu_halation_working_bytes(w,h)?.checked_add(pixels.checked_mul(24)?)?
             .checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64)?;
         if live>work {return None;}
@@ -361,6 +361,22 @@ pub(super) fn original_prepass(pipe:&Pipeline,[w,h]:[u32;2],budget:u32,binding:u
         (halo,work)
     };
     let mut plan=crate::gpu_export::original_tile_plan(w,h,halo,budget,binding,live).ok()?;
+    // Fewer submits need not mean a quicker first tile. For a single camera
+    // scan keep the established, smaller upload when it still covers at least
+    // half as many complete box rows. Only use aligned full-width strips here.
+    // Two-pass highlights, odd edges and the print tap keep the phased plan.
+    let glow=&pipe.params.film_render.halation;
+    if live<work && enl.is_none() && w.max(h)>3072 && !plan.whole && plan.width==w
+        && glow.boost_ev==0. && !glow.headroom_active()
+        && let Some(d)=cam.as_ref().map(|p|p.d).filter(|d|(2..=32).contains(d))
+        && w%d==0
+        && let Ok(old)=crate::gpu_export::original_tile_plan(w,h,0,budget,binding,work)
+        && old.width==w && old.rows>=d && old.rows<plan.rows
+        && old.rows/d >= (plan.rows/d).div_ceil(2)
+        && u64::from(w)*u64::from(old.rows/d*d)>=crate::gpu_export::ZOOM_DISPATCH_PIXELS/2
+    {
+        plan=old;
+    }
     plan.estimated_bytes=plan.estimated_bytes.max(peak);
     Some(plan)
 }
