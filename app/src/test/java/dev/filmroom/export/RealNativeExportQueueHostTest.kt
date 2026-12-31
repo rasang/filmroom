@@ -349,4 +349,62 @@ class RealNativeExportQueueHostTest {
         assertEquals(ExportJobState.CANCELLED,queue.store.get(waiting.id)!!.state);assertEquals(before,media.inserts)
         assertTrue(source.exists())
     }
+
+    @Test fun batchStopResumeWithRealFrozenInputsAndNoDuplicateOutputs()=runBlocking {
+        assumeTrue("Opt-in requires Linux host JNI libraries",System.getenv("FILMROOM_HOST_JNI_DIR")!=null)
+        assertNull(NativeFilmBridge.loadError);assertTrue(NativeCodecBridge.available)
+        val app=ApplicationProvider.getApplicationContext<Application>()
+        File(app.filesDir,"export-jobs").deleteRecursively()
+        shadowOf(app.getSystemService(ActivityManager::class.java)).setMemoryInfo(ActivityManager.MemoryInfo().apply{availMem=4L*1024*1024*1024;threshold=128L*1024*1024;lowMemory=false})
+        ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000)
+        ShadowStatFs.registerStats(app.cacheDir.path,4096,1_000_000,1_000_000)
+        val media=Media();media.attachInfo(app,android.content.pm.ProviderInfo().apply{authority=MediaStore.AUTHORITY})
+        ShadowContentResolver.registerProviderInternal(MediaStore.AUTHORITY,media)
+        app.getSharedPreferences("filmroom-pending-exports",0).edit().clear().commit()
+        val data=ByteBuffer.allocate(32*24*12).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(32*24){i->data.putFloat(.02f+.4f*(i%32)/31);data.putFloat(.18f);data.putFloat(.07f)}
+        val source=File(app.cacheDir,"real-source.rgb").apply{writeBytes(data.array())}
+        val photo=PhotoSource(source,"fixture","image/dng",32,24,source.length(),linearFile=source)
+        var queue=ExportQueue(app)
+
+        val batch=ExportJobStore.newId()
+        val jobs=(0..2).map { idx ->
+            val settings=EditorState(brightness=(idx-1)*0.75f)
+            val job=queue.enqueue(photo,settings,ExportFormat.JPEG,null,95,batch=BatchTag(batch,idx,3))
+            if(idx==0) withTimeout(60000) { queue.runPending{} }
+            job
+        }
+        queue.finishBatchIntake(batch)
+        assertEquals(1,media.inserts)
+        val before=checkNotNull(queue.store.get(jobs[0].id)?.mediaUri)
+        queue.cancelBatch(batch,allowResume=true)
+        val resumed=ExportQueue(app)
+        for(item in jobs.drop(1)) {
+            val job=checkNotNull(resumed.store.get(item.id))
+            assertTrue(job.batchRetryable)
+            assertTrue(job.retainedBatchInput)
+            assertArrayEquals(data.array(),File(resumed.store.directory(job.id),"input.rgb").readBytes())
+            resumed.retry(job.id)
+        }
+        withTimeout(120000) { resumed.runPending{} }
+        assertEquals(before,resumed.store.get(jobs.first().id)?.mediaUri)
+        assertEquals(3,media.inserts)
+        assertEquals(3,media.rows.size)
+        val seen=mutableSetOf<String>()
+        val files=jobs.map { item ->
+            val ready=checkNotNull(resumed.store.get(item.id))
+            assertEquals(ready.message,ExportJobState.COMPLETED,ready.state)
+            assertEquals(item.parameters.brightness,ready.parameters.brightness)
+            assertTrue(seen.add(checkNotNull(ready.mediaUri)))
+            assertEquals(item.batch,ready.batch)
+            val uri=Uri.parse(ready.mediaUri)
+            assertEquals(0,media.rows[uri]!!.getAsInteger(MediaStore.MediaColumns.IS_PENDING).toInt())
+            assertFalse(File(resumed.store.directory(item.id),"input.rgb").exists())
+            val file=media.file(uri)
+            verify(file, ExportFormat.JPEG)
+            file.readBytes()
+        }
+        assertArrayEquals(data.array(),source.readBytes())
+        assertFalse(files.first().contentEquals(files.last()))
+    }
 }

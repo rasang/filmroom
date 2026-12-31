@@ -1,4 +1,4 @@
-name: Filmroom batch V6 verification
+name: Filmroom native batch export verification
 on:
   push:
     branches: ['review/batch-v6-4e956d9']
@@ -53,20 +53,25 @@ jobs:
               done
             done
           done
-      - name: Compile editor and resources
-        run: bash gradlew :app:compileDebugKotlin --max-workers=2
-      - name: Verify editor and exports
+      - name: Build Linux JNI engine
         run: |
-          bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
-            --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
-            --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
-            --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
-            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*' \
-            --tests '*EditorQueueHandoffHostTest' --tests '*EditorRotationHostTest' --tests '*EditorToolbarSpacingHostTest' \
-            --tests '*LocaleImportRetentionHostTest' --tests '*ImportDescriptionHostTest' --tests '*OriginalSizeExportDefaultHostTest' \
-            --tests '*ExportProgressDialogHostTest' --tests '*PendingExportCancellationTest' --tests '*ExportCompletion*' \
-            --tests '*PreviewSchedulingHostTest' --tests '*PreviewRefinementHostTest' --tests '*PreviewHistogramActivityHostTest' \
-            --tests '*PreviewTrialTest' --tests '*HomeMotionActivityHostTest' --tests '*ExportHistory*HostTest'
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install 1.94.0 --profile minimal
+          cd native
+          cargo +1.88.0 build -p film-engine --locked --release --features precision-f64 --lib -j 3
+      - name: Build libjxl and codecs for Linux
+        run: |
+          set -eo pipefail
+          prefix=$(LIBJXL_JOBS=3 bash third-party/libjxl/build.sh host)
+          cd codecs
+          FILM_JXL_PREFIX="$prefix" cargo +1.94.0 build --locked --offline --release --lib -j 3
+      - name: Run real engine, encoder and batch queue
+        run: |
+          export FILMROOM_HOST_JNI_DIR="$RUNNER_TEMP/filmroom"
+          mkdir -p "$FILMROOM_HOST_JNI_DIR"
+          ln -s "$PWD/native/target/release/libfilm_engine.so" "$FILMROOM_HOST_JNI_DIR/"
+          ln -s "$PWD/codecs/target/release/libfilm_codecs.so" "$FILMROOM_HOST_JNI_DIR/"
+          bash gradlew --max-workers=2 -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests '*RealNativeExportQueueHostTest'
       - name: Test summary
         if: always()
         run: |
@@ -79,8 +84,3 @@ jobs:
                   if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
               for f in t.iter('failure'): print(f.text[:1800])
           PY
-      - name: Repeat queue navigation and cancellation in a fresh test process
-        run: |
-          bash gradlew :app:testDebugUnitTest --max-workers=2 \
-            --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
-            --tests '*BatchQueueHostTest' --tests '*BatchSessionHostTest'
