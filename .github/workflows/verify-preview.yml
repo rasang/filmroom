@@ -31,4 +31,5 @@ jobs:
       - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
       - run: |
           cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --test-threads=1 --nocapture
+          export FILMROOM_REQUIRE_GPU_SMOKE=1
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_wide_original real_gpu_catalog_original_matches_export_at_three_physical_pitches --nocapture

@@ -1137,6 +1137,7 @@ mod tests {
             ("cinestill_800t","print",2053u32,83u32,8.),
             ("cinestill_800t","print",4099,297,8.),
             ("cinestill_800t","print",4099,297,18.08),
+            ("cinestill_800t","print",4099,297,18.64),
             ("kodak_trix","direct",8192,147,8.),
             ("kodak_portra_400","direct",6147,189,9.),
         ] {
@@ -1165,8 +1166,22 @@ mod tests {
                 let maximum=tap.data.iter().map(|v|*v as f32).fold(0f32,f32::max);
                 assert_eq!(gpu.fields.highlight_max_raw,Some(maximum));
             }
+            // A shared field can hide a reduction or scatter error on both
+            // sides. Construct an independent full-frame export reference.
+            let read=|x:u32,y:u32,width:u32,height:u32| {
+                let mut values=Vec::with_capacity((width*height*3)as usize);
+                for row in y..y+height {
+                    let offset=((row*w+x)*3) as usize;
+                    values.extend_from_slice(&input[offset..offset+width as usize*3]);
+                }
+                Some(values)
+            };
+            let independent=ctx.pipe.diffusion_scattered_fields_gpu_tiled_controlled(
+                w,h,w,h,read,||true,gpu.backend).unwrap();
+            assert_eq!(independent.highlight_max_raw,gpu.fields.highlight_max_raw);
             let full=ctx.pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
-                TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,Some(&gpu.fields),||true).unwrap();
+                TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,Some(&independent),||true).unwrap();
+            let mut levels=0u8;
             let mut max=0f32;
             let mut sum=0f64;
             let mut count=0;
@@ -1179,6 +1194,7 @@ mod tests {
                       Rect{x:w as usize-83,y:3,w:83,h:h as usize-3}] {
                 let region=ctx.render_region(r,&token).unwrap();
                 let a=region.sample_rect;
+                let mut reference_rgb=Vec::with_capacity(region.rgb.len());
                 for y in 0..a.h {
                     for x in 0..a.w {
                         let i=((a.y+y)*w as usize+a.x+x)*3;
@@ -1187,6 +1203,7 @@ mod tests {
                             [v[0] as f64,v[1] as f64,v[2] as f64],&ctx.pipe.params.io.output_color_space);
                         for channel in 0..3 {
                             let reference=(rgb[channel]*2f64.powf(c.params.brightness_ev)) as f32;
+                            reference_rgb.push(reference);
                             let err=(reference-region.rgb[(y*a.w+x)*3+channel]).abs();
                             max=max.max(err);
                             sum+=err as f64;
@@ -1194,9 +1211,16 @@ mod tests {
                         }
                     }
                 }
+                let encoded=crate::mobile::linear_srgb_to_rgba8(&reference_rgb);
+                let actual=crate::mobile::linear_srgb_to_rgba8(&region.rgb);
+                assert_eq!(actual.len(),encoded.len());
+                for (i,(&a,&b)) in actual.iter().zip(&encoded).enumerate() {
+                    if i%4==3 {assert_eq!(a,b);} else {levels=levels.max(a.abs_diff(b));}
+                }
             }
             let mean=sum/count as f64;
-            eprintln!("WIDE_ORIGINAL {stock} samples={count} peak={max} mean={mean}");
+            eprintln!("INDEPENDENT_WIDE {stock} {mm}mm {w}x{h} samples={count} peak={max} mean={mean} srgb={levels}");
+            assert!(count>0 && levels<=1);
             assert!(max<0.002 && mean<0.00002);
             ctx.clear_cache().unwrap();
             if let Some(state)=&gpu.split {assert!(state.lock().unwrap().empty());}
