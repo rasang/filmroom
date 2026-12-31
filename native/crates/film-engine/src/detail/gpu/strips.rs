@@ -11,7 +11,7 @@ use std::sync::{
 
 const MAX_PIXELS: u64 = 1024 * 1024;
 const STACK_BYTES: usize = MIB / 2;
-const CHUNK: usize = 128 * 1024; // f32 values
+const CHUNK: usize = 512 * 1024; // f32 values (2 MiB)
 
 pub(crate) fn admitted(cache: usize, empty: bool, pixels: u64) -> bool {
     // Current CPU+GPU strip remains in its tile envelope. Reserve a second

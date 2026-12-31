@@ -5,7 +5,7 @@
 use super::*;
 use rayon::prelude::*;
 
-const WORKERS: usize = 4;
+const WORKERS: usize = 6;
 const MAX_PADDED_PIXELS: usize = 131_072;
 const MAX_BAND_BYTES: usize = 3 * 1024 * 1024;
 
@@ -19,6 +19,7 @@ fn layout(width: u16) -> (u16, u16) {
 
 struct Band {
     bytes: Vec<u8>,
+    raw: Vec<u8>,
     scan: usize,
     clipped: u64,
 }
@@ -74,17 +75,31 @@ pub(super) fn try_encode(
     }
     let count = std::thread::available_parallelism().ok()?.get().min(WORKERS);
     if count < 2 { return None; }
-    // Reserve before touching the destination. Even four workers plus 1 MiB
-    // stacks, RGB rows and 8-line YCbCr storage fit the fixed 32 MiB allowance.
+    let (rows, _) = layout(p.width as u16);
+    let band_raw_bytes = usize::from(rows) * p.width as usize * 12;
+    // Reserve before touching the destination. Up to 6 workers with 1 MiB stacks,
+    // 3 MiB output bands, and optional reusable band-read buffers stay strictly <= 32 MiB.
+    let use_band_raw = count * (1024 * 1024 + MAX_BAND_BYTES + band_raw_bytes) <= 32 * 1024 * 1024;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(count)
         .stack_size(1024 * 1024).build().ok()?;
     let mut bands = Vec::with_capacity(count);
     for _ in 0..count {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(MAX_BAND_BYTES).ok()?;
-        bands.push(Band { bytes, scan: 0, clipped: 0 });
+        let mut raw = Vec::new();
+        if use_band_raw {
+            raw.try_reserve_exact(band_raw_bytes).ok()?;
+            raw.resize(band_raw_bytes, 0);
+        }
+        bands.push(Band { bytes, raw, scan: 0, clipped: 0 });
     }
-    Some(encode(&pool, &mut bands, input, out, p, cancel, icc, progress))
+    let mut buffered = BufWriter::with_capacity(64 * 1024, out);
+    let result = encode(&pool, &mut bands, input, &mut buffered, p, cancel, icc, progress)
+        .and_then(|clipped| {
+            buffered.flush().map_err(|e| io_error(e, "encode"))?;
+            Ok(clipped)
+        });
+    Some(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -94,6 +109,7 @@ fn encode(
 ) -> Result<u64> {
     let (rows, interval) = layout(p.width as u16);
     let height = p.height as u16;
+    let row_bytes = p.width as usize * 12;
     let total = usize::from(height.div_ceil(rows));
     let mut clipped = 0;
     let mut first = 0;
@@ -101,15 +117,34 @@ fn encode(
         let n = bands.len().min(total - first);
         pool.install(|| bands[..n].par_iter_mut().enumerate().try_for_each(|(i, band)| -> Result<()> {
             if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "encode")); }
-            let start = (first + i) as u16 * rows;
+            let band_idx = first + i;
+            let start = band_idx as u16 * rows;
+            let end = height.min(start + rows);
+            let band_len = usize::from(end - start) * row_bytes;
             band.bytes.clear();
             let reason = Rc::new(RefCell::new(None));
-            let mut writer = BufWriter::with_capacity(65536, &mut *band);
-            let count = encode_rows(input, &mut writer, p, start..height.min(start + rows),
-                interval, cancel, reason, icc, &|_, _, _| {})?;
-            writer.flush().map_err(|e| io_error(e, "encode"))?;
-            drop(writer);
-            band.clipped = count;
+            // Only band 0 emits the header + ICC profile; later bands discard
+            // everything before SOS, so skipping ICC avoids 500+ redundant copies.
+            let band_icc = if band_idx == 0 { Some(icc) } else { None };
+            // Pre-read the whole band in one pread syscall (16x fewer syscalls,
+            // zero mmap page faults, zero TLB shootdowns, zero per-band allocs).
+            let mut raw = std::mem::take(&mut band.raw);
+            let band_slice = if raw.len() >= band_len {
+                let offset = u64::from(start) * row_bytes as u64;
+                if let Err(e) = read_at_all(input, &mut raw[..band_len], offset) {
+                    band.raw = raw;
+                    return Err(io_error(e, "encode"));
+                }
+                Some(&raw[..band_len])
+            } else {
+                None
+            };
+            let count = encode_rows_with_band(
+                input, band_slice, band, p, start..end,
+                interval, cancel, reason, band_icc, &|_, _, _| {},
+            );
+            band.raw = raw;
+            band.clipped = count?;
             band.scan = fix_header(&mut band.bytes, height, interval)?;
             Ok(())
         }))?;
@@ -139,7 +174,7 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let cancel = AtomicBool::new(false);
         let path = std::env::temp_dir().join(format!("film-jpeg-bands-{}", std::process::id()));
-        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], scan: 0, clipped: 0 }).collect();
+        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], raw: vec![], scan: 0, clipped: 0 }).collect();
         for (w, h, quality, space) in [
             (513, 579, 95, "sRGB"), // wrap RST7, partial MCU and final worker group
             (1024, 256, 85, "Display P3"),

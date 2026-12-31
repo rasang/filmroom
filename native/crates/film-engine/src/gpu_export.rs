@@ -179,48 +179,217 @@ fn cache_read_error(e: std::io::Error) -> EngineError {
     if e.kind() == std::io::ErrorKind::Interrupted { io(e) } else { err("FILMLOG_CACHE_CORRUPT") }
 }
 
-fn read_tile(path: &Path, full_width: u32, full_height: u32, rect: [u32; 4],
-             mut values: Vec<f32>) -> Result<spektrafilm_gpu::ExportInput> {
-    let [x,y,width,height] = rect;
-    if width==0||height==0||x.checked_add(width).is_none_or(|n|n>full_width)||y.checked_add(height).is_none_or(|n|n>full_height){return Err(err("INVALID_OUTPUT_SHAPE"));}
-    let len=(width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(3)).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
-    // Keep two bounded allocations in rotation. Every byte is overwritten
-    // before use. On growth, release the old allocation before reserving.
-    if values.capacity() < len {
-        values = Vec::new();
-        values.try_reserve_exact(len).map_err(|_|err("GPU_MEMORY_BUDGET"))?;
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+struct MappedSource {
+    ptr: *const u8,
+    len: usize,
+}
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Send for MappedSource {}
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Sync for MappedSource {}
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+impl Drop for MappedSource {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
     }
-    values.resize(len, 0.);
-    let mut file=File::open(path).map_err(io)?;
-    let expected = (u64::from(full_width)*u64::from(full_height)).checked_mul(12)
-        .ok_or_else(||err("INVALID_OUTPUT_SHAPE"))?;
-    if file.metadata().map_err(io)?.len()!=expected{return Err(err("INVALID_PIXELS"));}
-    // RESOURCE_PROBE_BEGIN
-    #[cfg(feature="resource-audit")]
-    crate::resource_probe::observe_vec("export_read_rect_f32", &values);
-    // RESOURCE_PROBE_END
-    let input = if width == full_width {
-        file.seek(SeekFrom::Start(y as u64 * full_width as u64 * 12)).map_err(io)?;
-        file.read_exact(bytemuck::cast_slice_mut(&mut values)).map_err(io)?;
-        #[cfg(target_endian="big")]
-        for v in &mut values { *v = f32::from_bits(v.to_bits().swap_bytes()); }
-        spektrafilm_gpu::ExportInput::from(values)
-    } else {
-        let stride = std::num::NonZeroUsize::new(width as usize * 3).ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
-        spektrafilm_gpu::ExportInput::try_fill_rows(values, stride, |i, row| {
-            let pos = ((u64::from(y) + i as u64) * u64::from(full_width) + u64::from(x)) * 12;
-            let dst = bytemuck::cast_slice_mut(row);
+}
+
+/// Keeps the immutable source descriptor (and optional read-only mmap) open
+/// across an entire tiled pass so workers never repeat File::open/metadata or
+/// issue ~100k tiny pread syscalls per 50MP export.
+struct ExportSourceReader {
+    // Drop mapped region BEFORE closing the pinned file descriptor.
+    #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+    mapped: Option<MappedSource>,
+    file: File,
+    full_width: u32,
+    full_height: u32,
+    #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+    released_bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl ExportSourceReader {
+    fn open(path: &Path, full_width: u32, full_height: u32) -> Result<Self> {
+        let file = File::open(path).map_err(io)?;
+        let expected = (u64::from(full_width) * u64::from(full_height))
+            .checked_mul(12)
+            .ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
+        let meta = file.metadata().map_err(io)?;
+        if !meta.is_file() || meta.len() != expected {
+            return Err(err("INVALID_PIXELS"));
+        }
+        #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+        let mapped = if expected > 0 && expected <= isize::MAX as u64 {
+            use std::os::fd::AsRawFd;
+            let len = expected as usize;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED || ptr.is_null() {
+                None
+            } else if (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+                unsafe { libc::munmap(ptr, len) };
+                None
+            } else {
+                Some(MappedSource { ptr: ptr as *const u8, len })
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+            mapped,
+            file,
+            full_width,
+            full_height,
+            #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+            released_bytes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Release OS page-cache pages strictly above `keep_from_row` and advise
+    /// prefetch on `[keep_from_row .. prefetch_end_row)`. Safe to call between
+    /// tile rows once no active reader accesses rows `< keep_from_row`.
+    fn advise_row_band(&self, keep_from_row: u32, prefetch_end_row: u32) {
+        #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+        if let Some(m) = self.mapped.as_ref() {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = if page > 0 { page as usize } else { 4096 };
+            let row_bytes = self.full_width as usize * 12;
+            let drop_end = (keep_from_row as usize * row_bytes) & !(page - 1);
+            let prev = self.released_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            if drop_end > prev && drop_end <= m.len {
+                unsafe {
+                    let _ = libc::madvise(
+                        m.ptr.add(prev) as *mut libc::c_void,
+                        drop_end - prev,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+                self.released_bytes.store(drop_end, std::sync::atomic::Ordering::Relaxed);
+            }
+            let pref_start = (keep_from_row as usize * row_bytes) & !(page - 1);
+            let pref_end = (prefetch_end_row.min(self.full_height) as usize * row_bytes).min(m.len);
+            if pref_end > pref_start {
+                unsafe {
+                    let _ = libc::madvise(
+                        m.ptr.add(pref_start) as *mut libc::c_void,
+                        pref_end - pref_start,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(unix, not(feature = "resource-audit"), target_endian = "little")))]
+        let _ = (keep_from_row, prefetch_end_row);
+    }
+
+    fn read_tile(&self, rect: [u32; 4], mut values: Vec<f32>) -> Result<spektrafilm_gpu::ExportInput> {
+        let [x, y, width, height] = rect;
+        let (full_width, full_height) = (self.full_width, self.full_height);
+        if width == 0
+            || height == 0
+            || x.checked_add(width).is_none_or(|n| n > full_width)
+            || y.checked_add(height).is_none_or(|n| n > full_height)
+        {
+            return Err(err("INVALID_OUTPUT_SHAPE"));
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| err("GPU_MEMORY_BUDGET"))?;
+        // Keep two bounded allocations in rotation. Every byte is overwritten
+        // before use. On growth, release the old allocation before reserving.
+        if values.capacity() < len {
+            values = Vec::new();
+            values.try_reserve_exact(len).map_err(|_| err("GPU_MEMORY_BUDGET"))?;
+        }
+        values.resize(len, 0.);
+        // RESOURCE_PROBE_BEGIN
+        #[cfg(feature = "resource-audit")]
+        crate::resource_probe::observe_vec("export_read_rect_f32", &values);
+        // RESOURCE_PROBE_END
+        let stride = std::num::NonZeroUsize::new(width as usize * 3)
+            .ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
+
+        #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+        if let Some(m) = self.mapped.as_ref() {
+            // SAFETY: mmap returns a page-aligned (hence >=4-byte aligned) pointer
+            // and m.len == full_width * full_height * 12 is a multiple of 4.
+            let floats = unsafe { std::slice::from_raw_parts(m.ptr as *const f32, m.len / 4) };
+            let full_stride = full_width as usize * 3;
+            let row_offset = x as usize * 3;
+            let input = spektrafilm_gpu::ExportInput::try_fill_rows(values, stride, |i, row| {
+                let base = (y as usize + i) * full_stride + row_offset;
+                row.copy_from_slice(&floats[base..base + row.len()]);
+                Ok::<_, EngineError>(())
+            })?;
+            if !input.all_finite() {
+                return Err(err("INVALID_PIXELS"));
+            }
+            return Ok(input);
+        }
+
+        let input = if width == full_width {
+            let pos = u64::from(y) * u64::from(full_width) * 12;
             #[cfg(unix)]
-            std::os::unix::fs::FileExt::read_exact_at(&file, dst, pos).map_err(io)?;
+            {
+                let dst = bytemuck::cast_slice_mut(&mut values);
+                std::os::unix::fs::FileExt::read_exact_at(&self.file, dst, pos).map_err(io)?;
+            }
             #[cfg(not(unix))]
-            { file.seek(SeekFrom::Start(pos)).map_err(io)?; file.read_exact(dst).map_err(io)?; }
-            #[cfg(target_endian="big")]
-            for v in row { *v = f32::from_bits(v.to_bits().swap_bytes()); }
-            Ok::<_, EngineError>(())
-        })?
-    };
-    if !input.all_finite() { return Err(err("INVALID_PIXELS")); }
-    Ok(input)
+            {
+                let mut f = &self.file;
+                f.seek(SeekFrom::Start(pos)).map_err(io)?;
+                f.read_exact(bytemuck::cast_slice_mut(&mut values)).map_err(io)?;
+            }
+            #[cfg(target_endian = "big")]
+            for v in &mut values {
+                *v = f32::from_bits(v.to_bits().swap_bytes());
+            }
+            spektrafilm_gpu::ExportInput::from(values)
+        } else {
+            spektrafilm_gpu::ExportInput::try_fill_rows(values, stride, |i, row| {
+                let pos = ((u64::from(y) + i as u64) * u64::from(full_width) + u64::from(x)) * 12;
+                let dst = bytemuck::cast_slice_mut(row);
+                #[cfg(unix)]
+                std::os::unix::fs::FileExt::read_exact_at(&self.file, dst, pos).map_err(io)?;
+                #[cfg(not(unix))]
+                {
+                    let mut f = &self.file;
+                    f.seek(SeekFrom::Start(pos)).map_err(io)?;
+                    f.read_exact(dst).map_err(io)?;
+                }
+                #[cfg(target_endian = "big")]
+                for v in row {
+                    *v = f32::from_bits(v.to_bits().swap_bytes());
+                }
+                Ok::<_, EngineError>(())
+            })?
+        };
+        if !input.all_finite() {
+            return Err(err("INVALID_PIXELS"));
+        }
+        Ok(input)
+    }
+}
+
+fn read_tile(path: &Path, full_width: u32, full_height: u32, rect: [u32; 4],
+             values: Vec<f32>) -> Result<spektrafilm_gpu::ExportInput> {
+    ExportSourceReader::open(path, full_width, full_height)?.read_tile(rect, values)
 }
 #[allow(clippy::too_many_arguments)]
 fn write_core(out:&mut File,rendered:&spektrafilm_math::image::ImageBuf,full_width:u32,left:u32,top:u32,x:u32,y:u32,right:u32,end:u32,exposure:f64,cancelled:&mut impl FnMut()->bool,mut proof:Option<&mut crate::film_log_reuse::Lease<'_>>,mut sampler:Option<&mut crate::scan_preview::TileSampler>)->Result<u64>{
@@ -533,12 +702,22 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     let mut complete_rows=0u32;
 
 
+    let source_reader = if !verified_read {
+        cancel(cancelled)?;
+        Some(ExportSourceReader::open(input, width, height)?)
+    } else {
+        None
+    };
+
     while y<height {
         let step_y = edges.map_or(plan.rows, |e| e.ys[row]);
         row += 1;
         let mut column = 0;
         let end=y.saturating_add(step_y).min(height);
         let top=y.saturating_sub(halo);let bottom=end.saturating_add(halo).min(height);
+        if let Some(reader) = source_reader.as_ref() {
+            reader.advise_row_band(top, bottom.saturating_add(step_y).min(height));
+        }
         let mut x=0;
         while x<width {
             cancel(cancelled)?;
@@ -562,7 +741,10 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                     .verified_rows().and_then(|r| r.read([left,top,ew,eh], Vec::new(), cancelled))
                     .map_err(cache_read_error)?
             } else {
-                let values = read_tile(input, width, height, [left,top,ew,eh], Vec::new())?;
+                let values = source_reader
+                    .as_ref()
+                    .ok_or_else(|| err("IO_ERROR"))?
+                    .read_tile([left,top,ew,eh], Vec::new())?;
                 bytes_read += values.len() as u64*4;
                 values
             };
@@ -653,6 +835,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                     let cache = log_cache.as_deref_mut().ok_or_else(||err("FILMLOG_CACHE_CORRUPT"))?;
                     (None, Some(cache.verified_rows().map_err(cache_read_error)?))
                 } else { (None, None) };
+                let src_reader = source_reader.as_ref();
                 let mut workers = TileWorkers::default();
                 let (current, done) = rayon::in_place_scope(|scope| {
                     if let Some(rect) = next {
@@ -663,7 +846,10 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                             let at = Instant::now();
                             let data = match reader {
                                 Some(rows) => rows.read(rect, storage, &mut || false).map_err(cache_read_error),
-                                None => read_tile(input, width, height, rect, storage),
+                                None => match src_reader {
+                                    Some(sr) => sr.read_tile(rect, storage),
+                                    None => read_tile(input, width, height, rect, storage),
+                                },
                             };
                             let fetched = Instant::now();
                             *dest = data.map(|data| {

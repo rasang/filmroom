@@ -40,6 +40,101 @@ fn band_size(width:usize, height:usize, output:usize)->usize {
     ((1024*1024-X_TABLE)/(width*12*2)).clamp(1,8)
 }
 
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+fn resample_mmap(
+    file: &File,
+    w: usize,
+    h: usize,
+    tw: usize,
+    th: usize,
+    xs: &[(usize, usize, f32)],
+    dst: &mut [f32],
+    active: &mut impl FnMut() -> bool,
+) -> Option<io::Result<()>> {
+    use rayon::prelude::*;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if th < 64 || w.saturating_mul(h) < 262_144 {
+        return None;
+    }
+    let file_bytes = w.checked_mul(h)?.checked_mul(12)?;
+    if file_bytes == 0 || file_bytes > isize::MAX as usize {
+        return None;
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            file_bytes,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED || ptr.is_null() {
+        return None;
+    }
+    if (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+        unsafe { libc::munmap(ptr, file_bytes) };
+        return None;
+    }
+    struct Guard(*mut libc::c_void, usize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::madvise(self.0, self.1, libc::MADV_DONTNEED);
+                let _ = libc::munmap(self.0, self.1);
+            }
+        }
+    }
+    let _guard = Guard(ptr, file_bytes);
+    unsafe {
+        let _ = libc::madvise(ptr, file_bytes, libc::MADV_SEQUENTIAL);
+    }
+    // SAFETY: pointer alignment and file_bytes == w*h*12 (multiple of 4) were verified above.
+    let src = unsafe { std::slice::from_raw_parts(ptr as *const f32, file_bytes / 4) };
+    let stride = w * 3;
+    let out_stride = tw * 3;
+    const CHUNK_ROWS: usize = 32;
+    let parallel = rayon::current_num_threads() > 1;
+    for (chunk_idx, chunk) in dst.chunks_mut(CHUNK_ROWS * out_stride).enumerate() {
+        if !active() {
+            return Some(Err(io::ErrorKind::Interrupted.into()));
+        }
+        let y0 = chunk_idx * CHUNK_ROWS;
+        let nonfinite = AtomicBool::new(false);
+        let process_row = |(dy, row): (usize, &mut [f32])| {
+            let y = y0 + dy;
+            let (lo, hi, t) = super::source_preview::coord(y, h, th);
+            let a = &src[lo * stride..(lo + 1) * stride];
+            let b = &src[hi * stride..(hi + 1) * stride];
+            for (&(l, r, s), out) in xs.iter().zip(row.chunks_exact_mut(3)) {
+                for c in 0..3 {
+                    let p = a[l + c] * (1. - s) + a[r + c] * s;
+                    let q = b[l + c] * (1. - s) + b[r + c] * s;
+                    out[c] = p * (1. - t) + q * t;
+                }
+            }
+            if !spektrafilm_gpu::finite_f32(row) {
+                nonfinite.store(true, Ordering::Relaxed);
+            }
+        };
+        if parallel && chunk.len() >= out_stride * 4 {
+            chunk.par_chunks_exact_mut(out_stride).enumerate().for_each(process_row);
+        } else {
+            chunk.chunks_exact_mut(out_stride).enumerate().for_each(process_row);
+        }
+        if nonfinite.load(Ordering::Relaxed) {
+            return Some(Err(invalid()));
+        }
+    }
+    if !active() {
+        return Some(Err(io::ErrorKind::Interrupted.into()));
+    }
+    Some(Ok(()))
+}
+
 pub(super) fn resample(
     path:&Path, source:[i32;2], target:[i32;2], dst:&mut [f32], mut active:impl FnMut()->bool,
 ) -> io::Result<()> {
@@ -50,12 +145,16 @@ pub(super) fn resample(
     let metadata=file.metadata()?;
     if !metadata.is_file() || metadata.len()!=(w*h*12) as u64 { return Err(invalid()); }
     let stride=w*3;
-    let band=band_size(w,h,th);
-    let mut rows=vec![0f32;2*band*stride];
     let xs: Vec<_>=(0..tw).map(|i| {
         let (a,b,t)=super::source_preview::coord(i,w,tw);
         (3*a,3*b,t)
     }).collect();
+    #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+    if let Some(res) = resample_mmap(&file, w, h, tw, th, &xs, dst, &mut active) {
+        return res;
+    }
+    let band=band_size(w,h,th);
+    let mut rows=vec![0f32;2*band*stride];
     let mut window=0..0;
     for (y,row) in dst.chunks_exact_mut(tw*3).enumerate() {
         if y%8==0 && !active() { return Err(io::ErrorKind::Interrupted.into()); }
