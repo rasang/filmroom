@@ -189,9 +189,9 @@ impl Stages {
                 spektrafilm_core::stages::filming::pixel_size_um(
                     pipe.params.camera.film_format_mm,width,height));
             let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
+            let exact=prefix.saturating_add(suffix).saturating_sub(2)==halo;
             let heavy=halo>=250 || (halo>=200 && pipe.gpu_physical_components(width,height).is_some());
-            let separate=heavy && suffix<halo && binding>=12<<20
-                && prefix.saturating_add(suffix).saturating_sub(2)==halo
+            let separate=exact && heavy && suffix<halo && binding>=12<<20
                 && crate::wide_preview::supported(pipe,[width,height]);
             // Even a smaller PSF can exceed the remaining tile budget
             // when the camera field changes from d=3 to d=2 or d=1.
@@ -201,7 +201,7 @@ impl Stages {
             let constrained=legacy_front.saturating_add(super::MEMORY_FIXED_ESTIMATE_BYTES)
                 .saturating_add(prepass_fields).saturating_add(512*512*BAND_BYTES_PER_PIXEL)
                 >u64::from(params.memory_budget_mi_b)<<20;
-            let large_front=camera.is_some() && prepass_fields>=64<<20 &&
+            let large_front=exact && camera.is_some() && prepass_fields>=64<<20 &&
                 (constrained || halo>=160 || pipe.gpu_bounded_camera(width,height));
             let pointwise=|radius,log|Self::pointwise(width,height,radius,log,
                 params.memory_budget_mi_b,binding,external,prepass_fields,main_fields);
@@ -450,6 +450,26 @@ mod tests {
                 eprintln!("square {stock} {mm}mm {edge}² halo={halo}->{} front={} main={} peak={peak}",
                     st.halo,st.prepass.count,st.main.count);
             }
+        }
+    }
+
+    #[test]
+    fn two_pixel_camera_boxes_do_not_force_hundreds_of_front_jobs() {
+        // At d=2 the legacy field allowance leaves ~44 MiB for a full
+        // optical tile. The Front taps themselves have zero spatial halo.
+        let (p,pipe)=zoom_fixture("cinestill_800t",72.,2048,false);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        for (w,h) in [(1536,2048),(2048,1536)] {
+            let full=u64::from(w)*u64::from(h);
+            assert_eq!(pipe.gpu_diffusion_plans(w,h).0.unwrap().d,2);
+            let st=Stages::new(&pipe,w,h,halo,&p,128<<20,16*full).unwrap();
+            assert!(st.pointwise && st.film_log_peak.is_none());
+            assert_eq!(st.halo,halo);
+            assert_eq!(st.prepass.expanded_pixels,full);
+            assert!(st.prepass.count<=8 && st.main.count<=20);
+            let main=st.main.tile;
+            assert_eq!(st.main_base,MEMORY_FIXED_ESTIMATE_BYTES+40*full+st.main_fields+
+                296*u64::from(main.expanded_width)*u64::from(main.expanded_rows));
         }
     }
 
