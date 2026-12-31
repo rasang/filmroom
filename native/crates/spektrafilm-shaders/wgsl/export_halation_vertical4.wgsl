@@ -1,6 +1,6 @@
-// Four adjacent columns of the scalar physical FIR. Width, first and count
-// are validated multiples of four; every lane keeps its original tap order.
-// This specialization is used only above the clamp-edge threshold.
+// Four adjacent rows x four adjacent columns of the scalar physical FIR.
+// Width, first and count are validated multiples of four; every lane keeps
+// its original tap order. Used above the clamp-edge threshold.
 struct Params {
     width:u32, height:u32, radius:u32, horizontal:u32,
     reflect_edges:u32, offset:u32, out_width:u32, out_height:u32,
@@ -13,25 +13,74 @@ struct Params {
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
-    if gid.x >= (p.count >> 2u) { return; }
-    let pixel = (p.first >> 2u) + gid.x;
     let stride = p.width >> 2u;
-    let row = pixel / stride + p.offset;
+    let first_vec = p.first >> 2u;
+    let count_vec = p.count >> 2u;
+    if count_vec == 0u || stride == 0u { return; }
+    let end_vec = first_vec + count_vec;
+    let first_row = first_vec / stride;
+    let last_row = (end_vec - 1u) / stride;
+    let row_groups = (last_row - first_row + 1u + 3u) >> 2u;
+    let total_lanes = row_groups * stride;
+    if gid.x >= total_lanes { return; }
+
+    let col = gid.x % stride;
+    let rg = gid.x / stride;
+    let r0 = first_row + (rg << 2u);
+    let pix0 = r0 * stride + col;
+    let pix1 = pix0 + stride;
+    let pix2 = pix1 + stride;
+    let pix3 = pix2 + stride;
+    let v0 = pix0 >= first_vec && pix0 < end_vec;
+    let v1 = pix1 >= first_vec && pix1 < end_vec;
+    let v2 = pix2 >= first_vec && pix2 < end_vec;
+    let v3 = pix3 >= first_vec && pix3 < end_vec;
+    if !(v0 || v1 || v2 || v3) { return; }
+
+    let row0 = r0 + p.offset;
     let taps = 2u * p.radius + 1u;
-    var sum = vec4<f32>(0.0);
-    if row >= p.radius && row + p.radius < p.height {
-        var index = pixel + p.offset * stride - p.radius * stride;
+    var sum0 = vec4<f32>(0.0);
+    var sum1 = vec4<f32>(0.0);
+    var sum2 = vec4<f32>(0.0);
+    var sum3 = vec4<f32>(0.0);
+    if row0 >= p.radius && row0 + 3u + p.radius < p.height {
+        var idx = (row0 - p.radius) * stride + col;
+        var w0 = src[idx]; idx += stride;
+        var w1 = src[idx]; idx += stride;
+        var w2 = src[idx]; idx += stride;
         for (var k = 0u; k < taps; k++) {
-            sum += weights[k] * src[index];
-            index += stride;
+            let w3 = src[idx];
+            idx += stride;
+            let wk = weights[k];
+            sum0 += wk * w0;
+            sum1 += wk * w1;
+            sum2 += wk * w2;
+            sum3 += wk * w3;
+            w0 = w1;
+            w1 = w2;
+            w2 = w3;
         }
     } else {
-        let x = pixel % stride;
-        let base = i32(row) - i32(p.radius);
+        let base = i32(row0) - i32(p.radius);
+        let last = i32(p.height) - 1i;
+        var w0 = src[u32(clamp(base, 0i, last)) * stride + col];
+        var w1 = src[u32(clamp(base + 1i, 0i, last)) * stride + col];
+        var w2 = src[u32(clamp(base + 2i, 0i, last)) * stride + col];
         for (var k = 0u; k < taps; k++) {
-            let y = u32(clamp(base + i32(k), 0i, i32(p.height) - 1i));
-            sum += weights[k] * src[y * stride + x];
+            let y = u32(clamp(base + i32(k) + 3i, 0i, last));
+            let w3 = src[y * stride + col];
+            let wk = weights[k];
+            sum0 += wk * w0;
+            sum1 += wk * w1;
+            sum2 += wk * w2;
+            sum3 += wk * w3;
+            w0 = w1;
+            w1 = w2;
+            w2 = w3;
         }
     }
-    dst[pixel] = sum;
+    if v0 { dst[pix0] = sum0; }
+    if v1 { dst[pix1] = sum1; }
+    if v2 { dst[pix2] = sum2; }
+    if v3 { dst[pix3] = sum3; }
 }

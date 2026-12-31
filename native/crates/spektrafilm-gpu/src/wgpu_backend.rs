@@ -129,8 +129,8 @@ impl TileConstant for wgpu::Device {
         self.census_create_buffer_init(desc)
     }
 
-    fn original_constant(&self, original: bool, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer {
-        if original { self.tile_constant(desc) } else { self.census_create_buffer_init(desc) }
+    fn original_constant(&self, _original: bool, desc: &wgpu::util::BufferInitDescriptor<'_>) -> AuditBuffer {
+        self.tile_constant(desc)
     }
 }
 
@@ -409,7 +409,11 @@ impl OriginalBounceGrid {
             }
             let support = |sigma: f32| {
                 let sigma = sigma.max(0.01);
-                let factor = crate::optical_blur_factor(sigma);
+                let factor = if p.multiscale_origin.is_some() {
+                    crate::optical_blur_factor(sigma)
+                } else {
+                    1
+                };
                 let (radius, margin) = dir_fir_support(sigma, factor);
                 radius * factor + margin
             };
@@ -843,7 +847,11 @@ impl WgpuBackend {
     #[cfg(not(feature = "resource-audit"))]
     #[must_use]
     pub fn export_tile_scope(&self, max_pixels: u64) -> impl Drop + use<> {
-        let bytes = max_pixels.checked_mul(12)
+        let align = wgpu::MAP_ALIGNMENT;
+        let bytes = max_pixels
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(align - 1))
+            .map(|v| v & !(align - 1))
             .filter(|&v| v <= self.max_storage_buffer_binding_size() && v <= self.device.limits().max_buffer_size)
             .unwrap_or(0);
         export_tiles::begin(&self.device, bytes)
@@ -855,6 +863,21 @@ impl WgpuBackend {
     #[must_use]
     pub fn preview_constants_scope(&self) -> impl Drop + use<> {
         export_tiles::constants(&self.device)
+    }
+
+    /// Scoped plane + constant pool for streaming physical halation strips.
+    /// Reuses scalar strip buffers across dispatches and drops them at scope exit.
+    #[cfg(not(feature = "resource-audit"))]
+    #[must_use]
+    pub fn export_physical_scope(&self) -> impl Drop + use<> {
+        export_tiles::physical(&self.device)
+    }
+
+    /// Drop parked scalar strip planes in the current physical scope while
+    /// preserving cached immutable kernels and uniforms.
+    #[cfg(not(feature = "resource-audit"))]
+    pub fn release_physical_surfaces(&self) {
+        export_tiles::discard_surfaces(&self.device);
     }
 
     /// Fill an independent mapped buffer while another tile is running.
@@ -1074,10 +1097,12 @@ impl WgpuBackend {
                         panic!("GPU_MAP_TIMEOUT");
                     }
                     let sleep_start = std::time::Instant::now();
-                    let micros = match metrics.poll_count {
-                        0..=5 => 80, 6..=15 => 200, 16..=40 => 500, _ => 1500,
-                    };
-                    std::thread::sleep(std::time::Duration::from_micros(micros));
+                    match metrics.poll_count {
+                        0..=2 => std::thread::yield_now(),
+                        3..=12 => std::thread::sleep(std::time::Duration::from_micros(50)),
+                        13..=40 => std::thread::sleep(std::time::Duration::from_micros(120)),
+                        _ => std::thread::sleep(std::time::Duration::from_micros(250)),
+                    }
                     metrics.max_sleep_ms = metrics.max_sleep_ms.max(sleep_start.elapsed().as_secs_f64() * 1000.0);
                 }
             }
@@ -1406,7 +1431,8 @@ impl WgpuBackend {
         let kernel_size=(2*u64::from(r)+1)*4;
         let pixels=u64::from(w)*u64::from(h);
         let binding=self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size);
-        if (pixels*4).max(kernel_size)>binding || 48*pixels+4*kernel_size+4096>32<<20 {return None;}
+        let aligned_pixels=(pixels*4).next_multiple_of(wgpu::MAP_ALIGNMENT);
+        if aligned_pixels.max(kernel_size)>binding || 48*pixels+4*kernel_size+4096>32<<20 {return None;}
         let limit=self.device.limits().max_compute_workgroups_per_dimension;
         point_dispatch_groups(u64::from(kw)*u64::from(h),limit)?;
         point_dispatch_groups(u64::from(kw)*u64::from(kh),limit)?;
@@ -1415,35 +1441,71 @@ impl WgpuBackend {
         let mut execution=self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() {return None;}
         let read=Storage{read_only:true};
-        let pipeline=self.cached_pipeline(source,
-            &[Uniform,read,read,Storage{read_only:false}]);
-        let buf=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
-            label:Some("preview_axis"),size,usage,mapped_at_creation:false});
-        let a=self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label:Some("preview_axis"), contents:bytemuck::cast_slice(data), usage:U::STORAGE|U::COPY_SRC});
+        let layout=[Uniform,read,read,Storage{read_only:false}];
+        let align_map=|n:u64| (n + wgpu::MAP_ALIGNMENT - 1) & !(wgpu::MAP_ALIGNMENT - 1);
         let mapped=self.device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let data_bytes=u64::from(w)*u64::from(h)*4;
+        let data_map=align_map(data_bytes);
+        let a={
+            let usage=U::STORAGE|U::COPY_SRC|if mapped {U::MAP_WRITE} else {U::COPY_DST};
+            let desc=wgpu::BufferDescriptor {
+                label:Some("preview_axis"), size:data_map, usage, mapped_at_creation:false,
+            };
+            #[cfg(not(feature = "resource-audit"))]
+            let a=export_tiles::acquire(&self.device, TileSlot::Input, &desc);
+            #[cfg(feature = "resource-audit")]
+            let a=self.device.census_create_buffer(&desc);
+            if mapped {
+                let slice=a.slice(..data_map);
+                let (tx,rx)=std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Write, move |r|{let _=tx.send(r);});
+                self.await_maps(&rx,1);
+                slice.get_mapped_range_mut()[..data_bytes as usize]
+                    .copy_from_slice(bytemuck::cast_slice(data));
+                a.unmap();
+            } else {
+                self.queue.census_write_buffer(&a, 0, bytemuck::cast_slice(data));
+            }
+            a
+        };
         let extra=if resident {U::COPY_SRC} else {U::empty()};
-        let b=buf(u64::from(kw*h)*4,U::STORAGE|U::COPY_DST|extra|if mapped {U::MAP_READ} else {U::empty()});
+        let b_desc=wgpu::BufferDescriptor {
+            label:Some("preview_axis"), size:align_map(u64::from(kw*h)*4),
+            usage:U::STORAGE|U::COPY_DST|extra|if mapped {U::MAP_READ} else {U::empty()},
+            mapped_at_creation:false,
+        };
+        #[cfg(not(feature = "resource-audit"))]
+        let b=export_tiles::acquire(&self.device, TileSlot::Output, &b_desc);
+        #[cfg(feature = "resource-audit")]
+        let b=self.device.census_create_buffer(&b_desc);
         let k=self.device.original_constant(resident,&wgpu::util::BufferInitDescriptor {
             label:Some("preview_blur_kernel"), contents:bytemuck::cast_slice(&weights), usage:U::STORAGE});
         let reflect=u32::from(sigma<3.);
-        let bind=|p:[u32;12],src:&AuditBuffer,dst:&AuditBuffer|{
-            let params=self.device.original_constant(resident,&wgpu::util::BufferInitDescriptor {
-                label:Some("preview_axis_params"), contents:bytemuck::cast_slice(&p[..words]), usage:U::UNIFORM});
-            self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
-                label:Some("preview_axis_pair"),layout:&pipeline.layout,entries:&[
-                    AuditBindGroupEntry{binding:0,resource:params.as_entire_binding()},
-                    AuditBindGroupEntry{binding:1,resource:src.as_entire_binding()},
-                    AuditBindGroupEntry{binding:2,resource:k.as_entire_binding()},
-                    AuditBindGroupEntry{binding:3,resource:dst.as_entire_binding()},
-                ]})
-        };
         let size=u64::from(kw*kh)*4;
-        let staging=(!mapped).then(||buf(size,U::COPY_DST|U::MAP_READ));
+        let size_map=align_map(size);
+        let staging=(!mapped).then(|| {
+            let desc=wgpu::BufferDescriptor {
+                label:Some("preview_axis"), size:size_map,
+                usage:U::COPY_DST|U::MAP_READ, mapped_at_creation:false,
+            };
+            #[cfg(not(feature = "resource-audit"))]
+            { export_tiles::acquire(&self.device, TileSlot::Temp0, &desc) }
+            #[cfg(feature = "resource-audit")]
+            { self.device.census_create_buffer(&desc) }
+        });
         let target=staging.as_ref().unwrap_or(&b);
-        let cap=64_000_000/(2*r+1);
+        let cap=if resident && kw%4==0 {((64_000_000/(2*r+1)) & !3).max(4)} else {64_000_000/(2*r+1)};
         let total=kw*(h+kh);
-        let fence=(total>cap).then(||buf(4,U::COPY_DST|U::MAP_READ));
+        let fence=(total>cap).then(|| {
+            let desc=wgpu::BufferDescriptor {
+                label:Some("preview_axis_fence"), size:4,
+                usage:U::COPY_DST|U::MAP_READ, mapped_at_creation:false,
+            };
+            #[cfg(not(feature = "resource-audit"))]
+            { export_tiles::acquire(&self.device, TileSlot::Completion, &desc) }
+            #[cfg(feature = "resource-audit")]
+            { self.device.census_create_buffer(&desc) }
+        });
         struct Restore(Option<BlurWaitContext>);
         impl Drop for Restore {
             fn drop(&mut self){THREAD_BLUR_CONTEXT.with(|v|v.set(self.0));}
@@ -1458,20 +1520,32 @@ impl WgpuBackend {
             while done<end {
                 let horizontal=done<kw*h;
                 let count=if horizontal {end.min(kw*h)-done} else {end-done};
-                let bg=if horizontal {
-                    bind([w,h,r,1,reflect,x,kw,h,done,count,0,0],&a,&b)
+                let (p,src,dst)=if horizontal {
+                    ([w,h,r,1,reflect,x,kw,h,done,count,0,0],&a,&b)
                 } else {
-                    bind([kw,h,r,0,reflect,y,kw,kh,done-kw*h,count,0,0],&b,&a)
+                    ([kw,h,r,0,reflect,y,kw,kh,done-kw*h,count,0,0],&b,&a)
                 };
+                let vector=if resident {Self::physical_axis4(&p)} else {None};
+                let pipeline=self.cached_pipeline(vector.unwrap_or(source),&layout);
+                let params=self.device.original_constant(resident,&wgpu::util::BufferInitDescriptor {
+                    label:Some("preview_axis_params"), contents:bytemuck::cast_slice(&p[..words]), usage:U::UNIFORM});
+                let bg=self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                    label:Some("preview_axis_pair"),layout:&pipeline.layout,entries:&[
+                        AuditBindGroupEntry{binding:0,resource:params.as_entire_binding()},
+                        AuditBindGroupEntry{binding:1,resource:src.as_entire_binding()},
+                        AuditBindGroupEntry{binding:2,resource:k.as_entire_binding()},
+                        AuditBindGroupEntry{binding:3,resource:dst.as_entire_binding()},
+                    ]});
                 let mut pass=encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&pipeline.pipeline);
                 pass.set_bind_group(0,&bg,&[]);
-                pass.dispatch_workgroups(count.div_ceil(POINT_WORKGROUP_SIZE),1,1);
+                let lanes=if vector.is_some() {Self::export_axis4_lanes(&p)} else {count};
+                pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE),1,1);
                 done+=count;
             }
             let (completed,bytes)=if done==total {
                 encoder.copy_buffer_to_buffer(&a,0,target,0,size);
-                (target,size)
+                (target,size_map)
             } else {
                 let f=fence.as_ref()?;
                 encoder.copy_buffer_to_buffer(if done<=kw*h {&b} else {&a},0,f,0,4);
@@ -1499,17 +1573,24 @@ impl WgpuBackend {
             execution=self.acquire_dispatch_while(&mut *checkpoint)?;
             if !self.is_healthy() {return None;}
         }
-        let slice=target.slice(..size);
+        let slice=target.slice(..size_map);
         drop(execution);
-        let result:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let result:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()[..size as usize]).to_vec();
         target.unmap();
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            export_tiles::retire(&self.device, TileSlot::Input, &a);
+            export_tiles::retire(&self.device, TileSlot::Output, &b);
+            if let Some(s)=staging.as_ref() { export_tiles::retire(&self.device, TileSlot::Temp0, s); }
+            if let Some(f)=fence.as_ref() { export_tiles::retire(&self.device, TileSlot::Completion, f); }
+        }
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
 
     // Both vector kernels require full rows, a clamp kernel and aligned
     // output ranges. Small jobs retain scalar occupancy. The horizontal
     // specialization never sees an offset or a cropped last column.
-    #[cfg(not(feature = "resource-audit"))]
+    #[cfg(all(test, not(feature = "resource-audit")))]
     fn export_axis4(p: &[u32; 12]) -> Option<&'static str> {
         if p[4]!=0 || p[2]<12 || p[0]!=p[6] || p[0]%4!=0
             || p[8]%4!=0 || p[9]%4!=0 || p[9]<32768 {return None;}
@@ -1518,6 +1599,35 @@ impl WgpuBackend {
             1 if p[5]==0 && p[1]==p[7] && p[0]>=32 =>
                 Some(include_str!("../../spektrafilm-shaders/wgsl/export_halation_horizontal4.wgsl")),
             _ => None,
+        }
+    }
+
+    // Generalized vector admission for cropped horizontal preview windows
+    // and medium-radius clamp FIR passes. Vertical requires width == out_width.
+    #[cfg(not(feature = "resource-audit"))]
+    fn physical_axis4(p: &[u32; 12]) -> Option<&'static str> {
+        if p[4]!=0 || p[2]<4 || p[6]%4!=0
+            || p[8]%4!=0 || p[9]%4!=0 || p[9]<4096 {return None;}
+        match p[3] {
+            0 if p[0]==p[6] => Some(include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl")),
+            1 if p[1]==p[7] && p[6]>=16 =>
+                Some(include_str!("../../spektrafilm-shaders/wgsl/export_halation_horizontal4.wgsl")),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn export_axis4_lanes(p: &[u32; 12]) -> u32 {
+        if p[3] == 0 {
+            let stride = p[0] >> 2;
+            let first_vec = p[8] >> 2;
+            let count_vec = p[9] >> 2;
+            let first_row = first_vec / stride;
+            let last_row = (first_vec + count_vec - 1) / stride;
+            let row_groups = (last_row - first_row + 1).div_ceil(4);
+            row_groups * stride
+        } else {
+            p[9] >> 2
         }
     }
 
@@ -1530,20 +1640,41 @@ impl WgpuBackend {
         use wgpu::BufferBindingType::{Storage, Uniform};
         use wgpu::BufferUsages as U;
         let count = params[9];
-        let packed = if export { Self::export_axis4(params) } else { None };
+        let packed = Self::physical_axis4(params);
         let vector = packed.is_some();
         let source = packed.unwrap_or(source);
+        let align_map = |n: u64| (n + wgpu::MAP_ALIGNMENT - 1) & !(wgpu::MAP_ALIGNMENT - 1);
         let bytes = u64::from(count) * 4;
+        let out_map = align_map(bytes);
+        let in_bytes = data.len() as u64 * 4;
+        let in_map = align_map(in_bytes);
         let execution = self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() { return None; }
         let setup = export.then(std::time::Instant::now);
         let read = Storage { read_only: true };
         let pipeline = self.cached_pipeline(source, &[Uniform, read, read, Storage { read_only: false }]);
+        let direct = self.mappable_primary_buffers();
         let upload = export.then(std::time::Instant::now);
-        let input = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("preview_axis_strip_input"), contents: bytemuck::cast_slice(data),
-            usage: U::STORAGE,
-        });
+        let input = {
+            let desc = wgpu::BufferDescriptor {
+                label: Some("preview_axis_strip_input"), size: in_map,
+                usage: U::STORAGE | U::COPY_SRC | if direct { U::MAP_WRITE } else { U::COPY_DST },
+                mapped_at_creation: false,
+            };
+            let buf = export_tiles::acquire(&self.device, TileSlot::Input, &desc);
+            if direct {
+                let slice = buf.slice(..in_map);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Write, move |r| { let _ = tx.send(r); });
+                self.await_maps(&rx, 1);
+                slice.get_mapped_range_mut()[..in_bytes as usize]
+                    .copy_from_slice(bytemuck::cast_slice(data));
+                buf.unmap();
+            } else {
+                self.queue.census_write_buffer(&buf, 0, bytemuck::cast_slice(data));
+            }
+            buf
+        };
         let upload_ms = upload.map(|t|t.elapsed().as_secs_f64()*1000.);
         let weights = self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label: Some("preview_blur_kernel"), contents: bytemuck::cast_slice(kernel),
@@ -1553,12 +1684,15 @@ impl WgpuBackend {
             label: Some("preview_axis_params"), contents: bytemuck::cast_slice(params),
             usage: U::UNIFORM,
         });
-        let buffer = |usage| self.device.census_create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview_axis_strip_output"), size: bytes, usage, mapped_at_creation: false,
+        let output = export_tiles::acquire(&self.device, TileSlot::Output, &wgpu::BufferDescriptor {
+            label: Some("preview_axis_strip_output"), size: out_map,
+            usage: U::STORAGE | U::COPY_DST | U::COPY_SRC | if direct { U::MAP_READ } else { U::empty() },
+            mapped_at_creation: false,
         });
-        let direct = self.mappable_primary_buffers();
-        let output = buffer(U::STORAGE | if direct { U::MAP_READ } else { U::COPY_SRC });
-        let staging = (!direct).then(|| buffer(U::COPY_DST | U::MAP_READ));
+        let staging = (!direct).then(|| export_tiles::acquire(&self.device, TileSlot::Temp0, &wgpu::BufferDescriptor {
+            label: Some("preview_axis_strip_staging"), size: out_map,
+            usage: U::COPY_DST | U::MAP_READ, mapped_at_creation: false,
+        }));
         let bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
             label: Some("preview_axis_strip"), layout: &pipeline.layout, entries: &[
                 AuditBindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
@@ -1572,7 +1706,7 @@ impl WgpuBackend {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            let lanes = if vector {count/4} else {count};
+            let lanes = if vector {Self::export_axis4_lanes(params)} else {count};
             pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
         }
         if let Some(target) = &staging {
@@ -1583,7 +1717,7 @@ impl WgpuBackend {
             start: std::time::Instant::now(), completed: false };
         let mut submission = self.submit_tracked(encoder.finish());
         let readback = staging.as_ref().unwrap_or(&output);
-        let slice = readback.slice(..);
+        let slice = readback.slice(..out_map);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |status| { let _ = tx.send(status); });
         self.await_maps(&rx, 1);
@@ -1593,8 +1727,13 @@ impl WgpuBackend {
         // The private, completed map is not in the shared scratch pool.
         drop(execution);
         let readback_start = export.then(std::time::Instant::now);
-        let result = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()).to_vec();
+        let result = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()[..bytes as usize]).to_vec();
         readback.unmap();
+        export_tiles::retire(&self.device, TileSlot::Input, &input);
+        export_tiles::retire(&self.device, TileSlot::Output, &output);
+        if let Some(target) = staging.as_ref() {
+            export_tiles::retire(&self.device, TileSlot::Temp0, target);
+        }
         if let (Some(setup),Some(upload),Some(at))=(setup_ms,upload_ms,readback_start) {
             Self::record_transfer(setup,upload,at);
         }
@@ -1638,7 +1777,7 @@ impl WgpuBackend {
             if let Some([head,tail])=pair {
                 if horizontal || head>height || tail>height || pixels>1024*1024 { return None; }
                 work+=u64::from(height-head)*u64::from(width);
-                if 4*u64::from(len+tail)*u64::from(width)>self.device.limits().max_buffer_size { return None; }
+                if (4*u64::from(len+tail)*u64::from(width)).next_multiple_of(wgpu::MAP_ALIGNMENT)>self.device.limits().max_buffer_size { return None; }
             }
             let cap = 64_000_000 / (2 * u64::from(radius) + 1);
             let limit = if pair.is_some() { 8 * (cap & !3) } else { cap };
@@ -1652,8 +1791,9 @@ impl WgpuBackend {
         let reserved = 48 * pixels + kernel_bytes * 4 + 4096;
         let (ow, oh) = if horizontal { (len, height) } else { (width, len) };
         let count = ow * oh;
+        let aligned_pixels = (pixels * 4).next_multiple_of(wgpu::MAP_ALIGNMENT);
         if pixels != data.len() as u64 || reserved > budget_bytes
-            || (pixels * 4).max(kernel_bytes) > self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size)
+            || aligned_pixels.max(kernel_bytes) > self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size)
             || point_dispatch_groups(u64::from(count), self.device.limits().max_compute_workgroups_per_dimension).is_none()
             || !crate::finite_f32(data) { return None; }
         let kernel = physical_fir_kernel(sigma, radius);
@@ -1713,21 +1853,51 @@ impl WgpuBackend {
         let mut setup_ms=0.;
         let read=Storage{read_only:true};
         let layout=[Uniform,read,read,Storage{read_only:false}];
-        let buffer=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
-            label:Some("export_psf_strip"),size,usage,mapped_at_creation:false});
+        let align_map=|n:u64| (n + wgpu::MAP_ALIGNMENT - 1) & !(wgpu::MAP_ALIGNMENT - 1);
         let bytes=|rows:u32| u64::from(rows)*u64::from(w)*4;
+        let mapped=self.mappable_primary_buffers();
+        let data_bytes=bytes(h);
+        let data_map=align_map(data_bytes);
+        let read_bytes=bytes(kept+tail);
+        let read_map=align_map(read_bytes);
         let upload=std::time::Instant::now();
-        let a=self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label:Some("export_psf_input"), contents:bytemuck::cast_slice(data),
-            usage:U::STORAGE|U::COPY_SRC});
+        let a={
+            let desc=wgpu::BufferDescriptor {
+                label:Some("export_psf_input"), size:data_map,
+                usage:U::STORAGE|U::COPY_SRC|if mapped {U::MAP_WRITE} else {U::COPY_DST},
+                mapped_at_creation:false,
+            };
+            let buf=export_tiles::acquire(&self.device, TileSlot::Input, &desc);
+            if mapped {
+                let slice=buf.slice(..data_map);
+                let (tx,rx)=std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Write, move |r|{let _=tx.send(r);});
+                self.await_maps(&rx,1);
+                slice.get_mapped_range_mut()[..data_bytes as usize]
+                    .copy_from_slice(bytemuck::cast_slice(data));
+                buf.unmap();
+            } else {
+                self.queue.census_write_buffer(&buf, 0, bytemuck::cast_slice(data));
+            }
+            buf
+        };
         let upload_ms=upload.elapsed().as_secs_f64()*1000.;
-        let b=buffer(bytes(h),U::STORAGE|U::COPY_SRC|U::COPY_DST);
-        let readback=buffer(bytes(kept+tail),U::MAP_READ|U::COPY_DST);
-        let fence=(total>cap).then(||buffer(4,U::MAP_READ|U::COPY_DST));
+        let b=export_tiles::acquire(&self.device, TileSlot::Output, &wgpu::BufferDescriptor {
+            label:Some("export_psf_strip"), size:data_map,
+            usage:U::STORAGE|U::COPY_SRC|U::COPY_DST, mapped_at_creation:false,
+        });
+        let readback=export_tiles::acquire(&self.device, TileSlot::Temp0, &wgpu::BufferDescriptor {
+            label:Some("export_psf_readback"), size:read_map,
+            usage:U::MAP_READ|U::COPY_DST, mapped_at_creation:false,
+        });
+        let fence=(total>cap).then(|| export_tiles::acquire(&self.device, TileSlot::Completion, &wgpu::BufferDescriptor {
+            label:Some("export_psf_fence"), size:4,
+            usage:U::MAP_READ|U::COPY_DST, mapped_at_creation:false,
+        }));
         let k=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label:Some("preview_blur_kernel"),contents:bytemuck::cast_slice(kernel),usage:U::STORAGE});
         let pass=|encoder:&mut AuditCommandEncoder,p:[u32;12],src:&AuditBuffer,dst:&AuditBuffer| {
-            let vector=Self::export_axis4(&p);
+            let vector=Self::physical_axis4(&p);
             let pipeline=self.cached_pipeline(vector.unwrap_or(source),&layout);
             let uniform=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label:Some("preview_axis_params"),contents:bytemuck::cast_slice(&p),usage:U::UNIFORM});
@@ -1741,7 +1911,7 @@ impl WgpuBackend {
             let mut pass=encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0,&bg,&[]);
-            let lanes=if vector.is_some() {p[9]/4} else {p[9]};
+            let lanes=if vector.is_some() {Self::export_axis4_lanes(&p)} else {p[9]};
             pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE),1,1);
         };
         let mut done=0;
@@ -1761,23 +1931,23 @@ impl WgpuBackend {
                 pass(&mut encoder,v,&b,&a);
                 done=end;
             }
-            let target=if done==total {
+            let (target, map_len)=if done==total {
                 encoder.copy_buffer_to_buffer(&a,0,&readback,0,bytes(kept));
                 if tail!=0 {encoder.copy_buffer_to_buffer(&b,bytes(h-tail),&readback,bytes(kept),bytes(tail));}
-                &readback
+                (&readback, read_map)
             } else {
                 let signal=fence.as_ref()?;
                 encoder.copy_buffer_to_buffer(if done<=fresh {&b} else {&a},0,signal,0,4);
-                signal
+                (signal, 4)
             };
             failure_trace::reset();
-            THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
+            THREAD_WAIT_SNAPSHOT.with(|v|v.set(None));
             setup_ms+=setup.elapsed().as_secs_f64()*1000.;
             let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
                 start:std::time::Instant::now(),completed:false};
             let mut submission=self.submit_tracked(encoder.finish());
             let (tx,rx)=std::sync::mpsc::channel();
-            target.slice(..).map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
+            target.slice(..map_len).map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
             self.await_maps(&rx,1);
             submission.complete();
             attempt.completed=true;
@@ -1795,8 +1965,12 @@ impl WgpuBackend {
         }
         drop(execution);
         let readback_start=std::time::Instant::now();
-        let values:Vec<f32>=bytemuck::cast_slice(&readback.slice(..).get_mapped_range()).to_vec();
+        let values:Vec<f32>=bytemuck::cast_slice(&readback.slice(..read_map).get_mapped_range()[..read_bytes as usize]).to_vec();
         readback.unmap();
+        export_tiles::retire(&self.device, TileSlot::Input, &a);
+        export_tiles::retire(&self.device, TileSlot::Output, &b);
+        export_tiles::retire(&self.device, TileSlot::Temp0, &readback);
+        if let Some(f)=fence.as_ref() { export_tiles::retire(&self.device, TileSlot::Completion, f); }
         Self::record_transfer(setup_ms,upload_ms,readback_start);
         (checkpoint() && crate::finite_f32(&values)).then_some(values)
     }
@@ -1922,11 +2096,13 @@ impl WgpuBackend {
             wgpu::BufferBindingType::Storage { read_only: false },
         ];
         let h_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+            if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_H }
+            else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
             layout,
         );
         let v_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+            if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_V }
+            else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
             layout,
         );
 
@@ -2141,11 +2317,13 @@ impl WgpuBackend {
             wgpu::BufferBindingType::Storage { read_only: false },
         ];
         let h_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+            if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_H }
+            else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
             layout,
         );
         let v_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+            if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_V }
+            else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
             layout,
         );
 
@@ -2431,7 +2609,7 @@ impl WgpuBackend {
         // Only a fenced phase may transfer a scratch owner to the next stage.
         let phase_pool = pool && p.stage_batched;
         #[cfg(not(feature = "resource-audit"))]
-        if pool && !p.stage_batched { export_tiles::discard_temps(&self.device); }
+        if (pool || upload.is_some()) && !p.stage_batched { export_tiles::discard_temps(&self.device); }
         if let Some(capture) = capture.as_deref_mut() { capture.result = None; }
         if let Some(media)=&p.neutral_media {
             if !media.valid() || p.scan_film!=media.paper_omitted {return None;}
@@ -2509,7 +2687,9 @@ impl WgpuBackend {
         assert!(self.is_healthy(), "GPU_DEVICE_RETIRED");
         assert!(p.image.width() > 0 && p.image.height() > 0, "GPU_INVALID_SHAPE");
         let pixels = u64::from(p.image.width()) * u64::from(p.image.height());
-        assert!(pixels <= u64::from(u32::MAX) / 3 && pixels * 12 <= self.max_storage_buffer_binding_size(),
+        let aligned_img_bytes = (pixels * 12).next_multiple_of(wgpu::MAP_ALIGNMENT);
+        assert!(pixels <= u64::from(u32::MAX) / 3
+            && aligned_img_bytes <= self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size),
             "GPU_BINDING_LIMIT");
         let points = boost.map_or(pixels as u32, |hp| highlight_dispatch_values(pixels as u32, hp.headroom_ev));
         assert!(point_dispatch_groups(u64::from(points), self.device.limits().max_compute_workgroups_per_dimension)
@@ -2608,7 +2788,7 @@ impl WgpuBackend {
             p.stop_after == crate::ChainStop::Full && request.valid_for(image.width, image.height))
             .and_then(|request| {
                 let bytes = (request.samples.len() as u64).checked_mul(12)?;
-                let total = (img_bytes as u64).checked_add(bytes)?;
+                let total = (img_bytes as u64).checked_add(bytes)?.checked_next_multiple_of(wgpu::MAP_ALIGNMENT)?;
                 let limits = self.device.limits();
                 // Conservative for both paths: direct-map buf_b is also bound
                 // as storage, while ordinary readback is COPY_DST | MAP_READ.
@@ -2640,7 +2820,7 @@ impl WgpuBackend {
                 return None;
             }
             let bytes = (img_bytes as u64).checked_mul(2)?;
-            if bytes.checked_add(img_bytes as u64)? > self.device.limits().max_buffer_size { return None; }
+            if bytes.checked_add(img_bytes as u64)?.checked_next_multiple_of(wgpu::MAP_ALIGNMENT)? > self.device.limits().max_buffer_size { return None; }
             bytes
         } else { 0 };
 
@@ -2676,6 +2856,8 @@ impl WgpuBackend {
         });
         #[cfg(feature="resource-audit")]
         let mut prepared:Option<AuditBuffer> = {let _=upload; None};
+        #[cfg(not(feature = "resource-audit"))]
+        let was_prepared = prepared.is_some();
         let buf_a = if replay {
             make_img_buf("img_a")
         } else if prepared.is_some() && mappable {
@@ -2683,25 +2865,52 @@ impl WgpuBackend {
         } else if prepared.is_some() {
             make_img_buf("img_a")
         } else if mappable {
-            let buf = self.device.census_create_buffer(&wgpu::BufferDescriptor {
+            let map_size = (img_bytes as u64).next_multiple_of(wgpu::MAP_ALIGNMENT);
+            let desc = wgpu::BufferDescriptor {
                 label: Some("img_a"),
-                size: img_bytes as u64,
+                size: map_size,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::MAP_WRITE,
-                mapped_at_creation: true,
-            });
-            {
-                let mut mapped = buf.slice(..).get_mapped_range_mut();
-                if let Some(tile) = preview_in {
-                    tile.write_upload(&mut mapped);
-                } else {
-                    mapped.copy_from_slice(bytemuck::cast_slice(input_f32.as_deref()?));
+                mapped_at_creation: false,
+            };
+            #[cfg(not(feature = "resource-audit"))]
+            let recycled = (pool || upload.is_some())
+                .then(|| export_tiles::acquire(&self.device, TileSlot::Input, &desc));
+            #[cfg(feature = "resource-audit")]
+            let recycled: Option<AuditBuffer> = None;
+            if let Some(buf) = recycled {
+                let slice = buf.slice(..map_size);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Write, move |r| { let _ = tx.send(r); });
+                self.await_maps(&rx, 1);
+                {
+                    let mut mapped = slice.get_mapped_range_mut();
+                    if let Some(tile) = preview_in {
+                        tile.write_upload(&mut mapped[..img_bytes]);
+                    } else {
+                        mapped[..img_bytes].copy_from_slice(bytemuck::cast_slice(input_f32.as_deref()?));
+                    }
                 }
+                buf.unmap();
+                buf
+            } else {
+                let buf = self.device.census_create_buffer(&wgpu::BufferDescriptor {
+                    mapped_at_creation: true,
+                    ..desc
+                });
+                {
+                    let mut mapped = buf.slice(..).get_mapped_range_mut();
+                    if let Some(tile) = preview_in {
+                        tile.write_upload(&mut mapped[..img_bytes]);
+                    } else {
+                        mapped[..img_bytes].copy_from_slice(bytemuck::cast_slice(input_f32.as_deref()?));
+                    }
+                }
+                buf.unmap();
+                buf
             }
-            buf.unmap();
-            buf
         } else {
             let buf = make_img_buf("img_a");
             if let Some(tile) = preview_in {
@@ -2728,9 +2937,15 @@ impl WgpuBackend {
             if mappable {
                 usage |= wgpu::BufferUsages::MAP_READ;
             }
+            let raw_b_size = img_bytes as u64 + if mappable { capture_bytes } else { 0 };
+            let b_size = if mappable && !cfg!(feature = "resource-audit") {
+                raw_b_size.next_multiple_of(wgpu::MAP_ALIGNMENT)
+            } else {
+                raw_b_size
+            };
             let desc = wgpu::BufferDescriptor {
                 label: Some("img_b"),
-                size: img_bytes as u64 + if mappable { capture_bytes } else { 0 },
+                size: b_size,
                 usage,
                 mapped_at_creation: false,
             };
@@ -2783,12 +2998,40 @@ impl WgpuBackend {
             gamma_inv: [f32; 3],
             _pad: f32,
         }
+        let log_core_window = match partial {
+            Some(ExportReadback::Log(core))
+                if !cfg!(feature = "resource-audit")
+                    && upload.is_some()
+                    && p.start_at == crate::ChainStart::Rgb
+                    && stop == crate::ChainStop::FilmLog
+                    && p.camera_lens_blur_px.is_none()
+                    && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_none()) =>
+            {
+                Some(core)
+            }
+            _ => None,
+        };
+        let export_compact_window = compact
+            .filter(|_| {
+                !cfg!(feature = "resource-audit")
+                    && upload.is_some()
+                    && capture.is_none()
+                    && p.multiscale_origin.is_some()
+                    && p.start_at == crate::ChainStart::Rgb
+                    && p.camera_lens_blur_px.is_none()
+                    && p.halation
+                        .as_ref()
+                        .is_some_and(|h| h.back_reflection.is_none() && h.export_optics)
+            })
+            .and_then(|finish| OriginalBounceGrid::window(p, finish));
         let expansion = compact.filter(|_| original_batches
             && p.halation.as_ref().is_some_and(|h| h.export_optics))
-            .and_then(|finish| OriginalBounceGrid::window(p, finish));
+            .and_then(|finish| OriginalBounceGrid::window(p, finish))
+            .or(log_core_window)
+            .or(export_compact_window);
         // The resource audit uses whole-buffer ownership wrappers.
         let span = expansion.filter(|_| !cfg!(feature = "resource-audit")
-                && preview_out.as_deref().is_some_and(|out| !out.original_proof))
+                && (upload.is_some() || preview_out.as_deref().is_some_and(|out| !out.original_proof)))
             .and_then(|window| OriginalPointSpan::plan(
                 [image.width, image.height], window,
                 self.device.limits().min_storage_buffer_offset_alignment,
@@ -3049,9 +3292,15 @@ impl WgpuBackend {
         // QUICK combines its two cache planes and the output in a single
         // mapping. All other callers retain the direct map when available.
         let make_phase_readback = || (!mappable || quick_bytes > 0).then(|| {
+            let raw_size = final_bytes as u64 + capture_bytes + quick_bytes;
+            let size = if cfg!(feature = "resource-audit") {
+                raw_size
+            } else {
+                raw_size.next_multiple_of(wgpu::MAP_ALIGNMENT)
+            };
             self.device.census_create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
-                size: final_bytes as u64 + capture_bytes + quick_bytes,
+                size,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -3087,12 +3336,18 @@ impl WgpuBackend {
             .and_then(|finish| OriginalBounceGrid::plan(p, finish));
         let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
-            && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
-            && p.start_at == crate::ChainStart::FilmLog
+            && (p.image.f32_data().is_some()
+                || (matches!(p.image, crate::ChainImage::Preview(_)) && cw * ch <= 1024 * 1024))
+            && stop == crate::ChainStop::Full
+            && (p.start_at == crate::ChainStart::FilmLog
+                || (p.start_at == crate::ChainStart::Rgb && upload.is_some() && !cfg!(feature = "resource-audit")))
             && (if p.defer_gamut_to_cpu {upload.is_some()}
-                else {p.gamut.as_ref().is_some_and(|g| g.mode == 3)})
+                else {p.gamut.as_ref().is_none_or(|g| g.mode == 3)})
             && p.enlarger_diffusion.is_none() && p.enlarger_scattered.is_none()
-            && p.glare.is_none() && p.neutral_media.is_none();
+            && p.glare.is_none() && p.neutral_media.is_none()
+            && p.scanner_lens_blur_px.is_none() && p.unsharp.is_none()
+            && (p.scan_film || p.print_grid.is_some()) && p.scan_grid.is_some();
+        let export_temp_pool = upload.is_some() && p.stage_batched && fast_finish;
         let make_phase_halation_state = || if runs_front && past_front {
             p.halation.as_ref().map(|hp| {
                 build_halation_state(
@@ -3103,8 +3358,9 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
-                    p.multiscale_origin, export_optics, phase_pool || fast_prefix && upload.is_some(),
-                    bounce_grid, original_batches, expansion,
+                    p.multiscale_origin, export_optics,
+                    phase_pool || export_temp_pool || (fast_prefix && upload.is_some() && p.stage_batched),
+                    bounce_grid, original_batches, expansion, span,
                 )
             })
         } else {
@@ -3294,7 +3550,7 @@ impl WgpuBackend {
                     &buf_a,
                     &buf_b,
                     self,
-                    p.multiscale_origin, phase_pool || fast_finish && upload.is_some(),
+                    p.multiscale_origin, phase_pool || export_temp_pool,
                     original_batches,
                 )
             })
@@ -3364,7 +3620,7 @@ impl WgpuBackend {
                 mapped_at_creation: false,
             };
             #[cfg(not(feature = "resource-audit"))]
-            if phase_pool { return export_tiles::acquire(&self.device, TileSlot::Completion, &desc); }
+            if phase_pool || upload.is_some() { return export_tiles::acquire(&self.device, TileSlot::Completion, &desc); }
             self.device.census_create_buffer(&desc)
         });
         let mut encoder = self.device.audit_create_command_encoder(&Default::default());
@@ -3386,7 +3642,9 @@ impl WgpuBackend {
         // CameraOptics fence before retiring any phase owners.
         let spatial_mix = spatial_preview && !cfg!(feature = "resource-audit")
             && p.diffusion.is_none() && p.camera_lens_blur_px.is_none();
-        let empty_camera = preview_readback && p.stage_batched && !fast_prefix
+        let empty_camera = (preview_readback
+            || (upload.is_some() && !cfg!(feature = "resource-audit")))
+            && p.stage_batched && !fast_prefix
             && p.diffusion.is_none() && p.diffusion_scattered.is_none()
             && p.camera_lens_blur_px.is_none();
         // A strided input excludes external captures and quick taps. After
@@ -3404,7 +3662,9 @@ impl WgpuBackend {
             if (fast_prefix || preview_batches.camera_mix || spatial_mix) && stage == ResidentStage::Front { return true; }
             // A FilmLog-start tile has no front or halation owners to retire.
             // Submit density and DIR together, retaining the fence after DIR.
-            if fast_finish && matches!(stage, ResidentStage::FilmDensity | ResidentStage::Print | ResidentStage::Scan) { return true; }
+            // Rgb-start unsplit exports keep the FilmDensity fence so halation
+            // completes before retiring Temp0/Temp1 into DIR.
+            if fast_finish && stage == ResidentStage::FilmDensity && p.start_at == crate::ChainStart::FilmLog { return true; }
             // Scan already proved completion before retiring enlarger owners.
             // With no glare dispatch, preserve the unlocked cancellation checkpoint
             // below without an empty GPU submit/map or a fictitious progress stage.
@@ -3585,7 +3845,7 @@ impl WgpuBackend {
         // log10 too. FilmLog prefixes skip it and retain halation to readback.
         if p.stage_batched {
             #[cfg(not(feature = "resource-audit"))]
-            if let Some(hs) = halation_state.as_ref().filter(|_| phase_pool) {
+            if let Some(hs) = halation_state.as_ref().filter(|_| phase_pool || export_temp_pool) {
                 export_tiles::retire(&self.device, TileSlot::Temp0, &hs.buf_c);
                 export_tiles::retire(&self.device, TileSlot::Temp1, &hs.buf_d);
             }
@@ -3599,17 +3859,12 @@ impl WgpuBackend {
         if let Some(ds) = dir_state.as_ref() {
             let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
             // HD and original compact finishes use the same FIR workload
-            // bound. A large original still fences every axis when it cannot
-            // fit one batch. HD tiles can join smaller consecutive axes.
-            // Retain the original print policy. Newly batched direct and
-            // host-gamut finishes yield on large DIR filters just as HD does.
-            let mut fences = if fast_finish && (p.scan_film || p.defer_gamut_to_cpu) {
+            // bound. Fast finishes also fence large DIR filters via preview_fences()
+            // while collapsing small DIR kernels into zero internal fences.
+            let mut fences = if fast_finish || compact_batches {
                 ds.preview_fences()
-            } else if fast_finish || preview_batches.dir { 0 }
-                else if compact_batches {
-                    let mask = ds.preview_fences();
-                    if original_region && mask != 0 { u8::MAX } else { mask }
-                } else { u8::MAX };
+            } else if preview_batches.dir { 0 }
+                else { u8::MAX };
             if !ds.encode_passes_batched(&mut encoder, &buf_a, n_pixels, workgroup_size, wg_xy,
                 &mut |enc| {
                     let submit = fences & 1 != 0;
@@ -3629,7 +3884,7 @@ impl WgpuBackend {
         // The independent density_capture owner must survive through readback.
         if p.stage_batched {
             #[cfg(not(feature = "resource-audit"))]
-            if let Some(ds) = dir_state.as_ref().filter(|_| phase_pool || fast_finish && upload.is_some()) {
+            if let Some(ds) = dir_state.as_ref().filter(|_| phase_pool || export_temp_pool) {
                 // All three planes have finished their last use, including the
                 // corrected-density gather. DIR always fences this batch.
                 export_tiles::retire(&self.device, TileSlot::Temp0, &ds._buf_correction);
@@ -3668,7 +3923,12 @@ impl WgpuBackend {
         // Only join the bounded A/B-only grain variant. The tap remains
         // before print/scan; the owner lives through the final map. Never
         // synthesize a grain fence when replaying an existing negative.
-        let join_grain = preview_batches.grain_to_tail && !replay;
+        let export_join_grain = fast_finish && !replay
+            && p.grain.as_ref().is_none_or(|g| {
+                g.microstructure.is_none() && (0.0..=1.5).contains(&g.grain_blur)
+                    && g.n_sub_layers <= 4 && g.sublayers.as_ref().is_none_or(|sl| sl.n_points <= 256)
+            });
+        let join_grain = (preview_batches.grain_to_tail || export_join_grain) && !replay;
         // Corrected-density input already resides in buf_a. No density or DIR
         // operation is repeated, and grain keeps the original f32 boundary.
         if runs_finish && !replay {
@@ -3695,11 +3955,93 @@ impl WgpuBackend {
         if runs_finish {
         // Join only confirmed spectral lookups with the final map.
         // Direct scan bypasses print. Neither path has an enlarger or glare owner.
-        let mut join_preview_tail = preview_batches.tail;
+        let mut join_preview_tail = preview_batches.tail || fast_finish;
+        let can_fuse_post_scan = !cfg!(feature = "resource-audit")
+            && post_scan_state.is_some()
+            && glare_state.is_none()
+            && gamut_state.is_none()
+            && scanner_lens_blur_state.is_none()
+            && unsharp_state.is_none();
+        let post_scan_mode = if can_fuse_post_scan {
+            if p.output_cctf_encoding { 2u32 } else { 1u32 }
+        } else {
+            0u32
+        };
+        let mut ran_fused_post_scan = false;
+        #[cfg_attr(feature = "resource-audit", allow(unused_mut))]
+        let mut fused_print_and_scan = false;
+        #[cfg(not(feature = "resource-audit"))]
+        if past_print
+            && !p.scan_film
+            && !omitted_film
+            && !has_enlarger_diffusion
+            && scan_params.media[0] == 0.0
+            && (!p.stage_batched || fast_finish || preview_batches.tail)
+        {
+            if let (Some(print_grid), Some(scan_grid), Some((_, _, print_log_exp_buf, print_curves_buf))) =
+                (p.print_grid, p.scan_grid, print_bindings.as_ref())
+            {
+                let (film_cd_f32, mut film_bd_f32) = sanitize_spectral_inputs(
+                    film_channel_density,
+                    film_base_density,
+                    film_channel_density.len(),
+                );
+                film_bd_f32.resize(film_channel_density.len(), 0.0);
+                let print_illu_f32: Vec<f32> = print_illuminant.iter().map(|&v| v as f32).collect();
+                let print_sens_f32: Vec<f32> = print_sensitivity
+                    .iter()
+                    .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
+                    .collect();
+                let (scan_cd_f32, mut scan_bd_f32) =
+                    sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
+                scan_bd_f32.resize(scan_cd_src.len(), 0.0);
+                let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
+                fused_print_and_scan = self.encode_fused_print_scan(
+                    &mut encoder,
+                    &mut pending_grids,
+                    SpectralPass {
+                        grid: print_grid,
+                        dyes: &film_cd_f32,
+                        base: &film_bd_f32,
+                        light: &print_illu_f32,
+                        norm: print_norm_for_shader,
+                        projection: Projection::Print {
+                            sensitivity: &print_sens_f32,
+                            preflash: print_params.preflash,
+                        },
+                    },
+                    spectral_tables::PrintCurveBinding {
+                        log_exp: print_log_exp_buf,
+                        curves: print_curves_buf,
+                        k: print_log_exposure.len() as u32,
+                        uniform_grid: if is_uniform(print_log_exposure) { 1 } else { 0 },
+                        gamma_inv: [(1.0 / print_gamma) as f32; 3],
+                    },
+                    SpectralPass {
+                        grid: scan_grid,
+                        dyes: &scan_cd_f32,
+                        base: &scan_bd_f32,
+                        light: &view_illu_f32,
+                        norm: scan_params.normalization,
+                        projection: Projection::Scan {
+                            matrix: [scan_params.col0, scan_params.col1, scan_params.col2],
+                            bw,
+                        },
+                    },
+                    post_scan_mode,
+                    &buf_a,
+                    &buf_b,
+                    n_pixels,
+                );
+                if fused_print_and_scan {
+                    ran_fused_post_scan = post_scan_mode != 0;
+                }
+            }
+        }
         // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
         //     scan pass consumes the film density already in buf_a.
-        if !p.scan_film {
+        if !p.scan_film && !fused_print_and_scan {
             // Film spectral data (for printing pass).
             let (film_cd_f32, mut film_bd_f32) = sanitize_spectral_inputs(
                 film_channel_density,
@@ -3718,7 +4060,7 @@ impl WgpuBackend {
                     grid, dyes: &film_cd_f32, base: &film_bd_f32, light: &print_illu_f32,
                     norm: print_norm_for_shader,
                     projection: Projection::Print { sensitivity: &print_sens_f32, preflash: print_params.preflash },
-                }, &buf_a, &buf_b, n_pixels));
+                }, 0, &buf_a, &buf_b, n_pixels));
             if !used_grid {
                 // Restore the original cancellation boundary before full
                 // spectral work if the predicted grid failed validation.
@@ -3817,20 +4159,63 @@ impl WgpuBackend {
         // ChainStop::Front / PrintLinear end here — the stages below are
         // only encoded for a full chain run.
         if past_print {
+        if !fused_print_and_scan {
         let (scan_cd_f32, mut scan_bd_f32) =
             sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
         scan_bd_f32.resize(scan_cd_src.len(), 0.0);
         let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
-        // 6. Scan spectral: buf_a → buf_b (unclipped linear RGB).
-        let used_grid = p.scan_grid.is_some_and(|grid| scan_params.media[0] == 0.0 &&
-            self.encode_spectral_lut(&mut encoder, &mut pending_grids, SpectralPass {
-                grid, dyes: &scan_cd_f32, base: &scan_bd_f32, light: &view_illu_f32,
-                norm: scan_params.normalization,
-                projection: Projection::Scan {
-                    matrix: [scan_params.col0, scan_params.col1, scan_params.col2], bw,
-                },
-            }, &buf_a, &buf_b, n_pixels));
+        // 6. Scan spectral: buf_a → buf_b (unclipped linear RGB, or fused post-scan).
+        let mut used_grid = false;
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            let mono_channel_mode = if p.scan_film && !omitted_film && scan_params.media[0] == 0.0 {
+                if scan_cd_src.iter().all(|r| r[0] == r[1] && r[1] == r[2]) {
+                    1u32
+                } else if scan_cd_src.iter().all(|r| r[1] == 0.0 && r[2] == 0.0) {
+                    2u32
+                } else {
+                    0u32
+                }
+            } else {
+                0u32
+            };
+            if mono_channel_mode != 0 {
+                used_grid = p.scan_grid.is_some_and(|grid| {
+                    self.encode_mono_scan_lut1d(
+                        &mut encoder,
+                        SpectralPass {
+                            grid,
+                            dyes: &scan_cd_f32,
+                            base: &scan_bd_f32,
+                            light: &view_illu_f32,
+                            norm: scan_params.normalization,
+                            projection: Projection::Scan {
+                                matrix: [scan_params.col0, scan_params.col1, scan_params.col2],
+                                bw,
+                            },
+                        },
+                        post_scan_mode,
+                        mono_channel_mode,
+                        &buf_a,
+                        &buf_b,
+                        n_pixels,
+                    )
+                });
+            }
+        }
         if !used_grid {
+            used_grid = p.scan_grid.is_some_and(|grid| scan_params.media[0] == 0.0 &&
+                self.encode_spectral_lut(&mut encoder, &mut pending_grids, SpectralPass {
+                    grid, dyes: &scan_cd_f32, base: &scan_bd_f32, light: &view_illu_f32,
+                    norm: scan_params.normalization,
+                    projection: Projection::Scan {
+                        matrix: [scan_params.col0, scan_params.col1, scan_params.col2], bw,
+                    },
+                }, post_scan_mode, &buf_a, &buf_b, n_pixels));
+        }
+        if used_grid {
+            ran_fused_post_scan = post_scan_mode != 0;
+        } else {
             // LUT eligibility can fail late. Drain the pending print (or
             // direct-scan grain) before the heavier full spectral fallback.
             if join_preview_tail && !p.scan_film && !finish_batch(&mut encoder, ResidentStage::Print) { return None; }
@@ -3914,6 +4299,7 @@ impl WgpuBackend {
             dispatch(&mut encoder, &scan_pipe.pipeline, &bg_scan, n_pixels);
         }
         join_preview_tail &= used_grid;
+        }
         if !join_preview_tail && !finish_batch(&mut encoder, ResidentStage::Scan) { return None; }
         // Print's outer fence is BEFORE enlarger work. Scan is the first
         // existing outer boundary covering its final mix/log/density passes.
@@ -3953,9 +4339,12 @@ impl WgpuBackend {
         // 6e. Final clamp + optional sRGB encode. This mirrors
         // Pipeline::apply_post_scan so the resident WGSL path can return
         // display-ready pixels without a CPU full-frame post pass. Skipped on
-        // the export path (gamut + encode deferred to the CPU).
-        if let Some(ps) = post_scan_state.as_ref() {
-            ps.encode_passes(&mut encoder, n_pixels);
+        // the export path (gamut + encode deferred to the CPU) or when fused
+        // directly into scan_pchip / fused_print_scan / scan_mono1d.
+        if !ran_fused_post_scan {
+            if let Some(ps) = post_scan_state.as_ref() {
+                ps.encode_passes(&mut encoder, n_pixels);
+            }
         }
         }
         }
@@ -4031,7 +4420,13 @@ impl WgpuBackend {
         // Final full image sync after any completed intermediate fences. Map buf_b directly on the zero-copy
         // path, or the staging buffer otherwise.
         let map_target = readback.as_ref().unwrap_or(&buf_b);
-        let slice = map_target.slice(..(img_bytes as u64 + capture_bytes + quick_bytes));
+        let map_end = img_bytes as u64 + capture_bytes + quick_bytes;
+        let map_aligned = if cfg!(feature = "resource-audit") {
+            map_end
+        } else {
+            map_end.next_multiple_of(wgpu::MAP_ALIGNMENT).min(map_target.size())
+        };
+        let slice = map_target.slice(..map_aligned);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -4054,7 +4449,7 @@ impl WgpuBackend {
             None => dest.read_mapped(mapped_pixels),
         });
         if let (Some(request), Some(_tap)) = (capture.as_deref_mut(), density_capture.as_ref()) {
-            request.result = decode_density_samples(&request.samples, &data[img_bytes..]);
+            request.result = decode_density_samples(&request.samples, &data[img_bytes..map_end as usize]);
             // RESOURCE_AUDIT_BEGIN
             #[cfg(feature = "resource-audit")]
             {
@@ -4067,7 +4462,7 @@ impl WgpuBackend {
             // RESOURCE_AUDIT_END
         }
         if let Some(taps) = quick.take() {
-            let values: &[f32] = bytemuck::cast_slice(&data[img_bytes..]);
+            let values: &[f32] = bytemuck::cast_slice(&data[img_bytes..map_end as usize]);
             let (log, density) = values.split_at(img_bytes / 4);
             taps.film_log = log.to_vec();
             taps.corrected_density = density.to_vec();
@@ -4086,12 +4481,12 @@ impl WgpuBackend {
         if pool || upload.is_some() {
             // These resources cannot be requested by a later tile until this
             // call returns. The queue completed, all map guards are gone.
-            if !mappable || replay { export_tiles::retire(&self.device, TileSlot::Input, &buf_a); }
+            if !was_prepared || !mappable || replay { export_tiles::retire(&self.device, TileSlot::Input, &buf_a); }
             export_tiles::retire(&self.device, TileSlot::Output, &buf_b);
-            if phase_pool && let Some(buffer) = fence.as_ref() {
+            if (phase_pool || upload.is_some()) && let Some(buffer) = fence.as_ref() {
                 export_tiles::retire(&self.device, TileSlot::Completion, buffer);
             }
-            if let Some(hs) = halation_state.as_ref().filter(|_| fast_prefix) {
+            if let Some(hs) = halation_state.as_ref().filter(|_| phase_pool || export_temp_pool || (fast_prefix && upload.is_some() && p.stage_batched)) {
                 export_tiles::retire(&self.device, TileSlot::Temp0, &hs.buf_c);
                 export_tiles::retire(&self.device, TileSlot::Temp1, &hs.buf_d);
             }
@@ -4914,7 +5309,15 @@ impl ComputeBackend for WgpuBackend {
                 if params.unsharp.is_none() && params.scanner_lens_blur_px.is_none() => None,
             _ => return None,
         };
-        let compact = FinishRegion::plan(params, core);
+        let compact = FinishRegion::plan(params, core).or_else(|| {
+            (!cfg!(feature = "resource-audit")
+                && params.image.f32_data().is_some()
+                && params.start_at == ChainStart::Rgb
+                && params.stop_after == ChainStop::Full
+                && params.gamut.as_ref().is_none_or(|g| g.mode == 3))
+                .then(|| FinishRegion::for_core(params, core))
+                .flatten()
+        });
         let mut rgb = self.run_chain_f32::<false>(
             params, compact, partial, capture, checkpoint, Some(input), None, None)?;
         // A compact pass already checked the whole mapped window before
@@ -4985,6 +5388,7 @@ struct HalationState {
     blur_pipe_v: CachedPipelineRef,
     physical_blur_pipe_h: Option<CachedPipelineRef>,
     physical_blur_pipe_v: Option<CachedPipelineRef>,
+    span_count: u32,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -5107,6 +5511,7 @@ fn export_gaussian(sigma: f32, support: u32) -> (u32, u32, f32) {
 }
 
 #[cfg(feature = "wgpu-backend")]
+#[allow(clippy::too_many_arguments)]
 fn build_halation_state(
     device: &wgpu::Device,
     hp: &crate::HalationGpuParams,
@@ -5120,6 +5525,7 @@ fn build_halation_state(
     bounce_grid: Option<OriginalBounceGrid>,
     original: bool,
     expansion: Option<[u32; 4]>,
+    span: OriginalPointSpan,
 ) -> HalationState {
     debug_assert!(bounce_grid.is_none() || (!fast && hp.back_reflection.is_none() && hp.scatter_amount > 0.));
     let n_pixels = (width as usize) * (height as usize);
@@ -5154,7 +5560,7 @@ fn build_halation_state(
         wgpu::BufferBindingType::Storage { read_only: true },
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
-    let original_fir = bounce_grid.is_some() || (original && fast);
+    let original_fir = bounce_grid.is_some() || !cfg!(feature = "resource-audit");
     let blur_pipe_h = backend.cached_pipeline(
         if original_fir { ORIGINAL_FIR_H }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") }, blur_layout);
@@ -5168,7 +5574,7 @@ fn build_halation_state(
         include_str!("../../spektrafilm-shaders/wgsl/halation_blur_h.wgsl"), blur_layout));
     let physical_blur_pipe_v = hp.back_reflection.as_ref().map(|_| backend.cached_pipeline(
         include_str!("../../spektrafilm-shaders/wgsl/halation_blur_v.wgsl"), blur_layout));
-    let mut reductions = ReductionRun::new(backend, original && fast);
+    let mut reductions = ReductionRun::new(backend, original || fast);
     let mut make_blur_job =
         |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str, full_support: bool, channel: u32, mix: Option<(&AuditBuffer, bool, f32)>| -> BlurJob {
             let blur_pipe_h = if full_support { physical_blur_pipe_h.as_ref().unwrap() } else { &blur_pipe_h };
@@ -5435,7 +5841,7 @@ fn build_halation_state(
         let acc_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some(&format!("halation_acc_params_{k}")),
             contents: bytemuck::bytes_of(&AddScaledParams {
-                n_pixels: n_pixels as u32,
+                n_pixels: span.count,
                 scale: wk,
                 clear_first: if k == 0 { 1 } else { 0 },
                 _pad: 0,
@@ -5450,14 +5856,8 @@ fn build_halation_state(
                     binding: 0,
                     resource: acc_params.as_entire_binding(),
                 },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_c.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 2,
-                    resource: buf_d.as_entire_binding(),
-                },
+                span.entry(1, &buf_c),
+                span.entry(2, &buf_d),
             ],
         });
         halation_accumulate.push(DispatchJob {
@@ -5495,7 +5895,7 @@ fn build_halation_state(
         let final_add_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some("halation_final_add_params"),
             contents: bytemuck::bytes_of(&AddScaledPerChannelParams {
-                n_pixels: n_pixels as u32,
+                n_pixels: span.count,
                 _pad0: 0,
                 _pad1: 0,
                 _pad2: 0,
@@ -5516,14 +5916,8 @@ fn build_halation_state(
                     binding: 0,
                     resource: final_add_params.as_entire_binding(),
                 },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_d.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 2,
-                    resource: buf_b.as_entire_binding(),
-                },
+                span.entry(1, &buf_d),
+                span.entry(2, buf_b),
             ],
         });
         DispatchJob {
@@ -5563,7 +5957,7 @@ fn build_halation_state(
         let renorm_params = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
             label: Some("halation_renorm_params"),
             contents: bytemuck::bytes_of(&RenormParams {
-                n_pixels: n_pixels as u32,
+                n_pixels: span.count,
                 _pad: 0,
                 _gap: [0, 0],
                 inv_factor: inv,
@@ -5578,10 +5972,7 @@ fn build_halation_state(
                     binding: 0,
                     resource: renorm_params.as_entire_binding(),
                 },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_b.as_entire_binding(),
-                },
+                span.entry(1, buf_b),
             ],
         });
         Some(DispatchJob {
@@ -5608,6 +5999,7 @@ fn build_halation_state(
         blur_pipe_v,
         physical_blur_pipe_h,
         physical_blur_pipe_v,
+        span_count: span.count,
     }
 }
 
@@ -5651,14 +6043,14 @@ impl HalationState {
             }
             job.expand(enc, mid, output);
         };
-        let dispatch_linear = |enc: &mut AuditCommandEncoder, job: &DispatchJob| {
+        let dispatch_linear = |enc: &mut AuditCommandEncoder, job: &DispatchJob, count: u32| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("halation_linear"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&job.pipeline.pipeline);
             pass.set_bind_group(0, &job.bg, &[]);
-            pass.dispatch_workgroups(n_pixels.div_ceil(workgroup_size), 1, 1);
+            pass.dispatch_workgroups(count.div_ceil(workgroup_size), 1, 1);
         };
 
         // Scatter
@@ -5667,7 +6059,7 @@ impl HalationState {
                 dispatch_blur(encoder, j, None, if index == 0 { &self.buf_c } else { &self.buf_d });
                 if !finish_batch(encoder) { return false; }
             }
-            dispatch_linear(encoder, mix);
+            dispatch_linear(encoder, mix, n_pixels);
         }
 
         if scatter_only { return true; }
@@ -5681,16 +6073,16 @@ impl HalationState {
             THREAD_BLUR_CONTEXT.with(|v| v.set(self.physical_contexts.get(index).copied()));
             dispatch_blur(encoder, blur_job, Some(index), &self.buf_c);
             if !blur_job.resampling.as_ref().is_some_and(|r| r.accumulated) {
-                dispatch_linear(encoder, acc_job);
+                dispatch_linear(encoder, acc_job, self.span_count);
             }
             let completed = finish_batch(encoder);
             THREAD_BLUR_CONTEXT.with(|v| v.set(None));
             if !completed { return false; }
         }
         if let Some(add) = &self.halation_final_add {
-            dispatch_linear(encoder, add);
+            dispatch_linear(encoder, add, self.span_count);
             if let Some(rn) = &self.halation_renormalize {
-                dispatch_linear(encoder, rn);
+                dispatch_linear(encoder, rn, self.span_count);
             }
         }
         true
@@ -5850,11 +6242,13 @@ fn build_diffusion_state(
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+        if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_H }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
         blur_layout,
     );
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+        if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_V }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
         blur_layout,
     );
     #[repr(C)]
@@ -6373,11 +6767,13 @@ fn build_simple_blur_state(
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+        if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_H }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
         blur_layout,
     );
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+        if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_V }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
         blur_layout,
     );
 
@@ -6406,7 +6802,7 @@ fn build_simple_blur_state(
         contents: bytemuck::cast_slice(&kernel_f32),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some(&format!("{label}_blur_params")),
         contents: bytemuck::bytes_of(&BlurParams {
             width,
@@ -6867,7 +7263,7 @@ fn build_post_scan_state(
             wgpu::BufferBindingType::Storage { read_only: false },
         ],
     );
-    let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some("post_scan_params"),
         contents: bytemuck::bytes_of(&Params {
             n_pixels,
@@ -7080,11 +7476,12 @@ fn build_dir_state(
         wgpu::BufferBindingType::Storage { read_only: true },
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
+    let fast_fir = !cfg!(feature = "resource-audit");
     let blur_pipe_h = backend.cached_pipeline(
-        if original { ORIGINAL_FIR_H }
+        if original || fast_fir { ORIGINAL_FIR_H }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") }, blur_layout);
     let blur_pipe_v = backend.cached_pipeline(
-        if original { ORIGINAL_FIR_V }
+        if original || fast_fir { ORIGINAL_FIR_V }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") }, blur_layout);
 
     // Buffer reuse scheme (no extra full-frame buffers vs. the old
@@ -7097,7 +7494,7 @@ fn build_dir_state(
     //   * buf_mix       — the accumulated 3-Gaussian exponential tail.
     //   * buf_a         — separable-blur mid scratch (density_cmy is dead
     //     once the matmul consumed it; the final density_curve_0 rewrites it).
-    let mut reductions = ReductionRun::new(backend, original);
+    let mut reductions = ReductionRun::new(backend, original || origin.is_some());
     let mut make_blur_job =
         |sigma: f32, src: &AuditBuffer, out: &AuditBuffer, label: &str, tail: Option<usize>| -> DirBlur {
             let sigma = sigma.max(0.01);
@@ -7570,11 +7967,13 @@ fn build_unsharp_state(
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+        if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_H }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
         blur_layout,
     );
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+        if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_V }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
         blur_layout,
     );
 
@@ -7919,11 +8318,13 @@ fn build_noise_state(
     ];
     let blur_pipe_h = backend.cached_pipeline(
         if scalar { include_str!("../../spektrafilm-shaders/wgsl/halation_axis.wgsl") }
+        else if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_H }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
         blur_layout,
     );
     let blur_pipe_v = backend.cached_pipeline(
         if scalar { include_str!("../../spektrafilm-shaders/wgsl/halation_axis.wgsl") }
+        else if !cfg!(feature = "resource-audit") { ORIGINAL_FIR_V }
         else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
         blur_layout,
     );
@@ -7951,7 +8352,7 @@ fn build_noise_state(
         // fourth parameter selects direction. RGB uses the first 4 words only.
         let make_params = |horizontal: bool| {
             let words = [width, height, radius, u32::from(scalar && horizontal), 0, 0, 0, 0];
-            device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label: Some("glare_blur_params"),
                 contents: bytemuck::cast_slice(if scalar { &words[..] } else { &words[..4] }),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -8176,7 +8577,7 @@ fn build_gamut_state(
         Some([t, l, p]) => [t, l, p, 1.0],
         None => [0.0, 1.0, 1.0, 0.0],
     };
-    let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some("gamut_params"),
         contents: bytemuck::bytes_of(&GamutParams {
             n_pixels,
@@ -8191,15 +8592,22 @@ fn build_gamut_state(
     });
     // aces_rgc carries no table — bind a 1-element placeholder (the shader
     // never reads it on that mode; wgpu requires a non-empty binding).
-    let cmax_f32: Vec<f32> = if gp.cmax.is_empty() {
-        vec![0.0]
+    let cmax_key: &[u8] = if gp.cmax.is_empty() {
+        &[0u8; 4]
     } else {
-        gp.cmax.iter().map(|&v| v as f32).collect()
+        bytemuck::cast_slice(gp.cmax)
     };
-    let cmax_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("gamut_cmax"),
-        contents: bytemuck::cast_slice(&cmax_f32),
-        usage: wgpu::BufferUsages::STORAGE,
+    let cmax_buf = backend.tables.upload("gamut_cmax", cmax_key, || {
+        let cmax_f32: Vec<f32> = if gp.cmax.is_empty() {
+            vec![0.0]
+        } else {
+            gp.cmax.iter().map(|&v| v as f32).collect()
+        };
+        device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gamut_cmax"),
+            contents: bytemuck::cast_slice(&cmax_f32),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
     });
     let bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
         label: Some("gamut_bg"),
@@ -8382,10 +8790,19 @@ fn build_grain_state(
             full_width: u32,
             _pad3: u32,
         }
+        let uniform_mono = gp.monochrome
+            && gp.density_min[0] == gp.density_min[1]
+            && gp.density_min[1] == gp.density_min[2]
+            && gp.grain_uniformity[0] == gp.grain_uniformity[1]
+            && gp.grain_uniformity[1] == gp.grain_uniformity[2]
+            && sl.sl_params[0..3] == sl.sl_params[3..6]
+            && sl.sl_params[3..6] == sl.sl_params[6..9]
+            && sl.axis.chunks_exact(4).all(|v| v[0] == v[1] && v[1] == v[2])
+            && sl.layers.chunks_exact(4).all(|v| v[0] == v[1] && v[1] == v[2]);
         let params = GrainLayersParams {
             n_pixels: n_pixels as u32,
             base_seed: gp.base_seed,
-            monochrome: gp.monochrome as u32,
+            monochrome: if uniform_mono { 2 } else { u32::from(gp.monochrome) },
             n_points: sl.n_points,
             sign: sl.sign,
             fast_sampling: u32::from(gp.fast_sublayer_sampling),
@@ -8544,12 +8961,15 @@ fn build_grain_state(
         wgpu::BufferBindingType::Storage { read_only: true },
         wgpu::BufferBindingType::Storage { read_only: false },
     ];
+    let fast_fir = !cfg!(feature = "resource-audit");
     let blur_pipe_h = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl"),
+        if fast_fir { ORIGINAL_FIR_H }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl") },
         blur_layout,
     );
     let blur_pipe_v = backend.cached_pipeline(
-        include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl"),
+        if fast_fir { ORIGINAL_FIR_V }
+        else { include_str!("../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl") },
         blur_layout,
     );
     let blur = if gp.grain_blur > 0.0 {
@@ -10922,7 +11342,8 @@ mod resident_dispatch_tests {
             let module=wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e|panic!("{}: {}",path.display(),e.emit_to_string(&source)));
             let group=match name {
                 "preview_front_max.wgsl" | "preview_halation_resident.wgsl"
-                | "export_halation_vertical4.wgsl" | "export_halation_horizontal4.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
+                | "export_halation_vertical4.wgsl" | "export_halation_horizontal4.wgsl"
+                | "fused_print_scan.wgsl" | "scan_mono1d.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
                 "preview_scatter_boxes.wgsl" => Some([16,16,1]),
                 _ => None,
             };
@@ -10936,10 +11357,10 @@ mod resident_dispatch_tests {
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(),wgpu::naga::valid::Capabilities::all())
                 .validate(&module).unwrap_or_else(|e|panic!("{}: {}",path.display(),e.emit_to_string(&source)));
         }
-        // Optical resampling is spatial. Both spectral table kernels are point passes.
+        // Optical resampling is spatial. Spectral table/fused kernels are point passes.
         // The split FIR is pointwise, the 4x4 scatter pack is spatial
         // and the scalar preview maximum is a second reduction module.
-        assert_eq!((points,spatial,reductions,gathers),(40,10,2,1));
+        assert_eq!((points,spatial,reductions,gathers),(42,10,2,1));
     }
 }
 

@@ -15,6 +15,7 @@ pub(super) struct Pass {
     surfaces: [Option<Buffer>; 6],
     plane_bytes: u64,
     constants_only: bool,
+    resident_axis: bool,
 }
 
 thread_local! {
@@ -30,14 +31,18 @@ impl Drop for Scope {
 }
 
 pub(super) fn begin(device: &Device, plane_bytes: u64) -> Scope {
-    begin_inner(device, plane_bytes, false)
+    begin_inner(device, plane_bytes, false, false)
 }
 
 pub(super) fn constants(device: &Device) -> Scope {
-    begin_inner(device, 0, true)
+    begin_inner(device, 0, true, true)
 }
 
-fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool) -> Scope {
+pub(super) fn physical(device: &Device) -> Scope {
+    begin_inner(device, 0, false, true)
+}
+
+fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident_axis: bool) -> Scope {
     let pass = Pass {
         device: device.clone(),
         params: Default::default(),
@@ -45,6 +50,7 @@ fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool) -> Scope
         surfaces: Default::default(),
         plane_bytes,
         constants_only,
+        resident_axis,
     };
     Scope(ACTIVE.with(|slot| slot.replace(Some(pass))), PhantomData)
 }
@@ -54,7 +60,7 @@ fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool) -> Scope
 // move a mapped input, in-flight work, or a larger allocation into a new plan.
 impl Pass {
     fn fits(&self, device: &Device, limit: u64) -> bool {
-        !self.constants_only && self.device == *device && self.plane_bytes == 0 && limit > 0
+        !self.constants_only && !self.resident_axis && self.device == *device && self.plane_bytes == 0 && limit > 0
             && self.surfaces.iter().flatten().all(|b| b.size() <= limit)
     }
 
@@ -85,7 +91,7 @@ fn with_pass<T>(device: &Device, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
 }
 
 pub(super) fn preview_constants_active(device: &Device) -> bool {
-    with_pass(device, |pass| pass.constants_only).unwrap_or(false)
+    with_pass(device, |pass| pass.resident_axis).unwrap_or(false)
 }
 
 // Callers label only immutable kernels, curves and uniforms. Compare every byte,
@@ -160,6 +166,13 @@ pub(super) fn discard_temps(device: &Device) {
     let retired = with_pass(device, |pass| {
         [Slot::Temp0, Slot::Temp1, Slot::Temp2].map(|slot| pass.surfaces[slot as usize].take())
     });
+    drop(retired);
+}
+
+/// Release all parked scratch planes in the current scope while preserving
+/// immutable cached constants (kernels and uniforms).
+pub(super) fn discard_surfaces(device: &Device) {
+    let retired = with_pass(device, |pass| std::mem::take(&mut pass.surfaces));
     drop(retired);
 }
 

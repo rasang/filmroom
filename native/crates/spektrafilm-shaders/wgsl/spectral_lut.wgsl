@@ -17,12 +17,15 @@ struct Node { r: vec4<f32>, g: vec4<f32>, b: vec4<f32> }
 @group(0) @binding(3) var<storage, read> nodes: array<Node>;
 @group(0) @binding(4) var<storage, read_write> result: array<f32>;
 
+const LOG2_10: f32 = 3.321928094887362;
+const LOG10_2: f32 = 0.3010299956639812;
+
 fn spectral(cmy: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < p.wavelengths; i++) {
         let band = bands[i];
         let d = dot(cmy, band.density.xyz) + band.density.w;
-        let light = pow(10.0, -d) * band.response.w;
+        let light = exp2(-d * LOG2_10) * band.response.w;
         sum += light * band.response.xyz;
     }
     if p.scan != 0u { return sum / p.norm; }
@@ -30,7 +33,7 @@ fn spectral(cmy: vec3<f32>) -> vec3<f32> {
 }
 
 fn log_sample(cmy: vec3<f32>) -> vec3<f32> {
-    return log(max(spectral(cmy), vec3<f32>(0.0)) + vec3<f32>(1e-10)) / log(10.0);
+    return log2(max(spectral(cmy), vec3<f32>(0.0)) + vec3<f32>(1e-10)) * LOG10_2;
 }
 
 // Columns are sample, x-slope, y-slope, z-slope respectively.
@@ -66,6 +69,14 @@ fn interpolate(cmy: vec3<f32>) -> vec3<f32> {
     return clamp(cubic(a.v, b.v, a.dz, b.dz, t.z), min(a.lo,b.lo), max(a.hi,b.hi));
 }
 
+fn srgb_encode_scalar(x_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    if x <= 0.0031308 {
+        return 12.92 * x;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -80,7 +91,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cmy = vec3<f32>(source[j], source[j+1u], source[j+2u]);
         if all(cmy >= p.low) && all(cmy <= p.high) {
             v = interpolate(cmy);
-            if p.scan != 0u { v = pow(vec3<f32>(10.0), v); }
+            if p.scan != 0u { v = exp2(v * LOG2_10); }
         } else if p.scan != 0u {
             v = spectral(cmy);
         } else {
@@ -90,8 +101,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if p.bw.z != 0.0 {
                 v *= clamp(p.bw.x * v.y + p.bw.y, 0.0, 1.0) / (v.y + 1e-10);
             }
-            // Leave linear RGB unclipped for glare, gamut compression and HDR.
+            // Leave linear RGB unclipped for glare, gamut compression and HDR,
+            // or apply fused post-scan clamp / sRGB when scan==2 / scan==3.
             v = p.xyz_to_rgb * v;
+            if p.scan == 2u {
+                v = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+            } else if p.scan == 3u {
+                v = vec3<f32>(
+                    srgb_encode_scalar(v.x),
+                    srgb_encode_scalar(v.y),
+                    srgb_encode_scalar(v.z),
+                );
+            }
         }
     }
     result[j] = v.x;

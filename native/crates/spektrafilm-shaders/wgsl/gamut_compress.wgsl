@@ -94,7 +94,19 @@ fn reinhard_knee(d: f32, threshold: f32, limit: f32, power: f32) -> f32 {
     }
     let scale = limit - threshold;
     let x = (d - threshold) / scale;
-    let y = x / pow(1.0 + pow(x, power), 1.0 / power);
+    if x >= 1e5 {
+        return limit;
+    }
+    var y: f32;
+    if power == 6.0 {
+        let x2 = x * x;
+        let x6 = x2 * x2 * x2;
+        y = x / pow(1.0 + x6, 1.0 / 6.0);
+    } else if power == 2.0 {
+        y = x * inverseSqrt(1.0 + x * x);
+    } else {
+        y = x / pow(1.0 + pow(x, power), 1.0 / power);
+    }
     return threshold + scale * y;
 }
 
@@ -115,19 +127,6 @@ fn oklab_l_to_lr(l: f32) -> f32 {
     return 0.5 * (t + sqrt(t * t + 4.0 * OKLRAB_K2 * OKLRAB_K3 * l));
 }
 
-// atan2 in degrees, wrapped to ~[0, 360) (f32 rounding can yield exactly
-// 360 for tiny negative angles — harmless, every consumer is periodic).
-// atan2(0, 0) is indeterminate in WGSL and would propagate NaN through the
-// whole CAM16 chain (the t == 0 rescue doesn't catch NaN); Rust's f64
-// atan2(0, 0) returns 0, so match that explicitly.
-fn atan2_deg(y: f32, x: f32) -> f32 {
-    if y == 0.0 && x == 0.0 {
-        return 0.0;
-    }
-    let d = degrees(atan2(y, x));
-    return select(d, d + 360.0, d < 0.0);
-}
-
 fn cam16_padc_forward(rgb: vec3<f32>) -> vec3<f32> {
     let flr = pow(CAM16_F_L * abs(rgb) / 100.0, vec3<f32>(0.42));
     return 400.0 * sign(rgb) * flr / (27.13 + flr) + 0.1;
@@ -137,84 +136,6 @@ fn cam16_padc_inverse(rgb: vec3<f32>) -> vec3<f32> {
     let d = rgb - 0.1;
     let base = (27.13 * abs(d)) / (400.0 - abs(d));
     return sign(d) * 100.0 / CAM16_F_L * pow(base, vec3<f32>(1.0 / 0.42));
-}
-
-// XYZ (Y=1) → CAM16-UCS (Jp, ap, bp).
-fn xyz_to_cam16ucs(xyz: vec3<f32>) -> vec3<f32> {
-    let rgb = mv(CAM16_M16_R0, CAM16_M16_R1, CAM16_M16_R2, xyz * 100.0);
-    let p = cam16_padc_forward(rgb * CAM16_D_RGB);
-    let a = p.x - 12.0 * p.y / 11.0 + p.z / 11.0;
-    let b = (p.x + p.y - 2.0 * p.z) / 9.0;
-    let h = atan2_deg(b, a);
-    let e_t = 0.25 * (cos(2.0 + radians(h)) + 3.8);
-    let a_resp = (2.0 * p.x + p.y + p.z / 20.0 - 0.305) * CAM16_N_BB;
-    let jj = 100.0 * pow(a_resp / CAM16_A_W, CAM16_CZ);
-    let denom = p.x + p.y + 21.0 * p.z / 20.0;
-    var t = 0.0;
-    if denom != 0.0 {
-        t = CAM16_ECC * (e_t * sqrt(a * a + b * b)) / denom;
-    }
-    let cc = pow(t, 0.9) * sqrt(jj / 100.0) * CAM16_CC_F;
-    let m = cc * CAM16_F_L_4;
-    let jp = (1.0 + 100.0 * UCS_C1) * jj / (1.0 + UCS_C1 * jj);
-    let mp = (1.0 / UCS_C2) * log(1.0 + UCS_C2 * m);
-    let hr = radians(h);
-    return vec3<f32>(jp, mp * cos(hr), mp * sin(hr));
-}
-
-// CAM16-UCS (Jp, ap, bp) → XYZ (Y=1).
-fn cam16ucs_to_xyz(jab: vec3<f32>) -> vec3<f32> {
-    let jp = jab.x;
-    let mp = length(jab.yz);
-    let h = atan2_deg(jab.z, jab.y);
-    let jj = jp / ((1.0 + 100.0 * UCS_C1) - UCS_C1 * jp);
-    let m = (exp(UCS_C2 * mp) - 1.0) / UCS_C2;
-    let cc = m / CAM16_F_L_4;
-    let j_prime = max(jj, 1.1920929e-7);
-    let t = pow(cc / (sqrt(j_prime / 100.0) * CAM16_CC_F), 1.0 / 0.9);
-    let e_t = 0.25 * (cos(2.0 + radians(h)) + 3.8);
-    let a_resp = CAM16_A_W * pow(jj / 100.0, 1.0 / CAM16_CZ);
-    var p1 = 0.0;
-    if t != 0.0 {
-        p1 = CAM16_ECC * e_t / t;
-    }
-    let p2 = a_resp / CAM16_N_BB + 0.305;
-    // Inverse opponent dimensions (p3 = 21/20).
-    let hr = radians(h);
-    let sh = sin(hr);
-    let ch = cos(hr);
-    let nn = p2 * (2.0 + 21.0 / 20.0) * (460.0 / 1403.0);
-    var a = 0.0;
-    var b = 0.0;
-    if abs(sh) >= abs(ch) {
-        var p4 = 0.0;
-        if sh != 0.0 {
-            p4 = p1 / sh;
-        }
-        b = nn
-            / (p4 + (2.0 + 21.0 / 20.0) * (220.0 / 1403.0) * (ch / sh) - (27.0 / 1403.0)
-                + (21.0 / 20.0) * (6300.0 / 1403.0));
-        a = b * (ch / sh);
-    } else {
-        var p5 = 0.0;
-        if ch != 0.0 {
-            p5 = p1 / ch;
-        }
-        a = nn
-            / (p5 + (2.0 + 21.0 / 20.0) * (220.0 / 1403.0)
-                - ((27.0 / 1403.0) - (21.0 / 20.0) * (6300.0 / 1403.0)) * (sh / ch));
-        b = a * (sh / ch);
-    }
-    // Achromatic guard: hue is undefined at t == 0.
-    if t == 0.0 {
-        a = 0.0;
-        b = 0.0;
-    }
-    let ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
-    let ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
-    let ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
-    let rgb = cam16_padc_inverse(vec3<f32>(ra, ga, ba)) / CAM16_D_RGB;
-    return mv(CAM16_M16I_R0, CAM16_M16I_R1, CAM16_M16I_R2, rgb) / 100.0;
 }
 
 // Bilinear C_max(L, h) lookup — L clamped to the table bounds, h wraps.
@@ -262,20 +183,117 @@ fn compress_aces_rgc(rgb: vec3<f32>) -> vec3<f32> {
     return ach * (1.0 - dc);
 }
 
-fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
+// Polar-native CAM16-UCS compression: keeps (ch, sh, e_t, jj, sqrt_jj, a_resp)
+// from forward through inverse, avoiding redundant trig/pow calls and skipping
+// the entire inverse transform for in-gamut pixels.
+const COS_2: f32 = -0.4161468365471424;
+const SIN_2: f32 = 0.9092974268256817;
+
+fn compress_cam16ucs(rgb: vec3<f32>) -> vec3<f32> {
     let xyz = mv(RGB2XYZ_R0, RGB2XYZ_R1, RGB2XYZ_R2, rgb);
-    var lab: vec3<f32>;
-    if params.mode == 3u {
-        lab = xyz_to_cam16ucs(xyz);
-    } else {
-        lab = xyz_to_oklab(xyz);
+    let cam_rgb = mv(CAM16_M16_R0, CAM16_M16_R1, CAM16_M16_R2, xyz * 100.0);
+    let p = cam16_padc_forward(cam_rgb * CAM16_D_RGB);
+    let a0 = p.x - 12.0 * p.y / 11.0 + p.z / 11.0;
+    let b0 = (p.x + p.y - 2.0 * p.z) / 9.0;
+    let ab_len = sqrt(a0 * a0 + b0 * b0);
+    var ch = 1.0;
+    var sh = 0.0;
+    var hr = 0.0;
+    if ab_len > 0.0 {
+        let inv_ab = 1.0 / ab_len;
+        ch = a0 * inv_ab;
+        sh = b0 * inv_ab;
+        hr = atan2(b0, a0);
     }
+    let e_t = 0.25 * ((COS_2 * ch - SIN_2 * sh) + 3.8);
+    let a_resp0 = (2.0 * p.x + p.y + p.z / 20.0 - 0.305) * CAM16_N_BB;
+    let jj0 = 100.0 * pow(a_resp0 / CAM16_A_W, CAM16_CZ);
+    let sqrt_jj0 = sqrt(jj0 / 100.0);
+    let denom = p.x + p.y + 21.0 * p.z / 20.0;
+    var t0 = 0.0;
+    if denom != 0.0 {
+        t0 = CAM16_ECC * (e_t * ab_len) / denom;
+    }
+    let cc0 = pow(t0, 0.9) * sqrt_jj0 * CAM16_CC_F;
+    let m0 = cc0 * CAM16_F_L_4;
+    let jp = (1.0 + 100.0 * UCS_C1) * jj0 / (1.0 + UCS_C1 * jj0);
+    let mp = (1.0 / UCS_C2) * log(1.0 + UCS_C2 * m0);
+
+    let l_white = params.lspace.x;
+    let l_norm = jp / l_white;
+    let l_unchanged = params.lightness.w == 0.0 || l_norm <= params.lightness.x;
+    var l = jp;
+    if !l_unchanged {
+        l = reinhard_knee(l_norm, params.lightness.x, params.lightness.y, params.lightness.z) * l_white;
+    }
+
+    let h = select(0.0, hr, mp > 0.0);
+    let safe = max(c_max_lookup(l, h), 1e-9);
+    let d_in = mp / safe;
+    let c_unchanged = d_in <= params.knee.x;
+    if l_unchanged && c_unchanged && all(rgb >= vec3<f32>(0.0)) && a_resp0 >= 0.0 {
+        return rgb;
+    }
+    let c_new = select(reinhard_knee(d_in, params.knee.x, params.knee.y, params.knee.z) * safe, mp, c_unchanged);
+
+    // Inverse directly from polar (l, c_new, ch, sh, e_t).
+    var jj = jj0;
+    var sqrt_j_prime = sqrt(max(jj0, 1.1920929e-7) / 100.0);
+    var a_resp = a_resp0;
+    if !l_unchanged {
+        jj = l / ((1.0 + 100.0 * UCS_C1) - UCS_C1 * l);
+        sqrt_j_prime = sqrt(max(jj, 1.1920929e-7) / 100.0);
+        a_resp = CAM16_A_W * pow(jj / 100.0, 1.0 / CAM16_CZ);
+    }
+    let m = (exp(UCS_C2 * c_new) - 1.0) / UCS_C2;
+    let cc = m / CAM16_F_L_4;
+    let t = pow(cc / (sqrt_j_prime * CAM16_CC_F), 1.0 / 0.9);
+    let p2 = a_resp / CAM16_N_BB + 0.305;
+    var a = 0.0;
+    var b = 0.0;
+    if t != 0.0 {
+        // When mp == 0 and c_new == 0, t == 0, so a = b = 0 regardless of hue.
+        // For mp > 0, (ch, sh, e_t) already match hue h.
+        let p1 = CAM16_ECC * e_t / t;
+        let nn = p2 * (2.0 + 21.0 / 20.0) * (460.0 / 1403.0);
+        if abs(sh) >= abs(ch) {
+            let p4 = select(0.0, p1 / sh, sh != 0.0);
+            let r = ch / sh;
+            b = nn
+                / (p4 + (2.0 + 21.0 / 20.0) * (220.0 / 1403.0) * r - (27.0 / 1403.0)
+                    + (21.0 / 20.0) * (6300.0 / 1403.0));
+            a = b * r;
+        } else {
+            let p5 = select(0.0, p1 / ch, ch != 0.0);
+            let r = sh / ch;
+            a = nn
+                / (p5 + (2.0 + 21.0 / 20.0) * (220.0 / 1403.0)
+                    - ((27.0 / 1403.0) - (21.0 / 20.0) * (6300.0 / 1403.0)) * r);
+            b = a * r;
+        }
+    }
+    let ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
+    let ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
+    let ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
+    let rgb_inv = cam16_padc_inverse(vec3<f32>(ra, ga, ba)) / CAM16_D_RGB;
+    let xyz_new = mv(CAM16_M16I_R0, CAM16_M16I_R1, CAM16_M16I_R2, rgb_inv) / 100.0;
+    return mv(XYZ2RGB_R0, XYZ2RGB_R1, XYZ2RGB_R2, xyz_new);
+}
+
+fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
+    if params.mode == 3u {
+        return compress_cam16ucs(rgb);
+    }
+    let xyz = mv(RGB2XYZ_R0, RGB2XYZ_R1, RGB2XYZ_R2, rgb);
+    let lab = xyz_to_oklab(xyz);
     // One-sided lightness compression first (so C_max is looked up at the
     // corrected L), normalized by the perceptual white.
-    var l = lab.x;
     let l_white = params.lspace.x;
-    if params.lightness.w != 0.0 {
-        l = reinhard_knee(l / l_white, params.lightness.x, params.lightness.y, params.lightness.z)
+    let l_norm = lab.x / l_white;
+    let l_unchanged = params.lightness.w == 0.0 || l_norm <= params.lightness.x;
+    var l = lab.x;
+    if !l_unchanged {
+        l = reinhard_knee(l_norm, params.lightness.x, params.lightness.y, params.lightness.z)
             * l_white;
     }
     let c = length(lab.yz);
@@ -291,15 +309,15 @@ fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
         lookup_l = oklab_l_to_lr(l);
     }
     let safe = max(c_max_lookup(lookup_l, h), 1e-9);
-    let d_comp = reinhard_knee(c / safe, params.knee.x, params.knee.y, params.knee.z);
-    let c_new = d_comp * safe;
-    let lab_new = vec3<f32>(l, c_new * cos(h), c_new * sin(h));
-    var xyz_new: vec3<f32>;
-    if params.mode == 3u {
-        xyz_new = cam16ucs_to_xyz(lab_new);
-    } else {
-        xyz_new = oklab_to_xyz(lab_new);
+    let d_in = c / safe;
+    if l_unchanged && d_in <= params.knee.x && all(rgb >= vec3<f32>(0.0)) {
+        return rgb;
     }
+    let d_comp = reinhard_knee(d_in, params.knee.x, params.knee.y, params.knee.z);
+    let c_new = d_comp * safe;
+    let scale_c = select(0.0, c_new / c, c > 0.0);
+    let lab_new = vec3<f32>(l, lab.y * scale_c, lab.z * scale_c);
+    let xyz_new = oklab_to_xyz(lab_new);
     return mv(XYZ2RGB_R0, XYZ2RGB_R1, XYZ2RGB_R2, xyz_new);
 }
 
