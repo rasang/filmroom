@@ -2,6 +2,8 @@ package dev.filmroom
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -24,9 +26,20 @@ import dev.filmroom.export.ScanPreviewStore
 import dev.filmroom.border.BorderMemoryAdmission
 import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.ui.FilmroomPalette
+import dev.filmroom.ui.HistoryText
 import kotlinx.coroutines.*
 import java.io.File
 import kotlin.math.roundToInt
+
+private fun ExportJob.batchMediaUri(): Uri? {
+    if (batch == null || archivedHistory || state != ExportJobState.COMPLETED) return null
+    val uri = mediaUri?.let { Uri.parse(it) } ?: return null
+    return uri.takeIf { it.scheme == "content" && !it.authority.isNullOrBlank() }
+}
+
+internal fun ExportJob.batchPhotoIntent(): Intent? = batchMediaUri()?.let {
+    Intent(Intent.ACTION_VIEW,it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+}
 
 private fun View.dip(value: Int) = (resources.displayMetrics.density * value).roundToInt()
 
@@ -45,6 +58,9 @@ internal class BatchQueueGrid(context: Context) : ViewGroup(context) {
             childCount >= 9 && width >= dip(316) -> 5
             else -> (available / dip(81).coerceAtLeast(1)).coerceIn(3, 5)
         }
+        // Keep touch targets and the status label readable with large system fonts.
+        val minWidth = dip((54 * resources.configuration.fontScale).roundToInt().coerceAtLeast(48))
+        columns = minOf(columns, ((available + dip(5)) / (minWidth + dip(5)).coerceAtLeast(1)).coerceAtLeast(1))
         gap = dip(if (wide) 7 else 5)
         side = ((available - gap * (columns - 1)) / columns).coerceAtLeast(0)
         val exact = MeasureSpec.makeMeasureSpec(side, MeasureSpec.EXACTLY)
@@ -104,11 +120,12 @@ internal class BatchQueueTile(
         val complete = job.state == ExportJobState.COMPLETED
         val running = job.state == ExportJobState.RUNNING
         val position = requireNotNull(job.batch).index + 1
-        isEnabled = complete && job.mediaUri != null
+        isEnabled = job.batchMediaUri() != null
         isClickable = isEnabled
         isFocusable = isEnabled
-        caption.visibility = if (complete) GONE else VISIBLE
-        val status = ExportJobPresentation.from(job).status
+        caption.visibility = if (isEnabled) GONE else VISIBLE
+        val status = if (complete && !isEnabled) HistoryText.MISSING.text(host)
+            else ExportJobPresentation.from(job).status
         caption.text = status
         caption.setTextColor(if (running) FilmroomPalette.accent else Color.WHITE)
         contentDescription = if (isEnabled) host.getString(R.string.batch_queue_open, position)
@@ -140,8 +157,7 @@ internal class BatchQueueTile(
                         else finalFile.takeIf { it.isFile && it.length() > 0 } ?: ScanPreviewStore.select(dir)
                     if (file == null || !file.isFile) {
                         // An unedited input must never stand in for a saved photograph.
-                        val uri = job.mediaUri ?: return@withContext null
-                        if (job.state != ExportJobState.COMPLETED) return@withContext null
+                        val uri = job.batchMediaUri()?.toString() ?: return@withContext null
                         return@withContext BorderMemoryAdmission.withBudget(4L * 1024 * 1024,
                             { NativeWorkReservations.snapshot(host) }) { ExportFinalPreview.decode(host,uri,240) }
                     }

@@ -79,10 +79,11 @@ private fun Activity.renderPhotoPanel(
         ExportFormat.TIFF16 -> "TIFF"
         ExportFormat.ULTRA_HDR -> "Ultra HDR"
     }
-    var format = formats.first()
-    var quality = 95
+    val draft = picker?.draft
+    var format = draft?.format?.takeIf { it in formats } ?: formats.first()
+    var quality = draft?.quality ?: 95
     val spaces = listOf("sRGB","Display P3","Adobe RGB (1998)")
-    var space = parameters.outputColorSpace.takeIf { it in spaces } ?: spaces.first()
+    var space = (draft?.space ?: parameters.outputColorSpace).takeIf { it in spaces } ?: spaces.first()
     val body = ui.column()
     val lead = ui.lead()
     // An independent small copy avoids retaining or recycling the editor-owned preview.
@@ -155,11 +156,11 @@ private fun Activity.renderPhotoPanel(
             segments.addView(it,RadioGroup.LayoutParams(0,-1,if(value==ExportFormat.ULTRA_HDR)1.55f else 1f))
         }
     }
-    segments.check(formatButtons.first().id)
+    segments.check(formatButtons[formats.indexOf(format)].id)
     body.addView(segments, LinearLayout.LayoutParams(-1,-2))
     val formatNote = ui.hint("")
     body.addView(formatNote)
-    val qualityValue = ui.label("95",14f,ui.accent)
+    val qualityValue = ui.label(quality.toString(),14f,ui.accent)
     val qualityBox = ui.column().apply {
         setPadding(0,dp(15),0,dp(5))
         addView(LinearLayout(host).apply {
@@ -171,7 +172,7 @@ private fun Activity.renderPhotoPanel(
     val detents = HapticDetents(1,100,5,quality)
     val seek = SeekBar(host).apply {
         max = 99
-        progress = 94
+        progress = quality - 1
         minimumHeight = dp(48)
         contentDescription = copy(R.string.text_8cfce0f46112)
         progressTintList = ColorStateList.valueOf(ui.accent)
@@ -184,6 +185,7 @@ private fun Activity.renderPhotoPanel(
                 val next = value + 1
                 if (user) detents.move(seek,quality,next,discrete = !touching)
                 quality = next
+                draft?.quality = next
                 qualityValue.text = next.toString()
                 seek.contentDescription = L10n.text(R.string.text_59df7ac272da,next)
             }
@@ -241,7 +243,9 @@ private fun Activity.renderPhotoPanel(
     var choices = availableSizes()
     val sizeButtons = mutableListOf<RadioButton>()
     var selected: Int? = choices.indexOfLast { it.edge == null && it.available }.takeIf { it >= 0 }
-    var requestedEdge: Int? = null
+    var requestedEdge: Int? = draft?.edge
+    if (requestedEdge != null) selected = choices.indexOfFirst { it.edge == requestedEdge && it.available }
+        .takeIf { it >= 0 } ?: selected
     val title = copy(if (picker == null) R.string.text_cef4e28b1774 else R.string.batch_save_title)
     val dialog = AlertDialog.Builder(host).setTitle(title)
         .setNegativeButton(copy(R.string.text_2cd0f3be8738),null)
@@ -293,7 +297,7 @@ private fun Activity.renderPhotoPanel(
                 text = if (option.dimensions.isBlank()) option.label else option.label+" · "+option.dimensions
                 isEnabled = option.available
                 alpha = if (option.available) 1f else .4f
-                setOnClickListener { requestedEdge = option.edge; expand(null) }
+                setOnClickListener { requestedEdge = option.edge; draft?.edge = requestedEdge; expand(null) }
             }
         }
         selected = selected?.takeIf { choices[it].available }
@@ -302,6 +306,7 @@ private fun Activity.renderPhotoPanel(
         sizes.setOnCheckedChangeListener { _, checked ->
             selected = sizeButtons.indexOfFirst { it.id==checked && it.isEnabled }.takeIf { it>=0 }
             requestedEdge = selected?.let { choices[it].edge }
+            draft?.edge = requestedEdge
             refresh()
         }
     }
@@ -315,7 +320,7 @@ private fun Activity.renderPhotoPanel(
         refresh()
     }
     colors.setOnCheckedChangeListener { _, checked ->
-        colorButtons.indexOfFirst { it.id==checked }.takeIf { it>=0 }?.let { space = spaces[it] }
+        colorButtons.indexOfFirst { it.id==checked }.takeIf { it>=0 }?.let { space = spaces[it]; draft?.space = space }
         refresh()
     }
     colorButtons.forEach { it.setOnClickListener { expand(null) } }
@@ -323,6 +328,7 @@ private fun Activity.renderPhotoPanel(
         val index = formatButtons.indexOfFirst { it.id==checked }
         if (index>=0) {
             format = formats[index]
+            draft?.format = format
             choices = availableSizes()
             bindSizes()
             refresh()

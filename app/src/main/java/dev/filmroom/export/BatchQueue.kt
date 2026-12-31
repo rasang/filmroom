@@ -24,6 +24,8 @@ internal class BatchQueueRow(input: List<ExportJob>) {
     val jobs = input.sortedBy { it.batch?.index }
     val first = jobs.first()
     val tag = requireNotNull(first.batch)
+    // Small sources carry a null per-photo edge even when the group chose a cap.
+    val edge = jobs.firstNotNullOfOrNull { it.maxEdge }
     val saved = jobs.count { it.state == ExportJobState.COMPLETED }
     val cancelled = jobs.count { it.state == ExportJobState.CANCELLED }
     val failed = jobs.count { it.state == ExportJobState.FAILED }

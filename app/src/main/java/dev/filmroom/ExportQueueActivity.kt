@@ -87,6 +87,7 @@ class ExportQueueActivity : ComponentActivity() {
     private val orderedRows=linkedMapOf<String,View>()
     private val busyBatches=mutableSetOf<String>()
     private var receiving=emptySet<String>()
+    private var protectedBatches = emptySet<String>()
     private fun updateVisibleImages() {
         cards.values.forEach { it.updateThumbnailVisibility() }
         batches.values.forEach { it.updateVisibility() }
@@ -104,8 +105,10 @@ class ExportQueueActivity : ComponentActivity() {
         // One scene-root transition batches simultaneous completions, including following rows.
         // The completed status/actions bind now; only bounds interpolate on the next frame.
         val bounds=android.transition.ChangeBounds().apply {
-            duration=320L
-            interpolator=android.view.animation.PathInterpolator(.2f,0f,0f,1f)
+            val batch = card.tag?.toString()?.startsWith("export-batch:") == true
+            duration=if (batch) 180L else 320L
+            interpolator=if (batch) android.view.animation.DecelerateInterpolator()
+                else android.view.animation.PathInterpolator(.2f,0f,0f,1f)
             if(details) {
                 // Only the tapped subtree changes shape. Following rows just move as
                 // units, including the ones that will enter the viewport on collapse.
@@ -378,6 +381,10 @@ class ExportQueueActivity : ComponentActivity() {
         val readOnlyChange=jobs!=renderedJobs && jobs.map{it.copy(completionViewed=false)}==renderedJobs.map{it.copy(completionViewed=false)}
         val previousJobs=renderedJobs
         renderedJobs=jobs
+        // A global clear must not cut completed children out of a still active batch.
+        protectedBatches = receiving + jobs.mapNotNull { job ->
+            job.batch?.id?.takeIf { job.batchCancellable || job.batchRetryable }
+        }
         clearHistory.isEnabled=!historyFlow.busy && jobs.any{historyRemovable(it)}
         clearHistory.alpha=if(clearHistory.isEnabled)1f else .35f
         if (readOnlyChange && focusId == null && restoreScroll == null) {
@@ -445,7 +452,7 @@ class ExportQueueActivity : ComponentActivity() {
             }
         }
     }
-    private fun historyRemovable(job:ExportJob)=job.batch?.let { it.id in receiving } != true && job.state in setOf(ExportJobState.COMPLETED,ExportJobState.FAILED,ExportJobState.CANCELLED)
+    private fun historyRemovable(job:ExportJob)=job.batch?.let { it.id in protectedBatches || job.queueRowId in busyBatches } != true && job.state in setOf(ExportJobState.COMPLETED,ExportJobState.FAILED,ExportJobState.CANCELLED)
     private fun historyDialog(job:ExportJob?) {
         val q=queue ?: return
         val ids=if(job==null)renderedJobs.filter{historyRemovable(it)}.map{it.id}.toSet()else setOf(job.id)
@@ -571,13 +578,13 @@ class ExportQueueActivity : ComponentActivity() {
 
         private fun tile(cover: Boolean) = BatchQueueTile(host,cover,{ queue?.store?.directory(it) }) { drawn ->
             val current = queue?.store?.get(drawn.id) ?: return@BatchQueueTile
-            if (current.state != ExportJobState.COMPLETED || current.mediaUri == null ||
+            if (current.state != ExportJobState.COMPLETED || current.createdAt != drawn.createdAt ||
                 current.mediaUri != drawn.mediaUri || current.batch != drawn.batch ||
                 !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@BatchQueueTile
+            val intent = current.batchPhotoIntent() ?: return@BatchQueueTile
             container.haptic()
             try {
-                startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(current.mediaUri))
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                startActivity(intent)
             } catch (_: Exception) { toast(getString(R.string.toast_open)) }
         }
 
@@ -620,25 +627,30 @@ class ExportQueueActivity : ComponentActivity() {
                 dev.filmroom.io.ExportFormat.ULTRA_HDR -> "Ultra HDR"
                 else -> first.format.name
             }
-            val size = when (first.maxEdge) {
+            val size = when (row.edge) {
                 null -> getString(R.string.batch_queue_original)
                 2560 -> getString(R.string.text_6bea77acefb3)
                 4096 -> getString(R.string.flow_larger)
-                else -> "${first.maxEdge} px"
+                else -> "${row.edge} px"
             }
             val details = buildList {
                 if (active != null) add(getString(R.string.batch_queue_current,requireNotNull(active.batch).index+1,active.progress.label))
                 else if (row.capturing || (receivingMore && !row.complete)) add(getString(R.string.text_544c342feaf0))
                 if (row.paused > 0) add(getString(R.string.batch_queue_paused,row.paused))
-                if (row.failed > 0) {
-                    add(getString(R.string.batch_queue_failed,row.failed))
-                    val failure = row.jobs.first { it.state == ExportJobState.FAILED }
-                    failure.messageUi?.render()?.takeIf { it.isNotBlank() }?.let { reason ->
-                        add(getString(R.string.batch_queue_current,requireNotNull(failure.batch).index+1,reason))
+                if (row.failed > 0) add(getString(R.string.batch_queue_failed,row.failed))
+                if (row.failed + row.paused > 0) {
+                    val reasons = mutableSetOf<String>()
+                    for (item in row.jobs) {
+                        if (item.state != ExportJobState.FAILED &&
+                            !(item.state == ExportJobState.PAUSED && item.inputReady)) continue
+                        val reason = item.localizedMessage?.takeIf { it.isNotBlank() } ?: continue
+                        if (!reasons.add(reason)) continue
+                        add(getString(R.string.batch_queue_current,requireNotNull(item.batch).index+1,reason))
+                        if (!open) break
                     }
                 }
                 if (row.cancelled > 0 && row.cancelled != row.jobs.size) add(getString(R.string.batch_queue_cancelled,row.cancelled))
-                if (!receivingMore && row.jobs.size < row.tag.total) add(getString(R.string.batch_queue_partial,row.jobs.size))
+                if (!receivingMore && row.jobs.size < row.tag.total) add(getString(R.string.batch_queue_partial,row.tag.total-row.jobs.size))
                 if (isEmpty()) add("$format · $size · ${first.parameters.outputColorSpace}")
             }.joinToString(" · ")
             if (meta.text != details) meta.text = details
@@ -678,7 +690,9 @@ class ExportQueueActivity : ComponentActivity() {
             resume.visibility = if (row.canRetry && !ongoing) View.VISIBLE else View.GONE
             cancel.isEnabled = !working
             resume.isEnabled = !working
-            remove.isEnabled = !working && !receivingMore && row.jobs.all { historyRemovable(it) }
+            // A recoverable failure survives global clear. Only this group's explicit,
+            // warned record-removal confirmation may discard that retry opportunity.
+            remove.isEnabled = !working && !receivingMore && !row.canCancel
             remove.alpha = if (remove.isEnabled) 1f else .28f
             updateVisibility()
         }
@@ -742,7 +756,7 @@ class ExportQueueActivity : ComponentActivity() {
             if (!remove.isEnabled) return
             val snapshots = q.historySnapshot(model.jobs.map { it.id }.toSet())
             if (snapshots.size != model.jobs.size) { toast(HistoryText.PROTECTED.text(host)); return }
-            val warning = if (model.failed > 0) "\n" + HistoryText.RETRY_WARNING.text(host) else ""
+            val warning = if (model.canRetry) "\n" + HistoryText.RETRY_WARNING.text(host) else ""
             android.app.AlertDialog.Builder(host).setTitle(R.string.batch_queue_delete)
                 .setMessage(getString(R.string.batch_queue_records) + warning)
                 .setNegativeButton(HistoryText.CANCEL.text(host),null)

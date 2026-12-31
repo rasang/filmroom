@@ -13,17 +13,38 @@ import android.widget.*
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnPreDraw
+import androidx.core.view.doOnNextLayout
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/** Lift is a fraction of the available travel; the two content offsets are independent dp. */
+internal class BatchSyncPosition {
+    var page = 0
+    var lift = 0f
+    val scrollDp = FloatArray(2)
+}
 
 /** One window for both levels. Each native scroll view spends its initial scroll range lifting
  * the header. This works for short lists too and hands residual fling velocity to the content. */
 internal class BatchSyncMotion(
     private val activity: Activity,
+    private val position: BatchSyncPosition,
+    private val closeSession: () -> Unit,
     private val discard: () -> Unit,
 ) : FrameLayout(activity) {
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+    private var closingForResize = false
+    private var disposed = false
     private val dialog = object : Dialog(activity) {
+        override fun dismiss() {
+            if (!disposed) {
+                disposed = true
+                if (!closingForResize) closeSession()
+            }
+            super.dismiss()
+        }
         override fun cancel() {
             when {
                 offset < gap / 2 -> lift(false)
@@ -34,10 +55,10 @@ internal class BatchSyncMotion(
     }
     private val host = FrameLayout(activity)
     private val pages = mutableListOf<Pane>()
-    private var current = 0
+    private var current = position.page
     private var gap = 1
     private var offset = 1
-    private var lifted = false
+    private var lifted = position.lift >= .5f
     private var touching = false
     private var headerStart: Float? = null
     private var topAtDown = 0
@@ -52,14 +73,37 @@ internal class BatchSyncMotion(
     }
 
     private inner class Pane(
-        val page: FrameLayout, val heading: View, val handle: View,
+        val index: Int, val page: FrameLayout, val heading: View, val handle: View,
         val list: ScrollView, val body: View,
     ) {
-        var saved = 0
+        var saved = (position.scrollDp[index] * resources.displayMetrics.density).roundToInt()
+        private var restoringLayout = false
+        private var layoutRevision = 0
+
+        fun restoreScroll(target: Int) {
+            restoringLayout = true
+            val revision = ++layoutRevision
+            fun finish() {
+                if (disposed || layoutRevision != revision) return
+                restoringLayout = false
+                list.scrollTo(0, target)
+                if (index == current) {
+                    saved = (list.scrollY - gap).coerceAtLeast(0)
+                    position.scrollDp[index] = saved / resources.displayMetrics.density
+                    place((gap - list.scrollY).coerceIn(0, gap))
+                    schedule()
+                }
+            }
+            list.doOnPreDraw {
+                if (body.height < list.height + gap) body.doOnNextLayout { finish() }
+                else finish()
+            }
+        }
         init {
             list.setOnScrollChangeListener { _, _, y, _, _ ->
-                if (pages[current] === this) {
+                if (!disposed && !restoringLayout && current == index) {
                     saved = (y - gap).coerceAtLeast(0)
+                    position.scrollDp[index] = saved / resources.displayMetrics.density
                     place((gap - y).coerceIn(0, gap))
                     if (!touching) schedule()
                 }
@@ -101,16 +145,18 @@ internal class BatchSyncMotion(
     }
 
     fun addPage(page: FrameLayout, heading: View, handle: View, list: ScrollView, body: View) {
-        val pane = Pane(page, heading, handle, list, body)
+        val index = pages.size
+        val pane = Pane(index, page, heading, handle, list, body)
         pages.add(pane)
-        pane.setVisible(pages.size == 1)
-        if (pages.size != 1) page.visibility = INVISIBLE
+        pane.setVisible(index == current)
+        if (index != current) page.visibility = INVISIBLE
         handle.setOnClickListener { lift(offset >= gap / 2) }
         addView(page)
     }
 
     private fun place(top: Int) {
         offset = top
+        position.lift = 1f - top.toFloat() / gap
         if (top == 0 || top == gap) lifted = top == 0
         val description = activity.getString(if (top < gap / 2) R.string.batch_sync_collapse else R.string.batch_sync_expand)
         for (p in pages) {
@@ -125,14 +171,13 @@ internal class BatchSyncMotion(
         val available = (h - paddingBottom).coerceAtLeast(1)
         val shown = minOf(dp(780).toFloat(), maxOf(available * .8f, minOf(dp(562).toFloat(), available * .89f)))
         gap = (available - shown).roundToInt().coerceAtLeast(1)
-        place(if (lifted) 0 else gap)
+        place(((1f - position.lift) * gap).roundToInt().coerceIn(0, gap))
         pages.forEachIndexed { i, p ->
             p.page.animate().cancel()
             p.page.translationX = ((i-current) * w).toFloat()
             p.page.visibility = if (current == i) VISIBLE else INVISIBLE
             p.sizeBody()
-            val restore = if (lifted) gap + p.saved else 0
-            p.list.doOnPreDraw { p.list.scrollTo(0, restore) }
+            p.restoreScroll(gap - offset + if (offset == 0) p.saved else 0)
         }
     }
 
@@ -141,6 +186,7 @@ internal class BatchSyncMotion(
         removeCallbacks(settle)
         val to = pages[index]
         current = index
+        position.page = index
         to.list.scrollTo(0, gap - offset + if (lifted) to.saved else 0)
         pages.forEachIndexed { i, p ->
             p.page.animate().cancel()
@@ -196,7 +242,7 @@ internal class BatchSyncMotion(
         return true
     }
 
-    fun show() {
+    fun show(restoring: Boolean) {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val win = requireNotNull(dialog.window)
         win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -213,21 +259,35 @@ internal class BatchSyncMotion(
         dialog.setContentView(host)
         dialog.setCanceledOnTouchOutside(true)
         val owner = activity.window.decorView
+        fun detachOwner() {
+            closingForResize = activity.isChangingConfigurations
+            dismiss()
+        }
         val teardown = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) = Unit
-            override fun onViewDetachedFromWindow(view: View) = dismiss()
+            override fun onViewDetachedFromWindow(view: View) = detachOwner()
         }
+        val lifecycle = (activity as? LifecycleOwner)?.lifecycle
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) = detachOwner()
+        }
+        lifecycle?.addObserver(observer)
         owner.addOnAttachStateChangeListener(teardown)
-        dialog.setOnDismissListener { owner.removeOnAttachStateChangeListener(teardown) }
+        dialog.setOnDismissListener {
+            lifecycle?.removeObserver(observer)
+            owner.removeOnAttachStateChangeListener(teardown)
+        }
         dialog.show()
         fun fit() = win.setLayout(if (resources.configuration.screenWidthDp >= 600) dp(560) else MATCH_PARENT, MATCH_PARENT)
         fit()
         host.addOnLayoutChangeListener { _, _, _, right, bottom, _, _, oldRight, oldBottom ->
             if (right != oldRight || bottom != oldBottom) fit()
         }
-        doOnPreDraw {
-            translationY = (height-offset).toFloat()
-            animate().translationY(0f).setInterpolator(PathInterpolator(.2f, .85f, .35f, 1f)).setDuration(170).start()
+        if (!restoring) doOnPreDraw {
+            translationY = dp(24).toFloat()
+            alpha = .6f
+            animate().translationY(0f).alpha(1f).setInterpolator(PathInterpolator(.2f, .85f, .35f, 1f))
+                .setDuration(170).start()
         }
     }
 

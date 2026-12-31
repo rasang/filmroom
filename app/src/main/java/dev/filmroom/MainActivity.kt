@@ -93,6 +93,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var root:LinearLayout;private lateinit var photo:PhotoView;private lateinit var tools:LinearLayout
     private lateinit var categoryBar:LinearLayout;private lateinit var badge:TextView
     private lateinit var histogram:dev.filmroom.ui.PreviewHistogramView
+    private var batchExportPanel: AlertDialog? = null
     private lateinit var batchStrip:BatchPreviewStrip
     private lateinit var batchPanel:BatchPreviewPanel
     private var comparePress:Pair<String,Boolean>?=null
@@ -323,6 +324,13 @@ class MainActivity:ComponentActivity() {
             }
         })
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED){model.state.collect{bind(it)}} }
+        if (savedInstanceState != null) root.post {
+            if (!isFinishing && !isDestroyed && model.batchPhotos.size > 1) {
+                if (model.exportDraft?.sourceId == model.currentPhotoId && model.state.value.canExport)
+                    exportOptionsDialog()
+                else openEditorSync(this, model, restore = true)
+            }
+        }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED){model.batchNotice.collect{toast(it)}} }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.RESUMED){model.exportQueued.collect{root.haptic(Haptic.CONFIRM)}} }
         lifecycleScope.launch {
@@ -358,6 +366,8 @@ class MainActivity:ComponentActivity() {
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
     override fun onPause(){cancelPreviewInput();previewBench?.stop();if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
     override fun onDestroy(){
+        batchExportPanel?.dismiss()
+        batchExportPanel = null
         if(::batchStrip.isInitialized)batchStrip.close()
         if (::filmGuide.isInitialized) filmGuide.hide()
         clearFilmStory()
@@ -639,12 +649,7 @@ class MainActivity:ComponentActivity() {
                 if(state.editable && !state.compositionEditing && !dragging){
                     settleHomeMotion()
                     model.settleBatchSelection()
-                    val source = model.currentPhotoId
-                    val revision = state.batchRevision
-                    showBatchSync(this,model.batchPhotos,source) { changes ->
-                        if (model.currentPhotoId == source && model.state.value.batchRevision == revision)
-                            model.applyBatchSync(changes)
-                    }
+                    openEditorSync(this, model)
                 }
             })
         batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)
@@ -1139,11 +1144,11 @@ class MainActivity:ComponentActivity() {
         // to the new source object without resetting zoom for the same file.
         s.photo?.cacheKey?.let { key ->
             if(key!=toolPhoto){
-                if(toolPhoto!=null && selected!="composition"){
+                if(toolPhoto!=null && !model.keepsBatchPhoto(toolPhoto) && selected!="composition"){
                     selected=""
                     landscapePositions.clear()
                 }
-                lastTool.clear()
+                if (!model.keepsBatchPhoto(toolPhoto)) lastTool.clear()
                 toolPhoto=key
             }
         }
@@ -2766,10 +2771,23 @@ class MainActivity:ComponentActivity() {
         if(formats.isEmpty()){exportBackgroundGuidance.finish();return}
         val photos = model.batchPhotos
         if (photos.size > 1) {
-            val picker = dev.filmroom.ui.BatchExportPicker(this, photos, dev.filmroom.ui.ExportPanelViews(this))
-            dev.filmroom.ui.runBatchPhotoPanel(this, p, s.parameters, formats, exportBackgroundGuidance.optionsNotification(),
-                picker, { exportBackgroundGuidance.finish() }) { format, edge, quality, space ->
-                model.exportSelection(picker.snapshot(), format, edge, quality, space)
+            if (batchExportPanel?.isShowing == true) return
+            // Keep only plain values across an Activity recreation. A cold start has
+            // no draft and can never enqueue work or reopen a stale sheet.
+            val draft = model.exportDraft?.takeIf { it.sourceId == model.currentPhotoId && it.revision == s.batchRevision }
+                ?: dev.filmroom.ui.BatchExportDraft(model.currentPhotoId, s.batchRevision)
+            model.exportDraft = draft
+            val picker = dev.filmroom.ui.BatchExportPicker(this, photos, dev.filmroom.ui.ExportPanelViews(this), draft)
+            batchExportPanel = dev.filmroom.ui.runBatchPhotoPanel(this, p, s.parameters, formats, exportBackgroundGuidance.optionsNotification(),
+                picker, {
+                    if (!isChangingConfigurations && model.exportDraft === draft) model.exportDraft = null
+                    batchExportPanel = null
+                    exportBackgroundGuidance.finish()
+                }) { format, edge, quality, space ->
+                if (model.currentPhotoId == draft.sourceId && model.state.value.batchRevision == draft.revision) {
+                    model.exportDraft = null
+                    model.exportSelection(picker.snapshot(), format, edge, quality, space)
+                }
             }
             return
         }

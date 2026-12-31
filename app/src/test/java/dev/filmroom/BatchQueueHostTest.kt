@@ -114,6 +114,27 @@ class BatchQueueHostTest {
     private fun views(v: View): List<View> = listOf(v) +
         if (v is ViewGroup) (0 until v.childCount).flatMap { views(v.getChildAt(it)) } else emptyList()
 
+    @Test fun globalClearCannotRemoveOnlyTheFinishedPartOfAnActiveBatch() {
+        Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val clear = views(activity.window.decorView).single { it.tag == "history-clear" }
+            val done = job(0,ExportJobState.COMPLETED,2)
+            val paused = job(1,ExportJobState.PAUSED,2)
+            render(activity,listOf(done,paused))
+            assertFalse(clear.isEnabled)
+            render(activity,listOf(done,paused.copy(state=ExportJobState.RUNNING)))
+            assertFalse(clear.isEnabled)
+            render(activity,listOf(done,paused.copy(state=ExportJobState.FAILED)))
+            assertFalse(clear.isEnabled)
+            render(activity,listOf(done,paused.copy(state=ExportJobState.FAILED,inputReady=false)))
+            assertTrue(clear.isEnabled)
+            render(activity,listOf(done,paused,done.copy(id=ExportJobStore.newId(),batch=null)))
+            assertTrue(clear.isEnabled)
+            render(activity,listOf(done,paused.copy(state=ExportJobState.CANCELLED)))
+            assertTrue(clear.isEnabled)
+        }
+    }
+
     @Test fun notificationOpensBatchAndStableTilesFollowIndividualStates() {
         val done = job(0,ExportJobState.COMPLETED)
         val current = job(1,ExportJobState.RUNNING)

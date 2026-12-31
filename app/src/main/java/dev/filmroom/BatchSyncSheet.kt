@@ -10,9 +10,76 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.*
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.model.EditorState
 import dev.filmroom.ui.FilmroomPalette
 import kotlin.math.roundToInt
+
+/** Only plain identifiers and selection values live across the Activity boundary.
+ * No Bitmap, PhotoSource, Activity, dialog, callback or View is held here. */
+internal data class BatchSyncScope(val sourceId: String, val ids: List<String>, val revision: Long)
+
+private class BatchSyncDraft(val scope: BatchSyncScope) {
+    val picks = scope.ids.filterTo(linkedSetOf()) { it != scope.sourceId }
+    var confirmed = BatchSync.fields.keys.toSet()
+    val fields = confirmed.toMutableSet()
+    val expanded = mutableSetOf<Int>()
+    val position = BatchSyncPosition()
+}
+
+internal class BatchSyncSession : ViewModel() {
+    private var pending: BatchSyncDraft? = null
+    private var generation = 0L
+    val active: Boolean get() = pending != null
+
+    fun abandon() {
+        generation++
+        pending = null
+    }
+
+    fun open(
+        activity: Activity, photos: List<BatchPhoto>, scope: BatchSyncScope, restore: Boolean,
+        apply: (Map<String, EditorState>) -> Unit,
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val current = photos.firstOrNull { it.id == scope.sourceId }
+        if (current == null || photos.size < 2 || photos.map { it.id } != scope.ids) {
+            abandon()
+            return
+        }
+        if (restore && pending?.scope != scope) {
+            abandon()
+            return
+        }
+        if (!restore && pending != null) return
+        val draft = pending ?: BatchSyncDraft(scope)
+        pending = draft
+        val owner = ++generation
+        BatchSyncSheet(activity, photos, current, apply, draft, restore) {
+            // An old window may finish detaching after the replacement is already visible.
+            if (generation == owner) abandon()
+        }.show()
+    }
+}
+
+internal fun openEditorSync(activity: MainActivity, model: EditorViewModel, restore: Boolean = false) {
+    if (activity.isFinishing || activity.isDestroyed) return
+    val session = ViewModelProvider(activity)[BatchSyncSession::class.java]
+    if (restore && !session.active) return
+    if (!restore) model.settleBatchSelection()
+    val state = model.state.value
+    if (!state.editable || state.compositionEditing) {
+        if (restore) session.abandon()
+        return
+    }
+    val photos = model.batchPhotos
+    val scope = BatchSyncScope(model.currentPhotoId, photos.map { it.id }, state.batchRevision)
+    session.open(activity, photos, scope, restore) { changes ->
+        if (model.currentPhotoId == scope.sourceId && model.state.value.batchRevision == scope.revision &&
+            model.batchPhotos.map { it.id } == scope.ids) model.applyBatchSync(changes)
+    }
+}
 
 internal fun showBatchSync(
     activity: Activity, photos: List<BatchPhoto>, currentId: String,
@@ -34,12 +101,17 @@ private class BatchSyncSheet(
     private val photos: List<BatchPhoto>,
     private val source: BatchPhoto,
     private val onApply: (Map<String, EditorState>) -> Unit,
+    private val selection: BatchSyncDraft = BatchSyncDraft(BatchSyncScope(source.id, photos.map { it.id }, 0L)),
+    private val restoring: Boolean = false,
+    onDismiss: () -> Unit = {},
 ) {
-    private val motion: BatchSyncMotion = BatchSyncMotion(activity) { back() }
+    private val motion: BatchSyncMotion = BatchSyncMotion(activity, selection.position, onDismiss) { back() }
     private val targets = photos.filterNot { it.id == source.id }
-    private val picks = targets.mapTo(linkedSetOf()) { it.id }
-    private var saved = BatchSync.fields.keys.toSet()
-    private val draft = saved.toMutableSet()
+    private val picks = selection.picks
+    private var saved: Set<String>
+        get() = selection.confirmed
+        set(value) { selection.confirmed = value }
+    private val draft = selection.fields
     private val values = BatchSyncValues(activity, source.parameters)
     private val rows = mutableListOf<() -> Unit>()
     private val targetsUi = mutableListOf<() -> Unit>()
@@ -131,7 +203,7 @@ private class BatchSyncSheet(
         updateTargets()
         updateSummary()
         refresh()
-        motion.show()
+        motion.show(restoring)
     }
 
     private fun addPage(fields: Boolean) {
@@ -172,10 +244,10 @@ private class BatchSyncSheet(
         if (fields) {
             val controls = row().apply { setPadding(dp(19),0,dp(19),0) }
             controls.addView(fieldCount, fill())
-            fun action(id: Int, click: () -> Unit) = label(str(id),14,syncAccent).apply {
+            fun action(resId: Int, click: () -> Unit) = label(str(resId),14,syncAccent).apply {
                 gravity = Gravity.CENTER
                 minimumWidth = dp(44)
-                tag = if (id == R.string.batch_sync_clear) "batch-sync-clear" else "batch-sync-select"
+                tag = if (resId == R.string.batch_sync_clear) "batch-sync-clear" else "batch-sync-select"
                 onTap(click)
             }
             controls.addView(action(R.string.batch_sync_select) { draft.addAll(BatchSync.fields.keys); refresh() }, lp(WRAP_CONTENT, MATCH_PARENT))
@@ -401,17 +473,24 @@ private class BatchSyncSheet(
                 addView(label(str(group.title)),fill())
                 addView(tally,lp(WRAP_CONTENT).apply { rightMargin = dp(8) })
                 addView(caret)
-                onTap {
-                    val expand = items.visibility != View.VISIBLE
+                fun setOpen(expand: Boolean, animate: Boolean) {
                     if (expand && items.childCount == 0) {
                         items.addView(View(activity).apply { setBackgroundColor(Color.rgb(66,66,66)) },
                             lp(h = dp(1)).apply { leftMargin = dp(25); bottomMargin = dp(2) })
                         for (field in group.fields) addField(field, items)
-                        refresh()
+                        if (animate) refresh()
                     }
                     items.visibility = if (expand) View.VISIBLE else View.GONE
-                    caret.animate().rotation(if (expand) 180f else 0f).setDuration(140).start()
+                    val angle = if (expand) 180f else 0f
+                    if (animate) caret.animate().rotation(angle).setDuration(140).start()
+                    else caret.rotation = angle
                     isSelected = expand
+                }
+                if (index in selection.expanded) setOpen(true, false)
+                onTap {
+                    val expand = items.visibility != View.VISIBLE
+                    if (expand) selection.expanded.add(index) else selection.expanded.remove(index)
+                    setOpen(expand, true)
                 }
             }
             heading.addView(open,fill())

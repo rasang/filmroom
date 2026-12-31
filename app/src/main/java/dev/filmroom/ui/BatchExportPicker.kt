@@ -15,13 +15,24 @@ import dev.filmroom.edgeFor
 import dev.filmroom.io.ExportFormat
 import dev.filmroom.i18n.L10n
 
+internal class BatchExportDraft(val sourceId: String, val revision: Long) {
+    var ids: Set<String>? = null
+    var format: ExportFormat? = null
+    var quality: Int = 95
+    var space: String? = null
+    var edge: Int? = null
+}
+
 /** Only selections and the export controls are shared. Every geometry uses its own source. */
 internal class BatchExportPicker(
     private val host: Activity,
     private val photos: List<BatchPhoto>,
-    private val ui: ExportPanelViews
+    private val ui: ExportPanelViews,
+    val draft: BatchExportDraft? = null
 ) {
-    private val picked = photos.mapTo(linkedSetOf()) { it.id }
+    private val picked = photos.mapTo(linkedSetOf()) { it.id }.also { allIds ->
+        draft?.ids?.let { allIds.retainAll(it) }
+    }
     private val count = ui.label("")
     private val all = ui.action("")
     private val tiles = mutableListOf<Tile>()
@@ -107,6 +118,7 @@ internal class BatchExportPicker(
     }
 
     private fun refresh() {
+        draft?.ids = snapshot()
         count.text = L10n.text(R.string.batch_save_count, size, photos.size)
         all.text = L10n.text(if (size == photos.size) R.string.batch_save_clear else R.string.batch_save_select)
         onChange()

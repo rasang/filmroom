@@ -280,6 +280,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     fun retryRecovery(){if(mutable.value.recoveryFailed)recoveryGate?.retry()}
     fun dismissImportFailure(){mutable.value=mutable.value.copy(importFailure=null)}
     private val entries = linkedMapOf<String, BatchEntry>()
+    internal fun keepsBatchPhoto(key: String?) = key != null && entries.size > 1 && key in entries
+    internal var exportDraft: dev.filmroom.ui.BatchExportDraft? = null
     private val timeline = BatchTimeline()
     internal var stripExpanded = false
     internal var toolsCollapsed = false
@@ -353,7 +355,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
 
     private var switchJob: Job? = null
     private var selectionEpoch = 0L
-    internal fun settleBatchSelection() = stopSwitch()
+    internal fun settleBatchSelection() {
+        stopSwitch()
+        parameterDrag?.let { finishParameterDrag(it, false) }
+    }
     private fun stopSwitch() {
         selectionEpoch++
         switchJob?.cancel()
@@ -366,8 +371,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val state = mutable.value
         if (!state.editable || state.compositionEditing || trialActive) return
         val target = entries[id] ?: return
-        stopSwitch()
-        if (id == currentPhotoId || parameterDrag != null) return
+        settleBatchSelection()
+        if (id == currentPhotoId) return
         val epoch = selectionEpoch
         switchJob = viewModelScope.launch {
             var next: Bitmap? = null
@@ -426,7 +431,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val current = entries[photo.cacheKey] ?: return
         current.source = photo
         if (current.thumbnail == null) current.thumbnail = batchThumbnail(mutable.value.original)
-        photo.parkPreview()
+        runCatching { photo.parkPreview() }
     }
     fun importPhoto(uri: Uri, origin: ImportOrigin = ImportOrigin.UNKNOWN) =
         importPhotos(listOf(uri), origin)
@@ -451,6 +456,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 busyUi = importing, busy = importing.render(), messageUi = null, messageIsDiagnostic = false,
                 message = null, compare = false, messageAttempt = mutable.value.messageAttempt + 1)
             val staged = mutableListOf<BatchEntry>()
+            // Hold temporary picker access only. A cancelled staging pass must never
+            // acquire permanent grants for inputs the editor did not adopt.
+            val retainOnAdoption = mutableListOf<() -> Unit>()
             var firstPreview: Bitmap? = null
             var adopted = false
             var failure: Exception? = null
@@ -481,9 +489,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                             staged.add(entry)
                             pending = null
                             trace.commitState()
-                            withContext(NonCancellable + Dispatchers.IO) {
+                            val event = trace.id
+                            retainOnAdoption.add {
                                 val grant = OriginalPhotoAccess.retain(getApplication(), uri, origin)
-                                trace.mark(Stage.IMPORT_INPUT, SafeInfo(importDiagnostic = ImportDiagnosticInfo(originalPhotoGrant = grant)))
+                                Diagnostics.event(event, Stage.IMPORT_INPUT,
+                                    SafeInfo(importDiagnostic = ImportDiagnosticInfo(originalPhotoGrant = grant)))
                             }
                         }
                     } catch (c: CancellationException) { throw c }
@@ -517,6 +527,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 filmGuide.startOnce()
                 renderLoadedPhoto()
                 if (partial != null) mutableBatchNotice.tryEmit(partial)
+                // The input files are now private and usable. Keep later access to
+                // the exact original URIs without delaying first-frame rendering.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    retainOnAdoption.forEach { it() }
+                }
             } catch (c: CancellationException) {
                 val reason = dev.filmroom.i18n.UiMessage.of(if (adopted) R.string.text_2416623f6d39 else R.string.text_d630bd89f6dd)
                 mutable.value = mutable.value.copy(busyUi = null, busy = null, messageUi = reason, message = reason.render())

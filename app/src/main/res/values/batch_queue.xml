@@ -6,7 +6,7 @@
     <string name="batch_queue_cancelled">已取消 %1$d 张</string>
     <string name="batch_queue_paused">已暂停 %1$d 张</string>
     <string name="batch_queue_failed">失败 %1$d 张</string>
-    <string name="batch_queue_partial">仅有 %1$d 条记录</string>
+    <string name="batch_queue_partial">有 %1$d 张未加入队列</string>
     <string name="batch_queue_expand">展开 %1$d 张</string>
     <string name="batch_queue_resume">继续剩余</string>
     <string name="batch_queue_cancel">取消剩余</string>

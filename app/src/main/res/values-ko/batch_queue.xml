@@ -6,7 +6,7 @@
     <string name="batch_queue_cancelled">%1$d장 취소됨</string>
     <string name="batch_queue_paused">%1$d장 일시 중지</string>
     <string name="batch_queue_failed">%1$d장 실패</string>
-    <string name="batch_queue_partial">기록 %1$d개만 있음</string>
+    <string name="batch_queue_partial">%1$d장이 대기열에 추가되지 않음</string>
     <string name="batch_queue_expand">%1$d장 펼치기</string>
     <string name="batch_queue_resume">나머지 계속</string>
     <string name="batch_queue_cancel">나머지 취소</string>

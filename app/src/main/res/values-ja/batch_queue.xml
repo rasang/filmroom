@@ -6,7 +6,7 @@
     <string name="batch_queue_cancelled">%1$d 枚をキャンセル</string>
     <string name="batch_queue_paused">%1$d 枚を一時停止</string>
     <string name="batch_queue_failed">%1$d 枚失敗</string>
-    <string name="batch_queue_partial">履歴 %1$d 件のみ</string>
+    <string name="batch_queue_partial">%1$d 枚はキューに追加されませんでした</string>
     <string name="batch_queue_expand">%1$d 枚を表示</string>
     <string name="batch_queue_resume">残りを再開</string>
     <string name="batch_queue_cancel">残りをキャンセル</string>

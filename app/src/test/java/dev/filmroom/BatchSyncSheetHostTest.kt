@@ -6,6 +6,8 @@ import android.app.Dialog
 import android.os.Looper
 import android.view.View
 import android.widget.ScrollView
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import org.junit.Assert.*
@@ -135,5 +137,92 @@ class BatchSyncSheetHostTest {
         settle()
         assertEquals(gap + 130, second.scrollY)
         assertTrue(submissions.isEmpty())
+    }
+
+    @Test fun recreationRetainsCommittedSelectionUnfinishedDraftAndBothScrollOffsets() {
+        resetAndroidViewModelFactoryForHostTest()
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val calls = mutableListOf<Map<String,EditorState>>()
+            val photos = List(34) { i ->
+                val name = "image$i"
+                val params = if (i == 0) EditorState(filmExposure = 1.25f, grain = 1.7f, brightness = .4f) else EditorState()
+                BatchPhoto(name, PhotoSource(File(controller.get().cacheDir, name), name, "image/jpeg",
+                    1200,800,1), params, null, false)
+            }
+            val scope = BatchSyncScope(photos.first().id, photos.map { it.id }, 7L)
+            fun holder() = ViewModelProvider(controller.get())[BatchSyncSession::class.java]
+            fun open(restore: Boolean): Sheet {
+                holder().open(controller.get(), photos, scope, restore) { calls.add(it) }
+                settle()
+                return Sheet(checkNotNull(ShadowDialog.getLatestDialog()), calls)
+            }
+            val retained = holder()
+            val original = open(false)
+            original.tap("target:image2")
+            val grid = original.list("targets")
+            val gap = grid.getChildAt(0).paddingTop
+            grid.scrollTo(0, gap + 45)
+            original.tap("choose")
+            settle()
+            original.tap("expand:1")
+            original.tap("clear")
+            original.tap("field:filmExposure")
+            original.tap("done")
+            settle()
+            original.tap("choose")
+            settle()
+            original.tap("field:brightness")
+            original.tap("expand:5")
+            settle()
+            original.list("fields").scrollTo(0, gap + 117)
+            controller.recreate()
+            settle()
+            assertFalse(original.dialog.isShowing)
+            assertSame(retained, holder())
+            assertTrue(retained.active)
+            val restored = open(true)
+            assertNotSame(original.dialog, restored.dialog)
+            assertTrue(restored.view("details").isShown)
+            assertTrue(restored.view("field:brightness").isSelected)
+            assertTrue(restored.view("field:filmExposure").isSelected)
+            assertFalse(restored.view("field:contrast").isSelected)
+            assertTrue(restored.view("expand:5").isSelected)
+            val newGap = restored.list("fields").getChildAt(0).paddingTop
+            assertEquals(newGap + 117, restored.list("fields").scrollY)
+            restored.tap("back")
+            settle()
+            assertEquals(newGap + 45, restored.list("targets").scrollY)
+            assertFalse(restored.view("target:image2").isSelected)
+            restored.tap("apply")
+            assertFalse(retained.active)
+            assertFalse(calls.single().containsKey("image2"))
+            assertEquals(32, calls.single().size)
+            assertEquals(EditorState(filmExposure = 1.25f), calls.single().getValue("image3"))
+            val next = open(false)
+            next.tap("cancel")
+            assertFalse(retained.active)
+            assertEquals(1, calls.size)
+        }
+    }
+
+    @Test fun restoredSelectionRejectsStaleRevision() {
+        resetAndroidViewModelFactoryForHostTest()
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val photos = listOf("a","b").map { id ->
+                BatchPhoto(id, PhotoSource(File(controller.get().cacheDir,id),id,"image/jpeg",400,600,1),
+                    EditorState(),null,false)
+            }
+            val scope = BatchSyncScope("a", listOf("a","b"), 5)
+            val session = ViewModelProvider(controller.get())[BatchSyncSession::class.java]
+            session.open(controller.get(), photos, scope, false) { fail() }
+            settle()
+            val old = checkNotNull(ShadowDialog.getLatestDialog())
+            controller.recreate()
+            settle()
+            session.open(controller.get(), photos, scope.copy(revision = 6), true) { fail() }
+            assertFalse(session.active)
+            assertFalse(old.isShowing)
+            assertFalse(ShadowDialog.getLatestDialog()?.isShowing == true)
+        }
     }
 }

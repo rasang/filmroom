@@ -55,3 +55,11 @@ jobs:
               print(t.attrib['name'], t.attrib['tests'],t.attrib['failures'],t.attrib['errors'])
               for f in t.iter('failure'): print(f.text[:1800])
           PY
+      - name: Review native Android layouts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: filmroom-views
+          path: ${{ runner.temp }}/filmroom-ui/*.png
+          if-no-files-found: warn
+          retention-days: 1
