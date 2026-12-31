@@ -4,7 +4,7 @@
     <string name="bp_expand">写真一覧を開く</string>
     <string name="bp_add">写真を追加</string>
     <string name="bp_manage">写真を管理</string>
-    <string name="bp_group_only">グループから削除</string>
+    <string name="bp_group_only">外す</string>
     <string name="bp_first">最初の写真です</string>
     <string name="bp_last">最後の写真です</string>
     <string name="bp_swipe">等倍で左右にスワイプして写真を切り替える</string>

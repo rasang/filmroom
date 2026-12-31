@@ -5,6 +5,7 @@ import dev.filmroom.ui.haptic
 import android.content.Context
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import dev.filmroom.diagnostics.*
@@ -29,7 +30,17 @@ internal class HomeMotionPreview(context: Context, private val kind: EffectKind,
     private val pending = Collections.synchronizedSet(LinkedHashSet<HomeMotionSnapshot>())
     private var renderer: EffectGlRenderer? = null
     private var began = 0L
+    var onPlaybackChanged: (() -> Unit)? = null
     @Volatile private var playing = autoplay
+        set(value) {
+            if (value == field) return
+            field = value
+            // Completion, cancellation and snapshot replacement can run on
+            // different threads. The UI re-reads the current playback state.
+            if (closed.get()) return
+            if (Looper.myLooper() == Looper.getMainLooper()) onPlaybackChanged?.invoke()
+            else post { if (!closed.get()) onPlaybackChanged?.invoke() }
+        }
     val isPlaying get() = playing
     private var motion: EffectMotionPreview? = null
     private var surfaceMotion: EffectSurfaceMotionPreview? = null

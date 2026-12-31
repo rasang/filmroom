@@ -4,7 +4,7 @@
     <string name="bp_expand">Show filmstrip</string>
     <string name="bp_add">Add photos</string>
     <string name="bp_manage">Manage photos</string>
-    <string name="bp_group_only">Remove from group</string>
+    <string name="bp_group_only">Remove</string>
     <string name="bp_first">Already at the first photo</string>
     <string name="bp_last">Already at the last photo</string>
     <string name="bp_swipe">Swipe between photos at 1×</string>

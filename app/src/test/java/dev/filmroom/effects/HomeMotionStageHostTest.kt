@@ -59,6 +59,33 @@ class HomeMotionStageHostTest {
             assertEquals(h / 2f, player.top + center[1], .51f)
         }
 
+        fun playbackAndFold(reverse: Boolean) {
+            layout(0)
+            val original = player.resizes
+            stage.updateResize(toolsMoving = false, stripMoving = true, playing = true, zoom = 1f)
+            for (i in 1..12) layout(i)
+            stage.updateResize(true, true, true, 1f)
+            for (i in 13..23) layout(i)
+            stage.updateResize(true, false, true, 1f)
+            for (i in 24..30) layout(i)
+            stage.updateResize(false, false, true, 1f)
+            layout(30)
+            assertEquals("No resize on the final animation frame during playback", original, player.resizes)
+            if (reverse) {
+                stage.updateResize(false, true, true, 1f)
+                for (i in 29 downTo 12) layout(i)
+                stage.updateResize(false, true, false, 1f)
+                for (i in 11 downTo 0) layout(i)
+                assertEquals(original, player.resizes)
+            }
+            stage.updateResize(false, false, false, 1f)
+            layout(if (reverse) 0 else 30)
+            assertEquals(original + if (reverse) 0 else 1, player.resizes)
+            assertEquals(1f, player.scaleX, 0f)
+            assertEquals(0f, player.translationY, 0f)
+            assertEquals(0f, player.translationX, 0f)
+        }
+
         fun travel(start: Int, end: Int, cancel: Boolean = false) {
             layout(start)
             val before = player.resizes
@@ -109,6 +136,27 @@ class HomeMotionStageHostTest {
             assertEquals(160f,down.x,0f)
             assertEquals(220f,down.y,0f)
         } finally { down.recycle() }
+    }
+
+    @Test fun playbackAndOverlappingAnimationsShareOneResizeAtRest() {
+        for (kind in EffectKind.entries) for (wide in listOf(true, false)) {
+            Scene(kind, wide).playbackAndFold(false)
+            Scene(kind, wide).playbackAndFold(true)
+        }
+    }
+
+    @Test fun magnificationMustNotExposeUnrenderedPartsOfTheSurface() {
+        val app = RuntimeEnvironment.getApplication()
+        val player = Player(app)
+        val stage = HomeMotionStage(app, player) { 2f }
+        fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+        stage.measure(exact(640), exact(390))
+        stage.layout(0, 0, 640, 390)
+        stage.updateResize(false, true, true, 2f)
+        stage.measure(exact(640), exact(454))
+        stage.layout(0, 0, 640, 454)
+        assertEquals(454, player.height)
+        assertEquals(1f, player.scaleY, 0f)
     }
 
     @Test fun phoneHeightChangesResizeTheSurfaceOnlyAtRest() {
