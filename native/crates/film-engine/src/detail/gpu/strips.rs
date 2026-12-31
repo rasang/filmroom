@@ -85,8 +85,15 @@ fn load(
     Ok(input)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scans {
+    Disabled,
+    Once,
+    MaximumThenCamera,
+}
+
 pub(super) fn with_reader<T>(
-    enabled: bool,
+    scans: Scans,
     source: &File,
     full: [u32; 2],
     limit: u64,
@@ -94,7 +101,7 @@ pub(super) fn with_reader<T>(
     upload: impl Fn(ExportInput) -> ExportInput + Send,
     render: impl FnOnce(Option<&mut FrontStripReader<'_>>) -> T,
 ) -> Result<(T, u64), DetailError> {
-    if !enabled {
+    if scans == Scans::Disabled {
         return Ok((render(None), 0));
     }
     let stop = AtomicBool::new(false);
@@ -135,12 +142,22 @@ pub(super) fn with_reader<T>(
         let mut bytes = 0u64;
         let mut failure = None;
         let mut expected_y = 0;
+        let mut first = None;
+        let mut restart = scans == Scans::MaximumThenCamera;
         let mut next = |rect: [u32; 4], storage: Vec<f32>| -> Result<_, DetailError> {
             check()?;
+            // The final strip never schedules a successor. Only after it
+            // has been consumed can the boosted camera pass start, on the
+            // exact same grid, with no buffer carried across the fence.
+            if expected_y == full[1] && restart && first == Some(rect) && storage.capacity() == 0 {
+                expected_y = 0;
+                restart = false;
+            }
             if rect[1] != expected_y || expected_y >= full[1] {
                 return Err(DetailError::InvalidGeometry("Camera strip order".into()));
             }
             if expected_y == 0 {
+                first = Some(rect);
                 request
                     .send((rect, Vec::new()))
                     .map_err(|_| DetailError::GpuExecutionFailed)?;

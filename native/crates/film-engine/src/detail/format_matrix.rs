@@ -178,6 +178,145 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
     }
 }
 
+/// Additional tiers are probes, including devices that cannot retain the
+/// requested field. Keep the original fourteen mandatory grids independent.
+/// The 1536 and 2048 rows precede the larger tiers so their results can be
+/// counted as same-source, lower-resolution alternatives after a rejection.
+#[test]
+fn every_stock_extra_grids_and_lower_budget_fallbacks() {
+    const EXTRA: [[u32; 4]; 22] = [
+        [1152,1536,512,16], [1536,1152,512,16], [1536,1536,512,16],
+        [1152,1536,512,8],  [1536,1152,512,8],  [1536,1536,512,8],
+        [1152,1536,384,16], [1536,1152,384,16], [1536,1536,256,8],
+        [1536,2048,384,16], [2048,1536,384,16], [2048,2048,256,8],
+        [2304,3072,640,16], [3072,2304,640,16], [3072,3072,640,8],
+        [4000,6000,512,0],  [6000,4000,512,0],  [8192,8192,512,0],
+        [6143,8191,512,0],  [8191,6143,512,0],
+        [6144,8192,336,0],  [8192,6144,128,0],
+    ];
+    let formats: Vec<f32> = (0..=200).map(|n|8.0 + 112.0*n as f32/200.0).chain([35.0]).collect();
+    assert_eq!(formats.len(),202);
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let (mut films,mut routes)=(0usize,0usize);
+    let mut attempts=[0usize;EXTRA.len()];
+    let mut passed=attempts;
+    let mut lower=attempts;
+    let mut max_work=[(0usize,0usize);EXTRA.len()];
+    let mut plans=HashMap::new();
+    for stock in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&stock.id.as_str()) { continue; }
+        films+=1;
+        let film=load_profile_by_name(&data,&stock.id).unwrap();
+        let paper=load_profile_by_name(&data,&stock.default_paper).unwrap();
+        for route in ["print","direct"] {
+            if !profile_catalog::valid_route(&stock.id,&stock.default_paper,route) { continue; }
+            routes+=1;
+            for filter in ["off","black_pro_mist"] {
+                let mut p=MobileParams::default();
+                p.film_stock=stock.id.clone();
+                p.paper_stock=stock.default_paper.clone();
+                p.output_route=route.into();
+                p.diffusion_filter=filter.into();
+                p.diffusion_strength=0.5;
+                let params=p.preview_runtime_for_film(&film);
+                let mut pipe=Pipeline::new(film.clone(),paper.clone(),params.clone()).with_params(params);
+                let mut c=config(p);
+                for &mm in &formats {
+                    c.params.film_format_mm=f64::from(mm);
+                    pipe.params.camera.film_format_mm=mm;
+                    let mut ok=[false;EXTRA.len()];
+                    let mut support=(0,0,0,0);
+                    for (i,[w,h,budget,bpp]) in EXTRA.into_iter().enumerate() {
+                        attempts[i]+=1;
+                        let edge=w.max(h);
+                        if support.0!=edge {
+                            let pitch=mm*1000./edge as f32;
+                            pipe.params.camera.pixel_size_um_override=Some(pitch);
+                            let halo=pipe.gpu_preview_halo_pixels(pitch);
+                            let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
+                            assert_eq!(halo,prefix+suffix-2);
+                            support=(edge,halo,prefix,suffix);
+                        }
+                        let (_,halo,prefix,suffix)=support;
+                        let d=pipe.gpu_diffusion_plans(w,h).0.map(|p|p.d);
+                        let work=pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META;
+                        let fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
+                        let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
+                        // Only the integer search is memoized, and only when
+                        // both phase supports and all admitted charges match.
+                        let key=(i,prefix,suffix,d,work,fields,physical,route);
+                        let result=*plans.entry(key).or_insert_with(|| {
+                            if bpp==0 {
+                                c.width=w;
+                                c.height=h;
+                                c.memory_budget_bytes=(budget as usize+39)*MIB;
+                                let (vw,vh)=if w>h {(2200,2048)} else {(2048,2200)};
+                                let (x,y)=if w%2!=0 {
+                                    // True right/bottom boundary, including odd last boxes.
+                                    (w as usize-vw,h as usize-vh)
+                                } else {((w as usize-vw)/2,(h as usize-vh)/2)};
+                                c.initial_region=Some(Rect{x,y,w:vw,h:vh});
+                                assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
+                                match DetailContext::preflight(&c) {
+                                    Ok(plan)=>{
+                                        assert!(plan.peak_reserved_bytes<=c.memory_budget_bytes);
+                                        assert_eq!(plan.gpu_execution_budget_bytes,budget as usize*MIB);
+                                    }
+                                    Err(super::DetailError::Unsupported(reason)) if reason=="gpu_detail_memory_budget"=>return None,
+                                    Err(e)=>panic!("unexpected admission failure {route} {mm} {filter} {w}x{h}: {e:?}"),
+                                }
+                                return original(&pipe,&c,halo,suffix,work,fields);
+                            }
+                            let mut p=c.params.clone();
+                            p.zoom_refinement_edge=(edge>1536).then_some(edge);
+                            p.memory_budget_mi_b=budget;
+                            p.zoom_staged_budget_abi=(edge==3072).then_some(1);
+                            p.validate().unwrap();
+                            let probe=||mobile::refined::matrix_plan(&pipe,w,h,halo,&p,BINDING,
+                                u64::from(w)*u64::from(h)*u64::from(bpp));
+                            let candidate=probe();
+                            if edge==1536 && candidate.is_none() {
+                                // The new staged plan must preserve every
+                                // 1536 request previously admitted.
+                                assert!(crate::preview_experiment::with_mask(0,probe).is_none());
+                            }
+                            candidate
+                        });
+                        if let Some((front,main))=result {
+                            assert!(front>0 && main>0);
+                            if bpp==0 {assert!(main<=128);}
+                            max_work[i]=(max_work[i].0.max(front),max_work[i].1.max(main));
+                            passed[i]+=1;
+                            ok[i]=true;
+                        } else if let Some(j)=match i {
+                            9..=11=>Some(i-3), 12=>Some(0), 13=>Some(1), 14=>Some(5), _=>None,
+                        } {
+                            let [tw,th,tier,bytes]=EXTRA[j];
+                            assert!(j<i && tier<=budget && bytes==bpp && tw*h==th*w);
+                            lower[i]+=usize::from(ok[j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(films,profile_catalog::FILMS.len());
+    assert_eq!(routes,216);
+    assert_eq!(attempts,[216*202*2;EXTRA.len()]);
+    for (i,[w,h,budget,bpp]) in EXTRA.into_iter().enumerate() {
+        let denied=attempts[i]-passed[i];
+        assert!(lower[i]<=denied);
+        eprintln!("EXTRA_GRID {w}x{h} budget_mib={budget} bpp={bpp} attempts={} passed={} denied={denied} lower_1536_if_denied={} max_tiles(front,main)={:?}",
+            attempts[i],passed[i],lower[i],max_work[i]);
+    }
+    assert!(passed[..6].iter().all(|n|*n>0));
+    assert!(passed[15..20].iter().all(|n|*n>0));
+    assert!(passed.iter().zip(attempts).any(|(&ok,n)|ok<n));
+    eprintln!("EXTRA_MATRIX films={films} routes={routes} formats={} filters=2 grids={} attempts={} passed={} denied={} distinct_plans={}",
+        formats.len(),EXTRA.len(),attempts.iter().sum::<usize>(),passed.iter().sum::<usize>(),
+        attempts.iter().sum::<usize>()-passed.iter().sum::<usize>(),plans.len());
+}
+
 #[test]
 fn android_original_budget_includes_the_patch_gutter_and_preserves_dynamic_caps() {
     let mut c=config(MobileParams::default());

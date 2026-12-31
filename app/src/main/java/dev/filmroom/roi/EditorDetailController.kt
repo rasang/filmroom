@@ -590,7 +590,9 @@ class EditorDetailController(
     }
     private fun retirementReady():Boolean {retirementJobs.removeAll{it.isCompleted};return retirementJobs.isEmpty()}
     internal suspend fun resetTestSession() {
-        check(dev.filmroom.PreviewExperiment.running && !disposed && effectiveZoom()==1.0)
+        // A crop, border or rounded preview aspect changes the effective
+        // content scale even at fit. Reset checks the actual viewer transform.
+        check(dev.filmroom.PreviewExperiment.running && !disposed && viewport.zoom==1.0)
         retire(reason=DetailRetirementReason.ZOOM_OUT)
         awaitRetirement()
         check(!gpuUncertain && !holdsNativeDetail)

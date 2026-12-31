@@ -448,6 +448,19 @@ pub fn begin_operation(session: u64) -> Result<u64> {
     );
     Ok(id)
 }
+/// Best effort only. A contended table, a retired build or an old operation
+/// may miss the optimization, but must never stall cancellation or a new owner.
+pub fn update_original_focus(session: u64, operation: u64, center: Option<(u32, u32)>) -> bool {
+    let Ok(sessions) = registry().try_lock() else { return false };
+    let Some(owner) = sessions.get(&session) else { return false };
+    let Ok(operations) = owner.operations.try_lock() else { return false };
+    let Some(op) = operations.get(&operation) else { return false };
+    if owner.closed.load(Ordering::Acquire) || op.state.load(Ordering::Acquire) == 2 || op.token.cancelled() {
+        return false;
+    }
+    op.token.update_proof_center(center);
+    true
+}
 pub fn cancel(session: u64, operation: u64) -> Result<()> {
     let s = get(session)?;
     let ops = s.operations.lock().map_err(|_| BridgeError::Processing)?;
@@ -902,6 +915,51 @@ mod tests {
         assert!(unrelated.exists());
         assert!(get(session).is_ok());
         destroy(session).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn original_focus_is_retractable_bounded_and_scoped_to_one_operation() {
+        let root = root();
+        let a = create(&root).unwrap();
+        let b = create(&root).unwrap();
+        let id = begin_operation(a).unwrap();
+        let lease = acquire(a, id).unwrap();
+        let token = lease.operation.token.clone();
+        let hint = Some((0, 6));
+        assert!(!update_original_focus(b, id, hint));
+        assert_eq!(token.latest_proof_region(9, 7), None);
+        let owner = get(a).unwrap();
+        {
+            let _held = owner.operations.lock().unwrap();
+            assert!(!update_original_focus(a, id, hint));
+        }
+        // Other parallel tests may briefly hold the process registry.
+        let send = |center| {
+            for _ in 0..1000 {
+                if update_original_focus(a, id, center) { return; }
+                std::thread::yield_now();
+            }
+            panic!("focus did not reach active lease");
+        };
+        send(hint);
+        assert_eq!(token.latest_proof_region(9, 7), Some(super::super::Rect { x: 0, y: 6, w: 1, h: 1 }));
+        assert_eq!(token.latest_proof_region(9, 6), None);
+        send(None);
+        assert_eq!(token.latest_proof_region(9, 7), None);
+        send(Some((8, 0)));
+        assert_eq!(token.latest_proof_region(9, 7).unwrap().x, 8);
+        cancel(a, id).unwrap();
+        assert_eq!(token.latest_proof_region(9, 7), None);
+        assert!(!update_original_focus(a, id, hint));
+        drop(lease);
+        let next = acquire(a, begin_operation(a).unwrap()).unwrap();
+        assert!(!update_original_focus(a, id, hint));
+        assert_eq!(next.operation.token.latest_proof_region(9, 7), None);
+        destroy(a).unwrap();
+        assert!(!update_original_focus(a, next.id, hint));
+        drop(next);
+        drop(owner);
+        destroy(b).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
