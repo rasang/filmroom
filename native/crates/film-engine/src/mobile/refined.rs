@@ -143,9 +143,20 @@ pub(crate) fn zoom_frame_fits(engine:&Engine,generation:u64,width:i32,height:i32
 #[cfg(all(test,feature="adreno-gpu"))]
 pub(crate) fn matrix_plan(pipe:&Pipeline,width:u32,height:u32,halo:u32,
     params:&MobileParams,binding:u64,external:u64)->Option<(usize,usize)> {
+    // The production render and zoom probe both run preflight before
+    // constructing a tile layout. A tile alone can fit when the final frame
+    // cannot. Exercise that exact rejection without requiring a GPU to test
+    // the geometry of otherwise valid plans.
+    let budget=u64::from(params.memory_budget_mi_b)<<20;
+    let floor=outside_bytes(width,height,external).ok()?.checked_add(MEMORY_FIXED_ESTIMATE_BYTES)?;
+    if floor>=budget {
+        assert_eq!(preflight(width as i32,height as i32,params,external).unwrap_err().code,
+            "MEMORY_BUDGET_TOO_SMALL");
+        return None;
+    }
     let stages=plan::Stages::new(pipe,width,height,halo,params,binding,external).ok()?;
     let peak=stages.peak(&cache::Ticket::default());
-    assert!(peak<=u64::from(params.memory_budget_mi_b)<<20);
+    assert!(peak<=budget,"{width}x{height} peak={peak} budget={budget} floor={floor} external={external} halo={halo}");
     Some((stages.prepass.count,stages.main.count))
 }
 
@@ -512,6 +523,11 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         assert_eq!(preflight(3072,3072,&p,3072*3072*16).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");
         assert_eq!(outside_bytes(2048,1536,2048*1536*16).unwrap(),2048*1536*76);
         assert!(outside_bytes(3072,3072,u64::MAX).is_err());
+        p.memory_budget_mi_b=640;
+        p.zoom_staged_budget_abi=Some(1);
+        assert!(p.validate().is_ok());
+        assert_eq!(outside_bytes(3072,3072,3072*3072*8).unwrap()+MEMORY_FIXED_ESTIMATE_BYTES,708<<20);
+        assert_eq!(preflight(3072,3072,&p,3072*3072*8).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");
     }
     #[test]
     fn extra_budgets_are_reserved_for_the_explicit_maximum_zoom() {
