@@ -343,6 +343,9 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
     let mut comparisons=0;
     let mut worst_peak=0f64;
     let mut worst_mean=0f64;
+    let mut worst_srgb8=0u8;
+    let mut different_codes=0usize;
+    let mut checked_codes=0usize;
     let mut failures=0;
     for stock in profile_catalog::catalog().profiles {
         if !profile_catalog::FILMS.contains(&stock.id.as_str()) {continue;}
@@ -370,6 +373,12 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
                 let reference=pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
                     TileContext{full_width:w,full_height:h,x:0,y:0},gpu,Some(&export_fields),||true)
                     .unwrap_or_else(||panic!("export {}",label()));
+                let display=|rgb|to_linear_srgb(rgb,&pipe.params.io.output_color_space);
+                let reference_rgb:Vec<_>=reference.data.chunks_exact(3).map(|a|
+                    display([a[0] as f64,a[1] as f64,a[2] as f64])).collect();
+                let reference_display:Vec<f32>=reference_rgb.iter().flatten().map(|&v|v as f32).collect();
+                let reference_bytes=mobile::linear_srgb_to_rgba8(&reference_display);
+                assert_eq!(reference_bytes.len(),(w*h*4) as usize);
                 let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded(
                     [w,h],[w,h],u64::from(w*h),read,||true,gpu)
                     .unwrap_or_else(||panic!("preview fields {}",label()));
@@ -398,10 +407,10 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
                     assert_eq!(reference.data.len(),out.len());
                     let mut peak=0f64;
                     let mut sum=0f64;
-                    let display=|rgb|to_linear_srgb(rgb,&pipe.params.io.output_color_space);
-                    for (a,b) in reference.data.chunks_exact(3).zip(out.chunks_exact(3)) {
-                        let old=display([a[0] as f64,a[1] as f64,a[2] as f64]);
+                    let mut preview_display=Vec::with_capacity(out.len());
+                    for (&old,b) in reference_rgb.iter().zip(out.chunks_exact(3)) {
                         let new=display([b[0] as f64,b[1] as f64,b[2] as f64]);
+                        preview_display.extend(new.map(|v|v as f32));
                         for (u,v) in old.into_iter().zip(new) {
                             let error=(u-v).abs();
                             assert!(error.is_finite(),"{} split={split}",label());
@@ -410,21 +419,38 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
                         }
                     }
                     let mean=sum/out.len() as f64;
-                    if peak>=0.002 || mean>=0.00002 {
+                    // The Android display writes opaque RGBA using this
+                    // encoder. Count RGB channels only; alpha must be exact.
+                    let preview_bytes=mobile::linear_srgb_to_rgba8(&preview_display);
+                    assert_eq!(preview_bytes.len(),reference_bytes.len());
+                    let mut code_peak=0u8;
+                    for (a,b) in reference_bytes.chunks_exact(4).zip(preview_bytes.chunks_exact(4)) {
+                        assert_eq!((a[3],b[3]),(255,255));
+                        for c in 0..3 {
+                            let delta=a[c].abs_diff(b[c]);
+                            code_peak=code_peak.max(delta);
+                            different_codes+=usize::from(delta!=0);
+                            checked_codes+=1;
+                        }
+                    }
+                    if peak>=0.002 || mean>=0.00002 || code_peak>1 {
                         failures+=1;
-                        eprintln!("mismatch {} split={split} peak={peak} mean={mean}",label());
+                        eprintln!("mismatch {} split={split} peak={peak} mean={mean} srgb8={code_peak}",label());
                     }
                     worst_peak=worst_peak.max(peak);
                     worst_mean=worst_mean.max(mean);
+                    worst_srgb8=worst_srgb8.max(code_peak);
                     comparisons+=1;
                 }
                 count+=1;
             }
         }
     }
-    eprintln!("CATALOG_RGB {count} cases comparisons={comparisons} failures={failures} peak={worst_peak} worst_mean={worst_mean}");
+    eprintln!("CATALOG_RGB {count} cases comparisons={comparisons} failures={failures} peak={worst_peak} worst_mean={worst_mean} srgb8_peak={worst_srgb8} srgb8_changed={different_codes}/{checked_codes}");
     assert!(gpu.is_healthy());
     assert_eq!(count,216*3);
     assert_eq!(comparisons,count*2);
+    assert_eq!(checked_codes,input.len()*comparisons);
+    assert!(worst_srgb8<=1);
     assert_eq!(failures,0);
 }
