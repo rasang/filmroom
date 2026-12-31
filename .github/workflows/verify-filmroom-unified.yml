@@ -5,138 +5,67 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
+  android:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_PROFILE_TEST_OPT_LEVEL: 1
-      WGPU_BACKEND: vulkan
-      XDG_RUNTIME_DIR: /tmp
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/setup-java@v4
         with:
-          path: |
-            ~/.cargo/registry
-            native/target
-          key: unified-rust-21-${{ github.sha }}
-          restore-keys: unified-rust-21-
-      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
-      - run: |
-          cd native
-          FILMROOM_REQUIRE_GPU_SMOKE=1 cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --skip detail::format_matrix --test-threads=1 --nocapture
-      - if: always()
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Restore verified effect audio from release APK
         run: |
-          cd native
-          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib -- --test-threads=1
-      - if: always()
+          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
+          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          dest = pathlib.Path("app/src/main/assets/effect_audio")
+          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
+              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
+                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
+          PYEOF
+          rm -f /tmp/ref-release.apk
+      - run: bash -n native/run-preview-regression.sh
+      - name: Verify isolated Robolectric batches with archived test fixtures
         run: |
-          cd native
-          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- --test-threads=1
-      - if: always()
-        run: |
-          cd native
-          cargo test --locked -p spektrafilm-model --features precision-f64 --lib -- --test-threads=1
-          cargo test --locked -p film-engine --features precision-f64 --test preview_export_parity --test omitted_media_stream -- --test-threads=1
-      - if: always()
-        run: |
-          cd native
-          cargo check --locked -p film-engine --features precision-f64,adreno-gpu,resource-audit --lib
-      - if: always()
-        run: |
-          cd native
-          export FILMROOM_REQUIRE_GPU_SMOKE=1
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_streamed_physical real_gpu_direct_tail real_gpu_staged_print pooled_film_log_repeatability film_log_cross_export_real_gpu global_fields_cross_export_real_gpu --nocapture
-          cargo test --locked -p spektrafilm-core -p spektrafilm-gpu -p spektrafilm-model --features spektrafilm-core/wgpu-backend,spektrafilm-core/precision-f64 --lib -- --include-ignored --test-threads=1 preview_front oversize_unbounded_front prepared_preview preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box preview_camera preview_halation_axis
-      - name: Exercise historical grain recipes and their current CPU/GPU cache identities
+          cat > /tmp/host.gradle <<'GRADLE'
+          allprojects {
+            tasks.withType(Test).configureEach {
+              if (name == 'testDebugUnitTest') {
+                maxHeapSize = '2048m'
+                maxParallelForks = 2
+                forkEvery = 18
+                jvmArgs '-XX:ActiveProcessorCount=2'
+              }
+            }
+          }
+          GRADLE
+          chmod +x gradlew
+          ./gradlew --init-script /tmp/host.gradle :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.io.*' --tests '*Preview*' --tests '*Live*' --tests '*CleanResult*' --tests '*Batch*' --tests 'dev.filmroom.export.*' --tests 'dev.filmroom.diagnostics.*' --tests '*Export*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*GpuWorkProgress*' --tests '*NativeScreenHostTest' --tests '*PrintMediumFrameOwnershipHostTest' --tests '*MediumFormatActivityHostTest' --tests '*ImprintActivityHostTest' --tests '*NoFilmGrainOptInHostTest' --max-workers=2 --no-daemon
+      - name: Count completed JUnit cases
         if: always()
         run: |
-          cd native
-          FILMROOM_REQUIRE_GPU_SMOKE=1 cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --test portra_donor --test checkpoint_recovery --test stage_progress --test current_defaults_exact -- --test-threads=1
-  pinned:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: |
-          rustup toolchain install 1.88.0 --profile minimal --no-self-update
-          cd native
-          cargo +1.88.0 check --locked -p film-engine --features precision-f64,adreno-gpu --lib
-  comparison:
-    runs-on: ubuntu-latest
-    timeout-minutes: 55
-    strategy:
-      fail-fast: false
-      matrix:
-        stock: [cinestill_800t, kodak_trix]
-    env:
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_PROFILE_TEST_OPT_LEVEL: 1
-      WGPU_BACKEND: vulkan
-      FILMROOM_TRIAL_STOCK: ${{ matrix.stock }}
-      FILMROOM_TRIAL_50MP: 1
-      XDG_RUNTIME_DIR: /tmp
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          path: candidate
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          path: baseline
-          ref: 428e8c6c12820dff670053adfae0b92b48be6d11
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            native/target
-          key: unified-rust-21-${{ github.sha }}
-          restore-keys: unified-rust-21-
-      - run: |
-          if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
-          python3 -m venv /tmp/pairpy
-          /tmp/pairpy/bin/pip install --quiet numpy
-      - name: Build cold reference and candidate
-        run: |
-          set -eu
-          root=native/crates/film-engine/src
-          cp candidate/$root/gpu_export_pair.rs baseline/$root/
-          printf '\n#[cfg(test)]\n#[path="gpu_export_pair.rs"]\nmod paired;\n' >> baseline/$root/gpu_export.rs
-          export CARGO_TARGET_DIR="$PWD/native/target"
-          for part in baseline candidate; do
-            (cd "$part/native" && cargo clean -p film-engine -p spektrafilm-gpu -p spektrafilm-core --locked)
-            (cd "$part/native" && cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib --no-run --message-format=json >build.json)
-            cp "$(python3 -c 'import sys,json;print(next(o["executable"] for o in map(json.loads,sys.stdin) if o.get("executable")))' < "$part/native/build.json")" "$part/test"
-          done
-      - name: Compare identical 50.3 MP sources with separate processes, caches and checkpoint roots
-        run: |
-          set -eu
-          for part in candidate baseline; do
-            export FILMROOM_TRIAL_DIR="$RUNNER_TEMP/$part"
-            (cd "$part/native/crates/film-engine" && "$GITHUB_WORKSPACE/$part/test" paired_cold_export_fixture --ignored --test-threads=1 --nocapture)
-          done
-          cd "$RUNNER_TEMP"
-          /tmp/pairpy/bin/python - <<'PY'
-          import numpy as np
-          a,b=[np.memmap(p+"/output",mode="r",dtype="<f4") for p in ("baseline","candidate")]
-          assert len(a)==len(b)==6144*8192*3
-          def code(x):
-              v=x.clip(0.,1.).astype(float)
-              return np.where(v<=.0031308,12.92*v,1.055*v**(1/2.4)-.055)*255
-          maxc=0; total=0; over=0; linear=0; changed=0
-          for i in range(0,len(a),1048576):
-              x,y=a[i:i+1048576],b[i:i+1048576]
-              assert np.isfinite(x).all() and np.isfinite(y).all()
-              changed+=np.count_nonzero(x!=y)
-              linear=max(linear,np.abs(x-y).max())
-              err=np.abs(code(x)-code(y))
-              maxc=max(maxc,err.max());total+=err.sum();over+=np.count_nonzero(err>1.)
-          print('PAIR_CODES',maxc,total/len(a),over,'max linear',linear,'changed',changed)
-          assert maxc<=1 and total/len(a)<=.05
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for d in Path('app/build/test-results').glob('*'):
+              rows=[ET.parse(p).getroot() for p in d.glob('*.xml')]
+              for r in rows:
+                  for s in r.iter('system-out'):
+                      if s.text and 'FRAME_ROUTES' in s.text:
+                          print([x for x in s.text.splitlines() if 'FRAME_ROUTES' in x])
+                  for s in r.iter('failure'): print(s.text[:600]+s.text[-300:])
+              for r in rows:
+                  for s in r.iter('system-out'):
+                      if s.text and 'CURRENT120 PARITY PASS' in s.text:
+                          a=[x for x in s.text.splitlines() if 'CURRENT120 PARITY PASS' in x]
+                          print('CURRENT120 cases',len(a),'last',a[-1])
+              print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
           PY

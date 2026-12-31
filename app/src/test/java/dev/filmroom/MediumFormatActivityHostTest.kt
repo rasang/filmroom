@@ -173,7 +173,8 @@ class MediumFormatActivityHostTest {
             vm.localDetailEnabled=false;(field("photo") as PhotoView).disableDetail()
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
+            installArchivedToolbarPreview(vm)
+            vm.detailPreviewEdge={96}
             val original=Bitmap.createBitmap(96,64,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val p=EditorState()
             flow.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"orientation-ui-source"),"fixture.jpg","image/jpeg",6000,4000,0),original=original,
