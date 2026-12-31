@@ -2,6 +2,13 @@ package dev.filmroom.roi
 
 import android.graphics.Bitmap
 import android.os.SystemClock
+import dev.filmroom.diagnostics.DetailAttemptKind
+import dev.filmroom.diagnostics.DetailTiming
+import dev.filmroom.diagnostics.DetailTimingPoint
+import dev.filmroom.diagnostics.DetailTimingSnapshot
+import dev.filmroom.diagnostics.DetailTimingTerminal
+import dev.filmroom.diagnostics.DetailDiagnostics
+import dev.filmroom.diagnostics.DetailDiagnosticFailure
 import dev.filmroom.engine.EngineException
 import dev.filmroom.engine.EngineFailure
 import dev.filmroom.engine.NativeMemoryPolicy
@@ -92,6 +99,7 @@ class ZoomFrameController(
     private val directViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
     // Only a sustained inward gesture on a matching linear preview can opt in.
     private val warmViewport:(PhotoSource,EditorState,Bitmap)->Boolean={_,_,_->false},
+    private val recordFrame:(DetailTimingSnapshot)->Unit=DetailDiagnostics::record,
 ) : AutoCloseable {
     private class Key(val photo:PhotoSource,val parameters:EditorState) {
         val revision:String=photo.previewSourceRevision()
@@ -120,6 +128,15 @@ class ZoomFrameController(
     private var interruptedMaximumMillis=0L
     private var inFlight=0
     private var ready:Bitmap?=null
+    private var awaitingDraw:DetailTiming?=null
+    // A render return does not imply a draw. Attribute only the exact
+    // adopted bitmap and release this one-shot clock on replacement.
+    internal fun onFrameDrawn(drawn:Bitmap) {
+        val timing=awaitingDraw ?: return
+        if(interactionPaused || drawn!==bitmap)return
+        awaitingDraw=null
+        timing.drawn()
+    }
     private var readyKey:Key?=null
     private var readyEdge=0
     private var readyTier=0
@@ -336,6 +353,12 @@ class ZoomFrameController(
     }
     private fun demand() {
         if(resettingTestSession)return
+        // An undrawn frame can stay resident while the picker or an edit
+        // hides it. A later cache hit cannot represent its original wait.
+        if(awaitingDraw!=null && (interactionPaused || bitmap==null)) {
+            awaitingDraw?.finish(DetailTimingTerminal.STALE)
+            awaitingDraw=null
+        }
         val source=key;val input=base
         val target=if(!closed && front && allowed && source!=null && input!=null && !input.isRecycled)
             ZoomFramePolicy.target(if(fitView)ZoomFramePolicy.MIN_ZOOM else zoom,source.photo,source.parameters,maxOf(input.width,input.height)) else null
@@ -503,6 +526,7 @@ class ZoomFrameController(
             var tokenLease:AutoCloseable?=null
             var watchdog:Job?=null
             var enteredProvider=false
+            var timing:DetailTiming?=null
             try {
                 // Preserve the drain chain even if this queued request is itself cancelled.
                 withContext(NonCancellable){previous?.join()}
@@ -532,8 +556,11 @@ class ZoomFrameController(
                     }
                 }
                 inFlight++;enteredProvider=true;cachesInUse=true
+                val observation=DetailTiming(DetailAttemptKind.WHOLE_FRAME,record=recordFrame)
+                timing=observation
                 val result=provider.render(request.photo,request.parameters,input,edge,automatic=fitView)
                 produced=result
+                observation.mark(DetailTimingPoint.RETURNED)
                 ensureActive()
                 if(token!=generation || !request.same(key) || desired==null)return@launch
                 check(request.revision==request.photo.previewSourceRevision()){"Zoom source changed"}
@@ -550,17 +577,24 @@ class ZoomFrameController(
                 clearReady()
                 ready=result;readyKey=request;readyEdge=maxOf(result.width,result.height);readyTier=edge;lease=tokenLease
                 produced=null;tokenLease=null;failedEdge=null;busyRetries=0
+                observation.frameSize(result.width,result.height)
+                observation.mark(DetailTimingPoint.ADOPTED)
+                awaitingDraw=observation
+                timing=null
             } catch(_:ZoomWorkBusy) {
+                timing?.finish(DetailTimingTerminal.CANCELLED,DetailDiagnosticFailure.WORKER_BUSY)
                 // A short prewarm or foreground operation may have won the
                 // lease. Retry twice after quiet intervals, never queue on it.
                 if(token==generation && ++busyRetries>2)failedEdge=edge
             } catch(t:CancellationException) {
+                timing?.failed(t)
                 // Only the watchdog latches this tier before cancellation.
                 // The provider must have returned without a cleanup failure.
                 if(token==generation && enteredProvider && edge==ZoomFramePolicy.FIRST_EDGE &&
                     failedEdge==edge && t.suppressed.isEmpty())firstFallbackAvailable=true
                 throw t
             } catch(error:Exception) {
+                if(token==generation && isActive)timing?.failed(error)
                 if(error is EngineException && error.failure==EngineFailure.GPU_COMPLETION_UNCERTAIN)gpuUncertain=true
                 val budgetRejected=error is NativeWorkUnavailable ||
                     (error is EngineException && error.failure==EngineFailure.BUDGET)
@@ -579,6 +613,10 @@ class ZoomFrameController(
             } finally {
                 watchdog?.cancel()
                 if(enteredProvider)inFlight--
+                timing?.finish(when {
+                    token!=generation || !isActive -> DetailTimingTerminal.CANCELLED
+                    else -> DetailTimingTerminal.FAILED
+                })
                 tokenLease?.close()
                 produced?.takeUnless{it.isRecycled}?.recycle()
                 if(token==generation){started=false;job=null;attemptEdge=null;changed();demand()}
@@ -630,6 +668,8 @@ class ZoomFrameController(
     }
     private fun clearReady() {
         val old=ready;val oldLease=lease
+        awaitingDraw?.finish(DetailTimingTerminal.RETIRED)
+        awaitingDraw=null
         interruptedMaximumMillis=0L
         ready=null;readyKey=null;readyEdge=0;readyTier=0;lease=null
         try{old?.takeUnless{it.isRecycled}?.recycle()}finally{oldLease?.close()}

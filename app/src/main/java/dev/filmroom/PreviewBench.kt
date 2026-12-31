@@ -71,7 +71,7 @@ internal class PreviewBench(
     }
     private fun menu() {
         val dialog=AlertDialog.Builder(activity).setTitle("原图预览测速")
-            .setMessage("先导入一张原图并退出引导。同一进程内对照新旧预览路径，检查中心、整屏、高清、拖动和导出像素。请保持前台，点进度可停止。结果只保存在本机，不保存测试照片。\n\n完整对照约需几分钟，10 分钟后停止新增测试。长测额外重复最重组合，最多 20 分钟。停止后仍需等待渲染释放。")
+            .setMessage("先导入一张原图并退出引导。同一进程内对照新旧预览路径，检查中心、整屏、高清、拖动和导出像素。请保持前台，点进度可停止。结果只保存在本机，不保存测试照片。\n\n完整对照约需几分钟，10 分钟后停止新增测试。长测额外对照 800T 35 mm、Tri-X 8 mm 和 800T 18.08 mm，最多 20 分钟。停止后仍需等待渲染释放。")
             .setPositiveButton("完整对照"){_,_->start(false)}
             .setNeutralButton("长测"){_,_->start(true)}
         if(report.isFile)dialog.setNegativeButton("分享上次报告"){_,_->share()}
@@ -115,10 +115,10 @@ internal class PreviewBench(
                 failures=0
                 unmatched=0
                 pending=StringBuilder()
-                line("Filmroom Preview Lab | base=0641fe1 | app=${BuildConfig.VERSION_NAME} sdk=${android.os.Build.VERSION.SDK_INT}")
+                line("Filmroom Preview Lab | base=428e8c6 | app=${BuildConfig.VERSION_NAME} sdk=${android.os.Build.VERSION.SDK_INT}")
                 line("grid=${source.originalWidth}x${source.originalHeight} raw=${source.isRawSource} screen=${photo.width}x${photo.height} long=$longRun")
-                line("A=31 F=63 cases=$total. All times ms. Cold = fresh optical session in existing process. Source decode/cache reported separately.")
-                line("Both masks use this APK. Shared changes include first-draw grace, worker wakeups and common GPU backend changes. No historical binary is timed.")
+                line("A=${TrialArm.A.bits} F=${TrialArm.F.bits} cases=$total. All times ms. Cold = fresh optical session in existing process. Source decode/cache reported separately.")
+                line("Both masks use this APK. They share the GPU backend, export fixes and timing code. No historical binary is timed.")
                 line("No process restart. Screen ends at full VIEWPORT draw. P95 requires >=20 valid matched samples without missing draws. Export reads pre-encoding linear RGB.")
                 flush(reset=true)
                 saved=true
@@ -293,7 +293,7 @@ internal class PreviewBench(
                         val basis=if(action=="switch")"detailRequest" else "detailUp"
                         sample=TrialSample((f[basis+"ToCenterMs"] as? Number)?.toLong(),
                             (f[basis+"ToCompleteMs"] as? Number)?.toLong(),checked && dropped.get()==0)
-                        if(capture)pixels=runCatching{PreviewPixels.capture(photo,source)}.getOrNull()
+                        if(capture)pixels=runCatching{PreviewPixels.capture(photo,source,compareLayouts=cold)}.getOrNull()
                         break
                     }
                     if(event.kind.name=="VIEWPORT" && event.terminal.name=="FAILED")break
@@ -539,16 +539,15 @@ internal class PreviewBench(
                 drag(arm,source,p,axis,stage)
             }
         }
-        for(c in listOf(heavy,PreviewTrial.portra))attempt("独立导出 ${c.film}") {
+        for(c in PreviewTrial.proofs)attempt("独立导出 ${c.film} ${c.mm} mm") {
             proof(c.copy(auto=false),source,corrections)
         }
         if(longRun) {
-            for(i in 1 until 20) {
-                if(paired.none{(key,n)->key.startsWith("F ${heavy.tag} cold ") && n==i}) {
-                    line("long stop: no longer possible to collect 20 matched draws in one group")
-                    break
-                }
-                compare(source,heavy,corrections,i)
+            // Rotate the heavy cases and counterbalance order independently.
+            // A failed match only ends that recipe, never the other two.
+            for(i in 1 until 20)for(c in PreviewTrial.longSeries) {
+                if(paired.none{(key,n)->key.startsWith("F ${c.tag} cold ") && n==i})continue
+                compare(source,c,corrections,PreviewTrial.common.indexOf(c)+i)
             }
         }
     }

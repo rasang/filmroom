@@ -61,7 +61,8 @@ class ZoomFrameControllerHostTest {
         var leases=0
         var pressure:(()->Unit)?=null
         var changed:()->Unit={}
-        val controller=ZoomFrameController(provider,scope,{changed()},retain={_,callback->leases++;pressure=callback;AutoCloseable{leases--}},settleMillis=250,refinementTimeoutMillis=timeout,directViewport={_,_,_->direct})
+        val observations=mutableListOf<dev.filmroom.diagnostics.DetailTimingSnapshot>()
+        val controller=ZoomFrameController(provider,scope,{changed()},retain={_,callback->leases++;pressure=callback;AutoCloseable{leases--}},settleMillis=250,refinementTimeoutMillis=timeout,directViewport={_,_,_->direct},recordFrame=observations::add)
         fun bind(eligible:Boolean=true,exporting:Boolean=false)=controller.bind(photo,params,base,eligible,exporting=exporting)
         fun close(){controller.close();scope.cancel();base.recycle()}
     }
@@ -100,6 +101,55 @@ class ZoomFrameControllerHostTest {
             } finally {gate.complete(Unit);f.close()}
         }
     }
+    @Test fun wholeFramePublicationAndCanvasDrawAreSeparateAndStaleOwnersNeverComplete() {
+        val f=Fixture(baseWidth=1536)
+        try {
+            f.bind()
+            f.controller.viewport(1.5)
+            pump(260)
+            val first=checkNotNull(f.controller.bitmap)
+            assertTrue(f.observations.isEmpty())
+            f.controller.onFrameDrawn(f.base)
+            assertTrue(f.observations.isEmpty())
+            f.controller.viewport(2.25)
+            pump(270)
+            val second=checkNotNull(f.controller.bitmap)
+            assertNotSame(first,second)
+            assertEquals("RETIRED",f.observations.single().terminal.name)
+            f.controller.onFrameDrawn(first)
+            assertEquals(1,f.observations.size)
+            pump(8)
+            f.controller.onFrameDrawn(second)
+            f.controller.onFrameDrawn(second)
+            assertEquals(2,f.observations.size)
+            val event=f.observations.last()
+            assertEquals("WHOLE_FRAME",event.kind.name)
+            assertEquals("DRAW_CALLBACK",event.terminal.name)
+            assertEquals(3072,event.width)
+            val times=event.fields()
+            assertTrue((times["detailTimingFIRST_DRAW"] as Long) > (times["detailTimingADOPTED"] as Long))
+            assertEquals(event,dev.filmroom.diagnostics.DetailTimingSnapshot.parse(times.mapValues{it.value.toString()}))
+        } finally { f.close() }
+    }
+
+    @Test fun hiddenWholeFrameCannotChargeIdleTimeToASubsequentWarmDraw() {
+        for(picker in listOf(false,true)) {
+            val f=Fixture(baseWidth=1536)
+            try {
+                f.bind()
+                f.controller.viewport(1.5)
+                pump(260)
+                val frame=checkNotNull(f.controller.bitmap)
+                if(picker)f.controller.setPickerCovered(true) else f.controller.setParameterEditing(true)
+                pump(1000)
+                if(picker)f.controller.setPickerCovered(false) else f.controller.setParameterEditing(false)
+                f.controller.onFrameDrawn(frame)
+                assertEquals("STALE",f.observations.single().terminal.name)
+                assertSame(frame,f.controller.bitmap)
+            } finally { f.close() }
+        }
+    }
+
     @Test fun onlyOneGestureQuietPeriodIsChargedAcrossBothTiers() {
         val f=Fixture(baseWidth=1536)
         try {

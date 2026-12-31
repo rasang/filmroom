@@ -306,6 +306,26 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
         update(ready)
     }
     @Synchronized fun change(id:String,transform:(ExportJob)->ExportJob):ExportJob?=get(id)?.let{if(historyReserved(id))it else transform(it).also(::update)}
+    /**
+     * Checkpoints and the manifest govern recovery. Intra-stage progress is
+     * only a display sample. Commit each new stage, but do not block the
+     * renderer on atomic replace + fsync + readback for each GPU poll.
+     * The next durable transition incorporates the most recent sample.
+     */
+    @Synchronized internal fun publishProgress(id:String,sample:ExportDisplayProgress,fromNative:Boolean=false):ExportJob? {
+        val current=get(id) ?: return null
+        if(current.state!=ExportJobState.RUNNING || current.archivedHistory || historyReserved(id))return null
+        val previous=current.progress
+        if(previous==sample || (fromNative && sample.stage==1 && previous.stage==1 && previous.measured))return null
+        val next=current.copy(progress=sample)
+        if(previous.stage!=sample.stage || previous.measured!=sample.measured || previous.displayStage!=sample.displayStage) {
+            update(next)
+        } else {
+            // Under the same lock as all state changes. No reordering or stale job copy.
+            mutable.value=mutable.value.map{if(it.id==id)next else it}
+        }
+        return next
+    }
     @Synchronized internal fun cancelInMemory(id:String) {
         mutable.value=mutable.value.map{if(it.id==id && it.state!=ExportJobState.COMPLETED)it.copy(state=ExportJobState.CANCELLED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0b58e0113da6),messageUi=UiMessage.of(R.string.text_0b58e0113da6))else it}
     }

@@ -4,7 +4,7 @@ import dev.filmroom.engine.NativeMemoryPolicy
 import dev.filmroom.engine.PreviewStageCacheOwner
 
 /** No arbitrary messages, exceptions, filenames, URIs, or string key/value maps. */
-enum class Operation { FINAL_PREVIEW, SESSION, RESTORE, IMPORT, PREVIEW_RENDER, PREVIEW_PRESENTATION, ORIGINAL_SPOOL, EXPORT_PLAN, EXPORT_RENDER, EXPORT_ENCODE, SHARE_DIAGNOSTICS, CLEANUP, ARCHIVED_PHOTO_ACCESS, RECIPE, BACKUP, HOME_MOTION }
+enum class Operation { FINAL_PREVIEW, SESSION, RESTORE, IMPORT, PREVIEW_RENDER, PREVIEW_PRESENTATION, ORIGINAL_SPOOL, EXPORT_PLAN, EXPORT_RENDER, EXPORT_ENCODE, SHARE_DIAGNOSTICS, CLEANUP, ARCHIVED_PHOTO_ACCESS, RECIPE, BACKUP, HOME_MOTION, EXPORT_ATTEMPT }
 enum class Stage { START, IMPORT_INPUT, DECODE_HEADER, DECODE_STRIPE, NATIVE_ENTER, NATIVE_PROGRESS, NATIVE_EXIT, ENCODE_START, ENCODE_PROGRESS, MEDIA_INSERTED, MEDIA_COMMITTED, CANCEL_REQUESTED, CLEANUP, ERROR, PREVIOUS_UNFINISHED, END }
 enum class NegativePreviewOutcome { SUCCESS, BUDGET_SKIP, FAILURE, CANCELLED, NOT_APPLICABLE }
 enum class Outcome { SUCCESS, CANCELLED, FAILED, ABANDONED }
@@ -286,6 +286,7 @@ data class SafeInfo(
     val grainGreenScale: Double? = null,
     val grainBlueScale: Double? = null,
     val halationColor: HalationColor? = null,
+    val exportAttempt: Long? = null,
     val exportStageTimes: Map<ExportStageTime, Double> = emptyMap(),
     val exportPoolStatus: ExportPoolStatus? = null,
     val exportWorkers: Long? = null,
@@ -503,6 +504,7 @@ data class SafeInfo(
         decimal("grainGreenScale",grainGreenScale,0.25,3.0)
         decimal("grainBlueScale",grainBlueScale,0.25,3.0)
         halationColor?.let{put("halationColor",it.id)}
+        integer("exportAttempt", exportAttempt, Long.MAX_VALUE, 1)
         exportStageTimes.forEach { (stage, ms) -> decimal(stage.field, ms, 0.0, 604_800_000.0) }
         exportPoolStatus?.let { put("exportPoolStatus", it.id) }
         integer("exportWorkers", exportWorkers, 4)
@@ -735,6 +737,7 @@ data class SafeInfo(
             grainGreenScale=fields["grainGreenScale"]?.toDoubleOrNull(),
             grainBlueScale=fields["grainBlueScale"]?.toDoubleOrNull(),
             halationColor=fields["halationColor"]?.let(HalationColor::fromId),
+            exportAttempt=fields["exportAttempt"]?.toLongOrNull()?.takeIf { it > 0 },
             exportStageTimes=ExportStageTime.entries.mapNotNull { key ->
                 fields[key.field]?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }?.let { key to it }
             }.toMap(),

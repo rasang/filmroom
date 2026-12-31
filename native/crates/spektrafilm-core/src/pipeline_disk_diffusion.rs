@@ -9,18 +9,44 @@ const FIXED:u64=96*1024*1024;
 const MARGIN:u64=32*1024*1024;
 const PIXEL_BYTES:u64=192;
 #[derive(Clone,Copy,Debug)]
-pub struct DiskDiffusionPlan { pub rows:u32,pub radius:u32,pub estimated_bytes:u64 }
+pub struct DiskDiffusionPlan { pub cols:u32,pub rows:u32,pub radius:u32,pub estimated_bytes:u64 }
 /// Reject before allocation; keep individual jobs responsive and bindable.
 pub fn plan(width:u32,height:u32,radius:u32,budget:u32,binding:u64,retained:u64)->Option<DiskDiffusionPlan>{
     if width==0||height==0||!(128..=512).contains(&budget){return None;}
     let fixed=FIXED.checked_add(MARGIN)?.checked_add(retained)?;
     let available=(u64::from(budget)*1024*1024).checked_sub(fixed)?;
-    let fit=(available/(u64::from(width)*PIXEL_BYTES)).min(binding.saturating_mul(9)/10/(u64::from(width)*12)).min(u64::from(height));
-    let rows=if fit==u64::from(height){height.min(512)}else{u32::try_from(fit.checked_sub(u64::from(radius)*2)?).ok()?.min(512)};
-    if rows==0{return None;}
-    let rows=if rows>=16{rows/16*16}else{rows};
-    let expanded=height.min(rows.saturating_add(radius.saturating_mul(2)));
-    Some(DiskDiffusionPlan{rows,radius,estimated_bytes:fixed+u64::from(expanded)*u64::from(width)*PIXEL_BYTES})
+    let pixels=(available/PIXEL_BYTES).min(binding.saturating_mul(9)/10/12);
+    let pad=radius.checked_mul(2)?;
+    let fit=(pixels/u64::from(width)).min(u64::from(height)) as u32;
+    let strip=if fit==height {height.min(512)} else {fit.saturating_sub(pad).min(512)};
+    // Full-width strips are cheap to read. If the halo would leave
+    // only a sliver, consider true XY windows before giving up on GPU.
+    let mut best=None;
+    let mut consider=|cols:u32,rows:u32| {
+        if cols==0 || rows==0 {return;}
+        let ex=width.min(cols.saturating_add(pad));
+        let ey=height.min(rows.saturating_add(pad));
+        let peak=u64::from(ex)*u64::from(ey);
+        if peak>pixels {return;}
+        let nx=u64::from(width.div_ceil(cols));
+        let ny=u64::from(height.div_ceil(rows));
+        let x=u128::from(width)+u128::from(nx-1)*u128::from(pad);
+        let y=u128::from(height)+u128::from(ny-1)*u128::from(pad);
+        let cost=(x*y,nx*ny,nx);
+        if best.as_ref().is_none_or(|(old,_)|cost<*old) {
+            best=Some((cost,DiskDiffusionPlan{cols,rows,radius,
+                estimated_bytes:fixed+peak*PIXEL_BYTES}));
+        }
+    };
+    consider(width,if strip>=16 {strip/16*16} else {strip});
+    if strip<64 && strip<height {
+        for rows in 1..=height.min(512) {
+            let expanded=height.min(rows.saturating_add(pad));
+            let columns=(pixels/u64::from(expanded)).min(u64::from(width)) as u32;
+            consider(if columns==width {width} else {columns.saturating_sub(pad)},rows);
+        }
+    }
+    best.map(|(_,plan)|plan)
 }
 fn radius(p:&spektrafilm_gpu::DiffusionGpuPlan)->Option<u32>{
     if p.sigmas.len()!=p.coeffs.len()||p.sigmas.iter().any(|s|!s.is_finite()||*s<=0.)||p.coeffs.iter().flatten().any(|v|!v.is_finite()){return None;}
@@ -44,14 +70,21 @@ fn read_image(file:&mut File,w:u32,y:u32,h:u32)->Option<ImageBuf>{
 /// small row is resident. Division happens after every full-resolution tap.
 fn add_tile(file:&mut File,sw:u32,d:u32,tap:&ImageBuf,tx:u32,ty:u32,core:[u32;4])->Option<()>{
     let [x0,y0,x1,y1]=core;
+    if d==0 || x0>=x1 || y0>=y1 || x0<tx || y0<ty || x1-tx>tap.width || y1-ty>tap.height
+        || x1.div_ceil(d)>sw {return None;}
+    // Adjacent tiles may share an edge cell. Preserve the old sum for
+    // precisely the covered columns, including an incomplete right cell.
+    let first=x0/d;
+    let cells=x1.div_ceil(d)-first;
     for sy in y0/d..=(y1-1)/d {
-        let mut row=read_f64(file,u64::from(sy)*u64::from(sw)*24,sw as usize*3)?;
+        let offset=(u64::from(sy)*u64::from(sw)+u64::from(first))*24;
+        let mut row=read_f64(file,offset,cells as usize*3)?;
         for y in y0.max(sy*d)..y1.min((sy+1)*d){for x in x0..x1{
             let src=((y-ty)as usize*tap.width as usize+(x-tx)as usize)*3;
-            let dst=(x/d)as usize*3;
+            let dst=(x/d-first)as usize*3;
             for c in 0..3{row[dst+c]+=tap.data[src+c]as f64;}
         }}
-        write_f64(file,u64::from(sy)*u64::from(sw)*24,&row)?;
+        write_f64(file,offset,&row)?;
     }Some(())
 }
 fn finish_downsample(file:&mut File,w:u32,h:u32,p:&spektrafilm_gpu::DiffusionGpuPlan,check:&mut impl FnMut()->bool)->Option<()>{
@@ -62,43 +95,111 @@ fn finish_downsample(file:&mut File,w:u32,h:u32,p:&spektrafilm_gpu::DiffusionGpu
     }Some(())
 }
 fn blur(file:&mut File,out:&mut File,p:&spektrafilm_gpu::DiffusionGpuPlan,b:DiskDiffusionPlan,backend:&dyn ComputeBackend,check:&mut impl FnMut()->bool,complete:&mut impl FnMut())->Option<()>{
-    for y in (0..p.small_h).step_by(b.rows as usize){
-        if !check(){return None;}
-        let end=(y+b.rows).min(p.small_h);let top=y.saturating_sub(b.radius);let bottom=end.saturating_add(b.radius).min(p.small_h);
-        let source=read_image(file,p.small_w,top,bottom-top)?;
-        let mut acc=vec![0f64;p.small_w as usize*(end-y)as usize*3];
-        for (&sigma,cf) in p.sigmas.iter().zip(&p.coeffs){
+    if b.cols==0 || b.rows==0 || radius(p)?>b.radius {return None;}
+    for y in (0..p.small_h).step_by(b.rows as usize) {
+        let end=y.saturating_add(b.rows).min(p.small_h);
+        let top=y.saturating_sub(b.radius);
+        let bottom=end.saturating_add(b.radius).min(p.small_h);
+        for x in (0..p.small_w).step_by(b.cols as usize) {
             if !check(){return None;}
-            let r=(3.0_f32*sigma).ceil().min(256.)as u32;
-            let a=y.saturating_sub(r);let z=end.saturating_add(r).min(p.small_h);
-            let start=(a-top)as usize*p.small_w as usize*3;let len=(z-a)as usize*p.small_w as usize*3;
-            let component=ImageBuf::from_data(p.small_w,z-a,source.data[start..start+len].to_vec());
-            // The original backend FIR kernel and per-pixel accumulation order
-            // are reused. The readback completes before buffers are reused.
-            let result=backend.gaussian_blur(&component,sigma);
-            if !check()||result.width!=p.small_w||result.height!=z-a||result.data.len()!=len{return None;}
-            let offset=(y-a)as usize*p.small_w as usize*3;
-            for (i,v) in acc.iter_mut().enumerate(){let sample=result.data[offset+i]as f64;if !sample.is_finite(){return None;}*v+=f64::from(cf[i%3])*sample;}
-            complete();
+            let right=x.saturating_add(b.cols).min(p.small_w);
+            let left=x.saturating_sub(b.radius);
+            let outer=right.saturating_add(b.radius).min(p.small_w);
+            let (w,h)=(outer-left,bottom-top);
+            let source=if w==p.small_w {
+                read_image(file,w,top,h)?
+            } else {
+                let mut values=Vec::new();
+                values.try_reserve_exact(w as usize*h as usize*3).ok()?;
+                for row in top..bottom {
+                    if !check(){return None;}
+                    let pos=(u64::from(row)*u64::from(p.small_w)+u64::from(left))*24;
+                    values.extend(read_f64(file,pos,w as usize*3)?.into_iter().map(from_f64));
+                }
+                ImageBuf::from_data(w,h,values)
+            };
+            let width=right-x;
+            let n=width as usize*3;
+            let mut acc=vec![0f64;n*(end-y)as usize];
+            // Keep kernel order, finite support and the full-image origin.
+            // A cropped GPU session can share its upload and return only
+            // the valid central samples, even on a partial final window.
+            let mut session=backend.gaussian_blur_core_session(&source,[x-left,y-top,width,end-y]);
+            for (&sigma,cf) in p.sigmas.iter().zip(&p.coeffs){
+                if !check(){return None;}
+                let r=(3.0_f32*sigma).ceil().min(256.)as u32;
+                let (result,off,stride)=if let Some(run)=session.as_mut(){
+                    let tile=run(sigma);
+                    if tile.width!=width || tile.height!=end-y || tile.data.len()!=acc.len(){return None;}
+                    (tile,0,n)
+                } else {
+                    let a=y.saturating_sub(r);
+                    let z=end.saturating_add(r).min(p.small_h);
+                    let first=(a-top)as usize*w as usize*3;
+                    let len=(z-a)as usize*w as usize*3;
+                    let component=ImageBuf::from_data(w,z-a,source.data[first..first+len].to_vec());
+                    let tile=backend.gaussian_blur(&component,sigma);
+                    if tile.width!=w || tile.height!=z-a || tile.data.len()!=len{return None;}
+                    (tile,((y-a)as usize*w as usize+(x-left)as usize)*3,w as usize*3)
+                };
+                if !check(){return None;}
+                for (dy,row) in acc.chunks_exact_mut(n).enumerate() {
+                    let first=off+dy*stride;
+                    for (i,(value,&sample)) in row.iter_mut().zip(&result.data[first..first+n]).enumerate() {
+                        if !sample.is_finite(){return None;}
+                        *value+=f64::from(cf[i%3])*sample as f64;
+                    }
+                }
+                complete();
+            }
+            drop(session);
+            let mut row=Vec::with_capacity(n*4);
+            for (dy,values) in acc.chunks_exact(n).enumerate() {
+                if !check(){return None;}
+                row.clear();
+                for &v in values {
+                    let v=v as f32; if !v.is_finite(){return None;}
+                    row.extend_from_slice(&v.to_le_bytes());
+                }
+                if w!=p.small_w || b.cols!=p.small_w {
+                    let offset=((u64::from(y)+dy as u64)*u64::from(p.small_w)+u64::from(x))*12;
+                    out.seek(SeekFrom::Start(offset)).ok()?;
+                }
+                out.write_all(&row).ok()?;
+            }
         }
-        let mut row=Vec::with_capacity(p.small_w as usize*12);
-        for values in acc.chunks_exact(p.small_w as usize*3){row.clear();for &v in values{let v=v as f32;if !v.is_finite(){return None;}row.extend_from_slice(&v.to_le_bytes());}out.write_all(&row).ok()?;}
-    }Some(())
+    }
+    Some(())
 }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FieldPass { Both, Camera, PrintFromLog }
+
 impl Pipeline {
     #[allow(clippy::too_many_arguments)]
     pub fn diffusion_scattered_fields_gpu_disk_progress(&self,width:u32,height:u32,core_width:u32,core_height:u32,front_width:u32,front_height:u32,
         budget:u32,binding:u64,reserved:u64,window_pixels:u64,directory:&Path,
+        read_rect:impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,check:impl FnMut()->bool,backend:&dyn ComputeBackend,progress:impl FnMut(u64,u64))->Option<DiffusionScatteredFields>{
+        self.disk_field_pass(FieldPass::Both,width,height,core_width,core_height,front_width,front_height,
+            budget,binding,reserved,window_pixels,directory,read_rect,check,backend,progress)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn disk_field_pass(&self,stage:FieldPass,width:u32,height:u32,core_width:u32,core_height:u32,front_width:u32,front_height:u32,
+        budget:u32,binding:u64,reserved:u64,window_pixels:u64,directory:&Path,
         mut read_rect:impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,mut check:impl FnMut()->bool,backend:&dyn ComputeBackend,mut progress:impl FnMut(u64,u64))->Option<DiffusionScatteredFields>{
         if width==0||height==0||core_width==0||core_height==0||front_width==0||front_height==0||!check(){return None;}
-        let (cam,enl)=self.gpu_diffusion_plans(width,height);
+        let (mut cam,mut enl)=self.gpu_diffusion_plans(width,height);
+        let from_log=stage==FieldPass::PrintFromLog;
+        if from_log { cam=None; }
+        if stage==FieldPass::Camera { enl=None; }
         let make=|p:&spektrafilm_gpu::DiffusionGpuPlan|plan(p.small_w,p.small_h,radius(p)?,budget,binding,reserved);
         let cam_band=cam.as_ref().map(&make).transpose_option()?;let enl_band=enl.as_ref().map(&make).transpose_option()?;
-        let highlight=self.params.film_render.halation.boost_ev!=0.||self.params.film_render.halation.headroom_active();
+        let highlight=!from_log && (self.params.film_render.halation.boost_ev!=0.||self.params.film_render.halation.headroom_active());
         let tiles=|w:u32,h:u32|u64::from(width.div_ceil(w))*u64::from(height.div_ceil(h));
         let total=if highlight{tiles(front_width,front_height)}else{0}
-            +cam.as_ref().zip(cam_band).map_or(0,|(p,b)|tiles(front_width,front_height)+u64::from(p.small_h.div_ceil(b.rows))*p.sigmas.len()as u64)
-            +enl.as_ref().zip(enl_band).map_or(0,|(p,b)|tiles(core_width,core_height)+u64::from(p.small_h.div_ceil(b.rows))*p.sigmas.len()as u64);
+            +cam.as_ref().zip(cam_band).map_or(0,|(p,b)|tiles(front_width,front_height)+u64::from(p.small_h.div_ceil(b.rows))*u64::from(p.small_w.div_ceil(b.cols))*p.sigmas.len()as u64)
+            +enl.as_ref().zip(enl_band).map_or(0,|(p,b)|tiles(core_width,core_height)+u64::from(p.small_h.div_ceil(b.rows))*u64::from(p.small_w.div_ceil(b.cols))*p.sigmas.len()as u64);
         let mut done=0;progress(done,total);
         let maximum=if highlight{
             let mut params=self.params.clone();params.film_render.halation.boost_ev=0.;params.film_render.halation.headroom_ev=0.;let unboosted=self.clone().with_params(params);let mut maximum=0f32;
@@ -110,12 +211,20 @@ impl Pipeline {
         let mut run=|name:&str,p:&spektrafilm_gpu::DiffusionGpuPlan,b:DiskDiffusionPlan,camera:Option<&DiffusionScattered>|->Option<DiffusionScattered>{
             let sums_path=directory.join(format!("{name}.sum"));let output_path=directory.join(format!("{name}.field"));
             let mut sums=fresh(&sums_path,u64::from(p.small_w)*u64::from(p.small_h)*24)?;
-            let front=name=="camera";let margin=if front{0}else{self.banded_halo_pixels(self.full_image_pitch(width,height))};
+            let front=name=="camera";let pitch=self.full_image_pitch(width,height);
+            let margin=if front {0} else if from_log {self.gpu_split_halo_pixels(pitch).1}
+                else {self.banded_halo_pixels(pitch)};
             let (cw,ch)=if front{(front_width,front_height)}else{(core_width,core_height)};
             let fields=DiffusionScatteredFields{camera:camera.cloned(),enlarger:None,highlight_max_raw:maximum};
             for y in (0..height).step_by(ch as usize){for x in (0..width).step_by(cw as usize){if !check(){return None;}let x1=(x+cw).min(width);let y1=(y+ch).min(height);let tx=x.saturating_sub(margin);let ty=y.saturating_sub(margin);let tw=x1.saturating_add(margin).min(width)-tx;let th=y1.saturating_add(margin).min(height)-ty;
                 let data=read_rect(tx,ty,tw,th)?;
-                let tap=self.tap_gpu_resident_tile_f32_controlled(&data,tw,th,TileContext{full_width:width,full_height:height,x:tx,y:ty},backend,Some(&fields),if front{spektrafilm_gpu::ChainStop::Front}else{spektrafilm_gpu::ChainStop::PrintLinear},&mut check)?;
+                let tile=TileContext{full_width:width,full_height:height,x:tx,y:ty};
+                let tap=if from_log {
+                    self.tap_print_from_film_log(&data,tw,th,tile,backend,&mut check)?
+                } else {
+                    self.tap_gpu_resident_tile_f32_controlled(&data,tw,th,tile,backend,Some(&fields),
+                        if front{spektrafilm_gpu::ChainStop::Front}else{spektrafilm_gpu::ChainStop::PrintLinear},&mut check)?
+                };
                 add_tile(&mut sums,p.small_w,p.d,&tap,tx,ty,[x,y,x1,y1])?;done+=1;progress(done,total);
             }}drop(fields);
             finish_downsample(&mut sums,width,height,p,&mut check)?;
@@ -151,6 +260,16 @@ mod tests {
   }}finish_downsample(&mut f,w,h,&p,&mut||true).unwrap();let actual=read_image(&mut f,p.small_w,0,p.small_h).unwrap();assert_eq!(actual.data,reference.finish().data);
   assert!(finish_downsample(&mut f,w,h,&p,&mut||false).is_none());
  }
+ #[test]fn disk_diffusion_windows_when_full_width_cannot_fit(){
+  for (width,height) in [(4096,3072),(3072,4096)]{
+   let p=plan(width,height,125,256,128<<20,0).unwrap();
+   assert!(p.cols>0&&p.cols<width&&p.rows>0);
+   assert!(p.estimated_bytes<=256<<20);
+   assert_eq!(p.estimated_bytes,(128<<20)+u64::from((p.cols+250).min(width))*u64::from((p.rows+250).min(height))*192);
+  }
+  assert!(plan(0,4096,125,256,128<<20,0).is_none());
+  assert!(plan(4096,3072,125,256,128<<20,128<<20).is_none());
+ }
  #[cfg(feature="wgpu-backend")]
  #[test]fn formal_wgsl_striped_diffusion_matches_whole_field(){
   let Some(gpu)=spektrafilm_gpu::wgpu_backend::WgpuBackend::new()else{assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(),Ok("1"));return;};
@@ -162,8 +281,11 @@ mod tests {
    let expected=spektrafilm_model::diffusion::blur_scattered_field(&gpu,&source,&p);
    let path=root.0.join(format!("{family}.sum"));let mut sum=fresh(&path,0).unwrap();write_f64(&mut sum,0,&source.data.iter().map(|v|*v as f64).collect::<Vec<_>>()).unwrap();
    let path=root.0.join(format!("{family}.out"));let mut output=fresh(&path,0).unwrap();let r=radius(&p).unwrap();
-   let mut completed=0;blur(&mut sum,&mut output,&p,DiskDiffusionPlan{rows:7,radius:r,estimated_bytes:0},&gpu,&mut||true,&mut||completed+=1).unwrap();drop(output);
+   let mut completed=0;blur(&mut sum,&mut output,&p,DiskDiffusionPlan{cols:p.small_w,rows:7,radius:r,estimated_bytes:0},&gpu,&mut||true,&mut||completed+=1).unwrap();drop(output);
    let bytes=std::fs::read(&path).unwrap();let actual:Vec<f32>=bytes.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap())).collect();let max=actual.iter().zip(&expected).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);assert_eq!(actual.len(),expected.len());assert!(max<=1e-6,"{family} max={max}");assert_eq!(completed,p.sigmas.len()*p.small_h.div_ceil(7)as usize);assert!(gpu.is_healthy());
+   let xy=root.0.join(format!("{family}.xy"));let mut result=fresh(&xy,0).unwrap();
+   blur(&mut sum,&mut result,&p,DiskDiffusionPlan{cols:17,rows:19,radius:r,estimated_bytes:0},&gpu,&mut||true,&mut||{}).unwrap();
+   drop(result);assert_eq!(std::fs::read(&xy).unwrap(),bytes);
    eprintln!("DISK_DIFFUSION_WGSL family={family} max={max} components={} rows=7",p.sigmas.len());
   }
  }

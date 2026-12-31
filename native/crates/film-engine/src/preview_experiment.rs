@@ -2,7 +2,7 @@
 //! never calls the setter, and export jobs never consult these options.
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const ALL: u32 = 63;
+const ALL: u32 = 127;
 static MODE: AtomicU32 = AtomicU32::new(ALL);
 
 #[cfg(test)]
@@ -24,6 +24,9 @@ fn enabled(bit: u32) -> bool {
     if let Some(mode) = TEST.get() { return mode & bit != 0; }
     MODE.load(Ordering::Acquire) & bit != 0
 }
+// Isolate the combined preview changes without turning off the shipping
+// v18 planning, admission or dual-filter paths in the control arm.
+pub(crate) fn unified() -> bool { enabled(64) && v18() }
 pub(crate) fn v18() -> bool { enabled(32) }
 pub(crate) fn geometry() -> bool { enabled(1) }
 pub(crate) fn transport() -> bool { enabled(2) }
@@ -42,7 +45,9 @@ pub extern "system" fn Java_dev_filmroom_PreviewExperiment_nativeSelect(
 #[test]
 fn independent_arms_restore_even_after_unwind() {
     with_mask(31, || assert!(!v18() && geometry() && transport() && fields() && hd() && scheduling()));
-    assert!(v18());
+    assert!(v18() && unified());
+    with_mask(63, || assert!(v18() && !unified() && geometry() && scheduling()));
+    with_mask(64, || assert!(!unified()));
     with_mask(0, || {
         assert!(!geometry() && !transport() && !fields() && !hd() && !scheduling());
         let result = std::panic::catch_unwind(|| with_mask(4, || {

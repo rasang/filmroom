@@ -6,6 +6,7 @@ use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext
 use spektrafilm_gpu::{CheckedPreviewFields, PreviewCameraField, PreviewOutput, wgpu_backend::WgpuBackend};
 
 mod schedule;
+mod settled;
 use schedule::{Grid, Rows, Schedule};
 
 const MIB: u64 = 1 << 20;
@@ -145,8 +146,11 @@ impl Area {
     // Only trim a whole strip: the remainder must still be a single GPU
     // scatter job. Never trade a tiny overlap for multiple extra submissions.
     fn shared_strip(self, source:Self)->Option<(Self,Self)> {
+        self.edge_strip(source,4)
+    }
+    fn edge_strip(self,source:Self,min_fraction:u32)->Option<(Self,Self)> {
         let a=self.clip(source);
-        if a==self || a.len()*4<self.len() {return None;}
+        if a==self || a.len()*(min_fraction as usize)<self.len() {return None;}
         let rest=if a.w==self.w && a.y==self.y {
             Self{y:a.end_y(),h:self.h-a.h,..self}
         } else if a.w==self.w && a.end_y()==self.end_y() {
@@ -193,6 +197,33 @@ fn copy_rgb(input:&[f32], from:Area, output:&mut [f32], dest:Area) {
         let j=dest.index(r.x,y)*3;
         output[j..j+r.w as usize*3].copy_from_slice(&input[i..i+r.w as usize*3]);
     }
+}
+
+// Physical neighbours overlap twice the true raw halo. Unlike the
+// quarter-grid path no box conversion is needed for retained pixels.
+// Always issue at most one new scatter. Drop the prior payload before
+// launching that job: raw + input + compact output fit the same 3 RGB
+// host tiles as a box miss in finish_raw (within the +60 B/px charge).
+fn scatter_next(area:Area, prior:Option<(Area,Vec<f32>)>,
+    scatter:impl FnOnce(Area)->Option<Vec<f32>>)->Option<Vec<f32>>
+{
+    if let Some((old,pixels))=prior {
+        let overlap=area.clip(old);
+        if overlap==area {
+            let mut raw=zeros(area.len()*3)?;
+            copy_rgb(&pixels,old,&mut raw,area);
+            return Some(raw);
+        }
+        if let Some((_,rest))=area.edge_strip(old,12) {
+            let mut raw=zeros(area.len()*3)?;
+            copy_rgb(&pixels,old,&mut raw,area);
+            drop(pixels);
+            let suffix=scatter(rest)?;
+            copy_rgb(&suffix,rest,&mut raw,area);
+            return Some(raw);
+        }
+    }
+    scatter(area)
 }
 
 #[derive(Default)]
@@ -246,6 +277,49 @@ pub(crate) struct Work {
     pub(crate) reused_rows: u64,
 }
 
+// Move a checked source allocation directly to the next overlapping
+// FilmLog read. The owning stage may retain the allocation in its budget.
+pub(crate) type PreviousSource = Option<([u32;4], Vec<f32>)>;
+
+/// A serial original-grid session can carry a single allocation from
+/// one clipped patch to the next. The owning stage charges Vec capacity
+/// independently of both execution passes. Never cross the two domains.
+pub(crate) struct Continuation {
+    area: Area,
+    pixels: Vec<f32>,
+    scattered: bool,
+}
+
+impl Continuation {
+    pub(crate) fn bytes(&self) -> usize { self.pixels.capacity()*4 }
+
+    // A snake and its reverse have identical internal overlaps. Pick the
+    // end nearest the last real miss, ignoring log hits and tiny strips.
+    fn orient(&self,missing:&mut [Area],full:[u32;2],halo:u32) {
+        let reuse=|cell:Area| {
+            let request=cell.expand(halo,full);
+            if self.scattered {
+                request.aligned(full,4).edge_strip(self.area,12).map_or(0,|(a,_)|a.len())
+            } else if request.len()*3<=self.pixels.capacity() {
+                request.clip(self.area).len()
+            } else {0}
+        };
+        if let (Some(&first),Some(&last))=(missing.first(),missing.last())
+            && reuse(last)>reuse(first)
+        {
+            missing.reverse();
+        }
+    }
+}
+
+fn snake(cells: &mut [Area]) {
+    // Turn at the end of each row, instead of returning diagonally to
+    // the opposite edge, so consecutive reads can reuse their halos.
+    for (row, stripe) in cells.chunk_by_mut(|a,b|a.y==b.y).enumerate() {
+        if row % 2 == 1 { stripe.reverse(); }
+    }
+}
+
 pub(crate) struct Cache {
     pub(crate) work: Work,
     schedule: Option<Schedule>,
@@ -284,16 +358,16 @@ impl Cache {
     // field. It is never handed to a different session or a different grade.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn region(&mut self, pipe:&Pipeline, gpu:&WgpuBackend, fields:&CheckedPreviewFields<DiffusionScatteredFields>,
-        full:[u32;2], [x,y,w,h]:[u32;4], read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
+        full:[u32;2], [x,y,w,h]:[u32;4], continuation:&mut Option<Continuation>, read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool) -> Option<Vec<f32>> {
         if w==0 || h==0 || x.checked_add(w)?>full[0] || y.checked_add(h)?>full[1]
             || u64::from(w)*u64::from(h)>crate::gpu_export::ZOOM_DISPATCH_PIXELS {return None;}
-        self.assemble(pipe,gpu,fields,fields.camera_field(),full,Area{x,y,w,h},read,check)
+        self.assemble(pipe,gpu,fields,fields.camera_field(),full,Area{x,y,w,h},continuation,read,check)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(&mut self,pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScatteredFields,
-        field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
+        field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,continuation:&mut Option<Continuation>,read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
         // An original session may already own its print field. Its log-only
         // prefix uses a pipeline without the enlarger, still enforced by
@@ -349,18 +423,36 @@ impl Cache {
         let _pool=ordinary.map(|v|gpu.export_tile_scope(u64::from(v.side).pow(2)));
         let mut pass=Pass{pipe,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
-            v18,side:ordinary.map_or(side,|v|v.side)};
+            v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None};
+        if self.initial.is_none() && self.ordinary.is_none() && geometry && transport
+            && crate::preview_experiment::unified() && crate::preview_experiment::hd()
+        {
+            pass.v18=true;
+            if pass.settled(step,widest.is_some(),&mut out)? { return Some(out); }
+        }
         let mut cells=schedule.log.cells(dest,full);
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
         // On an empty cache (always true for HD) keep a single streaming pass.
-        let pin=(geometry || ordinary.is_some()) && !self.log.items.is_empty();
-        let missing=if pin {
+        let unified=crate::preview_experiment::unified() && self.initial.is_some();
+        let roll_raw=geometry && transport && unified;
+        let mut previous_raw=None;
+        let rolling=roll_raw || (ordinary.is_some() && unified);
+        let pin=rolling || ((geometry || ordinary.is_some()) && !self.log.items.is_empty());
+        let mut missing=if pin {
             self.log.collect_misses(&mut cells,pass.check,|cell,hit|{
                 copy_rgb(hit,cell,&mut out,dest);
                 pass.work.film_log_hit_pixels+=cell.clip(dest).len() as u64;
             })?
         } else {Vec::new()};
+        if rolling {
+            snake(&mut missing);
+            if let Some(prior)=continuation.take().filter(|v|v.scattered==roll_raw) {
+                prior.orient(&mut missing,full,if roll_raw {raw_halo} else {front});
+                if roll_raw { previous_raw=Some((prior.area,prior.pixels)); }
+                else { pass.previous=Some((prior.area.rect(),prior.pixels)); }
+            }
+        }
         for cell in missing.into_iter().chain(cells) {
             if !(pass.check)() {return None;}
             if !pin && let Some(hit)=self.log.get(cell) {
@@ -368,12 +460,19 @@ impl Cache {
                 pass.work.film_log_hit_pixels+=cell.clip(dest).len() as u64;
                 continue;
             }
-            let pixels=if physical {pass.physical(cell)?} else {pass.log_core(cell,front)?};
+            let pixels=if physical {pass.physical(cell,roll_raw,&mut previous_raw)?} else {pass.log_core(cell,front)?};
             if pixels.len()!=cell.len()*3 || !spektrafilm_gpu::finite_f32(&pixels) || !(pass.check)() {return None;}
             copy_rgb(&pixels,cell,&mut out,dest);
             pass.work.film_log_blocks+=1;
             pass.work.film_log_pixels+=cell.len() as u64;
             if schedule.log_bytes!=0 {self.log.put(cell,pixels,schedule.log_bytes);}
+        }
+        if rolling {
+            *continuation=if roll_raw {
+                previous_raw.map(|(area,pixels)|Continuation{area,pixels,scattered:true})
+            } else {
+                pass.previous.map(|([x,y,w,h],pixels)|Continuation{area:Area{x,y,w,h},pixels,scattered:false})
+            };
         }
         Some(out)
     }
@@ -389,7 +488,7 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
     let checked=if crate::preview_experiment::transport() {
         fields.camera.as_ref().filter(|cam|cam.disk.is_none()).and_then(|cam|PreviewCameraField::new(&cam.field))
     } else {None};
-    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut |[x,y,w,h]|{
+    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut None,&mut |[x,y,w,h],_|{
         let r=Area{x,y,w,h};
         let mut pixels=zeros(r.len()*3)?;
         copy_rgb(input,frame,&mut pixels,r);
@@ -402,7 +501,7 @@ struct Pass<'a> {
     gpu:&'a WgpuBackend,
     fields:&'a DiffusionScatteredFields,
     full:[u32;2],
-    read:&'a mut dyn FnMut([u32;4])->Option<Vec<f32>>,
+    read:&'a mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
     check:&'a mut dyn FnMut()->bool,
     boxes:&'a mut Blocks,
     field_proof:Option<PreviewCameraField<'a>>,
@@ -415,12 +514,16 @@ struct Pass<'a> {
     raw_halo:u32,
     v18:bool,
     side:u32,
+    full_boxes:Option<Vec<f32>>,
+    previous:PreviousSource,
 }
 
 impl Pass<'_> {
     fn input(&mut self,r:Area)->Option<Vec<f32>> {
         if r.w>self.side || r.h>self.side || !(self.check)() {return None;}
-        let v=(self.read)([r.x,r.y,r.w,r.h])?;
+        // Avoid a realloc peak when a clipped source grows into a full tile.
+        let prior=self.previous.take().filter(|(_,v)| v.capacity()>=r.len()*3);
+        let v=(self.read)(r.rect(),prior)?;
         (v.len()==r.len()*3 && (self.check)()).then_some(v)
     }
 
@@ -441,6 +544,7 @@ impl Pass<'_> {
             let fields=self.fields;
             let log=self.pipe.export_rgb_tile(&input,r.w,r.h,r.tile(self.full),crop,
                 self.gpu,Some(fields),spektrafilm_gpu::ChainStart::Rgb,None,self.check)?;
+            if crate::preview_experiment::unified() {self.previous=Some((r.rect(),input.into_pixels()));}
             return Some(log.data);
         }
         let log=self.pipe.tap_export_log_core(&input,r.w,r.h,r.tile(self.full),crop,
@@ -484,6 +588,16 @@ impl Pass<'_> {
     /// integer multiple of four in the source, including at clipped edges.
     fn box_strip(&mut self, area:Area, channel:usize, dst:&mut[f32], raw:&[f32], source:Area)->Option<()> {
         let size=self.full.map(|v|v.div_ceil(4));
+        if let Some(rgb)=&self.full_boxes {
+            for y in area.y..area.end_y() {
+                let src=((y*size[0]+area.x)*3) as usize;
+                let i=area.index(area.x,y);
+                for (v,pixel) in dst[i..i+area.w as usize].iter_mut().zip(rgb[src..].chunks_exact(3)) {
+                    *v=pixel[channel];
+                }
+            }
+            return Some(());
+        }
         let mut cells=self.schedule.boxes.cells(area,size);
         let mut copy=|b:Area,rgb:&[f32]|{
             let r=b.clip(area);
@@ -682,18 +796,24 @@ impl Pass<'_> {
         Some(())
     }
 
-    fn physical(&mut self,cell:Area)->Option<Vec<f32>> {
-        let (components,scale,normalize)=self.pipe.gpu_physical_components(self.full[0],self.full[1])?;
+    fn physical(&mut self,cell:Area,rolling:bool,prior:&mut Option<(Area,Vec<f32>)>)->Option<Vec<f32>> {
         // Below the quarter-resolution threshold sigma < 24. This covers
         // the full ceil(3*sigma) FIR plus box and interpolation neighbours.
         let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
-        let raw=self.scatter(source,false)?;
+        let raw=scatter_next(source,prior.take(),|missing|self.scatter(missing,false))?;
+        let log=self.finish_raw(cell,source,&raw)?;
+        if rolling {*prior=Some((source,raw));}
+        Some(log)
+    }
+
+    fn finish_raw(&mut self,cell:Area,source:Area,raw:&[f32])->Option<Vec<f32>> {
+        let (components,scale,normalize)=self.pipe.gpu_physical_components(self.full[0],self.full[1])?;
         let mut sums=zeros(cell.len()*3)?;
         let mut filters=[None,None];
         for (k,component) in components.iter().enumerate() {
             for c in 0..3 {
                 if !(self.check)() {return None;}
-                self.component(cell,&raw,source,c,k,component.sigma_px[c],component.weight[c],&mut sums,&mut filters)?;
+                self.component(cell,raw,source,c,k,component.sigma_px[c],component.weight[c],&mut sums,&mut filters)?;
             }
         }
         if !spektrafilm_gpu::finite_f32(&sums) {return None;}
@@ -800,6 +920,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_adjacent_rows_keep_their_read_halos() {
+        let full=[6144,8192];
+        let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
+        let plan=Schedule::ordinary(full,176,proof,Some(proof),287,960,64<<20);
+        let cells:Vec<_>=plan.log.cells(proof,full).collect();
+        let mut path=cells.clone();
+        snake(&mut path);
+        let reused=|p:&[Area]|p.windows(2).map(|v|
+            v[0].expand(287,full).clip(v[1].expand(287,full)).len()).sum::<usize>();
+        assert!(reused(&path)>reused(&cells));
+        snake(&mut path);
+        assert_eq!(path,cells);
+        let mut holes=path.into_iter().step_by(2).collect::<Vec<_>>();
+        let expected=holes.clone();
+        snake(&mut holes);
+        snake(&mut holes);
+        assert_eq!(holes,expected);
+    }
+
+    #[test]
     fn ordinary_prefix_never_borrows_suffix_or_display_bytes() {
         assert!(Cache::new(0,0).ordinary.is_none());
         for fields in [0,1,16*MIB+7,48*MIB,110*MIB,180*MIB] {
@@ -847,6 +987,52 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_physical_core_scatter_matches_fresh_crops_in_both_directions() {
+        let full=[1161,1087];
+        let frame=Area{x:0,y:0,w:full[0],h:full[1]};
+        let values=|r:Area| {
+            let mut rgb=vec![0.;r.len()*3];
+            for y in r.y..r.end_y() {
+                for x in r.x..r.end_x() {
+                    let i=r.index(x,y)*3;
+                    rgb[i..i+3].copy_from_slice(&[x as f32,y as f32,-(frame.index(x,y) as f32)]);
+                }
+            }
+            rgb
+        };
+        let mut cells:Vec<_>=Grid::fixed(512).cells(frame,full).collect();
+        snake(&mut cells);
+        for _ in 0..2 {
+            let mut previous=None;
+            let (mut baseline,mut submitted,mut calls)=(0,0,0);
+            for &cell in &cells {
+                let area=cell.expand(68,full).aligned(full,4);
+                baseline+=area.expand(32,full).len();
+                let raw=scatter_next(area,previous,|r| {
+                    calls+=1;
+                    submitted+=r.expand(32,full).len();
+                    Some(values(r))
+                }).unwrap();
+                assert_eq!(raw,values(area));
+                previous=Some((area,raw));
+            }
+            assert!(calls<=cells.len() && submitted*100<baseline*85);
+            let (a,v)=previous.unwrap();
+            let cached=scatter_next(a,Some((a,v)),|_|panic!("fully covered")).unwrap();
+            assert_eq!(cached,values(a));
+            cells.reverse();
+        }
+        let prior=Area{x:0,y:0,w:580,h:580};
+        let next=Area{x:444,y:0,w:648,h:580};
+        assert!(scatter_next(next,Some((prior,values(prior))),|_|None).is_none());
+        let diagonal=Area{y:444,..next};
+        assert!(scatter_next(diagonal,Some((prior,values(prior))),|r|{
+            assert_eq!(r,diagonal);
+            None
+        }).is_none());
+    }
+
+    #[test]
     fn partial_scatter_reuse_preserves_all_global_boxes_including_odd_edges() {
         let cell=Area{x:100,y:96,w:131,h:127};
         let q=cell.quarter();
@@ -879,6 +1065,33 @@ mod tests {
         for bad in [cell,Area{x:100,y:96,w:16,h:128},Area{x:112,y:128,w:112,h:64},
             Area{x:0,y:0,w:177,h:223},Area{x:256,y:0,w:16,h:36}] {
             assert!(cell.shared_strip(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn charged_halo_prefers_reusable_end_and_ignores_unusable_or_empty_windows() {
+        let full=[512,224];
+        let row=[64,128,192].map(|x|Area{x,y:64,w:64,h:64});
+        let area=Area{x:256,y:64,w:64,h:64}.expand(12,full);
+        for scattered in [true,false] {
+            let prior=Continuation{area,pixels:Vec::with_capacity(area.len()*3),scattered};
+            assert_eq!(prior.bytes(),prior.pixels.capacity()*4);
+            let mut cells=row;
+            prior.orient(&mut cells,full,12);
+            assert_eq!(cells,[row[2],row[1],row[0]]);
+            prior.orient(&mut [],full,12);
+            if !scattered { // A smaller RGB window cannot donate storage.
+                let small=Continuation{pixels:Vec::with_capacity(1),..prior};
+                let mut cells=row;
+                small.orient(&mut cells,full,12);
+                assert_eq!(cells,row);
+            } else {
+                // Diagonal RAW overlap would need two scatter submissions.
+                let diagonal=Continuation{area:Area{y:area.y+12,..area},..prior};
+                let mut cells=row;
+                diagonal.orient(&mut cells,full,12);
+                assert_eq!(cells,row);
+            }
         }
     }
 

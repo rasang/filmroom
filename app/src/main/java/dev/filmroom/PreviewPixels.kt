@@ -6,6 +6,8 @@ import dev.filmroom.io.PhotoRepository
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import dev.filmroom.roi.TileQuality
+import dev.filmroom.roi.PixelRect
+import dev.filmroom.roi.intersects
 import dev.filmroom.ui.PhotoView
 import java.io.File
 import java.io.RandomAccessFile
@@ -21,21 +23,46 @@ internal class PreviewPixels private constructor(private val width:Int,private v
     private val samples=sortedMapOf<Long,Int>()
     val count get()=samples.size
     companion object {
-        fun capture(view:PhotoView,source:PhotoSource):PreviewPixels {
+        internal fun sampleAxis(start:Int,size:Int):IntArray {
+            require(size>0)
+            val count=minOf(65,size)
+            return IntArray(count){start+(size-1)*it/maxOf(1,count-1)}
+        }
+        fun capture(view:PhotoView,source:PhotoSource,compareLayouts:Boolean=false):PreviewPixels {
             val result=PreviewPixels(source.originalWidth,source.originalHeight)
+            // Cold A/B can use different lattice phases. Require identical
+            // absolute coordinates and complete, disjoint visible coverage.
+            // Independent export still samples every real tile seam below.
+            val visible=if(compareLayouts)checkNotNull(view.viewport.visibleRect(checkNotNull(view.detailKey))) else null
+            val xs=visible?.let{sampleAxis(it.left,it.width)}
+            val ys=visible?.let{sampleAxis(it.top,it.height)}
+            val seen=mutableListOf<PixelRect>()
+            var covered=0L
             view.forEachTestTile { tile->
                 check(tile.quality==TileQuality.Exact && tile.key.virtualFullWidth==result.width &&
                     tile.key.virtualFullHeight==result.height && !tile.bitmap.isRecycled)
                 val r=tile.coreRect
                 val s=tile.sampleRect
                 check(r.left>=0 && r.top>=0 && r.right<=result.width && r.bottom<=result.height)
-                for(j in 0..8)for(i in 0..8) {
-                    val x=r.left+(r.width-1)*i/8
-                    val y=r.top+(r.height-1)*j/8
+                fun sample(x:Int,y:Int) {
                     val color=tile.bitmap.getPixel(x-s.left,y-s.top)
                     check(color ushr 24==255)
                     result.samples[y.toLong()*result.width+x]=color
                 }
+                if(visible!=null) {
+                    check(r.intersects(visible) && seen.none{it.intersects(r)})
+                    seen+=r
+                    covered+=(minOf(r.right,visible.right)-maxOf(r.left,visible.left)).toLong()*
+                        (minOf(r.bottom,visible.bottom)-maxOf(r.top,visible.top))
+                    for(y in checkNotNull(ys))if(y in r.top until r.bottom)
+                        for(x in checkNotNull(xs))if(x in r.left until r.right)sample(x,y)
+                } else {
+                    for(j in 0..8)for(i in 0..8)sample(r.left+(r.width-1)*i/8,r.top+(r.height-1)*j/8)
+                }
+            }
+            if(visible!=null) {
+                check(covered==visible.width.toLong()*visible.height)
+                check(result.count==checkNotNull(xs).size*checkNotNull(ys).size)
             }
             check(result.count>0)
             return result

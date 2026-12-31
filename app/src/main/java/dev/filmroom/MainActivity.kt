@@ -580,6 +580,7 @@ class MainActivity:ComponentActivity() {
             {dev.filmroom.engine.NativeWorkReservations.snapshot(applicationContext)},evict)},
             directViewport={source,parameters,base->!liveOwnsViewport() && photo.canStartOriginal(source,parameters,base)},
             warmViewport={source,parameters,base->!liveOwnsViewport() && photo.canWarmOriginal(source,parameters,base)})
+        photo.onZoomFrameDrawn={frame->zoomFrames?.onFrameDrawn(frame)}
         photo.onOriginalFailure={reason->zoomFrames?.originalFailed(reason)}
         photo.onZoomViewportChanged={zoom,moving->if(!liveOwnsViewport())zoomFrames?.viewport(zoom,moving)}
         lifecycleScope.launch {

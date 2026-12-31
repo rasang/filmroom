@@ -31,7 +31,13 @@ class Fixed135ExportSnapshotHostTest {
                 val store=ExportJobStore(root);store.update(original)
                 val manifest=JSONObject(File(store.directory(original.id),"manifest.json").readText())
                 assertEquals(3,manifest.getInt("version"))
-                val restored=ExportJobStore(root).get(original.id)!!
+                // Production no longer ships these atlas pixels. Without the
+                // exact fixture recovery must reject the job, never reframe it.
+                val retired=checkNotNull(ExportJobStore(root).get(original.id))
+                assertEquals(ExportJobState.FAILED,retired.state)
+                assertEquals(ExportJobFailure.RECOVERY_INVALID,retired.failure)
+                assertFalse(retired.canRetry)
+                val restored=ExportJobStore(root,hasStockAtlases=true).get(original.id)!!
                 assertEquals(ExportJobState.PAUSED,restored.state)
                 assertEquals(original.border,restored.border);assertEquals(original.parameters,restored.parameters)
                 assertEquals(w,restored.border!!.sourceWidth);assertEquals(h,restored.border.sourceHeight)
@@ -40,7 +46,9 @@ class Fixed135ExportSnapshotHostTest {
                 val later=original.parameters.copy(composition=CompositionTransform(),filmBorder=false)
                 assertNotEquals(later,restored.parameters)
                 store.update(restored.copy(state=ExportJobState.RETRY))
-                assertEquals(original.border,ExportJobStore(root).get(original.id)!!.border)
+                val retry=checkNotNull(ExportJobStore(root,hasStockAtlases=true).get(original.id))
+                assertEquals(ExportJobState.PAUSED,retry.state)
+                assertEquals(original.border,retry.border)
             }
         } finally {root.deleteRecursively()}
     }

@@ -22,7 +22,10 @@ internal class MeasuredStageWork(private val stage:Int, private val steps:List<S
         if(target<index || total==0L)return
         // Later work must not silently certify an unfinished earlier pass.
         check(target==index)
-        val part=java.math.BigInteger.valueOf(done).multiply(java.math.BigInteger.valueOf(SCALE)).divide(java.math.BigInteger.valueOf(total)).toLong().coerceAtMost(SCALE-1)
+        // Row and byte callbacks arrive before throttling. Avoid allocating
+        // BigIntegers on every row unless multiplication could overflow.
+        val part=if(done<=Long.MAX_VALUE/SCALE)(done*SCALE/total).coerceAtMost(SCALE-1)
+            else java.math.BigInteger.valueOf(done).multiply(java.math.BigInteger.valueOf(SCALE)).divide(java.math.BigInteger.valueOf(total)).toLong().coerceAtMost(SCALE-1)
         emit(index*SCALE+part,done==total)
     }
     fun finish(step:String) {

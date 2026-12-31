@@ -75,7 +75,7 @@ class GpuWorkProgressHostTest {
         assertEquals("23560.67",info.fields()["gpuFailedElapsedMs"])
         assertEquals("3",info.fields()["gpuHalationComponent"])
         assertNull(info.gpuActive)
-        for(phase in listOf("physical_halation_h","physical_halation_v")) {
+        for(phase in listOf("physical_halation_h","physical_halation_v","physical_halation_hv")) {
             assertEquals(phase,checkNotNull(GpuRuntimeInfo.workFromProgress(p.put("gpuTilePhase",phase),1L)).fields()["gpuTilePhase"])
         }
     }

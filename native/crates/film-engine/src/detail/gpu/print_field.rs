@@ -90,8 +90,8 @@ pub(super) fn build(
             if area(tw,th)>tile_limit {return None;}
             let context=TileContext {full_width:w,full_height:h,x:tx,y:ty};
             let tap=if let Some(cache)=&mut log {
-                let input=cache.region(front,gpu,&camera,full,[tx,ty,tw,th],
-                    &mut |[x,y,w,h]|read(x,y,w,h),&mut check)?;
+                let input=cache.region(front,gpu,&camera,full,[tx,ty,tw,th],&mut None,
+                    &mut |[x,y,w,h],prior|{drop(prior);read(x,y,w,h)},&mut check)?;
                 pipe.tap_print_from_film_log(&input,tw,th,context,gpu,&mut check)?
             } else {
                 let input=read(tx,ty,tw,th)?;

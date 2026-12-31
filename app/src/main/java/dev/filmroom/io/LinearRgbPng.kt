@@ -13,7 +13,6 @@ import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import kotlin.math.pow
-import kotlin.math.roundToInt
 
 /** SDR transfer at the file boundary, not a film effect or approximate image filter. */
 object LinearRgb {
@@ -24,9 +23,7 @@ object LinearRgb {
 
     fun toSrgb8(value: Float): Int {
         if (!value.isFinite()) throw IOException("Non-finite native RGB output")
-        val linear = value.toDouble().coerceIn(0.0, 1.0)
-        val encoded = if (linear <= 0.0031308) 12.92 * linear else 1.055 * linear.pow(1.0 / 2.4) - 0.055
-        return (encoded * 255.0).roundToInt().coerceIn(0, 255)
+        return OutputColorSpace.SRGB.encode8(value)
     }
 
     fun byteCount(width: Int, height: Int): Long {
@@ -38,7 +35,7 @@ object LinearRgb {
 /**
  * Standards-compliant non-interlaced RGB8 PNG: IHDR, sRGB or matching iCCP, one zlib stream split
  * over bounded IDAT chunks, IEND. Optional bounded EXIF is supplied by the export pipeline.
- * Working data: one float row (width*12), one RGB row (width*3+1), 64KiB IDAT.
+ * Working data: one float row (width*12), one RGB row (width*3+1), 4KiB transfer scratch, 64KiB IDAT.
  * Input is packed RGB float32 little-endian, already oriented, in the selected linear RGB primaries.
  */
 object LinearRgbPng {
@@ -95,14 +92,21 @@ object LinearRgbPng {
         try {
             val compressed = DeflaterOutputStream(chunks, deflater, 64 * 1024)
             val floats = ByteArray(width * 12)
-            val values = ByteBuffer.wrap(floats).order(ByteOrder.LITTLE_ENDIAN)
+            val values = ByteBuffer.wrap(floats).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            val chunk = FloatArray(minOf(1024, width * 3))
+            val transfer = colorSpace.transfer
             val row = ByteArray(width * 3 + 1)
             row[0] = 0 // PNG filter None; no previous/full image allocation.
             repeat(height) { rowIndex ->
                 checkActive()
                 readFully(input, floats)
                 values.position(0)
-                for (component in 1 until row.size) row[component] = colorSpace.encode8(values.float).toByte()
+                var at = 1
+                while (at < row.size) {
+                    val count = minOf(chunk.size, row.size - at)
+                    values.get(chunk, 0, count)
+                    for (i in 0 until count) row[at++] = transfer.encode(chunk[i]).toByte()
+                }
                 compressed.write(row)
                 onRowEncoded(rowIndex + 1)
             }

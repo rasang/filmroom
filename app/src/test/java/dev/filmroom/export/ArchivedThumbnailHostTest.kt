@@ -67,6 +67,16 @@ class ArchivedThumbnailHostTest {
                 until{field("archivedOpenPending")==false}
                 assertEquals(android.net.Uri.parse(source.mediaUri),shadowOf(a).nextStartedActivity.data)
                 assertNull(shadowOf(a).nextStartedActivity)
+                // Even when that inspection finished before the next tap,
+                // a second launch in the same gesture must be suppressed.
+                (field("open") as View).performClick()
+                until{field("archivedOpenPending")==false}
+                assertNull(shadowOf(a).nextStartedActivity)
+                host.pause().resume()
+                (field("open") as View).performClick()
+                until{field("archivedOpenPending")==false}
+                assertEquals(android.net.Uri.parse(source.mediaUri),shadowOf(a).nextStartedActivity.data)
+                assertNull(shadowOf(a).nextStartedActivity)
             }
         } finally {}
     }

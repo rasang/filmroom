@@ -6,19 +6,33 @@ import org.junit.Test
 
 class PreviewTrialTest {
     @Test fun oldAndNewArmsAreCounterbalanced() {
-        assertEquals(31,TrialArm.A.bits)
-        assertEquals(63,TrialArm.F.bits)
-        assertEquals(32,TrialArm.A.bits xor TrialArm.F.bits)
+        assertEquals(63,TrialArm.A.bits)
+        assertEquals(127,TrialArm.F.bits)
+        assertEquals(64,TrialArm.A.bits xor TrialArm.F.bits)
+        assertTrue(PreviewExperiment.unified() && PreviewExperiment.currentSchedule())
         assertEquals(PreviewTrial.order(0),PreviewTrial.order(1).reversed())
         assertEquals(PreviewTrial.common.size,PreviewTrial.common.map{it.tag}.distinct().size)
         assertTrue(PreviewTrial.common.map{it.mm}.containsAll(listOf(8f,18.08f,18.64f,35f,120f)))
         assertEquals(4,PreviewTrial.common.count{it.film=="cinestill_800t" && (it.mm==35f || it.mm==18.08f)})
     }
+    @Test fun comparisonSpansTheSameSourcePositionsEvenWhenTheTileLayoutChanges() {
+        for(n in listOf(1,2,63,64,65,257,4094)) {
+            val samples=PreviewPixels.sampleAxis(653,n)
+            assertEquals(653,samples.first())
+            assertEquals(652+n,samples.last())
+            assertEquals(minOf(n,65),samples.size)
+            assertEquals(samples.toList().distinct().sorted(),samples.toList())
+        }
+        assertTrue(PreviewTrial.common.containsAll(PreviewTrial.longSeries))
+        assertTrue(PreviewTrial.proofs.containsAll(PreviewTrial.targetStocks))
+        assertEquals(listOf("print","direct"),PreviewTrial.targetStocks.map{it.parameters(false).outputRoute})
+        assertEquals(listOf(35f,8f),PreviewTrial.targetStocks.map{it.mm})
+    }
     @Test fun progressCountsIncludeOnlyRequestedCasesAndNeverDisplayNegativeTime() {
-        assertEquals(42,PreviewTrial.attempts(false,false))
-        assertEquals(44,PreviewTrial.attempts(false,true))
-        assertEquals(80,PreviewTrial.attempts(true,false))
-        assertEquals(82,PreviewTrial.attempts(true,true))
+        assertEquals(44,PreviewTrial.attempts(false,false))
+        assertEquals(46,PreviewTrial.attempts(false,true))
+        assertEquals(158,PreviewTrial.attempts(true,false))
+        assertEquals(160,PreviewTrial.attempts(true,true))
         assertNull(TrialStats.remainingSeconds(300,0,40))
         assertNull(TrialStats.remainingSeconds(300,41,40))
         assertEquals(3L,TrialStats.remainingSeconds(1001,1,3))

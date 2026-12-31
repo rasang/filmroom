@@ -11,6 +11,9 @@ use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path,Pa
 const OWNER:crate::cache_root_owner::Layout=crate::cache_root_owner::Layout{marker:b"Filmroom owned split FilmLog cache v1\n",files:&["image.bin","proof.bin","pending.proof"]};
 
 pub(crate) const MAX_IMAGE_BYTES:u64=640*1024*1024;
+// 32 KiB buffered writer plus hash state, fixed metadata and temporary
+// digests. Only verification allocates the complete proof grid.
+pub(crate) const WRITER_BYTES:u64=64*1024;
 pub(crate) const MAX_PROOF_BYTES:u64=4*1024*1024;
 /// Proof vector + one <=40,000-pixel RGB32 row + <=1MiB row/hash/key overhead.
 /// Added to the existing 256B/pixel + 96MiB planner, never taken from it.
@@ -26,6 +29,11 @@ pub(crate) struct Shape {pub width:u32,pub height:u32,pub core_width:u32,pub cor
 impl Shape {
     fn image_bytes(self)->Option<u64>{u64::from(self.width).checked_mul(u64::from(self.height))?.checked_mul(12)}
     fn proof_bytes(self)->Option<u64>{self.proof_capacity().ok()}
+    // Proof reader allocates exactly this grid, plus one row and
+    // bounded hash/key scratch. Keep the former cap as an upper bound.
+    pub(crate) fn working_bytes(self)->Option<u64>{
+        self.proof_bytes()?.checked_add(WORKING_BYTES-MAX_PROOF_BYTES)
+    }
     fn proof_capacity(self)->Result<u64,CapacityRejection>{
         if self.width==0||self.height==0||self.width>40_000||self.height>40_000||self.core_width==0||self.core_rows==0||self.core_width>self.width||self.core_rows>self.height{return Err(CapacityRejection::InvalidShape);}
         let n=u64::from(self.height).checked_mul(u64::from(self.width.div_ceil(self.core_width))).and_then(|v|v.checked_mul(32)).ok_or(CapacityRejection::ArithmeticOverflow)?;
@@ -158,6 +166,17 @@ impl VerifiedRows<'_> {
 
 pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Option<Identity>,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
 impl Lease<'static>{
+    pub(crate) fn matching(data:&Path,key:Identity,shape:Shape)->Option<Self>{
+        let root=cache_root(data)?;
+        let reserve=crate::export_reuse::disk_reserve()?;
+        let state=global().try_lock().ok()?;
+        let entry=state.entry.as_ref()?;
+        if state.root.as_deref()!=Some(&root) || entry.key!=key || entry.shape!=shape {return None;}
+        let lock=process_lock(&root).ok()?;
+        if !admitted(free(&root),reserve,0){return None;}
+        Some(Self{state,_lock:lock,key:Some(key),shape,reserve,writer:None,reader:None,
+            pending:None,complete:false,read_bytes:0,write_bytes:0})
+    }
     // A fresh job may produce proofs while its source hash is still running.
     // Never serve a hit or publish an image until the real identity is bound.
     pub(crate) fn open_cold(data: &Path, shape: Shape) -> Option<Self> {
@@ -206,7 +225,7 @@ impl<'a> Lease<'a>{
             check(c)?;OWNER.validate(self.root())?;let n=self.shape.proof_bytes().ok_or_else(invalid)?;regular(&self.path(),self.shape.image_bytes().ok_or_else(invalid)?)?;
             let proof=self.root().join("proof.bin");regular(&proof,n)?;let mut file=owned_open(&proof,false,false)?;
             let mut proofs=Vec::new();proofs.try_reserve_exact(n as usize).map_err(|_|invalid())?;
-            if proofs.capacity()as u64>MAX_PROOF_BYTES{return Err(invalid());}proofs.resize(n as usize,0);
+            if proofs.capacity()as u64>n{return Err(invalid());}proofs.resize(n as usize,0);
             let mut hash=Sha256::new();for chunk in proofs.chunks_mut(128*1024){check(c)?;file.read_exact(chunk)?;hash.update(chunk);self.read_bytes+=chunk.len()as u64;}
             if hash.finish()!=entry.proof_digest{return Err(invalid());}
             let file=owned_open(&self.path(),false,false)?;if file.metadata()?.len()!=self.shape.image_bytes().unwrap(){return Err(invalid());}
@@ -312,6 +331,12 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         assert!(Shape{width:10_000,height:6000,core_width:10_000,core_rows:6000}.proof_bytes().is_none());
         assert!(Shape{width:6144,height:8192,core_width:1,core_rows:512}.proof_bytes().is_none());
         for bad in[Shape{core_width:0,..shape()},Shape{core_rows:0,..shape()},Shape{width:0,..shape()},Shape{height:40_001,..shape()}]{assert!(bad.proof_bytes().is_none());}
+    }
+    #[test] fn short_final_core_and_portrait_proof_are_charged_exactly(){
+        let grid=Shape{width:6144,height:8192,core_width:1024,core_rows:896};
+        assert_eq!(grid.working_bytes(),Some((1<<20)+6*8192*32));
+        assert_eq!(Shape{core_width:1023,..grid}.working_bytes(),Some((1<<20)+7*8192*32));
+        assert_eq!(Shape{core_width:1,..grid}.working_bytes(),None);
     }
     #[test] fn proof_indices_cover_short_tails_exactly_once(){let s=shape();let mut indices=Vec::new();for y in(0..s.height).step_by(s.core_rows as usize){for x in(0..s.width).step_by(s.core_width as usize){for row in y..(y+s.core_rows).min(s.height){indices.push(s.index(x,row));}}}assert_eq!(indices,(0..s.proof_bytes().unwrap()/32).collect::<Vec<_>>());}
     #[test]
@@ -434,7 +459,9 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         let planning=include_str!("../../../../app/src/main/java/dev/filmroom/engine/ExportPlanning.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         let queue=include_str!("../../../../app/src/main/java/dev/filmroom/export/ExportQueue.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         assert!(planning.contains("privateconstvalAPP_RESERVE=64L*1024*1024"));
-        assert!(queue.contains("valcaptureReserve=bytes+64L*1024*1024+reservedBytes.get()"));
+        assert!(queue.contains("vallinked=ExportSnapshotCopy.link(sourceFile,snapshot,sourceKey)"));
+        assert!(queue.contains("valcaptureReserve=Math.addExact(if(linked)0Lelsebytes,64L*1024*1024+reservedBytes.get())"));
+        assert!(queue.contains("if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw"));
         let optional_growth=crate::export_reuse::MAX_DISK_BYTES.checked_add(MAX_PROOF_BYTES).unwrap();
         assert_eq!(optional_growth,20*1024*1024);assert!(optional_growth<64*1024*1024);
         let n=6144u64*8192;let scratch=crate::streamed::estimated_scratch_bytes(6144,8192).unwrap();

@@ -124,6 +124,73 @@ class OriginalPrefetchTest {
         }
     }
 
+    @Test fun editingCancelsQueuedOrUndeliveredWorkAndKeepsOnlyPublishedPixels() {
+        for(posted in listOf(false,true)) {
+            val f=ProgressiveTilesTest.Fake()
+            val s=RegionScheduler(f,12*bytes,worker,grid.copy(patchOnly=true))
+            s.update(key,cell);worker.drain()
+            val center=s.drawableTiles().single()
+            s.update(key,cell.copy(right=448))
+            if(posted)worker.runWithoutPublication()
+            s.yieldToInteraction()
+            worker.drain();advance(5)
+            assertTrue(f.results.drop(1).all{it.bitmap.isRecycled})
+            assertSame(center,s.drawableTiles().single())
+            assertFalse(center.bitmap.isRecycled)
+            assertTrue(worker.tasks.isEmpty())
+            assertNull(s.lastError)
+            s.setPaused(false);worker.drain()
+            assertTrue(s.ready)
+            assertEquals(3,s.drawableCount)
+            assertSame(center,s.drawableTiles().single{it.coreRect==cell})
+            s.close()
+        }
+    }
+
+    @Test fun editingRetiresIdlePrefetchEvenBeforeTheNextMove() {
+        val s=RegionScheduler(fake,12*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,cell);worker.drain()
+        s.onTileDrawn();advance(250)
+        worker.runWithoutPublication()
+        s.yieldToInteraction()
+        advance(1)
+        assertTrue(fake.results.last().bitmap.isRecycled)
+        s.setPaused(false)
+        advance(500)
+        assertTrue(s.ready && worker.tasks.isEmpty())
+        assertEquals(bytes,s.cacheBytes)
+        s.close()
+    }
+
+    @Test fun ninetyPercentDrawCountsOnlyDistinctVisibleAreaInOneFrame() {
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val provider=object:TileProvider by fake {
+            override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,7L,record=records::add)
+        }
+        val s=RegionScheduler(provider,16*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,PixelRect(256,256,576,384))
+        worker.drain()
+        val tiles=s.drawableTiles()
+        assertEquals(10,tiles.size)
+        tiles.forEach{s.onTileDrawn(it.copy())}
+        s.onFrameDrawn()
+        assertTrue(records.isEmpty())
+        repeat(10){s.onTileDrawn(tiles.first())}
+        s.onFrameDrawn()
+        advance(5)
+        assertTrue(records.isEmpty())
+        tiles.dropLast(1).forEach{s.onTileDrawn(it)}
+        s.onFrameDrawn()
+        advance(5)
+        assertTrue(records.isEmpty())
+        tiles.forEach{s.onTileDrawn(it)}
+        s.onFrameDrawn()
+        val points=records.single().offsets
+        assertTrue(points.getValue(DetailTimingPoint.CENTER_DRAW)<points.getValue(DetailTimingPoint.NINETY_DRAW))
+        assertTrue(points.getValue(DetailTimingPoint.NINETY_DRAW)<points.getValue(DetailTimingPoint.FIRST_DRAW))
+        s.close()
+    }
+
     @Test fun centerAndFullDrawRequireActualCoverageInTheSameFrame() {
         val records=mutableListOf<DetailTimingSnapshot>()
         val provider=object:TileProvider by fake {
@@ -408,6 +475,9 @@ class OriginalPrefetchTest {
     }
 
     @Test fun expensivePredictionsRequireDirectionAccuracyAndEnoughTime() {
+        assertEquals(0,predictionLimit(3,75,0,false,false))
+        assertEquals(0,predictionLimit(3,75,0,true,true))
+        assertEquals(3,predictionLimit(3,75,0,true,false))
         assertEquals(1,predictionLimit(1,65,0,false,false))
         assertEquals(0,predictionLimit(1,150,0,false,false))
         assertEquals(0,predictionLimit(4,279,0,true,true))

@@ -25,6 +25,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             if(nativeDetailAllowed){nativeDetailAllowed=false;fallbackWarmupAllowed=false;originalBase=null;bindDetailState()}
             invalidate()
         }
+    internal var onZoomFrameDrawn:((Bitmap)->Unit)?=null
     var onZoomViewportChanged:((Double,Boolean)->Unit)?=null
     var bitmap: Bitmap?=null; set(value) {
         if(field!==value)clearGestureTime()
@@ -529,6 +530,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         if(!covered)canvas.drawBitmap(b,null,target,paint)
         fullDetail?.let{
             canvas.drawBitmap(it,null,target,paint)
+            if(!interactionPaused && !externalBlocked && detail?.displayingOriginalGrid!=true)
+                onZoomFrameDrawn?.invoke(it)
             val observer=onTestHdDraw
             if(observer!=null && PreviewExperiment.running && detail?.displayingOriginalGrid!=true)
                 observer(maxOf(it.width,it.height),android.os.SystemClock.elapsedRealtime())
@@ -798,6 +801,6 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     }
     override fun onDetachedFromWindow(){clearGestureTime();cancelMotionUpdate();moving=false;onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
     override fun onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)detail?.foreground(foreground)}
-    override fun close(){if(disposed)return;cancelMotionUpdate();onTestHdDraw=null;onTestOriginalFailure=null;onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
+    override fun close(){if(disposed)return;cancelMotionUpdate();onZoomFrameDrawn=null;onTestHdDraw=null;onTestOriginalFailure=null;onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
     override fun performClick():Boolean {super.performClick();return true}
 }

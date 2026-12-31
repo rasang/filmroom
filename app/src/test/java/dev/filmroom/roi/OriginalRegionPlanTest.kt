@@ -52,6 +52,49 @@ class OriginalRegionPlanTest {
         assertSame(warm,warm.forFirstViewport(portrait,PixelRect(0,0,780,780),budget))
     }
 
+    @Test fun fullEnvelopeKeepsTheProofAndSavesOneColumnOnlyOnOtherRows() {
+        val view=PixelRect(2372,3196,3772,4996)
+        val center=PixelRect(2976,3968,3472,4464)
+        val cap=1020*1020
+        val base=OriginalRegionGrid(496,496,OriginalRegionGrid.Placement(261,DetailRect(
+            center.left,center.top,center.width,center.height),cap),patchOnly=true)
+        val chosen=base.forFirstViewport(portrait,view,budget)
+        val before=base.plan(portrait,view,budget){null}!!
+        val after=chosen.plan(portrait,view,budget){null}!!
+        assertEquals(center,after.first().output)
+        assertEquals(before.first(),after.first())
+        assertEquals(20,before.size)
+        assertEquals(16,after.size)
+        assertEquals(after.size.toLong(),chosen.cellCount(view))
+        assertEquals(view.width*view.height,after.sumOf{it.output.overlap(view)})
+        assertTrue(after.all{(it.cell.width+524L)*(it.cell.height+524L)<=cap})
+        assertTrue(after.sumOf{it.output.outputBytes(portrait)}<=budget)
+        assertTrue(after.all{chosen.centerCell(portrait,it.cell)==it.cell})
+        for(i in after.indices)for(j in 0 until i)assertFalse(after[i].cell.intersects(after[j].cell))
+        assertSame(base,base.forFirstViewport(portrait,view,1L))
+        val legacy=base.copy(patchOnly=false)
+        assertSame(legacy,legacy.forFirstViewport(portrait,view,budget))
+        val tiny=base.copy(placement=base.placement!!.copy(expandedPixelLimit=cap-1))
+        assertSame(tiny,tiny.forFirstViewport(portrait,view,budget))
+        val worker=ProgressiveTilesTest.Controlled()
+        val fake=ProgressiveTilesTest.Fake()
+        val scheduler=RegionScheduler(fake,budget,worker,base)
+        scheduler.update(portrait,view)
+        worker.drain()
+        val first=scheduler.drawableTiles().first()
+        assertEquals(center,first.coreRect)
+        assertEquals(after.size,fake.calls.size)
+        for(x in listOf(350,-350,0)) {
+            val moved=PixelRect(view.left+x,view.top,view.right+x,view.bottom)
+            scheduler.update(portrait,moved)
+            worker.drain()
+            assertTrue(scheduler.ready)
+            assertEquals(moved.width*moved.height,scheduler.drawableTiles().sumOf{it.coreRect.overlap(moved)})
+            assertSame(first,scheduler.drawableTiles().single{it.coreRect==center})
+        }
+        scheduler.close()
+    }
+
     @Test fun largerSurroundingCellsPreserveTheCenterAndItsDisplayMargin() {
         val extended=warm.copy(placement=warm.placement!!.copy(expandedPixelLimit=1_230_000))
         val centered=PixelRect(2389,3324,3755,4868)

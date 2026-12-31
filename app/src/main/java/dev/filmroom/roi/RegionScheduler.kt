@@ -34,6 +34,9 @@ internal fun predictionLimit(limit:Int,costMs:Long,elapsedMs:Long,directed:Boole
     val remaining=(PREFETCH_LIMIT_MS-elapsedMs).coerceAtLeast(0L)
     val affordable=(remaining/costMs).toInt()
     val cap=when {
+        // A speculative patch can be substantially larger than the visible
+        // clipped edge. Do not repeatedly spend long frames without a direction.
+        PreviewExperiment.unified() && costMs>=PREFETCH_LIMIT_MS/12 && (!directed || poorAccuracy) -> 0
         costMs<PREFETCH_LIMIT_MS/6 -> limit
         !directed || poorAccuracy -> 0
         else -> 1
@@ -103,6 +106,13 @@ class RegionScheduler(
     private var adoptedPredictions=0
     private var visiblePredictions=0
     private var drawnCells=0
+    private var drawnArea=0L
+    private val drawnCores=hashSetOf<PixelRect>()
+    private fun resetDraw() {
+        drawnCells=0
+        drawnArea=0
+        drawnCores.clear()
+    }
     private var busyRetries=0
     private var retry:kotlinx.coroutines.Job?=null
     private val retryScope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
@@ -155,7 +165,7 @@ class RegionScheduler(
             alignOnResume=false
             clearRetry()
             queued?.cancelled?.set(true)
-            drawnCells=0
+            resetDraw()
             visiblePredictions=0
             // Delay cancelling only a possible foreground hit. Final ownership
             // is transferred below after the new grid and budget are known.
@@ -224,6 +234,17 @@ class RegionScheduler(
         pump()
     }
 
+    // A slider or the picker hides every patch. Unlike a pan, neither
+    // can promote an in-flight prediction. Signal the worker immediately
+    // and retain only already published immutable pixels for a quick return.
+    internal fun yieldToInteraction() {
+        setPaused(true)
+        if(closed || grid?.patchOnly!=true || !PreviewExperiment.unified())return
+        token.set(true)
+        prefetch?.finish(DetailTimingTerminal.CANCELLED)
+        clearRetry()
+    }
+
     fun setPaused(value:Boolean){
         mainOnly()
         if(closed)return
@@ -233,7 +254,7 @@ class RegionScheduler(
             viewportTiming?.finish(DetailTimingTerminal.STALE)
             viewportTiming=null
             measuredRevision=-1L
-            drawnCells=0
+            resetDraw()
         }
         paused=value
         if(paused) {
@@ -278,14 +299,29 @@ class RegionScheduler(
         if(paused || closed)return
         val view=demand ?: return
         if(tile!=null && (tile.key!=key || !tile.coreRect.intersects(view)))return
+        if(tile!=null && viewportTiming!=null) {
+            // Same-key callbacks from a replaced edge can still intersect
+            // this view. Only the exact owner emitted by forEachDrawable
+            // may contribute area or an apparent center hit.
+            val cell=gridFor(view)?.centerCell(tile.key,tile.coreRect) ?: return
+            if(cache[cell]!==tile)return
+        }
         viewportTiming?.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
         if(tile==null) {
             // Callers reporting one completed frame instead of individual cells.
             drawnCells=pinned.size
+            if(ready)drawnArea=view.width.toLong()*view.height
             onFrameDrawn()
         } else {
-            if(ready)drawnCells++
             val core=tile.coreRect
+            // Drawn outputs are disjoint canonical patches clipped to the current
+            // viewport. Never count a repeated draw callback, a gutter or a past frame.
+            if(viewportTiming!=null) {
+                if(!drawnCores.add(core))return
+                drawnArea+=(minOf(core.right,view.right)-maxOf(core.left,view.left)).toLong()*
+                    (minOf(core.bottom,view.bottom)-maxOf(core.top,view.top))
+            }
+            if(ready)drawnCells++
             if(view.left+view.width/2 in core.left until core.right &&
                 view.top+view.height/2 in core.top until core.bottom)
                 viewportTiming?.mark(DetailTimingPoint.CENTER_DRAW)
@@ -294,7 +330,14 @@ class RegionScheduler(
 
     fun onFrameDrawn() {
         val count=drawnCells
-        drawnCells=0
+        val area=drawnArea
+        resetDraw()
+        if(!paused && !closed && viewportTiming!=null) {
+            val view=demand ?: return
+            val total=view.width.toLong()*view.height
+            if(area*10>=total*9)viewportTiming?.mark(DetailTimingPoint.NINETY_DRAW)
+            if(area!=total)return
+        }
         if(paused || closed || !ready || count==0 || count!=pinned.size)return
         val completed=viewportTiming
         viewportTiming=null
@@ -379,7 +422,8 @@ class RegionScheduler(
             submit(k,OriginalPatch(cell,cell),this)
         }
 
-        fun adopt(cell:PixelRect,tile:TileResult) {
+        fun adopt(cell:PixelRect,tile:TileResult,spent:Long) {
+            if(adaptive && PreviewExperiment.unified())costMs=maxOf(costMs,spent)
             // No foreground mutation is possible without cancelling this batch.
             cache[cell]=tile
             unused+=cell
@@ -387,7 +431,9 @@ class RegionScheduler(
             if(predictions>=32){predictions/=2;adoptedPredictions/=2}
             cacheBytes+=tile.bitmap.allocationByteCount
             timing?.includePatch(tile.diagnosticTiming)
-            if(paused || candidates.isEmpty())finish(DetailTimingTerminal.PREFETCH_READY)
+            // A slow first speculation can invalidate the original cost estimate.
+            if(paused || candidates.isEmpty() || (adaptive && PreviewExperiment.unified() && costMs>=PREFETCH_LIMIT_MS/6))
+                finish(DetailTimingTerminal.PREFETCH_READY)
             else main.postDelayed(this,PREFETCH_STEP_MS)
         }
 
@@ -561,7 +607,7 @@ class RegionScheduler(
                 (if(required)pending[patch.cell]==patch else prefetch===batch)
             if(valid && accepted && completed!=null) {
                 completed.diagnosticTiming?.mark(DetailTimingPoint.ADOPTED)
-                if(!required)checkNotNull(batch).adopt(patch.cell,completed)
+                if(!required)checkNotNull(batch).adopt(patch.cell,completed,spent)
                 else {
                     busyRetries=0
                     if(!paused && grid?.patchOnly==true && batch==null) {

@@ -83,6 +83,14 @@ class ExportQueueActivity : ComponentActivity() {
     private fun pendingPresentation(id:String)=ExportPresentationStore.pending(this,id,presentationAttempt(id))
     private fun rememberPresentation(id:String,active:Boolean)=ExportPresentationStore.remember(this,id,presentationAttempt(id),active)
     private val cards=linkedMapOf<String,JobCard>()
+    // A fast URI check can finish between two consecutive taps, before
+    // the external viewer has paused this activity. Only guard a launch
+    // which actually succeeded. A return or a different URI is a new action.
+    private var lastOpenedUri:String?=null
+    private var openedAt=0L
+    private fun isRepeatOpen(uri:String?) =
+        uri!=null && uri==lastOpenedUri &&
+            android.os.SystemClock.elapsedRealtime()-openedAt < android.view.ViewConfiguration.getDoubleTapTimeout()
     private val batches=linkedMapOf<String,BatchCard>()
     private val orderedRows=linkedMapOf<String,View>()
     private val busyBatches=mutableSetOf<String>()
@@ -211,7 +219,7 @@ class ExportQueueActivity : ComponentActivity() {
         background=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.argb(35,255,255,255)),surface(if(primary)ink else Color.TRANSPARENT,8),null)
         setOnClickListener{action()}
     }
-    override fun onResume(){foregroundSince=previewWallClock();super.onResume();if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate();if(::scroll.isInitialized)scroll.post{updateVisibleImages()}}
+    override fun onResume(){lastOpenedUri=null;foregroundSince=previewWallClock();super.onResume();if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate();if(::scroll.isInitialized)scroll.post{updateVisibleImages()}}
     override fun onPause(){finishCompletionAnimations();cards.values.forEach{it.pauseVisuals()};super.onPause()}
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){effectEntry?.close();effectEntry=null;ExportContourCache.clear()}}
     override fun onCreate(savedInstanceState:Bundle?) {
@@ -1041,7 +1049,7 @@ class ExportQueueActivity : ComponentActivity() {
             retry.contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_183e988f1288, number, retry.text);cancel.contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_38952e7e372e, number);open.contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3f3f6c8c5093, number);detail.contentDescription=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a9e8a732c910, number)
             open.setOnClickListener {
                 val ready=latest?.takeIf{it.state==ExportJobState.COMPLETED && (it.mediaUri!=null || it.archivedHistory) && !presentingCompletion(it)} ?: return@setOnClickListener
-                if(archivedOpenPending) return@setOnClickListener
+                if(archivedOpenPending || isRepeatOpen(ready.mediaUri)) return@setOnClickListener
                 it.haptic()
                 archivedOpenPending=true
                 lifecycleScope.launch {
@@ -1049,9 +1057,14 @@ class ExportQueueActivity : ComponentActivity() {
                     val readable = !ready.archivedHistory || withContext(Dispatchers.IO) {
                         dev.filmroom.export.BackupMediaLink.inspectLogged(this@ExportQueueActivity, ready)==BackupMediaLink.Status.READABLE
                     }
-                    if(latest?.mediaUri != ready.mediaUri || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+                    if(cards[id] !== this@JobCard || latest?.mediaUri != ready.mediaUri || isRepeatOpen(ready.mediaUri) ||
+                        !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
                     if(!readable) { archivedPhotoAccess.offer(ready.id); return@launch }
-                    try{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(ready.mediaUri)).apply{addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)})}
+                    try{
+                        startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(ready.mediaUri)).apply{addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)})
+                        lastOpenedUri=ready.mediaUri
+                        openedAt=android.os.SystemClock.elapsedRealtime()
+                    }
                     catch(e:Exception){toast(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.toast_open))}
                     } finally { archivedOpenPending=false }
                 }

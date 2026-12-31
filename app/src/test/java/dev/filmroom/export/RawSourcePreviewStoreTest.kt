@@ -49,16 +49,44 @@ class RawSourcePreviewStoreTest {
         }
         assertNull(RawSourcePreviewStore.readDirectory(dir, job, 2560))
         runBlocking {
-            RawSourcePreviewStore.completeLinearPreview(dir, job, raw) {
+            RawSourcePreviewStore.completeSourcePreview(dir, job, raw, true) {
                 dev.filmroom.engine.NativeMemorySnapshot(1024L * 1024 * 1024, 0, false)
             }
-            RawSourcePreviewStore.completeLinearPreview(dir, job, raw) { error("already complete") }
+            RawSourcePreviewStore.completeSourcePreview(dir, job, raw, true) { error("already complete") }
         }
         val preview = checkNotNull(RawSourcePreviewStore.readDirectory(dir, job, 2560))
         assertEquals(640, preview.width)
         assertEquals(320, preview.height)
         preview.recycle()
         assertArrayEquals(input, raw.readBytes())
+    }
+
+    @Test fun declinedRasterAdmissionUsesFrozenTransparentPixelsOnTheWorker()=withSource {dir,_,original->
+        val job=original.copy(sourceWidth=640,sourceHeight=320,inputKind="ENCODED")
+        val image=File(dir,"source.image")
+        val bitmap=Bitmap.createBitmap(640,320,Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(Color.TRANSPARENT)
+            image.outputStream().use{assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,it))}
+        } finally {bitmap.recycle()}
+        val bytes=image.readBytes()
+        RawSourcePreviewStore.writeSource(dir,job,image,false,Job()) {
+            dev.filmroom.engine.NativeMemorySnapshot(1024L * 1024 * 1024,0,true)
+        }
+        assertNull(RawSourcePreviewStore.readDirectory(dir,job,2560))
+        runBlocking {
+            RawSourcePreviewStore.completeSourcePreview(dir,job,image,false) {
+                dev.filmroom.engine.NativeMemorySnapshot(1024L * 1024 * 1024,0,false)
+            }
+            RawSourcePreviewStore.completeSourcePreview(dir,job,image,false){error("unexpected second decode")}
+        }
+        val result=checkNotNull(RawSourcePreviewStore.readDirectory(dir,job,2560))
+        try {
+            assertEquals(640,result.width)
+            assertEquals(320,result.height)
+            assertColor(Color.WHITE,result.getPixel(53,24))
+        } finally {result.recycle()}
+        assertArrayEquals(bytes,image.readBytes())
     }
 
     @Test fun canonicalUncomposedPixelsSurvivePersistenceAndBoundedReads()=withSource { dir,raw,job ->

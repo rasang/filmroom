@@ -29,7 +29,12 @@ class OperationTrace private constructor(val id:OperationId) {
             var captured:OperationId?=null
             var active:OperationTrace?=null
             try {
-                val correlated=if(operation==Operation.PREVIEW_RENDER)currentCoroutineContext()[PreviewDiagnosticContext]?.enrich(info) ?: info else info
+                val correlated=when(operation) {
+                    Operation.PREVIEW_RENDER -> currentCoroutineContext()[PreviewDiagnosticContext]?.enrich(info)
+                    Operation.EXPORT_PLAN, Operation.EXPORT_RENDER, Operation.EXPORT_ENCODE, Operation.ORIGINAL_SPOOL ->
+                        currentCoroutineContext()[ExportDiagnosticContext]?.enrich(info)
+                    else -> null
+                } ?: info
                 withContext(Dispatchers.IO){captured=Diagnostics.begin(operation,correlated)}
                 val id=checkNotNull(captured)
                 val trace=OperationTrace(id);active=trace

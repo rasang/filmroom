@@ -3,6 +3,8 @@
 //! resident chain. Only the convolution axis has a halo. Cropping happens
 //! after the callback, so an interior tile edge is never an image boundary.
 //! The export coordinator supplies budget admission and the resident endpoints.
+pub(crate) mod bands;
+
 use std::{fs::{File, OpenOptions}, io::{self,Read,Write,Seek,SeekFrom},path::{Path,PathBuf}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -105,7 +107,15 @@ pub fn pass(input:&Path,output:&Path,width:u32,height:u32,radius:u32,axis:Axis,m
 
 /// Logical payload I/O issued by this invocation, not filesystem/device traffic.
 #[derive(Clone,Copy,Debug,Default)]
-pub struct PhysicalMetrics {pub bytes_read:u64,pub bytes_written:u64,pub directional_tiles:u64,pub expanded_pixels:u64}
+pub struct PhysicalMetrics {
+    pub bytes_read:u64,
+    pub bytes_written:u64,
+    pub directional_tiles:u64,
+    pub expanded_pixels:u64,
+    // Host interpolation and signed component accumulation, excluding
+    // disk reads, writes and final RGB normalization.
+    pub accumulation:std::time::Duration,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct PhysicalBlurPlan {
@@ -217,6 +227,7 @@ fn accumulate_reduced(
         let offset = u64::from(y) * row.len() as u64;
         accumulator.seek(SeekFrom::Start(offset))?;
         accumulator.read_exact(&mut row)?;
+        let started = std::time::Instant::now();
         for (dest, &(left, right, wx)) in row.chunks_exact_mut(4).zip(&columns) {
             let upper = current.get(left) * (1.0 - wx) + current.get(right) * wx;
             let lower = next.get(left) * (1.0 - wx) + next.get(right) * wx;
@@ -227,6 +238,7 @@ fn accumulate_reduced(
             }
             dest.copy_from_slice(&sum.to_le_bytes());
         }
+        metrics.accumulation += started.elapsed();
         accumulator.seek(SeekFrom::Start(offset))?;
         accumulator.write_all(&row)?;
         metrics.bytes_read += row.len() as u64;
@@ -299,10 +311,12 @@ pub fn physical(input:&Path,output:&Path,width:u32,height:u32,
    }
    let mut component_file=File::open(&term)?;accumulator.seek(SeekFrom::Start(0))?;let mut pos=0;
    while pos<count {cancelled(check)?;let n=(count-pos).min(CHUNK as u64)as usize;component_file.read_exact(&mut scalar[..n*4])?;accumulator.read_exact(&mut accum[..n*4])?;
+    let started = std::time::Instant::now();
     for (a,b) in accum[..n*4].chunks_exact_mut(4).zip(scalar[..n*4].chunks_exact(4)) {
      let prev=f32::from_le_bytes(a.try_into().unwrap());let value=f32::from_le_bytes(b.try_into().unwrap());
      let next=prev+weight*value;if !next.is_finite(){return Err(invalid("Nonfinite physical accumulator"));}a.copy_from_slice(&next.to_le_bytes());
     }
+    metrics.accumulation += started.elapsed();
     accumulator.seek(SeekFrom::Start(pos*4))?;accumulator.write_all(&accum[..n*4])?;metrics.bytes_read+=n as u64*8;metrics.bytes_written+=n as u64*4;pos+=n as u64;
    }
    drop(component_file);std::fs::remove_file(&mid)?;std::fs::remove_file(&term)?;

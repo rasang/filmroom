@@ -41,11 +41,11 @@ internal object RawSourcePreviewStore {
                     memory: (() -> NativeMemorySnapshot)? = null) {
         coroutine.ensureActive()
         clear(dir)
-        if (isLinear && memory != null && maxOf(job.sourceWidth, job.sourceHeight) > 480) {
-            // Intake holds the storage lock. A refused preview can be made
-            // later from the same immutable snapshot, outside the lock.
-            NativeWorkReservations.tryRunOptional(LINEAR_WORK_BYTES, memory()) {
-                writeLinear(dir, job, snapshot, coroutine)
+        if (memory != null && maxOf(job.sourceWidth, job.sourceHeight) > 480) {
+            // Do not compete for worker memory during intake. A refused preview
+            // can be made later from the same immutable snapshot.
+            NativeWorkReservations.tryRunOptional(workBytes(job,isLinear), memory()) {
+                writePreview(dir,job,snapshot,isLinear,coroutine)
             }
             coroutine.ensureActive()
             return
@@ -59,18 +59,29 @@ internal object RawSourcePreviewStore {
     // 2560² RGBA bitmap, two source rows and the JPEG writer.
     private const val LINEAR_WORK_BYTES = 32L * 1024 * 1024
 
-    private fun writeLinear(dir: File, job: ExportJob, snapshot: File, coroutine: CoroutineContext) {
-        val bitmap = nativePreview(snapshot, job.sourceWidth, job.sourceHeight, coroutine)
-            ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
+    private fun workBytes(job: ExportJob,isLinear: Boolean):Long {
+        if(isLinear)return LINEAR_WORK_BYTES
+        // ImageDecoder can transiently hold the decoded source and a converted
+        // RGBA bitmap. Alpha compositing uses an opaque bitmap of the same size.
+        val size=PhotoLimits.fit(job.sourceWidth,job.sourceHeight,MAX_EDGE)
+        return size.width.toLong()*size.height*12 + 8L*1024*1024
+    }
+
+    private fun writePreview(dir: File, job: ExportJob, snapshot: File, isLinear:Boolean, coroutine: CoroutineContext) {
+        val bitmap = if (isLinear) {
+            nativePreview(snapshot, job.sourceWidth, job.sourceHeight, coroutine)
+                ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
+        } else decodeFile(snapshot, MAX_EDGE, coroutine)
         writeBitmap(dir, job, bitmap, coroutine)
     }
 
     /** Live effects also consume this image. Never publish the 480px editor
      * thumbnail as a substitute for the full source preview. */
-    suspend fun completeLinearPreview(dir: File, job: ExportJob, snapshot: File, memory: () -> NativeMemorySnapshot) {
+    suspend fun completeSourcePreview(dir: File, job: ExportJob, snapshot: File, isLinear:Boolean,
+                                     memory: () -> NativeMemorySnapshot) {
         if (File(dir, META).isFile && File(dir, IMAGE).isFile) return
-        NativeWorkReservations.run(LINEAR_WORK_BYTES, memory) {
-            writeLinear(dir, job, snapshot, currentCoroutineContext())
+        NativeWorkReservations.run(workBytes(job,isLinear), memory) {
+            writePreview(dir, job, snapshot, isLinear, currentCoroutineContext())
         }
     }
 

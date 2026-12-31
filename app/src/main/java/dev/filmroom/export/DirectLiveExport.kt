@@ -8,7 +8,6 @@ import dev.filmroom.livephoto.ConversionResult
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import java.io.File
-import java.io.FileOutputStream
 
 internal interface DirectLiveProcessing {
     suspend fun recover(context:Context)
@@ -37,29 +36,27 @@ internal object DirectLiveExport:DirectLiveProcessing {
     }
     override suspend fun saveClean(context:Context, dir:File, job:ExportJob, linear:File, onProgress:(Long,Long)->Unit) {
         val coroutine=currentCoroutineContext()
-        val encoded=File(dir,"clean-encode.part")
-        try {
-            val metadata=job.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
-            val color=OutputColorSpace.parse(job.parameters.outputColorSpace)
-            val profile=if(color==OutputColorSpace.SRGB)null else context.assets.open("color-profiles/${color.iccAsset}").use{it.readBytes()}
-            FileOutputStream(encoded).use { out ->
-                linear.inputStream().buffered(256*1024).use { input ->
-                    LinearRgbPng.encode(input,job.outputWidth,job.outputHeight,out,
-                        checkActive={coroutine.ensureActive()},onRowEncoded={onProgress(it.toLong(),job.outputHeight.toLong())},
-                        colorSpace=color,iccProfile=profile,
-                        exifMetadata=metadata.exifBytes(job.outputWidth,job.outputHeight,job.parameters.outputColorSpace,job.exportMillis ?: System.currentTimeMillis()),
-                        exportMillis=job.exportMillis)
-                }
-                out.fd.sync()
+        val metadata=job.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
+        val color=OutputColorSpace.parse(job.parameters.outputColorSpace)
+        val profile=if(color==OutputColorSpace.SRGB)null else context.assets.open("color-profiles/${color.iccAsset}").use{it.readBytes()}
+        CleanResultStore.encodePng(dir,job,coroutine) { out ->
+            linear.inputStream().buffered(256*1024).use { input ->
+                LinearRgbPng.encode(input,job.outputWidth,job.outputHeight,out,
+                    checkActive={coroutine.ensureActive()},onRowEncoded={onProgress(it.toLong(),job.outputHeight.toLong())},
+                    colorSpace=color,iccProfile=profile,
+                    exifMetadata=metadata.exifBytes(job.outputWidth,job.outputHeight,job.parameters.outputColorSpace,job.exportMillis ?: System.currentTimeMillis()),
+                    exportMillis=job.exportMillis)
             }
-            CleanResultStore.write(dir,job,encoded,coroutine)
-        } finally { encoded.delete() }
+        }
     }
 
     override suspend fun publish(context:Context, job:ExportJob, onProgress:(Float)->Unit, onPrepared:(List<Uri>,List<String>)->Unit, onCommitted:(ConversionResult,EffectExportSize)->Unit) {
         val kind=EffectKind.valueOf(requireNotNull(job.liveEffect))
         val coroutine=currentCoroutineContext()
-        val preflight=EffectLivePhotoExporter.preflight(context)
+        // Link the existing video, audio, packaging and publication phase logs
+        // to the queue attempt without putting a persistent job ID in the log.
+        val attempt=coroutine[dev.filmroom.diagnostics.ExportDiagnosticContext]?.attempt
+        val preflight=EffectLivePhotoExporter.preflight(context,parentCorrelationId=attempt)
         check(!preflight.unsupported){"Live Photo export is unavailable on this device"}
         val clean=requireNotNull(CleanResultStore.resolve(context,job)){"Clean processed photo is unavailable"}
         val composition=EffectSourceComposition.from(job)
@@ -82,7 +79,7 @@ internal object DirectLiveExport:DirectLiveProcessing {
                 readout=EffectCameraReadout.fromSnapshot(job.photoMetadata),
                 motionSource=motion,motionAudioFile=EffectOriginalAudioPreference.source(kind,EffectOriginalAudioPreference.read(context),motionFile),
                 photoMetadata=job.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable(),
-                onCommitted=onCommitted,onPrepared=onPrepared)
+                onCommitted=onCommitted,onPrepared=onPrepared,parentCorrelationId=attempt)
         } finally {
             withContext(NonCancellable){motion?.close();motionFile?.delete()}
         }

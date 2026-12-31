@@ -13,7 +13,7 @@ const MAX_PIXELS: u64 = 1024 * 1024;
 const STACK_BYTES: usize = MIB / 2;
 const CHUNK: usize = 128 * 1024; // f32 values
 
-pub(super) fn admitted(cache: usize, empty: bool, pixels: u64) -> bool {
+pub(crate) fn admitted(cache: usize, empty: bool, pixels: u64) -> bool {
     // Current CPU+GPU strip remains in its tile envelope. Reserve a second
     // CPU input, one mapped upload and 1 MiB for stack and channel metadata.
     !cfg!(feature = "resource-audit")
@@ -86,13 +86,13 @@ fn load(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scans {
+pub(crate) enum Scans {
     Disabled,
     Once,
     MaximumThenCamera,
 }
 
-pub(super) fn with_reader<T>(
+pub(crate) fn with_reader<T>(
     scans: Scans,
     source: &File,
     full: [u32; 2],

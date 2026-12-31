@@ -10,19 +10,22 @@ pub(super) struct Grid {
     step: [u32; 2],
     // Distance from the start of the first (clipped) cell to coordinate 0.
     shift: [u32; 2],
-    // Optional cuts in the 4x box lattice only. Segments are partitioned
-    // evenly into the fewest cells fitting a single expanded scatter job.
+    // Cuts use lattice units (4 source pixels for FilmLog, 1 box on
+    // the reduced lattice). Only a true image edge may clip a unit.
     cuts: [Option<[u32;6]>;2],
+    unit: [u32;2],
 }
 
 impl Grid {
     pub(super) fn fixed(step: u32) -> Self {
-        Self { step:[step;2], shift:[0;2],cuts:[None;2] }
+        Self { step:[step;2], shift:[0;2],cuts:[None;2],unit:[1;2] }
     }
 
     fn index(&self, p:u32, axis:usize)->u32 {
         let step=self.step[axis];
         if let Some(cuts)=self.cuts[axis] {
+            let step=step/self.unit[axis];
+            let p=p/self.unit[axis];
             let mut offset=0;
             for span in cuts.windows(2) {
                 let length=span[1]-span[0];
@@ -43,12 +46,14 @@ impl Grid {
 
     fn edge(self, i: u32, axis: usize, full: [u32; 2]) -> u32 {
         if let Some(cuts)=self.cuts[axis] {
+            let step=self.step[axis]/self.unit[axis];
             let mut left=i;
             for span in cuts.windows(2) {
                 let length=span[1]-span[0];
-                let n=length.div_ceil(self.step[axis]);
+                let n=length.div_ceil(step);
                 if left<n {
-                    return span[0]+(u64::from(left)*u64::from(length)).div_ceil(u64::from(n)) as u32;
+                    let edge=span[0]+(u64::from(left)*u64::from(length)).div_ceil(u64::from(n)) as u32;
+                    return (edge*self.unit[axis]).min(full[axis]);
                 }
                 left-=n;
             }
@@ -146,6 +151,47 @@ impl Grid {
         self
     }
 
+    // Uniform steps can cover both edges of the proof, or both edges of
+    // the visible union, but usually not both. Partition those spans in
+    // exact 4x units. Require a Pareto improvement for the proof and the
+    // complete predicted fill, never introducing a tiny interior strip.
+    fn tighten(mut self, full:[u32;2], proof:Area, visible:Area, step:u32, halo:u32)->Self {
+        if step < 32 || step%4 != 0 { return self; }
+        for axis in 0..2 {
+            let bounds=|a:Area| ([a.x,a.y][axis]/4,[a.end_x(),a.end_y()][axis].div_ceil(4));
+            let (x,y)=bounds(proof);
+            let (v,w)=bounds(visible);
+            let end=full[axis].div_ceil(4);
+            if x<v || y>w {continue;}
+            let score=|grid:Self| {
+                let [n,p,a]=grid.cost(proof,axis,full,halo);
+                let [m,q,b]=grid.cost(visible,axis,full,halo);
+                [n,m,a,b,p,q]
+            };
+            let baseline=score(self);
+            let mut best=baseline;
+            for cuts in [[0,v,x,y,w,end],[0,v,v,w,w,end],[0,x,x,y,y,end]] {
+                if cuts.windows(2).any(|p|p[0]!=p[1] && p[0]!=0 && p[1]!=end &&
+                    (p[1]-p[0])*8<step) { continue; }
+                let mut grid=self;
+                grid.step[axis]=step;
+                grid.unit[axis]=4;
+                grid.cuts[axis]=Some(cuts);
+                let cost=score(grid);
+                if cost<best && cost.iter().zip(baseline).all(|(n,limit)|*n<=limit)
+                    && [proof,visible].into_iter().all(|area| {
+                        let inner=grid.extent(area,full);
+                        inner.clip(self.extent(area,full))==inner
+                    })
+                {
+                    self=grid;
+                    best=cost;
+                }
+            }
+        }
+        self
+    }
+
     // Each axis must improve (or match) both count and work, including
     // clipping. Check the proof and the projected union independently.
     fn choose(step: u32, quantum: u32, full: [u32; 2], proof: Area, visible: Area, halo: u32) -> Self {
@@ -201,6 +247,9 @@ impl Schedule {
         let step=(side-2*radius).min(PATCH)/4*4;
         let log=Grid::choose(base,4,full,proof,visible,radius)
             .widen(step,4,full,proof,visible,radius,false);
+        let log=if initial.is_some() && crate::preview_experiment::unified() {
+            log.tighten(full,proof,visible,step,radius)
+        } else {log};
         Self{log,boxes:Grid::fixed(128),log_bytes:limit,box_bytes:0,row_bytes:0}
     }
 
@@ -242,9 +291,25 @@ impl Schedule {
             // total capacity covers all three LRUs, including at 8 mm.
             let estimate = boxes.extent(first, size).len().max(boxes.extent(view, size).len()) * 12;
             box_bytes = estimate.clamp(BOX_CACHE, BOX_CACHE + limit.min(20 << 20));
-            let free = BOX_CACHE + limit - box_bytes;
-            row_bytes = free.saturating_sub(9 * step as usize * step as usize * 12).min(4 << 20);
+            // If the largest possible quarter-grid job always keeps its
+            // intermediate on the device, no narrower component can read
+            // or populate the host rows. Leave those bytes to FilmLog.
+            let dst = step.div_ceil(4) + 2;
+            let src = dst.saturating_add(r.saturating_mul(2));
+            let resident = initial.is_some() && crate::preview_experiment::unified()
+                && crate::preview_experiment::transport()
+                && spektrafilm_gpu::wgpu_backend::WgpuBackend::preview_resident_pair_fits(
+                    [src;2], [dst;2], r);
+            if !resident {
+                let free = BOX_CACHE + limit - box_bytes;
+                row_bytes = free.saturating_sub(9 * step as usize * step as usize * 12).min(4 << 20);
+            }
         }
+        // Keep the existing box plan. Tightening admits only a subset of
+        // each old footprint, so the estimate still holds for every axis.
+        let log=if initial.is_some() && crate::preview_experiment::unified() {
+            log.tighten(full,proof,visible,step,scatter_halo+80)
+        } else {log};
         Self {
             log, boxes, log_bytes: BOX_CACHE + limit - box_bytes - row_bytes, box_bytes, row_bytes,
         }
@@ -421,6 +486,36 @@ mod tests {
     }
 
     #[test]
+    fn tightened_log_partitions_keep_pan_phase_and_shrink_first_fill() {
+        let full=[6143,8191];
+        let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
+        let view=Area{x:2480,y:2976,w:3*496,h:4*496}.expand(262,full);
+        let grid=Grid::choose(512,4,full,proof,view,95);
+        let tight=grid.tighten(full,proof,view,512,95);
+        assert!(tight.extent(view,full).len()<grid.extent(view,full).len());
+        for a in [proof,view,Area{x:0,y:0,w:full[0],h:full[1]},Area{x:2319,y:4044,w:2074,h:2327}] {
+            let mut touched=0;
+            for cell in tight.cells(a,full) {
+                assert!(cell.w>0 && cell.h>0 && cell.w<=512 && cell.h<=512);
+                assert_eq!([cell.x%4,cell.y%4],[0,0]);
+                assert!(cell.end_x()==full[0] || cell.end_x()%4==0);
+                assert!(cell.end_y()==full[1] || cell.end_y()%4==0);
+                touched+=cell.clip(a).len();
+            }
+            assert_eq!(touched,a.len());
+        }
+        for axis in 0..2 {
+            for p in 0..full[axis] {
+                let id=tight.index(p,axis);
+                assert!(tight.edge(id,axis,full)<=p && tight.edge(id+1,axis,full)>p);
+            }
+            for a in [proof,view] {
+                assert!(tight.cost(a,axis,full,95).iter().zip(grid.cost(a,axis,full,95)).all(|(x,y)|*x<=y));
+            }
+        }
+    }
+
+    #[test]
     fn global_phase_and_odd_clipping_cover_every_requested_pixel_once() {
         for [w, h] in [[6144,8192], [2053,83], [1003,675], [511,512]] {
             let frame = Area { x: 0, y: 0, w, h };
@@ -446,6 +541,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(not(feature="resource-audit"))]
+    #[test]
+    fn resident_quarter_grid_returns_unused_host_rows_to_log_cache() {
+        let full=[6144,8192];
+        let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
+        let view=Area{x:2480,y:2976,w:1488,h:1984}.expand(262,full);
+        let plan=|radius|Schedule::plan(full,512,proof,Some(view),Some(radius),40,48<<20,SIDE);
+        let prior=crate::preview_experiment::with_mask(63,||plan(265));
+        let current=plan(265);
+        assert_eq!(current.row_bytes,0);
+        assert!(prior.row_bytes>0);
+        assert_eq!(current.box_bytes,prior.box_bytes);
+        assert_eq!(current.log_bytes,prior.log_bytes+prior.row_bytes);
+        assert!(plan(386).row_bytes>0);
     }
 
     #[test]

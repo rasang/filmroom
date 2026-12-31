@@ -16,7 +16,7 @@ import java.security.MessageDigest
  * All failures are misses; cancellation is propagated by callers. No image-sized RAM allocation.
  */
 internal class EncodedPayloadCache private constructor(private val root:File) {
-    data class Key(val digest:String)
+    data class Key(val digest:String, val presentation:String?=null)
     internal data class Entry(val key:Key,val bytes:Long,val hash:String,val receipt:String,val completeIdentity:String)
     private var entry:Entry?=null
     private var pending:Entry?=null
@@ -27,7 +27,7 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
     private val part=File(root,"payload.part")
     private val lockChannel:FileChannel?
     private val processLock:java.nio.channels.FileLock?
-    private val enabled:Boolean
+    val enabled:Boolean
     init {
         var channel:FileChannel?=null;var lock:java.nio.channels.FileLock?=null
         enabled=runCatching {
@@ -52,7 +52,10 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
         if(readers==0){streaming?.close();retire();pending=null;generation++;part.delete()}
     }
     // A scheduling hint only. Any actual hit still requires the full key and lease checks.
-    @Synchronized fun hasEntry(): Boolean = entry != null
+    @Synchronized fun mayMatch(candidate: EncodedExportIdentity.Presentation): Boolean {
+        val stored = entry ?: return false
+        return stored.key.presentation == null || stored.key.presentation == candidate.digest
+    }
     @Synchronized fun acquire(key:Key):Lease? {
         val found=entry?.takeIf{it.key==key} ?: return null
         if(found.completeIdentity!=EncodedPayloadCache.key("completed-encoded-payload-v1",found.key.digest,found.receipt,found.bytes.toString(),found.hash).digest || !regular(payload) || payload.length()!=found.bytes){if(readers==0)retire();return null}
@@ -131,6 +134,11 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
             catch(_:Exception){close()}
             catch(_:OutOfMemoryError){close()}
         }
+        /** Cheap rejection before hashing the source again. The authoritative
+         * checks still take place in finish() under the same monitor. */
+        fun canFinish():Boolean=synchronized(this@EncodedPayloadCache) {
+            !stopped && version==generation && bytes in 1L..MAX_BYTES
+        }
         /** Only after the complete finite PNG encode AND normal save have succeeded. */
         fun finish(checkActive:()->Unit):Ticket?=synchronized(this@EncodedPayloadCache) {
             if(stopped || version!=generation)return@synchronized null
@@ -180,17 +188,46 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
             if(!continueHash())return null
             return hex(digest.digest())
         }
+        // Hash exact EXIF bytes without per-byte decimal strings and a second UTF-8 buffer.
+        fun digestBytes(bytes:ByteArray)=hex(MessageDigest.getInstance("SHA-256").digest(bytes))
         /** Length-delimited components cannot alias through separators, nulls or JSON text. */
         fun key(vararg components:String?):Key {
             val digest=MessageDigest.getInstance("SHA-256")
-            components.forEach{value->val bytes=value?.toByteArray(Charsets.UTF_8);digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes?.size ?: -1).array());bytes?.let{digest.update(it)}}
+            val length=java.nio.ByteBuffer.allocate(4)
+            components.forEach { value ->
+                val bytes=value?.toByteArray(Charsets.UTF_8)
+                digest.update(length.putInt(0,bytes?.size ?: -1).array())
+                bytes?.let{digest.update(it)}
+            }
             return Key(hex(digest.digest()))
         }
         private fun copy(source:File,target:FileChannel,size:Long,checkActive:()->Unit,onProgress:((Long,Long)->Unit)?=null):String {
             val digest=MessageDigest.getInstance("SHA-256");var total=0L
-            Files.newInputStream(source.toPath(),READ,NOFOLLOW_LINKS).use{input->val bytes=ByteArray(64*1024);while(true){checkActive();val n=input.read(bytes);if(n<0)break;total+=n;check(total<=size);digest.update(bytes,0,n);val buffer=java.nio.ByteBuffer.wrap(bytes,0,n);while(buffer.hasRemaining()){checkActive();target.write(buffer)};onProgress?.invoke(total,size)}}
+            Files.newInputStream(source.toPath(),READ,NOFOLLOW_LINKS).use { input->
+                val bytes=ByteArray(64*1024)
+                val buffer=java.nio.ByteBuffer.wrap(bytes)
+                while(true) {
+                    checkActive()
+                    val n=input.read(bytes)
+                    if(n<0)break
+                    total+=n
+                    check(total<=size)
+                    digest.update(bytes,0,n)
+                    buffer.clear()
+                    buffer.limit(n)
+                    while(buffer.hasRemaining()){checkActive();target.write(buffer)}
+                    onProgress?.invoke(total,size)
+                }
+            }
             check(total==size);return hex(digest.digest())
         }
-        private fun hex(bytes:ByteArray)=bytes.joinToString(""){"%02x".format(it)}
+        private const val HEX="0123456789abcdef"
+        private fun hex(bytes:ByteArray)=buildString(bytes.size*2) {
+            for(byte in bytes) {
+                val value=byte.toInt() and 255
+                append(HEX[value ushr 4])
+                append(HEX[value and 15])
+            }
+        }
     }
 }
