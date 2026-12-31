@@ -3911,7 +3911,7 @@ impl Pipeline {
         } else { None };
         let enlarger_window = if chain_stop == spektrafilm_gpu::ChainStop::Full && band.is_some() {
             match diffusion_fields.and_then(|f| f.enlarger.as_ref()) {
-                Some(field) => Some(field.window_for_tile(band_x0, band_y0, image.width(), image.height(), checkpoint)?),
+                Some(field) => Some(field.window_for_input(band_x0, band_y0, image.width(), image.height(), preview, checkpoint)?),
                 None => None,
             }
         } else { None };

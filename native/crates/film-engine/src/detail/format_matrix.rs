@@ -609,15 +609,28 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
 }
 
 #[test]
-fn serial_print_budget_covers_camera_during_enlarger_and_rejects_overflow() {
-    use super::serial_print_bytes;
-    let m=MIB as u64;
-    assert_eq!(serial_print_bytes(8192,3*m,3*m),Some(324*m));
-    assert_eq!(serial_print_bytes(8192,3*m,0),Some(216*m));
-    assert_eq!(serial_print_bytes(8192,m,2*m),Some(216*m));
-    assert_eq!(serial_print_bytes(1536,m,m),Some(228*m));
-    assert_eq!(serial_print_bytes(8192,0,u64::MAX),None);
-    assert_eq!(serial_print_bytes(8192,u64::MAX,1),None);
+fn serial_print_budget_covers_tap_and_render_without_full_gpu_uploads() {
+    use super::{serial_print_bytes,print_grid};
+    let (peak,main)=serial_print_bytes(SOURCE,Some(3),3).unwrap();
+    let (n,window)=print_grid(SOURCE,3).unwrap();
+    assert_eq!(n,2048*2731);
+    assert!(main>=36*n+24*window && main>=24*n+48*window);
+    assert!(peak>=48*n+108*1048576 && peak+96*1048576<512*1048576);
+    assert!(serial_print_bytes([30001,1],Some(1),3).is_none());
+    assert!(serial_print_bytes(SOURCE,None,0).is_none());
+    for [w,h] in [SOURCE,[30000,31],[33,29999],[1001,2003],[2049,1311]] {
+        for d in [1,2,3,4,7,32,48,177,512] {
+            let (_,limit)=print_grid([w,h],d).unwrap();
+            for tw in (1..=w).step_by(31).chain([w]) {
+                let th=h.min((spektrafilm_gpu::ORIGINAL_PATCH_PIXELS/tw as u64) as u32);
+                for (x,y) in [(0,0),(w-tw,h-th),((w-tw)/2,(h-th)/2)] {
+                    let [_,_,cw,ch]=spektrafilm_gpu::DiffusionScatteredGpu::required_crop(
+                        w.div_ceil(d),h.div_ceil(d),d,x,y,tw,th).unwrap();
+                    assert!(u64::from(cw)*u64::from(ch)<=limit);
+                }
+            }
+        }
+    }
 }
 
 // Real stock, paper, pitch and filter models. Only the integer planner
@@ -668,10 +681,13 @@ fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
                         let a=cam.as_ref().map_or(0,pixels);
                         let b=enl.as_ref().map_or(0,pixels);
                         let psf=pipe.gpu_halation_working_bytes(w,h).unwrap();
-                        let fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
+                        let original_fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
                         let old=if pi>0 {(a+b)*192+psf+META}
                             else {pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META};
-                        let work=if pi>0 {super::serial_print_bytes(8192,a,b).unwrap()+psf+META} else {old};
+                        let (work,fields)=if let Some(plan)=enl.as_ref() {
+                            let (peak,main)=super::serial_print_bytes(SOURCE,cam.as_ref().map(|p|p.d),plan.d).unwrap();
+                            (peak+psf+META,main+psf+META)
+                        } else {(old,original_fields)};
                         assert!(fields<=work && work<=old);
                         let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
                         let key=(prefix,suffix,a,b,physical,work,old,fields,route);
@@ -682,7 +698,7 @@ fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
                                 if pi>0 && gpu_export::original_tile_plan(w,h,halo,512,BINDING,old).is_err() {
                                     return None;
                                 }
-                                original(&pipe,&c,halo,suffix,old,fields)
+                                original(&pipe,&c,halo,suffix,old,original_fields)
                             });
                             pipe.params.enlarger.diffusion_filter.active=false;
                             let current=original(&pipe,&c,halo,suffix,work,fields);

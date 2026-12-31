@@ -1182,8 +1182,8 @@ pub fn blur_preview_field_controlled_progress(
 fn accumulate_field(
     small: &ImageBuf,
     plan: &spektrafilm_gpu::DiffusionGpuPlan,
-    mut checkpoint: impl FnMut() -> bool,
-    mut component_complete: impl FnMut(),
+    checkpoint: impl FnMut() -> bool,
+    component_complete: impl FnMut(),
     blur: impl FnMut(f32) -> ImageBuf,
 ) -> Option<Vec<f32>> {
     if small.data.len() != (small.width as usize).checked_mul(small.height as usize)?.checked_mul(3)? { return None; }

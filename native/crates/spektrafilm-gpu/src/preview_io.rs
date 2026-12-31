@@ -24,6 +24,7 @@ fn finite_source(data: &[f32]) -> bool {
 pub struct PreviewSource<'a> {
     data: &'a [f32],
     camera_field: Option<&'a [f32]>,
+    print_field: Option<&'a [f32]>,
     size: [u32; 2],
 }
 
@@ -54,6 +55,7 @@ pub struct CheckedPreviewFields<T> {
     owner:T,
     view:fn(&T)->Option<&Vec<f32>>,
     allocation:Option<(usize,usize)>,
+    print:Option<(fn(&T)->Option<&Vec<f32>>,usize,usize)>,
 }
 impl<T> CheckedPreviewFields<T> {
     pub fn new(owner:T,view:fn(&T)->Option<&Vec<f32>>)->Option<Self> {
@@ -61,7 +63,19 @@ impl<T> CheckedPreviewFields<T> {
             PreviewCameraField::new(v)?;
             Some((v.as_ptr() as usize,v.len()))
         } else {None};
-        Some(Self{owner,view,allocation})
+        Some(Self{owner,view,allocation,print:None})
+    }
+    pub fn with_print(mut self,view:fn(&T)->Option<&Vec<f32>>)->Option<Self> {
+        self.print=if let Some(v)=view(&self.owner) {
+            PreviewCameraField::new(v)?;
+            Some((view,v.as_ptr() as usize,v.len()))
+        } else {None};
+        Some(self)
+    }
+    pub fn print_field(&self)->Option<PreviewCameraField<'_>> {
+        let (view,ptr,len)=self.print?;
+        let v=view(&self.owner)?;
+        ((v.as_ptr() as usize,v.len())==(ptr,len)).then_some(PreviewCameraField(v))
     }
     pub fn camera_field(&self)->Option<PreviewCameraField<'_>> {
         let allocation=self.allocation?;
@@ -70,6 +84,7 @@ impl<T> CheckedPreviewFields<T> {
     }
     pub fn take(&mut self)->T where T:Default {
         self.allocation=None;
+        self.print=None;
         std::mem::take(&mut self.owner)
     }
 }
@@ -98,14 +113,14 @@ impl<'a> PreviewSource<'a> {
     pub fn new(data: &'a [f32], width: u32, height: u32) -> Option<Self> {
         let len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
         (len != 0 && data.len() == len && finite_source(data))
-            .then_some(Self { data, size: [width, height], camera_field: None })
+            .then_some(Self { data, size: [width, height], camera_field: None, print_field: None })
     }
 
     /// Retain the checked slice, never just its address. The immutable borrow
     /// lasts through the last tile using this view and cannot cross an edit.
     pub fn with_camera_field<'b>(&'b self, field: &'b [f32]) -> Option<PreviewSource<'b>> {
         if field.is_empty() || !finite_source(field) { return None; }
-        Some(PreviewSource { data: self.data, size: self.size, camera_field: Some(field) })
+        Some(PreviewSource { data: self.data, size: self.size, camera_field: Some(field), print_field: self.print_field })
     }
 
     /// Both rectangles are in absolute frame coordinates. Only the core is
@@ -123,6 +138,7 @@ impl<'a> PreviewSource<'a> {
 impl PreviewInput<'_> {
     pub(crate) fn checked_field(&self, values: &[f32]) -> bool {
         self.source.camera_field.is_some_and(|field| std::ptr::eq(field, values))
+            || self.source.print_field.is_some_and(|field| std::ptr::eq(field, values))
     }
 
     pub fn rect(&self) -> [u32; 4] { self.rect }
@@ -206,13 +222,17 @@ impl<'a> PreviewOutput<'a> {
             || !contains(rect, core) || area(rect) > limit
             || data.len() != area(rect) as usize * 3 || pixels.len() != out as usize * 3
             || !finite_source(data) { return None; }
-        let source = PreviewSource { data, size: full, camera_field: None };
+        let source = PreviewSource { data, size: full, camera_field: None, print_field: None };
         Some(Self { input: PreviewInput { source, rect, local: true },
             core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes })
     }
 
     pub fn set_camera_field(&mut self, field: PreviewCameraField<'a>) {
         self.input.source.camera_field = Some(field.0);
+    }
+
+    pub fn set_print_field(&mut self, field: PreviewCameraField<'a>) {
+        self.input.source.print_field = Some(field.0);
     }
 
     pub fn input(&self) -> PreviewInput<'a> { self.input }
@@ -541,6 +561,24 @@ mod tests {
                 assert_eq!(v.to_bits(), if inside { src[i] } else { -200. }.to_bits());
             }
         }
+    }
+
+    #[test]
+    fn original_camera_check_and_print_proofs_are_independent_and_invalidated_on_take() {
+        let attach=|b|CheckedPreviewFields::new((vec![1f32;12],vec![b;9]),|f|Some(&f.0))?
+            .with_print(|f|Some(&f.1));
+        assert!(attach(f32::NAN).is_none());
+        let mut fields=attach(4.).unwrap();
+        let mut out=[0.;3];
+        let mut tile=PreviewOutput::for_region(&[1.;3],[1,1],[0,0,1,1],[0,0,1,1],&mut out).unwrap();
+        tile.set_camera_field(fields.camera_field().unwrap());
+        tile.set_print_field(fields.print_field().unwrap());
+        assert!(tile.input().checked_field(&fields.0));
+        assert!(tile.input().checked_field(&fields.1));
+        assert!(!tile.input().checked_field(&fields.1[3..]));
+        assert!(!tile.input().checked_field(&fields.1.clone()));
+        let _=fields.take();
+        assert!(fields.print_field().is_none() && fields.camera_field().is_none());
     }
 
     #[test]

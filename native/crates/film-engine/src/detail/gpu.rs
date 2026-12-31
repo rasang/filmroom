@@ -7,6 +7,7 @@ use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput, wgpu_backend::WgpuBac
 mod reuse;
 mod strips;
 mod print_field;
+pub(crate) use print_field::camera_window;
 pub(crate) use reuse::ReuseSlot;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -384,11 +385,17 @@ impl GpuDetail {
             front.params.enlarger.diffusion_filter.active=false;
             front
         });
-        let field_bytes=if serial_print {
-            let pixels=|p:&spektrafilm_gpu::DiffusionGpuPlan|u64::from(p.small_w)*u64::from(p.small_h);
-            super::serial_print_bytes(config.width.max(config.height),camera_plan.as_ref().map_or(0,pixels),
-                print_plan.as_ref().map_or(0,pixels)).and_then(|n|
-                    n.checked_add(pipe.gpu_halation_working_bytes(config.width,config.height)?))
+        let psf=if config.original_grid {
+            pipe.gpu_halation_working_bytes(config.width,config.height)
+                .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?
+        } else {0};
+        let print_cost=if serial_print {
+            let b=print_plan.as_ref().ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
+            Some(super::serial_print_bytes([config.width,config.height],camera_plan.as_ref().map(|a|a.d),b.d)
+                .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?)
+        } else {None};
+        let field_bytes=if let Some((peak,_))=print_cost {
+            peak.checked_add(psf)
         } else if config.original_grid && pipe.gpu_bounded_camera(config.width,config.height) {
             pipe.gpu_preview_diffusion_working_bytes(config.width,config.height)
         } else {
@@ -409,7 +416,7 @@ impl GpuDetail {
         let (prepass, tile, main_bytes)=if config.original_grid {
             let print=print_plan.is_some();
             let prepass=admit(if print && !serial_print {halo} else {0}, field_bytes)?;
-            let main=pipe.gpu_diffusion_retained_bytes(config.width,config.height)
+            let main=print_cost.map_or_else(||pipe.gpu_diffusion_retained_bytes(config.width,config.height),|(_,live)|live.checked_add(psf))
                 .and_then(|n|n.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64))
                 .filter(|&n|n<=field_bytes).ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
             // Preserve the ordinary single-pass proof and pan path. A
@@ -560,17 +567,18 @@ impl GpuDetail {
         let fields=fields.ok_or(BuildFailure::Fallback("gpu_global_field_execution_failed"))?;
         // Check actual Vec capacities and retained GPU upload/crop accounting,
         // not just dimensions. Failure drops fields before CPU work can begin.
-        let retained=fields.retained_working_bytes()
+        let retained=if let Some((_,live))=print_cost {
+            // The planned render peak includes both cropped device windows.
+            print_field::check_layout(pipe,[config.width,config.height],&fields,true)
+                .and_then(|_|live.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64))
+        } else {fields.retained_working_bytes()}
             .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
-        let psf=if config.original_grid {
-            pipe.gpu_halation_working_bytes(config.width,config.height)
-                .ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?
-        } else {0};
         if retained.checked_add(psf).is_none_or(|bytes|bytes>main_bytes) {
             return Err(BuildFailure::Fallback("gpu_global_field_capacity_exceeded"));
         }
         let fields=CheckedPreviewFields::new(fields,|f|f.camera.as_ref()
                 .filter(|cam|cam.disk.is_none()).map(|cam|&cam.field))
+            .and_then(|checked|checked.with_print(|f|f.enlarger.as_ref().filter(|p|p.disk.is_none()).map(|p|&p.field)))
             .ok_or(BuildFailure::Fallback("gpu_global_field_execution_failed"))?;
         if let Some(stamp)=source_stamp {stamp.check(&source)?;}
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
@@ -756,6 +764,7 @@ impl GpuDetail {
                 } else {
                     PreviewOutput::for_region(&input,full,rect(outer),rect(core),&mut values)?
                 };
+                if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
                 if self.split.is_some() {
                     // No prefix and suffix buffer pools alive together.
                     let _scope=self.backend.original_tile_scope(1,outer.w*outer.h,None);
@@ -1167,6 +1176,7 @@ mod tests {
             ("cinestill_800t","print",4099,297,18.08,"pro_mist"),
             ("kodak_portra_400","print",2053,83,35.,"black_pro_mist"),
             ("kodak_portra_400","print",2049,117,120.,"cinebloom"),
+            ("kodak_portra_400","print",2149,1555,120.,"glimmerglass"),
             ("kodak_portra_400","print",6147,189,9.,"glimmerglass"),
         ] {
             let dir=root();
@@ -1179,14 +1189,14 @@ mod tests {
             c.params.film_format_mm=mm;
             c.params.print_diffusion_filter=print.into();
             c.params.print_diffusion_strength=0.5;
-            if mm==120. {c.params.diffusion_filter="off".into();}
+            if mm==120. {c.params.diffusion_filter=if h==117 {"off"} else {"glimmerglass"}.into();}
             c.params.diffusion_strength=0.5;
             c.params.paper_stock=if stock=="kodak_trix" {"kodak_2302"} else {"kodak_2383"}.into();
             c.initial_region=Some(Rect{x:w as usize/2-47,y:1,w:128,h:h as usize-3});
             let ctx=DetailContext::build(c.clone(),&data_dir(),&path,&dir.0,&token).unwrap();
             let gpu=ctx.gpu.as_ref().unwrap();
             assert_eq!(gpu.fields.enlarger.is_some(),print!="off");
-            assert_eq!(gpu.split.is_some(),w*h>1024*1024,"{stock} {w}×{h}");
+            assert_eq!(gpu.split.is_some(),w*h>1024*1024 && mm!=120.,"{stock} {w}×{h}");
             if stock=="cinestill_800t" {
                 let mut params=ctx.pipe.params.clone();
                 params.film_render.halation.boost_ev=0.;

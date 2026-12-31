@@ -28,6 +28,17 @@ fn cache_bytes(budget: u32, fields:u64) -> u64 {
 
 const WIDE_SIDE:u32=960;
 const PREFIX_BPP:u64=crate::adreno::BAND_BYTES_PER_PIXEL+60;
+// Two original diffusion fields can leave less than LOG_WORKSPACE. Keep
+// all fixed allocations (including the full box LRU) and reduce only the
+// maximum expanded RGB dispatch. HD and previously admitted grids keep SIDE.
+const COMPACT_SIDE:u32=704;
+const COMPACT_WORKSPACE:u64=(96+12+44)*MIB + COMPACT_SIDE as u64*COMPACT_SIDE as u64*PREFIX_BPP;
+fn prefix_side(budget:u32,fields:u64)->u32 {
+    if budget>0 && crate::preview_experiment::v18()
+        && u64::from(budget)*MIB<LOG_WORKSPACE.saturating_add(fields)
+    {COMPACT_SIDE} else {SIDE}
+}
+
 const _: () = assert!(WIDE_SIDE as u64 * WIDE_SIDE as u64 <= crate::gpu_export::ZOOM_DISPATCH_PIXELS
     && WIDE_SIDE as u64 * WIDE_SIDE as u64 * 12 <= 12 * MIB * 9 / 10);
 
@@ -46,14 +57,15 @@ fn ordinary_budget(budget:u32,fields:u64)->Ordinary {
     let limit=cache_bytes(budget,fields);
     let cap=u64::from(budget)*MIB;
     let fixed=((96+12+44)*MIB).saturating_add(fields).saturating_add(limit);
-    let side=(cap.saturating_sub(fixed)/PREFIX_BPP).isqrt()
-        .clamp(u64::from(SIDE),u64::from(WIDE_SIDE));
+    let side=if prefix_side(budget,fields)==COMPACT_SIDE {u64::from(COMPACT_SIDE)} else {
+        (cap.saturating_sub(fixed)/PREFIX_BPP).isqrt().clamp(u64::from(SIDE),u64::from(WIDE_SIDE))
+    };
     let used=fixed.saturating_add(side*side*PREFIX_BPP);
     let extra=cap.saturating_sub(used).min(BOX_CACHE as u64);
     Ordinary{side:side as u32,log_bytes:(limit+extra) as usize,peak:used+extra}
 }
 
-fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32,u32)> {
+fn layout(pipe:&Pipeline,full:[u32;2],side:u32)->Option<(bool,u32,u32,u32)> {
     if full.contains(&0) || pipe.donor_grain.is_some() || pipe.params.gpu_render_mode.is_reference()
         || pipe.gpu_diffusion_plans(full[0],full[1]).1.is_some() { return None; }
     let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
@@ -62,26 +74,28 @@ fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32,u32)> {
     let physical=front>240 && pipe.gpu_physical_components(full[0],full[1]).is_some();
     let scatter_halo=if physical {pipe.gpu_scattered_raw_halo(full[0],full[1])} else {0};
     let margin=if physical {scatter_halo.checked_add(80)?} else {front};
-    let step=SIDE.checked_sub(margin.checked_mul(2)?)?.min(PATCH)/4*4;
+    let step=side.checked_sub(margin.checked_mul(2)?)?.min(PATCH)/4*4;
     if step<32 {return None;}
     Some((physical,step,front,scatter_halo))
 }
 
 pub(crate) fn supported(pipe:&Pipeline, full:[u32;2])->bool {
-    layout(pipe,full).is_some()
+    layout(pipe,full,SIDE).is_some()
 }
 
 pub(crate) fn original_plan(pipe: &Pipeline, full: [u32; 2], budget_mib: u32, binding: u64,
     fields: u64) -> Option<crate::gpu_export::TilePlan> {
     let [w,h] = full;
     if binding < 12*MIB { return None; }
-    let (physical,_,_,_)=layout(pipe,full)?;
+    let side=prefix_side(budget_mib,fields);
+    let (physical,_,_,_)=layout(pipe,full,side)?;
     let pitch = pipe.params.camera.pixel_size_um_override?;
     let (_,suffix) = pipe.gpu_preview_split_halos(pitch);
     let reserved = fields.checked_add(cache_bytes(budget_mib,fields))?;
     // One assembled log input up to 1 MP. Device scratch, scanner and
     // readback in the suffix are still charged by original_tile_plan.
-    let mut peak = LOG_WORKSPACE.checked_add(reserved)?;
+    let workspace=if side==COMPACT_SIDE {COMPACT_WORKSPACE} else {LOG_WORKSPACE};
+    let mut peak = workspace.checked_add(reserved)?;
     if !physical && crate::preview_experiment::v18() {
         peak=peak.max(ordinary_budget(budget_mib,fields).peak);
     }
@@ -287,7 +301,8 @@ impl Cache {
         let print_ready=self.initial.is_some() && crate::preview_experiment::v18();
         if !check() || (fields.enlarger.is_some() && !print_ready)
             || pipe.params.gpu_render_mode.is_reference() {return None;}
-        let (mut physical,mut step,front,mut scatter_halo)=layout(pipe,full)?;
+        let side=self.ordinary.map_or(SIDE,|v|v.side.min(SIDE));
+        let (mut physical,mut step,front,mut scatter_halo)=layout(pipe,full,side)?;
         // A settled wide frame can sit just below the original 240 px
         // crossover. Use the physical route only inside the existing split,
         // and only when it increases usable core area.
@@ -295,7 +310,7 @@ impl Cache {
             && !physical && front>=180 && pipe.gpu_physical_components(full[0],full[1]).is_some()
         {
             let halo=pipe.gpu_scattered_raw_halo(full[0],full[1]);
-            let width=SIDE.saturating_sub(halo.saturating_add(80).saturating_mul(2)).min(PATCH)/4*4;
+            let width=side.saturating_sub(halo.saturating_add(80).saturating_mul(2)).min(PATCH)/4*4;
             if width>step {
                 physical=true;
                 step=width;
@@ -313,12 +328,12 @@ impl Cache {
             plan
         } else {
             let plan=if geometry {
-                Schedule::plan(full,step,dest,self.initial,widest,scatter_halo,self.limit)
+                Schedule::plan(full,step,dest,self.initial,widest,scatter_halo,self.limit,side)
             } else if let Some(v)=ordinary {
                 Schedule::ordinary(full,step,dest,self.initial,front,v.side,v.log_bytes)
             } else {
                 let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
-                Schedule{log:Grid::fixed(step),boxes:Grid::fixed((SIDE-2*scatter_halo).min(PATCH)/4),
+                Schedule{log:Grid::fixed(step),boxes:Grid::fixed((side-2*scatter_halo).min(PATCH)/4),
                     log_bytes:self.limit-extra,box_bytes:BOX_CACHE+extra,row_bytes:0}
             };
             self.schedule=Some(plan);
@@ -334,7 +349,7 @@ impl Cache {
         let _pool=ordinary.map(|v|gpu.export_tile_scope(u64::from(v.side).pow(2)));
         let mut pass=Pass{pipe,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
-            v18,side:ordinary.map_or(SIDE,|v|v.side)};
+            v18,side:ordinary.map_or(side,|v|v.side)};
         let mut cells=schedule.log.cells(dest,full);
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
@@ -415,8 +430,17 @@ impl Pass<'_> {
         let crop=TileCore{x:cell.x-r.x,y:cell.y-r.y,width:cell.w,height:cell.h};
         if self.v18 {
             let input=spektrafilm_gpu::ExportInput::from(input);
+            // The export endpoint has no PreviewInput allocation proof.
+            // Validate only its exact bilinear footprint when it is small
+            // enough for host, upload and device storage together.
+            #[cfg(feature="precision-f64")]
+            let window=crate::detail::camera_window(self.fields,self.full,r.rect())?;
+            #[cfg(feature="precision-f64")]
+            let fields=window.as_ref().unwrap_or(self.fields);
+            #[cfg(not(feature="precision-f64"))]
+            let fields=self.fields;
             let log=self.pipe.export_rgb_tile(&input,r.w,r.h,r.tile(self.full),crop,
-                self.gpu,Some(self.fields),spektrafilm_gpu::ChainStart::Rgb,None,self.check)?;
+                self.gpu,Some(fields),spektrafilm_gpu::ChainStart::Rgb,None,self.check)?;
             return Some(log.data);
         }
         let log=self.pipe.tap_export_log_core(&input,r.w,r.h,r.tile(self.full),crop,
@@ -792,6 +816,34 @@ mod tests {
             }
         }
         assert_eq!(ordinary_budget(512,MIB).side,WIDE_SIDE);
+    }
+
+    #[test]
+    fn compact_prefix_only_reclaims_rgb_work_when_original_fields_need_it() {
+        let fields=196*MIB+37728+4096;
+        assert!(COMPACT_WORKSPACE+fields<505*MIB && LOG_WORKSPACE+fields>512*MIB);
+        assert!(Cache::new(0,fields).ordinary.is_none());
+        assert_eq!(prefix_side(0,fields),SIDE);
+        crate::preview_experiment::with_mask(31,||{
+            assert_eq!(prefix_side(512,fields),SIDE);
+            assert!(ordinary_budget(512,fields).peak>512*MIB);
+        });
+        for budget in 332..=512 {
+            let cap=u64::from(budget)*MIB;
+            let previous=cap-LOG_WORKSPACE;
+            assert_eq!(prefix_side(budget,previous),SIDE);
+            assert!(ordinary_budget(budget,previous).side>=SIDE);
+            for live in [previous+1,cap-COMPACT_WORKSPACE,cap-COMPACT_WORKSPACE+1] {
+                let cache=Cache::new(budget,live);
+                let plan=cache.ordinary.unwrap();
+                assert_eq!(prefix_side(budget,live),COMPACT_SIDE);
+                assert_eq!(plan.side,COMPACT_SIDE);
+                assert_eq!(cache.limit,0);
+                assert!(plan.log_bytes<=BOX_CACHE);
+                assert_eq!(plan.peak,COMPACT_WORKSPACE+live+plan.log_bytes as u64);
+                assert_eq!(plan.peak<=cap,COMPACT_WORKSPACE+live<=cap);
+            }
+        }
     }
 
     #[test]
