@@ -9,6 +9,7 @@ import kotlin.math.ceil
 /** Keep the full image viewport above the unchanged bottom controls and their backgrounds. */
 internal class PhotoPreviewFrame(context: Context) : FrameLayout(context) {
     internal var strip: View? = null
+    internal var extraBand: Int = 0
     internal var organizeControls: ((Int) -> Unit)? = null
     internal var liveStage: (() -> View?)? = null
     private var photo: View? = null
@@ -32,7 +33,7 @@ internal class PhotoPreviewFrame(context: Context) : FrameLayout(context) {
         val band = strip?.takeIf { it.visibility != GONE }?.let {
             (it.layoutParams as LayoutParams).bottomMargin + it.measuredHeight
         } ?: 0
-        val margin = maxOf(clearance, band)
+        val margin = maxOf(clearance + extraBand, band)
         val params = photo.layoutParams as LayoutParams
         val live = liveStage?.invoke()?.layoutParams as? LayoutParams
         if (params.bottomMargin != margin || (live != null && live.bottomMargin != margin)) {

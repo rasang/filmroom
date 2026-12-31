@@ -74,7 +74,6 @@ internal fun showBatchPreviewManagement(
             haptic()
             dialog.dismiss()
             remove(selected.toSet())
-            Toast.makeText(host, getString(R.string.bp_removed, selected.size), Toast.LENGTH_SHORT).show()
         }
     }
     footer.addView(applyButton, LinearLayout.LayoutParams(0, bpDp(48), 1.6f))

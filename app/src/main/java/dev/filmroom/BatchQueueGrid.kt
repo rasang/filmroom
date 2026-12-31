@@ -19,6 +19,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.filmroom.export.ExportJob
 import dev.filmroom.export.ExportJobState
+import dev.filmroom.export.ExportFinalPreview
+import dev.filmroom.export.ScanPreviewStore
+import dev.filmroom.border.BorderMemoryAdmission
+import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.ui.FilmroomPalette
 import kotlinx.coroutines.*
 import java.io.File
@@ -132,9 +136,15 @@ internal class BatchQueueTile(
                 try {
                     val dir = directory(job.id) ?: return@withContext null
                     val finalFile = File(dir, "final-preview.jpg")
-                    val file = if (job.state == ExportJobState.COMPLETED && finalFile.isFile) finalFile
-                        else File(dir, "original-preview.jpg")
-                    if (!file.isFile) return@withContext null
+                    val file = if (job.state != ExportJobState.COMPLETED) File(dir, "original-preview.jpg")
+                        else finalFile.takeIf { it.isFile && it.length() > 0 } ?: ScanPreviewStore.select(dir)
+                    if (file == null || !file.isFile) {
+                        // An unedited input must never stand in for a saved photograph.
+                        val uri = job.mediaUri ?: return@withContext null
+                        if (job.state != ExportJobState.COMPLETED) return@withContext null
+                        return@withContext BorderMemoryAdmission.withBudget(4L * 1024 * 1024,
+                            { NativeWorkReservations.snapshot(host) }) { ExportFinalPreview.decode(host,uri,240) }
+                    }
                     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(file.path, options)
                     var sample = 1

@@ -1,4 +1,6 @@
 <resources>
+    <string name="batch_synced">%1$d 枚に同期しました · 取り消し可能</string>
+    <string name="batch_already_same">選択した設定は同じです</string>
     <string name="batch_import_result">%2$d 枚中 %1$d 枚を読み込みました。残りは読み込めませんでした。</string>
     <string name="batch_queued_result">%2$d 枚中 %1$d 枚をキューに追加</string>
     <string name="batch_save_title">一括書き出し</string>

@@ -39,7 +39,12 @@ jobs:
             --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
             --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
             --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
-            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*'
+            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*' \
+            --tests '*EditorQueueHandoffHostTest' --tests '*EditorRotationHostTest' --tests '*EditorToolbarSpacingHostTest' \
+            --tests '*LocaleImportRetentionHostTest' --tests '*ImportDescriptionHostTest' --tests '*OriginalSizeExportDefaultHostTest' \
+            --tests '*ExportProgressDialogHostTest' --tests '*PendingExportCancellationTest' --tests '*ExportCompletion*' \
+            --tests '*PreviewSchedulingHostTest' --tests '*PreviewRefinementHostTest' --tests '*PreviewHistogramActivityHostTest' \
+            --tests '*PreviewTrialTest' --tests '*HomeMotionActivityHostTest' --tests '*ExportHistory*HostTest'
       - name: Test summary
         if: always()
         run: |

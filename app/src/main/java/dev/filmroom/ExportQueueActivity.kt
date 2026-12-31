@@ -651,18 +651,18 @@ class ExportQueueActivity : ComponentActivity() {
             }
             grid.visibility = if (open) View.VISIBLE else View.GONE
             if (open) {
-                val ids = row.jobs.map { it.id }
-                if (tiles.keys.toList() != ids) {
-                    tiles.values.forEach { it.release() }
-                    tiles.clear()
-                    grid.removeAllViews()
-                    for (job in row.jobs) {
-                        val view = tile(false)
-                        tiles[job.id] = view
-                        grid.addView(view)
-                    }
+                val ids = row.jobs.mapTo(hashSetOf()) { it.id }
+                tiles.keys.filterNot { it in ids }.forEach { id ->
+                    tiles.remove(id)?.let { it.release(); grid.removeView(it) }
                 }
-                for (job in row.jobs) tiles[job.id]?.bind(job)
+                for ((index, job) in row.jobs.withIndex()) {
+                    val view = tiles.getOrPut(job.id) { tile(false) }
+                    if (grid.getChildAt(index) !== view) {
+                        if (view.parent === grid) grid.removeView(view)
+                        grid.addView(view,index)
+                    }
+                    view.bind(job)
+                }
             } else if (tiles.isNotEmpty()) {
                 tiles.values.forEach { it.release() }
                 tiles.clear()

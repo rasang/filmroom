@@ -44,6 +44,8 @@ data class EditorUiState(
     val exportProgress:ExportDisplayProgress?=null,
     internal val borderDrafts: BorderDrafts = BorderDrafts(),
     internal val batchRevision: Long = 0,
+    internal val batchIntake: Boolean = false,
+    internal val batchThumbnail: Bitmap? = null,
 ) {
     internal val disabledBorder get() = borderDrafts.disabled
     internal fun draftsFor(next: EditorState) =
@@ -87,6 +89,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private val recoveryGate=(application as? FilmroomApplication)?.recoveryGate
     private val mutable=MutableStateFlow(EditorUiState(engineUnavailable=engine.unavailable,startupReady=recoveryGate==null,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3d05fc7cf7e4),busy=if(recoveryGate!=null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3d05fc7cf7e4)else null))
     val state=mutable.asStateFlow()
+    private val mutableBatchNotice = MutableSharedFlow<String>(extraBufferCapacity = 2)
+    internal val batchNotice = mutableBatchNotice.asSharedFlow()
     private val mutableExportQueued = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     internal val exportQueued = mutableExportQueued.asSharedFlow()
     private var renderJob: Job?=null
@@ -101,7 +105,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     internal class ParameterDrag internal constructor(internal var edited:Boolean)
     private var parameterDrag:ParameterDrag?=null
     // Carry only the need to commit an interrupted edit, never its sample identity.
-    internal fun beginParameterDrag()=ParameterDrag(parameterDrag?.edited==true).also{parameterDrag=it}
+    internal fun beginParameterDrag()=ParameterDrag(parameterDrag?.edited==true).also{stopSwitch();parameterDrag=it}
     internal fun moveParameterDrag(drag:ParameterDrag,next:EditorState) {
         if(parameterDrag===drag)parameters(next,commit=false)
     }
@@ -294,6 +298,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     internal fun applyBatchSync(changes: Map<String, EditorState>) {
         val state = mutable.value
         if (!state.editable || state.compositionEditing || trialActive) return
+        stopSwitch()
         val ids = mutableSetOf<String>()
         for ((id, params) in changes) {
             if (id == currentPhotoId) continue
@@ -302,12 +307,17 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             target.update(params)
             ids += id
         }
-        if (ids.isEmpty()) return
+        if (ids.isEmpty()) {
+            mutableBatchNotice.tryEmit(dev.filmroom.i18n.L10n.text(R.string.batch_already_same))
+            return
+        }
+        mutableBatchNotice.tryEmit(dev.filmroom.i18n.L10n.text(R.string.batch_synced, ids.size))
         timeline.commit(ids, ::entryHistory)
         changedBatch()
     }
 
     private fun moveBatchHistory(forward: Boolean) {
+        stopSwitch()
         if (!mutable.value.editable) return
         if (mutable.value.compositionEditing) { cancelComposition(); return }
         if (entries.isEmpty()) {
@@ -343,6 +353,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
 
     private var switchJob: Job? = null
     private var selectionEpoch = 0L
+    internal fun settleBatchSelection() = stopSwitch()
     private fun stopSwitch() {
         selectionEpoch++
         switchJob?.cancel()
@@ -356,7 +367,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if (!state.editable || state.compositionEditing || trialActive) return
         val target = entries[id] ?: return
         stopSwitch()
-        if (id == currentPhotoId) return
+        if (id == currentPhotoId || parameterDrag != null) return
         val epoch = selectionEpoch
         switchJob = viewModelScope.launch {
             var next: Bitmap? = null
@@ -387,7 +398,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 forgetEntries(removing)
                 mutable.value = EditorUiState(photo = source, original = next, parameters = history.current,
                     borderDrafts = history.borderDrafts, canUndo = timeline.canUndo,
-                    canRedo = timeline.canRedo, engineUnavailable = engine.unavailable,
+                    canRedo = timeline.canRedo, engineUnavailable = mutable.value.engineUnavailable,
                     messageAttempt = mutable.value.messageAttempt, batchRevision = mutable.value.batchRevision + 1)
                 next = null
                 interrupted = false
@@ -498,13 +509,14 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 val partial = if (staged.size == uris.size) null else
                     dev.filmroom.i18n.L10n.text(R.string.batch_import_result, staged.size, uris.size)
                 mutable.value = EditorUiState(photo = first.source, original = firstPreview, parameters = history.current,
-                    borderDrafts = drafts, engineUnavailable = engine.unavailable, message = partial,
+                    borderDrafts = drafts, engineUnavailable = engine.unavailable,
                     canUndo = timeline.canUndo, canRedo = timeline.canRedo,
                     batchRevision = mutable.value.batchRevision + 1, messageAttempt = mutable.value.messageAttempt)
                 adopted = true
                 saveSession()
                 filmGuide.startOnce()
                 renderLoadedPhoto()
+                if (partial != null) mutableBatchNotice.tryEmit(partial)
             } catch (c: CancellationException) {
                 val reason = dev.filmroom.i18n.UiMessage.of(if (adopted) R.string.text_2416623f6d39 else R.string.text_d630bd89f6dd)
                 mutable.value = mutable.value.copy(busyUi = null, busy = null, messageUi = reason, message = reason.render())
@@ -530,6 +542,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     private var compositionBaseline:EditorState?=null
     fun beginComposition() {
+        stopSwitch()
         val s=mutable.value
         if(!s.editable || s.compositionEditing)return
         // A retained old frame can still be on screen while ON/OFF presentation catches up.
@@ -637,6 +650,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         return copy(brightness=next.brightness,printExposureEv=next.printExposureEv)==next
     }
     fun parameters(next: EditorState, commit: Boolean=true) {
+        if (switchJob?.isActive == true) stopSwitch()
         val inputStarted=android.os.SystemClock.elapsedRealtime()
         val drag=parameterDrag
         if(commit)parameterDrag=null
@@ -731,6 +745,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     fun clearMessage() { if(mutable.value.recoveryFailed)return; mutable.value=mutable.value.copy(messageUi=null,messageIsDiagnostic=false,message=null) }
     fun cancel() {
+        stopSwitch()
         idlePrewarmer.end()
         compositionGestureActive=false
         detailInvalidator?.invoke()
@@ -1273,7 +1288,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         stopSwitch()
         detailInvalidator?.invoke()
         val preparing = dev.filmroom.i18n.UiMessage.of(R.string.text_be0d9af082d8)
-        mutable.value = state.copy(exporting = true, cancelling = false, busyUi = preparing,
+        mutable.value = state.copy(exporting = true, cancelling = false, busyUi = preparing, batchIntake = true, batchThumbnail = selection.first().thumbnail,
             busy = preparing.render(), exportProgress = ExportDisplayProgress(1),
             messageUi = null, message = null, messageIsDiagnostic = false, messageAttempt = state.messageAttempt + 1)
         val cancellation = PendingExportCancellation().also { intakeCancellation = it }
@@ -1297,7 +1312,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                             stopped = true
                             break
                         }
-                        mutable.value = mutable.value.copy(busyUi = null,
+                        mutable.value = mutable.value.copy(busyUi = null, batchThumbnail = photo.thumbnail,
                             busy = preparing.render() + "  " + (i + 1) + " / " + selection.size)
                         val params = photo.parameters.copy(outputColorSpace = space,
                             outputGamut = photo.parameters.outputGamut && space == "sRGB")
@@ -1352,8 +1367,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     else -> dev.filmroom.i18n.L10n.text(R.string.batch_queued_result, accepted, selection.size)
                 }
                 if (accepted > 0 && !stopped && !cancellation.requested) mutableExportQueued.tryEmit(Unit)
+                if (result != null) mutableBatchNotice.tryEmit(result)
                 mutable.value = mutable.value.copy(busy = null, busyUi = null, exporting = false,
-                    cancelling = false, exportProgress = null, message = result, messageUi = null)
+                    cancelling = false, exportProgress = null, message = null, messageUi = null, batchIntake = false, batchThumbnail = null)
                 resumeDeferredRefinement()
             }
         }

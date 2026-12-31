@@ -1,4 +1,6 @@
 <resources>
+    <string name="batch_synced">Synced to %1$d photos · Undo available</string>
+    <string name="batch_already_same">Selected settings already match</string>
     <string name="batch_import_result">Imported %1$d of %2$d. Other photos could not be read.</string>
     <string name="batch_queued_result">Queued %1$d of %2$d photos</string>
     <string name="batch_save_title">Batch export</string>

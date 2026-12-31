@@ -148,6 +148,12 @@ internal object BatchSync {
         if (keys.isEmpty() || source == target) return target
         val route = "outputRoute" in keys
         val filmChanged = "filmStock" in keys && source.filmStock != target.filmStock
+        val preference = when {
+            route -> source.preferredOutputRoute
+            filmChanged && target.preferredOutputRoute == null && target.hasFilm &&
+                !target.isReversalFilm && target.outputRoute == "direct" -> "direct"
+            else -> target.preferredOutputRoute
+        }
         val selected = target.copy(
             filmStock = if ("filmStock" in keys) source.filmStock else target.filmStock,
             filmFormatMm = if ("filmFormatMm" in keys) source.filmFormatMm else target.filmFormatMm,
@@ -228,7 +234,7 @@ internal object BatchSync {
             scanBlackLevel = if ("scanBlackLevel" in keys) source.scanBlackLevel else target.scanBlackLevel,
             outputGamut = if ("outputGamut" in keys) source.outputGamut else target.outputGamut,
             metering = if ("autoExposure" in keys && source.autoExposure) source.metering else target.metering,
-            preferredOutputRoute = if (route) source.preferredOutputRoute else target.preferredOutputRoute,
+            preferredOutputRoute = preference,
             imprint = target.imprint.copy(
                 exposure = if ("imprint.exposure" in keys) source.imprint.exposure else target.imprint.exposure,
                 dateEnabled = if ("imprint.dateEnabled" in keys) source.imprint.dateEnabled else target.imprint.dateEnabled,
@@ -271,7 +277,7 @@ internal object BatchSync {
                 },
             ),
         )
-        if (crop == target.crop || width <= 0 || height <= 0) return framed.copy(crop = crop)
+        if (!center || crop == target.crop || width <= 0 || height <= 0) return framed.copy(crop = crop)
         // Clamp the transferred center against this photo's aperture, never the source dimensions.
         val result = framed.copy(crop = crop)
         val fit = result.presentationTransform(width, height)

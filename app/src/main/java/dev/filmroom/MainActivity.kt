@@ -323,6 +323,7 @@ class MainActivity:ComponentActivity() {
             }
         })
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED){model.state.collect{bind(it)}} }
+        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED){model.batchNotice.collect{toast(it)}} }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.RESUMED){model.exportQueued.collect{root.haptic(Haptic.CONFIRM)}} }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -607,7 +608,7 @@ class MainActivity:ComponentActivity() {
         })
         compare=iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_36c69988127e),R.drawable.ic_compare){haptic();photo.finishCompositionGesture();model.compare()}
         frame.addView(compare,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{rightMargin=dp(12);bottomMargin=dp(8)})
-        recipeButton=iconButton(dev.filmroom.i18n.L10n.text(R.string.saved_preset_import),R.drawable.ic_recipe_bottle){haptic();settleHomeMotion();photo.finishCompositionGesture();savedPresetDialogs.open()}.apply{tag="saved-recipes"}
+        recipeButton=iconButton(dev.filmroom.i18n.L10n.text(R.string.saved_preset_import),R.drawable.ic_recipe_bottle){haptic();settleHomeMotion();photo.finishCompositionGesture();model.settleBatchSelection();savedPresetDialogs.open()}.apply{tag="saved-recipes"}
         frame.addView(recipeButton,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{rightMargin=dp(124);bottomMargin=dp(8)})
         homeMotionButton=iconButton(dev.filmroom.i18n.L10n.text(R.string.home_motion_label),R.drawable.ic_home_motion){if(HomeMotionSnapshot.ready(model.state.value))haptic();chooseHomeMotion()}.apply{tag="home-live-photo"}
         frame.addView(homeMotionButton,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{rightMargin=dp(68);bottomMargin=dp(8)})
@@ -637,7 +638,13 @@ class MainActivity:ComponentActivity() {
                 val state=model.state.value
                 if(state.editable && !state.compositionEditing && !dragging){
                     settleHomeMotion()
-                    showBatchSync(this,model.batchPhotos,model.currentPhotoId,model::applyBatchSync)
+                    model.settleBatchSelection()
+                    val source = model.currentPhotoId
+                    val revision = state.batchRevision
+                    showBatchSync(this,model.batchPhotos,source) { changes ->
+                        if (model.currentPhotoId == source && model.state.value.batchRevision == revision)
+                            model.applyBatchSync(changes)
+                    }
                 }
             })
         batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)
@@ -1385,9 +1392,9 @@ class MainActivity:ComponentActivity() {
         }
         val stage=s.busyDisplay ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_25e7efea7600)
         val display=s.exportProgress ?: dev.filmroom.engine.ExportDisplayProgress(1)
-        exportProgressText?.text=if(s.cancelling)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_35e33ec9481e) else display.compactText
+        exportProgressText?.text=if(s.cancelling)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_35e33ec9481e) else if (s.batchIntake) stage else display.compactText
         exportDetailsText?.text=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_461ec432d86f, stage)+(s.exportSpaceNote?.let{"\n\n$it"} ?: "")
-        exportAnimation?.setPhoto(s.rendered ?: s.original)
+        exportAnimation?.setPhoto(if (s.batchIntake) s.batchThumbnail else s.rendered ?: s.original)
         exportAnimation?.updateStage(if(s.cancelling)ProcessingVisualStage.CLEANING else ProcessingVisualStage.fromExportStep(display.stage))
         exportCancelButton?.let{enabled(it,!s.cancelling);it.text=if(s.cancelling)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_cd33cfaad6ad)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7eefaaff791f)}
     }
@@ -2723,7 +2730,7 @@ class MainActivity:ComponentActivity() {
         }.setNegativeButton(R.string.ed_continue,null).create()
             .presentSheet(getString(action),View(this).apply { visibility=View.GONE },.7f)
     }
-    private fun exportDialog(){if(!homeLiveChecking && model.state.value.canExport)exportBackgroundGuidance.offer()}
+    private fun exportDialog(){model.settleBatchSelection();if(!homeLiveChecking && model.state.value.canExport)exportBackgroundGuidance.offer()}
     private fun exportOptionsDialog(){
         homeMotionKind?.let { kind ->
             // Snapshot the chosen effect in the job; later UI changes must not change this export.

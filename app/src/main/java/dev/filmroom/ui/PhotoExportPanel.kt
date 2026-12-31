@@ -241,6 +241,7 @@ private fun Activity.renderPhotoPanel(
     var choices = availableSizes()
     val sizeButtons = mutableListOf<RadioButton>()
     var selected: Int? = choices.indexOfLast { it.edge == null && it.available }.takeIf { it >= 0 }
+    var requestedEdge: Int? = null
     val title = copy(if (picker == null) R.string.text_cef4e28b1774 else R.string.batch_save_title)
     val dialog = AlertDialog.Builder(host).setTitle(title)
         .setNegativeButton(copy(R.string.text_2cd0f3be8738),null)
@@ -292,7 +293,7 @@ private fun Activity.renderPhotoPanel(
                 text = if (option.dimensions.isBlank()) option.label else option.label+" · "+option.dimensions
                 isEnabled = option.available
                 alpha = if (option.available) 1f else .4f
-                setOnClickListener { expand(null) }
+                setOnClickListener { requestedEdge = option.edge; expand(null) }
             }
         }
         selected = selected?.takeIf { choices[it].available }
@@ -300,12 +301,13 @@ private fun Activity.renderPhotoPanel(
         if (selected==null) expand(sizes)
         sizes.setOnCheckedChangeListener { _, checked ->
             selected = sizeButtons.indexOfFirst { it.id==checked && it.isEnabled }.takeIf { it>=0 }
+            requestedEdge = selected?.let { choices[it].edge }
             refresh()
         }
     }
     bindSizes()
     picker?.onChange = {
-        val edge = selected?.let { choices.getOrNull(it)?.edge }
+        val edge = requestedEdge
         choices = availableSizes()
         selected = choices.indexOfFirst { it.edge == edge }.takeIf { it >= 0 }
             ?: choices.indexOfFirst { it.edge == null }.takeIf { it >= 0 }

@@ -212,6 +212,13 @@ internal class BatchSyncMotion(
         win.decorView.setPadding(0, 0, 0, 0)
         dialog.setContentView(host)
         dialog.setCanceledOnTouchOutside(true)
+        val owner = activity.window.decorView
+        val teardown = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+            override fun onViewDetachedFromWindow(view: View) = dismiss()
+        }
+        owner.addOnAttachStateChangeListener(teardown)
+        dialog.setOnDismissListener { owner.removeOnAttachStateChangeListener(teardown) }
         dialog.show()
         fun fit() = win.setLayout(if (resources.configuration.screenWidthDp >= 600) dp(560) else MATCH_PARENT, MATCH_PARENT)
         fit()

@@ -50,6 +50,26 @@ class BatchQueueHostTest {
         assertTrue(runCatching { BatchTag(batchId,-1,3) }.isFailure)
     }
 
+    @Test fun mixedSizeSummaryUsesRequestedCapEvenWithASmallFirstPhoto() {
+        val small = job(0,ExportJobState.COMPLETED)
+        val large = job(1,ExportJobState.COMPLETED).copy(maxEdge=2560)
+        assertEquals(2560,BatchQueueRow(listOf(small,large)).edge)
+    }
+
+    @Test fun galleryUsesOnlyTheSelectedSavedContentUriWithTemporaryReadAccess() {
+        val done = job(0,ExportJobState.COMPLETED)
+        val intent = requireNotNull(done.batchPhotoIntent())
+        assertEquals(Intent.ACTION_VIEW,intent.action)
+        assertEquals(done.mediaUri,intent.dataString)
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION,intent.flags)
+        assertNull(intent.component)
+        assertNull(done.copy(state=ExportJobState.RUNNING).batchPhotoIntent())
+        assertNull(done.copy(state=ExportJobState.CANCELLED).batchPhotoIntent())
+        assertNull(done.copy(mediaUri=null).batchPhotoIntent())
+        assertNull(done.copy(mediaUri="file:///private/path.jpg").batchPhotoIntent())
+        assertNull(done.copy(batch=null).batchPhotoIntent())
+    }
+
     @Test fun onlyRecoverableMembersCanResume() {
         val paused = job(0,ExportJobState.PAUSED)
         val failed = job(1,ExportJobState.FAILED)

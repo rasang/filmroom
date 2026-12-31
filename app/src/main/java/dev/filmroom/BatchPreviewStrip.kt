@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.view.*
+import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.*
 import dev.filmroom.ui.FilmroomPalette as Colors
@@ -26,7 +27,7 @@ internal fun Context.bpLabel(label: String, color: Int = Colors.ink, sp: Float =
     gravity = Gravity.CENTER
     textSize = sp
     setTextColor(color)
-    isSingleLine = true
+    setSingleLine(true)
     setAutoSizeTextTypeUniformWithConfiguration(10, sp.toInt(), 1, android.util.TypedValue.COMPLEX_UNIT_SP)
 }
 
@@ -61,7 +62,15 @@ internal class BatchPreviewStrip(
     private val addPhotos: () -> Unit, private val synchronize: () -> Unit
 ) {
     private fun dp(value: Int) = host.bpDp(value)
-    private val stripHeight = dp(if (host.resources.configuration.screenHeightDp < 670) 54 else 64)
+    private val heightDp = host.resources.configuration.screenHeightDp
+    private val stripHeight = dp(when {
+        heightDp < 490 -> 48
+        heightDp < 670 -> 54
+        else -> 64
+    })
+    private val thumbSize = dp(if (heightDp < 490) 42 else 50)
+    private val topPadding = dp(if (heightDp < 490) 0 else 6)
+    private val ease = PathInterpolator(.25f, .1f, .25f, 1f)
     private var stripAnimation: ValueAnimator? = null
     private val strip = LinearLayout(host).apply {
         tag = "batch-strip"
@@ -120,7 +129,11 @@ internal class BatchPreviewStrip(
         val twoRows = shown && width < dp(260)
         val gap = if (!shown || width >= dp(370)) dp(8) else 0
         val edge = if (!shown || width >= dp(370)) dp(12) else dp(3)
-        val icon = if (!shown || twoRows) dp(48) else ((width - 2 * edge - dp(110)) / 4).coerceIn(dp(36), dp(48))
+        val icon = when {
+            !shown -> dp(48)
+            twoRows -> ((width - 2 * edge) / 4).coerceIn(dp(24), dp(48))
+            else -> ((width - 2 * edge - dp(110)) / 4).coerceIn(dp(36), dp(48))
+        }
         fun slot(button: Button, margin: Int, left: Boolean) {
             val lp = button.layoutParams as FrameLayout.LayoutParams
             lp.width = icon
@@ -132,6 +145,7 @@ internal class BatchPreviewStrip(
         slot(compare, edge, false)
         slot(live, edge + icon + gap, false)
         slot(recipe, edge + (icon + gap) * 2, false)
+        frame.extraBand = if (twoRows) dp(48) else 0
         if (!shown) {
             cancel.translationX = if (width < dp(280)) 0f else -dp(56).toFloat()
             cancel.translationY = if (width < dp(280)) -dp(52).toFloat() else 0f
@@ -175,6 +189,9 @@ internal class BatchPreviewStrip(
         val structureChanged = shown != many || membership
         shown = many
         if (structureChanged || changed) {
+            val removed = lastItems.size - items.size
+            if (removed > 0 && items.isNotEmpty()) Toast.makeText(host,
+                host.getString(R.string.bp_removed, removed), Toast.LENGTH_SHORT).show()
             lastItems = items.toList()
             lastId = id
             if (membership) management?.dismiss()
@@ -182,6 +199,7 @@ internal class BatchPreviewStrip(
                 frames.removeAllViews()
                 currentThumb = null
                 if (many) items.forEach { item ->
+                    val key = item.id
                     val thumb = FrameLayout(host).apply {
                         contentDescription = item.source.name
                         tag = "batch-photo:" + item.id
@@ -190,9 +208,9 @@ internal class BatchPreviewStrip(
                             FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.START).apply {
                                 leftMargin = dp(4); topMargin = dp(4)
                             })
-                        setOnClickListener { haptic(); choose(item.id) }
+                        setOnClickListener { haptic(); choose(key) }
                     }
-                    frames.addView(thumb, LinearLayout.LayoutParams(dp(50), dp(50)).apply { marginEnd = dp(6) })
+                    frames.addView(thumb, LinearLayout.LayoutParams(thumbSize, thumbSize).apply { marginEnd = dp(6) })
                 }
             }
             if (many) items.forEachIndexed { i, item ->
@@ -249,14 +267,13 @@ internal class BatchPreviewStrip(
 
     fun collapse() { if (shown && expanded && fold.isEnabled) expand(false) }
 
-    private fun resize(value: Float) {
+    private fun resize(value: Float, alpha: Float = value, padding: Float = value) {
         val params = strip.layoutParams
         params.height = (stripHeight * value).roundToInt()
         strip.layoutParams = params
         strip.visibility = if (value == 0f) View.GONE else View.VISIBLE
-        val padding = if (stripHeight > dp(54)) dp(6) else dp(2)
-        strip.setPadding(0, (padding * value).roundToInt(), 0, 0)
-        strip.alpha = (value * 190 / 150).coerceAtMost(1f)
+        strip.setPadding(0, (topPadding * padding).roundToInt(), 0, 0)
+        strip.alpha = alpha
     }
 
     private fun expand(open: Boolean) {
@@ -267,17 +284,29 @@ internal class BatchPreviewStrip(
         val end = if (open) 1f else 0f
         for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = open
         if (!ValueAnimator.areAnimatorsEnabled()) resize(end)
-        else stripAnimation = ValueAnimator.ofFloat(strip.layoutParams.height.toFloat() / stripHeight, end).apply {
-            duration = 190
-            interpolator = PathInterpolator(.25f, .1f, .25f, 1f)
-            addUpdateListener { resize(it.animatedValue as Float) }
-            start()
+        else {
+            val fromHeight = strip.layoutParams.height.toFloat() / stripHeight
+            val fromOpacity = strip.alpha
+            val fromPadding = strip.paddingTop.toFloat() / topPadding.coerceAtLeast(1)
+            stripAnimation = ValueAnimator.ofFloat(0f, 200f).apply {
+                duration = 200L
+                interpolator = LinearInterpolator()
+                addUpdateListener { frame ->
+                    val ms = frame.animatedValue as Float
+                    fun interpolate(from: Float, duration: Float): Float {
+                        if (ms >= duration) return end
+                        return from + (end - from) * ease.getInterpolation(ms / duration)
+                    }
+                    resize(interpolate(fromHeight, 190f), interpolate(fromOpacity, 150f), interpolate(fromPadding, 200f))
+                }
+                start()
+            }
         }
         if (open) center()
     }
 
     private fun choose(id: String) {
-        if (id != model.currentPhotoId && model.state.value.editable && !model.state.value.compositionEditing)
+        if (model.state.value.editable && !model.state.value.compositionEditing)
             model.selectBatchPhoto(id)
     }
 
@@ -292,6 +321,7 @@ internal class BatchPreviewStrip(
 
     private fun openManagement() {
         if (management?.isShowing == true || !model.state.value.editable) return
+        model.settleBatchSelection()
         management = showBatchPreviewManagement(host, model.batchPhotos) { ids ->
             model.removeBatchPhotos(ids)
         }

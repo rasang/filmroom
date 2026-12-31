@@ -35,7 +35,7 @@ private class BatchSyncSheet(
     private val source: BatchPhoto,
     private val onApply: (Map<String, EditorState>) -> Unit,
 ) {
-    private val motion = BatchSyncMotion(activity) { back() }
+    private val motion: BatchSyncMotion = BatchSyncMotion(activity) { back() }
     private val targets = photos.filterNot { it.id == source.id }
     private val picks = targets.mapTo(linkedSetOf()) { it.id }
     private var saved = BatchSync.fields.keys.toSet()
@@ -97,7 +97,7 @@ private class BatchSyncSheet(
             setColorFilter(syncMuted)
         }
     }
-    private fun arrow(rotation: Float, size: Int = 17) = ImageView(activity).apply {
+    private fun arrow(angle: Float, size: Int = 17) = ImageView(activity).apply {
         val icon = object : android.graphics.drawable.Drawable() {
             private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 strokeWidth = dp(2).toFloat()
@@ -121,7 +121,7 @@ private class BatchSyncSheet(
             @Deprecated("Deprecated in Android") override fun getOpacity() = PixelFormat.TRANSLUCENT
         }
         setImageDrawable(icon)
-        this.rotation = rotation
+        this.rotation = angle
         layoutParams = lp(dp(size), dp(size))
     }
 
@@ -135,18 +135,20 @@ private class BatchSyncSheet(
     }
 
     private fun addPage(fields: Boolean) {
-        val page = FrameLayout(activity)
+        val page = FrameLayout(activity).apply { tag = if (fields) "batch-sync-details" else "batch-sync-photos" }
         val heading = column().apply {
             setBackgroundColor(syncPanel)
             isClickable = true
         }
         val handle = FrameLayout(activity).apply {
+            tag = if (fields) "batch-sync-detail-handle" else "batch-sync-handle"
             addView(View(activity).apply { background = shape(Color.rgb(116,116,116), 3) },
                 FrameLayout.LayoutParams(dp(37), dp(4), Gravity.CENTER))
         }
         heading.addView(handle, lp(h = dp(if (compact) 18 else 23)))
         val title = row().apply { setPadding(dp(6), 0, dp(6), 0) }
         if (fields) title.addView(arrow(90f, 24).apply {
+            tag = "batch-sync-back"
             contentDescription = str(R.string.batch_sync_back)
             setPadding(dp(6),dp(6),dp(6),dp(6))
             onTap { back() }
@@ -161,6 +163,7 @@ private class BatchSyncSheet(
             setImageResource(R.drawable.ic_close)
             setColorFilter(syncInk)
             setPadding(dp(10),dp(10),dp(10),dp(10))
+            tag = "batch-sync-close"
             contentDescription = str(R.string.batch_sync_close)
             onTap { motion.dismiss() }
         }, lp(dp(44), dp(44)))
@@ -172,6 +175,7 @@ private class BatchSyncSheet(
             fun action(id: Int, click: () -> Unit) = label(str(id),14,syncAccent).apply {
                 gravity = Gravity.CENTER
                 minimumWidth = dp(44)
+                tag = if (id == R.string.batch_sync_clear) "batch-sync-clear" else "batch-sync-select"
                 onTap(click)
             }
             controls.addView(action(R.string.batch_sync_select) { draft.addAll(BatchSync.fields.keys); refresh() }, lp(WRAP_CONTENT, MATCH_PARENT))
@@ -190,6 +194,7 @@ private class BatchSyncSheet(
         }
         val actions = row().apply { setPadding(0,dp(10),0,dp(if (compact) 8 else 14)) }
         if (fields) {
+            done.tag = "batch-sync-done"
             done.onTap {
                 if (draft.isNotEmpty()) {
                     saved = draft.toSet()
@@ -200,9 +205,11 @@ private class BatchSyncSheet(
             actions.addView(done, fill())
         } else {
             actions.addView(footerButton(false).apply {
+                tag = "batch-sync-cancel"
                 text = str(R.string.text_2cd0f3be8738)
                 onTap { motion.dismiss() }
             }, fill().apply { rightMargin = dp(9) })
+            applyButton.tag = "batch-sync-apply"
             applyButton.onTap { commit() }
             actions.addView(applyButton, lp(0,WRAP_CONTENT,1.48f))
         }
@@ -249,6 +256,7 @@ private class BatchSyncSheet(
         body.addView(note, lp())
         body.addView(row().apply {
             addView(count,fill())
+            toggle.tag = "batch-sync-toggle-targets"
             toggle.onTap {
                 if (picks.size == targets.size) picks.clear() else targets.mapTo(picks) { it.id }
                 updateTargets()
@@ -337,7 +345,7 @@ private class BatchSyncSheet(
         }
     }
 
-    private fun back() = motion.switchTo(0)
+    private fun back(): Unit { motion.switchTo(0) }
 
     private fun commit() {
         if (picks.isEmpty() || saved.isEmpty() || !applyButton.isEnabled) return
