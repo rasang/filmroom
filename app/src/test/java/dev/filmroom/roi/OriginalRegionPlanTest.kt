@@ -341,6 +341,13 @@ class OriginalRegionPlanTest {
         assertTrue(s.drawableTiles().isEmpty())
     }
 
+    @Test fun returnToPreviousWindowProtectsTheCenterButNotNeighbouringPredictions() {
+        val view=PixelRect(32,32,160,160)
+        assertEquals(0,panBackRank(PixelRect(0,0,32,32),view))
+        assertEquals(1,panBackRank(PixelRect(0,0,64,64),view))
+        assertEquals(1,panBackRank(PixelRect(64,64,96,96),view))
+        assertEquals(2,panBackRank(PixelRect(96,96,128,128),view))
+    }
     @Test fun nearBudgetMovingWindowNeverEvictsPinnedCellsOrLoops() {
         val worker=ProgressiveTilesTest.Controlled()
         val fake=ProgressiveTilesTest.Fake()

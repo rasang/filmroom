@@ -1557,7 +1557,7 @@ impl WgpuBackend {
         Self::record_batch(attempt.stage, attempt.start.elapsed().as_secs_f64()*1000.);
         // The private, completed map is not in the shared scratch pool.
         drop(execution);
-        let result = bytemuck::cast_slice::<_, f32>(&slice.get_mapped_range()).to_vec();
+        let result = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()).to_vec();
         readback.unmap();
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
@@ -1702,7 +1702,7 @@ impl WgpuBackend {
 
         let kernel_buf = self
             .device
-            .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            .tile_constant(&wgpu::util::BufferInitDescriptor {
                 label: Some("gaussian_kernel"),
                 contents: bytemuck::cast_slice(&kernel_f32),
                 usage: wgpu::BufferUsages::STORAGE,
@@ -1724,7 +1724,7 @@ impl WgpuBackend {
         };
         let params_buf = self
             .device
-            .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            .tile_constant(&wgpu::util::BufferInitDescriptor {
                 label: Some("gaussian_params"),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -1822,7 +1822,7 @@ impl WgpuBackend {
                 wgpu::BufferBindingType::Storage { read_only: false },
             ]);
             let words = [y * w + x, w, cw, cw * ch];
-            let params = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let params = self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label: Some("blur_core_params"), contents: bytemuck::bytes_of(&words),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
@@ -1863,11 +1863,11 @@ impl WgpuBackend {
         #[cfg(not(feature = "resource-audit"))]
         drop(_execution);
         let data = slice.get_mapped_range();
-        #[cfg(feature = "resource-audit")]
+        #[cfg(any(feature = "resource-audit", not(feature = "precision-f64")))]
         let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-        #[cfg(not(feature = "resource-audit"))]
-        let values = bytemuck::cast_slice::<_, f32>(&data).iter()
-            .map(|&v| spektrafilm_math::precision::from_f64(f64::from(v))).collect();
+        #[cfg(all(not(feature = "resource-audit"), feature = "precision-f64"))]
+        let values = bytemuck::cast_slice::<u8, f32>(&data).iter()
+            .map(|&v| f64::from(v)).collect();
         drop(data);
         readback.unmap();
         if let Some(slot) = shared {
@@ -1880,7 +1880,7 @@ impl WgpuBackend {
             crate::resource_audit::checkpoint("gaussian_blur_readback");
         }
         // RESOURCE_AUDIT_END
-        #[cfg(feature = "resource-audit")]
+        #[cfg(any(feature = "resource-audit", not(feature = "precision-f64")))]
         let values = f32_to_scalars(out_f32);
         ImageBuf::from_data(cw, ch, values)
     }
@@ -2277,11 +2277,36 @@ impl WgpuBackend {
         THREAD_RESIDENT_FAILURE.with(|v| v.set(None));
     THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
         if !checkpoint() { return None; }
-        if p.start_at == crate::ChainStart::Rgb && p.highlight_boost.as_ref()
-            .is_some_and(|h|h.headroom_ev>0. && h.boost_ev<0.) {return None;}
+        // Chain stop mode (banded diffusion pre-pass taps the chain mid-way).
+        // `past_front` is false only for ChainStop::Front, which returns the
+        // raw film exposure right after the front pass + highlight boost;
+        // `past_print` is false except for ChainStop::Full, skipping the
+        // stages downstream of the enlarger-diffusion point.
+        let stop = p.stop_after;
+        let runs_front = !replay && p.start_at == crate::ChainStart::Rgb;
+        // A film-log tile already includes camera optics, scatter and highlight
+        // boost. Resume at sensitometry, preserving the full grain/print halo.
+        let print_from_log = p.start_at == crate::ChainStart::FilmLog && stop == crate::ChainStop::PrintLinear;
+        if print_from_log && (p.scan_film || !p.defer_gamut_to_cpu || p.image.f32_data().is_none()
+            || partial.is_some() || compact.is_some() || capture.is_some() || quick.is_some()
+            || preview.is_some() || upload.is_some()) { return None; }
+        assert!(runs_front || (p.start_at == crate::ChainStart::PostHalationRaw && stop == crate::ChainStop::FilmLog)
+            || stop == crate::ChainStop::Full || print_from_log
+            || (p.start_at == crate::ChainStart::FilmLog && stop == crate::ChainStop::CorrectedDensity),
+            "GPU_INVALID_CHAIN_RANGE");
+        let past_front = stop != crate::ChainStop::Front;
+        let runs_density = !replay && past_front && stop != crate::ChainStop::ScatteredRaw && stop != crate::ChainStop::FilmLog
+            && p.start_at != crate::ChainStart::CorrectedDensity;
+        let runs_finish = past_front && !matches!(stop, crate::ChainStop::ScatteredRaw | crate::ChainStop::FilmLog | crate::ChainStop::CorrectedDensity);
+        let past_print = stop == crate::ChainStop::Full;
+        let camera_optics = runs_front && past_front;
+        let enlarger_mix = past_print && !p.scan_film;
+        let boost = p.highlight_boost.as_ref().filter(|_| runs_front);
+
+        if boost.is_some_and(|h|h.headroom_ev>0. && h.boost_ev<0.) {return None;}
         // New physical PSFs retain their complete support. Reject impossible
         // kernels before allocating or dispatching, allowing the CPU fallback.
-        if let Some(components) = p.halation.as_ref().and_then(|h| h.back_reflection.as_ref()) {
+        if let Some(components) = p.halation.as_ref().filter(|_| camera_optics).and_then(|h| h.back_reflection.as_ref()) {
             if p.image.width() > i32::MAX as u32 / 2 || p.image.height() > i32::MAX as u32 / 2 { return None; }
             let mut bytes = 0u64;
             for component in components {
@@ -2299,7 +2324,11 @@ impl WgpuBackend {
         assert!(self.is_healthy(), "GPU_DEVICE_RETIRED");
         assert!(p.image.width() > 0 && p.image.height() > 0, "GPU_INVALID_SHAPE");
         let pixels = u64::from(p.image.width()) * u64::from(p.image.height());
-        assert!(pixels * 3 <= u64::from(u32::MAX) && pixels * 12 <= self.max_storage_buffer_binding_size() && point_dispatch_groups(pixels * if p.highlight_boost.is_some() { 3 } else { 1 }, self.device.limits().max_compute_workgroups_per_dimension).is_some(), "GPU_BINDING_LIMIT");
+        assert!(pixels <= u64::from(u32::MAX) / 3 && pixels * 12 <= self.max_storage_buffer_binding_size(),
+            "GPU_BINDING_LIMIT");
+        let points = boost.map_or(pixels as u32, |hp| highlight_dispatch_values(pixels as u32, hp.headroom_ev));
+        assert!(point_dispatch_groups(u64::from(points), self.device.limits().max_compute_workgroups_per_dimension)
+            .is_some(), "GPU_BINDING_LIMIT");
         let len = match p.image {
             crate::ChainImage::F64(img) => img.data.len(),
             crate::ChainImage::F32(values, _, _) => values.len(),
@@ -2338,7 +2367,8 @@ impl WgpuBackend {
             }
         }
         // RESOURCE_AUDIT_END
-        for field in [p.diffusion_scattered.as_ref(), p.enlarger_scattered.as_ref()].into_iter().flatten() {
+        for field in [p.diffusion_scattered.as_ref().filter(|_| camera_optics),
+                      p.enlarger_scattered.as_ref().filter(|_| enlarger_mix)].into_iter().flatten() {
             assert!(field.valid_for_input(image.width, image.height, preview_in), "GPU_INVALID_FIELD_CROP");
             // RESOURCE_AUDIT_BEGIN
             #[cfg(feature = "resource-audit")]
@@ -2402,19 +2432,6 @@ impl WgpuBackend {
                     .then_some(bytes)
             }).unwrap_or(0);
 
-        // Chain stop mode (banded diffusion pre-pass taps the chain mid-way).
-        // `past_front` is false only for ChainStop::Front, which returns the
-        // raw film exposure right after the front pass + highlight boost;
-        // `past_print` is false except for ChainStop::Full, skipping the
-        // stages downstream of the enlarger-diffusion point.
-        let stop = p.stop_after;
-        let runs_front = !replay && p.start_at == crate::ChainStart::Rgb;
-        assert!(runs_front || (p.start_at == crate::ChainStart::PostHalationRaw && stop == crate::ChainStop::FilmLog) || stop == crate::ChainStop::Full || (p.start_at == crate::ChainStart::FilmLog && stop == crate::ChainStop::CorrectedDensity), "GPU_INVALID_CHAIN_RANGE");
-        let past_front = stop != crate::ChainStop::Front;
-        let runs_density = !replay && past_front && stop != crate::ChainStop::ScatteredRaw && stop != crate::ChainStop::FilmLog
-            && p.start_at != crate::ChainStart::CorrectedDensity;
-        let runs_finish = past_front && !matches!(stop, crate::ChainStop::ScatteredRaw | crate::ChainStop::FilmLog | crate::ChainStop::CorrectedDensity);
-        let past_print = stop == crate::ChainStop::Full;
         let neutral_grain_reference = p.neutral_media.as_ref().and_then(|m| m.grain_reference);
         if runs_finish && neutral_grain_reference.is_some() && p.grain.is_none() { return None; }
 
@@ -2561,38 +2578,6 @@ impl WgpuBackend {
                 })
         };
 
-        // ── Pre-compute every static GPU-side buffer ─────────────────────
-        // Filming density curves — already normalized by caller.
-        let film_log_exp_f32: Vec<f32> = film_log_exposure.iter().map(|&v| v as f32).collect();
-        let film_curves_f32: Vec<f32> = film_density_curves_normalized
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
-        let film_log_exp_buf = mk_storage("film_log_exp", bytemuck::cast_slice(&film_log_exp_f32));
-        let film_curves_buf = mk_storage("film_curves", bytemuck::cast_slice(&film_curves_f32));
-
-        // Film spectral data (for printing pass).
-        let (film_cd_f32, mut film_bd_f32) = sanitize_spectral_inputs(
-            film_channel_density,
-            film_base_density,
-            film_channel_density.len(),
-        );
-        film_bd_f32.resize(film_channel_density.len(), 0.0);
-        let print_illu_f32: Vec<f32> = print_illuminant.iter().map(|&v| v as f32).collect();
-        let print_sens_f32: Vec<f32> = print_sensitivity
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
-        // Print density curves (RAW, no normalization for print path).
-        let print_log_exp_f32: Vec<f32> = print_log_exposure.iter().map(|&v| v as f32).collect();
-        let print_curves_f32: Vec<f32> = print_density_curves
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
-        let print_log_exp_buf =
-            mk_storage("print_log_exp", bytemuck::cast_slice(&print_log_exp_f32));
-        let print_curves_buf = mk_storage("print_curves", bytemuck::cast_slice(&print_curves_f32));
-
         // Spectral dye-density data for the scanning pass. For scan_film we
         // scan the developed film directly, so feed the film's spectral
         // densities; otherwise the print's. (print_spectral uses
@@ -2602,10 +2587,6 @@ impl WgpuBackend {
         } else {
             (print_channel_density, print_base_density)
         };
-        let (scan_cd_f32, mut scan_bd_f32) =
-            sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
-        scan_bd_f32.resize(scan_cd_src.len(), 0.0);
-        let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
         // ── Param structs ────────────────────────────────────────────────
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -2627,21 +2608,6 @@ impl WgpuBackend {
                 [image.width, image.height], window,
                 self.device.limits().min_storage_buffer_offset_alignment,
             )).unwrap_or(OriginalPointSpan { first: 0, count: n_pixels });
-        // density_curve_interp only uses width * height as its linear bound.
-        let (film_width, film_height) = if span.count == n_pixels {
-            (image.width, image.height)
-        } else { (span.count, 1) };
-        let film_density_params = DensityParams {
-            width: film_width,
-            height: film_height,
-            k: film_log_exposure.len() as u32,
-            uniform_grid: if is_uniform(film_log_exposure) { 1 } else { 0 },
-            gamma_inv: [(1.0 / film_gamma) as f32; 3],
-            _pad: 0.0,
-        };
-        let film_density_params_buf =
-            mk_uniform("film_dens_params", bytemuck::bytes_of(&film_density_params));
-
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct PrintParams {
@@ -2680,19 +2646,6 @@ impl WgpuBackend {
             media: p.neutral_media.as_ref().filter(|m|m.film_omitted).map_or([0.;4],|m|[1.,m.paper_gray_log as f32,m.paper_log_min as f32,m.paper_log_max as f32]),
             paper_gain: p.neutral_media.as_ref().map_or([1.,1.,1.,0.],|m|[m.paper_gain[0] as f32,m.paper_gain[1] as f32,m.paper_gain[2] as f32,0.]),
         };
-        let print_density_params = DensityParams {
-            width: cw,
-            height: ch,
-            k: print_log_exposure.len() as u32,
-            uniform_grid: if is_uniform(print_log_exposure) { 1 } else { 0 },
-            gamma_inv: [(1.0 / print_gamma) as f32; 3],
-            _pad: 0.0,
-        };
-        let print_density_params_buf = mk_uniform(
-            "print_dens_params",
-            bytemuck::bytes_of(&print_density_params),
-        );
-
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct ScanParams {
@@ -2737,7 +2690,15 @@ impl WgpuBackend {
         };
         // ── Pre-compile pipelines (cached after first call) ──────────────
         // Each shader's bindings layout is fixed and known here.
-        let density_pipe = self.cached_pipeline(
+        // Prefix taps and density replays must not prepare tables or bind
+        // pixels for stages they never encode. Keep the reference ownership
+        // path in audit builds, including the unused immutable tables.
+        let audit = cfg!(feature = "resource-audit");
+        let film_curve = audit || (runs_density && !omitted_film);
+        let print_curve = audit || (past_print && !p.scan_film);
+        let log_pass = audit || (runs_front && past_front && stop != crate::ChainStop::ScatteredRaw)
+            || p.start_at == crate::ChainStart::PostHalationRaw;
+        let density_pipe = (film_curve || print_curve).then(|| self.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/density_curve_interp.wgsl"),
             &[
                 wgpu::BufferBindingType::Uniform,
@@ -2746,7 +2707,7 @@ impl WgpuBackend {
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
             ],
-        );
+        ));
         // ── Build bind groups (per dispatch, but no buffer creation) ─────
         let workgroup_size = POINT_WORKGROUP_SIZE;
 
@@ -2760,7 +2721,7 @@ impl WgpuBackend {
         // log10 shader transforms buf_b in-place, then density_curve_interp
         // reads buf_b → buf_a.
 
-        let bg_log10 = {
+        let bg_log10 = log_pass.then(|| {
             let pipe = self.cached_pipeline(
                 include_str!("../../spektrafilm-shaders/wgsl/log10_inplace.wgsl"),
                 &[
@@ -2796,54 +2757,107 @@ impl WgpuBackend {
             });
             // Return both the buffer (to keep it alive) and the bind group.
             (pipe, bg, log10_params_buf)
-        };
+        });
 
-        let bg_density_film = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
-            label: Some("bg_density_film"),
-            layout: &density_pipe.layout,
-            entries: &[
-                AuditBindGroupEntry {
-                    binding: 0,
-                    resource: film_density_params_buf.as_entire_binding(),
-                },
-                span.entry(1, &buf_b), // log_raw
-                AuditBindGroupEntry {
-                    binding: 2,
-                    resource: film_log_exp_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 3,
-                    resource: film_curves_buf.as_entire_binding(),
-                },
-                span.entry(4, &buf_a), // density_cmy
-            ],
-        });
-        let bg_density_print = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
-            label: Some("bg_density_print"),
-            layout: &density_pipe.layout,
-            entries: &[
-                AuditBindGroupEntry {
-                    binding: 0,
-                    resource: print_density_params_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 1,
-                    resource: buf_b.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 2,
-                    resource: print_log_exp_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 3,
-                    resource: print_curves_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 4,
-                    resource: buf_a.as_entire_binding(),
-                },
-            ],
-        });
+        let film_bindings = if film_curve {
+            // Filming density curves — already normalized by caller.
+            let film_log_exp_f32: Vec<f32> = film_log_exposure.iter().map(|&v| v as f32).collect();
+            let film_curves_f32: Vec<f32> = film_density_curves_normalized
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
+                .collect();
+            let film_log_exp_buf = mk_storage("film_log_exp", bytemuck::cast_slice(&film_log_exp_f32));
+            let film_curves_buf = mk_storage("film_curves", bytemuck::cast_slice(&film_curves_f32));
+
+            // density_curve_interp only uses width * height as its linear bound.
+            let (film_width, film_height) = if span.count == n_pixels {
+                (image.width, image.height)
+            } else { (span.count, 1) };
+            let film_density_params = DensityParams {
+                width: film_width,
+                height: film_height,
+                k: film_log_exposure.len() as u32,
+                uniform_grid: if is_uniform(film_log_exposure) { 1 } else { 0 },
+                gamma_inv: [(1.0 / film_gamma) as f32; 3],
+                _pad: 0.0,
+            };
+            let film_density_params_buf =
+                mk_uniform("film_dens_params", bytemuck::bytes_of(&film_density_params));
+
+            let bg_density_film = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label: Some("bg_density_film"),
+                layout: &density_pipe.as_ref()?.layout,
+                entries: &[
+                    AuditBindGroupEntry {
+                        binding: 0,
+                        resource: film_density_params_buf.as_entire_binding(),
+                    },
+                    span.entry(1, &buf_b), // log_raw
+                    AuditBindGroupEntry {
+                        binding: 2,
+                        resource: film_log_exp_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 3,
+                        resource: film_curves_buf.as_entire_binding(),
+                    },
+                    span.entry(4, &buf_a), // density_cmy
+                ],
+            });
+            Some((bg_density_film, film_density_params_buf, film_log_exp_buf, film_curves_buf))
+        } else { None };
+        let print_bindings = if print_curve {
+            // Print density curves (RAW, no normalization for print path).
+            let print_log_exp_f32: Vec<f32> = print_log_exposure.iter().map(|&v| v as f32).collect();
+            let print_curves_f32: Vec<f32> = print_density_curves
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
+                .collect();
+            let print_log_exp_buf =
+                mk_storage("print_log_exp", bytemuck::cast_slice(&print_log_exp_f32));
+            let print_curves_buf = mk_storage("print_curves", bytemuck::cast_slice(&print_curves_f32));
+
+            let print_density_params = DensityParams {
+                width: cw,
+                height: ch,
+                k: print_log_exposure.len() as u32,
+                uniform_grid: if is_uniform(print_log_exposure) { 1 } else { 0 },
+                gamma_inv: [(1.0 / print_gamma) as f32; 3],
+                _pad: 0.0,
+            };
+            let print_density_params_buf = mk_uniform(
+                "print_dens_params",
+                bytemuck::bytes_of(&print_density_params),
+            );
+
+            let bg_density_print = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label: Some("bg_density_print"),
+                layout: &density_pipe.as_ref()?.layout,
+                entries: &[
+                    AuditBindGroupEntry {
+                        binding: 0,
+                        resource: print_density_params_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 1,
+                        resource: buf_b.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 2,
+                        resource: print_log_exp_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 3,
+                        resource: print_curves_buf.as_entire_binding(),
+                    },
+                    AuditBindGroupEntry {
+                        binding: 4,
+                        resource: buf_a.as_entire_binding(),
+                    },
+                ],
+            });
+            Some((bg_density_print, print_density_params_buf, print_log_exp_buf, print_curves_buf))
+        } else { None };
         // Readback buffer (for the final image only) — only needed when we
         // can't map buf_b directly. Skipping it on the mappable path also
         // avoids allocating a second full-image buffer per frame.
@@ -2914,7 +2928,7 @@ impl WgpuBackend {
 
         // ── Highlight boost state ────────────────────────────────────────
         // Runs on raw film exposure immediately after the front pass.
-        let highlight_state = p.highlight_boost.as_ref().filter(|_| runs_front).map(|hp| {
+        let highlight_state = boost.map(|hp| {
             build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self)
         });
 
@@ -3111,14 +3125,14 @@ impl WgpuBackend {
         } else {
             None
         };
-        let make_phase_enlarger_diffusion_state = || p.enlarger_diffusion.as_ref().filter(|_| runs_finish).map(|plan| {
+        let make_phase_enlarger_diffusion_state = || p.enlarger_diffusion.as_ref().filter(|_| enlarger_mix).map(|plan| {
             build_diffusion_state(&self.device, plan, image.width, image.height, &buf_b, self)
         });
         let mut enlarger_diffusion_state = if p.stage_batched { None } else { make_phase_enlarger_diffusion_state() };
         // Banded-chain enlarger diffusion: precomputed whole-frame scattered
         // field, upsampled+mixed into buf_b between log→linear and
         // linear→log.
-        let make_phase_enl_mix_state = || p.enlarger_scattered.as_ref().filter(|_| runs_finish).map(|sc| {
+        let make_phase_enl_mix_state = || p.enlarger_scattered.as_ref().filter(|_| enlarger_mix).map(|sc| {
             build_diffusion_mix_state(
                 &self.device,
                 &self.queue,
@@ -3132,8 +3146,8 @@ impl WgpuBackend {
         let mut enl_mix_state = if p.stage_batched { None } else { make_phase_enl_mix_state() };
         // linear→log runs only when the chain continues past the enlarger
         // mix (the PrintLinear pre-pass stops before it).
-        let enlarger_linear_to_log_state = if p.enlarger_diffusion.is_some()
-            || p.enlarger_scattered.is_some()
+        let enlarger_linear_to_log_state = if enlarger_mix
+            && (p.enlarger_diffusion.is_some() || p.enlarger_scattered.is_some())
         {
             Some(build_linear_to_log_state(&self.device, n_pixels, &buf_b, self))
         } else {
@@ -3351,13 +3365,13 @@ impl WgpuBackend {
         }
         // 2. log10 in-place on buf_b: raw → log_raw (3 channels per thread).
         if stop != crate::ChainStop::ScatteredRaw {
-            let (log10_pipe, log10_bg, _keepalive) = &bg_log10;
+            let (log10_pipe, log10_bg, _keepalive) = bg_log10.as_ref()?;
             dispatch(&mut encoder, &log10_pipe.pipeline, log10_bg, span.count);
         }
         }
         } else if p.start_at == crate::ChainStart::PostHalationRaw {
             encoder.copy_buffer_to_buffer(&buf_a, 0, &buf_b, 0, img_bytes as u64);
-            let (log10_pipe, log10_bg, _keepalive) = &bg_log10;
+            let (log10_pipe, log10_bg, _keepalive) = bg_log10.as_ref()?;
             dispatch(&mut encoder, &log10_pipe.pipeline, log10_bg, n_pixels);
         } else if p.start_at == crate::ChainStart::FilmLog {
             // FilmLog input is already logarithmic; preserve its exact f32 bits.
@@ -3375,8 +3389,8 @@ impl WgpuBackend {
         } else {
         dispatch(
             &mut encoder,
-            &density_pipe.pipeline,
-            &bg_density_film,
+            &density_pipe.as_ref()?.pipeline,
+            &film_bindings.as_ref()?.0,
             span.count,
         );
         }
@@ -3496,6 +3510,18 @@ impl WgpuBackend {
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
         //     scan pass consumes the film density already in buf_a.
         if !p.scan_film {
+            // Film spectral data (for printing pass).
+            let (film_cd_f32, mut film_bd_f32) = sanitize_spectral_inputs(
+                film_channel_density,
+                film_base_density,
+                film_channel_density.len(),
+            );
+            film_bd_f32.resize(film_channel_density.len(), 0.0);
+            let print_illu_f32: Vec<f32> = print_illuminant.iter().map(|&v| v as f32).collect();
+            let print_sens_f32: Vec<f32> = print_sensitivity
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
+                .collect();
             // 4. Print spectral: buf_a → buf_b (log_raw_print)
             let used_grid = p.print_grid.is_some_and(|grid| !omitted_film &&
                 self.encode_spectral_lut(&mut encoder, &mut pending_grids, SpectralPass {
@@ -3592,8 +3618,8 @@ impl WgpuBackend {
                 // 5. Density curve (print, raw curves): buf_b → buf_a (density_print)
                 dispatch(
                     &mut encoder,
-                    &density_pipe.pipeline,
-                    &bg_density_print,
+                    &density_pipe.as_ref()?.pipeline,
+                    &print_bindings.as_ref()?.0,
                     n_pixels,
                 );
             }
@@ -3601,6 +3627,10 @@ impl WgpuBackend {
         // ChainStop::Front / PrintLinear end here — the stages below are
         // only encoded for a full chain run.
         if past_print {
+        let (scan_cd_f32, mut scan_bd_f32) =
+            sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
+        scan_bd_f32.resize(scan_cd_src.len(), 0.0);
+        let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
         // 6. Scan spectral: buf_a → buf_b (unclipped linear RGB).
         let used_grid = p.scan_grid.is_some_and(|grid| scan_params.media[0] == 0.0 &&
             self.encode_spectral_lut(&mut encoder, &mut pending_grids, SpectralPass {
@@ -8794,6 +8824,47 @@ mod resident_dispatch_tests {
 
     #[test]
     #[cfg(not(feature="resource-audit"))]
+    fn real_gpu_preview_print_linear_from_film_log_matches_rgb_without_second_front() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        use crate::{ChainStart, ChainStop, HighlightBoostGpuParams};
+        let (w, h) = (43, 35);
+        let src: Vec<f32> = (0..w*h*3).map(|i| 0.03 + (i%71) as f32 * 0.021).collect();
+        let hp = HighlightBoostGpuParams {
+            max_raw_override: Some(1.5), headroom_ev: 0.2, headroom_from_ev: -3.,
+            headroom_to_ev: -0.1, boost_ev: 0.3, boost_range: 2., protect_ev: 0.4,
+        };
+        for batched in [false, true] {
+            let mut rgb = glare_fence_fixture(&src, w, h);
+            rgb.stage_batched = batched;
+            rgb.highlight_boost = Some(hp);
+            rgb.stop_after = ChainStop::PrintLinear;
+            let reference = gpu.try_run_film_chain_controlled(&rgb, &mut || true).unwrap();
+            rgb.stop_after = ChainStop::FilmLog;
+            let log = gpu.try_run_film_chain_controlled(&rgb, &mut || true).unwrap();
+            let samples: Vec<_> = log.data.iter().map(|&v| v as f32).collect();
+            let mut p = glare_fence_fixture(&samples, w, h);
+            p.start_at = ChainStart::FilmLog;
+            p.stop_after = ChainStop::PrintLinear;
+            p.stage_batched = batched;
+            // Invalid as a new promotion, but already baked into these logs.
+            p.highlight_boost = Some(HighlightBoostGpuParams { boost_ev: -1., ..hp });
+            let before = gpu.thread_submits();
+            assert!(gpu.try_run_film_chain_controlled(&p, &mut || false).is_none());
+            p.scan_film = true;
+            assert!(gpu.try_run_film_chain_controlled(&p, &mut || true).is_none());
+            assert_eq!(gpu.thread_submits(), before);
+            p.scan_film = false;
+            let printed = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+            assert_eq!([printed.width, printed.height], [w, h]);
+            assert!(printed.data.iter().zip(&reference.data).all(|(a,b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature="resource-audit"))]
     fn real_gpu_preview_front_global_max_equals_local_reduction_at_rgb_tails() {
         let Some(gpu) = WgpuBackend::new() else {
             assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
@@ -9402,6 +9473,12 @@ mod resident_dispatch_tests {
                 for [start,len] in [[0,1],[1,n-3],[n-3,3],[0,n]] {
                     let out = gpu.preview_physical_blur_axis(&data,w,h,sigma,horizontal,
                         [start,len],BUDGET,&mut ||true,Some((3,1))).unwrap();
+                    {
+                        let _constants = gpu.preview_constants_scope();
+                        let fast = gpu.preview_physical_blur_axis(&data,w,h,sigma,horizontal,
+                            [start,len],BUDGET,&mut ||true,Some((3,1))).unwrap();
+                        assert!(fast.iter().map(|x| x.to_bits()).eq(out.iter().map(|x| x.to_bits())));
+                    }
                     let mut actual = out.iter();
                     for i in 0..w*h {
                         let axis = if horizontal { i%w } else { i/w };
@@ -9436,6 +9513,15 @@ mod resident_dispatch_tests {
         assert!(apply(&data,2.,[2,9],BUDGET,&mut ||gpu.thread_submits()==before).is_none());
         assert_eq!(gpu.thread_submits(),before+1);
         assert!(apply(&data,2.,[2,9],BUDGET,&mut ||true).is_some());
+        let _constants = gpu.preview_constants_scope();
+        let before = gpu.thread_submits();
+        assert!(apply(&data,2.,[2,9],BUDGET,&mut ||gpu.thread_submits()==before).is_none());
+        assert_eq!(gpu.thread_submits(),before+1);
+        let first = apply(&data,2.,[2,9],BUDGET,&mut ||true).unwrap();
+        data.fill(0.7);
+        let second = apply(&data,2.,[2,9],BUDGET,&mut ||true).unwrap();
+        assert_ne!(first, second);
+        assert!(gpu.is_healthy());
     }
 
     #[cfg(not(feature = "resource-audit"))]

@@ -7,7 +7,16 @@ import kotlin.math.pow
 /** No external parameters, Intents or stored settings control the selection. */
 internal object PreviewExperiment {
     val available get()=BuildConfig.APPLICATION_ID=="dev.filmroom.previewbench"
-    @Volatile private var switches=31
+    @Volatile private var switches=63
+    fun currentSchedule()=switches and 32!=0
+
+    // Trials drain the editor before changing arms. A completion from a
+    // cancelled owner must never close another owner's measurement window.
+    class NativeWindow(val name:String)
+    private val nativeNow=java.util.concurrent.atomic.AtomicReference<NativeWindow?>()
+    fun enter(name:String)=NativeWindow(name).also{nativeNow.set(it)}
+    fun leave(window:NativeWindow){nativeNow.compareAndSet(window,null)}
+    fun window():NativeWindow?=nativeNow.get()
     @Volatile var running=false
         private set
     fun scheduling()=switches and 16!=0
@@ -22,11 +31,11 @@ internal object PreviewExperiment {
         switches=arm.bits
     }
     fun end() {
-        try { select(TrialArm.F) } finally { running=false }
+        try { select(TrialArm.F) } finally { running=false;nativeNow.set(null) }
     }
 }
 
-internal enum class TrialArm(val bits:Int) { A(0), B(1), C(4), D(2), E(24), F(31) }
+internal enum class TrialArm(val bits:Int) { A(31), F(63) }
 
 internal data class PreviewTrial(
     val film:String,val paper:String,val mm:Float,val mist:Boolean,val auto:Boolean=true
@@ -47,7 +56,8 @@ internal data class PreviewTrial(
             heavy.copy(mist=false),heavy.copy(mm=35f,mist=false),
             trix.copy(mm=35f,mist=false),doubleX.copy(mm=35f,mist=false),
             heavy.copy(mm=18.64f),trix.copy(mm=8f),portra.copy(mm=120f,mist=true))
-        val isolates=listOf(TrialArm.B,TrialArm.C,TrialArm.D,TrialArm.E)
+        fun attempts(longRun:Boolean,coldSource:Boolean)=
+            2*common.size+2*6+2+(if(coldSource)2 else 0)+(if(longRun)38 else 0)
         fun order(index:Int)=if(index%2==0)listOf(TrialArm.A,TrialArm.F) else listOf(TrialArm.F,TrialArm.A)
     }
 }
@@ -59,16 +69,20 @@ internal data class TrialSample(val center:Long?,val full:Long?,val valid:Boolea
         full!!>1000 || full>old.full!!*1.1+16 || center!!>old.center!!*1.1+16
 }
 internal object TrialStats {
+    fun remainingSeconds(elapsed:Long,done:Int,total:Int):Long? {
+        if(done<=0 || done>total || elapsed<0)return null
+        return kotlin.math.ceil(elapsed.toDouble()/done*(total-done)/1000.0).toLong()
+    }
     fun percentile(xs:List<Long>,percent:Int):Long? {
         require(percent in 1..100)
         if(xs.isEmpty())return null
         return xs.sorted()[(xs.size*percent-1)/100]
     }
-    fun summary(xs:List<TrialSample>):String {
+    fun summary(xs:List<TrialSample>,paired:Boolean=true):String {
         val ok=xs.filter{it.good()}
         val full=ok.map{it.full!!}
         val center=ok.map{it.center!!}
-        val p95=if(ok.size>=20 && ok.size==xs.size)percentile(full,95) else null
+        val p95=if(paired && ok.size>=20 && ok.size==xs.size)percentile(full,95) else null
         return "valid=${ok.size}/${xs.size} centerP50=${percentile(center,50)} fullP50=${percentile(full,50)} "+
             "worst=${full.maxOrNull()} within1s=${full.count{it<=1000}} fullP95=${p95?:"insufficient"}"
     }

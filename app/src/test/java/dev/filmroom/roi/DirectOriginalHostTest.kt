@@ -163,6 +163,30 @@ class DirectOriginalHostTest {
             assertNull(f.zoom.originalBase)
         }
     }
+    @Test fun recentlyCompletedProofHasOneFrameWindowWithoutExtendingSlowIo() {
+        assertEquals(0L,firstDrawGraceMs(null,2500,2500))
+        assertEquals(0L,firstDrawGraceMs(2400,2500,2500))
+        assertEquals(0L,firstDrawGraceMs(2501,2500,2500))
+        assertEquals(77L,firstDrawGraceMs(2477,2500,2500))
+        assertEquals(100L,firstDrawGraceMs(2500,2500,2500))
+        assertEquals(8L,firstDrawGraceMs(2500,2500,8))
+        Fixture().use { f->
+            val epoch=android.os.SystemClock.uptimeMillis()
+            f.view.configureDetail(object:EditorDetailProvider by f.fake {
+                override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession {
+                    val progress=checkNotNull(currentCoroutineContext()[OriginalBuildProgress])
+                    delay((epoch+2477-android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L))
+                    progress.duringBuild { Unit }
+                    return f.fake.openOriginal(source,parameters,initialRegion)
+                }
+            })
+            f.deep()
+            advance(2501)
+            assertSame(f.base,f.zoom.originalBase)
+            advance(110)
+            assertNull(f.zoom.originalBase)
+        }
+    }
     @Test fun onlyAnActiveNativeBuildCanBorrowOneBoundedWatchdogExtension() {
         for(mode in listOf("waiting","resume","stuck","edit"))Fixture().use { f->
             val entered=CountDownLatch(1)

@@ -51,9 +51,13 @@ internal class OriginalBuildProgress : AbstractCoroutineContextElement(Key) {
     }
     @Volatile var inNativeBuild=false
         private set
+    @Volatile var completedAt:Long?=null
+        private set
     fun <T> duringBuild(block:()->T):T {
+        completedAt=null
         inNativeBuild=true
-        try { return block() } finally { inNativeBuild=false }
+        try { return block().also{completedAt=android.os.SystemClock.uptimeMillis()} }
+        finally { inNativeBuild=false }
     }
 }
 
@@ -486,7 +490,18 @@ class OwnedDetailSession internal constructor(
                     diagnostic?.mark(DetailTimingPoint.RESERVATION_ACQUIRED)
                     caller.ensureActive()
                     if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
-                    val response=try{work(op){invoked=true;diagnostic?.mark(DetailTimingPoint.JNI_ENTER)}}finally{if(invoked)diagnostic?.mark(DetailTimingPoint.JNI_EXIT)} // synchronous ownership remains unchanged
+                    val bench=dev.filmroom.PreviewExperiment
+                    var signal:dev.filmroom.PreviewExperiment.NativeWindow?=null
+                    val response=try {
+                        work(op) {
+                            invoked=true
+                            diagnostic?.mark(DetailTimingPoint.JNI_ENTER)
+                            if(originalGrid && bench.running)signal=bench.enter(name)
+                        }
+                    } finally {
+                        signal?.let(bench::leave)
+                        if(invoked)diagnostic?.mark(DetailTimingPoint.JNI_EXIT)
+                    }
                     fun requireCurrent() {
                         caller.ensureActive()
                         if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")

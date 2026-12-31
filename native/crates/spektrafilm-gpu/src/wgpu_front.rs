@@ -191,6 +191,31 @@ pub(super) mod boxes {
         valid.into_iter().all(|v| v).then(|| ImageBuf::from_data(rw, rh, data))
     }
 
+    #[test]
+    fn preview_exact_boxes_match_row_major_f64_and_reject_nonfinite_tail() {
+        let (w,h)=(517u32,389u32);
+        let mut src=(0..w*h*3).map(|i| match i%17 {
+            0=>1.0e6, 1=>-1.0e6, _=>(i%91) as f32/73.-0.37,
+        }).collect::<Vec<_>>();
+        for d in [2u32,32,33,48,250,1024] {
+            let got=exact_boxes(&src,[w,h],d).unwrap();
+            let mut sum=vec![0f64;got.data.len()];
+            let mut count=vec![0u32;got.data.len()/3];
+            for (idx,pixel) in src.chunks_exact(3).enumerate() {
+                let at=((idx as u32/w/d)*w.div_ceil(d)+(idx as u32%w/d)) as usize;
+                count[at]+=1;
+                for k in 0..3 { sum[at*3+k]+=f64::from(pixel[k]); }
+            }
+            for (i,value) in got.data.iter().enumerate() {
+                assert_eq!(*value,spektrafilm_math::precision::from_f64(sum[i]/count[i/3] as f64));
+            }
+        }
+        for value in [f32::NAN,f32::INFINITY,f32::NEG_INFINITY] {
+            *src.last_mut().unwrap()=value;
+            assert!(exact_boxes(&src,[w,h],48).is_none());
+        }
+    }
+
     pub(super) struct Pass<'a> {
         gpu: &'a WgpuBackend,
         exposure: crate::FrontPass<'a>,

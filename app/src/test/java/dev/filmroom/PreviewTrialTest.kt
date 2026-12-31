@@ -5,19 +5,38 @@ import dev.filmroom.diagnostics.*
 import org.junit.Test
 
 class PreviewTrialTest {
-    @Test fun armsAreDisjointAndCounterbalanced() {
-        assertEquals(0,TrialArm.A.bits)
-        assertEquals(31,PreviewTrial.isolates.map{it.bits}.sum())
-        assertEquals(31,PreviewTrial.isolates.map{it.bits}.reduce(Int::or))
-        assertEquals(TrialArm.F.bits,31)
+    @Test fun oldAndNewArmsAreCounterbalanced() {
+        assertEquals(31,TrialArm.A.bits)
+        assertEquals(63,TrialArm.F.bits)
+        assertEquals(32,TrialArm.A.bits xor TrialArm.F.bits)
         assertEquals(PreviewTrial.order(0),PreviewTrial.order(1).reversed())
         assertEquals(PreviewTrial.common.size,PreviewTrial.common.map{it.tag}.distinct().size)
         assertTrue(PreviewTrial.common.map{it.mm}.containsAll(listOf(8f,18.08f,18.64f,35f,120f)))
         assertEquals(4,PreviewTrial.common.count{it.film=="cinestill_800t" && (it.mm==35f || it.mm==18.08f)})
     }
+    @Test fun progressCountsIncludeOnlyRequestedCasesAndNeverDisplayNegativeTime() {
+        assertEquals(38,PreviewTrial.attempts(false,false))
+        assertEquals(40,PreviewTrial.attempts(false,true))
+        assertEquals(76,PreviewTrial.attempts(true,false))
+        assertEquals(78,PreviewTrial.attempts(true,true))
+        assertNull(TrialStats.remainingSeconds(300,0,40))
+        assertNull(TrialStats.remainingSeconds(300,41,40))
+        assertEquals(3L,TrialStats.remainingSeconds(1001,1,3))
+        assertEquals(0L,TrialStats.remainingSeconds(1001,40,40))
+    }
+    @Test fun oldCompletionCannotEndANewerJniWindow() {
+        val first=PreviewExperiment.enter("region")
+        val second=PreviewExperiment.enter("region")
+        try {
+            PreviewExperiment.leave(first)
+            assertSame(second,PreviewExperiment.window())
+        } finally {PreviewExperiment.leave(second)}
+        assertNull(PreviewExperiment.window())
+    }
     @Test fun invalidDrawsAndMissingSamplesNeverPassTheGate() {
         val ok=TrialSample(300,850)
         assertTrue(TrialStats.summary(List(19){ok}).contains("insufficient"))
+        assertTrue(TrialStats.summary(List(20){ok},paired=false).contains("insufficient"))
         assertTrue(TrialStats.summary(List(20){ok}+TrialSample(null,null)).contains("insufficient"))
         assertEquals(19L,TrialStats.percentile((20L downTo 1L).toList(),95))
         assertTrue(TrialStats.summary(List(20){ok}).contains("fullP95=850"))

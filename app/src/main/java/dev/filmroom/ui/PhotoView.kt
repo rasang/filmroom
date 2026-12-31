@@ -272,6 +272,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     // photo. This is only a prediction, never permission to show pixels.
     private val inwardPinch get()=warmFocus!=null && viewport.zoom>2.0 && viewport.zoom>=pinchOrigin*1.08
     internal var onOriginalFailure:((DetailFailure)->Unit)?=null
+    internal var onTestOriginalFailure:((DetailFailure)->Unit)?=null
     private var binding=0
     /** Commit the underlay, presentation, ownership and transform as a single
      * snapshot. Synchronous controller callbacks may nest inside this call. */
@@ -319,7 +320,12 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             visibleRegion={if(canOverlayOriginal())viewport.visibleRect(it) else compositionVisibleRect(it)},
             effectiveZoom={if(canOverlayOriginal())viewport.zoom else compositionDetailZoom()},
             retainContextWhileEditing={compositionEditing},
-            originalFailed={onOriginalFailure?.invoke(it)},
+            originalFailed={failure->
+                // Called only for the final generation-checked failure, never
+                // for an obsolete warm prediction or a retryable busy worker.
+                onOriginalFailure?.invoke(failure)
+                if(PreviewExperiment.running)onTestOriginalFailure?.invoke(failure)
+            },
             visibleGesture=::visibleGestureAtMs,
             warmFocus={warmFocus},
             warmUnderlay={
@@ -753,6 +759,9 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             if(moving && sequence==gestureSequence)endViewportGesture(completed)
         }
     }
+    internal fun testOriginalOversize(source:PhotoSource):Boolean=PreviewExperiment.running &&
+        source===detailSource && !moving && viewport.zoom>=ORIGINAL_MIN_ZOOM &&
+        originalVisibleRegion(source,visibleRegion=viewport::visibleRect)==null
     internal fun forEachTestTile(visit:(TileResult)->Unit) {
         if(PreviewExperiment.running && detail?.displayingOriginalGrid==true)detail?.forEachDrawable(visit)
     }
@@ -789,6 +798,6 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     }
     override fun onDetachedFromWindow(){clearGestureTime();cancelMotionUpdate();moving=false;onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
     override fun onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)detail?.foreground(foreground)}
-    override fun close(){if(disposed)return;cancelMotionUpdate();onTestHdDraw=null;onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
+    override fun close(){if(disposed)return;cancelMotionUpdate();onTestHdDraw=null;onTestOriginalFailure=null;onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
     override fun performClick():Boolean {super.performClick();return true}
 }

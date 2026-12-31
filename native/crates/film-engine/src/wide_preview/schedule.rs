@@ -10,20 +10,50 @@ pub(super) struct Grid {
     step: [u32; 2],
     // Distance from the start of the first (clipped) cell to coordinate 0.
     shift: [u32; 2],
+    // Optional cuts in the 4x box lattice only. Segments are partitioned
+    // evenly into the fewest cells fitting a single expanded scatter job.
+    cuts: [Option<[u32;6]>;2],
 }
 
 impl Grid {
     pub(super) fn fixed(step: u32) -> Self {
-        Self { step:[step;2], shift:[0;2] }
+        Self { step:[step;2], shift:[0;2],cuts:[None;2] }
+    }
+
+    fn index(&self, p:u32, axis:usize)->u32 {
+        let step=self.step[axis];
+        if let Some(cuts)=self.cuts[axis] {
+            let mut offset=0;
+            for span in cuts.windows(2) {
+                let length=span[1]-span[0];
+                let n=length.div_ceil(step);
+                if p<span[1] {
+                    return offset+(u64::from(p-span[0])*u64::from(n)/u64::from(length)) as u32;
+                }
+                offset+=n;
+            }
+            return offset;
+        }
+        (p+self.shift[axis])/step
     }
 
     fn axes(self, a: Area) -> [std::ops::RangeInclusive<u32>; 2] {
-        let [x, y] = self.shift;
-        [(a.x + x) / self.step[0]..=(a.end_x() - 1 + x) / self.step[0],
-         (a.y + y) / self.step[1]..=(a.end_y() - 1 + y) / self.step[1]]
+        [self.index(a.x,0)..=self.index(a.end_x()-1,0),self.index(a.y,1)..=self.index(a.end_y()-1,1)]
     }
 
     fn edge(self, i: u32, axis: usize, full: [u32; 2]) -> u32 {
+        if let Some(cuts)=self.cuts[axis] {
+            let mut left=i;
+            for span in cuts.windows(2) {
+                let length=span[1]-span[0];
+                let n=length.div_ceil(self.step[axis]);
+                if left<n {
+                    return span[0]+(u64::from(left)*u64::from(length)).div_ceil(u64::from(n)) as u32;
+                }
+                left-=n;
+            }
+            return full[axis];
+        }
         (i * self.step[axis]).saturating_sub(self.shift[axis]).min(full[axis])
     }
 
@@ -80,6 +110,22 @@ impl Grid {
             // Growing log cores may trade a little more stored output for
             // less source work. Do not make this trade for shared box rows.
             let guards = if boxes { 6 } else { 4 };
+            if boxes {
+                // One uniform shift can waste a whole row or column on
+                // opposite ends of the proof and the projected fill. Anchor
+                // both boundaries, including at odd clipped image edges.
+                let mut cuts=[0,[proof.x,proof.y][axis],[proof.end_x(),proof.end_y()][axis],
+                    [visible.x,visible.y][axis],[visible.end_x(),visible.end_y()][axis],full[axis]];
+                cuts.sort_unstable();
+                let mut packed=self;
+                packed.cuts[axis]=Some(cuts);
+                packed.step[axis]=max_step;
+                let cost=measure(packed);
+                if cost<best && cost.iter().zip(first).all(|(n,limit)|*n<=limit) {
+                    self=packed;
+                    continue;
+                }
+            }
             for pitch in ((self.step[axis]+quantum)..=max_step).step_by(quantum as usize) {
                 for a in [proof,visible] {
                     let start = [a.x,a.y][axis];
@@ -316,6 +362,7 @@ mod tests {
         let new=plan(63);
         for target in [proof,view] {
             let box_rect=old.log.extent(target,full).quarter().expand(387,small);
+            assert!(new.boxes.cells(box_rect,small).count()<old.boxes.cells(box_rect,small).count());
             for axis in 0..2 {
                 let [n,e,w]=old.boxes.cost(box_rect,axis,small,4);
                 let [m,f,x]=new.boxes.cost(box_rect,axis,small,4);
@@ -324,6 +371,25 @@ mod tests {
             for c in new.boxes.cells(box_rect,small) {
                 assert!(c.w*4+30<=SIDE && c.h*4+30<=SIDE);
             }
+        }
+    }
+
+    #[test]
+    fn adaptive_box_grid_is_bijective_for_pans_and_repeated_cuts() {
+        let full=[1537,279];
+        let frame=Area{x:0,y:0,w:full[0],h:full[1]};
+        let mut grid=Grid::fixed(179);
+        grid.cuts=[Some([0,0,37,932,1347,1537]),Some([0,17,17,201,279,279])];
+        for axis in 0..2 {
+            for p in 0..full[axis] {
+                let i=grid.index(p,axis);
+                let lo=grid.edge(i,axis,full);
+                let hi=grid.edge(i+1,axis,full);
+                assert!(lo<=p && p<hi && hi-lo<=179);
+            }
+        }
+        for area in [frame,Area{x:36,y:16,w:1214,h:188},Area{x:1536,y:278,w:1,h:1}] {
+            assert_eq!(grid.cells(area,full).map(|c|c.clip(area).len()).sum::<usize>(),area.len());
         }
     }
 

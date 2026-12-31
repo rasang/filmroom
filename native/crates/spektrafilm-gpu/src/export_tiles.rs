@@ -98,7 +98,8 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     let kind = if desc.usage == BufferUsages::UNIFORM {
         0
     } else if desc.usage == BufferUsages::STORAGE && desc.label.is_some_and(|label|
-        label.contains("blur_kernel") || matches!(label, "highlight_global_max" | "grain_layers_axis" | "grain_layers_layers" |
+        label.contains("blur_kernel") || matches!(label, "highlight_global_max" | "gaussian_kernel" |
+            "grain_layers_axis" | "grain_layers_layers" |
             "grain_layers_sl_params" | "dir_density_log_exp" | "dir_density_curves_0")) {
         1
     } else {
@@ -188,6 +189,18 @@ mod tests {
             assert_ne!(first, acquire(device, slot, &desc));
             assert_eq!(with_pass(device, |p| p.bytes()), Some(64));
         }
+        for label in ["highlight_global_max", "gaussian_kernel"] {
+            let immutable = BufferInitDescriptor {
+                label: Some(label), contents: &[0; 4], usage: BufferUsages::STORAGE,
+            };
+            let changed = BufferInitDescriptor { contents: &[1; 4], ..immutable };
+            let original = constant(device, &immutable).unwrap();
+            assert_eq!(original, constant(device, &immutable).unwrap());
+            assert_ne!(original, constant(device, &changed).unwrap());
+        }
+        assert!(constant(device, &BufferInitDescriptor {
+            label: Some("preview_axis_strip_input"), contents: &[0; 4], usage: BufferUsages::STORAGE,
+        }).is_none());
     }
 
     #[test]

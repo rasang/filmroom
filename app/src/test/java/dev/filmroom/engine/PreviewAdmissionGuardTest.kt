@@ -34,6 +34,38 @@ class PreviewAdmissionGuardTest {
         assertEquals(0,limiter.activeCount())
     }
 
+    @Test fun oneWorkerReleaseCanWakeAForegroundRequestWithoutAFullIdleTransition()=runBlocking {
+        for(retained in listOf(false,true)) {
+            val limiter=NativeWorkLimiter()
+            val memory=memory(1024)
+            val owner=if(retained)limiter.retainForWork(mib,memory) else null
+            val entered=List(2){CompletableDeferred<Unit>()}
+            val release=List(2){CompletableDeferred<Unit>()}
+            val jobs=entered.mapIndexed{i,signal->launch(Dispatchers.Default) {
+                limiter.run(mib,{memory}){signal.complete(Unit);release[i].await()}
+            }}
+            try {
+                withTimeout(5000){entered.forEach{it.await()}}
+                val checked=CompletableDeferred<Unit>()
+                val snapshot={checked.complete(Unit);memory}
+                val next=async {
+                    if(owner==null)limiter.run(mib,snapshot){limiter.activeCount()}
+                    else owner.run(snapshot){limiter.activeCount()}
+                }
+                withTimeout(5000){checked.await()}
+                assertFalse(next.isCompleted)
+                release.first().complete(Unit)
+                assertEquals(2,withTimeout(5000){next.await()})
+                assertEquals(1,limiter.activeCount())
+            } finally {
+                release.forEach{it.complete(Unit)}
+                jobs.joinAll()
+                owner?.close()
+            }
+            assertEquals(0L,limiter.reservedBytes())
+        }
+    }
+
     @Test fun twoBusyWorkersNeverEvictWhenThereIsNoMemoryShortfall()=runBlocking {
         val limiter=NativeWorkLimiter()
         val memory=memory(1024)
