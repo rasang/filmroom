@@ -1,5 +1,8 @@
 package dev.filmroom.engine
 
+import dev.filmroom.PreviewExperiment
+import dev.filmroom.TrialArm
+import dev.filmroom.TrialStats
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.io.DetailSourceFactory
 import dev.filmroom.diagnostics.DetailAttemptKind
@@ -119,6 +122,29 @@ class RealOwnedDetailHostTest {
                 assertArrayEquals(hot,render(1.42f))
                 for(metric in listOf(DetailNativeMetric.CAMERA_FIELD_HITS,DetailNativeMetric.SPECTRAL_HITS))
                     assertEquals(listOf(0.0,1.0,0.0),records.map{it.nativeMetrics[metric]})
+                if(PreviewExperiment.available) {
+                    PreviewExperiment.begin()
+                    try {
+                        for(arm in TrialArm.entries) {
+                            photo.originalReuse.retire()
+                            PreviewExperiment.select(arm)
+                            assertEquals(arm.bits and 16!=0,PreviewExperiment.scheduling())
+                            val pixels=render(.54f)
+                            assertEquals(cold.size,pixels.size)
+                            assertTrue(pixels.indices.all{(pixels[it] ushr 24)==255 &&
+                                TrialStats.delta(pixels[it],cold[it])<=1})
+                            val result=records.last()
+                            assertEquals(w,result.width)
+                            assertEquals(h,result.height)
+                            assertEquals(false,result.cpuFallback)
+                            assertTrue((result.confirmedSubmits ?: 0L)>0L)
+                        }
+                    } finally {
+                        try {photo.originalReuse.retire()} finally {PreviewExperiment.end()}
+                    }
+                    assertFalse(PreviewExperiment.running)
+                    assertTrue(PreviewExperiment.scheduling())
+                }
             } finally {photo.clearLinearPreview()}
         } finally {root.deleteRecursively()}
         Unit
