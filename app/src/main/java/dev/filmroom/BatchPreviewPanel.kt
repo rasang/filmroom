@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.*
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import androidx.core.view.ViewCompat
 import dev.filmroom.ui.PhotoView
 import kotlin.math.roundToInt
@@ -32,6 +33,7 @@ internal class BatchPreviewPanel(
     private var cancelledTap = false
     private var swipe = true
     private val density = resources.displayMetrics.density
+    private val shortPane = !wide && resources.configuration.screenHeightDp < 560
 
     init {
         tag = "batch-preview-panel"
@@ -56,7 +58,16 @@ internal class BatchPreviewPanel(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val panel = getChildAt(0)
-        panel.measure(widthMeasureSpec, heightMeasureSpec)
+        if (shortPane && MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.AT_MOST) {
+            // The body is already inset. Reserve the whole action band, even while folded,
+            // so opening the strip never pushes the image or the tools out of reach.
+            val available = MeasureSpec.getSize(heightMeasureSpec)
+            val stripDp = if (resources.configuration.screenHeightDp < 490) 48 else 54
+            val extraDp = if (MeasureSpec.getSize(widthMeasureSpec) < context.bpDp(260)) 48 else 0
+            val reserved = context.bpDp(60 + stripDp + extraDp + 84)
+            val limit = (available - reserved).coerceAtLeast(context.bpDp(48)).coerceAtMost(available)
+            panel.measure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST))
+        } else panel.measure(widthMeasureSpec, heightMeasureSpec)
         fullSize = if (wide) panel.measuredWidth else panel.measuredHeight
         val current = (fraction * fullSize).roundToInt()
         setMeasuredDimension(if (wide) current else panel.measuredWidth, if (wide) panel.measuredHeight else current)
@@ -70,7 +81,20 @@ internal class BatchPreviewPanel(
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = fraction < 1f
     override fun onTouchEvent(event: MotionEvent): Boolean = fraction < 1f
 
-    fun restoreInitialState() { display(fraction) }
+    fun attachTools(column: View) {
+        val child = if (shortPane) ScrollView(context).apply {
+            tag = "batch-short-tools"
+            isFillViewport = false
+            addView(column, FrameLayout.LayoutParams(-1, -2))
+        } else column
+        addView(child, FrameLayout.LayoutParams(-1, if (wide) -1 else -2))
+        display(fraction)
+    }
+
+    fun restoreTools() {
+        cancelDrag()
+        settle(false)
+    }
 
     private fun settle(hidden: Boolean, immediate: Boolean = false) {
         animator?.cancel()
@@ -92,6 +116,7 @@ internal class BatchPreviewPanel(
     }
 
     fun cancelDrag(immediate: Boolean = false) {
+        clearLiveTap()
         gesture = null
         cancelledTap = true
         if (immediate || startFraction != null) settle(model.toolsCollapsed, immediate)
@@ -99,6 +124,46 @@ internal class BatchPreviewPanel(
     }
 
     fun canFoldOnTap() = !cancelledTap && gesture == null
+
+    private var liveOwner: Any? = null
+    private var liveStart = -1L
+    private var liveConfirm: (() -> Unit)? = null
+    private val liveTaps by lazy {
+        GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                clearLiveTap()
+                return true
+            }
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (e.downTime != liveStart || !canFoldOnTap()) return false
+                val confirm = liveConfirm ?: return false
+                clearLiveTap()
+                if (isAttachedToWindow && model.stripExpanded) confirm()
+                return true
+            }
+        }).apply { setIsLongpressEnabled(false) }
+    }
+
+    private fun clearLiveTap() {
+        liveOwner = null
+        liveStart = -1L
+        liveConfirm = null
+    }
+
+    fun observeLiveTap(event: MotionEvent, owner: Any, confirm: () -> Unit) {
+        if (cancelledTap) return
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            liveOwner = owner
+            liveStart = event.downTime
+            liveConfirm = confirm
+        }
+        if (liveOwner !== owner || event.pointerCount != 1 || event.eventTime - liveStart >= 330L) {
+            clearLiveTap()
+            return
+        }
+        liveTaps.onTouchEvent(event)
+    }
 
     /**
      * Observe the existing Live + PhotoView stream. A second finger always goes back
@@ -109,7 +174,8 @@ internal class BatchPreviewPanel(
             cancelDrag()
             if (maySwipe && fullSize > 0) {
                 swipe = context.batchSwipeEnabled
-                cancelledTap = false
+                // A pending confirmed single tap must never close a strip opened afterwards.
+                cancelledTap = !model.stripExpanded
                 startX = event.x
                 startY = event.y
                 gesture = BatchPreviewMotion(wide, model.toolsCollapsed, fullSize / density, event.eventTime)
@@ -132,7 +198,10 @@ internal class BatchPreviewPanel(
         }
         for (i in 0 until event.historySize) sample(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
         sample(event.x, event.y, event.eventTime)
-        if (drag.moved) cancelledTap = true
+        if (drag.moved || (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - event.downTime >= 330L)) {
+            cancelledTap = true
+            clearLiveTap()
+        }
         if (event.actionMasked != MotionEvent.ACTION_UP) return false
         gesture = null
         startFraction = null
@@ -148,6 +217,7 @@ internal class BatchPreviewPanel(
     }
 
     override fun onDetachedFromWindow() {
+        clearLiveTap()
         animator?.cancel()
         super.onDetachedFromWindow()
     }

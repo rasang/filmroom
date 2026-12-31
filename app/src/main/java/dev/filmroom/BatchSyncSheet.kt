@@ -48,9 +48,9 @@ internal class BatchSyncSession : ViewModel() {
             abandon()
             return
         }
-        if (restore && pending?.scope != scope) {
+        if (pending?.scope != scope) {
             abandon()
-            return
+            if (restore) return
         }
         if (!restore && pending != null) return
         val draft = pending ?: BatchSyncDraft(scope)

@@ -13,7 +13,8 @@ internal data class BatchPhoto(
     val parameters: EditorState,
     val thumbnail: Bitmap?,
     val edited: Boolean,
-    val borderDrafts: BorderDrafts = BorderDrafts()
+    val borderDrafts: BorderDrafts = BorderDrafts(),
+    val originalThumbnail: Bitmap? = thumbnail
 )
 
 internal class BatchEntry(
@@ -23,8 +24,23 @@ internal class BatchEntry(
     val baseline: EditorState = history.current
 ) {
     val id get() = source.cacheKey
-    fun snapshot() = BatchPhoto(id, source, history.current, thumbnail,
-        history.current != baseline, history.borderDrafts)
+    private var proof: Bitmap? = null
+    private var proofParameters: EditorState? = null
+    private var cached: BatchPhoto? = null
+
+    fun rendered(small: Bitmap, parameters: EditorState) {
+        proof = small
+        proofParameters = parameters
+        cached = null
+    }
+
+    fun snapshot(): BatchPhoto {
+        cached?.let { if (it.source === source && it.parameters === history.current &&
+            it.borderDrafts === history.borderDrafts && it.originalThumbnail === thumbnail) return it }
+        val displayed = proof?.takeIf { history.current == proofParameters } ?: thumbnail
+        return BatchPhoto(id, source, history.current, displayed, history.current != baseline,
+            history.borderDrafts, thumbnail).also { cached = it }
+    }
 }
 
 /**

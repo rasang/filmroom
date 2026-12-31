@@ -34,6 +34,8 @@ jobs:
       - name: Compile editor and resources
         run: bash gradlew :app:compileDebugKotlin --max-workers=2
       - name: Verify editor and exports
+        env:
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
         run: |
           bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
             --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
@@ -53,6 +55,8 @@ jobs:
           for file in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
               t=ET.parse(file).getroot()
               print(t.attrib['name'], t.attrib['tests'],t.attrib['failures'],t.attrib['errors'])
+              for c in t.iter('testcase'):
+                  if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
               for f in t.iter('failure'): print(f.text[:1800])
           PY
       - name: Review native Android layouts

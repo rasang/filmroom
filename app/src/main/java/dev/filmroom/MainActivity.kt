@@ -309,7 +309,8 @@ class MainActivity:ComponentActivity() {
                         .setPositiveButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7084fcb218d)) { _, _ -> model.cancel() }
                         .setNegativeButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c9691192f1b), null)
                         .showReadable()
-                    else -> delegateBack()
+                    state.photo != null && model.toolsCollapsed -> batchPanel.restoreTools()
+                    else -> if(!restoreBatchPreview(state))delegateBack()
                 }
             }
 
@@ -668,8 +669,7 @@ class MainActivity:ComponentActivity() {
                 super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available - preview, MeasureSpec.AT_MOST))
             }
         }.apply { orientation=LinearLayout.VERTICAL;setBackgroundColor(surface);setPadding(dp(12),dp(8),dp(12),dp(8)) }
-        batchPanel.addView(toolColumn,FrameLayout.LayoutParams(-1,if(wideLayout)-1 else -2))
-        batchPanel.restoreInitialState()
+        batchPanel.attachTools(toolColumn)
         editorRoot.toolColumn = batchPanel
         body.addView(batchPanel,if(wideLayout)LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.45f).roundToInt().coerceAtLeast(240)),-1)else LinearLayout.LayoutParams(-1,-2))
         // Measure the category strip at its natural height. Only the weighted editor
@@ -767,6 +767,28 @@ class MainActivity:ComponentActivity() {
         return true
     }
     private fun liveOwnsViewport()=homeMotion!=null && homeMotionKind!=null && !model.state.value.compare
+    /** Once the editor is visible, reset only the viewport that currently owns the image. */
+    private fun restoreBatchPreview(state:EditorUiState):Boolean {
+        if(state.photo==null || model.batchPhotos.size<2)return false
+        val live=homeMotion.takeIf{liveOwnsViewport()}
+        when {
+            live!=null && live.saveViewport().scale>1f -> {
+                batchPanel.cancelDrag()
+                live.resetViewport()
+            }
+            live==null && photo.viewport.zoom>1.0 -> {
+                batchPanel.cancelDrag()
+                photo.resetZoom()
+            }
+            model.stripExpanded && state.editable && !state.exporting -> {
+                batchPanel.cancelDrag()
+                batchStrip.collapse()
+            }
+            else -> return false
+        }
+        return true
+    }
+
     private fun canSwipePreview():Boolean {
         val state=model.state.value
         if(!state.editable || state.compositionEditing || state.exporting || dragging ||
@@ -776,6 +798,7 @@ class MainActivity:ComponentActivity() {
     }
 
     private fun handlePreviewTouch(event:MotionEvent):Boolean {
+        val live=homeMotion.takeIf{liveOwnsViewport()}
         if(batchPanel.track(event,canSwipePreview())){
             val cancel=MotionEvent.obtain(event)
             try {
@@ -783,6 +806,11 @@ class MainActivity:ComponentActivity() {
                 if(!handleHomeMotionTouch(cancel))photo.onTouchEvent(cancel)
             } finally { cancel.recycle() }
             return true
+        }
+        // A Live cover consumes the complete stream ahead of PhotoView. Observe taps only,
+        // leaving its native double-tap, pinch, pan and playback recognizers in control.
+        if(live!=null && model.stripExpanded)batchPanel.observeLiveTap(event,live){
+            if(homeMotion===live && liveOwnsViewport())photo.onPreviewTap?.invoke()
         }
         return handleHomeMotionTouch(event)
     }

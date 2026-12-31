@@ -140,6 +140,7 @@ internal class BatchExportPicker(
         val grid = object : ViewGroup(host) {
             private var cell = 0
             private val span = if (compact) photos.size else columns
+            init { tiles.forEach { addView(it) } }
             override fun onMeasure(w: Int, h: Int) {
                 cell = if (compact) ui.dp(72) else ((MeasureSpec.getSize(w) - (span-1)*gap)/span).coerceAtLeast(1)
                 val spec = MeasureSpec.makeMeasureSpec(cell, MeasureSpec.EXACTLY)

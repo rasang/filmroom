@@ -54,6 +54,9 @@ class BatchPreviewActivityHostTest {
     @Test @Config(qualifiers = "w400dp-h820dp-port-mdpi")
     fun phoneMovesOnlyTheBottomPanel() = exercise(400, 820, false)
 
+    @Test @Config(qualifiers = "w360dp-h400dp-port-mdpi")
+    fun shortSplitWindowLeavesRoomForTheImageAndScrollsTheTools() = exercise(360, 400, false)
+
     @Test @Config(qualifiers = "w820dp-h660dp-land-mdpi")
     fun tabletMovesOnlyTheSidePanel() = exercise(820, 660, true)
 
@@ -72,7 +75,7 @@ class BatchPreviewActivityHostTest {
             vm.localDetailEnabled = false
             val root = field(host,"root") as ViewGroup
             val photo = field(host,"photo") as PhotoView
-            val panel = field(host,"batchPanel") as View
+            val panel = field(host,"batchPanel") as BatchPreviewPanel
             val compare = field(host,"compare") as View
             val strip = root.findViewWithTag<View>("batch-strip")
             val fold = root.findViewWithTag<View>("batch-fold")
@@ -133,6 +136,12 @@ class BatchPreviewActivityHostTest {
             assertEquals(initialPhoto.height() - strip.height,photo.height)
             assertEquals(initialCompare,bounds(compare))
             assertTrue(bounds(photo).bottom <= bounds(strip).top)
+            if (height < 490) {
+                val scroll = panel.findViewWithTag<android.widget.ScrollView>("batch-short-tools")
+                assertTrue("photo can receive a swipe", photo.height >= 64)
+                assertTrue("short panel scrolls vertically", scroll.canScrollVertically(1))
+                assertTrue("full control band is visible", bounds(compare).bottom <= bounds(panel).top)
+            }
             val dragX = if (wide) 90f else 0f
             val dragY = if (wide) 0f else 90f
             swipe(dragX,dragY,cancel=true)
@@ -164,6 +173,35 @@ class BatchPreviewActivityHostTest {
             assertEquals(initialCompare,bounds(compare))
             assertEquals(initialTop,bounds(toolbar))
             assertEquals(src.cacheKey,vm.currentPhotoId)
+
+            // A tap initiated while folded cannot collapse a strip opened before confirmation.
+            val tapDown = SystemClock.uptimeMillis()
+            fun tap(action: Int, time: Long) {
+                val e = MotionEvent.obtain(tapDown,time,action,110f,30f,0)
+                try { photo.dispatchTouchEvent(e) } finally { e.recycle() }
+            }
+            tap(MotionEvent.ACTION_DOWN,tapDown)
+            tap(MotionEvent.ACTION_UP,tapDown+40)
+            fold.performClick()
+            layout()
+            assertTrue(vm.stripExpanded)
+
+            // Back restores controls, then the actual viewport, then the strip.
+            swipe(dragX, dragY)
+            photo.pinch(2.0, 90.0, 46.0)
+            assertTrue(photo.viewport.zoom > 1.0)
+            host.onBackPressedDispatcher.onBackPressed()
+            layout()
+            assertFalse(vm.toolsCollapsed)
+            assertTrue(photo.viewport.zoom > 1.0 && vm.stripExpanded)
+            host.onBackPressedDispatcher.onBackPressed()
+            layout()
+            assertEquals(1.0, photo.viewport.zoom, 0.0001)
+            assertTrue(vm.stripExpanded)
+            host.onBackPressedDispatcher.onBackPressed()
+            layout()
+            assertFalse(vm.stripExpanded)
+            assertFalse(host.isFinishing)
         } finally {
             controller.pause().stop().destroy()
         }

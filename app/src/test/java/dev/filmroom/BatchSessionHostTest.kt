@@ -52,6 +52,47 @@ class BatchSessionHostTest {
         assertEquals(.5f, h.getValue("b").current.brightness)
     }
 
+    @Test fun cancellingDuringCaptureSettlesAcceptedJobsAndClosesTheGate() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        org.robolectric.shadows.ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000)
+        val batch = java.util.UUID.randomUUID().toString()
+        val entering = CompletableDeferred<Unit>()
+        val queue = ExportQueue(app, beforeCapture = { job ->
+            if (job.batch?.index == 1) {
+                entering.complete(Unit)
+                awaitCancellation()
+            }
+        })
+        val input = app.cacheDir.resolve("batch-interrupt.png")
+        val b = Bitmap.createBitmap(64,64,Bitmap.Config.ARGB_8888)
+        input.outputStream().use { assertTrue(b.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        val photo = dev.filmroom.io.PhotoSource(input,input.name,"image/png",64,64,input.length())
+        suspend fun submit(index: Int) = queue.enqueue(photo,EditorState(),ExportFormat.PNG,null,95,b,
+            batch = dev.filmroom.export.BatchTag(batch,index,3))
+        val first = submit(0)
+        val next = async { submit(1) }
+        try {
+            withTimeout(8000) {
+                entering.await()
+                queue.cancelBatch(batch)
+                next.join()
+            }
+            assertTrue(next.isCancelled)
+            assertTrue(queue.isBatchCancelled(batch))
+            assertTrue(runCatching { submit(2) }.exceptionOrNull() is CancellationException)
+            val jobs = queue.jobs.value.filter { it.batch?.id == batch }
+            assertEquals(2,jobs.size)
+            assertTrue(jobs.all { it.state == dev.filmroom.export.ExportJobState.CANCELLED })
+            assertFalse(queue.store.directory(first.id).resolve("source.image").exists())
+            assertTrue(input.isFile)
+        } finally {
+            queue.finishBatchIntake(batch)
+            b.recycle()
+            input.delete()
+        }
+        assertFalse(queue.isBatchCancelled(batch))
+    }
+
     // Real picker streams, private copies, Binder-independent queue and file journal.
     // The host has no phone JNI renderer. Only the preview renderer is substituted here.
     @Suppress("UNCHECKED_CAST")
@@ -70,7 +111,7 @@ class BatchSessionHostTest {
             val op = EditorViewModel::class.java.getDeclaredField("operationJob").apply { isAccessible = true }
             suspend fun await(done: () -> Boolean) {
                 withTimeout(15000) {
-                    while (!done()) { shadowOf(Looper.getMainLooper()).idle(); delay(5) }
+                    while (!done()) { shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16)); delay(5) }
                 }
             }
             await { vm.state.value.startupReady && (op.get(vm) as? Job)?.isCompleted == true }
@@ -108,8 +149,10 @@ class BatchSessionHostTest {
             assertEquals(c.parameters,vm.batchPhotos[2].parameters)
             vm.redo()
             vm.selectBatchPhoto(b.id)
+            assertEquals(b.id, vm.navigationPhotoId)
             vm.selectBatchPhoto(a.id)
-            repeat(5) { shadowOf(Looper.getMainLooper()).idle(); delay(5) }
+            assertEquals(a.id, vm.navigationPhotoId)
+            repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16)); delay(5) }
             assertEquals(a.id,vm.currentPhotoId)
             vm.selectBatchPhoto(c.id)
             await { vm.currentPhotoId == c.id && flow.value.canExport }

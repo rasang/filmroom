@@ -46,7 +46,7 @@ class EditorToolbarSpacingHostTest {
                             val target=if(dp(w)>=dp(384))dp(48) else dp(44)
                             val side=minOf(dp(if(w>=600)16 else if(w>=384)12 else if(w>=344)8 else 4),((dp(w)-target*7)/2).coerceAtLeast(0))
                             val available=dp(w)-side*2
-                            assertTrue(actions.any{it.contentDescription=="恢复预设"})
+                            assertTrue(actions.any{it.contentDescription=="恢复默认"})
                             assertTrue(actions.any{it.contentDescription=="设置"})
                             val positions=actions.map { action ->
                                 assertTrue(action.isShown)

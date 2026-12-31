@@ -317,7 +317,10 @@ internal object BatchSync {
             style = style,
             frame = if ("independentBorder.frame" in keys) src.frame else previous?.frame,
             modelMark = if (mark) src.modelMark else previous?.modelMark,
-            shortMark = if (style.hasShortMark) (if (mark) src.shortMark else previous?.shortMark) else null,
+            // The legacy short code is not a selectable parameter. A changed
+            // model mark resets it, exactly as in the single-picture border editor.
+            shortMark = if (style.hasShortMark && (!mark || src.modelMark == previous?.modelMark))
+                previous?.shortMark else null,
             portrait = if ("independentBorder.portrait" in keys) src.portrait else previous?.portrait ?: portrait,
             whiteHoles = !medium && if ("independentBorder.whiteHoles" in keys && !src.style.isMedium)
                 src.whiteHoles else base.whiteHoles,

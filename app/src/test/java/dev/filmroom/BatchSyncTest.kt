@@ -32,6 +32,17 @@ class BatchSyncTest {
         assertSame(source, BatchSync.merge(source, source, BatchSync.fields.keys, 1000, 1000))
     }
 
+    @Test fun modelMarksNeverTransferLegacyShortCodes() {
+        val template = Template(IndependentBorderTemplate.DOUBLE_RAIL_120, modelMark="NEW", shortMark="PRIVATE")
+        val source = EditorState().selectIndependentBorder(template)
+        val target = EditorState().selectIndependentBorder(template.copy(modelMark="OLD", shortMark="LOCAL"))
+        val result = sync(source, target, "independentBorder.modelMark")
+        assertEquals("NEW", result.activeIndependentBorder!!.modelMark)
+        assertNull(result.activeIndependentBorder!!.shortMark)
+        assertEquals("LOCAL", sync(source, target, "independentBorder.frame").activeIndependentBorder!!.shortMark)
+        assertEquals("PRIVATE", source.activeIndependentBorder!!.shortMark)
+    }
+
     @Test fun partsAreIndependentEvenWhenAnotherSwitchMakesThemDormant() {
         val target = EditorState(autoExposure = true, metering = "median", diffusionFilter = "pro_mist")
         val source = EditorState(autoExposure = true, metering = "partial", diffusionStrength = .86f,

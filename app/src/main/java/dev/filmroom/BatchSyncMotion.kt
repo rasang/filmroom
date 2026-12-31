@@ -1,5 +1,8 @@
 package dev.filmroom
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.graphics.Color
@@ -54,6 +57,7 @@ internal class BatchSyncMotion(
         }
     }
     private val host = FrameLayout(activity)
+    private var transitioning = false
     private val pages = mutableListOf<Pane>()
     private var current = position.page
     private var gap = 1
@@ -64,6 +68,7 @@ internal class BatchSyncMotion(
     private var topAtDown = 0
     private val slop = ViewConfiguration.get(activity).scaledTouchSlop
     private val ease = PathInterpolator(.22f, .72f, .15f, 1f)
+    private var liftAnimator: ValueAnimator? = null
     private val settle = Runnable {
         val y = pages[current].list.scrollY
         if (!touching && y in 1 until gap) {
@@ -95,8 +100,12 @@ internal class BatchSyncMotion(
                 }
             }
             list.doOnPreDraw {
-                if (body.height < list.height + gap) body.doOnNextLayout { finish() }
-                else finish()
+                if (body.height < list.height + gap) {
+                    // The first layout supplies the viewport height for short lists. Ask for
+                    // another measure outside that pass so the full travel is scrollable.
+                    body.doOnNextLayout { finish() }
+                    body.requestLayout()
+                } else finish()
             }
         }
         init {
@@ -168,6 +177,8 @@ internal class BatchSyncMotion(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        stopLift()
+        transitioning = false
         val available = (h - paddingBottom).coerceAtLeast(1)
         val shown = minOf(dp(780).toFloat(), maxOf(available * .8f, minOf(dp(562).toFloat(), available * .89f)))
         gap = (available - shown).roundToInt().coerceAtLeast(1)
@@ -183,8 +194,9 @@ internal class BatchSyncMotion(
 
     fun switchTo(index: Int) {
         if (index == current) return
-        removeCallbacks(settle)
+        stopLift()
         val to = pages[index]
+        transitioning = true
         current = index
         position.page = index
         to.list.scrollTo(0, gap - offset + if (lifted) to.saved else 0)
@@ -194,26 +206,54 @@ internal class BatchSyncMotion(
             p.setVisible(index == i)
             p.page.animate().translationX(((i - index) * width).toFloat()).setDuration(210)
                 .setInterpolator(ease).withEndAction {
-                    if (current != i) p.page.visibility = INVISIBLE
+                    if (current != i) p.page.visibility = INVISIBLE else transitioning = false
                 }.start()
         }
     }
 
-    private fun lift(open: Boolean) {
+    private fun stopLift() {
         removeCallbacks(settle)
-        pages[current].list.smoothScrollTo(0, if (open) gap else 0)
+        val previous = liftAnimator
+        liftAnimator = null
+        previous?.cancel()
+    }
+
+    private fun lift(open: Boolean) {
+        stopLift()
+        val list = pages[current].list
+        val target = if (open) gap else 0
+        if (list.scrollY == target || !ValueAnimator.areAnimatorsEnabled()) {
+            list.scrollTo(0, target)
+            return
+        }
+        // Drive the actual scroll position on each frame. ScrollView.smoothScrollTo
+        // otherwise relies on draw-time computeScroll, which may never run.
+        val animator = ValueAnimator.ofInt(list.scrollY, target)
+        liftAnimator = animator
+        animator.duration = 210L
+        animator.interpolator = ease
+        animator.addUpdateListener { list.scrollTo(0, it.animatedValue as Int) }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (liftAnimator !== animation) return
+                list.scrollTo(0, target)
+                liftAnimator = null
+            }
+        })
+        animator.start()
     }
     private fun schedule() {
         removeCallbacks(settle)
-        if (offset in 1 until gap) postDelayed(settle, 145)
+        if (liftAnimator == null && offset in 1 until gap) postDelayed(settle, 145)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (transitioning && event.actionMasked == MotionEvent.ACTION_DOWN) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (event.y < offset) return false
                 touching = true
-                removeCallbacks(settle)
+                stopLift()
                 val p = pages[current]
                 headerStart = event.y.takeIf { it <= offset + p.heading.height }
                 topAtDown = p.list.scrollY
@@ -294,7 +334,7 @@ internal class BatchSyncMotion(
     fun dismiss() = dialog.dismiss()
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(settle)
+        stopLift()
         super.onDetachedFromWindow()
     }
 }

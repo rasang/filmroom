@@ -103,6 +103,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
             // child while this loop is cancelling the rest of the same batch.
             val remaining = jobs.value.filter { it.batch?.id == id && it.batchCancellable }
                 .sortedByDescending { it.state == ExportJobState.RUNNING }
+            // Intake owns storageLock while copying. Interrupt the copy first,
+            // before any cancellation can wait for that same lock.
+            for (job in remaining) captures[job.id]?.cancel()
             var failure: Exception? = null
             for (job in remaining) {
                 try {

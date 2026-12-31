@@ -44,6 +44,7 @@ data class EditorUiState(
     val exportProgress:ExportDisplayProgress?=null,
     internal val borderDrafts: BorderDrafts = BorderDrafts(),
     internal val batchRevision: Long = 0,
+    internal val thumbnailRevision: Long = 0,
     internal val batchIntake: Boolean = false,
     internal val batchThumbnail: Bitmap? = null,
 ) {
@@ -355,12 +356,16 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
 
     private var switchJob: Job? = null
     private var selectionEpoch = 0L
+    private var pendingPhotoId: String? = null
+    // Navigation uses the most recent request; menus and edits always use the visible photo.
+    internal val navigationPhotoId get() = pendingPhotoId ?: currentPhotoId
     internal fun settleBatchSelection() {
         stopSwitch()
         parameterDrag?.let { finishParameterDrag(it, false) }
     }
     private fun stopSwitch() {
         selectionEpoch++
+        pendingPhotoId = null
         switchJob?.cancel()
         switchJob = null
     }
@@ -374,6 +379,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         settleBatchSelection()
         if (id == currentPhotoId) return
         val epoch = selectionEpoch
+        pendingPhotoId = id
         switchJob = viewModelScope.launch {
             var next: Bitmap? = null
             var interrupted = false
@@ -419,6 +425,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         messageAttempt = mutable.value.messageAttempt + 1)
                 }
             } finally {
+                if (selectionEpoch == epoch) pendingPhotoId = null
                 next?.recycle()
                 if (interrupted && !previewSchedulerClosed && mutable.value.editable &&
                     mutable.value.photo === state.photo && renderJob?.isActive != true) renderLoadedPhoto()
@@ -426,10 +433,38 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         }
     }
 
+    private var thumbnailJob: Job? = null
+    private fun scheduleThumbnail() {
+        if (entries.size < 2 || trialActive || parameterDrag != null) return
+        val state = mutable.value
+        val frame = state.rendered ?: return
+        if (!state.canExport || history.current != state.parameters) return
+        val entry = entries[currentPhotoId] ?: return
+        thumbnailJob?.cancel()
+        thumbnailJob = viewModelScope.launch {
+            // Do not block first draw, spin up additional science work, or retain a
+            // full frame per photo. Coalesce QUICK and refinement when close together.
+            delay(48)
+            val small = withContext(Dispatchers.Default) { batchThumbnail(frame) } ?: return@launch
+            val current = mutable.value
+            if (entries[entry.id] === entry && entry.source === state.photo &&
+                current.photo === state.photo && current.rendered === frame &&
+                entry.history.current == state.parameters && current.parameters == state.parameters) {
+                entry.rendered(small, state.parameters)
+                mutable.value = current.copy(thumbnailRevision = current.thumbnailRevision + 1)
+            } else small.recycle()
+        }
+    }
+
     private fun parkCurrent() {
         val photo = mutable.value.photo ?: return
         val current = entries[photo.cacheKey] ?: return
+        thumbnailJob?.cancel()
         current.source = photo
+        val frame = mutable.value
+        if (frame.renderedParameters == current.history.current && current.snapshot().thumbnail === current.thumbnail) {
+            batchThumbnail(frame.rendered)?.let { current.rendered(it, current.history.current) }
+        }
         if (current.thumbnail == null) current.thumbnail = batchThumbnail(mutable.value.original)
         runCatching { photo.parkPreview() }
     }
@@ -1150,6 +1185,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                                 interactiveBorderKey=layerKey;interactiveBorderCache=layer
                                 mutable.value=mutable.value.copy(rendered=rendered,renderedParameters=params,renderedDiagnosticContext=diagnostic,
                                     compositionSource=filmResult,presentation=border,cropPresentation=crop,imprintPlan=imprintPlan,interactiveBorder=layer,updating=sample)
+                                if (!sample) scheduleThumbnail()
                                 disposition=PreviewDisposition.ADOPTED
                                 diagnostic.timing?.adopted(diagnostic)
                             }else{
@@ -1341,7 +1377,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                                 repository.redevelopRaw(original, params.profileCorrections, 152) else null
                             try {
                                 val source = developed?.source ?: original
-                                val thumbnail = developed?.preview ?: photo.thumbnail
+                                val thumbnail = developed?.preview ?: photo.originalThumbnail
                                 q.enqueue(source, params, format, photo.edgeFor(edge), quality, thumbnail,
                                     onAccepted = { job -> cancellation.accepted { q.requestCancel(job.id) } },
                                     batch = tag)

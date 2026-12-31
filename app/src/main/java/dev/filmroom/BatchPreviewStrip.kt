@@ -312,7 +312,7 @@ internal class BatchPreviewStrip(
 
     fun step(delta: Int) {
         val photos = model.batchPhotos
-        val index = photos.indexOfFirst { it.id == model.currentPhotoId }
+        val index = photos.indexOfFirst { it.id == model.navigationPhotoId }
         if (index < 0 || photos.size < 2) return
         val target = photos.getOrNull(index + delta)
         if (target != null) choose(target.id)
