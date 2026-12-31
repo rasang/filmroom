@@ -33,14 +33,28 @@ jobs:
           PYEOF
           rm -f /tmp/ref-release.apk
       - run: bash -n native/run-preview-regression.sh
+      - name: Prepare Robolectric platform artifacts with verified retries
+        run: |
+          set -eu
+          for version in 14-robolectric-10818077-i7 12-robolectric-7732740-i7; do
+            dest="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$version"
+            mkdir -p "$dest"
+            for ext in pom jar; do
+              file=android-all-instrumented-$version.$ext
+              url="https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented/$version/$file"
+              curl -fsSL --retry 5 --retry-all-errors "$url.sha512" -o "$dest/$file.sha512"
+              curl -fsSL --retry 5 --retry-all-errors "$url" -o "$dest/$file"
+              echo "$(cat "$dest/$file.sha512")  $dest/$file" | sha512sum --check
+            done
+          done
       - name: Verify isolated Robolectric batches with archived test fixtures
         run: |
           cat > /tmp/host.gradle <<'GRADLE'
           allprojects {
             tasks.withType(Test).configureEach {
               if (name == 'testDebugUnitTest') {
-                maxHeapSize = '2048m'
-                maxParallelForks = 2
+                maxHeapSize = '2304m'
+                maxParallelForks = 1
                 forkEvery = 18
                 jvmArgs '-XX:ActiveProcessorCount=2'
               }
