@@ -14,11 +14,13 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.animation.PathInterpolator
 import android.widget.*
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnPreDraw
 import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import dev.filmroom.ui.drawBehindDarkNavigation
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -62,6 +64,11 @@ internal class BatchSyncMotion(
     private var current = position.page
     private var gap = 1
     private var offset = 1
+    private var pageWidth = 0
+    private var pageHeight = 0
+    // In the resting sheet the round top starts below the status bar. As it lifts,
+    // extend just the background behind that bar, keeping the header in the safe area.
+    private val sheetTop get() = offset + (paddingTop * (offset.toFloat() / gap)).roundToInt()
     private var lifted = position.lift >= .5f
     private var touching = false
     private var headerStart: Float? = null
@@ -137,15 +144,19 @@ internal class BatchSyncMotion(
         setBackgroundColor(0xff242424.toInt())
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, out: Outline) {
-                val radius = minOf(offset, dp(21))
-                out.setRoundRect(0, offset, width, height + radius, radius.toFloat())
+                val top = sheetTop
+                val radius = minOf(top, dp(21))
+                out.setRoundRect(0, top, width, height + radius, radius.toFloat())
             }
         }
         clipToOutline = true
         ViewCompat.setOnApplyWindowInsetsListener(host) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            host.setPadding(bars.left, bars.top, bars.right, 0)
-            setPadding(0, 0, 0, bars.bottom)
+            // Inset the content, not the painted sheet. A docked IME and the navigation
+            // area overlap; use the maximum inset on each edge rather than adding them.
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            invalidateOutline()
             insets
         }
         host.setOnClickListener { dialog.cancel() }
@@ -175,11 +186,21 @@ internal class BatchSyncMotion(
         invalidateOutline()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        // Navigation mode or taskbar changes can resize the content without resizing the window.
+        val w = (width - paddingLeft - paddingRight).coerceAtLeast(1)
+        val h = (height - paddingTop - paddingBottom).coerceAtLeast(1)
+        if (w != pageWidth || h != pageHeight) {
+            pageWidth = w
+            pageHeight = h
+            resizePages(w, h)
+        }
+        super.onLayout(changed, l, t, r, b)
+    }
+
+    private fun resizePages(w: Int, available: Int) {
         stopLift()
         transitioning = false
-        val available = (h - paddingBottom).coerceAtLeast(1)
         val shown = minOf(dp(780).toFloat(), maxOf(available * .8f, minOf(dp(562).toFloat(), available * .89f)))
         gap = (available - shown).roundToInt().coerceAtLeast(1)
         place(((1f - position.lift) * gap).roundToInt().coerceIn(0, gap))
@@ -204,7 +225,7 @@ internal class BatchSyncMotion(
             p.page.animate().cancel()
             p.page.visibility = VISIBLE
             p.setVisible(index == i)
-            p.page.animate().translationX(((i - index) * width).toFloat()).setDuration(210)
+            p.page.animate().translationX(((i - index) * pageWidth).toFloat()).setDuration(210)
                 .setInterpolator(ease).withEndAction {
                     if (current != i) p.page.visibility = INVISIBLE else transitioning = false
                 }.start()
@@ -251,11 +272,11 @@ internal class BatchSyncMotion(
         if (transitioning && event.actionMasked == MotionEvent.ACTION_DOWN) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (event.y < offset) return false
+                if (event.y < sheetTop) return false
                 touching = true
                 stopLift()
                 val p = pages[current]
-                headerStart = event.y.takeIf { it <= offset + p.heading.height }
+                headerStart = event.y.takeIf { it <= paddingTop + offset + p.heading.height }
                 topAtDown = p.list.scrollY
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -282,6 +303,7 @@ internal class BatchSyncMotion(
         return true
     }
 
+    @Suppress("DEPRECATION")
     fun show(restoring: Boolean) {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val win = requireNotNull(dialog.window)
@@ -289,12 +311,20 @@ internal class BatchSyncMotion(
         win.setDimAmount(.60f)
         win.setWindowAnimations(0)
         win.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-        @Suppress("DEPRECATION")
         win.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR)
         win.attributes = win.attributes.apply {
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30)
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             if (Build.VERSION.SDK_INT >= 30) setFitInsetsTypes(0)
             if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
         }
+        // This full-height dialog owns its own bar appearance, independent of the editor.
+        win.drawBehindDarkNavigation()
+        win.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+        win.statusBarColor = Color.TRANSPARENT
+        win.isStatusBarContrastEnforced = false
+        WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightStatusBars = false
         win.decorView.setPadding(0, 0, 0, 0)
         dialog.setContentView(host)
         dialog.setCanceledOnTouchOutside(true)
@@ -317,9 +347,10 @@ internal class BatchSyncMotion(
             lifecycle?.removeObserver(observer)
             owner.removeOnAttachStateChangeListener(teardown)
         }
-        dialog.show()
         fun fit() = win.setLayout(if (resources.configuration.screenWidthDp >= 600) dp(560) else MATCH_PARENT, MATCH_PARENT)
         fit()
+        dialog.show()
+        ViewCompat.requestApplyInsets(host)
         host.addOnLayoutChangeListener { _, _, _, right, bottom, _, _, oldRight, oldBottom ->
             if (right != oldRight || bottom != oldBottom) fit()
         }

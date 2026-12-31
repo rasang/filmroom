@@ -13,7 +13,8 @@
     <string name="batch_queue_confirm">나머지 내보내기를 취소할까요?</string>
     <string name="batch_queue_message">저장된 사진과 원본이 유지됩니다.</string>
     <string name="batch_queue_delete">이 그룹의 기록을 삭제할까요?</string>
-    <string name="batch_queue_records">목록에서 그룹만 삭제하고 사진은 유지합니다.</string>
+    <string name="batch_queue_records">이 그룹의 기록은 %1$d개이며 저장된 사진은 %2$d장입니다.</string>
+    <string name="batch_queue_retry_warning">삭제하면 이 그룹에서 완료되지 않은 내보내기를 재개할 수 없습니다.</string>
     <string name="batch_queue_open">갤러리에서 %1$d번째 사진 보기</string>
     <string name="batch_queue_original">원본 크기</string>
     <string name="batch_queue_missing">없음</string>

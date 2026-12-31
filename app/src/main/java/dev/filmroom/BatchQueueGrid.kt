@@ -141,8 +141,12 @@ internal class BatchQueueTile(
 
     fun updateVisibility() {
         val job = latest ?: return
-        if (!host.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-            !isShown || width <= 0 || !getGlobalVisibleRect(android.graphics.Rect())) {
+        // Layout and scroll callbacks can run after onPause during the gallery transition.
+        // Freeze the current frame until onStop releases it or onResume refreshes it.
+        val state = host.lifecycle.currentState
+        if (state == Lifecycle.State.STARTED) return
+        if (state != Lifecycle.State.RESUMED || !isShown || width <= 0 ||
+            !getGlobalVisibleRect(android.graphics.Rect())) {
             release()
             return
         }

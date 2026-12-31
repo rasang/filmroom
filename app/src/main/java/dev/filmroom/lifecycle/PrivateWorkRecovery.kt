@@ -1,5 +1,6 @@
 package dev.filmroom.lifecycle
 
+import dev.filmroom.io.RawDevelopmentCache
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -22,14 +23,22 @@ object PrivateWorkRecovery {
     )
     private val nativeScratchPattern=Regex("film-native-v5-[0-9]{1,20}-[0-9]{1,39}-[0-9]{1,20}")
     private val rawPattern=Regex("(?:raw|heic)-source-$uuid\\.rgb")
-    private val rawPolicyPattern=Regex("raw-source-$uuid\\.rgb"+Regex.escape(dev.filmroom.io.RawDevelopmentCache.SUFFIX))
+    private val rawPolicyPattern=Regex("raw-source-$uuid\\.rgb"+Regex.escape(RawDevelopmentCache.SUFFIX))
     private val heicPrimaryPattern=Regex("heic-primary-[A-Za-z0-9]+\\.heic")
     private val sourcePattern=Regex("source-[A-Za-z0-9]+\\.image")
-    fun recover(cacheDir:File,filesDir:File,retainedSourceKey:String?,retainedRawKey:String?=null):Report {
+    private const val IMPRINT_SUFFIX=".imprint-time"
+    private val imprintPattern=Regex(sourcePattern.pattern+Regex.escape(IMPRINT_SUFFIX))
+    fun recover(cacheDir:File,filesDir:File,retainedSourceKey:String?,retainedRawKey:String?=null):Report =
+        recover(cacheDir,filesDir,setOfNotNull(retainedSourceKey),setOfNotNull(retainedRawKey))
+
+    internal fun recover(cacheDir:File,filesDir:File,retainedSourceKeys:Set<String>,retainedRawKeys:Set<String>):Report {
+        if(Files.isSymbolicLink(cacheDir.toPath()) || Files.isSymbolicLink(filesDir.toPath()))return Report(0,1)
         var removed=0;var failed=0
         fun deleteKnown(file:File,parent:File) {
-            // No recursion through symlinks and no arbitrary directory deletion.
-            if(file.parentFile?.canonicalFile!=parent.canonicalFile||!file.isFile)return
+            // Unlink owned links themselves, never inspect or delete their targets.
+            val path=file.toPath()
+            if(file.parentFile?.canonicalFile!=parent.canonicalFile ||
+                !(Files.isRegularFile(path,NOFOLLOW_LINKS) || Files.isSymbolicLink(path)))return
             if(file.delete())removed++ else failed++
         }
         fun deleteNativeScratch(root:File) {
@@ -58,17 +67,33 @@ object PrivateWorkRecovery {
             else if(nativeScratchPattern.matches(file.name))deleteNativeScratch(file)
         }
         val sources=File(cacheDir,"photo-sources")
-        val retained=retainedSourceKey?.takeIf{sourcePattern.matches(it)}
-        if(Files.isDirectory(sources.toPath(),NOFOLLOW_LINKS)) {
+        if(Files.isSymbolicLink(sources.toPath())) {
+            // Do not let subsequent session reopening traverse a redirected source root.
+            failed++
+        } else if(Files.isDirectory(sources.toPath(),NOFOLLOW_LINKS)) {
             val sourceEntries=sources.listFiles()
             if(sourceEntries==null)failed++
-            val retainedRaw=retainedRawKey?.takeIf{rawPattern.matches(it)}
-            val retainedPolicy=retainedRaw?.takeIf{Files.isRegularFile(File(sources,it).toPath(),NOFOLLOW_LINKS)}
-                ?.plus(dev.filmroom.io.RawDevelopmentCache.SUFFIX)
-            sourceEntries?.forEach {file->if((sourcePattern.matches(file.name)&&file.name!=retained)
-                ||(rawPattern.matches(file.name)&&file.name!=retainedRaw)
-                ||(rawPolicyPattern.matches(file.name)&&file.name!=retainedPolicy)
-                ||heicPrimaryPattern.matches(file.name))deleteKnown(file,sources)}
+            // Compare owned basenames only. Never construct a path from session data.
+            // A sidecar survives only alongside its retained regular-file owner.
+            val retained=hashSetOf<String>()
+            sourceEntries?.forEach { file ->
+                val name=file.name
+                val suffix=when {
+                    name in retainedSourceKeys && sourcePattern.matches(name) -> IMPRINT_SUFFIX
+                    name in retainedRawKeys && rawPattern.matches(name) -> RawDevelopmentCache.SUFFIX
+                    else -> return@forEach
+                }
+                if(Files.isRegularFile(file.toPath(),NOFOLLOW_LINKS)) {
+                    retained.add(name)
+                    retained.add(name+suffix)
+                }
+            }
+            sourceEntries?.forEach { file ->
+                val name=file.name
+                if(name in retained && !Files.isSymbolicLink(file.toPath()))return@forEach
+                if(sourcePattern.matches(name) || imprintPattern.matches(name) || rawPattern.matches(name) ||
+                    rawPolicyPattern.matches(name) || heicPrimaryPattern.matches(name))deleteKnown(file,sources)
+            }
         }
         val data=File(filesDir,"engine-data")
         if(Files.isDirectory(data.toPath(),NOFOLLOW_LINKS)) data.walkTopDown().maxDepth(4).onFail{_,_->failed++}.onEnter{Files.isDirectory(it.toPath(),NOFOLLOW_LINKS)&&it.canonicalFile.toPath().startsWith(data.canonicalFile.toPath())}.forEach {file->

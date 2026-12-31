@@ -1,6 +1,7 @@
 package dev.filmroom
 
 import android.app.Application
+import android.content.Context
 import dev.filmroom.lifecycle.PrivateWorkRecovery
 import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.diagnostics.*
@@ -30,11 +31,18 @@ open class FilmroomApplication:Application() {
         recoveryGate=StartupRecoveryGate(processScope){
             Diagnostics.initialize(this@FilmroomApplication)
             val cleanup=Diagnostics.begin(Operation.CLEANUP)
-            val report=runCatching{PrivateWorkRecovery.recover(cacheDir,filesDir,getSharedPreferences("local-session",0).getString("source",null),getSharedPreferences("local-session",0).getString("rawSource",null))}
+            val report=runCatching{recoverPrivateWork()}
                 .getOrElse{PrivateWorkRecovery.Report(0,1)}
             Diagnostics.event(cleanup,Stage.CLEANUP,SafeInfo(cleanupRemoved=report.removed.toLong(),cleanupUnresolved=report.failed.toLong()),if(report.failed>0)ErrorCode.CLEANUP_UNCERTAIN else null)
             Diagnostics.end(cleanup,if(report.failed==0)Outcome.SUCCESS else Outcome.FAILED)
             report
         }
     }
+}
+
+/** The restore switch controls opening the editor. Turning it off must not erase a saved session. */
+internal fun Application.recoverPrivateWork(): PrivateWorkRecovery.Report {
+    val session = getSharedPreferences("local-session", Context.MODE_PRIVATE).all
+    val (sources, linearFiles) = BatchSessionStore.retained(session)
+    return PrivateWorkRecovery.recover(cacheDir, filesDir, sources, linearFiles)
 }

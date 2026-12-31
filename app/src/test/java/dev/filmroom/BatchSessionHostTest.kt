@@ -4,12 +4,16 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Looper
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.diagnostics.ImportOrigin
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.export.ExportQueue
 import dev.filmroom.io.ExportFormat
 import dev.filmroom.model.EditHistory
+import dev.filmroom.model.EditorPreferences
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +30,223 @@ import java.io.ByteArrayOutputStream
 @Config(sdk=[29], application=Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class BatchSessionHostTest {
+    /** New owner on every launch. The previous editor really receives onCleared(). */
+    private class Session(private val app: Application) {
+        private val operation = EditorViewModel::class.java.getDeclaredField("operationJob").apply {
+            isAccessible = true
+        }
+
+        private suspend fun await(done: () -> Boolean) = withTimeout(15_000L) {
+            while (!done()) {
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
+                delay(5)
+            }
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        private suspend fun awaitOperation(vm: EditorViewModel) {
+            await { vm.state.value.startupReady && (operation.get(vm) as? Job)?.isCompleted == true }
+            // The only unavailable part on the host is the native film renderer.
+            if (vm.state.value.engineUnavailable != null) {
+                val flow = EditorViewModel::class.java.getDeclaredField("mutable")
+                    .apply { isAccessible = true }.get(vm) as MutableStateFlow<EditorUiState>
+                flow.value = flow.value.copy(engineUnavailable = null)
+                if (vm.currentPhotoId.isNotEmpty()) vm.renderLoadedPhoto()
+            }
+            if (vm.currentPhotoId.isNotEmpty()) await { vm.state.value.canExport }
+        }
+
+        suspend fun <T> launchEditor(block: suspend (EditorViewModel) -> T): T {
+            val owner = object : ViewModelStoreOwner {
+                override val viewModelStore = ViewModelStore()
+            }
+            try {
+                val vm = ViewModelProvider(owner, ViewModelProvider.AndroidViewModelFactory(app))[EditorViewModel::class.java]
+                vm.localDetailEnabled = false
+                vm.borderMemorySnapshot = { NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false) }
+                vm.renderPreview = { b, _, _, _ -> b.copy(Bitmap.Config.ARGB_8888, false) }
+                vm.detailPreviewEdge = { 96 }
+                awaitOperation(vm)
+                return block(vm)
+            } finally {
+                owner.viewModelStore.clear()
+            }
+        }
+
+        suspend fun importThree(vm: EditorViewModel): List<BatchPhoto> {
+            val inputs = listOf(0xffb13026, 0xff23ac72, 0xff2266bb).mapIndexed { i, color ->
+                val png = Bitmap.createBitmap(96 + i, 64, Bitmap.Config.ARGB_8888)
+                png.eraseColor(color.toInt())
+                val bytes = ByteArrayOutputStream()
+                assertTrue(png.compress(Bitmap.CompressFormat.PNG, 100, bytes))
+                png.recycle()
+                Uri.parse("content://batch-restart-test/photo$i.png").also {
+                    shadowOf(app.contentResolver).registerInputStream(it, bytes.toByteArray().inputStream())
+                }
+            }
+            vm.importPhotos(inputs, ImportOrigin.UNKNOWN)
+            awaitOperation(vm)
+            val photos = vm.batchPhotos
+            assertEquals(vm.state.value.message, listOf(96,97,98), photos.map { it.source.originalWidth })
+            assertEquals(3, photos.map { it.id }.distinct().size)
+            return photos
+        }
+
+        suspend fun select(vm: EditorViewModel, photo: BatchPhoto) {
+            vm.selectBatchPhoto(photo.id)
+            await { vm.currentPhotoId == photo.id && vm.state.value.canExport }
+            assertEquals(photo.source.originalWidth, vm.state.value.original?.width)
+            assertEquals(photo.parameters, vm.state.value.parameters)
+        }
+
+        suspend fun edit(vm: EditorViewModel, brightness: Float) {
+            vm.parameters(vm.state.value.parameters.copy(brightness = brightness))
+            await { vm.state.value.canExport }
+            assertEquals(brightness, vm.state.value.parameters.brightness, 0f)
+        }
+
+        suspend fun removeCurrent(vm: EditorViewModel, next: BatchPhoto) {
+            vm.removeBatchPhoto(vm.currentPhotoId)
+            await { vm.currentPhotoId == next.id && vm.state.value.canExport }
+        }
+
+        fun disableRestore() { EditorPreferences(app).restoreLastPhoto = false }
+    }
+
+    private fun restartScenario(test: suspend Session.() -> Unit) = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val preferences = EditorPreferences(app)
+        val previous = preferences.restoreLastPhoto
+        val session = app.getSharedPreferences("local-session", 0)
+        session.edit().clear().commit()
+        org.robolectric.shadows.ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000)
+        org.robolectric.shadows.ShadowStatFs.registerStats(app.cacheDir.path,4096,1_000_000,1_000_000)
+        try {
+            preferences.restoreLastPhoto = true
+            Session(app).test()
+        } finally {
+            preferences.restoreLastPhoto = previous
+            session.edit().clear().commit()
+        }
+    }
+
+    @Test fun restartPreservesOrderSelectionIndependentEditsAndInactiveSync() = restartScenario {
+        val saved = launchEditor { vm ->
+            val (_, b, c) = importThree(vm)
+            edit(vm, .25f)
+            select(vm, c)
+            edit(vm, .75f)
+            select(vm, b)
+            edit(vm, .5f)
+            vm.batchPhotos
+        }
+        assertTrue(saved.all { it.source.localFile.isFile })
+        val synced = launchEditor { vm ->
+            val restored = vm.batchPhotos
+            assertEquals(saved.map { it.id }, restored.map { it.id })
+            assertEquals(saved.map { it.parameters }, restored.map { it.parameters })
+            assertEquals(saved[1].id, vm.currentPhotoId)
+            assertEquals(saved[1].parameters, vm.state.value.parameters)
+            restored.zip(saved).forEach { (now, old) -> assertNotSame(old.source, now.source) }
+            for (photo in listOf(saved[2], saved[0], saved[1])) select(vm, photo)
+            // Do not switch or edit the active photo after syncing an inactive target.
+            vm.applyBatchSync(mapOf(saved[0].id to saved[0].parameters.copy(contrast = 1.25f)))
+            assertEquals(listOf(1.25f, 1f, 1f), vm.batchPhotos.map { it.parameters.contrast })
+            vm.batchPhotos
+        }
+        launchEditor { vm ->
+            assertEquals(saved[1].id, vm.currentPhotoId)
+            assertEquals(synced.map { it.parameters }, vm.batchPhotos.map { it.parameters })
+            assertEquals(saved[2].parameters, vm.batchPhotos[2].parameters)
+            select(vm, synced[0])
+        }
+    }
+
+    @Test fun copyingFromHeldPhotoCanUpdateTheVisiblePhotoAndUndoAsOneStep() = restartScenario {
+        val saved = launchEditor { vm ->
+            val (a, b, c) = importThree(vm)
+            select(vm, b)
+            edit(vm, .75f)
+            select(vm, a)
+            val from = vm.batchPhotos[1].parameters
+            vm.applyBatchSync(mapOf(a.id to from, b.id to a.parameters, c.id to from), b.id)
+            assertEquals(a.id, vm.currentPhotoId)
+            assertEquals(from, vm.state.value.parameters)
+            assertEquals(listOf(from, from, from), vm.batchPhotos.map { it.parameters })
+            vm.undo()
+            assertEquals(a.parameters, vm.state.value.parameters)
+            assertEquals(listOf(a.parameters, from, c.parameters), vm.batchPhotos.map { it.parameters })
+            vm.redo()
+            assertEquals(from, vm.state.value.parameters)
+            vm.batchPhotos
+        }
+        launchEditor { vm ->
+            assertEquals(saved[0].id, vm.currentPhotoId)
+            assertEquals(saved.map { it.parameters }, vm.batchPhotos.map { it.parameters })
+        }
+    }
+
+    @Test fun removingInactiveThenCurrentPhotoSurvivesRestartEvenWithLeasedInput() = restartScenario {
+        val saved = launchEditor { vm -> importThree(vm) }
+        val (a, b, c) = saved
+        val lease = launchEditor { vm ->
+            val source = vm.batchPhotos.single { it.id == b.id }.source
+            source.retainDetailSource().also {
+                vm.removeBatchPhoto(b.id)
+                assertEquals(listOf(a.id, c.id), vm.batchPhotos.map { it.id })
+            }
+        }
+        try {
+            // A reader keeps the removed file alive. Only the saved membership can hide it.
+            assertTrue(b.source.localFile.isFile)
+            launchEditor { vm ->
+                assertEquals(listOf(a.id, c.id), vm.batchPhotos.map { it.id })
+                assertEquals(a.id, vm.currentPhotoId)
+                removeCurrent(vm, c)
+            }
+            launchEditor { vm ->
+                assertEquals(listOf(c.id), vm.batchPhotos.map { it.id })
+                assertEquals(c.id, vm.currentPhotoId)
+            }
+        } finally { lease.close() }
+    }
+
+    @Test fun missingActiveFileFallsBackToFirstSurvivorAndMissingSiblingDoesNotBlockIt() = restartScenario {
+        val saved = launchEditor { vm ->
+            val (_, b, _) = importThree(vm)
+            edit(vm, .25f)
+            select(vm, b)
+            edit(vm, .5f)
+            vm.batchPhotos
+        }
+        val (a, b, c) = saved
+        assertTrue(b.source.localFile.delete())
+        launchEditor { vm ->
+            assertEquals(listOf(a.id, c.id), vm.batchPhotos.map { it.id })
+            assertEquals(a.id, vm.currentPhotoId)
+            assertEquals(a.parameters, vm.state.value.parameters)
+            select(vm, c)
+        }
+        assertTrue(a.source.localFile.delete())
+        launchEditor { vm ->
+            assertEquals(listOf(c.id), vm.batchPhotos.map { it.id })
+            assertEquals(c.id, vm.currentPhotoId)
+            assertEquals(c.parameters, vm.state.value.parameters)
+        }
+    }
+
+    @Test fun disabledRestoreSkipsBothSavedBatchAndActivePhoto() = restartScenario {
+        val saved = launchEditor { vm -> importThree(vm) }
+        assertTrue(saved.all { it.source.localFile.isFile })
+        disableRestore()
+        launchEditor { vm ->
+            assertTrue(vm.batchPhotos.isEmpty())
+            assertNull(vm.state.value.photo)
+            assertNull(vm.state.value.original)
+            assertFalse(vm.state.value.restoreRetryAvailable)
+        }
+    }
+
     @Test fun groupUndoThenDivergeAndForgetOneTarget() {
         val t = BatchTimeline()
         val h = mapOf("a" to EditHistory(), "b" to EditHistory(), "c" to EditHistory())

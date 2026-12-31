@@ -1,11 +1,10 @@
 <resources>
-    <string name="bp_sync">同步</string>
-    <string name="bp_sync_hint">同步当前参数到其他照片</string>
     <string name="bp_collapse">收起</string>
     <string name="bp_collapse_hint">收起照片条</string>
     <string name="bp_expand">展开照片条</string>
     <string name="bp_add">添加照片</string>
     <string name="bp_manage">管理照片</string>
+    <string name="bp_group_only">从本组删除</string>
     <string name="bp_first">已经是第一张</string>
     <string name="bp_last">已经是最后一张</string>
     <string name="bp_swipe">原始倍率下左右滑动切图</string>

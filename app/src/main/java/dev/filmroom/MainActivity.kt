@@ -645,15 +645,17 @@ class MainActivity:ComponentActivity() {
         frame.liveStage={homeMotionStage}
         compare.setOnTouchListener { _,event->handleCompareTouch(event) }
         batchStrip=BatchPreviewStrip(this,model,frame,infoButton,recipeButton,homeMotionButton,compare,
-            refreshCancel,addPhotos={settleHomeMotion();importDialog()},synchronize={
+            refreshCancel,addPhotos={settleHomeMotion();importDialog()},copyParameters={ sourceId ->
                 val state=model.state.value
                 if(state.editable && !state.compositionEditing && !dragging){
                     settleHomeMotion()
-                    model.settleBatchSelection()
-                    openEditorSync(this, model)
+                    openEditorSync(this, model, sourceId = sourceId)
                 }
             })
         batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)
+        batchPanel.onResizeChanged = { moving ->
+            (homeMotionStage as? HomeMotionStage)?.deferResize = moving
+        }
         photo.onPreviewTap={if(batchPanel.canFoldOnTap() && canSwipePreview())batchStrip.collapse()}
 
         val toolColumn=object : LinearLayout(this) {
@@ -946,7 +948,11 @@ class MainActivity:ComponentActivity() {
                     retained.replaceSnapshot(snapshot){applied->
                         if(epoch==homeMotionEpoch && homeMotion===retained){
                             homeMotionPreparingState=null
-                            if(applied){homeMotionState=s;if(homeMotionRequestedAutoplay)retained.replay()}
+                            if(applied){
+                                homeMotionState=s
+                                if(batchPanel.resizing)homeMotionStage?.requestLayout()
+                                if(homeMotionRequestedAutoplay)retained.replay()
+                            }
                             else toast(dev.filmroom.i18n.L10n.text(R.string.home_motion_error))
                         }
                     }
@@ -963,7 +969,8 @@ class MainActivity:ComponentActivity() {
                     // Hide ordinary-photo detail and speculative prewarm, not the editor's
                     // whole-frame refinement: the visible Live cover also needs its sharp frame.
                     updateViewportVisibility();model.setPrewarmForeground(false)
-                    val stage=HomeMotionStage(this@MainActivity,kind,snapshot.result.width,snapshot.result.height,player)
+                    val stage=HomeMotionStage(this@MainActivity,player) { player.sceneAspect }
+                    stage.deferResize = batchPanel.resizing
                     homeMotionStage=stage
                     homeMotionFrame.addView(stage,1,FrameLayout.LayoutParams(-1,-1).apply{bottomMargin=(photo.layoutParams as FrameLayout.LayoutParams).bottomMargin})
                     player.isClickable=false
