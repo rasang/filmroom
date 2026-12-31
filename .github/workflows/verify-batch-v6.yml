@@ -1,4 +1,4 @@
-name: Filmroom native batch export verification
+name: Filmroom history restart and preview verification
 on:
   push:
     branches: ['review/batch-v6-4e956d9']
@@ -53,25 +53,29 @@ jobs:
               done
             done
           done
-      - name: Build Linux JNI engine
+      - name: Run opt-in history persistence and rendering tests
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup toolchain install 1.94.0 --profile minimal
-          cd native
-          cargo +1.88.0 build -p film-engine --locked --release --features precision-f64 --lib -j 3
-      - name: Build libjxl and codecs for Linux
-        run: |
-          set -eo pipefail
-          prefix=$(LIBJXL_JOBS=3 bash third-party/libjxl/build.sh host)
-          cd codecs
-          FILM_JXL_PREFIX="$prefix" cargo +1.94.0 build --locked --offline --release --lib -j 3
-      - name: Run real engine, encoder and batch queue
-        run: |
-          export FILMROOM_HOST_JNI_DIR="$RUNNER_TEMP/filmroom"
-          mkdir -p "$FILMROOM_HOST_JNI_DIR"
-          ln -s "$PWD/native/target/release/libfilm_engine.so" "$FILMROOM_HOST_JNI_DIR/"
-          ln -s "$PWD/codecs/target/release/libfilm_codecs.so" "$FILMROOM_HOST_JNI_DIR/"
-          bash gradlew --max-workers=2 -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests '*RealNativeExportQueueHostTest'
+          export HISTORY_RESTART_ROOT="$RUNNER_TEMP/queue-restart"
+          export HISTORY_OUT="$RUNNER_TEMP/queue-ui"
+          export FILMROOM_CROP_VIEW_QA_DIR="$RUNNER_TEMP/crop-ui"
+          mkdir -p "$HISTORY_RESTART_ROOT" "$HISTORY_OUT" "$FILMROOM_CROP_VIEW_QA_DIR"
+          run_test() {
+            bash gradlew --max-workers=2 :app:testDebugUnitTest --tests "$1"
+            python3 - <<'PY'
+          from glob import glob
+          import xml.etree.ElementTree as ET
+          files = glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")
+          assert len(files)==1
+          t=ET.parse(files[0]).getroot()
+          print(t.attrib["name"],t.attrib["tests"],t.attrib["failures"],t.attrib["errors"])
+          assert int(t.attrib["tests"]) > 0 and int(t.attrib["skipped"]) == 0
+          PY
+          }
+          run_test '*ExportHistoryRestartWriteHostTest'
+          run_test '*ExportHistoryRestartReadHostTest'
+          run_test '*CropViewVisualAndRoiHostTest.actualPhotoViewVisualSheetOptional'
+          export HISTORY_PREVIEW_PHOTO="$FILMROOM_CROP_VIEW_QA_DIR/contact-sheet.png"
+          run_test '*ExportHistoryProductionPreviewHostTest'
       - name: Test summary
         if: always()
         run: |
