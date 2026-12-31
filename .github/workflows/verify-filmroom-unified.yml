@@ -99,7 +99,7 @@ jobs:
           cd native
           export FILMROOM_REQUIRE_GPU_SMOKE=1
           cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis prepared_front_matches_resident --test-threads=1 --nocapture
-          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis --ignored --test-threads=1 --nocapture
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis real_gpu_export_halation_axis --ignored --test-threads=1 --nocapture
 
       - if: always()
         run: |
@@ -157,4 +157,77 @@ jobs:
                           a=[x for x in s.text.splitlines() if 'CURRENT120 PARITY PASS' in x]
                           print('CURRENT120 cases',len(a),'last',a[-1])
               print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
+          PY
+  comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        stock: [cinestill_800t, kodak_trix]
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      WGPU_BACKEND: vulkan
+      FILMROOM_TRIAL_STOCK: ${{ matrix.stock }}
+      FILMROOM_TRIAL_50MP: 1
+      XDG_RUNTIME_DIR: /tmp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: baseline
+          ref: 428e8c6c12820dff670053adfae0b92b48be6d11
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: unified-rust-21-${{ github.sha }}
+          restore-keys: unified-rust-21-
+      - run: |
+          if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
+          python3 -m venv /tmp/pairpy
+          /tmp/pairpy/bin/pip install --quiet numpy
+      - name: Build cold reference and candidate
+        run: |
+          set -eu
+          root=native/crates/film-engine/src
+          cp candidate/$root/gpu_export_pair.rs baseline/$root/
+          printf '\n#[cfg(test)]\n#[path="gpu_export_pair.rs"]\nmod paired;\n' >> baseline/$root/gpu_export.rs
+          export CARGO_TARGET_DIR="$PWD/native/target"
+          for part in baseline candidate; do
+            (cd "$part/native" && cargo clean -p film-engine -p spektrafilm-gpu -p spektrafilm-core --locked)
+            (cd "$part/native" && cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib --no-run --message-format=json >build.json)
+            cp "$(python3 -c 'import sys,json;print(next(o["executable"] for o in map(json.loads,sys.stdin) if o.get("executable")))' < "$part/native/build.json")" "$part/test"
+          done
+      - name: Compare identical 50.3 MP sources with separate processes, caches and checkpoint roots
+        run: |
+          set -eu
+          for part in baseline candidate; do
+            export FILMROOM_TRIAL_DIR="$RUNNER_TEMP/$part"
+            (cd "$part/native/crates/film-engine" && "$GITHUB_WORKSPACE/$part/test" paired_cold_export_fixture --ignored --test-threads=1 --nocapture)
+          done
+          cd "$RUNNER_TEMP"
+          /tmp/pairpy/bin/python - <<'PY'
+          import numpy as np
+          a,b=[np.memmap(p+"/output",mode="r",dtype="<f4") for p in ("baseline","candidate")]
+          assert len(a)==len(b)==6144*8192*3
+          def code(x):
+              v=x.clip(0.,1.).astype(float)
+              return np.where(v<=.0031308,12.92*v,1.055*v**(1/2.4)-.055)*255
+          maxc=0; total=0; over=0; linear=0; changed=0
+          for i in range(0,len(a),1048576):
+              x,y=a[i:i+1048576],b[i:i+1048576]
+              assert np.isfinite(x).all() and np.isfinite(y).all()
+              changed+=np.count_nonzero(x!=y)
+              linear=max(linear,np.abs(x-y).max())
+              err=np.abs(code(x)-code(y))
+              maxc=max(maxc,err.max());total+=err.sum();over+=np.count_nonzero(err>1.)
+          print('PAIR_CODES',maxc,total/len(a),over,'max linear',linear,'changed',changed)
+          assert maxc<=1 and total/len(a)<=.05
           PY

@@ -229,7 +229,7 @@ impl Bands {
         let mut peak = self.pixels * 64 + 4 * MIB;
         let rows = u64::from(self.rows.min(self.height));
         peak += w * 12 * (rows + 4); // signed sums and a far-source box
-        peak += w * 2 * (std::mem::size_of::<(usize,usize,f32)>() as u64 + 4); // indices + two lines
+        peak += w * 2 * (std::mem::size_of::<Column>() as u64 + 4); // indices + two lines
         for (i, &d) in FACTORS.iter().enumerate() {
             if i == 0 || self.ahead[i] != 0 {
                 peak += u64::from(self.grid_rows(i)) * u64::from(self.width.div_ceil(d)) * 12;
@@ -447,16 +447,19 @@ impl History {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// A reduced row has at most 20,000 samples. Pack both indices together
+// to keep the per-column bilinear table small, without quantizing weights.
+#[derive(Clone, Copy)]
+struct Column(u16, u16, f32);
+
 fn accumulate(term:Term, filtered:&[f32], y:u32, width:u32, sums:&mut [f32],
-    columns:&[(usize,usize,f32)], check:&mut impl FnMut()->bool) -> io::Result<()> {
+    columns:&[Column], check:&mut impl FnMut()->bool) -> io::Result<()> {
     let p = term.grid;
-    let c = term.channel as usize;
-    let stride = width as usize * 3;
+    let stride = width as usize;
     if p.factor == 1 {
-        for (row,source) in sums.chunks_exact_mut(stride).zip(filtered.chunks_exact(width as usize)) {
+        for (row,source) in sums.chunks_exact_mut(stride).zip(filtered.chunks_exact(stride)) {
             cancelled(check)?;
-            for (rgb, &v) in row.chunks_exact_mut(3).zip(source) { rgb[c] += term.weight*v; }
+            for (sum, &v) in row.iter_mut().zip(source) { *sum += term.weight*v; }
         }
         return Ok(());
     }
@@ -464,9 +467,10 @@ fn accumulate(term:Term, filtered:&[f32], y:u32, width:u32, sums:&mut [f32],
     let mut upper = zeros(width as usize)?;
     let mut lower = zeros(width as usize)?;
     let fill = |idx:usize, dest:&mut [f32]| {
-        let line = &filtered[(idx-first)*p.width as usize..];
-        for (v, &(a,b,t)) in dest.iter_mut().zip(columns) {
-            *v = line[a]*(1.-t) + line[b]*t;
+        let start = (idx-first)*p.width as usize;
+        let line = &filtered[start..start+p.width as usize];
+        for (v, &Column(a,b,t)) in dest.iter_mut().zip(columns) {
+            *v = line[a as usize]*(1.-t) + line[b as usize]*t;
         }
     };
     let mut top = usize::MAX;
@@ -485,8 +489,8 @@ fn accumulate(term:Term, filtered:&[f32], y:u32, width:u32, sums:&mut [f32],
             fill(b,&mut lower);
             bottom = b;
         }
-        for ((rgb,&u),&l) in row.chunks_exact_mut(3).zip(&upper).zip(&lower) {
-            rgb[c] += term.weight*(u*(1.-weight)+l*weight);
+        for ((sum,&u),&l) in row.iter_mut().zip(&upper).zip(&lower) {
+            *sum += term.weight*(u*(1.-weight)+l*weight);
         }
     }
     Ok(())
@@ -511,8 +515,10 @@ impl Bands {
             let w = self.width.div_ceil(d);
             let enabled = self.ahead[i] != 0;
             grids.push(Input::new(w, if enabled { self.grid_rows(i) } else { 0 })?);
-            columns.push(if enabled { (0..self.width).map(|x|sample_axis(x,w,d)).collect() }
-                else { Vec::new() });
+            columns.push(if enabled { (0..self.width).map(|x| {
+                let (a,b,t)=sample_axis(x,w,d);
+                Column(a as u16,b as u16,t)
+            }).collect() } else { Vec::new() });
         }
         let mut states = Vec::with_capacity(self.terms.len());
         for &term in &self.terms {
@@ -533,27 +539,36 @@ impl Bands {
                 smaller[i-1].reduce(&mut src,&raw[0],d,self.height,until,
                     self.far && d==4,&mut metrics,check)?;
             }
-            // The signed components remain in their original order. Do not
-            // move the nonnegative clamp into the individual convolutions.
+            // Each term walks a contiguous channel, retaining signed order.
+            // Interleave RGB just once, when the finished rows are written.
+            let area=band.len()/3;
             for (state, &term) in states.iter_mut().zip(&self.terms) {
                 let i = term.grid.factor.trailing_zeros() as usize;
                 let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
                 let filtered = state.evaluate(term,&grids[i],y,cover,check,&mut metrics,blur)?;
-                accumulate(term,&filtered,y,self.width,band,&columns[i],check)?;
+                let offset=term.channel as usize*area;
+                accumulate(term,&filtered,y,self.width,&mut band[offset..offset+area],&columns[i],check)?;
             }
             if !spektrafilm_gpu::finite_f32(band) { return Err(invalid("Nonfinite physical accumulator")); }
-            for (index,row) in band.chunks_exact_mut(stride).enumerate() {
-                cancelled(check)?;
-                let source = grids[0].row(y + index as u32);
-                for (rgb,original) in row.chunks_exact_mut(3).zip(source.chunks_exact(3)) {
-                    for c in 0..3 {
-                        let v = original[c] + scale[c]*rgb[c].max(0.);
-                        rgb[c] = if renormalize { v*(1./(1.+scale[c])) } else { v };
+            // The far box is gone, so its four-row allowance is available
+            // again. Keep a small, sequential output buffer without a full
+            // second RGB copy. Preserve the reference final-only clamp.
+            let mut output_rows=zeros(stride*4)?;
+            let norm=scale.map(|s|1./(1.+s));
+            for first in (y..end).step_by(4) {
+                let chunk=&mut output_rows[..(end-first).min(4) as usize*stride];
+                for (index,row) in chunk.chunks_exact_mut(stride).enumerate() {
+                    cancelled(check)?;
+                    let at=first+index as u32;
+                    let source=grids[0].row(at);
+                    let base=(at-y) as usize*self.width as usize;
+                    for (x,(rgb,original)) in row.chunks_exact_mut(3).zip(source.chunks_exact(3)).enumerate() {
+                        for c in 0..3 {
+                            let v=original[c]+scale[c]*band[c*area+base+x].max(0.);
+                            rgb[c]=if renormalize {v*norm[c]} else {v};
+                        }
                     }
                 }
-            }
-            for chunk in band.chunks(256*1024) {
-                cancelled(check)?;
                 if !spektrafilm_gpu::finite_f32(chunk) { return Err(invalid("Nonfinite physical output")); }
                 dst.write_all(bytemuck::cast_slice(chunk))?;
                 metrics.bytes_written += chunk.len() as u64 * 4;
@@ -720,7 +735,7 @@ mod tests {
         let plan=Bands::plan(w,h,&film(35.),65536,true).unwrap();
         let interrupted=std::cell::Cell::new(false);
         let run=|mode|plan.render(&input,&output,[1.;3],true,&mut ||interrupted.get(),&mut |_,t| {
-            let len = t.kept as usize * if t.axis==Axis::Horizontal {t.height} else {t.width} as usize
+            let len = t.kept as usize * (if t.axis==Axis::Horizontal {t.height} else {t.width}) as usize
                 + t.pair.map_or(0,|[_,tail]| (tail*t.width) as usize);
             if mode==1 { return Ok(vec![f32::NAN;len]); }
             if mode==4 { return Ok(vec![0.;len-1]); }
@@ -743,41 +758,72 @@ mod tests {
     #[test]
     #[ignore="requires real Vulkan adapter"]
     fn real_gpu_streamed_physical_matches_spools() {
+        compare_to_spools(173,257,65536,true);
+    }
+
+    #[test]
+    #[ignore="requires Vulkan and at least 3 GiB of scratch space"]
+    fn real_gpu_50mp_physical_bands_match_separate_spools() {
+        compare_to_spools(6144,8192,1024*1024,false);
+    }
+
+    fn compare_to_spools(w:u32,h:u32,pixels:u64,force_split:bool) {
         let gpu=spektrafilm_gpu::wgpu_backend::WgpuBackend::new().expect("Vulkan adapter required");
-        let (w,h)=(173,257);
         let components=film(35.);
         let dir=source(w,h);
         let input=dir.0.join("in");
         let old=dir.0.join("old");
         let new=dir.0.join("new");
-        let mut p=Bands::plan(w,h,&components,65536,true).unwrap();
-        p.rows=64;
-        p.pixels=16*1024; // force paired and ordinary strips on the same frame
-        p.calls=p.cost().unwrap().calls;
+        let mut p=Bands::plan(w,h,&components,pixels,true).unwrap();
+        if force_split {
+            p.rows=64;
+            p.pixels=16*1024; // force paired and ordinary strips on the same frame
+            p.calls=p.cost().unwrap().calls;
+        }
+        let budget=pixels*64+MIB;
         let scale=[0.3,0.03,0.003];
         let t=std::time::Instant::now();
-        let a=super::super::physical(&input,&old,w,h,&components,scale,true,65536,true,
+        let a=super::super::physical(&input,&old,w,h,&components,scale,true,pixels,true,
             &mut ||false,&mut |v,w,h,sigma,axis,_,_|gpu.physical_blur_axis(v,w,h,sigma,
-                axis==Axis::Horizontal,8*MIB,&mut ||true).ok_or_else(||invalid("axis failed"))).unwrap();
+                axis==Axis::Horizontal,budget,&mut ||true).ok_or_else(||invalid("axis failed"))).unwrap();
         let ta=t.elapsed();
+        eprintln!("PHYSICAL_SPOOLS {w}x{h} disk={ta:?} calls={}",a.directional_tiles);
         let t=std::time::Instant::now();
+        let before=gpu.thread_submits();
         let _scope=gpu.preview_constants_scope();
         let (mut pairs,mut singles,mut overlap)=(0,0,0);
+        let mut samples=0u64;
         let b=p.render(&input,&new,scale,true,&mut ||false,&mut |v,t| {
             if let Some([head,_])=t.pair {
                 pairs+=1;
                 if head>0 { overlap+=1; }
             } else { singles+=1; }
-            gpu.export_physical_blur_axis(v,t.width,t.height,t.sigma,t.axis==Axis::Horizontal,
-                [t.start,t.kept],t.pair,8*MIB,&mut ||true,(t.component,t.channel))
-                .ok_or_else(||invalid("windowed axis failed"))
+            let out=gpu.export_physical_blur_axis(v,t.width,t.height,t.sigma,t.axis==Axis::Horizontal,
+                [t.start,t.kept],t.pair,budget,&mut ||true,(t.component,t.channel))
+                .ok_or_else(||invalid("windowed axis failed"))?;
+            samples+=(v.len()+out.len()) as u64;
+            Ok(out)
         }).unwrap();
-        assert!(pairs>0 && singles>0 && overlap>0);
         let tb=t.elapsed();
-        let (a_bytes,b_bytes)=(fs::read(old).unwrap(),fs::read(new).unwrap());
-        assert_eq!(a_bytes.len(),b_bytes.len());
-        assert_eq!(a_bytes.iter().zip(&b_bytes).position(|(x,y)|x!=y),None);
-        eprintln!("PHYSICAL_VULKAN_AB disk={ta:?} bands={tb:?} pairs={pairs} singles={singles} carried={overlap} disk_io={} bands_io={}",
-            a.bytes_read+a.bytes_written,b.bytes_read+b.bytes_written);
+        let cost=p.cost().unwrap();
+        assert_eq!(samples,cost.samples);
+        assert_eq!(gpu.thread_submits()-before,u64::from(cost.submits));
+        assert!(pairs>0 && (!force_split || singles>0) && overlap>0);
+        let mut old=File::open(old).unwrap();
+        let mut new=File::open(new).unwrap();
+        let bytes=u64::from(w)*u64::from(h)*12;
+        let mut expected=vec![0u8;MIB as usize];
+        let mut got=vec![0u8;expected.len()];
+        assert_eq!(old.metadata().unwrap().len(),bytes);
+        assert_eq!(new.metadata().unwrap().len(),bytes);
+        for at in (0..bytes).step_by(expected.len()) {
+            let n=(bytes-at).min(MIB) as usize;
+            old.read_exact(&mut expected[..n]).unwrap();
+            new.read_exact(&mut got[..n]).unwrap();
+            let mismatch=expected[..n].iter().zip(&got[..n]).position(|(x,y)|x!=y);
+            assert_eq!(mismatch.map(|i|at+i as u64),None,"first differing byte");
+        }
+        eprintln!("PHYSICAL_VULKAN_AB {w}x{h} disk={ta:?} bands={tb:?} pairs={pairs} singles={singles} carried={overlap} disk_io={} bands_io={} transfer={} submits={} exact_bytes={bytes}",
+            a.bytes_read+a.bytes_written,b.bytes_read+b.bytes_written,samples*4,cost.submits);
     }
 }

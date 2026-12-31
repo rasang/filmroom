@@ -70,14 +70,21 @@ fn read_image(file:&mut File,w:u32,y:u32,h:u32)->Option<ImageBuf>{
 /// small row is resident. Division happens after every full-resolution tap.
 fn add_tile(file:&mut File,sw:u32,d:u32,tap:&ImageBuf,tx:u32,ty:u32,core:[u32;4])->Option<()>{
     let [x0,y0,x1,y1]=core;
+    if d==0 || x0>=x1 || y0>=y1 || x0<tx || y0<ty || x1-tx>tap.width || y1-ty>tap.height
+        || x1.div_ceil(d)>sw {return None;}
+    // Adjacent tiles may share an edge cell. Preserve the old sum for
+    // precisely the covered columns, including an incomplete right cell.
+    let first=x0/d;
+    let cells=x1.div_ceil(d)-first;
     for sy in y0/d..=(y1-1)/d {
-        let mut row=read_f64(file,u64::from(sy)*u64::from(sw)*24,sw as usize*3)?;
+        let offset=(u64::from(sy)*u64::from(sw)+u64::from(first))*24;
+        let mut row=read_f64(file,offset,cells as usize*3)?;
         for y in y0.max(sy*d)..y1.min((sy+1)*d){for x in x0..x1{
             let src=((y-ty)as usize*tap.width as usize+(x-tx)as usize)*3;
-            let dst=(x/d)as usize*3;
+            let dst=(x/d-first)as usize*3;
             for c in 0..3{row[dst+c]+=tap.data[src+c]as f64;}
         }}
-        write_f64(file,u64::from(sy)*u64::from(sw)*24,&row)?;
+        write_f64(file,offset,&row)?;
     }Some(())
 }
 fn finish_downsample(file:&mut File,w:u32,h:u32,p:&spektrafilm_gpu::DiffusionGpuPlan,check:&mut impl FnMut()->bool)->Option<()>{

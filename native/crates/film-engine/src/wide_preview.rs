@@ -278,7 +278,7 @@ pub(crate) struct Work {
 }
 
 // Move a checked source allocation directly to the next overlapping
-// FilmLog read in the same call. Never copy it into a long-lived cache.
+// FilmLog read. The owning stage may retain the allocation in its budget.
 pub(crate) type PreviousSource = Option<([u32;4], Vec<f32>)>;
 
 /// A serial original-grid session can carry a single allocation from
@@ -292,6 +292,24 @@ pub(crate) struct Continuation {
 
 impl Continuation {
     pub(crate) fn bytes(&self) -> usize { self.pixels.capacity()*4 }
+
+    // A snake and its reverse have identical internal overlaps. Pick the
+    // end nearest the last real miss, ignoring log hits and tiny strips.
+    fn orient(&self,missing:&mut [Area],full:[u32;2],halo:u32) {
+        let reuse=|cell:Area| {
+            let request=cell.expand(halo,full);
+            if self.scattered {
+                request.aligned(full,4).edge_strip(self.area,12).map_or(0,|(a,_)|a.len())
+            } else if request.len()*3<=self.pixels.capacity() {
+                request.clip(self.area).len()
+            } else {0}
+        };
+        if let (Some(&first),Some(&last))=(missing.first(),missing.last())
+            && reuse(last)>reuse(first)
+        {
+            missing.reverse();
+        }
+    }
 }
 
 fn snake(cells: &mut [Area]) {
@@ -430,23 +448,7 @@ impl Cache {
         if rolling {
             snake(&mut missing);
             if let Some(prior)=continuation.take().filter(|v|v.scattered==roll_raw) {
-                // A snake and its reverse have identical internal overlaps.
-                // Pick the end nearest the last real miss, ignoring log hits.
-                let reuse=|cell:Area| {
-                    if roll_raw {
-                        let request=cell.expand(raw_halo,full).aligned(full,4);
-                        request.edge_strip(prior.area,12).map_or(0,|(a,_)|a.len())
-                    } else {
-                        let request=cell.expand(front,full);
-                        if request.len()*3>prior.pixels.capacity() {0}
-                        else {request.clip(prior.area).len()}
-                    }
-                };
-                if let (Some(&first),Some(&last))=(missing.first(),missing.last())
-                    && reuse(last)>reuse(first)
-                {
-                    missing.reverse();
-                }
+                prior.orient(&mut missing,full,if roll_raw {raw_halo} else {front});
                 if roll_raw { previous_raw=Some((prior.area,prior.pixels)); }
                 else { pass.previous=Some((prior.area.rect(),prior.pixels)); }
             }
@@ -1063,6 +1065,33 @@ mod tests {
         for bad in [cell,Area{x:100,y:96,w:16,h:128},Area{x:112,y:128,w:112,h:64},
             Area{x:0,y:0,w:177,h:223},Area{x:256,y:0,w:16,h:36}] {
             assert!(cell.shared_strip(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn charged_halo_prefers_reusable_end_and_ignores_unusable_or_empty_windows() {
+        let full=[512,224];
+        let row=[64,128,192].map(|x|Area{x,y:64,w:64,h:64});
+        let area=Area{x:256,y:64,w:64,h:64}.expand(12,full);
+        for scattered in [true,false] {
+            let prior=Continuation{area,pixels:Vec::with_capacity(area.len()*3),scattered};
+            assert_eq!(prior.bytes(),prior.pixels.capacity()*4);
+            let mut cells=row;
+            prior.orient(&mut cells,full,12);
+            assert_eq!(cells,[row[2],row[1],row[0]]);
+            prior.orient(&mut [],full,12);
+            if !scattered { // A smaller RGB window cannot donate storage.
+                let small=Continuation{pixels:Vec::with_capacity(1),..prior};
+                let mut cells=row;
+                small.orient(&mut cells,full,12);
+                assert_eq!(cells,row);
+            } else {
+                // Diagonal RAW overlap would need two scatter submissions.
+                let diagonal=Continuation{area:Area{y:area.y+12,..area},..prior};
+                let mut cells=row;
+                diagonal.orient(&mut cells,full,12);
+                assert_eq!(cells,row);
+            }
         }
     }
 

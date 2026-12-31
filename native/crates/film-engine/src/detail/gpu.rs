@@ -689,7 +689,9 @@ impl GpuDetail {
         let scope=(config.original_grid && ctx.split.is_none()).then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
         let mut proof_work=DetailPerformance::default();
-        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,ctx.cache_limit.saturating_sub(incoming.tiles.values().map(|v|v.values.capacity()*4).sum())) {
+        let restored_bytes=incoming.tiles.values().map(|v|v.values.capacity()*4).sum();
+        let room=ctx.cache_limit.saturating_sub(restored_bytes);
+        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,room) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -716,7 +718,8 @@ impl GpuDetail {
          cache.tiles=incoming.tiles;
          cache.clock=cache.tiles.values().map(|v|v.touched).max().unwrap_or(0);
          cache.bytes=cache.tiles.values().map(|v|v.values.capacity()*4).sum();
-         cache.input=window.filter(|w|w.bytes()<=ctx.cache_limit.saturating_sub(cache.bytes));
+         let room=ctx.cache_limit.saturating_sub(cache.bytes);
+         cache.input=window.filter(|w|w.bytes()+values.capacity()*4<=room);
          cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
          ctx.insert(&mut cache,proof,values);}
         ctx.performance.film_log_blocks=proof_work.film_log_blocks;

@@ -124,6 +124,44 @@ class OriginalPrefetchTest {
         }
     }
 
+    @Test fun editingCancelsQueuedOrUndeliveredWorkAndKeepsOnlyPublishedPixels() {
+        for(posted in listOf(false,true)) {
+            val f=ProgressiveTilesTest.Fake()
+            val s=RegionScheduler(f,12*bytes,worker,grid.copy(patchOnly=true))
+            s.update(key,cell);worker.drain()
+            val center=s.drawableTiles().single()
+            s.update(key,cell.copy(right=448))
+            if(posted)worker.runWithoutPublication()
+            s.yieldToInteraction()
+            worker.drain();advance(5)
+            assertTrue(f.results.drop(1).all{it.bitmap.isRecycled})
+            assertSame(center,s.drawableTiles().single())
+            assertFalse(center.bitmap.isRecycled)
+            assertTrue(worker.tasks.isEmpty())
+            assertNull(s.lastError)
+            s.setPaused(false);worker.drain()
+            assertTrue(s.ready)
+            assertEquals(3,s.drawableCount)
+            assertSame(center,s.drawableTiles().single{it.coreRect==cell})
+            s.close()
+        }
+    }
+
+    @Test fun editingRetiresIdlePrefetchEvenBeforeTheNextMove() {
+        val s=RegionScheduler(fake,12*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,cell);worker.drain()
+        s.onTileDrawn();advance(250)
+        worker.runWithoutPublication()
+        s.yieldToInteraction()
+        advance(1)
+        assertTrue(fake.results.last().bitmap.isRecycled)
+        s.setPaused(false)
+        advance(500)
+        assertTrue(s.ready && worker.tasks.isEmpty())
+        assertEquals(bytes,s.cacheBytes)
+        s.close()
+    }
+
     @Test fun ninetyPercentDrawCountsOnlyDistinctVisibleAreaInOneFrame() {
         val records=mutableListOf<DetailTimingSnapshot>()
         val provider=object:TileProvider by fake {
@@ -134,6 +172,9 @@ class OriginalPrefetchTest {
         worker.drain()
         val tiles=s.drawableTiles()
         assertEquals(10,tiles.size)
+        tiles.forEach{s.onTileDrawn(it.copy())}
+        s.onFrameDrawn()
+        assertTrue(records.isEmpty())
         repeat(10){s.onTileDrawn(tiles.first())}
         s.onFrameDrawn()
         advance(5)

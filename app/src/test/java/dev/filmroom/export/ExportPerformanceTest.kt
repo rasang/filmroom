@@ -1,6 +1,7 @@
 package dev.filmroom.export
 
 import dev.filmroom.diagnostics.ExportStageTime
+import dev.filmroom.diagnostics.ExportExecutionInfo
 import dev.filmroom.diagnostics.SafeInfo
 import dev.filmroom.engine.ExportDisplayProgress
 import dev.filmroom.io.ExportFormat
@@ -10,6 +11,13 @@ import dev.filmroom.border.FinalImageRows
 import dev.filmroom.border.FinalImageSampling
 import dev.filmroom.io.UltraHdrJpeg
 import dev.filmroom.io.OutputColorSpace
+import dev.filmroom.io.LinearRgb
+import dev.filmroom.io.LinearRgbPng
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.util.zip.InflaterInputStream
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.EmptyCoroutineContext
@@ -63,7 +71,52 @@ class ExportPerformanceTest {
         retry.start()
         retry.committed()
         assertEquals(setOf(ExportStageTime.WORKER_COMMIT),retry.finish(true).exportStageTimes.keys)
-        assertTrue(ExportAttemptTiming(0L){t}.finish(false).exportStageTimes.isEmpty())
+        assertEquals(mapOf(ExportStageTime.USER_STOP to 200.0), ExportAttemptTiming(0L){t}.finish(false).exportStageTimes)
+    }
+
+    @Test fun nativeStageTimesSurviveMissingPoolStatisticsAndZeroCostRouteFlags() {
+        val stages = JSONArray()
+        for (stage in listOf("in_front_streamed", "gpu_film_log_cache_hit_only",
+            "gpu_film_log_cache_rejected_grid", "in_print_from_log")) {
+            stages.put(JSONObject().put("stage",stage).put("elapsedMs",if(stage.startsWith("in_")) 72.5 else 0.0))
+        }
+        val result = JSONObject().put("metrics",JSONObject().put("stages",stages))
+        val times = ExportExecutionInfo.fromNativeResult(result).exportStageTimes
+        assertEquals(4,times.size)
+        assertEquals(72.5,times.getValue(ExportStageTime.FRONT_STREAMED),0.0)
+        assertEquals(72.5,times.getValue(ExportStageTime.PRINT_FROM_LOG),0.0)
+        assertEquals(0.0,times.getValue(ExportStageTime.CACHE_HIT_ONLY),0.0)
+        assertEquals(0.0,times.getValue(ExportStageTime.CACHE_REJECTED_GRID),0.0)
+    }
+
+    @Test fun failureDuringRenderKeepsItsTimeAndDoesNotInventCompletionOrSave() {
+        var now=0L
+        val timing=ExportAttemptTiming(0L){now}
+        timing.start()
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            timing.measure(ExportStageTime.RENDER) {
+                now+=13_000_000L
+                throw java.util.concurrent.CancellationException()
+            }
+        }
+        assertEquals(mapOf(ExportStageTime.RENDER to 13.0, ExportStageTime.USER_STOP to 13.0),
+            timing.finish(false).exportStageTimes)
+    }
+
+    @Test fun workerCompletionIsSeparateFromCosmeticThumbnailAndCleanup() {
+        var now=0L
+        val timing=ExportAttemptTiming(0L){now}
+        timing.start()
+        now+=11_000_000L
+        timing.committed()
+        now+=1_000_000L
+        timing.completed()
+        timing.measure(ExportStageTime.FINAL_THUMBNAIL){now+=7_000_000L}
+        val fields=timing.finish(true).exportStageTimes
+        assertEquals(11.0,fields.getValue(ExportStageTime.USER_COMMIT),0.0)
+        assertEquals(12.0,fields.getValue(ExportStageTime.USER_COMPLETED),0.0)
+        assertEquals(19.0,fields.getValue(ExportStageTime.USER_DONE),0.0)
+        assertFalse(ExportStageTime.USER_STOP in fields)
     }
 
     @Test fun progressSamplesAvoidDiskAndCannotReviveCancelledWork() {
@@ -231,5 +284,87 @@ class ExportPerformanceTest {
                 assertEquals(version>=9,files[2].exists())
             }
         } finally {dir.deleteRecursively()}
+    }
+
+    private fun referenceCode(color: OutputColorSpace, value: Float): Int {
+        val v = value.toDouble().coerceIn(0.0,1.0)
+        val encoded = if(color==OutputColorSpace.ADOBE_RGB) v.pow(256.0/563.0)
+            else if(v<=0.0031308) 12.92*v else 1.055*v.pow(1.0/2.4)-0.055
+        return (encoded*255.0).roundToInt().coerceIn(0,255)
+    }
+
+    @Test fun displayAndPngTransfersMatchIndependentScalarAtEveryByteBoundary() {
+        for(color in OutputColorSpace.entries) {
+            fun compare(v: Float) {
+                val expected=referenceCode(color,v)
+                assertEquals(expected,color.encode8(v))
+                if(color!=OutputColorSpace.ADOBE_RGB) assertEquals(expected,LinearRgb.toSrgb8(v))
+            }
+            // Find transition inputs independently by binary searching f32 bits.
+            for(level in 1..255) {
+                var low=0
+                var high=1f.toRawBits()
+                while(low+1<high) {
+                    val mid=low+(high-low)/2
+                    if(referenceCode(color,Float.fromBits(mid))>=level)high=mid else low=mid
+                }
+                for(bits in low-2..high+2) compare(Float.fromBits(bits))
+            }
+            for (bits in (103 shl 23)..1f.toRawBits() step (1 shl 15)) {
+                compare(Float.fromBits(bits-1));compare(Float.fromBits(bits))
+            }
+            for(v in listOf(Float.MIN_VALUE, -0f,0f,-3f,0.0031308f,1f,5f,Float.MAX_VALUE)) compare(v)
+            for(v in listOf(Float.NaN,Float.NEGATIVE_INFINITY,Float.POSITIVE_INFINITY))
+                assertThrows(java.io.IOException::class.java){color.encode8(v)}
+        }
+    }
+
+    @Test fun pngOddRowsCrossBulkTransferBoundaryWithoutChangingAnyPixel() {
+        val width=687
+        val height=5
+        val floats=FloatArray(width*height*3) { ((it*1907)%1201-103)/1000f }
+        val raw=ByteBuffer.allocate(floats.size*4).order(ByteOrder.LITTLE_ENDIAN)
+        raw.asFloatBuffer().put(floats)
+        val encoded=ByteArrayOutputStream()
+        LinearRgbPng.encode(raw.array().inputStream(),width,height,encoded)
+        val input=DataInputStream(encoded.toByteArray().inputStream())
+        input.readLong()
+        val compressed=ByteArrayOutputStream()
+        while(input.available()>0) {
+            val count=input.readInt()
+            val name=input.readInt()
+            val bytes=ByteArray(count).also{input.readFully(it)}
+            if(name==0x49444154)compressed.write(bytes)
+            input.readInt()
+        }
+        InflaterInputStream(compressed.toByteArray().inputStream()).use { decoded ->
+            repeat(height) { y->
+                assertEquals(0,decoded.read())
+                repeat(width*3){x->
+                    assertEquals(referenceCode(OutputColorSpace.SRGB,floats[y*width*3+x]),decoded.read())
+                }
+            }
+            assertEquals(-1,decoded.read())
+        }
+    }
+
+    @Test fun onlyAnExactActiveCacheKeyMayAcquireEarlierResults() {
+        val dir=Files.createTempDirectory("presentation-hint").toFile()
+        try {
+            val base=ExportJob(ExportJobStore.newId(),1L,EditorState(),20,10,ExportFormat.PNG,95)
+            val metadata=dev.filmroom.io.PhotoMetadata.unavailable()
+            fun tag(job:ExportJob)=EncodedExportIdentity.presentation(job,metadata)
+            val presentation=tag(base)
+            val key=presentation.bind("pixels","current")
+            val input=File(dir,"pixels").also{it.writeText("payload")}
+            val cache=EncodedPayloadCache.get(dir)
+            requireNotNull(cache.stage(key,input,"receipt",0L,{Long.MAX_VALUE}){}).commit{}
+            assertTrue(cache.mayMatch(tag(base.copy(createdAt=9999L))))
+            assertFalse(cache.mayMatch(tag(base.copy(format=ExportFormat.JPEG))))
+            assertFalse(cache.mayMatch(tag(base.copy(parameters=EditorState(filmExposure=0.75f)))))
+            assertNull(cache.acquire(presentation.bind("changed","current")))
+            assertNull(cache.acquire(presentation.bind("pixels","previous")))
+            requireNotNull(cache.acquire(key)).close()
+        } finally { dir.deleteRecursively() }
     }
 }

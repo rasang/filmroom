@@ -315,6 +315,39 @@ class ExportQueueHostTest {
         assertArrayEquals(ByteArray(48),File(queue.store.directory(draft.id),"input.rgb").readBytes())
         queue.cancel(draft.id)
     }
+    @Test fun sameSizePathReplacementFallsBackToTheOpenedDescriptor()=runBlocking {
+        val app=preparedContext()
+        val photo=source(app)
+        val file=checkNotNull(photo.linearFile)
+        val original=ByteArray(48){it.toByte()}
+        file.writeBytes(original)
+        val queue=ExportQueue(app,Processor(),beforeCapture={
+            check(file.delete())
+            file.writeBytes(ByteArray(48){42})
+        })
+        val job=queue.enqueue(photo,EditorState(),ExportFormat.PNG,null,95)
+        val snapshot=File(queue.store.directory(job.id),"input.rgb")
+        assertArrayEquals(original,snapshot.readBytes())
+        assertArrayEquals(ByteArray(48){42},file.readBytes())
+        queue.cancel(job.id)
+        assertTrue(file.isFile)
+    }
+    @Test fun captureCannotHoldTheDiskLockWhileWaitingForItsSource()=runBlocking {
+        val app=preparedContext()
+        val gate=CompletableDeferred<Unit>()
+        val secondReached=CompletableDeferred<Unit>()
+        val queue=ExportQueue(app,Processor(),beforeCapture={job->
+            if(job.parameters.filmExposure==1f){secondReached.complete(Unit);gate.await()}
+        })
+        val photo=source(app)
+        val first=queue.enqueue(photo,EditorState(filmExposure=0f),ExportFormat.PNG,null,95)
+        val second=async{queue.enqueue(photo,EditorState(filmExposure=1f),ExportFormat.PNG,null,95)}
+        try {
+            withTimeout(5000){secondReached.await();queue.cancel(first.id)}
+            assertEquals(ExportJobState.CANCELLED,queue.store.get(first.id)?.state)
+        } finally {gate.complete(Unit)}
+        queue.cancel(second.await().id)
+    }
     @Test fun pauseDuringCapturePublishesPausedAndUnrelatedRunCannotStartIt()=runBlocking {
         val app=preparedContext();val accepted=CompletableDeferred<ExportJob>();val release=CompletableDeferred<Unit>();val processor=Processor()
         val queue=ExportQueue(app,processor,beforeCapture={accepted.complete(it);release.await()})

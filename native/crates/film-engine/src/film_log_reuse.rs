@@ -166,6 +166,17 @@ impl VerifiedRows<'_> {
 
 pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Option<Identity>,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
 impl Lease<'static>{
+    pub(crate) fn matching(data:&Path,key:Identity,shape:Shape)->Option<Self>{
+        let root=cache_root(data)?;
+        let reserve=crate::export_reuse::disk_reserve()?;
+        let state=global().try_lock().ok()?;
+        let entry=state.entry.as_ref()?;
+        if state.root.as_deref()!=Some(&root) || entry.key!=key || entry.shape!=shape {return None;}
+        let lock=process_lock(&root).ok()?;
+        if !admitted(free(&root),reserve,0){return None;}
+        Some(Self{state,_lock:lock,key:Some(key),shape,reserve,writer:None,reader:None,
+            pending:None,complete:false,read_bytes:0,write_bytes:0})
+    }
     // A fresh job may produce proofs while its source hash is still running.
     // Never serve a hit or publish an image until the real identity is bound.
     pub(crate) fn open_cold(data: &Path, shape: Shape) -> Option<Self> {

@@ -68,9 +68,12 @@ internal data class PreviewTrial(
             heavy.copy(mist=false),heavy.copy(mm=35f,mist=false),
             trix.copy(mm=35f,mist=false),doubleX.copy(mm=35f,mist=false),
             heavy.copy(mm=18.64f),trix.copy(mm=8f),portra.copy(mm=120f,mist=true))
+        val targetStocks=listOf(heavy.copy(mm=35f),trix.copy(mm=8f))
+        val proofs=listOf(heavy,portra)+targetStocks
+        val longSeries=targetStocks+heavy
         val strokes=listOf("brightness" to "hd2048","brightness" to "hd3072","print" to "build","exposure" to "region")
         fun attempts(longRun:Boolean,coldSource:Boolean)=
-            2*common.size+2*(3+strokes.size)+2+(if(coldSource)2 else 0)+(if(longRun)38 else 0)
+            2*common.size+2*(3+strokes.size)+proofs.size+(if(coldSource)2 else 0)+(if(longRun)38*longSeries.size else 0)
         fun order(index:Int)=if(index%2==0)listOf(TrialArm.A,TrialArm.F) else listOf(TrialArm.F,TrialArm.A)
     }
 }

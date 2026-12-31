@@ -79,6 +79,18 @@ pub(crate) struct Lease<'a> {
     pending:Option<Entry>, hit:bool, writable:bool, bytes_read:u64, bytes_written:u64,
 }
 impl Lease<'static> {
+    /// Auxiliary HDR renders can only borrow the primary render's fields.
+    /// A miss must not retire an unrelated image.
+    pub(crate) fn matching(data:&Path,key:Identity)->Option<Self> {
+        let root=cache_root(data)?;
+        let reserve=disk_reserve()?;
+        let state=global().try_lock().ok()?;
+        if state.root.as_deref()!=Some(&root) || state.entry.as_ref()?.key!=key {return None;}
+        let lock=OWNER.open(&root,false).ok()?;
+        if !admitted(free_bytes(&root),reserve,0) {return None;}
+        Some(Self{state,_process_lock:lock,key,reserve,pending:None,hit:false,writable:false,
+            bytes_read:0,bytes_written:0})
+    }
     pub(crate) fn open(data:&Path,key:Identity)->Option<Self> {
         let reserve=DISK_RESERVE.get()?;
         Self::open_in(global(),&cache_root(data)?,key,reserve).ok()
