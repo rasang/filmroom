@@ -31,11 +31,31 @@ jobs:
           rm -f /tmp/ref-release.apk
 
 
+      - name: Cache verified Android host platform for Robolectric
+        shell: bash
+        run: |
+          set -eu
+          root=org/robolectric/android-all-instrumented
+          for version in 15-robolectric-12650502-i7 10-robolectric-5803371-i7; do
+            folder="$HOME/.m2/repository/$root/$version"
+            mkdir -p "$folder"
+            for ext in pom jar; do
+              name="android-all-instrumented-$version.$ext"
+              for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2 https://repo1.maven.org/maven2; do
+                url="$base/$root/$version/$name"
+                if curl -fsSL --max-time 15 "$url.sha512" -o "$RUNNER_TEMP/platform.sha512" &&
+                  curl -fsSL --max-time 80 "$url" -o "$RUNNER_TEMP/platform" &&
+                  echo "$(cut -c1-128 "$RUNNER_TEMP/platform.sha512")  $RUNNER_TEMP/platform" | sha512sum -c -; then
+                  mv "$RUNNER_TEMP/platform" "$folder/$name"
+                  echo "Verified $name via $base"
+                  break
+                fi
+              done
+            done
+          done
       - name: Compile editor and resources
         run: bash gradlew :app:compileDebugKotlin --max-workers=2
       - name: Verify editor and exports
-        env:
-          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
         run: |
           bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
             --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
