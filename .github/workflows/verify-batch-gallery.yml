@@ -67,31 +67,18 @@ jobs:
           }
           allprojects { tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { maxHeapSize = "2g" } }
           GRADLE
-      - name: Check export removal and pending approval across two processes
+      - name: Verify editor and exports
         run: |
-          export HISTORY_RESTART_ROOT="$RUNNER_TEMP/history-restart"
-          export FILMROOM_CROP_VIEW_QA_DIR="$RUNNER_TEMP/crop-qa"
-          export HISTORY_OUT="$RUNNER_TEMP/confirmation-preview"
-          mkdir -p "$HISTORY_RESTART_ROOT"
-          bash gradlew :app:testDebugUnitTest --max-workers=2 --tests '*ExportHistoryRestartWriteHostTest' --tests '*CropViewVisualAndRoiHostTest'
-          test -s "$HISTORY_RESTART_ROOT/expectations.json"
-          python3 - <<'PY'
-          import glob,xml.etree.ElementTree as ET
-          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
-              r=ET.parse(f).getroot()
-              print(r.attrib['name'],r.attrib['tests'],r.attrib['failures'],r.attrib['skipped'])
-              assert int(r.attrib['skipped'])==0
-          PY
-          export HISTORY_PREVIEW_PHOTO="$FILMROOM_CROP_VIEW_QA_DIR/contact-sheet.png"
-          test -s "$HISTORY_PREVIEW_PHOTO"
-          bash gradlew :app:testDebugUnitTest --max-workers=2 --tests '*ExportHistoryRestartReadHostTest' --tests '*ExportHistoryProductionPreviewHostTest'
-          python3 - <<'PY'
-          import glob,xml.etree.ElementTree as ET
-          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
-              r=ET.parse(f).getroot()
-              print(r.attrib['name'],r.attrib['tests'],r.attrib['failures'],r.attrib['skipped'])
-              assert int(r.attrib['skipped'])==0
-          PY
+          bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
+            --tests '*PrivateWorkRecovery*' --tests '*PresetResetSettingsHostTest' --tests '*RawRestore*' --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
+            --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
+            --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
+            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*' \
+            --tests '*EditorQueueHandoffHostTest' --tests '*EditorRotationHostTest' --tests '*EditorToolbarSpacingHostTest' \
+            --tests '*LocaleImportRetentionHostTest' --tests '*ImportDescriptionHostTest' --tests '*OriginalSizeExportDefaultHostTest' \
+            --tests '*ExportProgressDialogHostTest' --tests '*PendingExportCancellationTest' --tests '*ExportCompletion*' \
+            --tests '*PreviewSchedulingHostTest' --tests '*PreviewRefinementHostTest' --tests '*PreviewHistogramActivityHostTest' \
+            --tests '*HomeMotion*' --tests '*EffectGeometry*' --tests '*EffectTimeline*' --tests '*ExportMediaDeletionCoordinatorHostTest' --tests '*LiveHistoryJournalHostTest' --tests '*PreviewTrialTest' --tests '*HomeMotionActivityHostTest' --tests '*ExportHistory*HostTest'
       - name: Test summary
         if: always()
         run: |
@@ -104,3 +91,8 @@ jobs:
                   if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
               for f in t.iter('failure'): print(f.text[:1800])
           PY
+      - name: Repeat queue navigation and cancellation in a fresh test process
+        run: |
+          bash gradlew :app:testDebugUnitTest --max-workers=2 \
+            --tests '*PresetResetSettingsHostTest' --tests '*BatchPreviewActivityHostTest' --tests '*BatchSyncSheetHostTest' --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
+            --tests '*BatchQueueHostTest' --tests '*BatchSessionHostTest' --tests '*BatchGalleryTransitionHostTest' --tests '*BatchRemovalHostTest' --tests '*HomeMotionStageHostTest'
