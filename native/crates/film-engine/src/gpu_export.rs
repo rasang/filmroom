@@ -19,7 +19,8 @@ const LEGACY_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v4";
 const LEGACY_GPU_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1";
 const LEGACY_MULTISCALE_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v1";
 #[cfg(test)]
-thread_local!{static FORCE_DISK_DIFFUSION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+thread_local!{static CPU_FINISH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static FORCE_DISK_DIFFUSION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 const FIXED_BYTES:u64=96*1024*1024;
 use crate::adreno::{BAND_BYTES_PER_PIXEL, DONOR_SLOT_BYTES_PER_PIXEL};
 #[derive(Clone,Copy,Debug)]
@@ -439,8 +440,12 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         || tile_cost(width,height,halo,plan.width,plan.rows).expanded_pixels,
         |e| e.expanded_pixels,
     );
-    let on_device = phase == TilePhase::FromFilmLog && !plan.whole
-        && pipe.can_finish_export_on_device() && pipe.donor_grain.is_none();
+    let output_pass=matches!(phase, TilePhase::FromFilmLog | TilePhase::Full) && !plan.whole
+        && !pipe.film.is_omitted() && !pipe.print.is_omitted() && pipe.donor_grain.is_none();
+    let on_device = output_pass && pipe.can_finish_export_on_device();
+    #[cfg(test)]
+    let on_device = on_device && !CPU_FINISH.with(|v|v.get());
+    let packed_cpu=output_pass && !on_device && pipe.can_defer_gpu_gamut();
     let overlap = !on_device && phase == TilePhase::FromFilmLog && !plan.whole
         && pipe.donor_grain.is_none() && pipe.can_defer_gpu_gamut()
         && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
@@ -464,9 +469,10 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         && pipe.donor_grain.is_none()
         && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 3;
     #[cfg(not(feature = "resource-audit"))]
-    let _tile_scope = compact_io.then(|| gpu.export_tile_scope(u64::from(plan.expanded_width) * u64::from(plan.expanded_rows)));
-    let pinned = if compact_io { pipe.pinned_export_pipeline(width, height) } else { None };
+    let _tile_scope = (compact_io || packed_cpu).then(|| gpu.export_tile_scope(u64::from(plan.expanded_width) * u64::from(plan.expanded_rows)));
+    let pinned = if compact_io || packed_cpu { pipe.pinned_export_pipeline(width, height) } else { None };
     let pipe = pinned.as_ref().unwrap_or(pipe);
+    let session=(compact_io || packed_cpu).then(||pipe.export_session());
     let mut spare = Vec::new();
     let mut prefetched: Option<([u32;4], spektrafilm_gpu::ExportInput)> = None;
     let mut previous_core: Option<PackedCore> = None;
@@ -499,7 +505,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     // 16 MiB in a burst. Leave 25% headroom to catch up at clipped edges.
     let quota = (u64::from(plan.width) * u64::from(plan.rows) * 15).max(2*1024*1024);
     let mut written=0u64;let mut bytes_read=0u64;let mut y=0u32;
-    let mut rolling=if parallel_io && phase==TilePhase::FromFilmLog {
+    let mut rolling=if parallel_io && output_pass {
         deferred.as_ref().and_then(|(_,cp)|cp.as_deref()?.prepare_output(output))
     }else{None};
     let mut complete_rows=0u32;
@@ -556,15 +562,20 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             let request=negative.as_ref().filter(|_|phase!=TilePhase::FilmLog).map(|a|a.samples_for_core(left,top,x,y,right,end)).unwrap_or_default();
             let mut capture=(!request.is_empty()).then(||spektrafilm_gpu::FilmDensityCapture{samples:request,result:None});
             let mut render = || {
-                if compact_io {
-                    use spektrafilm_gpu::ChainStart;
+                if let Some(session)=session.as_ref() {
+                    use spektrafilm_gpu::{ChainStart,ChainStop};
                     let start = match phase {
                         TilePhase::FromFilmLog => ChainStart::FilmLog,
                         TilePhase::PostHalationRaw => ChainStart::PostHalationRaw,
                         _ => ChainStart::Rgb,
                     };
-                    return pipe.export_rgb_endpoint(&values, ew, eh, tile, core, gpu, fields,
-                        start, phase == TilePhase::ScatteredRaw, capture.as_mut(),
+                    if packed_cpu {
+                        return session.pending(&values,ew,eh,tile,core,gpu,fields,start,capture.as_mut(),
+                            &mut checkpoint).map(TileResult::Linear);
+                    }
+                    let stop=if phase==TilePhase::ScatteredRaw {ChainStop::ScatteredRaw}
+                        else if produces_log {ChainStop::FilmLog} else {ChainStop::Full};
+                    return session.render(&values,ew,eh,tile,core,gpu,fields,start,stop,capture.as_mut(),
                         &mut checkpoint).map(TileResult::Packed);
                 }
                 if overlap {
@@ -725,7 +736,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                     }
                     None
                 }
-                TileResult::Linear(work) if work.storage_bytes() <= allowance && (right < width || end < height) => {
+                TileResult::Linear(work) if overlap && work.storage_bytes() <= allowance && (right < width || end < height) => {
                     pending = Some(GamutTile { work, x, y, right, end });
                     None
                 }
@@ -1588,7 +1599,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             |e| (e.xs.len()*e.ys.len()) as u32);
         let stage=if plan.whole{"gpu_full_chain"}else{"gpu_tiled_chain"};
         progress.begin_work(stage);let at=Instant::now();
-        let(r,w)=render_tiles(&pipe,gpu,fields.as_ref(),input,output,width,height,halo,plan,edge.as_ref(),TilePhase::Full,2f64.powf(brightness),&mut tile_index,count,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,None,None)?;
+        let(r,w)=render_tiles(&pipe,gpu,fields.as_ref(),input,output,width,height,halo,plan,edge.as_ref(),TilePhase::Full,2f64.powf(brightness),&mut tile_index,count,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,None,checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))))?;
         bytes_read+=r;written+=w;
         progress.end_work();stages.push(StageMetrics{stage,elapsed_ms:at.elapsed().as_secs_f64()*1000.});
     }
@@ -2451,8 +2462,9 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 4=>p.gpu_render_mode=GpuRenderMode::Reference,_=>p.io.output_color_space="Display P3".into()}
             assert!(!pipe.clone().with_params(p).can_finish_export_on_device());
         }
-        let render=|split| {
-            let output=root.join(format!("{stock}-{split}"));
+        let render=|split,cpu| {
+            CPU_FINISH.with(|v|v.set(cpu));
+            let output=root.join(format!("{stock}-{split}-{cpu}"));
             let mut reporter=crate::streamed_progress::Reporter::new(|_|{});
             let metrics=export_with_split(&params,stock,paper_name,&film,&paper,&data,&input,&output,None,
                 w,h,384,0.,&mut||false,&mut reporter,Some(split)).unwrap();
@@ -2461,8 +2473,12 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             assert_eq!(bytes.len(),(w*h*12)as usize);
             bytes.chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>()
         };
-        let reference=render(false);
-        let candidate=render(true);
+        let reference=render(false,false);
+        let transfer=render(true,true);
+        let candidate=render(true,false);
+        let max_transfer=reference.iter().zip(&transfer).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+        eprintln!("DIRECT_TRANSFER stock={stock} max_linear={max_transfer}");
+        assert!(max_transfer<0.00002);
         let mut max=0f32;let mut codes=0f32;let mut absolute=0f64;
         let code=|x:f32| {let v=x.clamp(0.,1.);255.*if v<=0.0031308 {12.92*v} else {1.055*v.powf(1./2.4)-0.055}};
         for (a,b) in reference.iter().copied().zip(candidate){

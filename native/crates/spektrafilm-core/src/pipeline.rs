@@ -496,6 +496,38 @@ impl PendingGamut<'_> {
     }
 }
 
+/// Immutable, frame-scoped calibration. A session borrows the pinned
+/// pipeline, so it cannot outlive a change of stock, color or exposure.
+pub struct ExportSession<'p> {
+    pipe: &'p Pipeline,
+    color: crate::color_reference::ColorReference,
+}
+
+impl<'p> ExportSession<'p> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(&self, data: &spektrafilm_gpu::ExportInput, width:u32, height:u32,
+        tile: TileContext, core:TileCore, backend:&dyn ComputeBackend, fields:Option<&DiffusionScatteredFields>,
+        start:spektrafilm_gpu::ChainStart, stop:spektrafilm_gpu::ChainStop,
+        capture:Option<&mut spektrafilm_gpu::FilmDensityCapture>, checkpoint:&mut dyn FnMut()->bool)
+        -> Option<spektrafilm_gpu::ExportRgb> {
+        self.pipe.export_rgb_endpoint(data, width,height,tile,core,backend,fields,start,stop,
+            false,&self.color,capture,checkpoint)
+    }
+
+    /// Read only the scanner core. Preserve the f64 gamut pass for wide
+    /// gamut and highlight-preserving output, in the original order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pending(&self, data:&spektrafilm_gpu::ExportInput, width:u32, height:u32,
+        tile:TileContext, core:TileCore, backend:&dyn ComputeBackend, fields:Option<&DiffusionScatteredFields>,
+        start:spektrafilm_gpu::ChainStart, capture:Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        checkpoint:&mut dyn FnMut()->bool) -> Option<PendingGamut<'p>> {
+        let v=self.pipe.export_rgb_endpoint(data,width,height,tile,core,backend,fields,start,
+            spektrafilm_gpu::ChainStop::Full,true,&self.color,capture,checkpoint)?;
+        let pixels=v.data.into_iter().map(|x|spektrafilm_math::precision::from_f64(f64::from(x))).collect();
+        Some(PendingGamut {pipeline:self.pipe,rgb:ImageBuf::from_data(core.width,core.height,pixels)})
+    }
+}
+
 impl TileCore {
     fn fits(self, width: u32, height: u32) -> bool {
         self.width > 0
@@ -2257,41 +2289,47 @@ impl Pipeline {
         start: spektrafilm_gpu::ChainStart, capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
-        self.export_rgb_endpoint(data, width, height, tile, core, backend, fields, start, false, capture, checkpoint)
+        let stop=if start==spektrafilm_gpu::ChainStart::FilmLog {spektrafilm_gpu::ChainStop::Full}
+                 else {spektrafilm_gpu::ChainStop::FilmLog};
+        let owned=self.pinned_export_pipeline(tile.full_width,tile.full_height);
+        owned.as_ref().unwrap_or(self).export_session().render(data,width,height,tile,core,backend,
+            fields,start,stop,capture,checkpoint)
+    }
+
+    pub fn export_session(&self) -> ExportSession<'_> {
+        ExportSession {pipe:self,color:crate::color_reference::ColorReference::compute(&self.film,
+            &self.print,&self.params,&self.print_illuminant,self.print_exposure_factor)}
     }
 
     /// Also preserve f32 for the two sides of the physical halation pass.
     #[allow(clippy::too_many_arguments)]
-    pub fn export_rgb_endpoint(
+    fn export_rgb_endpoint(
         &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext, core: TileCore,
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
-        start: spektrafilm_gpu::ChainStart, scatter_only: bool, mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        start: spektrafilm_gpu::ChainStart, stop:spektrafilm_gpu::ChainStop, cpu:bool,
+        color:&crate::color_reference::ColorReference, mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
         use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
         if let Some(tap) = capture.as_deref_mut() { tap.result = None; }
         backend.reset_thread_resident_progress();
         if !checkpoint() || !core.fits(width, height) { return None; }
-        let stop = match start {
-            ChainStart::Rgb if capture.is_none() && scatter_only => ChainStop::ScatteredRaw,
-            _ if scatter_only => return None,
-            ChainStart::Rgb | ChainStart::PostHalationRaw if capture.is_none() => ChainStop::FilmLog,
-            ChainStart::FilmLog if self.can_finish_export_on_device()
-                && backend.resident_chain_applies_post_scan()
-                && (self.spectral.tc_lut.is_some() || self.spectral.mallett_core.is_some()) => ChainStop::Full,
+        match (start,stop) {
+            (ChainStart::Rgb,ChainStop::ScatteredRaw) |
+            (ChainStart::Rgb | ChainStart::PostHalationRaw,ChainStop::FilmLog) if capture.is_none() && !cpu => {},
+            (ChainStart::FilmLog | ChainStart::Rgb,ChainStop::Full)
+                if (if cpu {self.can_defer_gpu_gamut()} else {self.can_finish_export_on_device()
+                    && backend.resident_chain_applies_post_scan()})
+                && (self.spectral.tc_lut.is_some() || self.spectral.mallett_core.is_some()) => {},
             _ => return None,
-        };
+        }
         if !data.all_finite() { return None; }
         self.validate_gpu_tile_shape(data.len(), width, height, tile, fields, stop, start, None)?;
-        let owned = self.pinned_export_pipeline(tile.full_width, tile.full_height);
-        let pipe = owned.as_ref().unwrap_or(self);
         let band = BandContext { full_width: tile.full_width,
             pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None };
-        let color = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
-            &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
         if !checkpoint() { return None; }
-        let out = pipe.with_resident_params(
-            ChainImage::F32(data,width,height), &color, stop != ChainStop::Full,
+        let out = self.with_resident_params(
+            ChainImage::F32(data,width,height), color, cpu || stop != ChainStop::Full,
             Some(band), stop, start, fields, checkpoint,
             |p, check| backend.try_export_rgb(p, [core.x,core.y,core.width,core.height], data,
                 capture.as_deref_mut(), check),

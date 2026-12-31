@@ -146,8 +146,11 @@ impl Area {
     // Only trim a whole strip: the remainder must still be a single GPU
     // scatter job. Never trade a tiny overlap for multiple extra submissions.
     fn shared_strip(self, source:Self)->Option<(Self,Self)> {
+        self.edge_strip(source,4)
+    }
+    fn edge_strip(self,source:Self,min_fraction:u32)->Option<(Self,Self)> {
         let a=self.clip(source);
-        if a==self || a.len()*4<self.len() {return None;}
+        if a==self || a.len()*(min_fraction as usize)<self.len() {return None;}
         let rest=if a.w==self.w && a.y==self.y {
             Self{y:a.end_y(),h:self.h-a.h,..self}
         } else if a.w==self.w && a.end_y()==self.end_y() {
@@ -194,6 +197,33 @@ fn copy_rgb(input:&[f32], from:Area, output:&mut [f32], dest:Area) {
         let j=dest.index(r.x,y)*3;
         output[j..j+r.w as usize*3].copy_from_slice(&input[i..i+r.w as usize*3]);
     }
+}
+
+// Physical neighbours overlap twice the true raw halo. Unlike the
+// quarter-grid path no box conversion is needed for retained pixels.
+// Always issue at most one new scatter. Drop the prior payload before
+// launching that job: raw + input + compact output fit the same 3 RGB
+// host tiles as a box miss in finish_raw (within the +60 B/px charge).
+fn scatter_next(area:Area, prior:Option<(Area,Vec<f32>)>,
+    scatter:impl FnOnce(Area)->Option<Vec<f32>>)->Option<Vec<f32>>
+{
+    if let Some((old,pixels))=prior {
+        let overlap=area.clip(old);
+        if overlap==area {
+            let mut raw=zeros(area.len()*3)?;
+            copy_rgb(&pixels,old,&mut raw,area);
+            return Some(raw);
+        }
+        if let Some((_,rest))=area.edge_strip(old,12) {
+            let mut raw=zeros(area.len()*3)?;
+            copy_rgb(&pixels,old,&mut raw,area);
+            drop(pixels);
+            let suffix=scatter(rest)?;
+            copy_rgb(&suffix,rest,&mut raw,area);
+            return Some(raw);
+        }
+    }
+    scatter(area)
 }
 
 #[derive(Default)]
@@ -373,7 +403,9 @@ impl Cache {
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
         // On an empty cache (always true for HD) keep a single streaming pass.
-        let rolling=ordinary.is_some() && self.initial.is_some();
+        let roll_raw=geometry && transport && v18 && self.initial.is_some();
+        let mut previous_raw=None;
+        let rolling=roll_raw || (ordinary.is_some() && self.initial.is_some());
         let pin=rolling || ((geometry || ordinary.is_some()) && !self.log.items.is_empty());
         let mut missing=if pin {
             self.log.collect_misses(&mut cells,pass.check,|cell,hit|{
@@ -389,7 +421,7 @@ impl Cache {
                 pass.work.film_log_hit_pixels+=cell.clip(dest).len() as u64;
                 continue;
             }
-            let pixels=if physical {pass.physical(cell)?} else {pass.log_core(cell,front)?};
+            let pixels=if physical {pass.physical(cell,roll_raw,&mut previous_raw)?} else {pass.log_core(cell,front)?};
             if pixels.len()!=cell.len()*3 || !spektrafilm_gpu::finite_f32(&pixels) || !(pass.check)() {return None;}
             copy_rgb(&pixels,cell,&mut out,dest);
             pass.work.film_log_blocks+=1;
@@ -718,12 +750,14 @@ impl Pass<'_> {
         Some(())
     }
 
-    fn physical(&mut self,cell:Area)->Option<Vec<f32>> {
+    fn physical(&mut self,cell:Area,rolling:bool,prior:&mut Option<(Area,Vec<f32>)>)->Option<Vec<f32>> {
         // Below the quarter-resolution threshold sigma < 24. This covers
         // the full ceil(3*sigma) FIR plus box and interpolation neighbours.
         let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
-        let raw=self.scatter(source,false)?;
-        self.finish_raw(cell,source,&raw)
+        let raw=scatter_next(source,prior.take(),|missing|self.scatter(missing,false))?;
+        let log=self.finish_raw(cell,source,&raw)?;
+        if rolling {*prior=Some((source,raw));}
+        Some(log)
     }
 
     fn finish_raw(&mut self,cell:Area,source:Area,raw:&[f32])->Option<Vec<f32>> {
@@ -904,6 +938,52 @@ mod tests {
                 assert_eq!(plan.peak<=cap,COMPACT_WORKSPACE+live<=cap);
             }
         }
+    }
+
+    #[test]
+    fn adjacent_physical_core_scatter_matches_fresh_crops_in_both_directions() {
+        let full=[1161,1087];
+        let frame=Area{x:0,y:0,w:full[0],h:full[1]};
+        let values=|r:Area| {
+            let mut rgb=vec![0.;r.len()*3];
+            for y in r.y..r.end_y() {
+                for x in r.x..r.end_x() {
+                    let i=r.index(x,y)*3;
+                    rgb[i..i+3].copy_from_slice(&[x as f32,y as f32,-(frame.index(x,y) as f32)]);
+                }
+            }
+            rgb
+        };
+        let mut cells:Vec<_>=Grid::fixed(512).cells(frame,full).collect();
+        snake(&mut cells);
+        for _ in 0..2 {
+            let mut previous=None;
+            let (mut baseline,mut submitted,mut calls)=(0,0,0);
+            for &cell in &cells {
+                let area=cell.expand(68,full).aligned(full,4);
+                baseline+=area.expand(32,full).len();
+                let raw=scatter_next(area,previous,|r| {
+                    calls+=1;
+                    submitted+=r.expand(32,full).len();
+                    Some(values(r))
+                }).unwrap();
+                assert_eq!(raw,values(area));
+                previous=Some((area,raw));
+            }
+            assert!(calls<=cells.len() && submitted*100<baseline*85);
+            let (a,v)=previous.unwrap();
+            let cached=scatter_next(a,Some((a,v)),|_|panic!("fully covered")).unwrap();
+            assert_eq!(cached,values(a));
+            cells.reverse();
+        }
+        let prior=Area{x:0,y:0,w:580,h:580};
+        let next=Area{x:444,y:0,w:648,h:580};
+        assert!(scatter_next(next,Some((prior,values(prior))),|_|None).is_none());
+        let diagonal=Area{y:444,..next};
+        assert!(scatter_next(diagonal,Some((prior,values(prior))),|r|{
+            assert_eq!(r,diagonal);
+            None
+        }).is_none());
     }
 
     #[test]

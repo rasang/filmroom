@@ -898,7 +898,10 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             // Synchronous journal write before encoding: stop if it cannot be made durable.
             if (!rememberPending(uri.toString())) throw IOException("Could not record pending export")
             resolver.openOutputStream(uri, "w")?.use { raw ->
-                val output = CancellationOutputStream(raw, job)
+                // MediaStore can return an unbuffered descriptor. Coalesce small
+                // metadata and PNG writes, keeping cancellation on every call.
+                // Flush before the existing readback and pending-row commit.
+                val output = CancellationOutputStream(raw.buffered(16 * 1024), job)
                 val encoded = writeEncoded(output, job)
                 job.ensureActive()
                 if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")

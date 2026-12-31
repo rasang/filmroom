@@ -693,6 +693,7 @@ mod tests {
         let new=dir.0.join("new");
         let mut p=Bands::plan(w,h,&components,65536,true).unwrap();
         p.rows=64;
+        p.pixels=16*1024; // force paired and ordinary strips on the same frame
         p.calls=p.count().unwrap();
         let scale=[0.3,0.03,0.003];
         let t=std::time::Instant::now();
@@ -702,15 +703,22 @@ mod tests {
         let ta=t.elapsed();
         let t=std::time::Instant::now();
         let _scope=gpu.preview_constants_scope();
-        let b=p.render(&input,&new,scale,true,&mut ||false,&mut |v,t|
+        let (mut pairs,mut singles,mut overlap)=(0,0,0);
+        let b=p.render(&input,&new,scale,true,&mut ||false,&mut |v,t| {
+            if let Some([head,_])=t.pair {
+                pairs+=1;
+                if head>0 { overlap+=1; }
+            } else { singles+=1; }
             gpu.export_physical_blur_axis(v,t.width,t.height,t.sigma,t.axis==Axis::Horizontal,
                 [t.start,t.kept],t.pair,8*MIB,&mut ||true,(t.component,t.channel))
-                .ok_or_else(||invalid("windowed axis failed"))).unwrap();
+                .ok_or_else(||invalid("windowed axis failed"))
+        }).unwrap();
+        assert!(pairs>0 && singles>0 && overlap>0);
         let tb=t.elapsed();
         let (a_bytes,b_bytes)=(fs::read(old).unwrap(),fs::read(new).unwrap());
         assert_eq!(a_bytes.len(),b_bytes.len());
         assert_eq!(a_bytes.iter().zip(&b_bytes).position(|(x,y)|x!=y),None);
-        eprintln!("PHYSICAL_VULKAN_AB disk={ta:?} bands={tb:?} disk_io={} bands_io={}",
+        eprintln!("PHYSICAL_VULKAN_AB disk={ta:?} bands={tb:?} pairs={pairs} singles={singles} carried={overlap} disk_io={} bands_io={}",
             a.bytes_read+a.bytes_written,b.bytes_read+b.bytes_written);
     }
 }

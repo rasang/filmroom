@@ -291,8 +291,19 @@ impl Schedule {
             // total capacity covers all three LRUs, including at 8 mm.
             let estimate = boxes.extent(first, size).len().max(boxes.extent(view, size).len()) * 12;
             box_bytes = estimate.clamp(BOX_CACHE, BOX_CACHE + limit.min(20 << 20));
-            let free = BOX_CACHE + limit - box_bytes;
-            row_bytes = free.saturating_sub(9 * step as usize * step as usize * 12).min(4 << 20);
+            // If the largest possible quarter-grid job always keeps its
+            // intermediate on the device, no narrower component can read
+            // or populate the host rows. Leave those bytes to FilmLog.
+            let dst = step.div_ceil(4) + 2;
+            let src = dst.saturating_add(r.saturating_mul(2));
+            let resident = initial.is_some() && crate::preview_experiment::v18()
+                && crate::preview_experiment::transport()
+                && spektrafilm_gpu::wgpu_backend::WgpuBackend::preview_resident_pair_fits(
+                    [src;2], [dst;2], r);
+            if !resident {
+                let free = BOX_CACHE + limit - box_bytes;
+                row_bytes = free.saturating_sub(9 * step as usize * step as usize * 12).min(4 << 20);
+            }
         }
         // Keep the existing box plan. Tightening admits only a subset of
         // each old footprint, so the estimate still holds for every axis.
@@ -530,6 +541,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(not(feature="resource-audit"))]
+    #[test]
+    fn resident_quarter_grid_returns_unused_host_rows_to_log_cache() {
+        let full=[6144,8192];
+        let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
+        let view=Area{x:2480,y:2976,w:1488,h:1984}.expand(262,full);
+        let plan=|radius|Schedule::plan(full,512,proof,Some(view),Some(radius),40,48<<20,SIDE);
+        let prior=crate::preview_experiment::with_mask(61,||plan(265));
+        let current=plan(265);
+        assert_eq!(current.row_bytes,0);
+        assert!(prior.row_bytes>0);
+        assert_eq!(current.box_bytes,prior.box_bytes);
+        assert_eq!(current.log_bytes,prior.log_bytes+prior.row_bytes);
+        assert!(plan(386).row_bytes>0);
     }
 
     #[test]

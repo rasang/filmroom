@@ -24,6 +24,14 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import kotlinx.coroutines.sync.withLock
 
+/** A size limit can leave both axes unchanged. The immutable full-resolution
+ * linear snapshot is already the native input in that case, even with a cap. */
+internal fun frozenInputKind(linear:Boolean,width:Int,height:Int,outWidth:Int,outHeight:Int)=when {
+    !linear -> "ENCODED"
+    width==outWidth && height==outHeight -> "LINEAR"
+    else -> "LINEAR_SOURCE"
+}
+
 /** Only timestamps move from capture to the worker. Recovered attempts have no
  * clock from a previous process or pause, so never report a synthetic click. */
 internal class ExportAttemptTiming(
@@ -33,6 +41,7 @@ internal class ExportAttemptTiming(
     private val intake=now()
     private var ready:Long?=null
     private var worker:Long?=null
+    private var pending:Long?=null
     private val times=linkedMapOf<ExportStageTime,Double>()
     fun mark()=now()
     fun elapsed(field:ExportStageTime,start:Long,end:Long=now()) {
@@ -49,8 +58,10 @@ internal class ExportAttemptTiming(
         ready?.let{elapsed(ExportStageTime.QUEUE_WAIT,it,at)}
         worker=at
     }
+    fun prepared() { pending=now() }
     fun committed() {
         val at=now()
+        pending?.let{elapsed(ExportStageTime.MEDIA_PUBLISH,it,at)}
         worker?.let{elapsed(ExportStageTime.WORKER_COMMIT,it,at)}
         clickNanos?.let{elapsed(ExportStageTime.USER_COMMIT,it,at)}
     }
@@ -174,14 +185,15 @@ class ExportQueue internal constructor(private val context:Context,private val p
         border?.let{BorderExportPolicy.validate(it,format)}
         val crop=geometry.crop
         val id=ExportJobStore.newId()
-        val kind=if(source.linearFile!=null){if(maxEdge==null)"LINEAR"else "LINEAR_SOURCE"}else "ENCODED"
+        val kind=frozenInputKind(source.linearFile!=null,source.originalWidth,source.originalHeight,size.width,size.height)
         val sourceFile=source.linearFile ?: source.localFile
         // 先持有文件描述符；即使后续导入删除源缓存，回退复制仍有自己的读端。
         val opened=sourceFile.inputStream()
         val preview=runCatching{thumbnail?.let { borrowed ->
             val scale=minOf(1.0,480.0/maxOf(borrowed.width,borrowed.height))
             val small=Bitmap.createScaledBitmap(borrowed,maxOf(1,(borrowed.width*scale).toInt()),maxOf(1,(borrowed.height*scale).toInt()),true)
-            try {small.copy(Bitmap.Config.ARGB_8888,false)} finally {if(small!==borrowed)small.recycle()}
+            if(small!==borrowed && small.config==Bitmap.Config.ARGB_8888)small
+            else try {small.copy(Bitmap.Config.ARGB_8888,false)} finally {if(small!==borrowed)small.recycle()}
         }}.getOrNull()
         val generation=currentCoroutineContext()[ExportIntakeGeneration]?.generation ?: pauseGeneration.get()
         intakes.incrementAndGet()
@@ -413,13 +425,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 if(initial.liveEffect!=null)update{it.copy(mediaUri=null,livePublishedUris=emptyList(),livePublishedNames=emptyList(),liveOutputSize=null)}
                 val input=File(dir,"input.rgb")
                 var companionInput:File?=null
-                // No framed result is ever a resume checkpoint or a source for another border.
-                for(name in listOf("border-output.rgb","border-output.rgb.part")) {
-                    val stale=File(dir,name);check(!stale.exists() || stale.delete())
-                }
                 initial.border?.let{BorderExportPolicy.validate(it,initial.format);borderProvider.verifySnapshot(it)}
                 ExportAttemptFiles.clear(dir)
-                if(ultraHdr)dir.listFiles()?.filter{it.isFile && it.name.matches(Regex("(hdr-gain|codec-output)-[0-9a-f-]{36}\\.jpg"))}?.forEach{it.delete()}
                 val captureMetadata=initial.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
                 val sourceSnapshot=File(dir,when(initial.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
                 if (initial.inputKind in setOf("LINEAR", "LINEAR_SOURCE", "RAW")) {
@@ -583,7 +590,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 // an uncommitted retry gets its actual new export time, not the failed attempt time.
                 update{it.copy(exportMillis=System.currentTimeMillis(),metadataWarning=captureMetadata.warning)}
                 val exportRecord=checkNotNull(store.get(id))
-                val prepared:(ExportResult)->Unit={result->update{it.copy(mediaUri=result.uri.toString(),outputName=result.displayName)}}
+                val prepared:(ExportResult)->Unit={result->timing.prepared();update{it.copy(mediaUri=result.uri.toString(),outputName=result.displayName)}}
                 val committed:(ExportResult)->Unit={result->timing.committed();update{it.copy(mediaUri=result.uri.toString(),outputName=result.displayName,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e0cc395f6b84),messageUi=UiMessage.of(R.string.text_e0cc395f6b84))}}
                 if(reusedPayload!=null) {
                     repository.exportEncodedPayload(checkNotNull(reusedPayload),initial.outputWidth,initial.outputHeight,initial.format,
@@ -686,15 +693,20 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     }
                 }
                 if(initial.liveEffect!=null) {
+                    val liveStart=timing.mark()
                     liveProcessing.saveClean(context,dir,exportRecord,encodingInput){d,t->tailWork?.report("encode",d,t)}
+                    timing.elapsed(ExportStageTime.LIVE_STILL,liveStart)
                     tailWork?.finish("encode")
+                    val pairStart=timing.mark()
                     liveProcessing.publish(context,exportRecord,{p->tailWork?.report("publish",(p*1000).toLong(),1000)},onPrepared={uris,names->
+                        timing.prepared()
                         update{it.copy(mediaUri=requireNotNull(uris.firstOrNull()).toString(),outputName=names.first(),livePublishedUris=uris.map{u->u.toString()},livePublishedNames=names)}
                     }){saved,actualSize->
                         timing.committed()
                         val uri=requireNotNull(saved.publishedUris.firstOrNull())
                         update{it.copy(mediaUri=uri.toString(),outputName=saved.asset.image.file.name,livePublishedUris=saved.publishedUris.map{u->u.toString()},livePublishedNames=saved.asset.parts.map{it.file.name},liveOutputSize=actualSize)}
                     }
+                    timing.elapsed(ExportStageTime.LIVE_PAIR,pairStart)
                 } else repository.exportLinear(encodingInput,initial.outputWidth,initial.outputHeight,initial.format,initial.quality,
                     onPrepared=prepared,
                     onCommitted=committed,

@@ -87,6 +87,9 @@ enum class ExportStageTime(val stage: String, val field: String) {
     HDR("app_hdr","exportHdrRenderMs"),
     COMPOSE("app_compose","exportComposeMs"),
     CACHE_STAGE("app_cache_stage","exportCacheStageMs"),
+    LIVE_STILL("app_live_still","exportLiveStillMs"),
+    LIVE_PAIR("app_live_pair","exportLivePairMs"),
+    MEDIA_PUBLISH("app_media_publish","exportMediaPublishMs"),
     WORKER_COMMIT("app_worker_commit","exportRunToMediaMs"),
     USER_COMMIT("app_user_commit","exportClickToMediaMs"),
     USER_DONE("app_user_done","exportClickToDoneMs");

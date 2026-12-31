@@ -3002,8 +3002,9 @@ impl WgpuBackend {
         let fast_prefix = log_tile && export_optics && p.diffusion.is_none();
         let fast_finish = p.stage_batched && p.multiscale_origin.is_some()
             && p.image.f32_data().is_some() && stop == crate::ChainStop::Full
-            && p.start_at == crate::ChainStart::FilmLog && !p.defer_gamut_to_cpu
-            && p.gamut.as_ref().is_some_and(|g| g.mode == 3)
+            && p.start_at == crate::ChainStart::FilmLog
+            && (if p.defer_gamut_to_cpu {upload.is_some()}
+                else {p.gamut.as_ref().is_some_and(|g| g.mode == 3)})
             && p.enlarger_diffusion.is_none() && p.enlarger_scattered.is_none()
             && p.glare.is_none() && p.neutral_media.is_none();
         let make_phase_halation_state = || if runs_front && past_front {
@@ -4825,7 +4826,8 @@ impl ComputeBackend for WgpuBackend {
             (ChainStart::Rgb, ChainStop::FilmLog | ChainStop::ScatteredRaw)
             | (ChainStart::PostHalationRaw, ChainStop::FilmLog) if capture.is_none() =>
                 Some(ExportReadback::Log(core)),
-            (ChainStart::FilmLog, ChainStop::Full) if !params.defer_gamut_to_cpu => None,
+            (ChainStart::FilmLog | ChainStart::Rgb, ChainStop::Full)
+                if params.unsharp.is_none() && params.scanner_lens_blur_px.is_none() => None,
             _ => return None,
         };
         let compact = FinishRegion::plan(params, core);

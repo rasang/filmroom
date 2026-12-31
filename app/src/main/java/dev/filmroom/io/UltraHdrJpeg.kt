@@ -210,47 +210,61 @@ internal object UltraHdrJpeg {
         }
         val (rY, gY, bY) = weights
         val inverseWhite = 1f / referenceWhite
-        val baseRow = ByteArray(width * 12)
-        val base = ByteBuffer.wrap(baseRow).order(ByteOrder.LITTLE_ENDIAN)
-        val hdrRow = if (sdr == hdr) null else ByteArray(width * 12)
-        val extended = hdrRow?.let { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN) }
+        // Bulk-convert little-endian RGB instead of three or six buffer calls
+        // per pixel. Share one byte buffer and retain at most half a row per
+        // float plane. Preserve map cell order, including odd-width tails.
+        val single = sdr == hdr
+        val chunk = ((width + 1) / 2).coerceAtMost(8192)
+        val bytes = ByteArray(chunk * 12)
+        val samples = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val base = FloatArray(chunk * 3)
+        val extended = if (single) base else FloatArray(chunk * 3)
+        fun read(input: DataInputStream, dest: FloatArray, count: Int) {
+            input.readFully(bytes, 0, count * 12)
+            samples.position(0)
+            samples.get(dest, 0, count * 3)
+        }
         DataInputStream(sdr.inputStream().buffered()).use { sdrInput ->
-            hdrRow?.let { DataInputStream(hdr.inputStream().buffered()) }.use { hdrInput ->
+            (if (single) null else DataInputStream(hdr.inputStream().buffered())).use { hdrInput ->
                 repeat(height) { y ->
                     checkActive()
-                    sdrInput.readFully(baseRow)
-                    hdrRow?.let { checkNotNull(hdrInput).readFully(it) }
-                    base.rewind()
-                    extended?.rewind()
                     val rowOffset = mapIndex(y, height, mapHeight) * mapWidth
-                    for (x in 0 until width) {
-                        val baseR = base.getFloat()
-                        val baseG = base.getFloat()
-                        val baseB = base.getFloat()
-                        val hr = extended?.getFloat() ?: baseR
-                        val hg = extended?.getFloat() ?: baseG
-                        val hb = extended?.getFloat() ?: baseB
-                        val at = rowOffset + columns[x]
-                        if (photoMask?.get(at) == false) continue
-                        val r = baseR.coerceIn(0f, 1f)
-                        val g = baseG.coerceIn(0f, 1f)
-                        val b = baseB.coerceIn(0f, 1f)
-                        val sdrY = rY * r + gY * g + bY * b
-                        val hdrY = rY * hr.coerceAtLeast(0f) + gY * hg.coerceAtLeast(0f) + bY * hb.coerceAtLeast(0f)
-                        if (!sdrY.isFinite() || !hdrY.isFinite()) throw IOException("Nonfinite HDR luminance")
-                        sdrLuminance[at] += sdrY
-                        val peak = maxOf(r, g, b)
-                        peakChannel[at] = maxOf(peakChannel[at], peak)
-                        // An unrolled tone curve also changes the shoulder below white.
-                        // Add only its above-white signal to the matching SDR rendition.
-                        val recoveredY = if (restoreAboveReferenceWhiteOnly) {
-                            sdrY + (hdrY - maxOf(sdrY, referenceWhite)).coerceAtLeast(0f)
-                        } else hdrY
-                        val targetY = maxOf(recoveredY, sdrY * highlightGain(sdrY * inverseWhite))
-                        val boundedY = targetY.coerceAtMost(MAX_GAIN_RATIO * sdrY)
-                        hdrLuminance[at] += boundedY
-                        val colorTarget = sdrY * highlightGain(peak * inverseWhite)
-                        coloredHighlights[at] += (colorTarget - boundedY).coerceAtLeast(0f)
+                    for (left in 0 until width step chunk) {
+                        val count = minOf(chunk, width - left)
+                        read(sdrInput, base, count)
+                        if (hdrInput != null) read(hdrInput, extended, count)
+                        for (i in 0 until count) {
+                            val at = rowOffset + columns[left + i]
+                            if (photoMask?.get(at) == false) continue
+                            val pos = i * 3
+                            val baseR = base[pos]
+                            val baseG = base[pos + 1]
+                            val baseB = base[pos + 2]
+                            val hr = extended[pos]
+                            val hg = extended[pos + 1]
+                            val hb = extended[pos + 2]
+                            val r = baseR.coerceIn(0f, 1f)
+                            val g = baseG.coerceIn(0f, 1f)
+                            val b = baseB.coerceIn(0f, 1f)
+                            val sdrY = rY * r + gY * g + bY * b
+                            val hdrY = if (single && r == baseR && g == baseG && b == baseB) sdrY
+                                else rY * hr.coerceAtLeast(0f) + gY * hg.coerceAtLeast(0f) + bY * hb.coerceAtLeast(0f)
+                            if (!sdrY.isFinite() || !hdrY.isFinite()) throw IOException("Nonfinite HDR luminance")
+                            sdrLuminance[at] += sdrY
+                            val peak = maxOf(r, g, b)
+                            peakChannel[at] = maxOf(peakChannel[at], peak)
+                            // An unrolled tone curve also changes the shoulder below white.
+                            // Add only its above-white signal to the matching SDR rendition.
+                            val recoveredY = if (restoreAboveReferenceWhiteOnly) {
+                                sdrY + (hdrY - maxOf(sdrY, referenceWhite)).coerceAtLeast(0f)
+                            } else hdrY
+                            val luminanceTarget = sdrY * highlightGain(sdrY * inverseWhite)
+                            val targetY = maxOf(recoveredY, luminanceTarget)
+                            val boundedY = targetY.coerceAtMost(MAX_GAIN_RATIO * sdrY)
+                            hdrLuminance[at] += boundedY
+                            val colorTarget = if (peak == sdrY) luminanceTarget else sdrY * highlightGain(peak * inverseWhite)
+                            coloredHighlights[at] += (colorTarget - boundedY).coerceAtLeast(0f)
+                        }
                     }
                     onRow(y + 1)
                 }

@@ -9,6 +9,9 @@ import java.nio.file.Path
 internal object ExportAttemptFiles {
     private const val ID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     private val result = Regex("""film-result-$ID\.(?:rgb(?:\.part)?|gpu-film-log-[0-9]+-[0-9]+-[0-9]+\.rgb)""")
+    private val encoded = Regex("""(?:(?:codec-output|codec-reused)-$ID\.(?:jpg|tif|png)|hdr-gain-$ID\.jpg)""")
+    private val stale = setOf("prepared-input.part", "pre-imaging-input.rgb", "pre-imaging-input.rgb.part",
+        "clean-encode.part", "border-output.rgb", "border-output.rgb.part")
     private val legacyRestore = Regex("""\.gpu-restore-[0-9]+-[0-9]+""")
 
     private fun removeRegular(path: Path) {
@@ -20,7 +23,7 @@ internal object ExportAttemptFiles {
         check(Files.isDirectory(root, NOFOLLOW_LINKS))
         for (child in job.listFiles().orEmpty()) {
             val path = child.toPath()
-            if (result.matches(child.name)) removeRegular(path)
+            if (result.matches(child.name) || encoded.matches(child.name) || child.name in stale) removeRegular(path)
             if (legacyRestore.matches(child.name) && Files.isDirectory(path, NOFOLLOW_LINKS)) {
                 removeRegular(path.resolve("output"))
                 child.delete() // Only removes an empty directory.

@@ -5,6 +5,14 @@ import dev.filmroom.diagnostics.SafeInfo
 import dev.filmroom.engine.ExportDisplayProgress
 import dev.filmroom.io.ExportFormat
 import dev.filmroom.model.EditorState
+import dev.filmroom.model.CompositionTransform
+import dev.filmroom.border.FinalImageRows
+import dev.filmroom.border.FinalImageSampling
+import dev.filmroom.io.UltraHdrJpeg
+import dev.filmroom.io.OutputColorSpace
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.coroutines.EmptyCoroutineContext
 import java.io.File
 import java.nio.file.Files
 import org.json.JSONArray
@@ -39,13 +47,16 @@ class ExportPerformanceTest {
         attempt.captured()
         t+=20_000_000L
         attempt.start()
-        t+=30_000_000L
+        t+=20_000_000L
+        attempt.prepared()
+        t+=10_000_000L
         attempt.committed()
         t+=40_000_000L
         val fields=attempt.finish(true).exportStageTimes
         assertEquals(10.0,fields.getValue(ExportStageTime.CAPTURE),0.0)
         assertEquals(20.0,fields.getValue(ExportStageTime.QUEUE_WAIT),0.0)
         assertEquals(30.0,fields.getValue(ExportStageTime.WORKER_COMMIT),0.0)
+        assertEquals(10.0,fields.getValue(ExportStageTime.MEDIA_PUBLISH),0.0)
         assertEquals(160.0,fields.getValue(ExportStageTime.USER_COMMIT),0.0)
         assertEquals(200.0,fields.getValue(ExportStageTime.USER_DONE),0.0)
         val retry=ExportAttemptTiming(now={t})
@@ -126,6 +137,83 @@ class ExportPerformanceTest {
             ticket.commit{}
             requireNotNull(cache.acquire(key)).use{it.copyTo(output){}}
             assertArrayEquals(input.readBytes(),output.readBytes())
+        } finally {dir.deleteRecursively()}
+    }
+
+    @Test fun sizeCapsOnlyRequestASecondLinearSpoolWhenPixelsActuallyChange() {
+        assertEquals("LINEAR",frozenInputKind(true,401,399,401,399))
+        assertEquals("LINEAR_SOURCE",frozenInputKind(true,401,399,401,398))
+        assertEquals("LINEAR_SOURCE",frozenInputKind(true,401,399,400,399))
+        assertEquals("ENCODED",frozenInputKind(false,401,399,401,399))
+    }
+
+    @Test fun retriesReclaimPrivateScratchButKeepVerifiedInputsAndSavedImages() {
+        val dir=Files.createTempDirectory("cleanup").toFile()
+        try {
+            val id=ExportJobStore.newId()
+            val scratch=listOf("codec-reused-$id.png","codec-output-$id.tif","hdr-gain-$id.jpg",
+                "prepared-input.part","pre-imaging-input.rgb.part","clean-encode.part")
+            val retained=listOf("codec-reused-a.png","input.rgb","source.rgb","clean-result.image","source.image")
+            (scratch+retained).forEach{File(dir,it).writeText("pixels")}
+            ExportAttemptFiles.clear(dir)
+            assertEquals(retained.toSet(),dir.list().orEmpty().toSet())
+        } finally {dir.deleteRecursively()}
+    }
+
+    @Test fun plainCropUsesTheSameLinearSamplesAcrossRowSkipsAndOddWidths() {
+        val dir=Files.createTempDirectory("crop").toFile()
+        try {
+            val source=File(dir,"linear")
+            val target=File(dir,"result")
+            val map=FinalImageSampling(7,11,7,CompositionTransform.Rect(0.0,0.0,1.0,1.0),0.0,0.0,7,3,allRows=true)
+            val bytes=ByteBuffer.allocate(7*11*12).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(7*11*3){bytes.putFloat(it.toFloat())}
+            source.writeBytes(bytes.array())
+            FinalImageRows.file(source,target,7,11,7,3,map,{}){_,first,_,_,out->first.copyInto(out)}
+            val result=ByteBuffer.wrap(target.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(3){y->
+                val start=map.row(y).first*7*3
+                repeat(7*3){assertEquals((start+it).toFloat(),result.getFloat(),0f)}
+            }
+            assertFalse(result.hasRemaining())
+        } finally {dir.deleteRecursively()}
+    }
+
+    @Test fun hdrSingleAndDualInputAgreeAcrossAnOddMaskedTail() {
+        val dir=Files.createTempDirectory("hdr").toFile()
+        try {
+            val raw=ByteBuffer.allocate(13*7*12).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(13*7*3){raw.putFloat((it%19-2)/11f)}
+            val sdr=File(dir,"sdr").also{it.writeBytes(raw.array())}
+            val hdr=File(dir,"hdr").also{it.writeBytes(raw.array())}
+            val mask=BooleanArray(13*7){it%5!=1}
+            val single=File(dir,"one.jpg")
+            val dual=File(dir,"two.jpg")
+            for(color in OutputColorSpace.entries) {
+                val rows=mutableListOf<Int>()
+                val a=UltraHdrJpeg.encodeGainMap(sdr,sdr,13,7,color,single,{},.75f,false,mask){rows.add(it)}
+                val b=UltraHdrJpeg.encodeGainMap(sdr,hdr,13,7,color,dual,{},.75f,false,mask){}
+                assertEquals((1..7).toList(),rows)
+                assertEquals(a,b)
+                assertArrayEquals(single.readBytes(),dual.readBytes())
+            }
+        } finally {dir.deleteRecursively()}
+    }
+
+    @Test fun liveStagingOnFailedEncodeKeepsPreviousCleanAssetAndRemovesScratch() {
+        val dir=Files.createTempDirectory("live").toFile()
+        try {
+            val job=ExportJob(ExportJobStore.newId(),1L,EditorState(),20,10,ExportFormat.PNG,95,liveEffect="LIGHT_TABLE")
+            val old=File(dir,"clean-result.image").also{it.writeText("old")}
+            val attempt=runCatching {
+                CleanResultStore.encodePng(dir,job,EmptyCoroutineContext){out->
+                    out.write(ByteArray(8193))
+                    throw java.io.IOException("injected")
+                }
+            }
+            assertTrue(attempt.exceptionOrNull() is java.io.IOException)
+            assertFalse(File(dir,"clean-encode.part").exists())
+            assertEquals("old",old.readText())
         } finally {dir.deleteRecursively()}
     }
 

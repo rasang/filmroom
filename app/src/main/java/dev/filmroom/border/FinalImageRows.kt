@@ -44,17 +44,27 @@ internal object FinalImageRows {
         try {
             RandomAccessFile(source,"r").use{input->FileOutputStream(part).use{file->
                 val out=BufferedOutputStream(file,64*1024);val bytes=ByteArray(sourceWidth*12)
-                val tileFloats=if(map.rotated)ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()else null
-                val encoded=ByteBuffer.allocate(outputWidth*12).order(ByteOrder.LITTLE_ENDIAN)
+                val samples=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                val encoded=ByteArray(outputWidth*12)
+                val target=ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                // The same views can feed sequential rows and rotated tile slices.
+                // The cursor tracks the next byte even across a partial right edge.
+                var position=0L
+                fun read(offset:Long,width:Int,row:FloatArray,dst:Int) {
+                    if(offset!=position)input.seek(offset)
+                    input.readFully(bytes,0,width*12)
+                    position=offset+width*12
+                    samples.position(0)
+                    samples.get(row,dst,width*3)
+                }
                 walk(sourceWidth,outputWidth,outputHeight,map,checkActive,read={index,row->
-                    input.seek(index.toLong()*sourceWidth*12L);input.readFully(bytes)
-                    ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(row)
+                    read(index.toLong()*sourceWidth*12L,sourceWidth,row,0)
                     require(row.all{it.isFinite()}){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e47ae3f26387)}
-                },compose=compose,write={_,row->encoded.clear();encoded.asFloatBuffer().put(row);out.write(encoded.array())},sourceHeight=sourceHeight,onProgress=onProgress,
+                },compose=compose,write={_,row->target.position(0);target.put(row);out.write(encoded)},sourceHeight=sourceHeight,onProgress=onProgress,
                 readTile={x,y,w,h,tile->
                     for(dy in 0 until h){
-                        checkActive();input.seek(((y+dy).toLong()*sourceWidth+x)*12L);input.readFully(bytes,0,w*12)
-                        tileFloats!!.position(0);tileFloats.get(tile,dy*FinalImageTileCache.EDGE*3,w*3)
+                        checkActive()
+                        read(((y+dy).toLong()*sourceWidth+x)*12L,w,tile,dy*FinalImageTileCache.EDGE*3)
                     }
                     require(tile.all{it.isFinite()}){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e47ae3f26387)}
                 })

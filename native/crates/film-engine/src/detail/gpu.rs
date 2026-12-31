@@ -260,14 +260,24 @@ fn initial_cell(region:Option<Rect>,width:usize,height:usize,core_width:usize,co
     }
 }
 
-/// The final focus can change only the selected canonical cell. Preflight,
-/// optical parameters, cell shape and all cache identities remain unchanged.
-fn late_proof_cell(predicted:(usize,usize),full:[usize;2],core:[usize;2],
-                   cancel:&CancellationToken,enabled:bool)->Result<(usize,usize),DetailError> {
+/// Sample the late gesture exactly once. It selects a canonical proof
+/// without changing the admitted core size or any optical parameters.
+/// Move the planning rectangle as well, so a long pan during preparation
+/// doesn't spend the rest of the session on a stale FilmLog lattice.
+fn late_proof_cell(predicted:(usize,usize),view:Option<Rect>,full:[usize;2],core:[usize;2],
+                   cancel:&CancellationToken,enabled:bool)->Result<((usize,usize),Option<Rect>),DetailError> {
     if enabled && let Some(point)=cancel.latest_proof_region(full[0],full[1]) {
-        initial_cell(Some(point),full[0],full[1],core[0],core[1])
+        let key=initial_cell(Some(point),full[0],full[1],core[0],core[1])?;
+        let aligned=if crate::preview_experiment::v18() {
+            view.filter(|r|r.valid(full[0],full[1])).map(|r|Rect {
+                x:point.x.saturating_sub(r.w/2).min(full[0]-r.w),
+                y:point.y.saturating_sub(r.h/2).min(full[1]-r.h),
+                ..r
+            })
+        } else {view};
+        Ok((key,aligned))
     } else {
-        Ok(predicted)
+        Ok((predicted,view))
     }
 }
 
@@ -645,10 +655,10 @@ impl GpuDetail {
         };
         // Confirm a complete real scientific chain before publishing this
         // backend/algorithm identity. Availability or a prepass submit is not proof.
-        let key=late_proof_cell(key,full,[ctx.core_width,ctx.core_height],cancel,
+        let (key,view)=late_proof_cell(key,config.initial_region,full,[ctx.core_width,ctx.core_height],cancel,
             config.original_grid && crate::preview_experiment::scheduling())?;
         ctx.proof_key=key;
-        if let Some(split)=&mut ctx.split && let Some(view)=config.initial_region {
+        if let Some(split)=&mut ctx.split && let Some(view)=view {
             // Estimate only the work of actual display cells, including
             // their gutters and suffix support. A later pan does not change
             // the chosen lattice or invalidate any cached rectangle.
@@ -2232,16 +2242,25 @@ mod tests {
     fn original_late_proof_respects_final_gesture_cell_and_admitted_edges() {
         let token=CancellationToken::new();
         let target=token.clone();
-        let pick=|enabled|late_proof_cell((1,2),[8192,6144],[384,256],&token,enabled).unwrap();
+        let view=Rect{x:315,y:288,w:1400,h:1801};
+        let plan=|enabled|late_proof_cell((1,2),Some(view),[8192,6144],[384,256],&token,enabled).unwrap();
+        let pick=|enabled|plan(enabled).0;
         assert_eq!(pick(true),(1,2));
         for (x,y) in [(0,0),(383,255),(384,256),(8191,6143),(5500,2788)] {
             target.update_proof_center(Some((x,y)));
             assert_eq!(pick(false),(1,2));
             assert_eq!(pick(true),(x as usize/384,y as usize/256));
+            assert_eq!(plan(false).1,Some(view));
+            crate::preview_experiment::with_mask(31,||assert_eq!(plan(true).1,Some(view)));
+            let adjusted=plan(true).1.unwrap();
+            assert_eq!((adjusted.w,adjusted.h),(view.w,view.h));
+            assert!(adjusted.valid(8192,6144));
+            assert!((adjusted.x..adjusted.x+view.w).contains(&(x as usize)));
+            assert!((adjusted.y..adjusted.y+view.h).contains(&(y as usize)));
         }
         for bad in [None,Some((8192,1)),Some((1,6144))] {
             target.update_proof_center(bad);
-            assert_eq!(pick(true),(1,2));
+            assert_eq!(plan(true),((1,2),Some(view)));
         }
         target.update_proof_center(Some((0,0)));
         token.cancel();
