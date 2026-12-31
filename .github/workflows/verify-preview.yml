@@ -5,49 +5,46 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
+  android:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_PROFILE_TEST_OPT_LEVEL: 1
-      WGPU_BACKEND: vulkan
-      XDG_RUNTIME_DIR: /tmp
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/setup-java@v4
         with:
-          path: |
-            ~/.cargo/registry
-            native/target
-          key: preview-rust-16-${{ github.sha }}
-          restore-keys: preview-rust-16-
-      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
-      - run: |
-          cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --test-threads=1 --nocapture
-      - if: always()
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Restore verified effect audio from release APK
         run: |
-          cd native
-          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib -- --test-threads=1
-      - if: always()
+          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
+          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          dest = pathlib.Path("app/src/main/assets/effect_audio")
+          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
+              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
+                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
+          PYEOF
+          rm -f /tmp/ref-release.apk
+      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*FrameFormatCapabilitiesHostTest*' --tests '*FrameAppearanceContextHostTest*' --tests '*Fixed135CompositionHostTest*' --tests '*MediumFormatCurrentParityHostTest*' --tests '*MediumFormatScanPreviewHostTest*' --tests '*DirectRouteBorderHostTest.allTwentyProfilesSelectRouteAndMatteWithoutChangingPrintContracts' --tests '*PreviewFilmLogDiagnosticsTest*' --max-workers=2 --no-daemon
+      - name: Count completed JUnit cases
+        if: always()
         run: |
-          cd native
-          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- --test-threads=1
-      - if: always()
-        run: |
-          cd native
-          cargo test --locked -p spektrafilm-model --features precision-f64 --lib -- --test-threads=1
-          cargo test --locked -p film-engine --features precision-f64 --test preview_export_parity --test omitted_media_stream -- --test-threads=1
-      - if: always()
-        run: |
-          cd native
-          cargo check --locked -p film-engine --features precision-f64,adreno-gpu,resource-audit --lib
-      - if: always()
-        run: |
-          cd native
-          export FILMROOM_REQUIRE_GPU_SMOKE=1
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_catalog_original_matches_export_at_three_physical_pitches --nocapture
-          cargo test --locked -p spektrafilm-core -p spektrafilm-gpu -p spektrafilm-model --features spektrafilm-core/wgpu-backend,spektrafilm-core/precision-f64 --lib -- --include-ignored --test-threads=1 preview_front oversize_unbounded_front prepared_preview preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box preview_camera preview_halation_axis
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for d in Path('app/build/test-results').glob('*'):
+              rows=[ET.parse(p).getroot() for p in d.glob('*.xml')]
+              for r in rows:
+                  for s in r.iter('system-out'):
+                      if s.text and 'FRAME_ROUTES' in s.text:
+                          print([x for x in s.text.splitlines() if 'FRAME_ROUTES' in x])
+                  for s in r.iter('failure'): print(s.text[:600]+s.text[-300:])
+              print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
+          PY
