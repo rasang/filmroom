@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 12
       - uses: actions/setup-java@v4
         with:
           java-version: '17'
@@ -78,6 +79,80 @@ jobs:
           echo "FILMROOM_HOST_JNI_DIR=$RUNNER_TEMP/filmroom-jni" >> "$GITHUB_ENV"
           echo "FILMROOM_DETAIL_DATA=$PWD/app/src/main/assets/engine-data" >> "$GITHUB_ENV"
           git ls-files | grep -Ei '\.(nef|dng|arw|cr2)$' | head -25 || true
+      - name: Compile host tests while the native toolchain is available
+        run: |
+          git rev-parse --verify 0641fe16237a20b107efd84c8fe429c4c7c0e18c
+          git ls-files | grep -Ei '\.(nef|arw|cr2|rw2)
+        run: |
+          set -euo pipefail
+          (cd native && RUSTUP_TOOLCHAIN=1.88.0 cargo build --locked -p film-engine --features precision-f64,adreno-gpu --lib --release -j3) &
+          engine_pid=$!
+          export FILM_JXL_PREFIX
+          FILM_JXL_PREFIX=$(LIBJXL_JOBS=2 bash third-party/libjxl/build.sh host)
+          wait "$engine_pid"
+          cp native/target/release/libfilm_engine.so "$FILMROOM_HOST_JNI_DIR/"
+          (cd codecs && export RUSTUP_TOOLCHAIN=1.94.0 && python3 tools/ensure-vendor-fresh.py --profile release && cargo build --offline --locked --release --lib -j3)
+          cp codecs/target/release/libfilm_codecs.so "$FILMROOM_HOST_JNI_DIR/"
+      - name: Run each JNI suite in a separate test JVM
+        run: |
+          set -euo pipefail
+          run_suite() {
+            bash gradlew --max-workers=2 -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests "$1" || return 1
+            python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              r=ET.parse(f).getroot()
+              print(r.attrib['name'],r.attrib['tests'],r.attrib['failures'],r.attrib['skipped'])
+              assert int(r.attrib['skipped'])==0
+          PY
+          }
+          report_suite() {
+            python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              r=ET.parse(f).getroot()
+              print('RESULT',r.attrib['name'],r.attrib['tests'],r.attrib['failures'],r.attrib['skipped'])
+              for fail in r.iter('failure'): print((fail.text or '')[:500])
+              for t in r.iter('system-err'): print((t.text or '')[:1800])
+          PY
+          }
+          run_suite dev.filmroom.export.RealNativeExportQueueHostTest || STATUS=1
+          report_suite
+          run_suite dev.filmroom.engine.RealLocalDetailPhotoViewHostTest || STATUS=1
+          report_suite
+          DNG=$(find codecs/tests app/src -iname '*.dng' -size +1M -print -quit)
+          CAMERA=$(find codecs/tests app/src -iname '*.nef' -size +1M -print -quit)
+          if [ -n "$DNG" ] && [ -n "$CAMERA" ]; then
+            export FILMROOM_BATCH_DNG="$PWD/$DNG"
+            export FILMROOM_BATCH_CAMERA="$PWD/$CAMERA"
+            run_suite dev.filmroom.codec.RawBatchRealHostTest
+          else
+            echo 'RAW batch check needs both camera fixtures, unavailable in this checkout'
+          fi
+          echo "Checking the queue on the unmodified base revision"
+          git restore --source=0641fe16237a20b107efd84c8fe429c4c7c0e18c --worktree -- app/src
+          run_suite dev.filmroom.export.RealNativeExportQueueHostTest || BASE_STATUS=1
+          report_suite
+          if [ "${STATUS:-0}" != 0 ] && [ "${BASE_STATUS:-0}" != 0 ]; then
+            echo "Extracting the engine exception type from the base version (test environment only)"
+            sed -i 's/} catch(t:Exception) {negativeDiagnostics/} catch(t:Exception) {t.printStackTrace(); if (t is EngineException) System.err.println("HOST_DIAGNOSTIC "+t.failure+" "+t.nativeEngineCode+" "+t.nativeEngineStage); negativeDiagnostics/' app/src/main/java/dev/filmroom/export/ExportQueue.kt
+            run_suite dev.filmroom.export.RealNativeExportQueueHostTest || report_suite
+          fi
+          exit "${STATUS:-0}"
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for file in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              t=ET.parse(file).getroot()
+              print(t.attrib['name'], t.attrib['tests'],t.attrib['failures'],t.attrib['errors'])
+              for c in t.iter('testcase'):
+                  if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
+              for f in t.iter('failure'): print(f.text[:1800])
+          PY
+ | head -30 || true
+          test -d app/src/main/assets/engine-data
       - name: Build the production engine and Linux photo codecs
         run: |
           set -euo pipefail
