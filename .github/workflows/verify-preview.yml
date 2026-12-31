@@ -46,5 +46,10 @@ jobs:
                       if s.text and 'FRAME_ROUTES' in s.text:
                           print([x for x in s.text.splitlines() if 'FRAME_ROUTES' in x])
                   for s in r.iter('failure'): print(s.text[:600]+s.text[-300:])
+              for r in rows:
+                  for s in r.iter('system-out'):
+                      if s.text and 'CURRENT120 PARITY PASS' in s.text:
+                          a=[x for x in s.text.splitlines() if 'CURRENT120 PARITY PASS' in x]
+                          print('CURRENT120 cases',len(a),'last',a[-1])
               print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
           PY

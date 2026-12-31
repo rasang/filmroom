@@ -13,9 +13,9 @@ import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.Executors
 
 /** Current reviewed revisions, unchanged stocks and push aliases.
- * 300 supported combinations; exhaustive preview-vs-float-export pixels.
+ * 400 supported combinations; exhaustive preview-vs-float-export pixels.
  * No external master fixture, JNI codec, image files, or absolute paths required.
- * This is rendering parity, not real-film authenticity or final JPEG/TIFF validation.
+ * The comparison stops before JPEG or TIFF encoding.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],application=Application::class)
@@ -45,13 +45,23 @@ class MediumFormatCurrentParityHostTest {
         "kodak_tri_x_400" to "mf120-v11-trix400-imprint-4eeb6adc6f6e",
         "cinestill_800t" to "mf120-v8-cinestill800t-a041a70e696f",
         "fujifilm_neopan_acros_100_ii" to "mf120-v9-acrosii-5d8eb4aa9d8f",
+        "kodak_ektachrome_e100g" to "mf120-v13-e100g-a9e53068808a",
+        "fujifilm_velvia_50" to "mf120-v12-velvia50-417da11bfa57",
+        "kodak_vericolor_iii" to "mf120-v14-vps6006-e17e06f11719",
+        "fujifilm_pro_160s" to "mf120-v15-pro160s-51c5204c6eb2",
+        "fujifilm_velvia_100f" to "mf120-v16-rvp100f-a6a04c69de0c",
+        "kodak_ektachrome_100_plus" to "mf120-v17-epp6005-468fae49735b",
+        "fujifilm_64t_type_ii" to "mf120-v18-rtp2-709-40921e488b42",
+        "kodak_portra_100t" to "mf120-v19-portra100t-eb91f660c096",
+        "kodak_ektachrome_400x" to "mf120-v20-epl6075-2f264a42fac6",
         "kodak_kodachrome_64" to "mf120-v10-kodachrome64-42ed192f4558"
     )
     @Test fun allCurrentProfilesAndSupportedRoutesMatchFloatExport(){
         initialize()
         var completedCases=0
         var comparedPixels=0L
-        assertEquals(17,MediumFormatStocks.profiles.size)
+        assertEquals(26,MediumFormatStocks.profiles.size)
+        assertEquals(acceptedVersions.keys,MediumFormatStocks.profiles.values.toSet())
         assertEquals(5,MediumFormat.values().size)
         val width=181;val height=137
         val photo=android.graphics.Bitmap.createBitmap(width,height,android.graphics.Bitmap.Config.ARGB_8888)
@@ -68,7 +78,17 @@ class MediumFormatCurrentParityHostTest {
                 linear[i*3+c]=value;bytes.putFloat(value)
             }
             val input=java.io.File(dir,"input.rgb");input.writeBytes(bytes.array())
-            for(stock in MediumFormatStocks.profiles.keys)for(route in if(stock in listOf("kodak_ektachrome_100","fujifilm_provia_100f","fujifilm_velvia_100","kodak_kodachrome_64"))listOf("direct") else listOf("print","direct"))for(f in MediumFormat.values())for(p in listOf(false,true)){
+            // Resolve the same aliases and route-specific artwork as the editor.
+            val routes=FrameProfileCatalog.kinds.flatMap { (film,kind) ->
+                val options=if(kind==FrameAppearanceContext.FilmKind.REVERSAL)
+                    listOf("direct") else listOf("print","direct")
+                options.mapNotNull { route ->
+                    val state=dev.filmroom.model.EditorState(filmStock=film,outputRoute=route)
+                    if(state.frameFormats.has120)state.frameStock to route else null
+                }
+            }
+            assertEquals(40,routes.size)
+            for((stock,route) in routes)for(f in MediumFormat.entries)for(p in listOf(false,true)){
                 val composition=CompositionTransform(centerX=.63,centerY=.38,zoom=1.7)
                 val s=BorderCatalog.snapshot(stock,width,height,width,height,composition,true,route,f,p)
                 assertEquals("Current accepted asset for $stock",acceptedVersions[MediumFormatStocks.physicalStock(stock)],s.assetVersion)
@@ -105,8 +125,8 @@ class MediumFormatCurrentParityHostTest {
                 println("CURRENT120 PARITY PASS stock=$stock route=$route format=$f portrait=$p pixels=${s.outputWidth*s.outputHeight}")
                 }finally{preview.recycle()}
             }
-            assertEquals("All supported combinations exercised",300,completedCases)
-            assertEquals("Every output pixel compared",5986530L,comparedPixels)
+            assertEquals("All supported combinations exercised",400,completedCases)
+            assertEquals("Every output pixel compared",7982040L,comparedPixels)
         }finally{photo.recycle();dir.deleteRecursively()}
     }
 
