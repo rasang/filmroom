@@ -1,6 +1,7 @@
 package dev.filmroom
 
 import android.animation.ValueAnimator
+import androidx.core.animation.doOnEnd
 import android.content.Context
 import android.view.*
 import android.view.animation.PathInterpolator
@@ -25,6 +26,13 @@ internal class BatchPreviewPanel(
     private var fraction = if (model.toolsCollapsed) 0f else 1f
     private var fullSize = 0
     private var animator: ValueAnimator? = null
+    var onResizeChanged: ((Boolean) -> Unit)? = null
+    var resizing = false
+        private set(value) {
+            if (field == value) return
+            field = value
+            onResizeChanged?.invoke(value)
+        }
     private var gesture: BatchPreviewMotion? = null
     private var startX = 0f
     private var startY = 0f
@@ -51,9 +59,10 @@ internal class BatchPreviewPanel(
     }
 
     private fun display(open: Float) {
+        val previous = (fraction * fullSize).roundToInt()
         fraction = open.coerceIn(0f, 1f)
         visibility = if (fraction == 0f) INVISIBLE else VISIBLE
-        requestLayout()
+        if (fullSize == 0 || previous != (fraction * fullSize).roundToInt()) requestLayout()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -96,8 +105,8 @@ internal class BatchPreviewPanel(
         settle(false)
     }
 
-    private fun settle(hidden: Boolean, immediate: Boolean = false) {
-        animator?.cancel()
+    private fun settle(hidden: Boolean, immediate: Boolean = false, allowDeferredResize: Boolean = true) {
+        stopAnimator()
         if (model.toolsCollapsed != hidden) {
             model.toolsCollapsed = hidden
             updateAction()
@@ -105,21 +114,36 @@ internal class BatchPreviewPanel(
         val target = if (hidden) 0f else 1f
         if (immediate || target == fraction || !ValueAnimator.areAnimatorsEnabled()) {
             display(target)
+            resizing = false
             return
         }
-        animator = ValueAnimator.ofFloat(fraction, target).apply {
+        resizing = allowDeferredResize
+        val next = ValueAnimator.ofFloat(fraction, target).apply {
             duration = 210L
             interpolator = PathInterpolator(.2f, .8f, .2f, 1f)
             addUpdateListener { display(it.animatedValue as Float) }
-            start()
+            doOnEnd { finished ->
+                if (animator === finished) {
+                    animator = null
+                    resizing = false
+                }
+            }
         }
+        animator = next
+        next.start()
+    }
+
+    private fun stopAnimator() {
+        val old = animator
+        animator = null
+        old?.cancel()
     }
 
     fun cancelDrag(immediate: Boolean = false) {
         clearLiveTap()
         gesture = null
         cancelledTap = true
-        if (immediate || startFraction != null) settle(model.toolsCollapsed, immediate)
+        if (immediate || startFraction != null) settle(model.toolsCollapsed, immediate, allowDeferredResize = false)
         startFraction = null
     }
 
@@ -188,16 +212,20 @@ internal class BatchPreviewPanel(
             cancelDrag()
             return false
         }
-        fun sample(x: Float, y: Float, ms: Long) {
-            val offset = drag.track((x - startX) / density, (y - startY) / density, ms) ?: return
+        // Consume every sample for velocity and acceleration, but submit one position.
+        for (i in 0 until event.historySize) {
+            drag.track((event.getHistoricalX(i) - startX) / density,
+                (event.getHistoricalY(i) - startY) / density, event.getHistoricalEventTime(i))
+        }
+        val offset = drag.track((event.x - startX) / density, (event.y - startY) / density, event.eventTime)
+        if (offset != null) {
             val origin = startFraction ?: fraction.also {
-                animator?.cancel()
+                stopAnimator()
                 startFraction = it
+                resizing = true
             }
             display(origin - offset)
         }
-        for (i in 0 until event.historySize) sample(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
-        sample(event.x, event.y, event.eventTime)
         if (drag.moved || (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - event.downTime >= 330L)) {
             cancelledTap = true
             clearLiveTap()
@@ -218,7 +246,8 @@ internal class BatchPreviewPanel(
 
     override fun onDetachedFromWindow() {
         clearLiveTap()
-        animator?.cancel()
+        stopAnimator()
+        resizing = false
         super.onDetachedFromWindow()
     }
 }

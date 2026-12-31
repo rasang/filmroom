@@ -55,12 +55,18 @@ jobs:
           done
       - name: Compile editor and resources
         run: bash gradlew :app:compileDebugKotlin --max-workers=2
-      - name: Verify batch interaction, gallery transition, deletion and media safeguards
+      - name: Verify editor and exports
         run: |
           bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
-            --tests '*Batch*' --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
-            --tests '*ExportHistory*HostTest' --tests '*ExportMediaDeletionCoordinatorHostTest' \
-            --tests '*LiveHistoryJournalHostTest' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*'
+            --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
+            --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
+            --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
+            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*' \
+            --tests '*EditorQueueHandoffHostTest' --tests '*EditorRotationHostTest' --tests '*EditorToolbarSpacingHostTest' \
+            --tests '*LocaleImportRetentionHostTest' --tests '*ImportDescriptionHostTest' --tests '*OriginalSizeExportDefaultHostTest' \
+            --tests '*ExportProgressDialogHostTest' --tests '*PendingExportCancellationTest' --tests '*ExportCompletion*' \
+            --tests '*PreviewSchedulingHostTest' --tests '*PreviewRefinementHostTest' --tests '*PreviewHistogramActivityHostTest' \
+            --tests '*HomeMotion*' --tests '*EffectGeometry*' --tests '*EffectTimeline*' --tests '*ExportMediaDeletionCoordinatorHostTest' --tests '*LiveHistoryJournalHostTest' --tests '*PreviewTrialTest' --tests '*HomeMotionActivityHostTest' --tests '*ExportHistory*HostTest'
       - name: Test summary
         if: always()
         run: |
@@ -73,3 +79,8 @@ jobs:
                   if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
               for f in t.iter('failure'): print(f.text[:1800])
           PY
+      - name: Repeat queue navigation and cancellation in a fresh test process
+        run: |
+          bash gradlew :app:testDebugUnitTest --max-workers=2 \
+            --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
+            --tests '*BatchQueueHostTest' --tests '*BatchSessionHostTest' --tests '*BatchGalleryTransitionHostTest' --tests '*BatchRemovalHostTest' --tests '*HomeMotionStageHostTest'

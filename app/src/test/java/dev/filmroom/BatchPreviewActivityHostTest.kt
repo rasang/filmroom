@@ -121,8 +121,10 @@ class BatchPreviewActivityHostTest {
                 }
                 send(MotionEvent.ACTION_DOWN,0,0f)
                 send(MotionEvent.ACTION_MOVE,45,.6f)
+                if ((wide && dx != 0f) || (!wide && dy != 0f)) assertTrue(panel.resizing)
                 send(if(cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP,90,1f)
                 layout()
+                assertFalse(panel.resizing)
             }
             layout()
             assertEquals(View.GONE,strip.visibility)
@@ -138,6 +140,9 @@ class BatchPreviewActivityHostTest {
             val initialCompare = bounds(compare)
             assertTrue(photo.height > 0 && photo.width > 0)
             assertTrue(sync.isShown)
+            assertTrue(sync is android.widget.ImageButton && sync.drawable != null)
+            assertEquals(host.getString(R.string.bp_sync_hint),sync.contentDescription)
+            assertTrue(sync.isClickable)
             assertFalse(Rect.intersects(bounds(sync),bounds(field(host,"recipeButton") as View)))
             fun checkChevron(expanded: Boolean): Rect {
                 val icon = checkNotNull(fold.findViewWithTag<View>("batch-fold-chevron"))

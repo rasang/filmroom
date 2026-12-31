@@ -20,6 +20,15 @@ class HomeMotionGesturesHostTest {
             try { gestures.touch(event) } finally { event.recycle() }
         }
     }
+    @Test fun unzoomedToolDragDoesNotRequestPerMoveRedraws() {
+        val f = Fixture()
+        f.touch(MotionEvent.ACTION_DOWN,100,down=100)
+        for (i in 1..30) f.touch(MotionEvent.ACTION_MOVE,100L+8*i,500f,500f+10*i,100)
+        assertTrue(f.events.isEmpty())
+        f.touch(MotionEvent.ACTION_CANCEL,350,down=100)
+        assertFalse(f.events.last().second)
+        assertEquals(HomeMotionViewport.Frame(0,0,1000,1000),f.viewport.frame())
+    }
     @Test fun doubleTapZoomsAndSecondDoubleTapResets() {
         val f=Fixture()
         f.touch(MotionEvent.ACTION_DOWN,100,down=100);f.touch(MotionEvent.ACTION_UP,130,down=100)

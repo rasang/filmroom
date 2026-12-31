@@ -111,8 +111,15 @@ internal class BatchPreviewStrip(
     private val list = HorizontalScrollView(host).apply { isHorizontalScrollBarEnabled = false }
     private val frames = LinearLayout(host).apply { gravity = Gravity.CENTER_VERTICAL }
     private val fold = FrameLayout(host).apply { tag = "batch-fold" }
-    private val sync = host.bpLabel(host.getString(R.string.bp_sync), Colors.accent).apply {
+    private val sync = ImageButton(host).apply {
         tag = "batch-sync"
+        setImageResource(R.drawable.ic_batch_sync)
+        setColorFilter(Colors.accent)
+        scaleType = ImageView.ScaleType.CENTER
+        background = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x22ffffff), null, host.bpShape(Color.WHITE, 12))
+        setPadding(0, 0, 0, 0)
+        tooltipText = host.getString(R.string.bp_sync)
         contentDescription = host.getString(R.string.bp_sync_hint)
         setOnClickListener { haptic(); synchronize() }
     }

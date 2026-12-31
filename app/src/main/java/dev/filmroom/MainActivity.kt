@@ -654,6 +654,9 @@ class MainActivity:ComponentActivity() {
                 }
             })
         batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)
+        batchPanel.onResizeChanged = { moving ->
+            (homeMotionStage as? HomeMotionStage)?.deferResize = moving
+        }
         photo.onPreviewTap={if(batchPanel.canFoldOnTap() && canSwipePreview())batchStrip.collapse()}
 
         val toolColumn=object : LinearLayout(this) {
@@ -963,7 +966,8 @@ class MainActivity:ComponentActivity() {
                     // Hide ordinary-photo detail and speculative prewarm, not the editor's
                     // whole-frame refinement: the visible Live cover also needs its sharp frame.
                     updateViewportVisibility();model.setPrewarmForeground(false)
-                    val stage=HomeMotionStage(this@MainActivity,kind,snapshot.result.width,snapshot.result.height,player)
+                    val stage=HomeMotionStage(this@MainActivity,player) { player.sceneAspect }
+                    stage.deferResize = batchPanel.resizing
                     homeMotionStage=stage
                     homeMotionFrame.addView(stage,1,FrameLayout.LayoutParams(-1,-1).apply{bottomMargin=(photo.layoutParams as FrameLayout.LayoutParams).bottomMargin})
                     player.isClickable=false
