@@ -2,6 +2,7 @@ package dev.filmroom.effects
 
 import android.app.Application
 import android.content.Context
+import android.view.MotionEvent
 import android.view.View
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -83,6 +84,31 @@ class HomeMotionStageHostTest {
             assertEquals(0f, player.x, 0f)
             assertEquals(0f, player.y, 0f)
         }
+    }
+
+    @Test fun duringSettlementTheNewTapIsMappedToTheOriginalSurface() {
+        val app = RuntimeEnvironment.getApplication()
+        val player = Player(app)
+        val stage = HomeMotionStage(app,player) { .5f }
+        fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+        stage.measure(exact(400),exact(300))
+        stage.layout(0,0,400,300)
+        stage.deferResize = true
+        stage.measure(exact(400),exact(600))
+        stage.layout(0,0,400,600)
+        val down = MotionEvent.obtain(10,10,MotionEvent.ACTION_DOWN,160f,220f,0)
+        try {
+            var delivered = false
+            stage.forwardTouch(down) {
+                assertEquals(180f,it.x,.01f)
+                assertEquals(110f,it.y,.01f)
+                delivered = true
+                true
+            }
+            assertEquals(true,delivered)
+            assertEquals(160f,down.x,0f)
+            assertEquals(220f,down.y,0f)
+        } finally { down.recycle() }
     }
 
     @Test fun phoneHeightChangesResizeTheSurfaceOnlyAtRest() {

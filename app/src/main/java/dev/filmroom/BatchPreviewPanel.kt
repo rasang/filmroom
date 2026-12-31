@@ -139,11 +139,11 @@ internal class BatchPreviewPanel(
         old?.cancel()
     }
 
-    fun cancelDrag(immediate: Boolean = false) {
+    fun cancelDrag(immediate: Boolean = false, allowDeferredResize: Boolean = true) {
         clearLiveTap()
         gesture = null
         cancelledTap = true
-        if (immediate || startFraction != null) settle(model.toolsCollapsed, immediate, allowDeferredResize = false)
+        if (immediate || startFraction != null) settle(model.toolsCollapsed, immediate, allowDeferredResize)
         startFraction = null
     }
 
@@ -206,10 +206,11 @@ internal class BatchPreviewPanel(
             }
             return false
         }
+        val multitouch = event.pointerCount != 1 || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN
+        if (multitouch || !maySwipe) resizing = false
         val drag = gesture ?: return false
-        if (!maySwipe || event.pointerCount != 1 || event.actionMasked == MotionEvent.ACTION_CANCEL ||
-            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
-            cancelDrag()
+        if (!maySwipe || multitouch || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            cancelDrag(allowDeferredResize = !multitouch && maySwipe)
             return false
         }
         // Consume every sample for velocity and acceleration, but submit one position.

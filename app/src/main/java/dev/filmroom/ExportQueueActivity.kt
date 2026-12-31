@@ -764,10 +764,16 @@ class ExportQueueActivity : ComponentActivity() {
             val q = queue ?: return
             if (!remove.isEnabled) return
             val row = model
-            val ids = row.jobs.mapTo(hashSetOf()) { it.id }
-            val snapshots = q.historySnapshot(ids)
+            val shown = row.jobs.associateBy { it.id }
+            val snapshots = q.historySnapshot(shown.keys)
+            // Never confirm a different set of saved photos from the one on screen.
+            // The background "viewed" acknowledgement is not a change to the export.
+            val current = q.jobs.value.filter { it.batch?.id == row.tag.id }
             if (snapshots.size != row.jobs.size || row.tag.id in q.batchIntakes.value ||
-                q.jobs.value.filter { it.batch?.id == row.tag.id }.map { it.id }.toSet() != ids) {
+                current.size != row.jobs.size || current.any { job ->
+                    val displayed = shown[job.id]
+                    displayed !== job && displayed?.copy(completionViewed = job.completionViewed) != job
+                }) {
                 toast(HistoryText.PROTECTED.text(host))
                 return
             }

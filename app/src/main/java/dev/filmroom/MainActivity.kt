@@ -949,7 +949,11 @@ class MainActivity:ComponentActivity() {
                     retained.replaceSnapshot(snapshot){applied->
                         if(epoch==homeMotionEpoch && homeMotion===retained){
                             homeMotionPreparingState=null
-                            if(applied){homeMotionState=s;if(homeMotionRequestedAutoplay)retained.replay()}
+                            if(applied){
+                                homeMotionState=s
+                                if(batchPanel.resizing)homeMotionStage?.requestLayout()
+                                if(homeMotionRequestedAutoplay)retained.replay()
+                            }
                             else toast(dev.filmroom.i18n.L10n.text(R.string.home_motion_error))
                         }
                     }

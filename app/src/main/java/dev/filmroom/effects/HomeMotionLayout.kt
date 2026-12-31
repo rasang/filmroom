@@ -2,6 +2,8 @@ package dev.filmroom.effects
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Matrix
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 
@@ -33,6 +35,21 @@ internal class HomeMotionStage(
         setBackgroundColor(Color.rgb(24,24,24))
         addView(player, LayoutParams(1,1))
         isClickable = false
+    }
+
+    private val inverse = Matrix()
+
+    // Touch comes from the sibling PhotoView. A new pinch or double tap can
+    // arrive before the final native resize, while the surface is transformed.
+    fun forwardTouch(event: MotionEvent, accept: (MotionEvent) -> Boolean): Boolean {
+        if (player.left == 0 && player.top == 0 && player.matrix.isIdentity) return accept(event)
+        if (!player.matrix.invert(inverse)) return false
+        val copy = MotionEvent.obtain(event)
+        return try {
+            copy.offsetLocation(-player.left.toFloat(), -player.top.toFloat())
+            copy.transform(inverse)
+            accept(copy)
+        } finally { copy.recycle() }
     }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {

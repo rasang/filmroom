@@ -54,7 +54,9 @@ internal class HomeMotionPreview(context: Context, private val kind: EffectKind,
     private val gestures = HomeMotionGestures(context,viewport,zoomToggled={haptic()}) { scale,moving ->
         viewportMoving=moving; onViewportChanged?.invoke(scale,moving); requestRender()
     }
-    fun handleViewportTouch(event: MotionEvent): Boolean = gestures.touch(event)
+    private val acceptTouch = gestures::touch
+    fun handleViewportTouch(event: MotionEvent): Boolean =
+        (parent as? HomeMotionStage)?.forwardTouch(event, acceptTouch) ?: gestures.touch(event)
     fun resetViewport() = gestures.reset()
     fun cancelViewportGesture() = gestures.cancel()
     private var widthPx = 1

@@ -42,6 +42,7 @@ class BatchRemovalHostTest {
     private val provider = ExportMediaDeletionCoordinatorHostTest.Provider()
     private lateinit var store: ExportJobStore
     private lateinit var prefs: ExportHistoryPreferences
+    private lateinit var host: ExportQueueActivity
     private lateinit var root: View
     private lateinit var members: List<ExportJob>
     private lateinit var other: ExportJob
@@ -100,7 +101,8 @@ class BatchRemovalHostTest {
             other = seed(41, ExportJobState.COMPLETED)
             members = states.mapIndexed { index, state -> seed(42 + index, state, BatchTag(batchId, index, states.size)) }
             Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
-                root = controller.get().window.decorView
+                host = controller.get()
+                root = host.window.decorView
                 await("No batch delete action") { root.findViewWithTag<View>(deleteTag)?.isEnabled == true }
                 test()
                 assertNotNull(store.get(other.id))
@@ -177,6 +179,31 @@ class BatchRemovalHostTest {
             confirm(approved)
             assertRemoved(*members.toTypedArray())
             assertEquals(RECORDS_AND_PHOTOS, prefs.get(SINGLE))
+        }
+
+    @Test fun changingThePublishedPhotoBeforeTheCardRefreshesCannotDeleteIt() =
+        withQueue(RECORDS_AND_PHOTOS, RECORDS_ONLY, listOf(ExportJobState.COMPLETED, ExportJobState.CANCELLED)) {
+            val button = root.findViewWithTag<View>(deleteTag)
+            val before = ShadowAlertDialog.getLatestAlertDialog()
+            // Model the last displayed frame while a newer store emission is outstanding.
+            val displayed = store.jobs.value
+            store.update(members.last().copy(state = ExportJobState.COMPLETED,
+                retainedBatchInput = false, completionViewed = true))
+            ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java)
+                .apply { isAccessible = true }.invoke(host,displayed)
+            assertTrue(button.performClick())
+            assertSame(before,ShadowAlertDialog.getLatestAlertDialog())
+            assertTrue(provider.deleted.isEmpty())
+            assertTrue(members.all { store.get(it.id) != null && output(it) in provider.rows })
+        }
+
+    @Test fun incompleteBatchWithoutSavedPhotosOnlyConfirmsRecordRemoval() =
+        withQueue(ASK, RECORDS_AND_PHOTOS, listOf(ExportJobState.FAILED,ExportJobState.CANCELLED)) {
+            val dialog = open()
+            assertTrue(views(requireNotNull(dialog.window).decorView).none { it is RadioButton })
+            confirm(dialog)
+            assertRemoved()
+            assertEquals(ASK,prefs.get(SINGLE))
         }
 
     @Test fun changedMemberBeforeConfirmationProtectsTheEntireBatch() =
