@@ -3,6 +3,8 @@
 //! resident chain. Only the convolution axis has a halo. Cropping happens
 //! after the callback, so an interior tile edge is never an image boundary.
 //! The export coordinator supplies budget admission and the resident endpoints.
+pub(crate) mod bands;
+
 use std::{fs::{File, OpenOptions}, io::{self,Read,Write,Seek,SeekFrom},path::{Path,PathBuf}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]

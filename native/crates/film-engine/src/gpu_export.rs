@@ -783,6 +783,9 @@ fn spatial_tiles(pipe: &Pipeline, width: u32, height: u32, plan: TilePlan) -> Re
     let (components, _, _) = pipe.gpu_physical_components(width, height).ok_or_else(|| err("INVALID_PARAMETERS"))?;
     let pixels = u64::from(plan.expanded_width) * u64::from(plan.expanded_rows);
     let multiscale = !pipe.params.gpu_render_mode.is_reference();
+    if let Some(bands) = crate::gpu_spatial::bands::Bands::plan(width, height, &components, pixels, multiscale) {
+        return Ok(bands.calls);
+    }
     let mut total = 0u64;
     for component in components {
         for sigma in component.sigma_px {
@@ -825,6 +828,40 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
  let max_pixels=u64::from(plan.expanded_width)*u64::from(plan.expanded_rows);
  let multiscale = !pipe.params.gpu_render_mode.is_reference();
  use crate::gpu_spatial::{Axis, PhysicalBlurPlan, directional_pixel_cap};
+ let at = Instant::now();
+ let spatial_metrics = if let Some(bands) = crate::gpu_spatial::bands::Bands::plan(
+     width, height, &components, max_pixels, multiscale)
+ {
+     debug_assert!(bands.peak_bytes <= max_pixels*BAND_BYTES_PER_PIXEL);
+     let cancellation=std::cell::RefCell::new(&mut *cancelled);
+     #[cfg(not(feature="resource-audit"))]
+     let _constants = gpu.preview_constants_scope();
+     bands.render(&scattered,&physical,scale,renormalize,
+         &mut || (*cancellation.borrow_mut())(), &mut |v, job| {
+             let horizontal = job.axis == Axis::Horizontal;
+             let (w,h) = (job.width,job.height);
+             let (cw,ch) = if horizontal {(job.kept,h)} else {(w,job.kept)};
+             *index += 1;
+             progress.gpu_event(GpuWorkProgress {
+                 tile_phase:Some(if horizontal {"physical_halation_h"} else {"physical_halation_v"}),
+                 tile_index:*index,tile_total:total,core_width:cw,core_height:ch,
+                 expanded_width:w,expanded_height:h,halo:job.radius,
+                 expanded_ratio:f64::from(w)*f64::from(h)/(f64::from(cw)*f64::from(ch)),
+                 plan_bytes:plan.estimated_bytes,reserved_bytes:plan.estimated_bytes
+                     .saturating_sub(FIXED_BYTES).saturating_sub(max_pixels*BAND_BYTES_PER_PIXEL),
+                 completed_submits:gpu.thread_submits().saturating_sub(submits),
+                 ..GpuWorkProgress::default()
+             });
+             let out=gpu.export_physical_blur_axis(v,w,h,job.sigma,horizontal,
+                 [job.start,job.kept],max_pixels*64+1024*1024,
+                 &mut|| !(*cancellation.borrow_mut())(), (job.component,job.channel))
+                 .ok_or_else(||std::io::Error::new(if (*cancellation.borrow_mut())() {
+                     std::io::ErrorKind::Interrupted
+                 }else{std::io::ErrorKind::Other},"GPU physical strip failed"))?;
+             report_main_tile(progress,"gpu_tiled_chain",u64::from(*index),u64::from(total),*index,total,fraction);
+             Ok(out)
+         }).map_err(io)?
+ } else {
  let mut directional_plans = std::collections::BTreeMap::new();
  for (component, params) in components.iter().enumerate() {
      for (channel, &sigma) in params.sigma_px.iter().enumerate() {
@@ -849,8 +886,11 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
    report_main_tile(progress,"gpu_tiled_chain",u64::from(*index),u64::from(total),*index,total,fraction);
    Ok(out)
   }).map_err(io)?;
+ spatial_metrics
+ };
+ record_io(12, at);
  let _physical=OutputGuard{path:physical.clone(),keep:false};
- drop(cancellation);
+
  let (r2,w2)=render_tiles(pipe,gpu,fields,&physical,output,width,height,0,plan,None,TilePhase::PostHalationRaw,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",cache,None)?;
  Ok((r1+r2+spatial_metrics.bytes_read,w1+w2+spatial_metrics.bytes_written))
 }

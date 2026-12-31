@@ -124,6 +124,32 @@ class OriginalPrefetchTest {
         }
     }
 
+    @Test fun ninetyPercentDrawCountsOnlyDistinctVisibleAreaInOneFrame() {
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val provider=object:TileProvider by fake {
+            override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,7L,record=records::add)
+        }
+        val s=RegionScheduler(provider,16*bytes,worker,grid.copy(patchOnly=true))
+        s.update(key,PixelRect(256,256,576,384))
+        worker.drain()
+        val tiles=s.drawableTiles()
+        assertEquals(10,tiles.size)
+        repeat(10){s.onTileDrawn(tiles.first())}
+        s.onFrameDrawn()
+        advance(5)
+        assertTrue(records.isEmpty())
+        tiles.dropLast(1).forEach{s.onTileDrawn(it)}
+        s.onFrameDrawn()
+        advance(5)
+        assertTrue(records.isEmpty())
+        tiles.forEach{s.onTileDrawn(it)}
+        s.onFrameDrawn()
+        val points=records.single().offsets
+        assertTrue(points.getValue(DetailTimingPoint.CENTER_DRAW)<points.getValue(DetailTimingPoint.NINETY_DRAW))
+        assertTrue(points.getValue(DetailTimingPoint.NINETY_DRAW)<points.getValue(DetailTimingPoint.FIRST_DRAW))
+        s.close()
+    }
+
     @Test fun centerAndFullDrawRequireActualCoverageInTheSameFrame() {
         val records=mutableListOf<DetailTimingSnapshot>()
         val provider=object:TileProvider by fake {
@@ -408,6 +434,9 @@ class OriginalPrefetchTest {
     }
 
     @Test fun expensivePredictionsRequireDirectionAccuracyAndEnoughTime() {
+        assertEquals(0,predictionLimit(3,75,0,false,false))
+        assertEquals(0,predictionLimit(3,75,0,true,true))
+        assertEquals(3,predictionLimit(3,75,0,true,false))
         assertEquals(1,predictionLimit(1,65,0,false,false))
         assertEquals(0,predictionLimit(1,150,0,false,false))
         assertEquals(0,predictionLimit(4,279,0,true,true))

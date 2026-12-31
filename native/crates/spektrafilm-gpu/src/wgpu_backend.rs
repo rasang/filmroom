@@ -1569,20 +1569,44 @@ impl WgpuBackend {
     pub fn preview_physical_blur_axis(&self, data: &[f32], width: u32, height: u32,
         sigma: f32, horizontal: bool, [start, len]: [u32; 2], budget_bytes: u64,
         checkpoint: &mut dyn FnMut() -> bool, component_channel: Option<(u32, u32)>) -> Option<Vec<f32>> {
+        self.cropped_physical_blur_axis(data, width, height, sigma, horizontal, [start, len],
+            budget_bytes.min(32 << 20), checkpoint, component_channel, false)
+    }
+
+    /// The full-resolution export owns its own band allowance. Only the
+    /// input footprint may grow. Keep the preview 64M-tap cancellation cap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_physical_blur_axis(&self, data: &[f32], width: u32, height: u32,
+        sigma: f32, horizontal: bool, window: [u32; 2], budget_bytes: u64,
+        checkpoint: &mut dyn FnMut() -> bool, component_channel: (u32, u32)) -> Option<Vec<f32>> {
+        self.cropped_physical_blur_axis(data, width, height, sigma, horizontal, window,
+            budget_bytes.min(64 << 20), checkpoint, Some(component_channel), true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cropped_physical_blur_axis(&self, data: &[f32], width: u32, height: u32,
+        sigma: f32, horizontal: bool, [start, len]: [u32; 2], budget_bytes: u64,
+        checkpoint: &mut dyn FnMut() -> bool, component_channel: Option<(u32, u32)>,
+        export: bool) -> Option<Vec<f32>> {
         if !checkpoint() || !self.is_healthy() || !sigma.is_finite() || sigma < 0.0 { return None; }
         let sigma = sigma.max(0.01);
         let radius = crate::back_reflection_fir_radius(sigma)?;
         let (span, lines) = if horizontal { (width, height) } else { (height, width) };
-        if lines == 0 || start.checked_add(len)? > span
-            || lines > Self::preview_halation_axis_lines(span, len, radius)? { return None; }
         let pixels = u64::from(width) * u64::from(height);
+        if lines == 0 || len == 0 || start.checked_add(len)? > span { return None; }
+        if export {
+            if pixels > 1024 * 1024
+                || u64::from(len) * u64::from(lines) > 64_000_000 / (2 * u64::from(radius) + 1) {
+                return None;
+            }
+        } else if lines > Self::preview_halation_axis_lines(span, len, radius)? { return None; }
         let kernel_bytes = (2 * u64::from(radius) + 1) * 4;
         // Prepay the same full-width copies and kernel scratch as export,
         // even though the actual output, map and readback are compact.
         let reserved = 48 * pixels + kernel_bytes * 4 + 4096;
         let (ow, oh) = if horizontal { (len, height) } else { (width, len) };
         let count = ow * oh;
-        if pixels != data.len() as u64 || reserved > budget_bytes.min(32 << 20)
+        if pixels != data.len() as u64 || reserved > budget_bytes
             || (pixels * 4).max(kernel_bytes) > self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size)
             || point_dispatch_groups(u64::from(count), self.device.limits().max_compute_workgroups_per_dimension).is_none()
             || !crate::finite_f32(data) { return None; }

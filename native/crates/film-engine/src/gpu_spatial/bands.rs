@@ -1,0 +1,647 @@
+//! Streaming physical PSF. Each RGB row is read once and written once if
+//! the source lookahead fits. A very wide quarter-scale lobe may instead
+//! use a second sequential read of the source, never a staged scalar plane.
+//! Every horizontal and vertical output sample is computed exactly once.
+//! All indexing, box cells and interpolation are anchored to the full image.
+
+use super::{Axis, File, OpenOptions, OwnedOutput, Path, PhysicalBlurPlan, PhysicalMetrics,
+    Read, Seek, SeekFrom, Write, cancelled, invalid, io, sample_axis};
+use spektrafilm_gpu::HalationComponentGpu;
+
+const MIB: u64 = 1 << 20;
+const MAX_DISPATCH: u64 = 1024 * 1024;
+const FACTORS: [u32; 3] = [1, 2, 4];
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dispatch {
+    pub component: u32,
+    pub channel: u32,
+    pub sigma: f32,
+    pub axis: Axis,
+    pub width: u32,
+    pub height: u32,
+    pub start: u32,
+    pub kept: u32,
+    pub radius: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Term {
+    grid: PhysicalBlurPlan,
+    component: u32,
+    channel: u32,
+    weight: f32,
+}
+
+// [v0, v1) are the new vertical output rows. Keep the previous final
+// two rows for the interpolation across a band boundary. The horizontal
+// strip [top, bottom) can directly serve the vertical convolution.
+#[derive(Clone, Copy)]
+struct Coverage {
+    v0: u32,
+    v1: u32,
+    top: u32,
+    bottom: u32,
+    filled: u32,
+    rows_per_call: u32,
+    cols_per_call: u32,
+}
+
+impl Term {
+    fn coverage(self, y: u32, end: u32, pixels: u64) -> Option<Coverage> {
+        let p = self.grid;
+        let edge = |n: u32| {
+            if n == 0 { 0 }
+            else { (n.div_ceil(p.factor) + u32::from(p.factor > 1)).min(p.height) }
+        };
+        let (v0, v1) = (edge(y), edge(end));
+        let top = v0.saturating_sub(p.radius);
+        let bottom = (v1 + p.radius).min(p.height);
+        let filled = if y == 0 { 0 } else { (v0 + p.radius).min(p.height) };
+        let taps = 64_000_000 / (2 * p.radius + 1);
+        let rows_per_call = (pixels as u32).min(taps) / p.width;
+        let cols_per_call = (pixels as u32 / (bottom - top).max(1)).min(taps / (v1-v0).max(1));
+        if rows_per_call == 0 || cols_per_call == 0 { return None; }
+        Some(Coverage { v0, v1, top, bottom, filled, rows_per_call, cols_per_call })
+    }
+}
+
+pub(crate) struct Bands {
+    width: u32,
+    height: u32,
+    rows: u32,
+    // Working rows ahead of the current payload on each absolute grid.
+    ahead: [u32;3],
+    far: bool,
+    terms: Vec<Term>,
+    pixels: u64,
+    pub calls: u32,
+    pub peak_bytes: u64,
+}
+
+impl Bands {
+    pub(crate) fn plan(width: u32, height: u32, components: &[HalationComponentGpu;4],
+        max_pixels: u64, multiscale: bool) -> Option<Self> {
+        // Retain disk-backed execution for reference mode, the resource
+        // census and small plans without a useful streaming window.
+        if !multiscale || cfg!(feature="resource-audit") || cfg!(target_endian="big")
+            || width == 0 || height == 0 || width > 40000 || height > 40000
+            || max_pixels < 64 * 1024 { return None; }
+        let mut ahead = [0;3];
+        let mut terms = Vec::with_capacity(12);
+        for (k, component) in components.iter().enumerate() {
+            for c in 0..3 {
+                let grid = PhysicalBlurPlan::new(width, height, component.sigma_px[c], true)?;
+                // A reduced kernel must have the exact support used by the shader.
+                if grid.radius > 16383 || !component.weight[c].is_finite()
+                    || spektrafilm_gpu::back_reflection_fir_radius(grid.sigma.max(0.01))? != grid.radius {
+                    return None;
+                }
+                let i = FACTORS.iter().position(|&d| d == grid.factor)?;
+                ahead[i] = ahead[i].max(grid.radius + u32::from(grid.factor > 1));
+                terms.push(Term { grid, component:k as u32, channel:c as u32,
+                    weight:component.weight[c] });
+            }
+        }
+        let mut plan = Self { width, height, terms, ahead, far:false, rows:0,
+            pixels:max_pixels.min(MAX_DISPATCH), calls:0, peak_bytes:0 };
+        let budget = max_pixels.checked_mul(crate::adreno::BAND_BYTES_PER_PIXEL)?;
+        let mut best = None;
+        for far in [false, true] {
+            if far && (ahead[2] == 0 || 4 * ahead[2] <= ahead[0].max(2 * ahead[1])) { continue; }
+            plan.far = far;
+            for rows in (64..=768).rev().step_by(16) {
+                plan.rows = rows;
+                let peak = plan.peak();
+                if peak > budget { continue; }
+                if let Some(calls) = plan.count() {
+                    // Prefer a single source scan. When a very deep lookahead
+                    // forces tiny strips, allow a second scan to avoid stalls.
+                    let cost = u64::from(calls) * 4 + if far { 2 * u64::from(calls) } else { 0 };
+                    if best.is_none_or(|(c,_,_,_,_)| cost < c) {
+                        best = Some((cost, rows, far, calls, peak));
+                    }
+                }
+            }
+        }
+        let (_,rows,far,calls,peak_bytes) = best?;
+        Some(Self {rows,far,calls,peak_bytes,..plan})
+    }
+
+    fn raw_ahead(&self) -> u32 {
+        let near = self.ahead[0].max(self.ahead[1] * 2);
+        if self.far { near } else { near.max(self.ahead[2] * 4) }
+    }
+
+    fn count(&self) -> Option<u32> {
+        let mut calls = 0u32;
+        for start in (0..self.height).step_by(self.rows as usize) {
+            let end = (start+self.rows).min(self.height);
+            for term in &self.terms {
+                let a = term.coverage(start, end, self.pixels)?;
+                calls = calls.checked_add((a.bottom - a.filled).div_ceil(a.rows_per_call))?;
+                if a.v0 < a.v1 {
+                    calls = calls.checked_add(term.grid.width.div_ceil(a.cols_per_call))?;
+                }
+            }
+        }
+        Some(calls)
+    }
+
+    fn grid_rows(&self, i: usize) -> u32 {
+        let d = FACTORS[i];
+        let extra = if i == 0 { self.raw_ahead() } else { self.ahead[i] };
+        (self.rows/d + extra).min(self.height.div_ceil(d))
+    }
+
+    fn peak(&self) -> u64 {
+        let w = u64::from(self.width);
+        // 48 B/device sample + borrowed axis strip and returned f32
+        // samples. Add kernel, immutable constants, uniforms and metadata.
+        let mut peak = self.pixels * 64 + 4 * MIB;
+        let rows = u64::from(self.rows.min(self.height));
+        peak += w * 12 * (rows + 4); // signed sums and a far-source box
+        peak += w * 2 * (std::mem::size_of::<(usize,usize,f32)>() as u64 + 4); // indices + two lines
+        for (i, &d) in FACTORS.iter().enumerate() {
+            if i == 0 || self.ahead[i] != 0 {
+                peak += u64::from(self.grid_rows(i)) * u64::from(self.width.div_ceil(d)) * 12;
+            }
+        }
+        for term in &self.terms {
+            let p = term.grid;
+            // Horizontal history plus the two bilinear carry rows per term.
+            peak += u64::from(p.width) * u64::from((self.rows/p.factor + 2*p.radius + 1).min(p.height) + 2) * 4;
+        }
+        // One current vertical term is consumed before computing the next.
+        peak + w * (rows + 2) * 4
+    }
+}
+
+// Interleaved full-width RGB rows. Wrap only between complete rows.
+// The current payload remains live until all signed sums have been applied.
+struct Input {
+    data: Vec<f32>,
+    width: u32,
+    rows: u32,
+    loaded: u32,
+}
+
+fn zeros(len: usize) -> io::Result<Vec<f32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| io::Error::other("Unavailable physical workspace"))?;
+    v.resize(len, 0.);
+    Ok(v)
+}
+
+fn read_rows(src: &mut File, values: &mut [f32], metrics: &mut PhysicalMetrics,
+             check: &mut impl FnMut()->bool) -> io::Result<()> {
+    for chunk in values.chunks_mut(256*1024) {
+        cancelled(check)?;
+        src.read_exact(bytemuck::cast_slice_mut(chunk))?;
+        if !spektrafilm_gpu::finite_f32(chunk) { return Err(invalid("Nonfinite physical input")); }
+        metrics.bytes_read += chunk.len() as u64 * 4;
+    }
+    Ok(())
+}
+
+impl Input {
+    fn new(width: u32, rows:u32) -> io::Result<Self> {
+        Ok(Self { width, rows, loaded:0, data:zeros(width as usize * rows as usize * 3)? })
+    }
+
+    fn row(&self, y:u32) -> &[f32] {
+        debug_assert!(y < self.loaded && y + self.rows >= self.loaded);
+        let stride = self.width as usize * 3;
+        let start = (y % self.rows) as usize * stride;
+        &self.data[start..start+stride]
+    }
+
+    fn read(&mut self, src:&mut File, end:u32, metrics:&mut PhysicalMetrics,
+            check:&mut impl FnMut()->bool) -> io::Result<()> {
+        if end <= self.loaded { return Ok(()); }
+        let len = u64::from(self.width)*12;
+        src.seek(SeekFrom::Start(u64::from(self.loaded)*len))?;
+        let stride = self.width as usize * 3;
+        while self.loaded < end {
+            let at = self.loaded % self.rows;
+            let n = (end-self.loaded).min(self.rows-at);
+            read_rows(src,&mut self.data[at as usize*stride..(at+n) as usize*stride],metrics,check)?;
+            self.loaded += n;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reduce(&mut self, src:&mut File, raw:&Input, factor:u32, height:u32, end:u32,
+              far:bool, metrics:&mut PhysicalMetrics, check:&mut impl FnMut()->bool) -> io::Result<()> {
+        if end <= self.loaded { return Ok(()); }
+        let stride = raw.width as usize * 3;
+        let mut extra = if far {
+            src.seek(SeekFrom::Start(u64::from(self.loaded*factor)*stride as u64*4))?;
+            zeros(stride * factor as usize)?
+        } else { Vec::new() };
+        while self.loaded < end {
+            cancelled(check)?;
+            let y = self.loaded * factor;
+            let n = (height-y).min(factor);
+            if far { read_rows(src, &mut extra[..n as usize * stride], metrics, check)?; }
+            let start = (self.loaded % self.rows) as usize * self.width as usize * 3;
+            let line = &mut self.data[start..start+self.width as usize*3];
+            line.fill(0.);
+            // Preserve the old row-major order for each channel. A quarter
+            // plane is never obtained by re-averaging a half plane.
+            for offset in 0..n {
+                let l = offset as usize * stride;
+                let input = if far { &extra[l..l+stride] } else { raw.row(y+offset) };
+                for (pixel, block) in line.chunks_exact_mut(3).zip(input.chunks(factor as usize * 3)) {
+                    for rgb in block.chunks_exact(3) {
+                        for c in 0..3 { pixel[c] += rgb[c]; }
+                    }
+                }
+            }
+            for (x, pixel) in line.chunks_exact_mut(3).enumerate() {
+                let cols = (raw.width - x as u32 * factor).min(factor);
+                let k = 1. / (n * cols) as f32;
+                for v in pixel { *v *= k; }
+            }
+            self.loaded += 1;
+        }
+        Ok(())
+    }
+}
+
+struct History {
+    horizontal: Vec<f32>,
+    carry: Vec<f32>,
+    top: u32,
+}
+
+impl History {
+    fn new(term:Term, rows:u32) -> io::Result<Self> {
+        let p = term.grid;
+        let n = (rows / p.factor + 2*p.radius + 1).min(p.height);
+        Ok(Self { horizontal:zeros(n as usize * p.width as usize)?,
+            carry:zeros(2 * p.width as usize)?, top:0 })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(&mut self, term:Term, grid:&Input, y:u32, cover:Coverage,
+                check:&mut impl FnMut()->bool, metrics:&mut PhysicalMetrics,
+                blur:&mut impl FnMut(&[f32], Dispatch)->io::Result<Vec<f32>>) -> io::Result<Vec<f32>> {
+        let p = term.grid;
+        let w = p.width as usize;
+        let c = term.channel as usize;
+        let Coverage {v0,v1,top,bottom,filled,rows_per_call,cols_per_call} = cover;
+        let pos = |row:u32| (row-top) as usize * w;
+        // Slide the overlap rather than regenerating it on the next band.
+        let skip = (top - self.top) as usize * w;
+        self.horizontal.copy_within(skip..skip+pos(filled), 0);
+        self.top = top;
+        let template = Dispatch { component:term.component, channel:term.channel, sigma:p.sigma,
+            axis:Axis::Horizontal, width:p.width, height:0, start:0, kept:p.width, radius:p.radius };
+        let mut submit = |v:&[f32], job:Dispatch| -> io::Result<Vec<f32>> {
+            let count = job.kept as usize * if job.axis==Axis::Horizontal {
+                job.height as usize
+            } else { job.width as usize };
+            let values = blur(v,job)?;
+            if values.len() != count || !spektrafilm_gpu::finite_f32(&values) {
+                return Err(invalid("Invalid physical callback output"));
+            }
+            metrics.expanded_pixels += v.len() as u64;
+            metrics.directional_tiles += 1;
+            Ok(values)
+        };
+        for start in (filled..bottom).step_by(rows_per_call as usize) {
+            cancelled(check)?;
+            let n = rows_per_call.min(bottom-start);
+            let mut plane = zeros(w*n as usize)?;
+            for (dst,row) in plane.chunks_exact_mut(w).zip(start..start+n) {
+                for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
+            }
+            let values = submit(&plane,Dispatch { height:n,..template })?;
+            self.horizontal[pos(start)..pos(start+n)].copy_from_slice(&values);
+        }
+        let first = if p.factor == 1 {y} else {(y/p.factor).saturating_sub(1)};
+        let saved = (v0-first) as usize * w;
+        let mut term_rows = zeros((v1-first) as usize*w)?;
+        term_rows[..saved].copy_from_slice(&self.carry[2*w-saved..]);
+        if v1 > v0 {
+            for col in (0..p.width).step_by(cols_per_call as usize) {
+                cancelled(check)?;
+                let n = cols_per_call.min(p.width-col) as usize;
+                let mut cropped = Vec::new();
+                let plane = if n == w {
+                    &self.horizontal[..pos(bottom)]
+                } else {
+                    cropped.try_reserve_exact((bottom-top) as usize*n)
+                        .map_err(|_|io::Error::other("Unavailable physical strip"))?;
+                    for line in self.horizontal[..pos(bottom)].chunks_exact(w) {
+                        cropped.extend_from_slice(&line[col as usize..col as usize+n]);
+                    }
+                    &cropped[..]
+                };
+                let values = submit(plane, Dispatch { axis:Axis::Vertical, width:n as u32,
+                    height:bottom-top, start:v0-top, kept:v1-v0,..template })?;
+                for (dst,src) in term_rows[saved..].chunks_exact_mut(w).zip(values.chunks_exact(n)) {
+                    dst[col as usize..col as usize+n].copy_from_slice(src);
+                }
+            }
+        }
+        let copy = term_rows.len().min(2*w);
+        self.carry[2*w-copy..].copy_from_slice(&term_rows[term_rows.len()-copy..]);
+        Ok(term_rows)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate(term:Term, filtered:&[f32], y:u32, width:u32, sums:&mut [f32],
+    columns:&[(usize,usize,f32)], check:&mut impl FnMut()->bool) -> io::Result<()> {
+    let p = term.grid;
+    let c = term.channel as usize;
+    let stride = width as usize * 3;
+    if p.factor == 1 {
+        for (row,source) in sums.chunks_exact_mut(stride).zip(filtered.chunks_exact(width as usize)) {
+            cancelled(check)?;
+            for (rgb, &v) in row.chunks_exact_mut(3).zip(source) { rgb[c] += term.weight*v; }
+        }
+        return Ok(());
+    }
+    let first = (y / p.factor).saturating_sub(1) as usize;
+    let mut upper = zeros(width as usize)?;
+    let mut lower = zeros(width as usize)?;
+    let fill = |idx:usize, dest:&mut [f32]| {
+        let line = &filtered[(idx-first)*p.width as usize..];
+        for (v, &(a,b,t)) in dest.iter_mut().zip(columns) {
+            *v = line[a]*(1.-t) + line[b]*t;
+        }
+    };
+    let mut top = usize::MAX;
+    let mut bottom = usize::MAX;
+    for (i,row) in sums.chunks_exact_mut(stride).enumerate() {
+        cancelled(check)?;
+        let (a,b,weight) = sample_axis(y+i as u32,p.height,p.factor);
+        if a != top {
+            if a == bottom {
+                std::mem::swap(&mut upper,&mut lower);
+                bottom = top;
+            } else { fill(a,&mut upper); }
+            top = a;
+        }
+        if b != bottom {
+            fill(b,&mut lower);
+            bottom = b;
+        }
+        for ((rgb,&u),&l) in row.chunks_exact_mut(3).zip(&upper).zip(&lower) {
+            rgb[c] += term.weight*(u*(1.-weight)+l*weight);
+        }
+    }
+    Ok(())
+}
+
+impl Bands {
+    pub(crate) fn render(&self, input:&Path, output:&Path, scale:[f32;3], renormalize:bool,
+        check:&mut impl FnMut()->bool,
+        blur:&mut impl FnMut(&[f32], Dispatch)->io::Result<Vec<f32>>) -> io::Result<PhysicalMetrics> {
+        let mut metrics = PhysicalMetrics::default();
+        let mut src = File::open(input)?;
+        let bytes = u64::from(self.width) * u64::from(self.height) * 12;
+        if src.metadata()?.len()!=bytes || scale.iter().any(|v| !v.is_finite() || *v<=-1.) {
+            return Err(invalid("Invalid physical input or scale"));
+        }
+        cancelled(check)?;
+        let mut dst = OpenOptions::new().create_new(true).write(true).open(output)?;
+        let mut owner = OwnedOutput(output.to_owned(), false);
+        let mut grids = vec![Input::new(self.width,self.grid_rows(0))?];
+        let mut columns = vec![Vec::new()];
+        for (i, d) in [(1,2), (2,4)] {
+            let w = self.width.div_ceil(d);
+            let enabled = self.ahead[i] != 0;
+            grids.push(Input::new(w, if enabled { self.grid_rows(i) } else { 0 })?);
+            columns.push(if enabled { (0..self.width).map(|x|sample_axis(x,w,d)).collect() }
+                else { Vec::new() });
+        }
+        let mut states = Vec::with_capacity(self.terms.len());
+        for &term in &self.terms {
+            cancelled(check)?;
+            states.push(History::new(term,self.rows)?);
+        }
+        let stride = self.width as usize * 3;
+        let mut sums = zeros(stride * self.rows.min(self.height) as usize)?;
+        for y in (0..self.height).step_by(self.rows as usize) {
+            let end = (y + self.rows).min(self.height);
+            let band = &mut sums[..(end-y) as usize*stride];
+            band.fill(0.);
+            grids[0].read(&mut src,(end+self.raw_ahead()).min(self.height),&mut metrics,check)?;
+            let (raw, smaller) = grids.split_at_mut(1);
+            for (i,d) in [(1,2), (2,4)] {
+                if self.ahead[i] == 0 { continue; }
+                let until = (end.div_ceil(d)+self.ahead[i]).min(self.height.div_ceil(d));
+                smaller[i-1].reduce(&mut src,&raw[0],d,self.height,until,
+                    self.far && d==4,&mut metrics,check)?;
+            }
+            // The signed components remain in their original order. Do not
+            // move the nonnegative clamp into the individual convolutions.
+            for (state, &term) in states.iter_mut().zip(&self.terms) {
+                let i = term.grid.factor.trailing_zeros() as usize;
+                let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
+                let filtered = state.evaluate(term,&grids[i],y,cover,check,&mut metrics,blur)?;
+                accumulate(term,&filtered,y,self.width,band,&columns[i],check)?;
+            }
+            if !spektrafilm_gpu::finite_f32(band) { return Err(invalid("Nonfinite physical accumulator")); }
+            for (index,row) in band.chunks_exact_mut(stride).enumerate() {
+                cancelled(check)?;
+                let source = grids[0].row(y + index as u32);
+                for (rgb,original) in row.chunks_exact_mut(3).zip(source.chunks_exact(3)) {
+                    for c in 0..3 {
+                        let v = original[c] + scale[c]*rgb[c].max(0.);
+                        rgb[c] = if renormalize { v*(1./(1.+scale[c])) } else { v };
+                    }
+                }
+            }
+            for chunk in band.chunks(256*1024) {
+                cancelled(check)?;
+                if !spektrafilm_gpu::finite_f32(chunk) { return Err(invalid("Nonfinite physical output")); }
+                dst.write_all(bytemuck::cast_slice(chunk))?;
+                metrics.bytes_written += chunk.len() as u64 * 4;
+            }
+        }
+        cancelled(check)?;
+        dst.flush()?;
+        if metrics.bytes_written != bytes || metrics.directional_tiles != u64::from(self.calls) {
+            return Err(invalid("Incomplete physical output"));
+        }
+        owner.1 = true;
+        Ok(metrics)
+    }
+}
+
+#[cfg(all(test, not(feature="resource-audit"), target_endian="little"))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    fn source(w:u32, h:u32) -> Temp {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!("physical-bands-{}-{}",std::process::id(),
+            SERIAL.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir(&root).unwrap();
+        let mut f = File::create(root.join("in")).unwrap();
+        for y in 0..h {
+            let row:Vec<f32> = (0..w*3).map(|x| {
+                if x==0 && y==0 || x==w*3-2 && y==h-1 || x==w && y==h/2 { 256. }
+                else { ((x*43+y*83)%199) as f32 / 120. - 0.05 }
+            }).collect();
+            f.write_all(bytemuck::cast_slice(&row)).unwrap();
+        }
+        Temp(root)
+    }
+
+    fn film(mm:f64) -> [HalationComponentGpu;4] {
+        spektrafilm_math::halation::back_reflection_components(120.,1.,1.,mm*1000./8192.)
+            .map(|c|HalationComponentGpu { sigma_px:c.sigma_px.map(|v|v as f32),
+                weight:c.weight.map(|v|v as f32) })
+    }
+
+    // End-point probes touch both limits of every kernel. This checks that
+    // cropped dispatches see true image boundaries, even on the last band.
+    fn probe(data:&[f32], w:u32, h:u32, sigma:f32, axis:Axis, start:u32, len:u32) -> Vec<f32> {
+        let r = spektrafilm_gpu::back_reflection_fir_radius(sigma).unwrap() as i32;
+        let (ow,oh) = if axis == Axis::Horizontal { (len,h) } else { (w,len) };
+        let edge = |x:i32,n:i32| {
+            if sigma >= 3. { return x.clamp(0,n-1) as usize; }
+            let i=x.rem_euclid(2*n);
+            i.min(2*n-1-i) as usize
+        };
+        let mut values = Vec::new();
+        for y in 0..oh {
+            for x in 0..ow {
+                let at = |k:i32| if axis==Axis::Horizontal {
+                    data[y as usize*w as usize+edge((x+start) as i32+k,w as i32)]
+                } else {
+                    data[edge((y+start) as i32+k,h as i32)*w as usize+x as usize]
+                };
+                values.push(at(-r)*0.1875 + at(0)*0.5 + at(r)*0.3125);
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn streamed_psf_matches_scalar_spools_at_odd_seams_without_duplicate_fir_outputs() {
+        for (w,h,mm,normalize,far) in [
+            (33,257,35.,true,false),(17,65,120.,false,false),(31,193,18.08,true,true),
+            (7,129,8.,false,true),(43,127,35.,false,false),(1,1,120.,true,false)
+        ] {
+            let dir=source(w,h);
+            let input=dir.0.join("in");
+            let components=film(mm);
+            let scale=[0.30,0.03,0.003];
+            let expected=dir.0.join("disk");
+            let old=super::super::physical(&input,&expected,w,h,&components,scale,
+                normalize,65536,true,&mut ||false,&mut |v,w,h,sigma,axis,_,_| {
+                    Ok(probe(v,w,h,sigma,axis,0,if axis==Axis::Horizontal { w } else { h }))
+                }).unwrap();
+            let mut plan=Bands::plan(w,h,&components,65536,true).unwrap();
+            plan.rows=64;
+            plan.far=far;
+            plan.pixels=512; // force column splits as well as row splits
+            plan.calls=plan.count().unwrap();
+            let output=dir.0.join("stream");
+            let mut computed=0;
+            let new=plan.render(&input,&output,scale,normalize,&mut ||false,&mut |v,t| {
+                assert!(v.len() as u64<=plan.pixels);
+                let out=probe(v,t.width,t.height,t.sigma,t.axis,t.start,t.kept);
+                computed += out.len();
+                Ok(out)
+            }).unwrap();
+            let got=fs::read(&output).unwrap();
+            let reference=fs::read(expected).unwrap();
+            assert_eq!(got.len(),reference.len());
+            assert_eq!(got.iter().zip(reference.iter()).position(|(a,b)|a!=b),None,
+                "first differing byte at {w}x{h}, {mm} mm");
+            assert_eq!(computed,plan.terms.iter().map(|t|(t.grid.width*t.grid.height*2)as usize).sum::<usize>());
+            assert_eq!(new.bytes_written,u64::from(w)*u64::from(h)*12);
+            assert_eq!(new.bytes_read,new.bytes_written*(1+u64::from(far)));
+            assert!(new.bytes_read+new.bytes_written < old.bytes_read+old.bytes_written);
+        }
+    }
+
+    #[test]
+    fn budgets_and_cancellation_fences_for_50mp_bands() {
+        for mm in [8., 15.28, 18.08, 35., 94.8, 109.92, 120.] {
+            for (w,h) in [(6144,8192),(8192,6144)] {
+                let p = Bands::plan(w,h,&film(mm),1024*1024,true).unwrap();
+                assert!(p.peak_bytes <= 272*MIB);
+                assert!(p.calls>0);
+                if mm == 35. && w == 6144 { assert!(!p.far); }
+                eprintln!("PHYSICAL_BAND_PLAN {w}x{h} mm={mm} rows={} far={} calls={} bytes={}",
+                    p.rows,p.far,p.calls,p.peak_bytes);
+            }
+        }
+        assert!(Bands::plan(6144,8192,&film(35.),2048,true).is_none());
+        assert!(Bands::plan(6144,8192,&film(35.),1024*1024,false).is_none());
+    }
+
+    #[test]
+    fn abandoned_band_never_leaves_or_clobbers_an_output() {
+        let (w,h)=(33,129);
+        let dir=source(w,h);
+        let input=dir.0.join("in");
+        let output=dir.0.join("out");
+        let plan=Bands::plan(w,h,&film(35.),65536,true).unwrap();
+        let interrupted=std::cell::Cell::new(false);
+        let run=|mode|plan.render(&input,&output,[1.;3],true,&mut ||interrupted.get(),&mut |v,t| {
+            if mode==1 { return Ok(vec![f32::NAN;v.len()]); }
+            if mode==2 { return Err(invalid("Injected backend failure")); }
+            interrupted.set(true);
+            Ok(probe(v,t.width,t.height,t.sigma,t.axis,t.start,t.kept))
+        });
+        for mode in 1..=3 {
+            let err=run(mode).unwrap_err();
+            if mode==3 { assert_eq!(err.kind(),io::ErrorKind::Interrupted); }
+            assert!(!output.exists());
+        }
+        interrupted.set(false);
+        fs::write(&output,b"unrelated").unwrap();
+        assert_eq!(run(1).unwrap_err().kind(),io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&output).unwrap(),b"unrelated");
+    }
+
+    #[test]
+    #[ignore="requires real Vulkan adapter"]
+    fn real_gpu_streamed_physical_matches_spools() {
+        let gpu=spektrafilm_gpu::wgpu_backend::WgpuBackend::new().expect("Vulkan adapter required");
+        let (w,h)=(173,257);
+        let components=film(35.);
+        let dir=source(w,h);
+        let input=dir.0.join("in");
+        let old=dir.0.join("old");
+        let new=dir.0.join("new");
+        let mut p=Bands::plan(w,h,&components,65536,true).unwrap();
+        p.rows=64;
+        p.calls=p.count().unwrap();
+        let scale=[0.3,0.03,0.003];
+        let t=std::time::Instant::now();
+        let a=super::super::physical(&input,&old,w,h,&components,scale,true,65536,true,
+            &mut ||false,&mut |v,w,h,sigma,axis,_,_|gpu.physical_blur_axis(v,w,h,sigma,
+                axis==Axis::Horizontal,8*MIB,&mut ||true).ok_or_else(||invalid("axis failed"))).unwrap();
+        let ta=t.elapsed();
+        let t=std::time::Instant::now();
+        let _scope=gpu.preview_constants_scope();
+        let b=p.render(&input,&new,scale,true,&mut ||false,&mut |v,t|
+            gpu.export_physical_blur_axis(v,t.width,t.height,t.sigma,t.axis==Axis::Horizontal,
+                [t.start,t.kept],8*MIB,&mut ||true,(t.component,t.channel))
+                .ok_or_else(||invalid("windowed axis failed"))).unwrap();
+        let tb=t.elapsed();
+        let (a_bytes,b_bytes)=(fs::read(old).unwrap(),fs::read(new).unwrap());
+        assert_eq!(a_bytes.len(),b_bytes.len());
+        assert_eq!(a_bytes.iter().zip(&b_bytes).position(|(x,y)|x!=y),None);
+        eprintln!("PHYSICAL_VULKAN_AB disk={ta:?} bands={tb:?} disk_io={} bands_io={}",
+            a.bytes_read+a.bytes_written,b.bytes_read+b.bytes_written);
+    }
+}

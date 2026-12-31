@@ -114,9 +114,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
     private val reservedBytes=java.util.concurrent.atomic.AtomicLong(0)
     private val runLock=kotlinx.coroutines.sync.Mutex()
     private val intakeReady=kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
-    private val timings=object:LinkedHashMap<String,ExportAttemptTiming>() {
-        override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,ExportAttemptTiming>?)=size>128
-    }
+    private val timings=linkedMapOf<String,ExportAttemptTiming>()
 
     private val captures=java.util.concurrent.ConcurrentHashMap<String,Deferred<ExportJob>>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
@@ -230,7 +228,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 draft.copy(state=if(paused)ExportJobState.PAUSED else ExportJobState.PENDING,message=if(startupBlocked)STARTUP_BLOCKED_MESSAGE else if(paused)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b)else null,messageUi=if(startupBlocked)UiMessage.of(R.string.text_31912f0eff0f)else if(paused)UiMessage.of(R.string.text_bb72ee12ba8b)else null,inputReady=true).also{ready->
                     if(!paused) {
                         timing.captured()
-                        synchronized(timings){timings[id]=timing}
+                        synchronized(timings) {
+                            if(timings.size>=128)timings.remove(timings.keys.first())
+                            timings[id]=timing
+                        }
                     }
                     store.completeInput(ready)
                     durable=true
@@ -446,7 +447,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val sourceHasher=EncodedSourceHash(initial.inputKind,
                     if(initial.inputKind=="LINEAR")initial.width else initial.sourceWidth,
                     if(initial.inputKind=="LINEAR")initial.height else initial.sourceHeight,sourceHashNanoTime)
-                val eligible = initial.liveEffect == null && EncodedExportIdentity.supported(initial)
+                val eligible = encodedCache.enabled && initial.liveEffect == null && EncodedExportIdentity.supported(initial)
                 // On a cold cache, plan while reading the large immutable source. Finish the
                 // digest before rendering and recheck the bytes before publishing a cache entry.
                 fun validatedDigest(job:kotlin.coroutines.CoroutineContext):String? {
@@ -715,8 +716,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         // decoding of source.image. Direct LINEAR is itself content-hashed.
                         // Reject an impossible payload before a second, potentially
                         // hundreds-of-MiB, source digest. stage() checks again.
-                        if(sourceDigest!=null && (initial.inputKind=="LINEAR" || freshlyPreparedInput) &&
-                            encoded.length() in 1L..EncodedPayloadCache.MAX_BYTES)optionalCache {
+                        if(sourceDigest!=null && (initial.inputKind=="LINEAR" || freshlyPreparedInput))optionalCache {
+                            if(encoded.length() !in 1L..EncodedPayloadCache.MAX_BYTES)return@optionalCache null
                             val stageStarted=timing.mark()
                             val completion=processing.completedEncodedReuseIdentity() ?: return@optionalCache null
                             // Never publish a token for a different memory-budget request or a device
@@ -732,7 +733,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     })
                 currentCoroutineContext().ensureActive()
                 optionalCache {
-                    if(pngCacheStream!=null && pngCompletion!=null && sourceDigest!=null) {
+                    if(pngCacheStream?.canFinish()==true && pngCompletion!=null && sourceDigest!=null) {
                         // A complete Kotlin PNG encode proves exact RGB length and finite pixels.
                         // Revalidate source + runtime after encoding before installing the tee.
                         if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)==pngCompletion!!.identity &&
@@ -830,7 +831,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
             }
         }
         val dir=store.directory(id)
-        return dir.listFiles()?.filter{it.name != retained && it.name !in setOf("manifest.json","manifest.json.bak","original-preview.jpg","negative-preview.jpg","negative-preview.png","final-preview.jpg") && !(store.get(id)?.state!=ExportJobState.CANCELLED && RawSourcePreviewStore.retained(it.name)) && !(store.get(id)?.state!=ExportJobState.CANCELLED && CleanResultStore.retained(it.name)) && !(store.get(id)?.state==ExportJobState.COMPLETED && ScanPreviewStore.select(dir)?.name==it.name) && !NegativePreviewStore.retain(dir,it)}
+        val scanFile=if(current?.state==ExportJobState.COMPLETED)ScanPreviewStore.select(dir)?.name else null
+        return dir.listFiles()?.filter{it.name != retained && it.name !in setOf("manifest.json","manifest.json.bak","original-preview.jpg","negative-preview.jpg","negative-preview.png","final-preview.jpg") && !(current?.state!=ExportJobState.CANCELLED && RawSourcePreviewStore.retained(it.name)) && !(current?.state!=ExportJobState.CANCELLED && CleanResultStore.retained(it.name)) && it.name!=scanFile && !NegativePreviewStore.retain(dir,it)}
             ?.map{if(it.isDirectory)it.deleteRecursively()else it.delete()}?.all{it} ?: false
     }
     class IntakeLease internal constructor(val generation:Long,private val release:()->Unit):java.io.Closeable {

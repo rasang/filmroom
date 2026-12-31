@@ -43,6 +43,8 @@ enum class ExportStageTime(val stage: String, val field: String) {
     FIELD_SKIPPED("gpu_global_fields_cache_unavailable","exportFieldsUnavailableMs"),
     FIELD_NOT_STORED("gpu_global_fields_cache_not_stored","exportFieldsNotStoredMs"),
     CACHE_SKIPPED("gpu_film_log_cache_unavailable","exportFilmLogUnavailableMs"),
+    HASH_TAIL("in_hash_tail","exportHashTailMs"),
+    COPY_TAIL("in_copy_tail","exportCopyTailMs"),
     HASH_RESULT("in_result_hash","exportResultHashMs"),
     COPY_RESULT("in_result_copy","exportResultCopyMs"),
     FIELD_HIT("gpu_global_fields_cache_hit", "exportFieldsHitMs"),
@@ -52,6 +54,7 @@ enum class ExportStageTime(val stage: String, val field: String) {
     CACHE_SAVED("gpu_film_log_cache_committed", "exportFilmLogSavedMs"),
     CACHE_RETAINED("gpu_film_log_cache_retained", "exportFilmLogRetainedMs"),
     CACHE_DISCARDED("gpu_film_log_cache_not_stored", "exportFilmLogNotStoredMs"),
+    PRINT_FROM_LOG("in_print_from_log", "exportPrintFromLogMs"),
     PHYSICAL("in_physical", "exportPhysicalMs"),
     SPATIAL_ENDPOINTS("in_spatial_endpoints", "exportSpatialEndpointsMs"),
     DIRECT_WRITE("in_direct_write", "exportDirectWriteMs"),
@@ -89,7 +92,7 @@ enum class ExportStageTime(val stage: String, val field: String) {
     USER_DONE("app_user_done","exportClickToDoneMs");
 
     companion object {
-        private val nativeStages = entries.filterNot { it.stage.startsWith("app_") }.associateBy { it.stage }
+        private val nativeStages by lazy { ExportStageTime.entries.filterNot { it.stage.startsWith("app_") }.associateBy { it.stage } }
 
         fun fromNative(metrics: JSONObject): Map<ExportStageTime, Double> {
             val stages = metrics.optJSONArray("stages") ?: return emptyMap()

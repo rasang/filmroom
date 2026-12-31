@@ -27,7 +27,7 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
     private val part=File(root,"payload.part")
     private val lockChannel:FileChannel?
     private val processLock:java.nio.channels.FileLock?
-    private val enabled:Boolean
+    val enabled:Boolean
     init {
         var channel:FileChannel?=null;var lock:java.nio.channels.FileLock?=null
         enabled=runCatching {
@@ -131,6 +131,11 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
             catch(_:Exception){close()}
             catch(_:OutOfMemoryError){close()}
         }
+        /** Cheap rejection before hashing the source again. The authoritative
+         * checks still take place in finish() under the same monitor. */
+        fun canFinish():Boolean=synchronized(this@EncodedPayloadCache) {
+            !stopped && version==generation && bytes in 1L..MAX_BYTES
+        }
         /** Only after the complete finite PNG encode AND normal save have succeeded. */
         fun finish(checkActive:()->Unit):Ticket?=synchronized(this@EncodedPayloadCache) {
             if(stopped || version!=generation)return@synchronized null
@@ -188,7 +193,22 @@ internal class EncodedPayloadCache private constructor(private val root:File) {
         }
         private fun copy(source:File,target:FileChannel,size:Long,checkActive:()->Unit,onProgress:((Long,Long)->Unit)?=null):String {
             val digest=MessageDigest.getInstance("SHA-256");var total=0L
-            Files.newInputStream(source.toPath(),READ,NOFOLLOW_LINKS).use{input->val bytes=ByteArray(64*1024);while(true){checkActive();val n=input.read(bytes);if(n<0)break;total+=n;check(total<=size);digest.update(bytes,0,n);val buffer=java.nio.ByteBuffer.wrap(bytes,0,n);while(buffer.hasRemaining()){checkActive();target.write(buffer)};onProgress?.invoke(total,size)}}
+            Files.newInputStream(source.toPath(),READ,NOFOLLOW_LINKS).use { input->
+                val bytes=ByteArray(64*1024)
+                val buffer=java.nio.ByteBuffer.wrap(bytes)
+                while(true) {
+                    checkActive()
+                    val n=input.read(bytes)
+                    if(n<0)break
+                    total+=n
+                    check(total<=size)
+                    digest.update(bytes,0,n)
+                    buffer.clear()
+                    buffer.limit(n)
+                    while(buffer.hasRemaining()){checkActive();target.write(buffer)}
+                    onProgress?.invoke(total,size)
+                }
+            }
             check(total==size);return hex(digest.digest())
         }
         private fun hex(bytes:ByteArray)=bytes.joinToString(""){"%02x".format(it)}

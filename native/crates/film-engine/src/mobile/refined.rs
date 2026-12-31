@@ -881,10 +881,25 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
                 if w.max(h)==1536 {assert_eq!(plan.abi,if mask==0{3}else{5});}
                 assert_eq!(image.len(),input.len());
                 drop(lock);destroy(id);
-                (image,gpu.thread_submits()-before)
+                (image,gpu.thread_submits()-before,plan.film_log_us)
             });
-            let (old,a)=run(0);
-            let (new,b)=run(31);
+            // Retain the historical unsplit control and compare the new
+            // in-place scatter against the already staged HD implementation.
+            let (prior,p0,t0)=run(31);
+            let (new,b,t1)=run(63);
+            assert!(t1.is_some());
+            let (mut worst,mut sum,mut delta)=(0f32,0f64,0u8);
+            for (&x,&y) in prior.iter().zip(&new) {
+                assert!(x.is_finite() && y.is_finite());
+                worst=worst.max((x-y).abs());
+                sum+=f64::from((x-y).abs());
+                delta=delta.max(srgb(x).abs_diff(srgb(y)));
+            }
+            let avg=sum/prior.len() as f64;
+            eprintln!("SETTLED_HD {w}x{h} {mm} mist={mist} submits={p0}->{b} log_us={t0:?}->{t1:?} max={worst} mean={avg} srgb={delta}");
+            assert!(worst<0.002 && avg<0.00002 && delta<=1);
+            drop(prior);
+            let (old,a,_)=run(0);
             let (mut max,mut total,mut levels)=(0f32,0f64,0u8);
             for (&x,&y) in old.iter().zip(&new) {
                 assert!(x.is_finite() && y.is_finite());

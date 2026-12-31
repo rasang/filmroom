@@ -218,6 +218,29 @@ struct State {
     // It is moved from an already charged slot, never duplicated.
     spare: Option<(Digest32, CameraKey, DiffusionScatteredFields)>,
     maxima: [Option<(Digest32, f32)>; 4],
+    // Only complete checked camera fields, never partial rectangles or
+    // recipe-dependent final tiles. Newest first. These owners share
+    // the existing passive budget with "parked", "small" and "spare".
+    history: Vec<(CameraKey, DiffusionScatteredFields)>,
+}
+
+impl State {
+    fn remember(&mut self, key:CameraKey, fields:DiffusionScatteredFields) {
+        if !crate::preview_experiment::v18() || !key.matches(&fields) {return;}
+        self.history.retain(|(k,_)|k.scatter!=key.scatter);
+        self.history.insert(0,(key,fields));
+        self.history.truncate(3);
+    }
+
+    fn trim_history(&mut self, limit:usize) -> usize {
+        let mut kept=0;
+        self.history.retain(|(key,_)| {
+            if key.bytes()>limit-kept { return false; }
+            kept+=key.bytes();
+            true
+        });
+        kept
+    }
 }
 pub(crate) struct ReuseSlot {
     data: PathBuf,
@@ -284,6 +307,7 @@ impl ReuseSlot {
         state.parked = None;
         state.small = None;
         state.spare = None;
+        state.history.clear();
         state.maxima = [None; 4];
         if let Some(cache) = &self.spectral {
             cache.set_enabled(false);
@@ -310,14 +334,16 @@ impl ReuseSlot {
             s.maxima.iter().flatten().find(|(k, _)| *k == key).map(|(_, value)| *value)
         });
         if let Some((key, old, mut fields)) = s.spare.take()
-            && Some(key) == keys.maximum && old.matches(&fields)
+            && old.matches(&fields)
         {
             if let Some(new) = keys.camera && new.scatter == old.scatter {
                 fields.camera.as_mut()?.p_s = new.mix;
                 incoming.fields = Some(fields);
-            } else if keys.camera.is_none() {
+            } else if keys.camera.is_none() && Some(key)==keys.maximum {
                 // Further edits while the filter remains off.
                 s.spare = Some((key, old, fields));
+            } else {
+                s.remember(old,fields);
             }
         }
         if let Some(parked) = s.parked.take() {
@@ -333,16 +359,32 @@ impl ReuseSlot {
                         fields.camera.as_mut()?.p_s = new.mix;
                         incoming.fields = Some(fields);
                         s.small = small.take();
-                    } else if old.front == new.front && (!new.highlight ||
-                        (incoming.maximum.is_some() && incoming.maximum == fields.highlight_max_raw)) {
-                        incoming.front = small.take();
+                    } else {
+                        if old.front == new.front && (!new.highlight ||
+                            (incoming.maximum.is_some() && incoming.maximum == fields.highlight_max_raw)) {
+                            incoming.front = small.take();
+                        }
+                        s.remember(old,fields);
                     }
                 } else if let Some(key) = keys.maximum
                     && parked.keys.maximum == Some(key) && old.highlight
                 {
                     s.spare = Some((key, old, fields));
+                } else {
+                    s.remember(old,fields);
                 }
             }
+        }
+        if incoming.fields.is_none() && crate::preview_experiment::v18()
+            && let Some(new)=keys.camera
+            && let Some(i)=s.history.iter().position(|(old,fields)| {
+                old.scatter==new.scatter && old.matches(fields)
+            })
+        {
+            let (_,mut fields)=s.history.remove(i);
+            fields.camera.as_mut()?.p_s=new.mix;
+            incoming.front=None;
+            incoming.fields=Some(fields);
         }
         Some((
             Lease {
@@ -402,6 +444,9 @@ impl Lease {
             && !state.retired
             && state.serial == self.serial
         {
+            // This move precedes parking. Charge the new owner now, even if
+            // proof later fails and the release path only discards "small".
+            state.trim_history(self.slot.passive - small_bytes(&small) - key.bytes());
             state.small = Some(small);
         }
     }
@@ -442,6 +487,10 @@ impl Lease {
             state.small = None;
             None
         };
+        // Preserve at least the most recent display cores before using
+        // residual capacity for older fields. Never borrow a stage slot.
+        let useful=tiles.values().map(|t|t.values.capacity()*4).sum::<usize>().min(8*MIB);
+        remaining-=state.trim_history(remaining.saturating_sub(useful));
         prune(&mut tiles, remaining);
         state.parked = Some(Parked {
             keys: self.keys,
@@ -740,6 +789,43 @@ mod tests {
         field.camera.as_mut().unwrap().field.pop();
         owner.park(field, Tiles::new());
         assert!(slot.take(next, 32 * MIB).unwrap().1.fields.is_none());
+    }
+
+    #[test]
+    fn original_alternating_camera_fields_move_without_aliasing_or_overcommit() {
+        let (mut c,pipe)=fixture();
+        let a=keys(&c,&pipe);
+        c.params.film_exposure_ev+=0.25;
+        let b=keys(&c,&pipe);
+        assert_ne!(a.camera.unwrap().scatter,b.camera.unwrap().scatter);
+        let slot=Arc::new(ReuseSlot::new(Path::new("fixture"),48*MIB).unwrap());
+        let (save_a,_)=slot.take(a,MIB).unwrap();
+        let first=fields(a.camera.unwrap());
+        let ptr=first.camera.as_ref().unwrap().field.as_ptr();
+        save_a.park(first,Tiles::new());
+        let (save_b,miss)=slot.take(b,MIB).unwrap();
+        assert!(miss.fields.is_none());
+        save_b.park(fields(b.camera.unwrap()),Tiles::new());
+        {
+            let state=slot.state.lock().unwrap();
+            assert_eq!(state.history.len(),1);
+            let held=state.history.iter().map(|(k,_)|k.bytes()).sum::<usize>();
+            assert!(held+b.camera.unwrap().bytes()<=slot.passive);
+        }
+        let (back,hit)=slot.take(a,MIB).unwrap();
+        let again=hit.fields.unwrap();
+        assert_eq!(again.camera.as_ref().unwrap().field.as_ptr(),ptr);
+        assert!(hit.front.is_none() && hit.tiles.is_empty());
+        back.park(again,Tiles::new());
+        c.source_revision.push('!');
+        assert!(slot.take(keys(&c,&pipe),MIB).unwrap().1.fields.is_none());
+        {
+            let mut state=slot.state.lock().unwrap();
+            assert_eq!(state.trim_history(1),0);
+            assert!(state.history.is_empty());
+        }
+        slot.retire().unwrap();
+        assert!(slot.state.lock().unwrap().history.is_empty());
     }
 
     #[test]

@@ -761,10 +761,16 @@ impl GpuDetail {
             let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
             let mut error=None;
             let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut |[x,y,w,h]|{
+                log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut |[x,y,w,h],prior|{
                     let started=Instant::now();
                     let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
-                    let data=read_rect(&self.source,self.width,self.height,cell,cancel);
+                    let reuse=prior.map(|([x,y,w,h],values)| SourceWindow {
+                        rect:Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize},values,
+                    });
+                    // No worker contention during proof. The fill may use
+                    // the same bounded row workers as a single-pass pan.
+                    let data=fill_window(&self.source,self.width,self.height,cell,reuse,cancel,
+                        phase==TilePhase::Fill && crate::preview_experiment::v18());
                     read_ms+=started.elapsed().as_secs_f64()*1000.;
                     data.map_err(|e|error=Some(e)).ok()
                 },&mut ||check_completion(cancel).is_ok())
