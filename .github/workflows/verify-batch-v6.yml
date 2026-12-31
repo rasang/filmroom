@@ -1,0 +1,52 @@
+name: Filmroom batch V6 verification
+on:
+  push:
+    branches: ['review/batch-v6-4e956d9']
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+      - name: Restore verified effect audio from release APK
+        run: |
+          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
+          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          dest = pathlib.Path("app/src/main/assets/effect_audio")
+          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
+              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
+                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
+          PYEOF
+          rm -f /tmp/ref-release.apk
+
+
+      - name: Compile editor and resources
+        run: bash gradlew :app:compileDebugKotlin --max-workers=2
+      - name: Verify editor and exports
+        run: |
+          bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
+            --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
+            --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
+            --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
+            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*'
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for file in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              t=ET.parse(file).getroot()
+              print(t.attrib['name'], t.attrib['tests'],t.attrib['failures'],t.attrib['errors'])
+              for f in t.iter('failure'): print(f.text[:1800])
+          PY
