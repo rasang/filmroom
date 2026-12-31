@@ -147,6 +147,7 @@ class EditorDetailController(
     private var generation = 0L
     private var opening: Job? = null
     private var openingTiming: DetailTiming? = null
+    private var openingBuild:OriginalBuildProgress?=null
     private var settlingRegion: PixelRect? = null
     private var openingStarted = false
     private var latestMoving = false
@@ -335,6 +336,12 @@ class EditorDetailController(
             val request=generation
             deadline=scope.launch {
                 delay(firstDrawTimeoutMillis)
+                // Large optical supports can still be building the original
+                // proof. Permit one bounded extension only inside that JNI call.
+                // A ready session missing its Canvas callback keeps the usual
+                // deadline. Motion, edits and retirement still cancel at once.
+                if(openingStarted && openingBuild?.inNativeBuild==true)
+                    delay(2*firstDrawTimeoutMillis)
                 if(request==generation && direct && !firstDraw && !suspended && !latestMoving) {
                     fallbackReason=DetailFailure.RenderFailed
                     retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)
@@ -370,7 +377,9 @@ class EditorDetailController(
         standby=hidden
         val timing=DetailTiming(if(hidden)DetailAttemptKind.PREWARM else DetailAttemptKind.OPEN)
         openingTiming=timing;settlingRegion=requestedRegion
-        opening=scope.launch(timing) {
+        val progress=if(originalGrid)OriginalBuildProgress() else null
+        openingBuild=progress
+        opening=scope.launch(timing + (progress ?: EmptyCoroutineContext)) {
             var opened: EditorDetailSession? = null
             try {
                 // The whole-frame owner has already settled and drained before this
@@ -380,8 +389,12 @@ class EditorDetailController(
                     pinchWarm -> PINCH_PREPARE_MS
                     hidden -> STANDBY_SETTLE_MS
                     originalGrid -> {
+                        // A validated UP already has a stable viewport. Count
+                        // the native handoff toward one quiet display frame.
+                        val up=if(direct)visibleGesture() else null
                         val elapsed=lastGestureEnd?.let{SystemClock.uptimeMillis()-it} ?: 0L
-                        (minOf(settleMillis,48L)-elapsed).coerceAtLeast(1L)
+                        if(up!=null)(minOf(settleMillis,16L)-(SystemClock.elapsedRealtime()-up)).coerceAtLeast(1L)
+                        else (minOf(settleMillis,48L)-elapsed).coerceAtLeast(1L)
                     }
                     else -> settleMillis
                 })
@@ -480,7 +493,7 @@ class EditorDetailController(
             catch(e: Exception) { openingFailed(timing,request,e,requestedOriginal) }
             catch(e: LinkageError) { openingFailed(timing,request,e,requestedOriginal) }
             catch(e: OutOfMemoryError) { openingFailed(timing,request,e,requestedOriginal) }
-            finally { opened?.let(::closeOffMain); if(opening === currentCoroutineContext()[Job]) {opening=null;openingStarted=false;openingTiming=null} }
+            finally { opened?.let(::closeOffMain); if(opening === currentCoroutineContext()[Job]) {opening=null;openingStarted=false;openingTiming=null;openingBuild=null} }
         }.also(timing::monitor)
     }
     private fun missingDirectDemand(active:DetailOutputScheduler):Boolean {
@@ -581,7 +594,7 @@ class EditorDetailController(
         val retiringOpen=opening
         retiringOpen?.cancel()
         if(retiringOpen!=null && !retiringOpen.isCompleted)retirementJobs+=retiringOpen
-        opening=null;openingStarted=false
+        opening=null;openingStarted=false;openingBuild=null
         scheduler?.close(); scheduler=null
         session?.let(::closeOffMain); session=null
         if(resetFailure) {failedGeneration=-1;fallbackReason=null} else failedGeneration=generation

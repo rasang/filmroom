@@ -6,6 +6,9 @@ import org.json.JSONObject
 internal object PreviewNativeContract {
     // Must match gpu_export::BAND_BYTES_PER_PIXEL, including the donor-grain reserve.
     private const val REFINED_TILE_BYTES_PER_PIXEL=272L
+    // Must match wide_preview::WORK_BYTES. Includes all private optical
+    // scratch. The RGB input, FilmLog frame and fields are separate.
+    private const val WIDE_WORK_BYTES=224L*1024*1024
     fun supportsStageCache(capabilities:JSONObject):Boolean =
         capabilities.opt("previewStageCacheAbi")==3 &&
             capabilities.opt("previewStageCandidateBytesPerPixel").let { it is Number && (it is Int || it is Long) && it.toLong()==48L }
@@ -61,9 +64,14 @@ internal object PreviewNativeContract {
         fun count(source:JSONObject,key:String):Long?=when(val value=source.opt(key)){is Int->value.toLong();is Long->value;else->null}?.takeIf{it>=0}
         val plan=result.optJSONObject("refinedPlan") ?: return@runCatching false
         val abi=count(plan,"abi") ?: return@runCatching false
-        if(stagedZoom) {
+        val pointwise=abi==5L
+        if(pointwise) {
+            if(dualDiffusion || !(maxEdge==2048 && !stagedZoom && budgetMiB<=512 ||
+                    maxEdge==3072 && stagedZoom && budgetMiB>512))return@runCatching false
+        } else if(stagedZoom) {
             if(maxEdge!=3072 || budgetMiB<=512 || abi!=4L)return@runCatching false
         } else if(abi==4L || budgetMiB in 513..767 || (budgetMiB>512 && abi!=3L))return@runCatching false
+        if(!pointwise && (plan.has("sourceHalo") || plan.has("filmLogWorkBytes")))return@runCatching false
         val gpu=result.optJSONObject("gpu") ?: return@runCatching false
         val coreWidth=count(plan,"coreWidth") ?: return@runCatching false
         val coreHeight=count(plan,"coreHeight") ?: return@runCatching false
@@ -109,7 +117,7 @@ internal object PreviewNativeContract {
                     else -> return@runCatching false
                 }
             }
-            3L,4L -> {
+            3L,4L,5L -> {
                 // Check both grids independently. The largest clipped tile can
                 // be at an edge, with just one halo instead of two.
                 val x=expandedAxis(width.toLong(),coreWidth,halo)
@@ -120,16 +128,30 @@ internal object PreviewNativeContract {
                 if(pw !in 1L..width.toLong() || ph !in 1L..height.toLong())return@runCatching false
                 val construction=count(plan,"prepassFieldBytes") ?: return@runCatching false
                 if(construction !in fields..budget)return@runCatching false
-                val px=expandedAxis(width.toLong(),pw,halo)
-                val py=expandedAxis(height.toLong(),ph,halo)
+                // A pointwise Front stops before optical effects. ABI 5
+                // never sends PrintLinear down this zero-halo route.
+                val work=if(pointwise) {
+                    val bytes=count(plan,"filmLogWorkBytes") ?: return@runCatching false
+                    val source=count(plan,"sourceHalo") ?: return@runCatching false
+                    if(pixels<=1024L*1024 || source>65536L)return@runCatching false
+                    if(bytes==0L) {
+                        // The non-split variant is reserved for camera
+                        // fields over one megapixel (host + two uploads).
+                        if(source!=halo || fields<=36L*1024*1024 || construction<=fields)return@runCatching false
+                    } else if(bytes!=WIDE_WORK_BYTES || source<280L || source<=halo)return@runCatching false
+                    bytes
+                } else 0L
+                val frontHalo=if(pointwise)0L else halo
+                val px=expandedAxis(width.toLong(),pw,frontHalo)
+                val py=expandedAxis(height.toLong(),ph,frontHalo)
                 val prePixels=px.largest*py.largest
                 val mainPixels=x.largest*y.largest
-                if(budgetMiB>512 && maxOf(prePixels,mainPixels)>1024L*1024)return@runCatching false
+                if((pointwise || budgetMiB>512) && maxOf(prePixels,mainPixels)>1024L*1024)return@runCatching false
                 // The two scanner planes are absent from Front / PrintLinear.
                 // ABI 3 originally deducted them only on the dual-field path.
-                val preFrame=if(stagedZoom || plan.has("prepassFrameReserveBytes")) {
+                val preFrame=if(pointwise || stagedZoom || plan.has("prepassFrameReserveBytes")) {
                     if(count(plan,"prepassFrameReserveBytes")!=36L*pixels ||
-                        (!stagedZoom && (!dualDiffusion || construction<=fields)) || prePixels>1024L*1024)return@runCatching false
+                        (!pointwise && !stagedZoom && (!dualDiffusion || construction<=fields)) || prePixels>1024L*1024)return@runCatching false
                     36L*pixels
                 } else full
                 if(budgetMiB in 513..767) {
@@ -138,6 +160,7 @@ internal object PreviewNativeContract {
                     if(!bounded(pw,ph,px,py) || !bounded(coreWidth,coreHeight,x,y))return@runCatching false
                 }
                 val neg=count(plan,"negativeBytes") ?: return@runCatching false
+                if(work!=0L && neg!=0L)return@runCatching false
                 val linear=count(plan,"linearBytes") ?: return@runCatching false
                 val optical=count(plan,"opticsBytes") ?: return@runCatching false
                 cacheBytes=count(plan,"cacheReserveBytes") ?: return@runCatching false
@@ -169,8 +192,12 @@ internal object PreviewNativeContract {
                 // The scatter prepass finishes before capturing density. The
                 // two scanner planes are tile-local. Linear RGB is copied only
                 // after the last GPU fence and release of the tile pool.
+                // In the split route FilmLog first replaces the not-yet-
+                // allocated output, then coexists with it during the suffix.
+                val logFrame=if(work!=0L)pixels*12L else 0L
                 stagePeak=maxOf(base+preFrame+construction+prePixels*REFINED_TILE_BYTES_PER_PIXEL,
-                    base+pixels*36L+fields+mainPixels*(REFINED_TILE_BYTES_PER_PIXEL+24L)+neg+overhead,
+                    base+pixels*36L+fields+work,
+                    base+pixels*36L+logFrame+fields+mainPixels*(REFINED_TILE_BYTES_PER_PIXEL+24L)+neg+overhead,
                     base+full+cacheBytes)
             }
             else -> return@runCatching false

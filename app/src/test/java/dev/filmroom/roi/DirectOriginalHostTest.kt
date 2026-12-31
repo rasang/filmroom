@@ -10,6 +10,7 @@ import android.view.MotionEvent
 import dev.filmroom.crop.CropSnapshot
 import dev.filmroom.engine.DetailUnavailable
 import dev.filmroom.engine.NativeWorkUnavailable
+import dev.filmroom.engine.OriginalBuildProgress
 import dev.filmroom.engine.OriginalRegionGrid
 import dev.filmroom.io.PhotoLimits
 import dev.filmroom.io.PhotoSource
@@ -27,6 +28,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Runs both owners and the real Canvas integration. No native or device timing assumptions. */
 @RunWith(RobolectricTestRunner::class)
@@ -47,6 +50,7 @@ class DirectOriginalHostTest {
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
         val frames=mutableListOf<Int>()
         var gate:CompletableDeferred<Unit>?=null
+        var firstGate:CompletableDeferred<Unit>?=null
         var maxGate:CompletableDeferred<Unit>?=null
         var cancellations=0
         var handoffs=0
@@ -57,6 +61,7 @@ class DirectOriginalHostTest {
             override suspend fun awaitDetailRetirement()=view.awaitDetailRetirement()
             override suspend fun render(photo:PhotoSource,parameters:EditorState,baseBitmap:Bitmap,edge:Int,automatic:Boolean):Bitmap {
                 frames+=edge
+                if(edge==2048)firstGate?.let{withContext(NonCancellable){it.await()}}
                 if(edge==3072)maxGate?.let{withContext(NonCancellable){it.await()}}
                 val size=PhotoLimits.fit(photo.originalWidth,photo.originalHeight,edge)
                 return Bitmap.createBitmap(size.width,size.height,Bitmap.Config.ARGB_8888)
@@ -95,7 +100,7 @@ class DirectOriginalHostTest {
             val event=MotionEvent.obtain(downTime,now,action,110f,150f,0)
             try{view.onTouchEvent(event)}finally{event.recycle()}
         }
-        override fun close(){gate?.complete(Unit);maxGate?.complete(Unit);zoom.close();scope.cancel();view.close();base.recycle()}
+        override fun close(){gate?.complete(Unit);firstGate?.complete(Unit);maxGate?.complete(Unit);zoom.close();scope.cancel();view.close();base.recycle()}
     }
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -151,6 +156,44 @@ class DirectOriginalHostTest {
             assertFalse(f.zoom.allowNativeDetail)
             assertNull(f.view.detailKey)
             assertNull(f.zoom.originalBase)
+        }
+    }
+    @Test fun onlyAnActiveNativeBuildCanBorrowOneBoundedWatchdogExtension() {
+        for(mode in listOf("waiting","resume","stuck","edit"))Fixture().use { f->
+            val entered=CountDownLatch(1)
+            val release=CountDownLatch(1)
+            f.view.configureDetail(object:EditorDetailProvider by f.fake {
+                override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession {
+                    val progress=checkNotNull(currentCoroutineContext()[OriginalBuildProgress])
+                    withContext(Dispatchers.IO) {
+                        fun block() {
+                            entered.countDown()
+                            check(release.await(10,TimeUnit.SECONDS))
+                        }
+                        if(mode=="waiting")block() else progress.duringBuild { block() }
+                    }
+                    return f.fake.openOriginal(source,parameters,initialRegion)
+                }
+            })
+            try {
+                f.deep()
+                advance(80)
+                assertTrue(entered.await(5,TimeUnit.SECONDS))
+                advance(2_500)
+                if(mode=="waiting")assertNull(f.zoom.originalBase) else assertSame(f.base,f.zoom.originalBase)
+                when(mode){
+                    "resume"->{
+                        release.countDown()
+                        await{f.view.detailCacheBytes>0}
+                        assertEquals(1,f.fake.openCalls)
+                    }
+                    "stuck"->{advance(5_000);assertNull(f.zoom.originalBase)}
+                    "edit"->{f.zoom.setParameterEditing(true);assertNull(f.zoom.originalBase)}
+                }
+                // Even after the timeout, no replacement HD may own the lane
+                // before this non-cooperative open actually returns.
+                assertTrue(f.frames.isEmpty())
+            } finally {release.countDown()}
         }
     }
     @Test fun validPixelsButTooManyCellsResumeHdWithoutWaitingForTheWatchdog() {
@@ -370,6 +413,34 @@ class DirectOriginalHostTest {
             assertEquals(1,f.fake.openCalls);assertEquals(listOf(2048,3072),f.frames)
         }
     }
+    @Test fun deepInwardPinchSkippingThePredictionWindowYieldsEitherTierAndWarmsOnlyAfterDrain() {
+        for(edge in listOf(2048,3072))Fixture().use { f->
+            val gate=CompletableDeferred<Unit>()
+            if(edge==2048)f.firstGate=gate else f.maxGate=gate
+            f.bind()
+            f.view.pinch(if(edge==2048)1.5 else 2.0,110.0,145.0)
+            advance(300)
+            assertEquals(edge,f.frames.last())
+            val underlay=f.view.zoomFrame
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(if(edge==2048)2.8 else 2.1,110.0,145.0)
+            advance(150)
+            assertEquals(1,f.cancellations)
+            assertEquals(0,f.fake.openCalls)
+            assertSame(underlay,f.view.zoomFrame)
+            gate.complete(Unit)
+            advance(150)
+            val session=f.fake.sessions.single()
+            assertTrue(session.calls.isEmpty())
+            assertNull(f.view.detailKey)
+            assertSame(underlay,f.view.zoomFrame)
+            f.touch(MotionEvent.ACTION_UP)
+            await{f.view.detailCacheBytes>0}
+            assertSame(session.key,f.view.detailKey)
+            assertEquals(1,f.fake.openCalls)
+            assertEquals(edge,f.frames.last())
+        }
+    }
     @Test fun earlyWarmupHonorsDirectionPowerAndInteractionBoundaries() {
         for(exit in listOf("power","reverse","pan","cancel","pressure","edit","background","export","change"))Fixture().use { f->
             if(exit=="power")f.view.configureDetail(object:EditorDetailProvider by f.fake {
@@ -463,6 +534,21 @@ class DirectOriginalHostTest {
             assertFalse(f.zoom.allowNativeDetail)
             assertEquals(DetailFailure.GpuCompletionUncertain,f.view.detailStatus.failure)
             assertEquals(1,f.fake.openCalls);assertEquals(listOf(2048),f.frames)
+        }
+    }
+    @Test fun validatedUpNeedsOnlyOneQuietFrameForAColdOpen() {
+        for(cancelled in listOf(false,true))Fixture().use { f->
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(4.0,110.0,145.0)
+            f.touch(if(cancelled)MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP)
+            advance(12)
+            assertEquals(0,f.fake.openCalls)
+            advance(10)
+            assertEquals(if(cancelled)0 else 1,f.fake.openCalls)
+            advance(40)
+            assertEquals(1,f.fake.openCalls)
+            assertTrue(f.frames.isEmpty())
         }
     }
     @Test fun visibleGestureClockIncludesThePendingNativeHandoff() {

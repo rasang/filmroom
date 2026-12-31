@@ -31,6 +31,7 @@ jobs:
       - run: |
           cd native
           cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- detail::format_matrix wide_preview --nocapture
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_original_patch_50mp_stream_matches_serial_field_and_center --nocapture
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -45,4 +46,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
-      - run: chmod +x gradlew && ./gradlew :app:testDebugUnitTest --tests '*Detail*' --tests '*PreviewNativeContract*' --tests '*PreviewRefinement*' --tests '*Original*' --max-workers=2
+
+      - name: Restore verified effect audio from release APK
+        run: |
+          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
+          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          dest = pathlib.Path("app/src/main/assets/effect_audio")
+          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
+              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
+                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
+          PYEOF
+          rm -f /tmp/ref-release.apk
+      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --max-workers=2 --no-daemon

@@ -113,6 +113,46 @@ class ZoomFrameControllerHostTest {
             assertEquals(3072,f.controller.bitmap?.width)
         }finally{f.close()}
     }
+    @Test fun repeatedExpensiveInterruptionsWaitForIdleThenRecoverWithoutReplacingThePaidTier() {
+        val f=Fixture(baseWidth=1536,timeout=1_000)
+        try {
+            f.controller.bind(linear(),f.params.copy(filmBorder=false),f.base,true,viewportZoom=1.5)
+            pump(260)
+            val paid=checkNotNull(f.controller.bitmap)
+            assertEquals(2048,paid.width)
+            repeat(2) { index->
+                val gate=CompletableDeferred<Unit>()
+                f.provider.gate=gate
+                f.controller.viewport(2.4)
+                pump(810)
+                assertEquals(index+2,f.provider.calls.size)
+                assertTrue(f.controller.loading)
+                f.controller.viewport(1.6,true)
+                assertEquals(index+1,f.provider.cancelled)
+                gate.complete(Unit)
+                f.provider.gate=null
+                f.controller.viewport(1.6)
+                pump(30)
+                assertSame(paid,f.controller.bitmap)
+                assertFalse(f.controller.failed)
+            }
+            f.controller.viewport(2.4)
+            pump(350)
+            assertFalse(f.controller.loading)
+            assertSame(paid,f.controller.bitmap)
+            // One more pan cancels a pending quiet interval, not a render.
+            f.controller.viewport(2.4,true)
+            pump(500)
+            f.controller.viewport(2.4,false)
+            pump(645)
+            assertEquals(listOf(2048,3072,3072),f.provider.calls)
+            assertSame(paid,f.controller.bitmap)
+            pump(10)
+            assertEquals(listOf(2048,3072,3072,3072),f.provider.calls)
+            assertEquals(3072,f.controller.bitmap?.width)
+            assertEquals(2,f.provider.cancelled)
+        }finally{f.provider.gate?.complete(Unit);f.close()}
+    }
     @Test fun settledPinchRetriesOnlyAnActualMissAndOnlyOnceBeforeRendering() {
         for(hit in listOf(true,false)) {
             val f=Fixture(baseWidth=1536)

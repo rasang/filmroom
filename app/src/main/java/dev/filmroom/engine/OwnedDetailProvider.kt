@@ -14,6 +14,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 class DetailUnavailable(val code:String):Exception("Detail unavailable: $code")
 data class DetailRect(val x:Int,val y:Int,val width:Int,val height:Int)
@@ -25,6 +27,18 @@ data class DetailTile(val key:DetailKey,val core:DetailRect,val sample:DetailRec
 internal const val ORIGINAL_DETAIL_PIXELS=9L*1024*512
 internal fun originalSampleFits(width:Int,height:Int)=
     width in 1..4096 && height in 1..4096 && width.toLong()*height<=ORIGINAL_DETAIL_PIXELS
+
+/** Per-open signal for the direct preview watchdog. Never claim progress while
+ * waiting on I/O, a worker, an admission or a previously cancelled owner. */
+internal class OriginalBuildProgress : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<OriginalBuildProgress>
+    @Volatile var inNativeBuild=false
+        private set
+    fun <T> duringBuild(block:()->T):T {
+        inNativeBuild=true
+        try { return block() } finally { inNativeBuild=false }
+    }
+}
 
 /** Original pixel coordinates. Evidence about the execution plan only, never part of the recipe. */
 data class OriginalRegionGrid(
@@ -324,7 +338,12 @@ class OwnedDetailSession internal constructor(
     var regionGrid:OriginalRegionGrid?=null
         private set
     internal suspend fun build(request:String,admittedPeak:Long=0L) {
-        val result=operation("build") { op,enter -> enter();api.nativeBuild(id,op,source.relativePath,request) }
+        val progress=if(originalGrid)currentCoroutineContext()[OriginalBuildProgress] else null
+        val result=operation("build") { op,enter ->
+            enter()
+            fun build()=api.nativeBuild(id,op,source.relativePath,request)
+            if(progress==null)build() else progress.duringBuild { build() }
+        }
         validateIdentity(result)
         if(patchOnly) {
             val plan=result.optJSONObject("plan")
