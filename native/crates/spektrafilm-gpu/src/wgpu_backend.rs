@@ -375,8 +375,8 @@ fn hd_optical_fences(groups: (u32, u32), jobs: impl Iterator<Item=u64>) -> Optio
 const TAIL_FIT: [(f32, f32); 3] =
     [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
 
-// The same 16×16 logical tile, grouped four outputs per invocation along
-// the filtered axis. No extra storage plane, workgroup barrier or submit.
+// The same 16x16 logical tile, grouped four outputs per invocation along
+// the filtered axis, staging 60-tap chunks in 14.6 KiB workgroup LDS.
 const ORIGINAL_FIR_H: &str = concat!(
     "const HORIZONTAL = true; const WG_X = 4u; const WG_Y = 16u;\n",
     include_str!("../../spektrafilm-shaders/wgsl/original_fir.wgsl.inc"));
@@ -1587,6 +1587,625 @@ impl WgpuBackend {
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
 
+    /// Storage-buffer sub-binding alignment in `f32` elements (at least 4 for `vec4<f32>`).
+    pub fn storage_offset_align_f32(&self) -> u32 {
+        (self.device.limits().min_storage_buffer_offset_alignment.max(16) / 4).max(4)
+    }
+
+    #[cfg(feature = "resource-audit")]
+    pub fn preview_physical_block(
+        &self,
+        _packed_inputs: &[f32],
+        _terms: &[crate::PreviewPhysicalTerm],
+        _block: crate::PreviewPhysicalBlock,
+        _checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<f32>> {
+        None
+    }
+
+    /// Execute all physical back-reflection terms of a preview FilmLog block plus
+    /// bilinear upsample, weighted accumulation, ScatteredRaw blend, renormalization,
+    /// and exact GPU `log10` in 1-2 bounded submissions instead of 13 separate roundtrips.
+    #[cfg(not(feature = "resource-audit"))]
+    pub fn preview_physical_block(
+        &self,
+        packed_inputs: &[f32],
+        terms: &[crate::PreviewPhysicalTerm],
+        block: crate::PreviewPhysicalBlock,
+        checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<f32>> {
+        use wgpu::BufferBindingType::{Storage, Uniform};
+        use wgpu::BufferUsages as U;
+
+        if terms.is_empty() || terms.len() > 16 || !self.is_healthy() || !checkpoint() {
+            return None;
+        }
+        let (source, words) = self.preview_axis_shader();
+        if words != 12 {
+            return None;
+        }
+        let [cell_x, cell_y, cell_w, cell_h] = block.cell;
+        let cell_pixels = u64::from(cell_w).checked_mul(u64::from(cell_h))?;
+        let raw_floats = cell_pixels.checked_mul(3)?;
+        if cell_pixels == 0
+            || block.scale.iter().any(|s| !s.is_finite() || *s <= -1.0)
+            || u64::from(block.raw_offset_f32).checked_add(raw_floats)? > packed_inputs.len() as u64
+        {
+            return None;
+        }
+
+        let align_f32 = u64::from(self.storage_offset_align_f32());
+        let align_bytes = align_f32 * 4;
+        let align_map = |n: u64| (n + wgpu::MAP_ALIGNMENT - 1) & !(wgpu::MAP_ALIGNMENT - 1);
+        let binding_limit = self
+            .max_storage_buffer_binding_size()
+            .min(self.device.limits().max_buffer_size);
+        let wg_limit = self.device.limits().max_compute_workgroups_per_dimension;
+        point_dispatch_groups(cell_pixels, wg_limit)?;
+
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct GpuTermDesc {
+            out_offset: u32,
+            target_x: u32,
+            target_y: u32,
+            target_w: u32,
+            grid_w: u32,
+            grid_h: u32,
+            d: u32,
+            channel: u32,
+            weight: f32,
+            _pad0: u32,
+            _pad1: u32,
+            _pad2: u32,
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct CombineParams {
+            cell_x: u32,
+            cell_y: u32,
+            cell_w: u32,
+            cell_h: u32,
+            raw_offset: u32,
+            n_terms: u32,
+            normalize: u32,
+            _pad0: u32,
+            scale: [f32; 4],
+            norm: [f32; 4],
+        }
+
+        struct PreparedTerm {
+            term: crate::PreviewPhysicalTerm,
+            radius: u32,
+            in_offset_bytes: u64,
+            in_bind_bytes: u64,
+            out_offset_bytes: u64,
+            out_bind_bytes: u64,
+            weights: Vec<f32>,
+        }
+
+        let sample_bounds = |start: u32, len: u32, grid: u32, d: u32| -> Option<(u32, u32)> {
+            if grid == 0 || grid > (1 << 24) || len == 0 || d == 0 {
+                return None;
+            }
+            let sample = |px: u32| -> (u32, u32) {
+                let p = ((px as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (grid - 1) as f32);
+                let i = (p as u32).min(grid - 1);
+                (i, (i + 1).min(grid - 1))
+            };
+            let lo = sample(start).0;
+            let hi = sample(start.checked_add(len - 1)?).1;
+            (lo <= hi).then_some((lo, hi))
+        };
+
+        let mut prepared = Vec::with_capacity(terms.len());
+        let mut gpu_descs = Vec::with_capacity(terms.len());
+        let mut out_cursor_f32: u64 = 0;
+        let mut max_mid_bytes: u64 = 0;
+        let mut total_kernel_bytes: u64 = 0;
+        let mut total_taps: u64 = 0;
+
+        for &t in terms {
+            let [w, h] = t.extent;
+            let [cx, cy, kw, kh] = t.crop;
+            let [tx, ty, tw, th] = t.target;
+            let [gw, gh] = t.grid;
+            if !t.sigma.is_finite()
+                || t.sigma < 0.0
+                || !t.weight.is_finite()
+                || t.channel > 2
+                || !matches!(t.d, 1 | 2 | 4)
+                || gw == 0
+                || gh == 0
+                || gw > (1 << 24)
+                || gh > (1 << 24)
+                || kw != tw
+                || kh != th
+                || cx.checked_add(kw)? > w
+                || cy.checked_add(kh)? > h
+            {
+                return None;
+            }
+            if t.d == 1 {
+                if tx != cell_x || ty != cell_y || tw != cell_w || th != cell_h {
+                    return None;
+                }
+            } else {
+                let (x0, x1) = sample_bounds(cell_x, cell_w, gw, t.d)?;
+                let (y0, y1) = sample_bounds(cell_y, cell_h, gh, t.d)?;
+                if x0 < tx || x1 >= tx.checked_add(tw)? || y0 < ty || y1 >= ty.checked_add(th)? {
+                    return None;
+                }
+            }
+            let r = crate::back_reflection_fir_radius(t.sigma)?;
+            if !Self::preview_resident_pair_fits([w, h], [kw, kh], r) {
+                return None;
+            }
+            let in_floats = u64::from(w).checked_mul(u64::from(h))?;
+            let in_padded_floats = in_floats.next_multiple_of(align_f32);
+            if u64::from(t.in_offset_f32) % align_f32 != 0
+                || u64::from(t.in_offset_f32).checked_add(in_padded_floats)? > packed_inputs.len() as u64
+            {
+                return None;
+            }
+            let mid_bytes = u64::from(kw).checked_mul(u64::from(h))?.checked_mul(4)?.next_multiple_of(16);
+            let out_floats = u64::from(kw).checked_mul(u64::from(kh))?;
+            let out_padded_floats = out_floats.next_multiple_of(align_f32);
+            let out_offset_f32 = u32::try_from(out_cursor_f32).ok()?;
+            let kernel_bytes = (2 * u64::from(r) + 1) * 4;
+            if kernel_bytes > binding_limit {
+                return None;
+            }
+            total_kernel_bytes = total_kernel_bytes.checked_add(align_map(kernel_bytes))?;
+            point_dispatch_groups(u64::from(kw).checked_mul(u64::from(h))?, wg_limit)?;
+            point_dispatch_groups(out_floats, wg_limit)?;
+
+            let in_offset_bytes = u64::from(t.in_offset_f32) * 4;
+            let in_bind_bytes = (in_floats * 4).next_multiple_of(16);
+            let out_offset_bytes = out_cursor_f32 * 4;
+            let out_bind_bytes = (out_floats * 4).next_multiple_of(16);
+            out_cursor_f32 = out_cursor_f32.checked_add(out_padded_floats)?;
+            max_mid_bytes = max_mid_bytes.max(mid_bytes);
+            let taps_per_px = 2 * u64::from(r) + 1;
+            total_taps = total_taps.saturating_add(
+                u64::from(kw) * (u64::from(h) + u64::from(kh)) * taps_per_px,
+            );
+
+            let weights = physical_fir_kernel(t.sigma.max(0.01), r);
+            gpu_descs.push(GpuTermDesc {
+                out_offset: out_offset_f32,
+                target_x: tx,
+                target_y: ty,
+                target_w: tw,
+                grid_w: gw,
+                grid_h: gh,
+                d: t.d,
+                channel: t.channel,
+                weight: t.weight,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            });
+            prepared.push(PreparedTerm {
+                term: t,
+                radius: r,
+                in_offset_bytes,
+                in_bind_bytes,
+                out_offset_bytes,
+                out_bind_bytes,
+                weights,
+            });
+        }
+
+        let mapped = self.mappable_primary_buffers();
+        let in_bytes = (packed_inputs.len() as u64) * 4;
+        let in_map = align_map(in_bytes.next_multiple_of(align_bytes));
+        let out_bytes = out_cursor_f32.checked_mul(4)?;
+        let out_map = align_map(out_bytes.next_multiple_of(align_bytes));
+        let mid_size = align_map(max_mid_bytes.next_multiple_of(align_bytes));
+        let final_bytes = raw_floats.checked_mul(4)?;
+        let final_map = align_map(final_bytes);
+        let staging_bytes = if mapped { 0 } else { final_map };
+        // Stay strictly within the 32 MiB physical preview scratch envelope
+        // (including non-mappable staging readback and per-term kernel buffers).
+        let total_device_bytes = in_map
+            .checked_add(out_map)?
+            .checked_add(mid_size)?
+            .checked_add(final_map)?
+            .checked_add(staging_bytes)?
+            .checked_add(total_kernel_bytes)?;
+        if in_map > binding_limit
+            || out_map > binding_limit
+            || mid_size > binding_limit
+            || final_map > binding_limit
+            || total_device_bytes > 28 << 20
+        {
+            return None;
+        }
+        if !crate::finite_f32(packed_inputs) || !checkpoint() {
+            return None;
+        }
+
+        let execution = self.acquire_dispatch_while(&mut *checkpoint)?;
+        if !self.is_healthy() {
+            return None;
+        }
+
+        let read = Storage { read_only: true };
+        let rw = Storage { read_only: false };
+        let blur_layout = [Uniform, read, read, rw];
+
+        let in_buf = {
+            let usage = U::STORAGE | U::COPY_SRC | if mapped { U::MAP_WRITE } else { U::COPY_DST };
+            let desc = wgpu::BufferDescriptor {
+                label: Some("preview_axis"),
+                size: in_map,
+                usage,
+                mapped_at_creation: false,
+            };
+            let buf = export_tiles::acquire(&self.device, TileSlot::Input, &desc);
+            if mapped {
+                let slice = buf.slice(..in_map);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Write, move |r| { let _ = tx.send(r); });
+                self.await_maps(&rx, 1);
+                slice.get_mapped_range_mut()[..in_bytes as usize]
+                    .copy_from_slice(bytemuck::cast_slice(packed_inputs));
+                buf.unmap();
+            } else {
+                self.queue.census_write_buffer(&buf, 0, bytemuck::cast_slice(packed_inputs));
+            }
+            buf
+        };
+        let out_buf = export_tiles::acquire(
+            &self.device,
+            TileSlot::Output,
+            &wgpu::BufferDescriptor {
+                label: Some("preview_axis"),
+                size: out_map,
+                usage: U::STORAGE | U::COPY_DST | U::COPY_SRC | if mapped { U::MAP_READ } else { U::empty() },
+                mapped_at_creation: false,
+            },
+        );
+        let mid_buf = export_tiles::acquire(
+            &self.device,
+            TileSlot::Temp1,
+            &wgpu::BufferDescriptor {
+                label: Some("preview_axis_mid"),
+                size: mid_size,
+                usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+        let final_buf = export_tiles::acquire(
+            &self.device,
+            TileSlot::Temp0,
+            &wgpu::BufferDescriptor {
+                label: Some("preview_axis_final"),
+                size: final_map,
+                usage: U::STORAGE | U::COPY_SRC | if mapped { U::MAP_READ } else { U::empty() },
+                mapped_at_creation: false,
+            },
+        );
+        let staging = (!mapped).then(|| {
+            export_tiles::acquire(
+                &self.device,
+                TileSlot::Temp2,
+                &wgpu::BufferDescriptor {
+                    label: Some("preview_axis_staging"),
+                    size: final_map,
+                    usage: U::COPY_DST | U::MAP_READ,
+                    mapped_at_creation: false,
+                },
+            )
+        });
+        // bounded_original_optics already permits 192 Mi RGB samples (~576M scalar taps)
+        // in one submit. 256M scalar taps stays well under half that TDR cap (~2-5 ms on
+        // Adreno 830) while collapsing every 512x512 physical halation block to 1 submit.
+        const BATCH_TAP_LIMIT: u64 = 256_000_000;
+        let fence = (total_taps > BATCH_TAP_LIMIT).then(|| {
+            export_tiles::acquire(
+                &self.device,
+                TileSlot::Completion,
+                &wgpu::BufferDescriptor {
+                    label: Some("preview_axis_fence"),
+                    size: 4,
+                    usage: U::COPY_DST | U::MAP_READ,
+                    mapped_at_creation: false,
+                },
+            )
+        });
+
+        struct Restore(Option<BlurWaitContext>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                THREAD_BLUR_CONTEXT.with(|v| v.set(self.0));
+            }
+        }
+        let _restore = Restore(THREAD_BLUR_CONTEXT.with(|v| {
+            v.replace(Some(BlurWaitContext {
+                component: 0,
+                channel: 0,
+                radius: prepared.iter().map(|p| p.radius).max().unwrap_or(0),
+                width: cell_w,
+                height: cell_h,
+                horizontal: None,
+            }))
+        }));
+
+        let mut encoder = self.device.audit_create_command_encoder(&Default::default());
+        let mut batch_taps: u64 = 0;
+
+        let mut exec_guard = Some(execution);
+        let mut flush_fence = |encoder: &mut AuditCommandEncoder,
+                               signal_src: &AuditBuffer,
+                               checkpoint: &mut dyn FnMut() -> bool|
+         -> Option<()> {
+            let f = fence.as_ref()?;
+            encoder.copy_buffer_to_buffer(signal_src, 0, f, 0, 4);
+            let finished = std::mem::replace(
+                encoder,
+                self.device.audit_create_command_encoder(&Default::default()),
+            );
+            failure_trace::reset();
+            THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
+            let mut attempt = ResidentBatchAttempt {
+                stage: ResidentStage::Halation,
+                start: std::time::Instant::now(),
+                completed: false,
+            };
+            let mut submission = self.submit_tracked(finished.finish());
+            let slice = f.slice(..4);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |s| { let _ = tx.send(s); });
+            self.await_maps(&rx, 1);
+            submission.complete();
+            attempt.completed = true;
+            Self::record_batch(ResidentStage::Halation, attempt.start.elapsed().as_secs_f64() * 1000.);
+            f.unmap();
+            drop(submission);
+            drop(exec_guard.take());
+            if !checkpoint() {
+                return None;
+            }
+            exec_guard = Some(self.acquire_dispatch_while(&mut *checkpoint)?);
+            if !self.is_healthy() {
+                return None;
+            }
+            Some(())
+        };
+        let mut last_written: &AuditBuffer = &mid_buf;
+        for pt in &prepared {
+            let t = pt.term;
+            let [w, h] = t.extent;
+            let [cx, cy, kw, kh] = t.crop;
+            let r = pt.radius;
+            let reflect = u32::from(t.sigma < 3.0);
+            let taps_per_px = 2 * u64::from(r) + 1;
+            let k_buf = self.device.original_constant(
+                true,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("preview_blur_kernel"),
+                    contents: bytemuck::cast_slice(&pt.weights),
+                    usage: U::STORAGE,
+                },
+            );
+            let cap = if kw % 4 == 0 {
+                ((BATCH_TAP_LIMIT / taps_per_px) as u32 & !3).max(4)
+            } else {
+                ((BATCH_TAP_LIMIT / taps_per_px) as u32).max(1)
+            };
+
+            // Horizontal pass(es): in_buf[in_offset..] -> mid_buf[0..]
+            let h_total = kw * h;
+            let mut h_done = 0u32;
+            while h_done < h_total {
+                let count = (h_total - h_done).min(cap);
+                let avail_taps = BATCH_TAP_LIMIT.saturating_sub(batch_taps);
+                if batch_taps > 0 && u64::from(count) * taps_per_px > avail_taps {
+                    flush_fence(&mut encoder, last_written, checkpoint)?;
+                    batch_taps = 0;
+                }
+                let p = [w, h, r, 1, reflect, cx, kw, h, h_done, count, 0, 0];
+                let vector = Self::physical_axis4(&p);
+                let pipeline = self.cached_pipeline(vector.unwrap_or(source), &blur_layout);
+                let params = self.device.original_constant(
+                    true,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("preview_axis_params"),
+                        contents: bytemuck::cast_slice(&p),
+                        usage: U::UNIFORM,
+                    },
+                );
+                let mid_bind_bytes = (u64::from(kw) * u64::from(h) * 4).next_multiple_of(16);
+                let bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                    label: Some("preview_block_h"),
+                    layout: &pipeline.layout,
+                    entries: &[
+                        AuditBindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                        AuditBindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &in_buf,
+                                offset: pt.in_offset_bytes,
+                                size: wgpu::BufferSize::new(pt.in_bind_bytes),
+                            }),
+                        },
+                        AuditBindGroupEntry { binding: 2, resource: k_buf.as_entire_binding() },
+                        AuditBindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &mid_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(mid_bind_bytes),
+                            }),
+                        },
+                    ],
+                });
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipeline.pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    let lanes = if vector.is_some() { Self::export_axis4_lanes(&p) } else { count };
+                    pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+                }
+                last_written = &mid_buf;
+                h_done += count;
+                batch_taps = batch_taps.saturating_add(u64::from(count) * taps_per_px);
+            }
+
+            // Vertical pass(es): mid_buf[0..] -> out_buf[out_offset..]
+            let v_total = kw * kh;
+            let mut v_done = 0u32;
+            while v_done < v_total {
+                let count = (v_total - v_done).min(cap);
+                let avail_taps = BATCH_TAP_LIMIT.saturating_sub(batch_taps);
+                if batch_taps > 0 && u64::from(count) * taps_per_px > avail_taps {
+                    flush_fence(&mut encoder, last_written, checkpoint)?;
+                    batch_taps = 0;
+                }
+                let p = [kw, h, r, 0, reflect, cy, kw, kh, v_done, count, 0, 0];
+                let vector = Self::physical_axis4(&p);
+                let pipeline = self.cached_pipeline(vector.unwrap_or(source), &blur_layout);
+                let params = self.device.original_constant(
+                    true,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("preview_axis_params"),
+                        contents: bytemuck::cast_slice(&p),
+                        usage: U::UNIFORM,
+                    },
+                );
+                let mid_bind_bytes = (u64::from(kw) * u64::from(h) * 4).next_multiple_of(16);
+                let bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                    label: Some("preview_block_v"),
+                    layout: &pipeline.layout,
+                    entries: &[
+                        AuditBindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                        AuditBindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &mid_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(mid_bind_bytes),
+                            }),
+                        },
+                        AuditBindGroupEntry { binding: 2, resource: k_buf.as_entire_binding() },
+                        AuditBindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &out_buf,
+                                offset: pt.out_offset_bytes,
+                                size: wgpu::BufferSize::new(pt.out_bind_bytes),
+                            }),
+                        },
+                    ],
+                });
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipeline.pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    let lanes = if vector.is_some() { Self::export_axis4_lanes(&p) } else { count };
+                    pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+                }
+                last_written = &out_buf;
+                v_done += count;
+                batch_taps = batch_taps.saturating_add(u64::from(count) * taps_per_px);
+            }
+        }
+        drop(flush_fence);
+
+        // Fused combine + bilinear upsample + ScatteredRaw blend + log10 pass
+        let combine_pipe = self.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/preview_physical_combine.wgsl"),
+            &[Uniform, read, read, read, rw],
+        );
+        let norm = block.scale.map(|s| 1.0 / (1.0 + s));
+        let combine_params = CombineParams {
+            cell_x,
+            cell_y,
+            cell_w,
+            cell_h,
+            raw_offset: block.raw_offset_f32,
+            n_terms: gpu_descs.len() as u32,
+            normalize: u32::from(block.normalize),
+            _pad0: 0,
+            scale: [block.scale[0], block.scale[1], block.scale[2], 0.0],
+            norm: [norm[0], norm[1], norm[2], 0.0],
+        };
+        let cp_buf = self.device.original_constant(
+            true,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("preview_physical_combine_params"),
+                contents: bytemuck::bytes_of(&combine_params),
+                usage: U::UNIFORM,
+            },
+        );
+        let descs_buf = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("preview_physical_combine_descs"),
+            contents: bytemuck::cast_slice(&gpu_descs),
+            usage: U::STORAGE,
+        });
+        let combine_bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+            label: Some("preview_physical_combine_bg"),
+            layout: &combine_pipe.layout,
+            entries: &[
+                AuditBindGroupEntry { binding: 0, resource: cp_buf.as_entire_binding() },
+                AuditBindGroupEntry { binding: 1, resource: in_buf.as_entire_binding() },
+                AuditBindGroupEntry { binding: 2, resource: out_buf.as_entire_binding() },
+                AuditBindGroupEntry { binding: 3, resource: descs_buf.as_entire_binding() },
+                AuditBindGroupEntry { binding: 4, resource: final_buf.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&combine_pipe.pipeline);
+            pass.set_bind_group(0, &combine_bg, &[]);
+            pass.dispatch_workgroups((cell_pixels as u32).div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+        }
+
+        let target = if let Some(s) = staging.as_ref() {
+            encoder.copy_buffer_to_buffer(&final_buf, 0, s, 0, final_bytes);
+            s
+        } else {
+            &final_buf
+        };
+
+        failure_trace::reset();
+        THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
+        let mut attempt = ResidentBatchAttempt {
+            stage: ResidentStage::Halation,
+            start: std::time::Instant::now(),
+            completed: false,
+        };
+        let mut submission = self.submit_tracked(encoder.finish());
+        let slice = target.slice(..final_map);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |s| { let _ = tx.send(s); });
+        self.await_maps(&rx, 1);
+        submission.complete();
+        attempt.completed = true;
+        Self::record_batch(ResidentStage::Halation, attempt.start.elapsed().as_secs_f64() * 1000.);
+
+        drop(submission);
+        drop(exec_guard);
+        let result: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()[..final_bytes as usize]).to_vec();
+        target.unmap();
+        let ok = checkpoint() && crate::finite_f32(&result);
+        if ok {
+            export_tiles::retire(&self.device, TileSlot::Input, &in_buf);
+            export_tiles::retire(&self.device, TileSlot::Output, &out_buf);
+            export_tiles::retire(&self.device, TileSlot::Temp0, &final_buf);
+            export_tiles::retire(&self.device, TileSlot::Temp1, &mid_buf);
+            if let Some(s) = staging.as_ref() {
+                export_tiles::retire(&self.device, TileSlot::Temp2, s);
+            }
+            if let Some(f) = fence.as_ref() {
+                export_tiles::retire(&self.device, TileSlot::Completion, f);
+            }
+        }
+        ok.then_some(result)
+    }
+
     // Both vector kernels require full rows, a clamp kernel and aligned
     // output ranges. Small jobs retain scalar occupancy. The horizontal
     // specialization never sees an offset or a cropped last column.
@@ -1606,7 +2225,7 @@ impl WgpuBackend {
     // and medium-radius clamp FIR passes. Vertical requires width == out_width.
     #[cfg(not(feature = "resource-audit"))]
     fn physical_axis4(p: &[u32; 12]) -> Option<&'static str> {
-        if p[4]!=0 || p[2]<4 || p[6]%4!=0
+        if p[4]!=0 || p[2]<4 || p[6]==0 || p[6]%4!=0
             || p[8]%4!=0 || p[9]%4!=0 || p[9]<4096 {return None;}
         match p[3] {
             0 if p[0]==p[6] => Some(include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl")),
@@ -11310,6 +11929,25 @@ mod resident_dispatch_tests {
     }
 
     #[test]
+    fn original_fir_shaders_parse_and_validate() {
+        for (label, source, expected_wg) in [
+            ("ORIGINAL_FIR_H", super::ORIGINAL_FIR_H, [4, 16, 1]),
+            ("ORIGINAL_FIR_V", super::ORIGINAL_FIR_V, [16, 4, 1]),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
+            assert_eq!(module.entry_points.len(), 1, "{label}");
+            assert_eq!(module.entry_points[0].workgroup_size, expected_wg, "{label}");
+        }
+    }
+
+    #[test]
     fn point_shader_width_matches_dispatch_and_all_modules_validate() {
         let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spektrafilm-shaders/wgsl");
         let expected=format!("@workgroup_size({POINT_WORKGROUP_SIZE})");
@@ -11343,7 +11981,8 @@ mod resident_dispatch_tests {
             let group=match name {
                 "preview_front_max.wgsl" | "preview_halation_resident.wgsl"
                 | "export_halation_vertical4.wgsl" | "export_halation_horizontal4.wgsl"
-                | "fused_print_scan.wgsl" | "scan_mono1d.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
+                | "fused_print_scan.wgsl" | "scan_mono1d.wgsl"
+                | "preview_physical_combine.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
                 "preview_scatter_boxes.wgsl" => Some([16,16,1]),
                 _ => None,
             };
@@ -11360,7 +11999,7 @@ mod resident_dispatch_tests {
         // Optical resampling is spatial. Spectral table/fused kernels are point passes.
         // The split FIR is pointwise, the 4x4 scatter pack is spatial
         // and the scalar preview maximum is a second reduction module.
-        assert_eq!((points,spatial,reductions,gathers),(42,10,2,1));
+        assert_eq!((points,spatial,reductions,gathers),(43,10,2,1));
     }
 }
 

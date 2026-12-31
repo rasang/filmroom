@@ -798,6 +798,44 @@ impl DiffusionScatteredGpu<'_> {
     }
 }
 
+/// One physical back-reflection blur term inside a batched preview block.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewPhysicalTerm {
+    /// Offset in f32 elements inside the packed input slice (aligned to device storage offset alignment).
+    pub in_offset_f32: u32,
+    /// Input strip dimensions `[width, height]`.
+    pub extent: [u32; 2],
+    /// Crop rectangle `[x, y, keep_w, keep_h]` inside `extent`.
+    pub crop: [u32; 4],
+    /// Reduced-grid target area `[target_x, target_y, target_w, target_h]`.
+    pub target: [u32; 4],
+    /// Full reduced-grid dimensions `[grid_w, grid_h]`.
+    pub grid: [u32; 2],
+    /// Optical reduction factor (`1`, `2`, or `4`).
+    pub d: u32,
+    /// RGB channel index (`0`, `1`, or `2`).
+    pub channel: u32,
+    /// Physical halation component index (`0..4`).
+    pub component: u32,
+    /// Reduced-grid Gaussian sigma.
+    pub sigma: f32,
+    /// Signed accumulation weight for this term.
+    pub weight: f32,
+}
+
+/// Parameters for fusing all physical halation terms of one preview FilmLog block on GPU.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewPhysicalBlock {
+    /// Output FilmLog cell `[x, y, width, height]` in full-image coordinates.
+    pub cell: [u32; 4],
+    /// Offset in f32 elements of interleaved RGB `ScatteredRaw` for `cell` inside the packed input slice.
+    pub raw_offset_f32: u32,
+    /// Per-channel halation scale.
+    pub scale: [f32; 3],
+    /// Whether to apply `1 / (1 + scale[c])` renormalization before `log10`.
+    pub normalize: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HighlightBoostGpuParams {
     /// Film-specific shared RGB headroom after the user highlight boost.

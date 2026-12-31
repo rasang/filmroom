@@ -42,11 +42,13 @@ struct Params {
 @group(0) @binding(3) var<storage, read> sl_params: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> density_cmy: array<f32>;
 
-// Packed 3-channel workgroup cache (3072 + 9216 = 12288 bytes < 16 KiB limit)
-// for standard <=256-point profiles. Eliminates 24+ global binary-search reads
-// and 18 layer loads per pixel.
+// Packed 3-channel workgroup cache (3072 + 9216 + 144 + 36 = 12468 bytes < 16 KiB)
+// for standard <=256-point profiles. Eliminates 24+ global binary-search reads,
+// 18 layer loads, 9 sl_params loads, and 9 constant splitmix32 hashes per pixel.
 var<workgroup> sh_axis: array<f32, 768>;
 var<workgroup> sh_layers: array<f32, 2304>;
+var<workgroup> sh_sl: array<vec4<f32>, 9>;
+var<workgroup> sh_seed: array<u32, 9>;
 
 // PCG XSH-RR style 32-bit hash. Cheap to evaluate, well-distributed.
 fn pcg(state: u32) -> u32 {
@@ -272,10 +274,10 @@ fn interp_layer(interval: LayerInterval, ch: u32, sl: u32, use_shared: bool) -> 
 fn grain_channel(d_in: f32, ch: u32, pix_hash: u32, use_shared: bool) -> f32 {
     let interval = layer_interval(params.sign * d_in, ch, use_shared);
     let gu = params.grain_uniformity[ch];
-    let seed_ch = select(ch, 0u, params.monochrome != 0u);
     var sum = 0.0;
     for (var sl = 0u; sl < 3u; sl = sl + 1u) {
-        let sp = sl_params[ch * 3u + sl];
+        let idx = ch * 3u + sl;
+        let sp = sh_sl[idx];
         let dmax = sp.x;
         let od_particle = sp.y;
         let particles = sp.z;
@@ -284,8 +286,7 @@ fn grain_channel(d_in: f32, ch: u32, pix_hash: u32, use_shared: bool) -> f32 {
         let p = clamp(value / dmax, 1e-6, 1.0 - 1e-6);
         let saturation = 1.0 - p * gu * (1.0 - 1e-6);
         let lambda = particles / saturation;
-        let layer_seed = seed_ch + sl * 10u + params.base_seed;
-        var rng = splitmix32(layer_seed) ^ pix_hash;
+        var rng = sh_seed[idx] ^ pix_hash;
         var developed: u32;
         if params.fast_sampling == 1u {
             developed = poisson_single(&rng, lambda * p);
@@ -303,6 +304,13 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
+    if lid.x < 9u {
+        sh_sl[lid.x] = sl_params[lid.x];
+        let ch = lid.x / 3u;
+        let sl = lid.x % 3u;
+        let seed_ch = select(ch, 0u, params.monochrome != 0u);
+        sh_seed[lid.x] = splitmix32(seed_ch + sl * 10u + params.base_seed);
+    }
     let use_shared = params.n_points <= 256u;
     if use_shared {
         if lid.x < params.n_points {
@@ -324,8 +332,8 @@ fn main(
             sh_layers[1536u + src + 1u] = l1.z;
             sh_layers[1536u + src + 2u] = l2.z;
         }
-        workgroupBarrier();
     }
+    workgroupBarrier();
     let idx = gid.x;
     if idx >= params.n_pixels {
         return;
