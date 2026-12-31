@@ -10,7 +10,11 @@ import dev.filmroom.imprint.ImprintContent
  * All glyphs, ICC and compositor code/assets are APK-owned, and the cache never survives a process.
  */
 internal object EncodedExportIdentity {
-    fun supported(job:ExportJob)=!job.parameters.preImagingBorder && job.format in setOf(ExportFormat.JPEG,ExportFormat.TIFF16,ExportFormat.PNG)
+    fun supported(job:ExportJob)=!job.parameters.preImagingBorder && when(job.format) {
+        ExportFormat.JPEG, ExportFormat.PNG -> true
+        ExportFormat.TIFF16 -> job.outputWidth.toLong() * job.outputHeight * 6L <= EncodedPayloadCache.MAX_BYTES
+        else -> false
+    }
     fun key(job:ExportJob,sourceDigest:String,science:String,metadata:PhotoMetadata):EncodedPayloadCache.Key =
         presentation(job, metadata).bind(sourceDigest, science)
 

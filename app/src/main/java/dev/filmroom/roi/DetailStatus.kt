@@ -54,6 +54,13 @@ internal fun detailFailure(error:Throwable?):DetailFailure=when(error){
     is OutOfMemoryError->DetailFailure.AllocationFailed
     is LinkageError->DetailFailure.EngineUnavailable
     is IllegalArgumentException,is SecurityException->DetailFailure.SourceValidation
+    is dev.filmroom.engine.EngineException->when(error.failure){
+        dev.filmroom.engine.EngineFailure.GPU_COMPLETION_UNCERTAIN->DetailFailure.GpuCompletionUncertain
+        dev.filmroom.engine.EngineFailure.BUDGET->DetailFailure.MemoryBudget
+        dev.filmroom.engine.EngineFailure.STORAGE->DetailFailure.StorageBudget
+        dev.filmroom.engine.EngineFailure.UNAVAILABLE->DetailFailure.EngineUnavailable
+        else->DetailFailure.RenderFailed
+    }
     is IOException->DetailFailure.SourceRead
     null->DetailFailure.InvalidResult
     else->DetailFailure.RenderFailed

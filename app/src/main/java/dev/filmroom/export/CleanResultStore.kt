@@ -90,7 +90,9 @@ internal object CleanResultStore {
                 digest.digest().joinToString("") { "%02x".format(it) }
             }
             coroutine.ensureActive()
+            val beforeVerify = fileStamp(saved)
             check(saved.length() == size && checksum(saved, coroutine) == expectedHash)
+            if (beforeVerify != null && fileStamp(saved) == beforeVerify) rememberVerified(saved, beforeVerify, expectedHash)
             val bytes = JSONObject().put("version", 1).put("binding", binding(job))
                 .put("width", bounds.outWidth).put("height", bounds.outHeight)
                 .put("mime", bounds.outMimeType).put("sha256", expectedHash).toString().toByteArray()
@@ -107,13 +109,45 @@ internal object CleanResultStore {
         return resolveDirectory(File(File(context.filesDir, "export-jobs"), job.id), job)
     }
 
+    private data class FileStamp(val fileKey: Any, val size: Long, val modified: java.nio.file.attribute.FileTime, val ctime: java.nio.file.attribute.FileTime)
+    private data class VerifiedStamp(val stamp: FileStamp, val sha256: String)
+    private val verifiedLock = Any()
+    private val verifiedStamps = object : LinkedHashMap<String, VerifiedStamp>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VerifiedStamp>?): Boolean = size > 4
+    }
+    private fun fileStamp(file: File): FileStamp? = runCatching {
+        val path = file.toPath()
+        val attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        val key = attrs.fileKey()
+        val ctime = Files.getAttribute(path, "unix:ctime", java.nio.file.LinkOption.NOFOLLOW_LINKS) as? java.nio.file.attribute.FileTime
+        if (!attrs.isRegularFile || key == null || ctime == null) null else FileStamp(key, attrs.size(), attrs.lastModifiedTime(), ctime)
+    }.getOrNull()
+    private fun rememberVerified(file: File, stamp: FileStamp, sha256: String) {
+        val path = runCatching { file.canonicalPath }.getOrNull() ?: return
+        synchronized(verifiedLock) {
+            verifiedStamps[path] = VerifiedStamp(stamp, sha256)
+        }
+    }
+    private fun matchesVerified(file: File, stamp: FileStamp?, expectedSha: String): Boolean {
+        if (stamp == null) return false
+        val path = runCatching { file.canonicalPath }.getOrNull() ?: return false
+        val cached = synchronized(verifiedLock) { verifiedStamps[path] } ?: return false
+        return cached.sha256 == expectedSha && cached.stamp == stamp
+    }
+
     internal fun resolveDirectory(dir: File, job: ExportJob): File? = runCatching {
         if (job.liveEffect == null) return null
         val image = File(dir, IMAGE); val meta = File(dir, META)
         if (!image.isFile || image.length() !in 1..MAX_BYTES || !meta.isFile || meta.length() !in 1..4096) return null
         if (image.canonicalFile.parentFile != dir.canonicalFile || meta.canonicalFile.parentFile != dir.canonicalFile) return null
         val info = JSONObject(meta.readText())
-        if (info.optInt("version") != 1 || info.optString("binding") != binding(job) || info.optString("sha256") != checksum(image)) return null
+        val expectedSha = info.optString("sha256")
+        if (info.optInt("version") != 1 || info.optString("binding") != binding(job)) return null
+        val before = fileStamp(image)
+        if (!matchesVerified(image, before, expectedSha)) {
+            if (expectedSha != checksum(image)) return null
+            if (before != null && fileStamp(image) == before) rememberVerified(image, before, expectedSha)
+        }
         val b = bounds(image)
         if (b.outWidth != job.outputWidth || b.outHeight != job.outputHeight || b.outWidth != info.optInt("width") || b.outHeight != info.optInt("height")) return null
         if (b.outMimeType !in setOf("image/png", "image/jpeg") || b.outMimeType != info.optString("mime")) return null
@@ -124,9 +158,14 @@ internal object CleanResultStore {
     private fun checksum(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     private fun checksum(file: File, coroutine: CoroutineContext = kotlin.coroutines.EmptyCoroutineContext): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input -> val buffer = ByteArray(64 * 1024); while (true) { coroutine.ensureActive(); val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) } }
+        file.inputStream().use { input -> val buffer = ByteArray(256 * 1024); while (true) { coroutine.ensureActive(); val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) } }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
     fun retained(name: String) = name == IMAGE || name == META
-    fun clear(dir: File) { AtomicFile(File(dir, IMAGE)).delete(); AtomicFile(File(dir, META)).delete() }
+    fun clear(dir: File) {
+        val path = runCatching { File(dir, IMAGE).canonicalPath }.getOrNull()
+        if (path != null) synchronized(verifiedLock) { verifiedStamps.remove(path) }
+        AtomicFile(File(dir, IMAGE)).delete(); AtomicFile(File(dir, META)).delete()
+        if (path != null) synchronized(verifiedLock) { verifiedStamps.remove(path) }
+    }
 }

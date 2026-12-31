@@ -74,7 +74,7 @@ internal object OriginalSpool {
     }
 
     @Suppress("DEPRECATION")
-    fun write(source: File, expectedWidth: Int, expectedHeight: Int, destination: File, job: CoroutineContext, reserved: Boolean = false, onProgress: ((Int, Int) -> Unit)? = null): PhotoLimits.Dimensions {
+    fun write(source: File, expectedWidth: Int, expectedHeight: Int, destination: File, job: CoroutineContext, reserved: Boolean = false, sync: Boolean = true, onProgress: ((Int, Int) -> Unit)? = null): PhotoLimits.Dimensions {
         job.ensureActive()
         val orientation = ExifInterface(source.absolutePath)
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
@@ -108,7 +108,7 @@ internal object OriginalSpool {
                 inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
             }
             FileOutputStream(destination).use { file ->
-                file.buffered(256 * 1024).use { output ->
+                file.buffered(512 * 1024).use { output ->
                     onProgress?.invoke(0, mapping.height)
                     var y = 0
                     while (y < mapping.height) {
@@ -164,7 +164,7 @@ internal object OriginalSpool {
                     }
                     job.ensureActive()
                     output.flush()
-                    file.fd.sync()
+                    if (sync) file.fd.sync()
                 }
             }
             if (destination.length() != LinearRgb.byteCount(mapping.width, mapping.height)) {

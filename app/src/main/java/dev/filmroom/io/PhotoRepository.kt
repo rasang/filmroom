@@ -41,6 +41,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -615,25 +616,38 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             trace.mark(Stage.NATIVE_EXIT)
             // This is the only cache boundary: complete encoder output, before any capture/GPS/time EXIF.
             currentCoroutineContext().ensureActive()
-            // A legacy/fake API may only return {ok:true}; it retains cold behavior, never
-            // silently certifies a cache payload. Real native success proves all pixels finite,
-            // complete encode, fsync, exact dimensions/ICC/bit depth and normalized orientation.
-            if(dev.filmroom.export.EncodedPayloadProof.valid(report,encoded,width,height,format,outputColorSpace))
+            val payloadValid = dev.filmroom.export.EncodedPayloadProof.valid(report,encoded,width,height,format,outputColorSpace)
+            var payloadStaged = false
+            if(gainMap!=null && payloadValid) {
                 onEncodedPayload(encoded)
+                payloadStaged = true
+            }
             currentCoroutineContext().ensureActive()
             // Insert EXIF before the JPEG/R index fixes the byte offsets of both images.
             val layout=if(gainMap==null)
-                prepareMetadataStream(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
+                prepareMetadataStream(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,beforeFallbackMutate={
+                    if (payloadValid && !payloadStaged) {
+                        onEncodedPayload(encoded)
+                        payloadStaged = true
+                    }
+                },issue=metadataIssue)
             else {
                 applyMetadata(encoded,ExportFormat.JPEG,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
                 null
             }
-            return@run exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
+            val result = exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
                 val gain=gainMap
                 if(gain!=null)UltraHdrJpeg.write(encoded,gain,checkNotNull(gainRange),out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
                 else checkNotNull(layout).writeTo(out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
                 true
             }
+            // Fast path leaves `encoded` untouched (streamPlan); stage after gallery commit so USER_COMMIT is immediate.
+            if(gainMap==null && payloadValid && !payloadStaged && currentCoroutineContext().isActive) {
+                try { onEncodedPayload(encoded) }
+                catch (c: CancellationException) { throw c }
+                catch (_: Throwable) {}
+            }
+            return@run result
         }finally{encoded.delete();gainMap?.delete()}
     }
 
@@ -841,14 +855,17 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
     /** For ordinary JPEG/TIFF write metadata in the pending-row copy, without
      * a second full private file. Preserve the injector and its warning policy
      * for unsupported headers and metadata validation failures. */
-    private fun prepareMetadataStream(file:File,format:ExportFormat,metadata:PhotoMetadata,width:Int,height:Int,
-        colorSpace:String,exportMillis:Long,warn:(String)->Unit,issue:(MetadataIssuePhase,MetadataIssue)->Unit
+    private suspend fun prepareMetadataStream(file:File,format:ExportFormat,metadata:PhotoMetadata,width:Int,height:Int,
+        colorSpace:String,exportMillis:Long,warn:(String)->Unit,
+        beforeFallbackMutate: suspend () -> Unit = {},
+        issue:(MetadataIssuePhase,MetadataIssue)->Unit,
     ):PhotoMetadataContainer.StreamPlan {
         val layout=try {
             val bytes=metadata.exifBytes(width,height,colorSpace,exportMillis)
             PhotoMetadataContainer.streamPlan(file,format,bytes)
         } catch(c:CancellationException){throw c}
         catch(_:Exception) {
+            beforeFallbackMutate()
             applyMetadata(file,format,metadata,width,height,colorSpace,exportMillis,warn,issue)
             return PhotoMetadataContainer.StreamPlan(file)
         }
@@ -924,19 +941,13 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             resolver.openOutputStream(uri, "w")?.use { raw ->
                 // MediaStore can return an unbuffered descriptor. Coalesce small
                 // metadata and PNG writes, keeping cancellation on every call.
-                // Flush before the existing readback and pending-row commit.
+                // Flush before pending-row commit.
                 val output = CancellationOutputStream(raw.buffered(16 * 1024), job)
                 val encoded = writeEncoded(output, job)
                 job.ensureActive()
                 if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")
                 output.flush()
             } ?: throw IOException("MediaStore did not open output")
-            job.ensureActive()
-            // Owned pending output only. Read-back is observational and cannot roll back a valid export.
-            gpsMetadata?.let { expected ->
-                val observed=expected.gpsReadback { resolver.openInputStream(uri)?.use(PhotoMetadata::readCaptureMetadata) }
-                runCatching { onGpsDiagnostic(observed) }
-            }
             job.ensureActive()
             result = ExportResult(uri, filename, width, height, format.mimeType)
             // Persist the task→row link before publishing: process death cannot duplicate a saved image.
@@ -950,6 +961,11 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             // Commit first, then forget. If forgetting fails, startup sees finalized
             // and preserves the saved photo. No rollback after the commit point.
             forgetPending(uri.toString())
+            // Observational read-back runs after gallery commit so USER_COMMIT is never delayed.
+            gpsMetadata?.let { expected ->
+                val observed=expected.gpsReadback { resolver.openInputStream(uri)?.use(PhotoMetadata::readCaptureMetadata) }
+                runCatching { onGpsDiagnostic(observed) }
+            }
         } catch (t: Throwable) {
             failure = t
         } finally {

@@ -327,6 +327,18 @@ internal fun detailDiagnosticFailure(error:Throwable):DetailDiagnosticFailure=wh
     is dev.filmroom.engine.NativeWorkUnavailable->DetailDiagnosticFailure.MEMORY_ADMISSION
     is OutOfMemoryError->DetailDiagnosticFailure.ALLOCATION
     is LinkageError->DetailDiagnosticFailure.UNAVAILABLE
+    is dev.filmroom.engine.EngineException->when(error.failure){
+        dev.filmroom.engine.EngineFailure.CANCELLED->DetailDiagnosticFailure.CANCELLED
+        dev.filmroom.engine.EngineFailure.BUDGET->DetailDiagnosticFailure.MEMORY_BUDGET
+        dev.filmroom.engine.EngineFailure.STORAGE->DetailDiagnosticFailure.STORAGE
+        dev.filmroom.engine.EngineFailure.GPU_COMPLETION_UNCERTAIN->DetailDiagnosticFailure.GPU_UNCERTAIN
+        dev.filmroom.engine.EngineFailure.UNAVAILABLE->DetailDiagnosticFailure.UNAVAILABLE
+        dev.filmroom.engine.EngineFailure.IMAGE_SIZE,
+        dev.filmroom.engine.EngineFailure.PROFILE,
+        dev.filmroom.engine.EngineFailure.PARAMETERS->DetailDiagnosticFailure.UNSUPPORTED
+        dev.filmroom.engine.EngineFailure.INTERNAL->DetailDiagnosticFailure.GPU_FAILED
+        else->DetailDiagnosticFailure.OTHER
+    }
     is java.io.IOException->DetailDiagnosticFailure.SOURCE_IO
     is dev.filmroom.engine.DetailUnavailable->when(error.code){
         "BUDGET_EXCEEDED","WORKING_MEMORY_BUDGET"->DetailDiagnosticFailure.MEMORY_BUDGET

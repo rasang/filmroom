@@ -52,6 +52,9 @@ impl Identity {
         if configuration.len()>64*1024 {return Err(invalid());}
         let mut identity=self.clone();identity.configuration=configuration;Ok(identity)
     }
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
     pub fn new(
         data: &Path,
         input: &Path,

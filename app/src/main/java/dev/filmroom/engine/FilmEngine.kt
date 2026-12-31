@@ -712,6 +712,7 @@ class FilmEngine(private val context: Context) {
                         dev.filmroom.border.PreImagingInput.restoreHoles(destination,border,checkNotNull(raster)){job.ensureActive()}
                         job[PreviewPresentationContext]?.border=border
                     }
+                    runCatching { destination.prepareToDraw() }
                     capture(destination);delivered=true;destination
                     } finally {compositeLease?.close()}
                 }

@@ -114,10 +114,15 @@ internal object RawSourcePreviewStore {
         try {
             val image = AtomicFile(File(dir, IMAGE))
             val output = image.startWrite()
+            val sha256: String
             try {
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output))
+                val digest = MessageDigest.getInstance("SHA-256")
+                val hashed = java.security.DigestOutputStream(output, digest)
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, hashed))
+                hashed.flush()
                 coroutine.ensureActive()
                 image.finishWrite(output)
+                sha256 = digest.digest().joinToString("") { "%02x".format(it) }
             } catch (t: Throwable) { image.failWrite(output); throw t }
             check(File(dir, IMAGE).length() in 1..MAX_BYTES)
             val meta = AtomicFile(File(dir, META))
@@ -125,7 +130,7 @@ internal object RawSourcePreviewStore {
             try {
                 stream.write(JSONObject().put("version", 1).put("binding", binding(job))
                     .put("width", bitmap.width).put("height", bitmap.height)
-                    .put("sha256", checksum(File(dir, IMAGE))).toString().toByteArray())
+                    .put("sha256", sha256).toString().toByteArray())
                 coroutine.ensureActive()
                 meta.finishWrite(stream)
             } catch (t: Throwable) { meta.failWrite(stream); throw t }

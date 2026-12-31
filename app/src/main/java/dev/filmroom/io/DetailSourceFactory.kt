@@ -225,7 +225,7 @@ class DetailSourceFactory(
                             minimumSpareBytes=NativeWorkReservations.quickAdmissionBytes(),busyAsFailure=true) {
                             timing?.mark(DetailTimingPoint.SOURCE_RESERVATION_ACQUIRED)
                             timing?.mark(DetailTimingPoint.DECODE_START)
-                            OriginalSpool.write(originalFile,size.width,size.height,target,decode)
+                            OriginalSpool.write(originalFile,size.width,size.height,target,decode,reserved=true,sync=false)
                             timing?.mark(DetailTimingPoint.DECODE_END)
                             Unit
                         } ?: throw NativeWorkUnavailable()
@@ -235,7 +235,7 @@ class DetailSourceFactory(
                     timing?.mark(DetailTimingPoint.SOURCE_RESERVATION_ACQUIRED)
                     if(source.linearFile==null){
                         timing?.mark(DetailTimingPoint.DECODE_START)
-                        OriginalSpool.write(originalFile,source.originalWidth,source.originalHeight,original,job)
+                        OriginalSpool.write(originalFile,source.originalWidth,source.originalHeight,original,job,reserved=true,sync=false)
                         timing?.mark(DetailTimingPoint.DECODE_END)
                     }
                     timing?.mark(DetailTimingPoint.RESIZE_START)
