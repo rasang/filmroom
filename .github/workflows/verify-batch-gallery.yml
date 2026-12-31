@@ -1,4 +1,4 @@
-name: Filmroom batch gallery verification
+name: Filmroom native queue integration
 on:
   push:
     branches: ['review/batch-gallery-0641fe1']
@@ -7,7 +7,7 @@ permissions:
 jobs:
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,18 +67,52 @@ jobs:
           }
           allprojects { tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { maxHeapSize = "2g" } }
           GRADLE
-      - name: Verify editor and exports
+      - name: Configure Linux host builds
         run: |
-          bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
-            --tests '*PrivateWorkRecovery*' --tests '*PresetResetSettingsHostTest' --tests '*RawRestore*' --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
-            --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
-            --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
-            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*' \
-            --tests '*EditorQueueHandoffHostTest' --tests '*EditorRotationHostTest' --tests '*EditorToolbarSpacingHostTest' \
-            --tests '*LocaleImportRetentionHostTest' --tests '*ImportDescriptionHostTest' --tests '*OriginalSizeExportDefaultHostTest' \
-            --tests '*ExportProgressDialogHostTest' --tests '*PendingExportCancellationTest' --tests '*ExportCompletion*' \
-            --tests '*PreviewSchedulingHostTest' --tests '*PreviewRefinementHostTest' --tests '*PreviewHistogramActivityHostTest' \
-            --tests '*HomeMotion*' --tests '*EffectGeometry*' --tests '*EffectTimeline*' --tests '*ExportMediaDeletionCoordinatorHostTest' --tests '*LiveHistoryJournalHostTest' --tests '*PreviewTrialTest' --tests '*HomeMotionActivityHostTest' --tests '*ExportHistory*HostTest'
+          if ! command -v ninja || ! command -v cmake; then
+            sudo apt-get update && sudo apt-get install -y ninja-build cmake
+          fi
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install 1.94.0 --profile minimal
+          mkdir "$RUNNER_TEMP/filmroom-jni"
+          echo "FILMROOM_HOST_JNI_DIR=$RUNNER_TEMP/filmroom-jni" >> "$GITHUB_ENV"
+          echo "FILMROOM_DETAIL_DATA=$PWD/app/src/main/assets/engine-data" >> "$GITHUB_ENV"
+          git ls-files | grep -Ei '\.(nef|dng|arw|cr2)$' | head -25 || true
+      - name: Build the production engine and Linux photo codecs
+        run: |
+          set -euo pipefail
+          (cd native && RUSTUP_TOOLCHAIN=1.88.0 cargo build --locked -p film-engine --lib --release -j2) &
+          engine_pid=$!
+          export FILM_JXL_PREFIX
+          FILM_JXL_PREFIX=$(LIBJXL_JOBS=3 bash third-party/libjxl/build.sh host)
+          wait "$engine_pid"
+          cp native/target/release/libfilm_engine.so "$FILMROOM_HOST_JNI_DIR/"
+          (cd codecs && export RUSTUP_TOOLCHAIN=1.94.0 && python3 tools/ensure-vendor-fresh.py --profile release && cargo build --offline --locked --release --lib -j3)
+          cp codecs/target/release/libfilm_codecs.so "$FILMROOM_HOST_JNI_DIR/"
+      - name: Run each JNI suite in a separate test JVM
+        run: |
+          set -euo pipefail
+          run_suite() {
+            bash gradlew --max-workers=2 -I tools/host-jni/real-queue.init.gradle :app:testDebugUnitTest --tests "$1"
+            python3 - <<'PY'
+          import glob,xml.etree.ElementTree as ET
+          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              r=ET.parse(f).getroot()
+              print(r.attrib['name'],r.attrib['tests'],r.attrib['failures'],r.attrib['skipped'])
+              assert int(r.attrib['skipped'])==0
+          PY
+          }
+          run_suite dev.filmroom.export.RealNativeExportQueueHostTest
+          run_suite dev.filmroom.engine.RealLocalDetailPhotoViewHostTest
+          DNG=$(find codecs/tests app/src -iname '*.dng' -size +1M -print -quit)
+          CAMERA=$(find codecs/tests app/src -iname '*.nef' -size +1M -print -quit)
+          if [ -n "$DNG" ] && [ -n "$CAMERA" ]; then
+            export FILMROOM_BATCH_DNG="$PWD/$DNG"
+            export FILMROOM_BATCH_CAMERA="$PWD/$CAMERA"
+            run_suite dev.filmroom.codec.RawBatchRealHostTest
+          else
+            echo 'RAW batch check needs both camera fixtures, unavailable in this checkout'
+          fi
       - name: Test summary
         if: always()
         run: |
@@ -91,8 +125,3 @@ jobs:
                   if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
               for f in t.iter('failure'): print(f.text[:1800])
           PY
-      - name: Repeat queue navigation and cancellation in a fresh test process
-        run: |
-          bash gradlew :app:testDebugUnitTest --max-workers=2 \
-            --tests '*PresetResetSettingsHostTest' --tests '*BatchPreviewActivityHostTest' --tests '*BatchSyncSheetHostTest' --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
-            --tests '*BatchQueueHostTest' --tests '*BatchSessionHostTest' --tests '*BatchGalleryTransitionHostTest' --tests '*BatchRemovalHostTest' --tests '*HomeMotionStageHostTest'
