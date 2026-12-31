@@ -35,7 +35,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let v = vec3<f32>(input[i], input[i + 1u], input[i + 2u]);
             if any((bitcast<vec3<u32>>(v) & vec3<u32>(0x7f800000u)) == vec3<u32>(0x7f800000u)) {
                 let o = (sy * params.out_w + sx) * 3u;
-                output[o] = bitcast<f32>(0x7f800000u);
+                // A valid maximum starts at zero. Use a finite sentinel even
+                // on devices that canonicalize or flush non-finite writes.
+                output[o] = -1.0;
                 output[o + 1u] = 0.0;
                 output[o + 2u] = 0.0;
                 return;

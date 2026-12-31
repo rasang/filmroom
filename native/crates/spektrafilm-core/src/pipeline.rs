@@ -2687,7 +2687,7 @@ impl Pipeline {
                         let result=pass.run(&data,[w,h],&mut checkpoint)?;
                         if result.width!=w.div_ceil(8) || result.height!=h.div_ceil(8)
                             || result.data.len()!=result.width as usize*result.height as usize*3
-                            || result.data.iter().any(|v|!v.is_finite()) || !checkpoint() {return None;}
+                            || result.data.iter().any(|v| !v.is_finite() || *v < 0.) || !checkpoint() {return None;}
                         result
                     } else {
                         unboosted.tap_gpu_resident_tile_f32_controlled(&data, w, h,

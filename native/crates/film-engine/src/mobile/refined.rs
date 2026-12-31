@@ -698,6 +698,112 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         destroy(id);
     }
     #[cfg(feature="adreno-gpu")]
+    #[test]
+    #[ignore="requires a serialized full-size Vulkan execution window"]
+    fn real_gpu_wide_hd_bitmap_cancel_reentry_and_stage_timings() {
+        use std::{sync::atomic::AtomicBool,time::Duration};
+        let gpu=full_chain_gpu().filter(|g|g.is_healthy()).expect("Vulkan required");
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let id=create(path.to_str().unwrap()).unwrap();
+        let engine=get(id).unwrap();
+        let lock=engine.render_lock.lock().unwrap();
+        for (w,h,budget) in [(1536u32,2048u32,512u32),(2304,3072,768)] {
+            let full=u64::from(w)*u64::from(h);
+            let external=16*full;
+            let input:Vec<f32>=(0..w*h*3).map(|i|
+                if i%337==0 {2.} else {0.02+((i*13+i/(w*3)*7)%251) as f32/300.}).collect();
+            for (stock,paper,route,mm) in [
+                ("cinestill_800t","kodak_2383","print",35.),
+                ("kodak_trix","kodak_2302","direct",8.),
+                ("kodak_portra_400","kodak_portra_endura","print",120.),
+            ] {
+                let mut p=MobileParams::default();
+                p.zoom_refinement_edge=Some(h);
+                p.zoom_staged_budget_abi=(h==3072).then_some(1);
+                p.memory_budget_mi_b=budget;
+                p.film_stock=stock.into();
+                p.paper_stock=paper.into();
+                p.output_route=route.into();
+                p.film_format_mm=mm;
+                p.diffusion_filter="black_pro_mist".into();
+                if h==2048 {
+                    set_refined_cache_budget(id,MAX_CACHE_BYTES).unwrap();
+                    p.preview_source=Some(PreviewSourceIdentity{source_revision:"wide-test".into(),
+                        mapping_revision:"1536x2048".into(),data_revision:"bundled".into()});
+                }
+                // Cancel after the first real submission, without assuming
+                // anything about shader compile time or machine speed.
+                let stale=engine.cancel_generation.load(Ordering::Acquire);
+                let initial=gpu.submits();
+                let done=AtomicBool::new(false);
+                let cancelled=std::thread::scope(|s| {
+                    let watcher=s.spawn(|| {
+                        let start=Instant::now();
+                        while gpu.submits()==initial && !done.load(Ordering::Acquire) {
+                            assert!(start.elapsed()<Duration::from_secs(120));
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if !done.load(Ordering::Acquire) {cancel(id);}
+                    });
+                    let result=render_for_bitmap(&engine,stale,input.as_slice().into(),w,h,&p,external,
+                        |_|panic!("cancelled frame reached bitmap publication"));
+                    done.store(true,Ordering::Release);
+                    watcher.join().unwrap();
+                    result
+                });
+                assert_eq!(cancelled.err().unwrap().code,"CANCELLED");
+                assert!(gpu.submits()>initial && gpu.is_healthy());
+                let generation=engine.cancel_generation.load(Ordering::Acquire);
+                if h==3072 {zoom_frame_fits(&engine,generation,w as i32,h as i32,external,&p).unwrap();}
+                let before=gpu.thread_submits();
+                let mut samples=Vec::new();
+                let output=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,external,|rgb| {
+                    assert_eq!(rgb.len(),input.len());
+                    assert!(rgb.iter().all(|v|v.is_finite()) && rgb.windows(2).any(|v|v[0]!=v[1]));
+                    samples.extend(rgb.iter().step_by(8191).copied());
+                    Ok(())
+                }).unwrap_or_else(|e|panic!("{stock} {mm}mm {w}x{h} failed: {e:?}"));
+                let plan=output.refined_plan.unwrap();
+                let submits=gpu.thread_submits()-before;
+                assert_eq!(plan.abi,5);
+                assert_eq!(plan.external_bytes,external);
+                assert_eq!(plan.prepass_frame_reserve_bytes,Some(12*full));
+                assert!(plan.estimated_peak_bytes<=u64::from(budget)<<20);
+                assert!(gpu.is_healthy() && output.gpu.active && submits>0);
+                assert_eq!(output.gpu.gpu_batches,submits);
+                assert_eq!(output.gpu.cpu_fallbacks,0);
+                let split=mm!=120.;
+                assert_eq!(plan.film_log_work_bytes,Some(if split {crate::wide_preview::WORK_BYTES}else{0}));
+                assert_eq!(plan.film_log_us.is_some(),split);
+                assert_eq!(plan.source_halo.unwrap()>plan.halo,split);
+                let front=w.div_ceil(plan.prepass_width)*h.div_ceil(plan.prepass_height);
+                let main=w.div_ceil(plan.core_width)*h.div_ceil(plan.core_height);
+                let expanded=|n:u32,step:u32|(0..n).step_by(step as usize).map(|x|
+                    u64::from((x+step+plan.halo).min(n)-x.saturating_sub(plan.halo))).sum::<u64>();
+                let work=expanded(w,plan.core_width)*expanded(h,plan.core_height);
+                eprintln!("wide HD {stock} {mm}mm {w}x{h} budget={budget} peak={} submits={submits} elapsed_ms={:.1} halo={}->{} front_grid={front} front_us={} log_pixels={} log_us={} main_tiles={main} expanded_pixels={work} tiles_us={} finish_us={} cache={}",
+                    plan.estimated_peak_bytes,output.elapsed_ms,plan.source_halo.unwrap(),plan.halo,
+                    plan.prepass_us,if split {full}else{0},plan.film_log_us.unwrap_or(0),plan.tiles_us,
+                    plan.finish_us,plan.cache_mode);
+                if plan.linear_bytes!=0 {
+                    assert_eq!(plan.cache_mode,"miss");
+                    p.brightness_ev=0.5;
+                    let hit=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,external,|rgb|{
+                        for (v,&prior) in rgb.iter().step_by(8191).zip(&samples) {
+                            assert_eq!(v.to_bits(),((prior as f64*2f64.powf(0.5)) as f32).to_bits());
+                        }
+                        Ok(())
+                    }).unwrap();
+                    assert_eq!(hit.refined_plan.unwrap().cache_mode,"brightness");
+                    assert_eq!(hit.gpu.gpu_batches,0);
+                }
+                set_refined_cache_budget(id,0).unwrap();
+            }
+        }
+        drop(lock);
+        destroy(id);
+    }
+    #[cfg(feature="adreno-gpu")]
     #[test] #[ignore="Explicit 1536 GPU execution, run alone after bounded unit/oracle tests"]
     fn actual_1536_square_bounded_gpu_and_cancel_reentry(){actual_refined_frame(1536,1536,false);}
     #[cfg(feature="adreno-gpu")]

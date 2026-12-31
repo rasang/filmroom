@@ -27,15 +27,16 @@ cargo test --locked -p spektrafilm-core -p spektrafilm-gpu -p spektrafilm-model 
     --features spektrafilm-core/wgpu-backend,spektrafilm-core/precision-f64 --lib -- \
     --include-ignored --test-threads=1 preview_front oversize_unbounded_front prepared_preview \
     preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components \
-    original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box
+    original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box \
+    preview_camera preview_halation_axis
 cargo test --locked -p film-engine --features "$features" --lib -- --test-threads=1 \
-    detail:: mobile::refined:: refined_source::
+    detail:: mobile::refined:: refined_source:: wide_preview::
 cargo test --locked -p film-engine --features "$features" --test preview_export_parity \
     --test omitted_media_stream -- --include-ignored --test-threads=1
 # Include the full 50 MP proof, dual-diffusion grid, real seams, reuse,
 # cancellation/reentry and 3072 tests. Never substitute a timing-only test.
 cargo test --locked -p film-engine --features "$features" --lib -- --ignored --test-threads=1 \
-    detail::gpu::tests::real_gpu mobile::refined::
+    detail::gpu::tests::real_gpu detail::format_matrix::real_gpu mobile::refined::
 cargo build --locked -p film-engine --features "$features" --lib
 export FILMROOM_HOST_JNI_DIR="$(cd "$CARGO_TARGET_DIR/debug" && pwd)"
 export FILMROOM_DETAIL_DATA="$PWD/data" FILMROOM_REQUIRE_DETAIL_GPU=1

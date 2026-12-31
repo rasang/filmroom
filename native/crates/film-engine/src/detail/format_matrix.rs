@@ -9,6 +9,13 @@ use spektrafilm_core::{
 use std::collections::HashMap;
 
 const SOURCE: [u32; 2] = [6144, 8192];
+// Width, height and execution budget in MiB. A full 3072 square requires
+// the highest Android tier. Lower memory classes may decline it at the probe.
+const GRIDS: [[u32; 3]; 8] = [
+    [6144, 8192, 512], [8192, 6144, 512],
+    [1536, 2048, 512], [2048, 1536, 512], [2048, 2048, 512],
+    [2304, 3072, 768], [3072, 2304, 768], [3072, 3072, 1024],
+];
 const BINDING: u64 = 128 << 20;
 const VIEW: Rect = Rect { x: 2039, y: 2981, w: 2048, h: 2200 };
 const META: u64 = std::mem::size_of::<DiffusionScatteredFields>() as u64;
@@ -23,13 +30,15 @@ fn config(params: MobileParams) -> DetailConfig {
     }
 }
 
-fn original(pipe: &Pipeline, halo: u32, suffix: u32, work: u64, fields: u64) -> Option<(usize,usize)> {
-    let [w, h] = SOURCE;
+fn original(pipe: &Pipeline, c: &DetailConfig, halo: u32, suffix: u32, work: u64, fields: u64)
+    -> Option<(usize,usize)> {
+    let (w,h) = (c.width,c.height);
+    let view = c.initial_region?;
     let plan = |radius, bytes| gpu_export::original_tile_plan(w, h, radius, 512, BINDING, bytes).ok();
     let prepass = plan(0, work)?;
     let ordinary = plan(halo, fields);
     let (tile, radius) = if halo >= 395 || ordinary.is_none() {
-        (wide_preview::original_plan(pipe, SOURCE, 512, BINDING, fields)?, suffix)
+        (wide_preview::original_plan(pipe, [w,h], 512, BINDING, fields)?, suffix)
     } else {
         (ordinary?, halo)
     };
@@ -40,10 +49,10 @@ fn original(pipe: &Pipeline, halo: u32, suffix: u32, work: u64, fields: u64) -> 
     let base = [tile.width.checked_sub(2)?.min(512) as usize, tile.rows.checked_sub(2)?.min(512) as usize];
     if base.contains(&0) { return None; }
     let full = [w as usize, h as usize];
-    let [cw, ch] = gpu::original_shape(VIEW, full, base, radius as usize)?;
+    let [cw, ch] = gpu::original_shape(view, full, base, radius as usize)?;
     let pad = 2 * (radius as usize + 1);
     assert!((cw+pad)*(ch+pad) <= tile.expanded_width as usize * tile.expanded_rows as usize);
-    let cells = ((VIEW.x%cw+VIEW.w).div_ceil(cw))*((VIEW.y%ch+VIEW.h).div_ceil(ch));
+    let cells = ((view.x%cw+view.w).div_ceil(cw))*((view.y%ch+view.h).div_ceil(ch));
     assert!((1..=128).contains(&cells));
     Some(((w.div_ceil(prepass.width) * h.div_ceil(prepass.rows)) as usize, cells))
 }
@@ -58,9 +67,9 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let mut routes = 0;
     let mut stocks = 0;
-    let mut attempts = [0; 3];
-    let mut denied = [0; 3];
-    let mut max_work = [(0,0); 3];
+    let mut attempts = [0; GRIDS.len()];
+    let mut denied = [0; GRIDS.len()];
+    let mut max_work = [(0,0); GRIDS.len()];
     let mut old_halo_limit = 0;
     let mut old_field_limit = 0;
     // Re-run all stock-specific calculations. Only memoize the integer tile
@@ -88,40 +97,51 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                 for &mm in &formats {
                     c.params.film_format_mm = f64::from(mm);
                     pipe.params.camera.film_format_mm = mm;
-                    for (i, edge) in [8192_u32, 2048, 3072].into_iter().enumerate() {
-                        let w = edge*3/4;
-                        let pitch = mm*1000./edge as f32;
-                        pipe.params.camera.pixel_size_um_override = Some(pitch);
-                        let halo = pipe.gpu_preview_halo_pixels(pitch);
-                        let (prefix, suffix) = pipe.gpu_preview_split_halos(pitch);
-                        assert_eq!(halo, prefix+suffix-2);
-                        // For stock defaults, DIR's physical core is enabled.
-                        assert_eq!(halo, pipe.banded_halo_pixels(pitch));
-                        let camera = pipe.gpu_diffusion_plans(w, edge).0.map(|p| p.d);
-                        let work = pipe.gpu_preview_diffusion_working_bytes(w, edge).unwrap() + META;
-                        let fields = pipe.gpu_diffusion_retained_bytes(w, edge).unwrap() + META;
+                    // Orientation never changes optical pitch. Recompute the
+                    // stock-dependent support once per long edge and all
+                    // dimension-dependent plans for each exact orientation.
+                    let mut support = (0,0,0,0);
+                    for (i, [w,h,budget]) in GRIDS.into_iter().enumerate() {
+                        let edge = w.max(h);
+                        if support.0 != edge {
+                            let pitch = mm*1000./edge as f32;
+                            pipe.params.camera.pixel_size_um_override = Some(pitch);
+                            let halo = pipe.gpu_preview_halo_pixels(pitch);
+                            let (prefix, suffix) = pipe.gpu_preview_split_halos(pitch);
+                            assert_eq!(halo, prefix+suffix-2);
+                            // For stock defaults, DIR's physical core is enabled.
+                            assert_eq!(halo, pipe.banded_halo_pixels(pitch));
+                            support = (edge,halo,prefix,suffix);
+                        }
+                        let (_,halo,prefix,suffix) = support;
+                        let camera = pipe.gpu_diffusion_plans(w, h).0.map(|p| p.d);
+                        let work = pipe.gpu_preview_diffusion_working_bytes(w, h).unwrap() + META;
+                        let fields = pipe.gpu_diffusion_retained_bytes(w, h).unwrap() + META;
                         let physical = pipe.params.film_render.halation.back_reflection;
-                        let key = (edge, prefix, suffix, camera, work, fields, physical, route);
-                        if i == 0 {
+                        let key = (i, prefix, suffix, camera, work, fields, physical, route);
+                        if edge == 8192 {
+                            c.width = w;
+                            c.height = h;
+                            c.initial_region = Some(if w < h { VIEW } else {
+                                Rect { x: VIEW.y, y: VIEW.x, w: VIEW.h, h: VIEW.w }
+                            });
                             let plan = DetailContext::preflight(&c).unwrap_or_else(|e|
-                                panic!("{} {route} {mm} {filter}: {e:?}", stock.id));
+                                panic!("{} {route} {mm} {filter} {w}x{h}: {e:?}", stock.id));
                             assert_eq!(plan.gpu_execution_budget_bytes, 512*MIB);
                             assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64, work);
                             old_halo_limit += usize::from(halo >= 512);
-                            let prior = pipe.gpu_diffusion_working_bytes(w, edge).unwrap()+META;
+                            let prior = pipe.gpu_diffusion_working_bytes(w, h).unwrap()+META;
                             old_field_limit += usize::from(prior >= 416<<20);
                         }
                         let result = *plans.entry(key).or_insert_with(|| {
-                            if i == 0 { return original(&pipe, halo, suffix, work, fields); }
+                            if edge == 8192 { return original(&pipe, &c, halo, suffix, work, fields); }
                             let mut p = c.params.clone();
                             p.zoom_refinement_edge = Some(edge);
-                            if edge == 3072 {
-                                p.memory_budget_mi_b = 768;
-                                p.zoom_staged_budget_abi = Some(1);
-                            }
+                            p.memory_budget_mi_b = budget;
+                            p.zoom_staged_budget_abi = (edge == 3072).then_some(1);
                             p.validate().unwrap();
-                            mobile::refined::matrix_plan(&pipe, w, edge, halo, &p, BINDING,
-                                u64::from(w)*u64::from(edge)*16)
+                            mobile::refined::matrix_plan(&pipe, w, h, halo, &p, BINDING,
+                                u64::from(w)*u64::from(h)*16)
                         });
                         attempts[i] += 1;
                         if let Some((pre, main)) = result {
@@ -130,7 +150,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                         } else {
                             denied[i] += 1;
                             if denied[i] <= 6 {
-                                eprintln!("rejected {} {route} {mm}mm {filter} {edge} halo={halo} work={work} fields={fields}",stock.id);
+                                eprintln!("rejected {} {route} {mm}mm {filter} {w}x{h} halo={halo} work={work} fields={fields}",stock.id);
                             }
                         }
                     }
@@ -140,10 +160,10 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
     }
     assert_eq!(stocks, profile_catalog::FILMS.len());
     assert_eq!(routes, 216);
-    assert_eq!(attempts, [routes * formats.len() * 2; 3]);
-    eprintln!("stock matrix: {stocks} films, {routes} routes, {} formats, 2 camera settings, {} distinct plans, old 1MP halo failures={old_halo_limit}, old global field failures={old_field_limit}, original/2048/3072 attempts={attempts:?} rejected={denied:?} max(prepass,main)={max_work:?}", formats.len(), plans.len());
+    assert_eq!(attempts, [routes * formats.len() * 2; GRIDS.len()]);
+    eprintln!("stock matrix: {stocks} films, {routes} routes, {} formats, 2 camera settings, {} distinct plans, old 1MP halo failures={old_halo_limit}, old global field failures={old_field_limit}, grids={GRIDS:?} attempts={attempts:?} rejected={denied:?} max(prepass,main)={max_work:?}", formats.len(), plans.len());
     assert!(old_halo_limit>0 && old_field_limit>0);
-    assert_eq!(denied, [0; 3]);
+    assert_eq!(denied, [0; GRIDS.len()]);
 }
 
 #[test]

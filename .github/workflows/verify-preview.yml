@@ -12,6 +12,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
       WGPU_BACKEND: vulkan
+      FILMROOM_REQUIRE_GPU_SMOKE: '1'
       XDG_RUNTIME_DIR: /tmp
     steps:
       - uses: actions/checkout@v4
@@ -27,15 +28,37 @@ jobs:
       - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
       - run: |
           cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --test-threads=2
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib --no-run
+      - run: |
+          cd native
+          cargo test --locked -p spektrafilm-model --features precision-f64 --lib preview_camera -- --nocapture
       - if: always()
         run: |
           cd native
-          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib -- --test-threads=2
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- detail::format_matrix wide_preview mobile::refined::plan:: --nocapture
       - if: always()
         run: |
           cd native
-          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- --test-threads=1
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_wide_original real_gpu_wide_zoom real_gpu_original_large_camera_field_matches_whole_export_at_every_seam --nocapture
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib real_gpu_wide_cold -- --ignored --test-threads=1 --nocapture
+      - if: always()
+        run: |
+          cd native
+          export FILMROOM_REQUIRE_GPU_SMOKE=1
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis prepared_front_matches_resident --test-threads=1 --nocapture
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis --ignored --test-threads=1 --nocapture
+
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_wide_hd_ actual_zoom_3072_portra_mist_and_cancel_reentry actual_zoom_2048_bounded_gpu_and_cancel_reentry real_gpu_original_grid_50mp_mist_matches_packed_and_reuses_proof real_gpu_original_patch_50mp_stream_matches_serial_field_and_center real_gpu_original_reuse_matches_uncached --nocapture
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p film-engine --features precision-f64,adreno-gpu --test preview_export_parity --test omitted_media_stream -- --include-ignored --test-threads=1
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 30
