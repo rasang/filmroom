@@ -38,16 +38,17 @@ fn original(pipe: &Pipeline, c: &DetailConfig, halo: u32, suffix: u32, work: u64
     -> Option<(usize,usize)> {
     let (w,h) = (c.width,c.height);
     let view = c.initial_region?;
-    let plan = |radius, bytes| gpu_export::original_tile_plan(w, h, radius, 512, BINDING, bytes).ok();
+    let budget = u32::try_from(DetailContext::preflight(c).ok()?.gpu_execution_budget_bytes/MIB).ok()?;
+    let plan = |radius, bytes| gpu_export::original_tile_plan(w, h, radius, budget, BINDING, bytes).ok();
     let prepass = plan(0, work)?;
     let ordinary = plan(halo, fields);
-    let (tile, radius) = if halo >= 395 || ordinary.is_none() {
-        (wide_preview::original_plan(pipe, [w,h], 512, BINDING, fields)?, suffix)
-    } else {
-        (ordinary?, halo)
-    };
+    let staged = if gpu::prefer_split(halo,ordinary.as_ref()) {
+        wide_preview::original_plan(pipe, [w,h], budget, BINDING, fields)
+    } else { None };
+    let radius = if staged.is_some() {suffix} else {halo};
+    let tile = staged.or(ordinary)?;
     for t in [prepass, tile] {
-        assert!(t.estimated_bytes <= 512 << 20);
+        assert!(t.estimated_bytes <= u64::from(budget) << 20);
         assert!(u64::from(t.expanded_width)*u64::from(t.expanded_rows) <= gpu_export::ZOOM_DISPATCH_PIXELS);
     }
     let base = [tile.width.checked_sub(2)?.min(512) as usize, tile.rows.checked_sub(2)?.min(512) as usize];
@@ -192,6 +193,48 @@ fn android_original_budget_includes_the_patch_gutter_and_preserves_dynamic_caps(
 }
 
 #[test]
+fn cinestill_black_mist_split_also_covers_offset_viewports_and_lower_budgets() {
+    let mut c=config(MobileParams::default());
+    c.params.film_stock="cinestill_800t".into();
+    c.params.paper_stock="kodak_2383".into();
+    c.params.diffusion_filter="black_pro_mist".into();
+    // Slider stop 184. The global field retains about 108 MiB, leaving
+    // less than the nominal 1 MP for the combined halo of this stock.
+    let mm=8.0_f32+112.0*184./200.;
+    c.params.film_format_mm=f64::from(mm);
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let film=load_profile_by_name(&data,&c.params.film_stock).unwrap();
+    let sheet=load_profile_by_name(&data,&c.params.paper_stock).unwrap();
+    let mut p=c.params.preview_runtime_for_film(&film);
+    let pitch=mm*1000./8192.;
+    p.camera.pixel_size_um_override=Some(pitch);
+    let pipe=Pipeline::new(film,sheet,p.clone()).with_params(p).with_export_optics();
+    let halo=pipe.gpu_preview_halo_pixels(pitch);
+    let suffix=pipe.gpu_preview_split_halos(pitch).1;
+    let work=pipe.gpu_preview_diffusion_working_bytes(c.width,c.height).unwrap()+META;
+    let fields=pipe.gpu_diffusion_retained_bytes(c.width,c.height).unwrap()+META;
+    assert_eq!(halo,390);
+    assert!(fields>=108<<20);
+    for (budget,view) in [(512,Rect{x:2005,y:1824,w:2236,h:2106}),(500,VIEW)] {
+        c.memory_budget_bytes=(budget as usize+39)*MIB;
+        c.initial_region=Some(view);
+        let reserve=DetailContext::preflight(&c).unwrap();
+        assert_eq!(reserve.gpu_execution_budget_bytes,budget as usize*MIB);
+        let ordinary=gpu_export::original_tile_plan(c.width,c.height,halo,budget,BINDING,fields).unwrap();
+        let base=[ordinary.width as usize-2,ordinary.rows as usize-2];
+        // The old threshold only looked at halo >= 395 and lost both
+        // viewports, despite the individual GPU rectangles being legal.
+        assert!(gpu::original_shape(view,[6144,8192],base,halo as usize).is_none());
+        assert!(gpu::prefer_split(halo,Some(&ordinary)));
+        let (_,cells)=original(&pipe,&c,halo,suffix,work,fields).unwrap();
+        assert!(cells<=36);
+    }
+    // At the minimum execution budget even the staged pass cannot keep
+    // this field. Reject it without truncating the halo or overspending.
+    assert!(wide_preview::original_plan(&pipe,SOURCE,336,BINDING,fields).is_none());
+}
+
+#[test]
 fn omitted_paper_and_film_use_the_real_scan_route_and_guard_donor_grain() {
     let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     // Removing paper can retain the prior "print" preference. With no
@@ -226,7 +269,7 @@ fn omitted_paper_and_film_use_the_real_scan_route_and_guard_donor_grain() {
         let mut pipe=Pipeline::new_with_spectral(film,sheet,params,&data).unwrap();
         assert_eq!(pipe.params.io.scan_film,scan);
         assert_eq!(pipe.donor_grain.is_some(),stock=="none" && grain>0.);
-        for [w,h,budget,bpp] in [GRIDS[0],GRIDS[2],GRIDS[11]] {
+        for [w,h,budget,bpp] in [[6144,8192,512,0],[1536,2048,512,16],[2304,3072,768,8]] {
             let edge=w.max(h);
             let pitch=p.film_format_mm as f32*1000./edge as f32;
             pipe.params.camera.pixel_size_um_override=Some(pitch);
@@ -270,4 +313,95 @@ fn real_gpu_original_large_camera_field_matches_whole_export_at_every_seam() {
     let actual = preview_camera::blur(2048, backend, &small, &plan, || true, || {}).unwrap();
     assert_eq!(actual.len(), expected.len());
     assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits()==b.to_bits()));
+}
+
+/// Small, odd-sized spectral fixture. Pin the physical *sampling pitch* to
+/// that of the 50 MP original, independent of the fixture's pixel count.
+/// This is a numerical test, never a proxy for time to draw a full viewport.
+#[test]
+#[ignore="serialized Vulkan: stock-by-stock preview and export color comparison"]
+fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
+    use spektrafilm_core::{pipeline::TileContext,output_color::to_linear_srgb};
+    use spektrafilm_gpu::PreviewOutput;
+    let gpu=mobile::full_chain_gpu().expect("Vulkan required");
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let (w,h)=(67u32,45u32);
+    let input:Vec<f32>=(0..w*h*3).map(|i|if i%203==0 {2.85} else {
+        let x=i/3%w;
+        let y=i/3/w;
+        (0.003+((x*7+y*19+i%3*31)%137) as f32/142.).powi(2)
+    }).collect();
+    let mut count=0;
+    let mut worst_peak=0f64;
+    let mut worst_mean=0f64;
+    let mut failures=0;
+    for stock in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&stock.id.as_str()) {continue;}
+        let film=load_profile_by_name(&data,&stock.id).unwrap();
+        let paper=load_profile_by_name(&data,&stock.default_paper).unwrap();
+        for route in ["print","direct"] {
+            if !profile_catalog::valid_route(&stock.id,&stock.default_paper,route) {continue;}
+            let mut p=MobileParams::default();
+            p.film_stock=stock.id.clone();
+            p.paper_stock=stock.default_paper.clone();
+            p.output_route=route.into();
+            p.diffusion_filter="black_pro_mist".into();
+            p.diffusion_strength=0.5;
+            p.validate().unwrap();
+            let mut pipe=Pipeline::new_with_spectral(film.clone(),paper.clone(),
+                p.preview_runtime_for_film(&film),&data).unwrap().with_export_optics();
+            for mm in [8f32,35.,120.] {
+                pipe.params.camera.film_format_mm=mm;
+                pipe.params.camera.pixel_size_um_override=Some(mm*1000./8192.);
+                let label=||format!("{} {route} {mm}mm",stock.id);
+                let fields=pipe.diffusion_scattered_fields_gpu_preview_bounded([w,h],[w,h],u64::from(w*h),
+                    |x,y,tw,th|{
+                        let mut v=Vec::new();
+                        for j in y..y+th {
+                            let i=((j*w+x)*3) as usize;
+                            v.extend_from_slice(&input[i..i+(tw*3) as usize]);
+                        }
+                        Some(v)
+                    },||true,gpu).unwrap_or_else(||panic!("field {}",label()));
+                let reference=pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
+                    TileContext{full_width:w,full_height:h,x:0,y:0},gpu,Some(&fields),||true)
+                    .unwrap_or_else(||panic!("export {}",label()));
+                let log=wide_preview::film_log(&pipe,gpu,&fields,[w,h],&input,&mut ||true)
+                    .unwrap_or_else(||panic!("prefix {}",label()));
+                let mut out=vec![f32::NAN;input.len()];
+                let r=[0,0,w,h];
+                let mut tile=PreviewOutput::for_original_proof(&log,[w,h],r,r,&mut out).unwrap();
+                let scope=gpu.original_tile_scope(1,(w*h) as usize,None);
+                pipe.process_gpu_preview_from_log_into(&mut tile,gpu,None,||true)
+                    .unwrap_or_else(||panic!("suffix {}",label()));
+                drop(scope);
+                assert_eq!(reference.data.len(),out.len());
+                let mut peak=0f64;
+                let mut sum=0f64;
+                let display=|rgb|to_linear_srgb(rgb,&pipe.params.io.output_color_space);
+                for (a,b) in reference.data.chunks_exact(3).zip(out.chunks_exact(3)) {
+                    let old=display([a[0] as f64,a[1] as f64,a[2] as f64]);
+                    let new=display([b[0] as f64,b[1] as f64,b[2] as f64]);
+                    for (u,v) in old.into_iter().zip(new) {
+                        let error=(u-v).abs();
+                        assert!(error.is_finite(),"{}",label());
+                        peak=peak.max(error);
+                        sum+=error;
+                    }
+                }
+                let mean=sum/out.len() as f64;
+                if peak>=0.002 || mean>=0.00002 {
+                    failures+=1;
+                    eprintln!("mismatch {} peak={peak} mean={mean}",label());
+                }
+                worst_peak=worst_peak.max(peak);
+                worst_mean=worst_mean.max(mean);
+                count+=1;
+            }
+        }
+    }
+    eprintln!("CATALOG_RGB {count} cases failures={failures} peak={worst_peak} worst_mean={worst_mean}");
+    assert!(gpu.is_healthy());
+    assert_eq!(count,216*3);
+    assert_eq!(failures,0);
 }

@@ -325,6 +325,16 @@ pub(super) fn original_shape(view:Rect,full:[usize;2],base:[usize;2],halo:usize)
     (original_count(view,best[0],best[1])<=MAX_ORIGINAL_CELLS).then_some(best)
 }
 
+// A halo on its own cannot predict how much of a tile is left after
+// charging a retained diffusion field. Count both display gutters, too.
+// 256x256 cores cover a 4.5 Mi-pixel, 4096-per-axis viewport with at
+// most 117 aligned cells even with worst-case partial rows and columns.
+pub(super) fn prefer_split(halo:u32,tile:Option<&crate::gpu_export::TilePlan>)->bool {
+    let Some(tile)=tile else {return true;};
+    if tile.whole {return false;}
+    halo>=395 || tile.width.min(tile.rows).saturating_sub(2)<256
+}
+
 impl Drop for GpuDetail {
     fn drop(&mut self) {
         let Some(lease)=self.reuse.take() else{return;};
@@ -381,12 +391,12 @@ impl GpuDetail {
             // large support otherwise consumes the entire first dispatch,
             // or leaves so few core pixels that a viewport exceeds 128 cells.
             let single=admit(halo,main);
-            let staged=if !print && (halo>=395 || single.is_err()) {
+            let staged=if !print && prefer_split(halo,single.as_ref().ok()) {
                 crate::wide_preview::original_plan(pipe,[config.width,config.height],budget,binding,main)
             } else {None};
             let plan=if let Some(plan)=staged {
                 halo=pipe.gpu_preview_split_halos(pitch).1;
-                split=Some(Mutex::new(crate::wide_preview::Cache::new(budget)));
+                split=Some(Mutex::new(crate::wide_preview::Cache::new(budget,main)));
                 plan
             } else {single?};
             (prepass,plan,main)

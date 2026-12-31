@@ -15,8 +15,12 @@ const _: () = assert!(SIDE as u64 * SIDE as u64 * (crate::adreno::BAND_BYTES_PER
 
 // An original session may retain completed FilmLog blocks across calls.
 // Cache storage is paid on top of both passes, not borrowed from display.
-fn cache_bytes(budget: u32) -> u64 {
-    if budget >= 448 { 48 * MIB } else { 4 * MIB }
+const LOG_WORKSPACE: u64 = (96 + 12) * MIB + WORK_BYTES;
+fn cache_bytes(budget: u32, fields:u64) -> u64 {
+    // Expanding the execution envelope must never evict an admissible
+    // viewport by growing its optional cache faster than the available RAM.
+    (u64::from(budget)*MIB).saturating_sub(LOG_WORKSPACE)
+        .saturating_sub(fields).min(48*MIB)
 }
 
 fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32,u32)> {
@@ -43,10 +47,10 @@ pub(crate) fn original_plan(pipe: &Pipeline, full: [u32; 2], budget_mib: u32, bi
     if binding < 12*MIB || !supported(pipe,full) { return None; }
     let pitch = pipe.params.camera.pixel_size_um_override?;
     let (_,suffix) = pipe.gpu_preview_split_halos(pitch);
-    let reserved = fields.checked_add(cache_bytes(budget_mib))?;
+    let reserved = fields.checked_add(cache_bytes(budget_mib,fields))?;
     // One assembled log input up to 1 MP. Device scratch, scanner and
     // readback in the suffix are still charged by original_tile_plan.
-    let peak = (96+12)*MIB + WORK_BYTES + reserved;
+    let peak = LOG_WORKSPACE.checked_add(reserved)?;
     if peak > u64::from(budget_mib)*MIB { return None; }
     let mut plan = crate::gpu_export::original_tile_plan(w,h,suffix,budget_mib,binding,reserved+BOX_CACHE as u64).ok()?;
     plan.estimated_bytes = plan.estimated_bytes.max(peak);
@@ -137,8 +141,8 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    pub(crate) fn new(budget:u32)->Self {
-        Self { log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget) as usize }
+    pub(crate) fn new(budget:u32,fields:u64)->Self {
+        Self { log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize }
     }
 
     #[cfg(test)]
@@ -196,8 +200,7 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
     if w==0 || h==0 || w.max(h)>3072 || gpu.max_storage_buffer_binding_size()<12*MIB
         || input.len()!=w as usize*h as usize*3 {return None;}
     let frame=Area{x:0,y:0,w,h};
-    let mut cache=Cache::new(0);
-    cache.limit=0;
+    let mut cache=Cache::new(0,0);
     cache.assemble(pipe,gpu,fields,full,frame,&mut |[x,y,w,h]|{
         let r=Area{x,y,w,h};
         let mut pixels=zeros(r.len()*3)?;
@@ -463,8 +466,21 @@ mod tests {
     }
 
     #[test]
+    fn extra_ram_never_displaces_log_workspace_or_actual_fields() {
+        for fields in [0, 36*MIB, 108*MIB+32544, 144*MIB] {
+            let mut previous=0;
+            for budget in 336..=512 {
+                let limit=cache_bytes(budget,fields);
+                assert!(limit>=previous && limit<=48*MIB);
+                assert!(limit==0 || LOG_WORKSPACE+fields+limit<=u64::from(budget)*MIB);
+                previous=limit;
+            }
+        }
+    }
+
+    #[test]
     fn prefix_lru_uses_allocated_capacity_and_drops_both_surfaces() {
-        let mut cache=Cache::new(512);
+        let mut cache=Cache::new(512,0);
         let cell=|x|Area{x,y:0,w:1,h:1};
         for x in 0..300 {cache.log.put(cell(x),vec![0.;3],768);}
         assert_eq!(cache.log.bytes,768);
