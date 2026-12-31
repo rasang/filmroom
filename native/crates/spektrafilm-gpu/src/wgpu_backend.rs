@@ -4187,7 +4187,13 @@ impl ComputeBackend for WgpuBackend {
     #[cfg(not(feature = "resource-audit"))]
     fn prepare_front_boxes<'a>(&'a self, front: &crate::FrontPass<'a>, factor: u32)
         -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
-        front::boxes::prepare(self, front, factor)
+        front::boxes::prepare(self, front, factor, false)
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn prepare_front_maxima<'a>(&'a self, front: &crate::FrontPass<'a>)
+        -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
+        front::boxes::prepare(self, front, 8, true)
     }
 
     fn try_front_boxes(&self, p:&crate::FilmChainParams<'_>, d:u32,

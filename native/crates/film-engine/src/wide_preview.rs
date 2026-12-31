@@ -19,17 +19,18 @@ fn cache_bytes(budget: u32) -> u64 {
     if budget >= 448 { 48 * MIB } else { 4 * MIB }
 }
 
-fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32)> {
+fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32,u32)> {
     if full.contains(&0) || pipe.donor_grain.is_some() || pipe.params.gpu_render_mode.is_reference()
         || pipe.gpu_diffusion_plans(full[0],full[1]).1.is_some() { return None; }
     let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
         pipe.params.camera.film_format_mm*1000./full[0].max(full[1]) as f32);
     let (front,_)=pipe.gpu_preview_split_halos(pitch);
     let physical=front>240 && pipe.gpu_physical_components(full[0],full[1]).is_some();
-    let margin=if physical {pipe.gpu_scattered_raw_halo(full[0],full[1]).checked_add(80)?} else {front};
+    let scatter_halo=if physical {pipe.gpu_scattered_raw_halo(full[0],full[1])} else {0};
+    let margin=if physical {scatter_halo.checked_add(80)?} else {front};
     let step=SIDE.checked_sub(margin.checked_mul(2)?)?.min(PATCH)/4*4;
     if step<32 {return None;}
-    Some((physical,step,front))
+    Some((physical,step,front,scatter_halo))
 }
 
 pub(crate) fn supported(pipe:&Pipeline, full:[u32;2])->bool {
@@ -161,14 +162,14 @@ impl Cache {
         full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
         if !check() || fields.enlarger.is_some() || pipe.params.gpu_render_mode.is_reference() {return None;}
-        let (physical,step,front)=layout(pipe,full)?;
+        let (physical,step,front,scatter_halo)=layout(pipe,full)?;
         let mut out=zeros(dest.len()*3)?;
         // At e.g. 8 mm a single physical component can span almost the
         // entire source. Keep its 4x box grid resident instead of repeatedly
         // fetching and processing ~50 MP for every adjacent FilmLog cell.
         // This moves bytes between the two caches within the same envelope.
         let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
-        let mut pass=Pass{pipe,gpu,fields,full,read,check,boxes:&mut self.boxes,box_limit:BOX_CACHE+extra};
+        let mut pass=Pass{pipe,gpu,fields,full,read,check,boxes:&mut self.boxes,scatter_halo,box_limit:BOX_CACHE+extra};
         for cell in dest.grid(full,step) {
             if !(pass.check)() {return None;}
             if let Some(hit)=self.log.get(cell) {
@@ -209,6 +210,7 @@ struct Pass<'a> {
     check:&'a mut dyn FnMut()->bool,
     boxes:&'a mut Blocks,
     box_limit:usize,
+    scatter_halo:u32,
 }
 
 impl Pass<'_> {
@@ -230,7 +232,7 @@ impl Pass<'_> {
     /// ScatteredRaw already includes global metering, headroom, diffusion,
     /// lens and scatter. The directional PSF must start here, not from RGB.
     fn scatter(&mut self,cell:Area)->Option<Vec<f32>> {
-        let halo=self.pipe.gpu_scattered_raw_halo(self.full[0],self.full[1]);
+        let halo=self.scatter_halo;
         let r=cell.expand(halo,self.full);
         let input=self.input(r)?;
         let image=self.pipe.process_gpu_spatial_endpoint_controlled(&input,r.w,r.h,
@@ -250,7 +252,7 @@ impl Pass<'_> {
     /// integer multiple of four in the source, including at clipped edges.
     fn box_strip(&mut self, area:Area, channel:usize, dst:&mut[f32])->Option<()> {
         let size=self.full.map(|v|v.div_ceil(4));
-        let halo=self.pipe.gpu_scattered_raw_halo(self.full[0],self.full[1]);
+        let halo=self.scatter_halo;
         let step=SIDE.checked_sub(halo.checked_mul(2)?)?.min(PATCH)/4;
         if step==0 {return None;}
         for b in area.grid(size,step) {

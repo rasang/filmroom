@@ -278,9 +278,9 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             if let Some(linear)=surfaces.linear.take() { return Ok((linear,surfaces)); }
         }
         let allocate=Instant::now();
-        // The FilmLog worker has exclusive use of the output allowance.
-        // A spare linear workspace from the cache must not overlap it.
-        let defer_output=separate && surfaces.linear.is_none();
+        // ABI 5 charges native input alone during Front. Retire any
+        // recycled workspace first. A linear hit skips both GPU passes.
+        let defer_output=stages.pointwise && surfaces.linear.is_none();
         let mut pixels=if defer_output {
             drop(ticket.workspace.take());
             Vec::new()
@@ -340,12 +340,14 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             if result.len()!=input.len() || result.capacity()>input.len() {
                 return Err(error("MEMORY_BUDGET_TOO_SMALL"));
             }
+            Some(result)
+        } else {None};
+        if defer_output {
             let allocate=Instant::now();
             pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
             pixels.resize(input.len(),0.);
             allocate_us+=allocate.elapsed().as_micros() as u64;
-            Some(result)
-        } else {None};
+        }
         let tile_start=Instant::now();
         let before_transfer=gpu.thread_transfer_ms();
         let before_wait=gpu.thread_batch_ms()[0];

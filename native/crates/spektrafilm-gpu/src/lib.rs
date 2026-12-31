@@ -356,6 +356,11 @@ pub trait ComputeBackend: Send + Sync {
     fn prepare_front_boxes<'a>(&'a self, _front: &FrontPass<'a>, _factor: u32)
         -> Option<Box<dyn FrontBoxPass + 'a>> { None }
 
+    /// Reduce each 8x8 block to three nonnegative channel maxima. The
+    /// client folds these over every tile before any headroom operation.
+    fn prepare_front_maxima<'a>(&'a self, _front: &FrontPass<'a>)
+        -> Option<Box<dyn FrontBoxPass + 'a>> { None }
+
     fn try_front_boxes(
         &self, _params: &FilmChainParams<'_>, _factor: u32,
         _checkpoint: &mut dyn FnMut() -> bool,

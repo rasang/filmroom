@@ -137,7 +137,7 @@ internal object PreviewNativeContract {
                     if(bytes==0L) {
                         // The non-split variant is reserved for large
                         // camera-field construction scratch.
-                        if(source!=halo || construction<128L*NativeMemoryPolicy.MIB ||
+                        if(source!=halo || construction<64L*NativeMemoryPolicy.MIB ||
                             construction<=fields)return@runCatching false
                     } else if(bytes!=WIDE_WORK_BYTES || source<200L || source<=halo)return@runCatching false
                     bytes
@@ -150,10 +150,12 @@ internal object PreviewNativeContract {
                 if((pointwise || budgetMiB>512) && maxOf(prePixels,mainPixels)>1024L*1024)return@runCatching false
                 // The two scanner planes are absent from Front / PrintLinear.
                 // ABI 3 originally deducted them only on the dual-field path.
+                // ABI 5 also defers output and conversion until after Front.
                 val preFrame=if(pointwise || stagedZoom || plan.has("prepassFrameReserveBytes")) {
-                    if(count(plan,"prepassFrameReserveBytes")!=36L*pixels ||
+                    val reserve=if(pointwise)12L*pixels else 36L*pixels
+                    if(count(plan,"prepassFrameReserveBytes")!=reserve ||
                         (!pointwise && !stagedZoom && (!dualDiffusion || construction<=fields)) || prePixels>1024L*1024)return@runCatching false
-                    36L*pixels
+                    reserve
                 } else full
                 if(budgetMiB in 513..767) {
                     fun bounded(w:Long,h:Long,a:Axis,b:Axis)=
@@ -197,7 +199,7 @@ internal object PreviewNativeContract {
                 // allocated output, then coexists with it during the suffix.
                 val logFrame=if(work!=0L)pixels*12L else 0L
                 stagePeak=maxOf(base+preFrame+construction+prePixels*REFINED_TILE_BYTES_PER_PIXEL,
-                    base+pixels*36L+fields+work,
+                    if(work!=0L)base+pixels*24L+fields+work else 0L,
                     base+pixels*36L+logFrame+fields+mainPixels*(REFINED_TILE_BYTES_PER_PIXEL+24L)+neg+overhead,
                     base+full+cacheBytes)
             }

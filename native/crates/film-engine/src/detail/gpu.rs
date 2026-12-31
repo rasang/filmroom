@@ -944,6 +944,75 @@ mod tests {
 
 
     #[test]
+    #[ignore="serialized 50 MP Vulkan cold session and complete visible coverage"]
+    fn real_gpu_wide_cold_50mp_original_proof_and_full_coverage() {
+        use std::io::{Seek,SeekFrom,Write};
+        let (w,h)=(6144u32,8192u32);
+        let dir=root();
+        let path=dir.0.join("portrait.f32le");
+        let mut file=File::create(&path).unwrap();
+        file.set_len(u64::from(w)*u64::from(h)*12).unwrap();
+        for y in 0..h {
+            let x=if (3000..5200).contains(&y) {2176} else {w-1};
+            let mut row=Vec::new();
+            for i in 0..if x==2176 {1792} else {1} {
+                for v in [0.12+((i+y*3)%217) as f32/242.,(y%113) as f32/130.,
+                          if y==h-1 {14.} else {0.2+(i%95) as f32/128.}] {
+                    row.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            file.seek(SeekFrom::Start(u64::from(y*w+x)*12)).unwrap();
+            file.write_all(&row).unwrap();
+        }
+        drop(file);
+        let view=Rect{x:2372,y:3196,w:1400,h:1800};
+        for (stock,route,mm) in [
+            ("kodak_portra_400","print",35.),
+            ("cinestill_800t","print",35.),
+            ("kodak_trix","direct",8.),
+            ("kodak_portra_400","direct",120.),
+        ] {
+            let token=CancellationToken::new();
+            let mut c=original_config(w,h);
+            c.original_patch_only=true;
+            c.memory_budget_bytes=551*MIB;
+            c.params=MobileParams::default();
+            c.params.diffusion_filter="black_pro_mist".into();
+            c.params.diffusion_strength=0.5;
+            c.params.film_stock=stock.into();
+            c.params.paper_stock=if stock=="kodak_trix" {"kodak_2302"} else {"kodak_2383"}.into();
+            c.params.output_route=route.into();
+            c.params.film_format_mm=mm;
+            c.initial_region=Some(view);
+            let start=Instant::now();
+            let ctx=DetailContext::build(c,&data_dir(),&path,&dir.0,&token).unwrap();
+            let gpu=ctx.gpu.as_ref().unwrap();
+            let grid=ctx.original_grid().unwrap();
+            let before=gpu.backend.thread_submits();
+            let proof=ctx.render_region(grid.proof_rect,&token).unwrap();
+            assert_eq!(before,gpu.backend.thread_submits());
+            assert!(spektrafilm_gpu::finite_f32(&proof.rgb));
+            let center=start.elapsed();
+            let mut covered=0;
+            let mut cells=0;
+            for y in view.y/gpu.core_height..=(view.y+view.h-1)/gpu.core_height {
+                for x in view.x/gpu.core_width..=(view.x+view.w-1)/gpu.core_width {
+                    let core=gpu.core(x,y);
+                    let tile=ctx.render_region(core,&token).unwrap();
+                    assert!(spektrafilm_gpu::finite_f32(&tile.rgb));
+                    covered+=((core.x+core.w).min(view.x+view.w)-core.x.max(view.x))
+                        *((core.y+core.h).min(view.y+view.h)-core.y.max(view.y));
+                    cells+=1;
+                }
+            }
+            assert_eq!(covered,view.w*view.h);
+            assert!(cells<=128 && gpu.backend.is_healthy());
+            eprintln!("COLD_NATIVE_50MP {stock} {mm}mm {route} split={} cells={cells} center={center:?} complete={:?} field={:?} proof={:?}",
+                gpu.split.is_some(),start.elapsed(),gpu.performance.global_fields_ms,gpu.performance.proof_tile_ms);
+        }
+    }
+
+    #[test]
     #[ignore="serialized Vulkan: real original source, proof, shifted ROI, export and cache eviction"]
     fn real_gpu_wide_original_matches_export_and_keeps_global_phase() {
         let token=CancellationToken::new();
@@ -966,6 +1035,17 @@ mod tests {
             let ctx=DetailContext::build(c.clone(),&data_dir(),&path,&dir.0,&token).unwrap();
             let gpu=ctx.gpu.as_ref().unwrap();
             assert!(gpu.split.is_some(),"{stock}");
+            if stock=="cinestill_800t" {
+                let mut params=ctx.pipe.params.clone();
+                params.film_render.halation.boost_ev=0.;
+                params.film_render.halation.headroom_ev=0.;
+                let old=ctx.pipe.clone().with_params(params);
+                let tap=old.tap_gpu_resident_tile_f32_controlled(&input,w,h,
+                    TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,None,
+                    spektrafilm_gpu::ChainStop::Front,||true).unwrap();
+                let maximum=tap.data.iter().map(|v|*v as f32).fold(0f32,f32::max);
+                assert_eq!(gpu.fields.highlight_max_raw,Some(maximum));
+            }
             let full=ctx.pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
                 TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,Some(&gpu.fields),||true).unwrap();
             let mut max=0f32;

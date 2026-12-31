@@ -151,19 +151,19 @@ class PreviewNativeContractHostTest {
         val mib=NativeMemoryPolicy.MIB
         fun accepts(edge:Int=2048,pre:Int=768,core:Int=568,wide:Boolean=true,
                     staged:Boolean=edge==3072,budget:Int=if(edge==3072)768 else 512,dual:Boolean=false,
-                    printActive:Boolean=dual,delta:Long=0,change:(JSONObject)->Unit={}):Boolean {
-            val w=edge*3/4
+                    printActive:Boolean=dual,square:Boolean=false,delta:Long=0,change:(JSONObject)->Unit={}):Boolean {
+            val w=if(square)edge else edge*3/4
             val pixels=w.toLong()*edge
             val external=pixels*16
             val base=96*mib+external
             val work=if(wide)224*mib else 0L
-            val construction=(if(wide)64L else 216L)*mib
-            val fields=(if(wide)12L else 108L)*mib
+            val construction=(if(wide)64L else if(square)252L else 216L)*mib
+            val fields=(if(wide)12L else if(square)144L else 108L)*mib
             val expanded=core+200
-            val peak=base+maxOf(pixels*36+construction+pre*pre*272L,pixels*36+fields+work,
+            val peak=base+maxOf(pixels*12+construction+pre*pre*272L,if(wide)pixels*24+fields+work else 0L,
                 pixels*(if(wide)48 else 36)+fields+expanded*expanded*296L,pixels*60)+delta
             val plan=JSONObject().put("abi",5).put("estimatedPeakBytes",peak).put("externalBytes",external)
-                .put("fullFrameReserveBytes",pixels*60).put("prepassFrameReserveBytes",pixels*36)
+                .put("fullFrameReserveBytes",pixels*60).put("prepassFrameReserveBytes",pixels*12)
                 .put("globalFieldReserveBytes",fields).put("coreWidth",core).put("coreHeight",core)
                 .put("halo",100).put("expandedWidth",expanded).put("expandedHeight",expanded)
                 .put("prepassWidth",pre).put("prepassHeight",pre).put("prepassFieldBytes",construction)
@@ -179,7 +179,12 @@ class PreviewNativeContractHostTest {
             return PreviewNativeContract.refinedOutputMatches(result,w,edge,budget,external,edge,
                 stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)
         }
-        assertTrue(accepts()) // optical prefix peak
+        assertTrue(accepts(core=312)) // optical prefix peak
+        assertTrue(accepts(square=true,core=312))
+        assertTrue(accepts(square=true,wide=false,pre=384,core=180)) // Front peak
+        assertFalse(accepts(square=true,wide=false,pre=460,core=180)) // Front alone exceeds 512 MiB
+        assertFalse(accepts(square=true,wide=false,pre=384,core=180,delta=-1))
+        assertFalse(accepts(square=true,core=312,delta=-1))
         assertTrue(accepts(edge=3072)) // suffix peak includes the log and output
         assertTrue(accepts(wide=false,pre=384,core=480)) // bounded large-field construction
         assertFalse(accepts(edge=3072,staged=false))
@@ -194,6 +199,7 @@ class PreviewNativeContractHostTest {
         assertFalse(accepts {it.remove("sourceHalo")})
         assertFalse(accepts {it.remove("filmLogWorkBytes")})
         assertFalse(accepts {it.remove("prepassFrameReserveBytes")})
+        assertFalse(accepts {it.put("prepassFrameReserveBytes",36L*1536*2048)})
         assertFalse(accepts {it.put("sourceHalo",100)})
         assertFalse(accepts {it.put("filmLogWorkBytes",224*mib-1)})
         assertFalse(accepts {it.put("negativeBytes",1)})

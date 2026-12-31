@@ -2374,9 +2374,8 @@ impl Pipeline {
             else {(ChainStart::Rgb,ChainStop::ScatteredRaw)};
         self.validate_gpu_tile_range(data,width,height,tile,fields,stop,start)?;
         if !checkpoint(){return None;}
-        let mut params=self.params.clone();
-        params.camera.pixel_size_um_override=Some(self.full_image_pitch(tile.full_width,tile.full_height));
-        let pipe=self.clone().with_params(params);
+        let pinned=self.pinned_export_pipeline(tile.full_width,tile.full_height);
+        let pipe=pinned.as_ref().unwrap_or(self);
         let color_ref=crate::color_reference::ColorReference::compute(&pipe.film,&pipe.print,
             &pipe.params,&pipe.print_illuminant,pipe.print_exposure_factor);
         let out=pipe.try_gpu_resident_range_controlled(spektrafilm_gpu::ChainImage::F32(data,width,height),
@@ -2663,6 +2662,18 @@ impl Pipeline {
             params.film_render.halation.boost_ev = 0.0;
             params.film_render.halation.headroom_ev = 0.0;
             let unboosted = self.clone().with_params(params);
+            // This is a reduction of the exact same full-grid exposure,
+            // including clipped boundary pixels. Keep the original route
+            // for export, small/interactive previews and omitted media.
+            let mut maxima = if preview && width.max(height)>1536
+                && u64::from(width.min(front_width))*u64::from(height.min(front_height))<=1024*1024
+                && !self.params.gpu_render_mode.is_reference()
+                && !self.film.is_omitted() && !self.print.is_omitted() {
+                let color=crate::color_reference::ColorReference::compute(&unboosted.film,&unboosted.print,
+                    &unboosted.params,&unboosted.print_illuminant,unboosted.print_exposure_factor);
+                let front=unboosted.resident_front(None,&color,None,spektrafilm_gpu::ChainStart::Rgb)?;
+                backend.prepare_front_maxima(&front)
+            } else {None};
             let mut maximum = 0.0f32;
             let mut y = 0;
             while y < height {
@@ -2672,9 +2683,17 @@ impl Pipeline {
                     if !checkpoint() { return None; }
                     let w = front_width.min(width - x);
                     let data = read_rect(x, y, w, h)?;
-                    let tap = unboosted.tap_gpu_resident_tile_f32_controlled(&data, w, h,
-                        TileContext { full_width: width, full_height: height, x, y }, backend,
-                        None, spektrafilm_gpu::ChainStop::Front, &mut checkpoint)?;
+                    let tap = if let Some(pass)=maxima.as_mut() {
+                        let result=pass.run(&data,[w,h],&mut checkpoint)?;
+                        if result.width!=w.div_ceil(8) || result.height!=h.div_ceil(8)
+                            || result.data.len()!=result.width as usize*result.height as usize*3
+                            || result.data.iter().any(|v|!v.is_finite()) || !checkpoint() {return None;}
+                        result
+                    } else {
+                        unboosted.tap_gpu_resident_tile_f32_controlled(&data, w, h,
+                            TileContext { full_width: width, full_height: height, x, y }, backend,
+                            None, spektrafilm_gpu::ChainStop::Front, &mut checkpoint)?
+                    };
                     for &v in &tap.data { maximum = maximum.max(v as f32); }
                     completed += 1; progress(completed, total);
                     x += w;

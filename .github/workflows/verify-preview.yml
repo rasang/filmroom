@@ -38,4 +38,8 @@ jobs:
       - if: always()
         run: |
           cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_wide real_gpu_original_large_camera_field_matches_whole_export_at_every_seam --nocapture
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_original_grid_matches_whole_preview_at_seams_and_corners real_gpu_wide_original real_gpu_wide_zoom real_gpu_original_large_camera_field_matches_whole_export_at_every_seam --nocapture
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib real_gpu_wide_cold -- --ignored --test-threads=1 --nocapture

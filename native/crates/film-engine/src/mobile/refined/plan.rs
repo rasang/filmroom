@@ -188,19 +188,29 @@ impl Stages {
             let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
                 spektrafilm_core::stages::filming::pixel_size_um(
                     pipe.params.camera.film_format_mm,width,height));
-            let (_,suffix)=pipe.gpu_preview_split_halos(pitch);
+            let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
             let heavy=halo>=250 || (halo>=200 && pipe.gpu_physical_components(width,height).is_some());
             let separate=heavy && suffix<halo && binding>=12<<20
+                && prefix.saturating_add(suffix).saturating_sub(2)==halo
                 && crate::wide_preview::supported(pipe,[width,height]);
             // Even a smaller PSF can exceed the remaining tile budget
             // when the camera field changes from d=3 to d=2 or d=1.
-            let large_front=camera.is_some() && prepass_fields>=128<<20
-                && (halo>=160 || pipe.gpu_bounded_camera(width,height));
-            if (separate || large_front)
-                && let Some(split)=Self::pointwise(width,height,if separate {suffix}else{halo},
-                    separate,params.memory_budget_mi_b,binding,external,prepass_fields,main_fields) {
+            // A near-square 2048 frame can leave less than one 512²
+            // dispatch for Front even on d=3. Don't pay for a halo there.
+            let legacy_front=outside-if hd {24*full} else {0};
+            let constrained=legacy_front.saturating_add(super::MEMORY_FIXED_ESTIMATE_BYTES)
+                .saturating_add(prepass_fields).saturating_add(512*512*BAND_BYTES_PER_PIXEL)
+                >u64::from(params.memory_budget_mi_b)<<20;
+            let large_front=camera.is_some() && prepass_fields>=64<<20 && (constrained ||
+                (prepass_fields>=128<<20 && (halo>=160 || pipe.gpu_bounded_camera(width,height))));
+            let pointwise=|radius,log|Self::pointwise(width,height,radius,log,
+                params.memory_budget_mi_b,binding,external,prepass_fields,main_fields);
+            if separate && let Some(split)=pointwise(suffix,true) {
                 return Ok(split);
             }
+            // A large field and a full-frame log may not coexist. Keep
+            // every optical tap in the main pass when only Front can split.
+            if large_front && let Some(front)=pointwise(halo,false) {return Ok(front);}
         }
         let dual=camera.is_some() && enlarger.is_some();
         let scanner_free=dual || (hd && params.zoom_staged_budget_abi==Some(1));
@@ -280,8 +290,10 @@ impl Stages {
         let full=u64::from(width)*u64::from(height);
         let budget=u64::from(mib)<<20;
         let fixed=super::MEMORY_FIXED_ESTIMATE_BYTES;
-        let front=external.checked_add(36*full)?;
-        let log_peak=if separate {Some(fixed.checked_add(front)?.checked_add(main_fields)?
+        // Input only during Front. Output allocation is deferred until
+        // all construction and optional FilmLog scratch has been retired.
+        let front=external.checked_add(12*full)?;
+        let log_peak=if separate {Some(fixed.checked_add(front)?.checked_add(12*full)?.checked_add(main_fields)?
             .checked_add(crate::wide_preview::WORK_BYTES)?)} else {None};
         let finish_base=fixed.checked_add(external)?.checked_add(60*full)?;
         if log_peak.unwrap_or(0).max(finish_base)>budget {return None;}
@@ -300,7 +312,7 @@ impl Stages {
         // Maximum and camera scatter taps are pointwise. The complete
         // spatial support is applied exactly once by the subsequent prefix.
         let prepass=layout(0,front.checked_add(prepass_fields)?)?;
-        let resident=front.checked_add(if separate {12*full}else{0})?.checked_add(main_fields)?;
+        let resident=external.checked_add(if separate {48*full}else{36*full})?.checked_add(main_fields)?;
         let scanner=zoom_scanner_pixels(full,resident.checked_add(24*full)?,budget)?;
         let main=layout(suffix,resident.checked_add(24*scanner)?)?;
         let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
@@ -308,7 +320,7 @@ impl Stages {
         if mib>512 && mib<768 && [prepass,main].iter()
             .any(|g|g.count>64 || g.expanded_pixels>5*full) {return None;}
         Some(Self{halo:suffix,pointwise:true,film_log_peak:log_peak,prepass,main,prepass_fields,
-            prepass_frame_reserve_bytes:Some(36*full),main_fields,camera_upload:None,
+            prepass_frame_reserve_bytes:Some(12*full),main_fields,camera_upload:None,
             main_base,original_negative:None,finish_base})
     }
 
@@ -380,10 +392,11 @@ mod tests {
                     assert!(st.pointwise && st.halo==suffix && st.halo<halo);
                     assert_eq!(st.prepass.expanded_pixels,full);
                     let base=MEMORY_FIXED_ESTIMATE_BYTES+52*full;
-                    assert_eq!(st.film_log_peak,Some(base+st.main_fields+224*MIB));
+                    assert_eq!(st.film_log_peak,Some(base-12*full+st.main_fields+224*MIB));
                     let pixels=|g:Layout|u64::from(g.tile.expanded_width)*u64::from(g.tile.expanded_rows);
                     assert!(pixels(st.prepass).max(pixels(st.main))<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
-                    assert_eq!(st.prepass.tile.estimated_bytes,base+st.prepass_fields+272*pixels(st.prepass));
+                    assert_eq!(st.prepass_frame_reserve_bytes,Some(12*full));
+                    assert_eq!(st.prepass.tile.estimated_bytes,base-24*full+st.prepass_fields+272*pixels(st.prepass));
                     assert_eq!(st.main_base,base+12*full+st.main_fields+296*pixels(st.main));
                     assert_eq!(st.finish_base,base+24*full);
                     let peak=st.peak(&super::super::cache::Ticket::default());
@@ -397,6 +410,41 @@ mod tests {
                     eprintln!("wide {stock} {mm}mm {w}x{h} halo={halo}->{suffix} front={} suffix={} peak={peak}",
                         st.prepass.count,st.main.count);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn square_zoom_bounds_front_and_keeps_the_whole_psf_if_a_log_will_not_fit() {
+        for (stock,mm) in [("cinestill_800t",35.),("cinestill_800t",50.),
+            ("cinestill_800t",8.),("kodak_trix",8.),("kodak_portra_400",35.),
+            ("kodak_portra_400",72.),("kodak_portra_400",120.)] {
+            for edge in [2048,3072] {
+                let (mut p,pipe)=zoom_fixture(stock,mm,edge,false);
+                if edge==3072 {p.memory_budget_mi_b=1024;}
+                let full=u64::from(edge)*u64::from(edge);
+                let budget=u64::from(p.memory_budget_mi_b)<<20;
+                let pitch=pipe.params.camera.pixel_size_um_override.unwrap();
+                let halo=pipe.gpu_preview_halo_pixels(pitch);
+                let st=Stages::new(&pipe,edge,edge,halo,&p,128<<20,16*full)
+                    .unwrap_or_else(|e|panic!("{stock} {mm}mm {edge}² halo={halo}: {e:?}"));
+                let peak=st.peak(&super::super::cache::Ticket::default());
+                assert!(peak<=budget);
+                assert_eq!(st.halo,if st.film_log_peak.is_some() {
+                    pipe.gpu_preview_split_halos(pitch).1
+                } else {halo});
+                if edge==2048 {
+                    assert!(st.pointwise,"{stock} {mm}mm {edge}²");
+                    assert_eq!(st.prepass_frame_reserve_bytes,Some(12*full));
+                    assert_eq!(st.prepass.expanded_pixels,full);
+                    if stock=="cinestill_800t" && mm==50. {
+                        assert!(st.film_log_peak.is_none());
+                        assert!(MEMORY_FIXED_ESTIMATE_BYTES+40*full+st.main_fields+
+                            crate::wide_preview::WORK_BYTES>budget);
+                    }
+                }
+                eprintln!("square {stock} {mm}mm {edge}² halo={halo}->{} front={} main={} peak={peak}",
+                    st.halo,st.prepass.count,st.main.count);
             }
         }
     }
@@ -416,7 +464,7 @@ mod tests {
             assert!(st.peak(&super::super::cache::Ticket::default())<=u64::from(p.memory_budget_mi_b)<<20);
             if st.pointwise {
                 assert_eq!(st.prepass.expanded_pixels,full);
-                assert_eq!(st.prepass_frame_reserve_bytes,Some(full*36));
+                assert_eq!(st.prepass_frame_reserve_bytes,Some(full*12));
                 assert!(st.prepass_fields>=128<<20);
             }
         }
