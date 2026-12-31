@@ -1,26 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="batch_sync_title">다른 사진에 동기화</string>
-    <string name="batch_sync_pick">동기화할 설정 선택</string>
-    <string name="batch_sync_settings">동기화 설정</string>
+    <string name="batch_copy_to">설정 복사 대상 선택</string>
+    <string name="batch_sync_title">다른 사진에 설정 복사</string>
+    <string name="batch_sync_pick">복사할 설정 선택</string>
+    <string name="batch_sync_settings">복사할 설정</string>
     <string name="batch_sync_all">모든 설정</string>
     <string name="batch_sync_custom">직접 선택 · %1$d개</string>
-    <string name="batch_sync_allnote">노출, 구도, 필름 테두리가 포함됩니다. 동기화 후 실행 취소할 수 있습니다.</string>
-    <string name="batch_sync_somenote">선택한 설정만 변경합니다. 동기화 후 실행 취소할 수 있습니다.</string>
-    <string name="batch_sync_keep">사진별로 %1$s 항목을 유지하고 나머지를 동기화합니다.</string>
-    <string name="batch_sync_only">%1$s 항목만 동기화합니다.</string>
+    <string name="batch_sync_allnote">노출, 구도, 필름 테두리도 복사합니다. 복사 후 실행 취소할 수 있습니다.</string>
+    <string name="batch_sync_somenote">선택한 설정만 복사합니다. 복사 후 실행 취소할 수 있습니다.</string>
+    <string name="batch_sync_keep">각 사진의 %1$s 항목은 유지하고 나머지 설정을 복사합니다.</string>
+    <string name="batch_sync_only">%1$s 항목만 복사합니다.</string>
     <string name="batch_sync_source">%1$d번째 사진 · %2$s</string>
     <string name="batch_sync_targets">대상 사진 · %1$d / %2$d</string>
     <string name="batch_sync_select">모두 선택</string>
     <string name="batch_sync_deselect">모두 해제</string>
     <string name="batch_sync_clear">해제</string>
-    <string name="batch_sync_apply">%1$d장에 동기화</string>
+    <string name="batch_sync_apply">%1$d장에 복사</string>
     <string name="batch_sync_count">%1$d / %2$d개 선택</string>
     <string name="batch_sync_done">완료 · %1$d개</string>
     <string name="batch_sync_empty">설정을 선택하세요</string>
-    <string name="batch_sync_foot">편집 설정만 동기화합니다. 촬영일과 EXIF는 각 원본의 정보를 유지하며 조건부 설정은 지원하는 경우에만 적용됩니다.</string>
+    <string name="batch_sync_foot">편집 설정만 복사합니다. 촬영일과 EXIF는 각 원본의 정보를 유지하며 조건부 설정은 지원하는 경우에만 적용됩니다.</string>
     <string name="batch_sync_close">닫기</string>
-    <string name="batch_sync_back">변경 사항을 취소하고 동기화 설정으로 돌아가기</string>
+    <string name="batch_sync_back">변경 사항을 취소하고 복사 설정으로 돌아가기</string>
     <string name="batch_sync_expand">전체 화면으로 펼치기</string>
     <string name="batch_sync_collapse">패널 접기</string>
     <string name="batch_sync_group">그룹 선택 · %1$s</string>

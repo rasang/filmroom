@@ -66,6 +66,9 @@ class BatchPreviewActivityHostTest {
     @Test @Config(qualifiers = "w820dp-h660dp-land-mdpi")
     fun tabletMovesOnlyTheSidePanel() = exercise(820, 660, true)
 
+    @Test @Config(qualifiers = "w320dp-h680dp-port-mdpi")
+    fun longPressTargetsOnlyTheHeldThumbnail() = exercise(320, 680, false, checkMenu = true)
+
     @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
     fun openedFoldableAlsoUsesHorizontalMotion() = exercise(680, 810, true)
 
@@ -74,7 +77,8 @@ class BatchPreviewActivityHostTest {
         exercise(680, 810, true, checkManagement = true)
 
     @Suppress("UNCHECKED_CAST")
-    private fun exercise(width: Int, height: Int, wide: Boolean, checkManagement: Boolean = false) {
+    private fun exercise(width: Int, height: Int, wide: Boolean, checkManagement: Boolean = false,
+                         checkMenu: Boolean = false) {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
             val host = controller.get()
@@ -89,7 +93,6 @@ class BatchPreviewActivityHostTest {
             val compare = field(host,"compare") as View
             val strip = root.findViewWithTag<View>("batch-strip")
             val fold = root.findViewWithTag<View>("batch-fold")
-            val sync = root.findViewWithTag<View>("batch-sync")
             val state = field(vm,"mutable") as MutableStateFlow<EditorUiState>
             val entries = field(vm,"entries") as MutableMap<String,BatchEntry>
             val image = Bitmap.createBitmap(120, 160, Bitmap.Config.ARGB_8888)
@@ -129,7 +132,6 @@ class BatchPreviewActivityHostTest {
             layout()
             assertEquals(View.GONE,strip.visibility)
             assertEquals(View.GONE,fold.visibility)
-            assertEquals(View.GONE,sync.visibility)
             add(2);add(3)
             state.value = state.value.copy(batchRevision=1L)
             waitFor { fold.visibility == View.VISIBLE }
@@ -139,18 +141,15 @@ class BatchPreviewActivityHostTest {
             val initialPhoto = bounds(photo)
             val initialCompare = bounds(compare)
             assertTrue(photo.height > 0 && photo.width > 0)
-            assertTrue(sync.isShown)
-            assertTrue(sync is android.widget.ImageButton && sync.drawable != null)
-            assertEquals(host.getString(R.string.bp_sync_hint),sync.contentDescription)
-            assertTrue(sync.isClickable)
-            assertFalse(Rect.intersects(bounds(sync),bounds(field(host,"recipeButton") as View)))
+            assertNull(root.findViewWithTag<View>("batch-sync"))
+            assertFalse(Rect.intersects(bounds(fold),bounds(field(host,"recipeButton") as View)))
             fun checkChevron(expanded: Boolean): Rect {
                 val icon = checkNotNull(fold.findViewWithTag<View>("batch-fold-chevron"))
                 assertFalse(icon is TextView)
                 assertTrue(icon.isShown && bounds(fold).contains(bounds(icon)))
                 assertEquals(bounds(fold).centerY(), bounds(icon).centerY())
                 val content = (icon.parent as ViewGroup).getChildAt(1)
-                assertTrue(bounds(icon).right < bounds(content).left)
+                assertTrue("arrow must precede its sibling", icon.right < content.left)
                 val bitmap = Bitmap.createBitmap(icon.width, icon.height, Bitmap.Config.ARGB_8888)
                 icon.draw(Canvas(bitmap))
                 // Check the painted V in both directions, independently of font metrics.
@@ -167,6 +166,55 @@ class BatchPreviewActivityHostTest {
             layout()
             assertTrue(vm.stripExpanded)
             assertEquals(chevronBounds, checkChevron(true))
+            if (checkMenu) {
+                fun menu() = host.window.decorView.findViewWithTag<View>("batch-thumbnail-popup")
+                fun hold(i: Int) {
+                    val target = vm.batchPhotos[i]
+                    assertTrue(root.findViewWithTag<View>("batch-photo:" + target.id).performLongClick())
+                    layout()
+                    assertNotNull(menu())
+                    assertEquals(src.cacheKey, vm.currentPhotoId)
+                }
+                hold(0)
+                host.onBackPressedDispatcher.onBackPressed()
+                assertNull(menu())
+                assertTrue(vm.stripExpanded)
+                hold(1)
+                menu().performClick()
+                assertNull(menu())
+                assertEquals(3, vm.batchPhotos.size)
+                hold(1)
+                val copy = menu().findViewWithTag<TextView>("batch-thumbnail-copy")
+                assertEquals("复制参数至",copy.text.toString())
+                assertTrue(copy.height >= host.bpDp(48))
+                copy.performClick()
+                layout()
+                assertNull(menu())
+                val dialog = checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+                assertTrue(dialog.isShowing)
+                assertEquals(src.cacheKey, vm.currentPhotoId)
+                val session = ViewModelProvider(host)[BatchSyncSession::class.java]
+                assertEquals(vm.batchPhotos[1].id, session.sourceId)
+                fun target(index: Int) = dialog.window!!.decorView.findViewWithTag<View>(
+                    "batch-sync-target:" + vm.batchPhotos[index].id)
+                assertNotNull(target(0))
+                assertNull(target(1))
+                assertNotNull(target(2))
+                dialog.dismiss()
+                layout()
+                assertFalse(session.active)
+                val keep = vm.batchPhotos.take(2).map { it.id }
+                hold(2)
+                val delete = menu().findViewWithTag<View>("batch-thumbnail-delete")
+                assertTrue(delete.height >= host.bpDp(48))
+                assertTrue(delete.left >= 0 && delete.right <= menu().width)
+                delete.performClick()
+                layout()
+                assertNull(menu())
+                assertEquals(keep, vm.batchPhotos.map { it.id })
+                assertEquals(src.cacheKey, vm.currentPhotoId)
+                return
+            }
             if (checkManagement) {
                 fun management() = field(field(controller.get(), "batchStrip")!!, "management") as? Dialog
                 fun removeButton(dialog: Dialog) = dialog.window!!.decorView.findViewWithTag<View>("batch-remove")
@@ -220,7 +268,7 @@ class BatchPreviewActivityHostTest {
             for (name in listOf("histogram","infoButton","recipeButton","homeMotionButton","compare")) {
                 assertTrue(name,(field(host,name) as View).isShown)
             }
-            assertTrue(sync.isShown && compare.isEnabled)
+            assertTrue(fold.isShown && compare.isEnabled)
             compare.performClick()
             waitFor { state.value.compare }
             compare.performClick()

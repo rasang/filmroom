@@ -1,6 +1,6 @@
 <resources>
-    <string name="batch_synced">已同步到 %1$d 张照片 · 可撤销</string>
-    <string name="batch_already_same">所选参数已一致</string>
+    <string name="batch_synced">已将参数复制到 %1$d 张照片 · 可撤销</string>
+    <string name="batch_already_same">所选参数已一致，无需复制</string>
     <string name="batch_import_result">已导入 %1$d / %2$d 张，其余照片读取失败</string>
     <string name="batch_queued_result">已加入导出队列 %1$d / %2$d 张</string>
     <string name="batch_save_title">批量导出</string>
@@ -10,4 +10,6 @@
     <string name="batch_save_clear">取消全选</string>
     <string name="batch_save_limit">长边不超过 %1$d px</string>
     <string name="batch_save_about">每张照片保留自己的胶卷、调色和构图。格式、质量、色彩空间和尺寸统一应用到勾选的照片。</string>
+    <string name="batch_restore_result">已恢复 %1$d / %2$d 张照片，其余照片暂时无法读取</string>
+    <string name="batch_restore_setting">启动时恢复上次编辑的照片</string>
 </resources>

@@ -645,12 +645,11 @@ class MainActivity:ComponentActivity() {
         frame.liveStage={homeMotionStage}
         compare.setOnTouchListener { _,event->handleCompareTouch(event) }
         batchStrip=BatchPreviewStrip(this,model,frame,infoButton,recipeButton,homeMotionButton,compare,
-            refreshCancel,addPhotos={settleHomeMotion();importDialog()},synchronize={
+            refreshCancel,addPhotos={settleHomeMotion();importDialog()},copyParameters={ sourceId ->
                 val state=model.state.value
                 if(state.editable && !state.compositionEditing && !dragging){
                     settleHomeMotion()
-                    model.settleBatchSelection()
-                    openEditorSync(this, model)
+                    openEditorSync(this, model, sourceId = sourceId)
                 }
             })
         batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)

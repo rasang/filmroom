@@ -32,6 +32,7 @@ internal class BatchSyncSession : ViewModel() {
     private var pending: BatchSyncDraft? = null
     private var generation = 0L
     val active: Boolean get() = pending != null
+    val sourceId: String? get() = pending?.scope?.sourceId
 
     fun abandon() {
         generation++
@@ -63,10 +64,11 @@ internal class BatchSyncSession : ViewModel() {
     }
 }
 
-internal fun openEditorSync(activity: MainActivity, model: EditorViewModel, restore: Boolean = false) {
+internal fun openEditorSync(activity: MainActivity, model: EditorViewModel, restore: Boolean = false,
+                            sourceId: String = model.currentPhotoId) {
     if (activity.isFinishing || activity.isDestroyed) return
     val session = ViewModelProvider(activity)[BatchSyncSession::class.java]
-    if (restore && !session.active) return
+    val from = if (restore) session.sourceId ?: return else sourceId
     if (!restore) model.settleBatchSelection()
     val state = model.state.value
     if (!state.editable || state.compositionEditing) {
@@ -74,10 +76,11 @@ internal fun openEditorSync(activity: MainActivity, model: EditorViewModel, rest
         return
     }
     val photos = model.batchPhotos
-    val scope = BatchSyncScope(model.currentPhotoId, photos.map { it.id }, state.batchRevision)
+    val activeId = model.currentPhotoId
+    val scope = BatchSyncScope(from, photos.map { it.id }, state.batchRevision)
     session.open(activity, photos, scope, restore) { changes ->
-        if (model.currentPhotoId == scope.sourceId && model.state.value.batchRevision == scope.revision &&
-            model.batchPhotos.map { it.id } == scope.ids) model.applyBatchSync(changes)
+        if (model.currentPhotoId == activeId && model.state.value.batchRevision == scope.revision &&
+            model.batchPhotos.map { it.id } == scope.ids) model.applyBatchSync(changes, scope.sourceId)
     }
 }
 

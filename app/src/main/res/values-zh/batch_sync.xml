@@ -1,26 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="batch_sync_title">同步到其他照片</string>
-    <string name="batch_sync_pick">选择同步参数</string>
-    <string name="batch_sync_settings">同步参数</string>
+    <string name="batch_copy_to">复制参数至</string>
+    <string name="batch_sync_title">复制参数至其他照片</string>
+    <string name="batch_sync_pick">选择要复制的参数</string>
+    <string name="batch_sync_settings">复制参数</string>
     <string name="batch_sync_all">全部参数</string>
     <string name="batch_sync_custom">自选 %1$d 项</string>
-    <string name="batch_sync_allnote">包含曝光、构图和片边。同步后可撤销。</string>
-    <string name="batch_sync_somenote">只覆盖勾选的参数。同步后可撤销。</string>
-    <string name="batch_sync_keep">保留各张的%1$s，其余设置同步。</string>
-    <string name="batch_sync_only">仅同步%1$s。</string>
+    <string name="batch_sync_allnote">包含曝光、构图和片边。复制后可撤销。</string>
+    <string name="batch_sync_somenote">只复制勾选的参数。复制后可撤销。</string>
+    <string name="batch_sync_keep">保留每张照片的%1$s，复制其余参数。</string>
+    <string name="batch_sync_only">仅复制%1$s。</string>
     <string name="batch_sync_source">来自第 %1$d 张 · %2$s</string>
     <string name="batch_sync_targets">目标照片 · %1$d / %2$d</string>
     <string name="batch_sync_select">全选</string>
     <string name="batch_sync_deselect">取消全选</string>
     <string name="batch_sync_clear">清空</string>
-    <string name="batch_sync_apply">同步到 %1$d 张</string>
+    <string name="batch_sync_apply">复制至 %1$d 张</string>
     <string name="batch_sync_count">已选 %1$d / %2$d 项</string>
     <string name="batch_sync_done">完成 · %1$d 项</string>
     <string name="batch_sync_empty">请选择参数</string>
-    <string name="batch_sync_foot">仅同步编辑设置。拍摄日期和 EXIF 取自各自的原图，条件参数在适用时生效。</string>
+    <string name="batch_sync_foot">仅复制编辑参数。每张照片保留原有的拍摄日期和 EXIF，条件参数在适用时生效。</string>
     <string name="batch_sync_close">关闭</string>
-    <string name="batch_sync_back">返回同步设置，放弃本次修改</string>
+    <string name="batch_sync_back">放弃本次修改，返回复制设置</string>
     <string name="batch_sync_expand">展开到整页</string>
     <string name="batch_sync_collapse">收起面板</string>
     <string name="batch_sync_group">整组选择 · %1$s</string>

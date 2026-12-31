@@ -89,7 +89,7 @@ internal class BatchPreviewStrip(
     private val host: MainActivity, private val model: EditorViewModel,
     private val frame: PhotoPreviewFrame, private val info: Button, private val recipe: Button,
     private val live: Button, private val compare: Button, private val cancel: View,
-    private val addPhotos: () -> Unit, private val synchronize: () -> Unit
+    private val addPhotos: () -> Unit, private val copyParameters: (String) -> Unit
 ) {
     private fun dp(value: Int) = host.bpDp(value)
     private val heightDp = host.resources.configuration.screenHeightDp
@@ -111,18 +111,6 @@ internal class BatchPreviewStrip(
     private val list = HorizontalScrollView(host).apply { isHorizontalScrollBarEnabled = false }
     private val frames = LinearLayout(host).apply { gravity = Gravity.CENTER_VERTICAL }
     private val fold = FrameLayout(host).apply { tag = "batch-fold" }
-    private val sync = ImageButton(host).apply {
-        tag = "batch-sync"
-        setImageResource(R.drawable.ic_batch_sync)
-        setColorFilter(Colors.accent)
-        scaleType = ImageView.ScaleType.CENTER
-        background = android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(0x22ffffff), null, host.bpShape(Color.WHITE, 12))
-        setPadding(0, 0, 0, 0)
-        tooltipText = host.getString(R.string.bp_sync)
-        contentDescription = host.getString(R.string.bp_sync_hint)
-        setOnClickListener { haptic(); synchronize() }
-    }
     private val add = host.bpLabel("+", Colors.ink, 24f).apply {
         tag = "batch-add"
         contentDescription = host.getString(R.string.bp_add)
@@ -139,6 +127,7 @@ internal class BatchPreviewStrip(
     private var shown = false
     private var expanded = false
     private var management: Dialog? = null
+    private var thumbnailPopup: BatchThumbnailPopup? = null
     private val managementSession by lazy { ViewModelProvider(host)[BatchManagementSession::class.java] }
     private var currentThumb: View? = null
 
@@ -151,11 +140,12 @@ internal class BatchPreviewStrip(
             leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(60)
         })
         frame.strip = strip
-        for (v in listOf(fold, sync)) {
-            v.visibility = View.GONE
-            frame.addView(v, FrameLayout.LayoutParams(dp(56), dp(48), Gravity.BOTTOM or Gravity.START).apply { bottomMargin = dp(8) })
-        }
+        fold.visibility = View.GONE
+        frame.addView(fold, FrameLayout.LayoutParams(dp(76), dp(48), Gravity.BOTTOM or Gravity.START).apply {
+            bottomMargin = dp(8)
+        })
         fold.setOnClickListener { it.haptic(); expand(!expanded) }
+        list.setOnScrollChangeListener { _, _, _, _, _ -> thumbnailPopup?.dismiss() }
         frame.organizeControls = ::arrange
         list.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
             if (r - l != oldR - oldL) center()
@@ -170,7 +160,7 @@ internal class BatchPreviewStrip(
         val icon = when {
             !shown -> dp(48)
             twoRows -> ((width - 2 * edge) / 4).coerceIn(dp(24), dp(48))
-            else -> ((width - 2 * edge - dp(110)) / 4).coerceIn(dp(36), dp(48))
+            else -> ((width - 2 * edge - dp(76)) / 4).coerceIn(dp(36), dp(48))
         }
         fun slot(button: Button, margin: Int, left: Boolean) {
             val lp = button.layoutParams as FrameLayout.LayoutParams
@@ -189,16 +179,12 @@ internal class BatchPreviewStrip(
             cancel.translationY = if (width < dp(280)) -dp(52).toFloat() else 0f
             return
         }
-        val start = if (twoRows) (width - dp(134)) / 2 else edge + icon
-        val space = if (twoRows) dp(134) else width - start - edge - icon * 3 - gap * 2
-        val syncWidth = (space - dp(60)).coerceIn(dp(42), dp(58))
-        val fanWidth = (space - syncWidth).coerceAtMost(dp(76))
+        val start = if (twoRows) (width - dp(76)) / 2 else edge + icon
+        val space = if (twoRows) dp(76) else width - start - edge - icon * 3 - gap * 2
+        val fanWidth = space.coerceAtMost(dp(76))
         val y = if (twoRows) dp(56) else dp(8)
         (fold.layoutParams as FrameLayout.LayoutParams).apply {
             leftMargin = start; this.width = fanWidth; bottomMargin = y
-        }
-        (sync.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = start + fanWidth; this.width = syncWidth; bottomMargin = y
         }
         val baseline = y + dp(52)
         (strip.layoutParams as FrameLayout.LayoutParams).bottomMargin = baseline
@@ -225,6 +211,8 @@ internal class BatchPreviewStrip(
         val membership = items.size != lastItems.size || items.indices.any { items[it].id != lastItems[it].id }
         val focusChanged = id != lastId
         val structureChanged = shown != many || membership
+        if (structureChanged || focusChanged || !model.stripExpanded || !state.editable ||
+            state.compositionEditing || state.exporting) thumbnailPopup?.dismiss()
         shown = many
         if (structureChanged || changed) {
             val removed = lastItems.size - items.size
@@ -247,6 +235,7 @@ internal class BatchPreviewStrip(
                                 leftMargin = dp(4); topMargin = dp(4)
                             })
                         setOnClickListener { haptic(); choose(key) }
+                        setOnLongClickListener { showThumbnailMenu(it, key) }
                     }
                     frames.addView(thumb, LinearLayout.LayoutParams(thumbSize, thumbSize).apply { marginEnd = dp(6) })
                 }
@@ -273,8 +262,7 @@ internal class BatchPreviewStrip(
         if (focusChanged || structureChanged) center()
         val enabled = state.editable && !state.compositionEditing && !state.exporting
         fold.visibility = if (many && state.busy == null) View.VISIBLE else View.GONE
-        sync.visibility = fold.visibility
-        for (v in listOf(sync, add, manage, fold)) {
+        for (v in listOf(add, manage, fold)) {
             v.isEnabled = enabled
             v.alpha = if (enabled) 1f else .38f
         }
@@ -326,6 +314,7 @@ internal class BatchPreviewStrip(
     }
 
     private fun expand(open: Boolean) {
+        thumbnailPopup?.dismiss()
         expanded = open
         model.stripExpanded = open
         buildFold()
@@ -355,8 +344,25 @@ internal class BatchPreviewStrip(
     }
 
     private fun choose(id: String) {
+        thumbnailPopup?.dismiss()
         if (model.state.value.editable && !model.state.value.compositionEditing)
             model.selectBatchPhoto(id)
+    }
+
+    private fun showThumbnailMenu(anchor: View, id: String): Boolean {
+        if (!expanded || !anchor.isEnabled || !anchor.isShown || !model.keepsBatchPhoto(id) ||
+            host.isFinishing || host.isDestroyed) return false
+        thumbnailPopup?.dismiss()
+        model.settleBatchSelection()
+        val active = model.currentPhotoId
+        fun valid() = expanded && anchor.isShown && anchor.isEnabled && active == model.currentPhotoId &&
+            model.keepsBatchPhoto(id) && !host.isFinishing && !host.isDestroyed
+        thumbnailPopup = BatchThumbnailPopup(host, frame, anchor,
+            onClosed = { thumbnailPopup = null },
+            copy = { if (valid()) copyParameters(id) },
+            remove = { if (valid()) model.removeBatchPhoto(id) }
+        ).also { it.show() }
+        return true
     }
 
     fun step(delta: Int) {
@@ -369,6 +375,7 @@ internal class BatchPreviewStrip(
     }
 
     private fun openManagement(restore: Boolean = false) {
+        thumbnailPopup?.dismiss()
         if (host.isFinishing || host.isDestroyed || management?.isShowing == true || !model.state.value.editable) return
         if (!restore) model.settleBatchSelection()
         val items = model.batchPhotos
@@ -378,6 +385,7 @@ internal class BatchPreviewStrip(
     }
 
     fun close() {
+        thumbnailPopup?.dismiss()
         stripAnimation?.cancel()
         management?.dismiss()
         management = null

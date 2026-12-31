@@ -1,8 +1,5 @@
 package dev.filmroom
 
-import dev.filmroom.border.IndependentBorderSelection
-import dev.filmroom.border.Format135
-import dev.filmroom.border.MediumFormat
 import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.engine.ExportDisplayProgress
 import android.app.Application
@@ -85,6 +82,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     val availableExportFormats get()=repository.availableExportFormats
     private val engine=FilmEngine(application)
     private val preferences=application.getSharedPreferences("local-session",0)
+    private val sessionWriter=BatchSessionStore.Writer()
+    private var reopeningGroup = false
     internal val filmGuide = FilmGuide(application)
     private var history=EditHistory()
     private val recoveryGate=(application as? FilmroomApplication)?.recoveryGate
@@ -233,40 +232,99 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(key!=null) {
             val restoreLabel=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf)
             mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=restoreLabel)
-            val savedParameters=runCatching { EditorState.fromJson(session["parameters"] as? String ?: "{}") }.getOrDefault(EditorState())
-            val restoredParameters=savedParameters.forLiveSessionRestore()
-            val retiredLegacyBorder=savedParameters.filmBorder && !restoredParameters.filmBorder
-            beginImportPreparation(restoredParameters)
+            val before = mutable.value
+            var allUnavailable = false
             try {
-                val name = session["name"] as? String ?: dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7b50017ae47e)
-                val p=repository.reopen(key,name,ENGINE_EDGE,session["rawSource"] as? String,
-                    session["originalUri"] as? String,profileCorrections=restoredParameters.profileCorrections)
-                idlePrewarmer.end()
-                val disabled = if (restoredParameters.independentBorder == IndependentBorderSelection.Off) {
-                    runCatching {
-                        val json = session["disabledBorder"] as? String ?: return@runCatching null
-                        IndependentBorderSelection.fromJson(org.json.JSONObject(json)) as? IndependentBorderSelection.Template
-                    }.getOrNull()
-                } else null
-                val drafts = BorderDrafts(disabled,
-                    inactive135 = Format135.entries.firstOrNull { it.name == session["inactive135"] },
-                    inactive120 = MediumFormat.entries.firstOrNull { it.name == session["inactive120"] })
-                history=EditHistory(restoredParameters,drafts)
-                entries[key] = BatchEntry(p.source, history, null)
+                val defaultName = dev.filmroom.i18n.L10n.text(R.string.text_7b50017ae47e)
+                val photos = withContext(Dispatchers.Default) {
+                    BatchSessionStore.read(session, key, defaultName)
+                }
+                val ordered = photos.sortedBy { it.source.id != key }
+                val restored = linkedMapOf<String,BatchEntry>()
+                var firstError: Exception? = null
+                var retryable: Exception? = null
+                val deferred = mutableListOf<BatchSessionStore.Photo>()
+                reopeningGroup = true
+                beginImportPreparation(ordered.first().parameters)
+                for (item in ordered) {
+                    currentCoroutineContext().ensureActive()
+                    val selected = restored.isEmpty()
+                    val source = item.source
+                    val loaded = try {
+                        // Only the selected image needs a display-sized decode. Other
+                        // inputs are opened one at a time with the import thumbnail limit.
+                        repository.reopen(source.id, source.name, if (selected) ENGINE_EDGE else 152,
+                            source.raw, source.uri, profileCorrections=item.parameters.profileCorrections)
+                    } catch (c: CancellationException) { throw c }
+                    catch (failure: Exception) {
+                        if (firstError == null) firstError = failure
+                        if (generateSequence<Throwable>(failure) { it.cause }.take(16).any { it is RawCacheMigrationFailure }) {
+                            retryable = failure
+                            deferred.add(item)
+                        }
+                        continue
+                    }
+                    val edits = EditHistory(item.parameters,item.drafts)
+                    val thumb = if (!selected) loaded.preview else if (photos.size > 1) batchThumbnail(loaded.preview) else null
+                    restored[source.id] = BatchEntry(loaded.source, edits, thumb, item.baseline)
+                    if (selected) {
+                        idlePrewarmer.end()
+                        history=edits
+                        mutable.value=mutable.value.copy(photo=loaded.source,original=loaded.preview,
+                            parameters=edits.current,borderDrafts=item.drafts,messageUi=null,
+                            messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=item.retired)
+                        // Render the active photo immediately. Keep mutations blocked until
+                        // the full ordered list is available, so exports never see half a group.
+                        renderLoadedPhoto()
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (preferences.all != session) {
+                    throw CancellationException("Newer editor session")
+                }
+                if (restored.isEmpty()) {
+                    allUnavailable = true
+                    throw (retryable ?: firstError ?: IllegalStateException())
+                }
+                sessionWriter.defer(deferred,photos)
+                for (item in photos) restored[item.source.id]?.let { entries[it.id] = it }
+                reopeningGroup = false
                 filmGuide.startOnce()
-                mutable.value=mutable.value.copy(photo=p.source,original=p.preview,parameters=history.current,borderDrafts=drafts,busyUi=null,busy=null,messageUi=null,messageIsDiagnostic=false,message=null,legacyBorderRetiredNotice=retiredLegacyBorder)
-                // A changed RAW development policy may have produced a new owned spool.
+                mutable.value=mutable.value.copy(busyUi=null,busy=null,batchRevision=mutable.value.batchRevision+1)
+                scheduleThumbnail()
+                // This also records any RAW policy migrations and drops only unavailable sources.
                 saveSession()
-                renderLoadedPhoto()
-            } catch(c: CancellationException) { throw c }
+                if (restored.size < photos.size) mutableBatchNotice.tryEmit(
+                    dev.filmroom.i18n.L10n.text(R.string.batch_restore_result,restored.size,photos.size))
+            } catch(c: CancellationException) {
+                if (reopeningGroup && !previewSchedulerClosed) {
+                    generation++
+                    renderJob?.cancel()
+                    pendingScientificRender=null
+                    pendingRefinement=null
+                    clearProcessedCache()
+                    mutable.value=before.copy(busyUi=null,busy=null,updating=false)
+                }
+                throw c
+            }
             catch(e: Exception) {
-                val retryable=RawRestoreSession.retainAfterFailure(preferences,e)
+                if (entries.isNotEmpty()) return
+                if (mutable.value.photo !== before.photo) {
+                    generation++
+                    renderJob?.cancel()
+                    pendingScientificRender=null
+                    pendingRefinement=null
+                    clearProcessedCache()
+                    mutable.value=before.copy(updating=false)
+                }
+                if (preferences.all != session) return
+                val retryable=allUnavailable && RawRestoreSession.retainAfterFailure(preferences,e)
                 val message=if(retryable)dev.filmroom.R.string.raw_restore_retry_message else dev.filmroom.R.string.text_063189730acc
                 mutable.value=mutable.value.copy(restoreRetryAvailable=retryable,busyUi=null,busy=null,
                     importFailure=if(retryable)null else dev.filmroom.i18n.UiMessage.of(message),
                     messageUi=dev.filmroom.i18n.UiMessage.of(message),message=dev.filmroom.i18n.L10n.text(message))
             }
-            finally { idlePrewarmer.end();if(mutable.value.busy==restoreLabel) mutable.value=mutable.value.copy(busyUi=null,busy=null) }
+            finally { reopeningGroup=false;idlePrewarmer.end();if(mutable.value.busy==restoreLabel) mutable.value=mutable.value.copy(busyUi=null,busy=null) }
         }
     }
     fun retryRestore() {
@@ -296,15 +354,17 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val state = mutable.value
         mutable.value = state.copy(batchRevision = state.batchRevision + 1,
             canUndo = timeline.canUndo, canRedo = timeline.canRedo)
+        saveSession()
     }
 
-    internal fun applyBatchSync(changes: Map<String, EditorState>) {
+    internal fun applyBatchSync(changes: Map<String, EditorState>, sourceId: String = currentPhotoId) {
+        if (sourceId !in entries) return
         val state = mutable.value
         if (!state.editable || state.compositionEditing || trialActive) return
         stopSwitch()
         val ids = mutableSetOf<String>()
         for ((id, params) in changes) {
-            if (id == currentPhotoId) continue
+            if (id == sourceId) continue
             val target = entries[id]?.history ?: continue
             if (params == target.current) continue
             target.update(params)
@@ -316,7 +376,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         }
         mutableBatchNotice.tryEmit(dev.filmroom.i18n.L10n.text(R.string.batch_synced, ids.size))
         timeline.commit(ids, ::entryHistory)
-        changedBatch()
+        if (currentPhotoId in ids) applyHistory() else changedBatch()
     }
 
     private fun moveBatchHistory(forward: Boolean) {
@@ -776,6 +836,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val scienceChanged=previewScience(mutable.value.parameters)!=previewScience(history.current)
         if (scienceChanged) detailInvalidator?.invoke()
         mutable.value=mutable.value.copy(parameters=history.current,borderDrafts=history.borderDrafts,
+            batchRevision=mutable.value.batchRevision + 1,
             compositionEditing=false,canUndo=if (entries.isEmpty()) history.canUndo else timeline.canUndo,canRedo=if (entries.isEmpty()) history.canRedo else timeline.canRedo,compare=false)
         saveSession()
         scheduleRender(requestRefinement=scienceChanged)
@@ -871,13 +932,16 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         }
     }
     private fun saveSession() {
-        if(trialActive)return
+        if(trialActive || reopeningGroup)return
         val s=mutable.value;val p=s.photo ?: return
-        preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name)
-            .putString("parameters",(compositionBaseline ?: s.parameters).json())
+        val activeJson=(compositionBaseline ?: s.parameters).json()
+        val edit=preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name)
+            .putString("parameters",activeJson)
             .putString("disabledBorder",s.disabledBorder?.json()?.toString())
             .putString("inactive135",s.borderDrafts.inactive135?.name)
-            .putString("inactive120",s.borderDrafts.inactive120?.name).apply()
+            .putString("inactive120",s.borderDrafts.inactive120?.name)
+        sessionWriter.write(preferences,edit,p.cacheKey,entries,activeJson)
+        edit.apply()
     }
     // The main-thread scheduler checks the same immutable snapshot at edit,
     // dispatch and adoption. Serialize only once, including pre-imaging artwork.
@@ -1092,7 +1156,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         entries[oldPhoto.cacheKey]?.source = redeveloped.source
                         adoptedRedevelop=true
                         saveSession()
-                        oldPhoto.discardVariantSpoolWhenUnused()
+                        if (!reopeningGroup && !trialActive) viewModelScope.launch(Dispatchers.IO) {
+                            if (preferences.edit().commit()) oldPhoto.discardVariantSpoolWhenUnused()
+                        }
                     } finally {
                         if(!adoptedRedevelop){
                             redeveloped.preview.recycle()
@@ -1497,8 +1563,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     override fun onCleared() {
         stopSwitch()
-        // Only the active photo is part of the existing last-session restore preference.
-        for ((id, item) in entries) if (id != currentPhotoId) repository.discard(item.source)
+        // A closed editor releases decoded caches, not the private inputs still
+        // referenced by its restart manifest. Explicit removal owns file deletion.
+        for ((id, item) in entries) if (id != currentPhotoId) item.source.clearLinearPreview()
         entries.clear()
         idlePrewarmer.close();previewSchedulerClosed=true;parameterDrag=null;pendingScientificRender=null;pendingRefinement=null;generation++;renderJob?.cancel();engine.close();clearProcessedCache();mutable.value.photo?.clearLinearPreview();super.onCleared() }
 }

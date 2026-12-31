@@ -1353,7 +1353,7 @@ internal data class ExportPreviewSelection(val file:File?,val label:String) {
 }
 
 /** Original 24-unit vector paths, matched 1.7-unit round strokes. No borrowed glyphs. */
-private class HistoryActionIcon(private val color:Int,private val clear:Boolean):android.graphics.drawable.Drawable(){
+internal class HistoryActionIcon(private val color:Int,private val clear:Boolean):android.graphics.drawable.Drawable(){
     private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{style=android.graphics.Paint.Style.STROKE;strokeWidth=1.7f;strokeCap=android.graphics.Paint.Cap.ROUND;strokeJoin=android.graphics.Paint.Join.ROUND;color=this@HistoryActionIcon.color}
     override fun draw(c:android.graphics.Canvas){
         val save=c.save();c.translate(bounds.left.toFloat(),bounds.top.toFloat());c.scale(bounds.width()/24f,bounds.height()/24f)
