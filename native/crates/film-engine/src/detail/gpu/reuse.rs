@@ -93,6 +93,7 @@ impl CameraKey {
 pub(super) struct Keys {
     linear: Digest32,
     camera: Option<CameraKey>,
+    maximum: Option<Digest32>,
 }
 impl Keys {
     pub(super) fn new(
@@ -117,7 +118,8 @@ impl Keys {
             return None;
         }
         let stamp = serde_json::to_vec(&(
-            "original-pass-v1",
+            ("original-pass-v2", crate::preview_experiment::geometry(),
+                crate::preview_experiment::transport(), crate::preview_experiment::fields()),
             ORIGINAL_ALGORITHM,
             spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,
             cfg!(feature = "precision-f64"),
@@ -146,8 +148,23 @@ impl Keys {
         let mut p = c.params.clone();
         p.brightness_ev = 0.;
         let linear = digest(&serde_json::to_vec(&(&p, &pipe.params.camera, shape)).ok()?, b"linear");
+        // The full-resolution maximum precedes camera diffusion. Include
+        // the actual source/assets, pitch, calibration, AE, device, mode and
+        // highlight controls even when no camera filter is installed.
+        let mut optics = pipe.params.camera.clone();
+        let h = &pipe.params.film_render.halation;
+        let highlight = h.boost_ev != 0. || h.headroom_active();
+        let mut filter = std::mem::take(&mut optics.diffusion_filter);
+        filter.strength = 1.;
+        p.print_exposure_ev = 0.;
+        p.diffusion_filter.clear();
+        p.diffusion_strength = 1.;
+        p.diffusion_size = 1.;
+        let (plan, print) = pipe.gpu_diffusion_plans(c.width, c.height);
+        let maximum = if crate::preview_experiment::fields() && highlight && print.is_none() {
+            Some(digest(&serde_json::to_vec(&(&p, &optics)).ok()?, b"maximum"))
+        } else { None };
         let camera = (|| {
-            let (plan, print) = pipe.gpu_diffusion_plans(c.width, c.height);
             if print.is_some() {
                 return None;
             }
@@ -165,18 +182,7 @@ impl Keys {
                 return None;
             }
             let grid = [plan.small_w, plan.small_h, plan.d];
-            let mut camera = pipe.params.camera.clone();
-            let h = &pipe.params.film_render.halation;
-            let highlight = h.boost_ev != 0. || h.headroom_active();
-            // The pointwise front sees no camera diffusion, nor print EV.
-            // Restricted to the exact original reduction grid above.
-            let mut filter = std::mem::take(&mut camera.diffusion_filter);
-            filter.strength = 1.;
-            p.print_exposure_ev = 0.;
-            p.diffusion_filter.clear();
-            p.diffusion_strength = 1.;
-            p.diffusion_size = 1.;
-            let front = digest(&serde_json::to_vec(&(p, camera, grid, highlight)).ok()?, b"front");
+            let front = digest(&serde_json::to_vec(&(p, optics, grid, highlight)).ok()?, b"front");
             // A new positive mix weight is legal only when the unblended
             // kernel (including actual device coefficients) is identical.
             let mut h = Sha256::new();
@@ -192,7 +198,7 @@ impl Keys {
                 highlight,
             })
         })();
-        Some(Self { linear, camera })
+        Some(Self { linear, camera, maximum })
     }
 }
 
@@ -208,6 +214,10 @@ struct State {
     parked: Option<Parked>,
     // Only usable with the matching successfully parked camera field.
     small: Option<ImageBuf>,
+    // Keep exactly one optical field across a filter-off interlude.
+    // It is moved from an already charged slot, never duplicated.
+    spare: Option<(Digest32, CameraKey, DiffusionScatteredFields)>,
+    maxima: [Option<(Digest32, f32)>; 4],
 }
 pub(crate) struct ReuseSlot {
     data: PathBuf,
@@ -273,6 +283,8 @@ impl ReuseSlot {
         state.retired = true;
         state.parked = None;
         state.small = None;
+        state.spare = None;
+        state.maxima = [None; 4];
         if let Some(cache) = &self.spectral {
             cache.set_enabled(false);
             let stats = cache.stats();
@@ -294,20 +306,41 @@ impl ReuseSlot {
         s.serial = s.serial.checked_add(1)?;
         let mut incoming = Incoming::default();
         let mut small = s.small.take();
+        incoming.maximum = keys.maximum.and_then(|key| {
+            s.maxima.iter().flatten().find(|(k, _)| *k == key).map(|(_, value)| *value)
+        });
+        if let Some((key, old, mut fields)) = s.spare.take()
+            && Some(key) == keys.maximum && old.matches(&fields)
+        {
+            if let Some(new) = keys.camera && new.scatter == old.scatter {
+                fields.camera.as_mut()?.p_s = new.mix;
+                incoming.fields = Some(fields);
+            } else if keys.camera.is_none() {
+                // Further edits while the filter remains off.
+                s.spare = Some((key, old, fields));
+            }
+        }
         if let Some(parked) = s.parked.take() {
             if parked.keys.linear == keys.linear {
                 incoming.tiles = parked.tiles;
                 prune(&mut incoming.tiles, stage);
             }
-            if let (Some(old), Some(new), Some(mut fields)) = (parked.keys.camera, keys.camera, parked.fields)
+            if let (Some(old), Some(mut fields)) = (parked.keys.camera, parked.fields)
                 && old.matches(&fields)
             {
-                if old.scatter == new.scatter {
-                    fields.camera.as_mut()?.p_s = new.mix;
-                    incoming.fields = Some(fields);
-                    s.small = small.take();
-                } else if !new.highlight && old.front == new.front {
-                    incoming.front = small.take();
+                if let Some(new) = keys.camera {
+                    if old.scatter == new.scatter {
+                        fields.camera.as_mut()?.p_s = new.mix;
+                        incoming.fields = Some(fields);
+                        s.small = small.take();
+                    } else if old.front == new.front && (!new.highlight ||
+                        (incoming.maximum.is_some() && incoming.maximum == fields.highlight_max_raw)) {
+                        incoming.front = small.take();
+                    }
+                } else if let Some(key) = keys.maximum
+                    && parked.keys.maximum == Some(key) && old.highlight
+                {
+                    s.spare = Some((key, old, fields));
                 }
             }
         }
@@ -324,6 +357,7 @@ impl ReuseSlot {
 
 #[derive(Default)]
 pub(super) struct Incoming {
+    pub(super) maximum: Option<f32>,
     pub(super) fields: Option<DiffusionScatteredFields>,
     pub(super) front: Option<ImageBuf>,
     pub(super) tiles: Tiles,
@@ -355,7 +389,7 @@ impl Lease {
         let Some(key) = self.keys.camera else {
             return;
         };
-        if key.highlight
+        if (key.highlight && self.keys.maximum.is_none())
             || [small.width, small.height] != [key.grid[0], key.grid[1]]
             || small.data.len() != key.bytes() / 4
             || small.data.is_empty()
@@ -380,7 +414,21 @@ impl Lease {
         if state.retired || state.serial != self.serial {
             return;
         }
+        if let Some(key) = self.keys.maximum
+            && let Some(value) = fields.highlight_max_raw.filter(|v| v.is_finite() && *v >= 0.)
+        {
+            let i = state.maxima.iter().position(|e| e.is_none_or(|(k, _)| k == key))
+                .unwrap_or(state.maxima.len() - 1);
+            state.maxima[..=i].rotate_right(1);
+            state.maxima[0] = Some((key, value));
+        }
         let mut remaining = self.slot.passive;
+        if let Some((_, key, _)) = state.spare.as_ref() {
+            // Only a filter-off lease can own a spare. Neither a small
+            // input nor a live camera field can share this allocation.
+            debug_assert!(self.keys.camera.is_none() && state.small.is_none());
+            remaining -= key.bytes();
+        }
         let fields = if let Some(key) = self.keys.camera
             && key.matches(&fields)
             && key.bytes() <= remaining

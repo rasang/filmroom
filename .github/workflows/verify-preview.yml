@@ -1,0 +1,81 @@
+name: Preview regression lab
+on:
+  push:
+    branches: [verify/preview-ops-20261231]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      WGPU_BACKEND: vulkan
+      XDG_RUNTIME_DIR: /tmp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: preview-rust-17-${{ github.sha }}
+          restore-keys: |
+            preview-rust-17-
+            preview-rust-16-
+      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
+      - run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --test-threads=1 --nocapture
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p spektrafilm-model --features precision-f64 --lib -- --test-threads=1
+          cargo test --locked -p film-engine --features precision-f64 --test preview_export_parity --test omitted_media_stream -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo check --locked -p film-engine --features precision-f64,adreno-gpu,resource-audit --lib
+      - if: always()
+        run: |
+          cd native
+          export FILMROOM_REQUIRE_GPU_SMOKE=1
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_catalog_original_matches_export_at_three_physical_pitches --nocapture
+          cargo test --locked -p spektrafilm-core -p spektrafilm-gpu -p spektrafilm-model --features spektrafilm-core/wgpu-backend,spektrafilm-core/precision-f64 --lib -- --include-ignored --test-threads=1 preview_front oversize_unbounded_front prepared_preview preview_completion_slot original_camera_check prepared_front gaussian_session hd_ scattered_components original_point_span real_gpu_original_region_cropped dir_window_matches_uncropped preview_box preview_camera preview_halation_axis
+  gpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      WGPU_BACKEND: vulkan
+      FILMROOM_REQUIRE_GPU_SMOKE: '1'
+      XDG_RUNTIME_DIR: /tmp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: preview-gpu-17-${{ github.sha }}
+          restore-keys: |
+            preview-rust-17-
+            preview-rust-16-
+      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
+      - run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --nocapture --test-threads=1 real_gpu_wide_hd_legacy real_gpu_wide_cold real_gpu_wide_original real_gpu_wide_zoom

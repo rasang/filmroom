@@ -134,11 +134,68 @@ pub(super) mod boxes {
     use std::time::Instant;
     use wgpu::BufferUsages as Usage;
 
+    #[derive(Clone, Copy)]
+    pub(in super::super) enum Method {
+        Mean,
+        Maxima,
+        Maximum,
+        Boosted(crate::HighlightBoostGpuParams),
+    }
+
+    // The existing highlight + camera prepass sums *post*-boost f32 values
+    // in an f64 accumulator in row-major order. Fold the mapped raw plane
+    // directly into disjoint cell rows. Never narrow the quotient, allocate
+    // a full f64 image, or expose a mapped buffer outside this scoped join.
+    fn exact_boxes(src: &[f32], [w, h]: [u32; 2], d: u32) -> Option<ImageBuf> {
+        let (rw, rh) = (w.div_ceil(d), h.div_ceil(d));
+        let mut data = Vec::new();
+        let stride = rw as usize * 3;
+        let len = stride * rh as usize;
+        data.try_reserve_exact(len).ok()?;
+        if data.capacity() > len { return None; }
+        data.resize(len, 0.);
+        let rows = rh as usize / 3;
+        let (a, rest) = data.split_at_mut(rows * stride);
+        let (b, c) = rest.split_at_mut(rows * stride);
+        let mut valid = [true; 3];
+        let [av, bv, cv] = &mut valid;
+        crate::PreviewBands::for_pixels(src.len() / 3).run(
+            [(0, a, av), (rows, b, bv), (2 * rows, c, cv)], |(sy, out, valid)| {
+                let w = w as usize;
+                let h = h as usize;
+                let d = d as usize;
+                for (j, line) in out.chunks_exact_mut(stride).enumerate() {
+                    let y0 = (sy + j) * d;
+                    let y1 = (y0 + d).min(h);
+                    for (i, pixel) in line.chunks_exact_mut(3).enumerate() {
+                        let x0 = i * d;
+                        let x1 = (x0 + d).min(w);
+                        let mut sum = [0f64; 3];
+                        for y in y0..y1 {
+                            let start = (y * w + x0) * 3;
+                            for v in src[start..start + (x1 - x0) * 3].chunks_exact(3) {
+                                for k in 0..3 { sum[k] += f64::from(v[k]); }
+                            }
+                        }
+                        // Nonfinite values cannot disappear through f64
+                        // addition; all finite f32 sums here fit into f64.
+                        let count = ((x1 - x0) * (y1 - y0)) as f64;
+                        for k in 0..3 {
+                            *valid &= sum[k].is_finite();
+                            pixel[k] = spektrafilm_math::precision::from_f64(sum[k] / count);
+                        }
+                    }
+                }
+            });
+        valid.into_iter().all(|v| v).then(|| ImageBuf::from_data(rw, rh, data))
+    }
+
     pub(super) struct Pass<'a> {
         gpu: &'a WgpuBackend,
         exposure: crate::FrontPass<'a>,
         kernel: Option<FrontKernel>,
-        downsample: CachedPipelineRef,
+        downsample: Option<CachedPipelineRef>,
+        method: Method,
         factor: u32,
         // One completed scratch plane. A shape change cannot accumulate
         // old and new surfaces. Never share a mapping between dispatches.
@@ -149,26 +206,29 @@ pub(super) mod boxes {
         gpu: &'a WgpuBackend,
         front: &crate::FrontPass<'a>,
         factor: u32,
-        maximum: bool,
+        method: Method,
     ) -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
         if !gpu.is_healthy() || !(2..=32).contains(&factor) {
             return None;
         }
         let _guard = gpu.acquire_dispatch();
-        let downsample = gpu.cached_pipeline(
-            if maximum { include_str!("../../spektrafilm-shaders/wgsl/front_maximum.wgsl") }
-            else { include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl") },
-            &[
-                Uniform,
-                Storage { read_only: true },
-                Storage { read_only: false },
-            ],
-        );
+        let source = match method {
+            Method::Mean => Some(include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl")),
+            Method::Maxima => Some(include_str!("../../spektrafilm-shaders/wgsl/front_maximum.wgsl")),
+            Method::Maximum => Some(include_str!("../../spektrafilm-shaders/wgsl/preview_front_max.wgsl")),
+            Method::Boosted(hp) => {
+                if !hp.max_raw_override.is_some_and(|v| v.is_finite() && v >= 0.) { return None; }
+                None
+            }
+        };
+        let downsample = source.map(|shader| gpu.cached_pipeline(shader,
+            &[Uniform, Storage { read_only: true }, Storage { read_only: false }]));
         Some(Box::new(Pass {
             gpu,
             exposure: front.clone(),
             kernel: None,
             downsample,
+            method,
             factor,
             scratch: None,
         }))
@@ -214,7 +274,7 @@ pub(super) mod boxes {
                 point_dispatch_groups(n as u64, limit.max_compute_workgroups_per_dimension)?;
             let d = self.factor;
             let (rw, rh) = (w.div_ceil(d), h.div_ceil(d));
-            if n > 1024 * 1024
+            if n == 0 || n > 1024 * 1024
                 || bytes > gpu.max_storage_buffer_binding_size()
                 || bytes > limit.max_buffer_size
                 || rw.max(rh).div_ceil(16) > limit.max_compute_workgroups_per_dimension
@@ -291,57 +351,57 @@ pub(super) mod boxes {
                 .kernel
                 .get_or_insert_with(|| FrontKernel::new(gpu, &self.exposure));
             let front = kernel.bind(gpu, [w, h], &a, &b);
-            let params = gpu
-                .device
-                .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("front_box"),
-                    usage: Usage::UNIFORM,
-                    contents: bytemuck::cast_slice(&[w, h, rw, rh, d, 0, 0, 0]),
-                });
-            let reduce = gpu
-                .device
-                .audit_create_bind_group(&AuditBindGroupDescriptor {
-                    label: Some("front_reduce"),
-                    layout: &self.downsample.layout,
-                    entries: &[
-                        AuditBindGroupEntry {
-                            binding: 0,
-                            resource: params.as_entire_binding(),
-                        },
-                        AuditBindGroupEntry {
-                            binding: 1,
-                            resource: b.as_entire_binding(),
-                        },
-                        AuditBindGroupEntry {
-                            binding: 2,
-                            resource: a.as_entire_binding(),
-                        },
-                    ],
-                });
             let mut encoder = gpu.device.audit_create_command_encoder(&Default::default());
             if let Some((_, staging)) = &prepared {
                 encoder.copy_buffer_to_buffer(staging, 0, &a, 0, bytes);
             }
-            for (job, bg, x, y) in [
-                (&kernel.shader, &front, groups, 1),
-                (&self.downsample, &reduce, rw.div_ceil(16), rh.div_ceil(16)),
-            ] {
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&kernel.shader.pipeline);
+                pass.set_bind_group(0, &front, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            let reduced = if let Method::Boosted(hp) = self.method {
+                let state = build_highlight_boost_state(&gpu.device, &hp, n, &b, gpu);
+                state.encode_passes(&mut encoder);
+                bytes
+            } else {
+                let job = self.downsample.as_ref()?;
+                let params = gpu.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("front_box"),
+                    usage: Usage::UNIFORM,
+                    contents: bytemuck::cast_slice(&[w, h, rw, rh, d, 0, 0, 0]),
+                });
+                let reduce = gpu.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                    label: Some("front_reduce"),
+                    layout: &job.layout,
+                    entries: &[
+                        AuditBindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                        AuditBindGroupEntry { binding: 1, resource: b.as_entire_binding() },
+                        AuditBindGroupEntry { binding: 2, resource: a.as_entire_binding() },
+                    ],
+                });
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&job.pipeline);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(x, y, 1);
-            }
-            let reduced = u64::from(rw * rh) * 12;
+                pass.set_bind_group(0, &reduce, &[]);
+                if matches!(self.method, Method::Maximum) {
+                    let blocks = (n * 3).div_ceil(2048);
+                    pass.dispatch_workgroups(blocks, 1, 1);
+                    u64::from(blocks) * 4
+                } else {
+                    pass.dispatch_workgroups(rw.div_ceil(16), rh.div_ceil(16), 1);
+                    u64::from(rw * rh) * 12
+                }
+            };
             let staging = (!mapped).then(|| {
-                plane(
-                    "front_readback",
-                    reduced,
-                    Usage::MAP_READ | Usage::COPY_DST,
-                    false,
-                )
+                plane("front_readback", reduced, Usage::MAP_READ | Usage::COPY_DST, false)
             });
             let target = staging.as_ref().unwrap_or(&b);
-            encoder.copy_buffer_to_buffer(&a, 0, target, 0, reduced);
+            if matches!(self.method, Method::Boosted(_)) {
+                if staging.is_some() { encoder.copy_buffer_to_buffer(&b, 0, target, 0, reduced); }
+            } else {
+                encoder.copy_buffer_to_buffer(&a, 0, target, 0, reduced);
+            }
             let setup_ms = setup.elapsed().as_secs_f64() * 1000.;
             failure_trace::reset();
             let mut attempt = ResidentBatchAttempt {
@@ -369,7 +429,17 @@ pub(super) mod boxes {
                 }))
             });
             let copy = Instant::now();
-            let pixels = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+            let result = {
+                let guard = slice.get_mapped_range();
+                let pixels: &[f32] = bytemuck::cast_slice(&guard);
+                match self.method {
+                    Method::Boosted(_) => exact_boxes(pixels, [w, h], d),
+                    Method::Maximum => pixels.iter().try_fold(0f32, |a, &b| {
+                        (b.is_finite() && b >= 0.).then_some(a.max(b))
+                    }).map(|maximum| ImageBuf::from_data(1, 1, f32_to_scalars(vec![maximum; 3]))),
+                    _ => Some(ImageBuf::from_data(rw, rh, f32_to_scalars(pixels.to_vec()))),
+                }
+            };
             target.unmap();
             self.scratch = Some(b);
             THREAD_TRANSFER_MS.with(|v| {
@@ -380,7 +450,7 @@ pub(super) mod boxes {
                     read + copy.elapsed().as_secs_f64() * 1000.,
                 ]);
             });
-            Some(ImageBuf::from_data(rw, rh, f32_to_scalars(pixels)))
+            result
         }
     }
 }

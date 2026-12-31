@@ -2387,6 +2387,38 @@ impl Pipeline {
         Some(out)
     }
 
+    /// Original-region optical endpoints. The checked source retains the
+    /// camera field borrow; neither the raw nor the logarithmic output goes
+    /// through ImageBuf (which would widen then narrow every f32 sample).
+    pub fn process_gpu_preview_spatial_into(
+        &self, out: &mut spektrafilm_gpu::PreviewOutput<'_>, backend: &dyn ComputeBackend,
+        fields: Option<&DiffusionScatteredFields>, resume_post_halation: bool,
+        mut checkpoint: impl FnMut() -> bool,
+    ) -> Option<()> {
+        use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
+        backend.reset_thread_resident_progress();
+        if !checkpoint() || backend.replaying_preview_negative() { return None; }
+        let input = out.input();
+        let [full_width, full_height] = input.size();
+        let [x, y, w, h] = input.rect();
+        let tile = TileContext { full_width, full_height, x, y };
+        let (start, stop) = if resume_post_halation {
+            (ChainStart::PostHalationRaw, ChainStop::FilmLog)
+        } else {
+            (ChainStart::Rgb, ChainStop::ScatteredRaw)
+        };
+        self.validate_gpu_tile_shape(input.sample_count(), w, h, tile, fields, stop, start, Some(input))?;
+        let pinned = self.pinned_export_pipeline(full_width, full_height);
+        let pipe = pinned.as_ref().unwrap_or(self);
+        let color = crate::color_reference::ColorReference::compute(&pipe.film, &pipe.print,
+            &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
+        if !checkpoint() { return None; }
+        let band = BandContext { full_width, pixel_offset: y.checked_mul(full_width)?.checked_add(x)?, ae_ev: None };
+        pipe.with_resident_params(ChainImage::Preview(input), &color, true, Some(band), stop,
+            start, fields, &mut checkpoint, |params, check| backend.try_preview_spatial_into(params, out, check))?;
+        checkpoint().then_some(())
+    }
+
     /// Only camera-lens and scatter supports are needed by ScatteredRaw.
     pub fn gpu_scattered_raw_halo(&self,width:u32,height:u32)->u32 {
         let mut params=self.params.clone();
@@ -2529,7 +2561,7 @@ impl Pipeline {
         checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, Some(0), |_| {}, None)
+            core_width, core_height, read_rect, checkpoint, backend, |_, _| {}, Some(0), |_| {}, None, false, None)
     }
 
     /// Only the pointwise camera pass may use the space already charged
@@ -2540,7 +2572,7 @@ impl Pipeline {
         checkpoint: impl FnMut()->bool, backend:&dyn ComputeBackend,
     )->Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width,height,w,h,w,h,
-            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), |_| {}, None)
+            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), |_| {}, None, false, None)
     }
 
     /// Pass ownership of the validated, *unblurred* Front reduction to the
@@ -2566,13 +2598,56 @@ impl Pipeline {
         capture: impl FnMut(ImageBuf), strips: Option<&mut FrontStripReader<'_>>,
     )->Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width,height,w,h,w,h,
-            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), capture,strips)
+            read_rect,checkpoint,backend,|_,_| {},Some(expanded_pixels), capture,strips,false,None)
+    }
+
+    /// Opt-in for the refined whole frame, using the existing admitted grid.
+    pub fn diffusion_scattered_fields_gpu_preview_bounded_optimized(
+        &self, size: [u32; 2], core: [u32; 2], expanded_pixels: u64,
+        read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
+        checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
+    ) -> Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_preview_streamed_optimized(size, core, expanded_pixels,
+            read_rect, checkpoint, backend, |_| {}, None, None)
+    }
+
+    /// Only the immutable image owner can supply an earlier maximum. Its
+    /// cache key must match the complete unboosted Front and source content.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diffusion_scattered_fields_gpu_preview_streamed_optimized(
+        &self, [width, height]: [u32; 2], [w, h]: [u32; 2], expanded_pixels: u64,
+        read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
+        checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
+        capture: impl FnMut(ImageBuf), strips: Option<&mut FrontStripReader<'_>>,
+        known_max: Option<f32>,
+    ) -> Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_tiled_impl(width, height, w, h, w, h,
+            read_rect, checkpoint, backend, |_, _| {}, Some(expanded_pixels), capture, strips, true, known_max)
+    }
+
+    fn resident_highlight_boost(&self, diffusion_fields: Option<&DiffusionScatteredFields>)
+        -> Option<spektrafilm_gpu::HighlightBoostGpuParams> {
+        let hboost = &self.params.film_render.halation;
+        if hboost.boost_ev != 0.0 || hboost.headroom_active() {
+            Some(spektrafilm_gpu::HighlightBoostGpuParams {
+                headroom_ev: if hboost.headroom_active() { hboost.headroom_ev as f32 } else { 0.0 },
+                headroom_from_ev: hboost.headroom_from_ev as f32,
+                headroom_to_ev: hboost.headroom_to_ev as f32,
+                max_raw_override: diffusion_fields.and_then(|fields| fields.highlight_max_raw),
+                boost_ev: hboost.boost_ev as f32,
+                boost_range: hboost.boost_range as f32,
+                protect_ev: hboost.protect_ev as f32,
+            })
+        } else {
+            None
+        }
     }
 
     fn camera_box_tap(
         &self, data: &[f32], extent: [u32; 2], tile: TileContext, backend: &dyn ComputeBackend,
         factor: u32, preview: bool, prepared: &mut Option<Box<dyn spektrafilm_gpu::FrontBoxPass + '_>>,
-        checked: Option<&spektrafilm_gpu::ExportInput>, checkpoint: &mut dyn FnMut() -> bool,
+        checked: Option<&spektrafilm_gpu::ExportInput>, fields: &DiffusionScatteredFields,
+        checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<ImageBuf> {
         use spektrafilm_gpu::{ChainImage, ChainStop, ChainStart};
         backend.reset_thread_resident_progress();
@@ -2582,7 +2657,7 @@ impl Pipeline {
             || (h % factor != 0 && tile.y.checked_add(h)? != tile.full_height) { return None; }
         let out = if let Some(front) = prepared {
             // The input is validated exactly once by the prepared backend.
-            self.validate_gpu_tile_shape(data.len(),w,h,tile,None,ChainStop::Front,ChainStart::Rgb,None)?;
+            self.validate_gpu_tile_shape(data.len(),w,h,tile,Some(fields),ChainStop::Front,ChainStart::Rgb,None)?;
             match checked {
                 Some(input) => front.run_checked(input, extent, checkpoint)?,
                 None => front.run(data, extent, checkpoint)?,
@@ -2622,7 +2697,7 @@ impl Pipeline {
         progress: impl FnMut(u64, u64),
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {}, None)
+            front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {}, None, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2633,6 +2708,7 @@ impl Pipeline {
         mut checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
         mut progress: impl FnMut(u64, u64), preview_limit: Option<u64>,
         mut capture: impl FnMut(ImageBuf), mut strips: Option<&mut FrontStripReader<'_>>,
+        optimized: bool, known_max: Option<f32>,
     ) -> Option<DiffusionScatteredFields> {
         backend.reset_thread_resident_progress();
         if width == 0 || height == 0 || core_width == 0 || core_height == 0
@@ -2652,12 +2728,15 @@ impl Pipeline {
             preview_box_grid([width,height],aligned,d,preview_limit.unwrap_or(0))
         });
         let tiles = |w: u32, h: u32| u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h));
-        let total = if highlight { tiles(front_width, front_height) } else { 0 }
+        if known_max.is_some_and(|value| !optimized || !preview || !highlight || !value.is_finite() || value < 0.) {
+            return None;
+        }
+        let total = if highlight && known_max.is_none() { tiles(front_width, front_height) } else { 0 }
             + cam_plan.as_ref().map_or(0, |p| tiles(front_width, front_height) + p.sigmas.len() as u64)
             + enl_plan.as_ref().map_or(0, |p| tiles(core_width, core_height) + p.sigmas.len() as u64);
         let mut completed = 0u64;
         progress(0, total);
-        let highlight_max_raw = if highlight {
+        let highlight_max_raw = if known_max.is_some() { known_max } else if highlight {
             let mut params = self.params.clone();
             params.film_render.halation.boost_ev = 0.0;
             params.film_render.halation.headroom_ev = 0.0;
@@ -2665,6 +2744,7 @@ impl Pipeline {
             // This is a reduction of the exact same full-grid exposure,
             // including clipped boundary pixels. Keep the original route
             // for export, small/interactive previews and omitted media.
+            let mut scalar_max = false;
             let mut maxima = if preview && width.max(height)>1536
                 && u64::from(width.min(front_width))*u64::from(height.min(front_height))<=1024*1024
                 && !self.params.gpu_render_mode.is_reference()
@@ -2672,7 +2752,9 @@ impl Pipeline {
                 let color=crate::color_reference::ColorReference::compute(&unboosted.film,&unboosted.print,
                     &unboosted.params,&unboosted.print_illuminant,unboosted.print_exposure_factor);
                 let front=unboosted.resident_front(None,&color,None,spektrafilm_gpu::ChainStart::Rgb)?;
-                backend.prepare_front_maxima(&front)
+                let pass = if optimized { backend.prepare_front_maximum(&front) } else { None };
+                scalar_max = pass.is_some();
+                pass.or_else(|| backend.prepare_front_maxima(&front))
             } else {None};
             let mut maximum = 0.0f32;
             let mut y = 0;
@@ -2685,7 +2767,8 @@ impl Pipeline {
                     let data = read_rect(x, y, w, h)?;
                     let tap = if let Some(pass)=maxima.as_mut() {
                         let result=pass.run(&data,[w,h],&mut checkpoint)?;
-                        if result.width!=w.div_ceil(8) || result.height!=h.div_ceil(8)
+                        let expected = if scalar_max { [1, 1] } else { [w.div_ceil(8), h.div_ceil(8)] };
+                        if [result.width, result.height] != expected
                             || result.data.len()!=result.width as usize*result.height as usize*3
                             || result.data.iter().any(|v| !v.is_finite() || *v < 0.) || !checkpoint() {return None;}
                         result
@@ -2704,26 +2787,44 @@ impl Pipeline {
         } else { None };
         let mut run = |stop: spektrafilm_gpu::ChainStop, plan: &spektrafilm_gpu::DiffusionGpuPlan,
                        fields: &DiffusionScatteredFields| -> Option<DiffusionScattered> {
-            let reduced = boxes.filter(|_| stop==spektrafilm_gpu::ChainStop::Front);
+            let front_tap = stop == spektrafilm_gpu::ChainStop::Front;
+            // The old f64 accumulator visits every cell in row-major order
+            // unless a horizontal tile boundary bisects it. In that case keep
+            // the old grid and accumulator, including its exact sum order.
+            let boosted = optimized && preview && front_tap && highlight
+                && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
+                && !(self.params.film_render.halation.headroom_active()
+                    && self.params.film_render.halation.boost_ev < 0.)
+                && (2..=32).contains(&plan.d) && plan.d <= front_width && plan.d <= front_height
+                && (front_width >= width || front_width % plan.d == 0);
+            let factor = boxes.filter(|_| front_tap).or_else(|| boosted.then_some(plan.d));
+            let mut prepared = if let Some(d) = factor.filter(|_| preview
+                && u64::from(width.min(front_width))*u64::from(height.min(front_height)) <= 1024*1024
+                && !self.film.is_omitted() && !self.print.is_omitted()) {
+                if !checkpoint() { return None; }
+                // Exposure uses the immutable global meter and calibration.
+                let color = crate::color_reference::ColorReference::compute(
+                    &self.film,&self.print,&self.params,&self.print_illuminant,self.print_exposure_factor);
+                let front = self.resident_front(None, &color, None, spektrafilm_gpu::ChainStart::Rgb)?;
+                if boosted {
+                    backend.prepare_front_boosted_boxes(&front, d, self.resident_highlight_boost(Some(fields))?)
+                } else {
+                    backend.prepare_front_boxes(&front, d)
+                }
+            } else { None };
+            // The generic CameraBoxes shader sums f32; never use that fallback
+            // for boosted boxes. Unsupported drivers retain the full f64 route.
+            let reduced = factor.filter(|_| !boosted || prepared.is_some());
+            let [front_width, front_height] = if boosted && prepared.is_some() {
+                let d = plan.d;
+                let aligned = [front_width / d * d, front_height / d * d];
+                preview_box_grid([width, height], aligned, d, preview_limit.unwrap_or(0))
+            } else { [front_width, front_height] };
             // Each reduced pixel belongs to exactly one strip. Store it
             // directly, without a second f64 sum plane and division by 1.
             let mut small = reduced.map(|_| ImageBuf::new(plan.small_w, plan.small_h));
             let mut acc = reduced.is_none().then(||
                 spektrafilm_model::diffusion::DownsampleAccumulator::new(width as usize,height as usize,plan.d as usize));
-            // A generic caller may pass an unbounded or already larger
-            // old grid. The prepared pass has a tighter cancellation cap;
-            // leave those callers on the original chain, never hard-fail.
-            let mut prepared = if let Some(factor) = reduced.filter(|_| preview
-                && u64::from(width.min(front_width))*u64::from(height.min(front_height)) <= 1024*1024
-                && !self.film.is_omitted() && !self.print.is_omitted()) {
-                if !checkpoint() { return None; }
-                // Exposure uses the immutable global meter and calibration.
-                // No tile-local autoexposure, grain offsets or derived pitch.
-                let color = crate::color_reference::ColorReference::compute(
-                    &self.film,&self.print,&self.params,&self.print_illuminant,self.print_exposure_factor);
-                let front = self.resident_front(None, &color, None, spektrafilm_gpu::ChainStart::Rgb)?;
-                backend.prepare_front_boxes(&front, factor)
-            } else { None };
             let mut recycled = Vec::new();
             let margin = if stop == spektrafilm_gpu::ChainStop::Front { 0 } else { halo };
             let (tap_width, tap_height) = if stop == spektrafilm_gpu::ChainStop::Front {
@@ -2753,7 +2854,7 @@ impl Pipeline {
                             packed = read_rect(tx, ty, tw, th)?;
                             (packed.as_slice(), None)
                         };
-                        let tap=self.camera_box_tap(data,[tw,th],tile,backend,d,preview,&mut prepared,upload,&mut checkpoint)?;
+                        let tap=self.camera_box_tap(data,[tw,th],tile,backend,d,preview,&mut prepared,upload,fields,&mut checkpoint)?;
                         if let Some(input) = checked { recycled = input.into_pixels(); }
                         let target = small.as_mut()?;
                         if x1.div_ceil(d)>target.width || y1.div_ceil(d)>target.height { return None; }
@@ -3665,20 +3766,7 @@ impl Pipeline {
             None
         };
 
-        let hboost = &self.params.film_render.halation;
-        let highlight_boost = if hboost.boost_ev != 0.0 || hboost.headroom_active() {
-            Some(spektrafilm_gpu::HighlightBoostGpuParams {
-                headroom_ev: if hboost.headroom_active() { hboost.headroom_ev as f32 } else { 0.0 },
-                headroom_from_ev: hboost.headroom_from_ev as f32,
-                headroom_to_ev: hboost.headroom_to_ev as f32,
-                max_raw_override: diffusion_fields.and_then(|fields| fields.highlight_max_raw),
-                boost_ev: hboost.boost_ev as f32,
-                boost_range: hboost.boost_range as f32,
-                protect_ev: hboost.protect_ev as f32,
-            })
-        } else {
-            None
-        };
+        let highlight_boost = self.resident_highlight_boost(diffusion_fields);
 
         // Camera diffusion filter plan (downsampled sum-of-Gaussians) for the
         // resident chain. `None` when the filter is a no-op. Plans are only

@@ -480,7 +480,7 @@ impl OriginalPointSpan {
 /// The remaining local blur is the grain FIR. Keep its complete support and
 /// the same two-pixel rounding margin as the tile planner.
 #[derive(Clone, Copy, Debug)]
-enum ExportReadback { Log([u32;4]), Boxes(u32) }
+enum ExportReadback { Log([u32;4]), Boxes(u32), ScatterBoxes([u32;4]) }
 
 enum ChainReadback {
     Owned(crate::ExportRgb),
@@ -2018,9 +2018,18 @@ impl WgpuBackend {
         mut quick: Option<&mut crate::QuickCapture>) -> Option<ChainReadback> {
         // This route cannot accept an external crop, capture a density tail
         // or consume an unrelated upload. All other callers need packed pixels.
+        let spatial_preview = preview.is_none() && preview_out.as_deref().is_some_and(|out| {
+            out.region_core().is_some() && match (p.start_at, p.stop_after, partial) {
+                (crate::ChainStart::Rgb, crate::ChainStop::ScatteredRaw, Some(ExportReadback::ScatterBoxes(core))) =>
+                    out.scatter_boxes && out.region_core() == Some(core),
+                (crate::ChainStart::Rgb, crate::ChainStop::ScatteredRaw, None)
+                | (crate::ChainStart::PostHalationRaw, crate::ChainStop::FilmLog, None) => !out.scatter_boxes,
+                _ => false,
+            }
+        });
         let preview_in = match (p.image, preview_out.as_ref()) {
             (crate::ChainImage::Preview(input), Some(dest)) if dest.matches(input)
-                && preview.is_some() && compact.is_none() && partial.is_none()
+                && compact.is_none() && (spatial_preview || (preview.is_some() && partial.is_none()))
                 && capture.is_none() && upload.is_none() && quick.is_none() => Some(input),
             (crate::ChainImage::Preview(_), _) | (_, Some(_)) => return None,
             _ => None,
@@ -2223,6 +2232,7 @@ impl WgpuBackend {
         let (mapped_w,mapped_h) = match partial {
             None => (cw,ch),
             Some(ExportReadback::Log([_,_,w,h])) => (w,h),
+            Some(ExportReadback::ScatterBoxes([_,_,w,h])) => (w.div_ceil(4), h.div_ceil(4)),
             Some(ExportReadback::Boxes(d)) => (image.width.div_ceil(d), image.height.div_ceil(d)),
         };
         let final_bytes = mapped_w as usize * mapped_h as usize * 12;
@@ -2981,6 +2991,11 @@ impl WgpuBackend {
         let mut completed_batches = 0u32;
         // Only the tiled preview requests this readback. Front already waited
         // for all writes. No dispatch or owner exists between the two fences.
+        // A spatial preview cannot retain or replay a negative. Front and
+        // a single pointwise mix fit in the same 1 MP submission; keep the
+        // CameraOptics fence before retiring any phase owners.
+        let spatial_mix = spatial_preview && !cfg!(feature = "resource-audit")
+            && p.diffusion.is_none() && p.camera_lens_blur_px.is_none();
         let empty_camera = preview_readback && p.stage_batched && !fast_prefix
             && p.diffusion.is_none() && p.diffusion_scattered.is_none()
             && p.camera_lens_blur_px.is_none();
@@ -2996,7 +3011,7 @@ impl WgpuBackend {
             // Front retires no owners. One bounded scatter mix can share
             // this submission. Keep its outer CameraOptics fence and
             // cancellation check before allocating halation scratch.
-            if (fast_prefix || preview_batches.camera_mix) && stage == ResidentStage::Front { return true; }
+            if (fast_prefix || preview_batches.camera_mix || spatial_mix) && stage == ResidentStage::Front { return true; }
             // A FilmLog-start tile has no front or halation owners to retire.
             // Submit density and DIR together, retaining the fence after DIR.
             if fast_finish && matches!(stage, ResidentStage::FilmDensity | ResidentStage::Print | ResidentStage::Scan) { return true; }
@@ -3108,7 +3123,13 @@ impl WgpuBackend {
             } else { 1 };
             // Keep the camera, film density and DIR retirement fences.
             // No additional image owner or second tile enters the queue.
-            let optics_to_density = preview_batches.optics_to_density ||
+            // Only scatter runs at this endpoint. Bound rounded-up FIR taps
+            // including stores and reserve the final map as its fence.
+            let scatter_to_map = spatial_mix && stop == crate::ChainStop::ScatteredRaw
+                && hs.scatter_blurs.iter().all(|job| job.resampling.is_none())
+                && hs.scatter_blurs.iter().map(|job| job._kernel_buf.size() / 4 + 1).sum::<u64>()
+                    .saturating_mul(u64::from(wg_xy.0) * u64::from(wg_xy.1) * 16 * 16 * 2) <= 64 * 1024 * 1024;
+            let optics_to_density = scatter_to_map || preview_batches.optics_to_density ||
                 (original_batches && export_optics && hs.halation_blurs.len() <= 3 &&
                  bounded_original_optics(wg_xy, hs.scatter_blurs.iter().chain(&hs.halation_blurs)
                     .map(|job| (job._kernel_buf.size() / 4,
@@ -3547,6 +3568,10 @@ impl WgpuBackend {
                     PACK_DENSITY,
                     [y*image.width+x, image.width, w, w*h, 0, 0, 0, 0],
                     [(w*h).div_ceil(256),1]),
+                ExportReadback::ScatterBoxes([x,y,w,h]) => (
+                    include_str!("../../spektrafilm-shaders/wgsl/preview_scatter_boxes.wgsl"),
+                    [image.width,image.height,mapped_w,mapped_h,x,y,w,h],
+                    [mapped_w.div_ceil(16),mapped_h.div_ceil(16)]),
                 ExportReadback::Boxes(d) => (
                     include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl"),
                     [image.width,image.height,mapped_w,mapped_h,d,0,0,0],
@@ -3615,6 +3640,7 @@ impl WgpuBackend {
         let owned = preview_out.is_none().then(|| mapped_pixels.to_vec());
         let valid = preview_out.is_none_or(|dest| match compact {
             Some(region) => dest.read_compact(mapped_pixels, region.window),
+            None if dest.scatter_boxes => dest.read_scatter_boxes(mapped_pixels),
             None => dest.read_mapped(mapped_pixels),
         });
         if let (Some(request), Some(_tap)) = (capture.as_deref_mut(), density_capture.as_ref()) {
@@ -4361,13 +4387,25 @@ impl ComputeBackend for WgpuBackend {
     #[cfg(not(feature = "resource-audit"))]
     fn prepare_front_boxes<'a>(&'a self, front: &crate::FrontPass<'a>, factor: u32)
         -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
-        front::boxes::prepare(self, front, factor, false)
+        front::boxes::prepare(self, front, factor, front::boxes::Method::Mean)
     }
 
     #[cfg(not(feature = "resource-audit"))]
     fn prepare_front_maxima<'a>(&'a self, front: &crate::FrontPass<'a>)
         -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
-        front::boxes::prepare(self, front, 8, true)
+        front::boxes::prepare(self, front, 8, front::boxes::Method::Maxima)
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn prepare_front_maximum<'a>(&'a self, front: &crate::FrontPass<'a>)
+        -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
+        front::boxes::prepare(self, front, 8, front::boxes::Method::Maximum)
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn prepare_front_boosted_boxes<'a>(&'a self, front: &crate::FrontPass<'a>, factor: u32,
+        boost: crate::HighlightBoostGpuParams) -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
+        front::boxes::prepare(self, front, factor, front::boxes::Method::Boosted(boost))
     }
 
     fn try_front_boxes(&self, p:&crate::FilmChainParams<'_>, d:u32,
@@ -4382,10 +4420,22 @@ impl ComputeBackend for WgpuBackend {
         preview_tiles::replaying(&self.device)
     }
 
+    fn try_preview_spatial_into(&self, p: &crate::FilmChainParams<'_>, out: &mut crate::PreviewOutput<'_>,
+        checkpoint: &mut dyn FnMut() -> bool) -> Option<()> {
+        out.supports_original_patch = false;
+        if !self.is_healthy() || !p.defer_gamut_to_cpu || preview_tiles::replaying(&self.device)
+            || p.image.pixel_count() > 1024 * 1024 || !checkpoint() { return None; }
+        let core = out.region_core()?;
+        let partial = out.scatter_boxes.then_some(ExportReadback::ScatterBoxes(core));
+        let ChainReadback::PreviewWritten { .. } = self.run_chain_io::<false>(
+            p, None, partial, None, checkpoint, None, None, Some(out), None)? else { return None; };
+        checkpoint().then_some(())
+    }
+
     fn try_preview_into(&self, p: &crate::FilmChainParams<'_>, out: &mut crate::PreviewOutput<'_>,
         checkpoint: &mut dyn FnMut() -> bool) -> Option<()> {
         out.supports_original_patch = false;
-        if !self.is_healthy() || p.defer_gamut_to_cpu || !matches!(p.start_at, crate::ChainStart::Rgb | crate::ChainStart::FilmLog)
+        if out.scatter_boxes || !self.is_healthy() || p.defer_gamut_to_cpu || !matches!(p.start_at, crate::ChainStart::Rgb | crate::ChainStart::FilmLog)
             || (p.start_at == crate::ChainStart::FilmLog && preview_tiles::replaying(&self.device))
             || p.stop_after != crate::ChainStop::Full { return None; }
         let mut tile = preview_tiles::Tile::begin(&self.device, p)?;
@@ -8283,6 +8333,127 @@ mod resident_dispatch_tests {
             highlight_boost:None,diffusion:None,enlarger_diffusion:None,diffusion_scattered:None,
             enlarger_scattered:None,stop_after:crate::ChainStop::Full,print_exposure_scale:1.,
             output_cctf_encoding:false,defer_gamut_to_cpu:true,
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature="resource-audit"))]
+    fn real_gpu_prepared_front_scalar_maximum_and_boosted_boxes_match_resident_f64() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        for [w, h] in [[1, 1], [31, 22], [73, 53], [2051, 1]] {
+            let mut src: Vec<_> = (0..w*h*3).map(|i| (i%37) as f32 / 31. - 0.006).collect();
+            *src.last_mut().unwrap() = 1.85;
+            let mut p = glare_fence_fixture(&src, w, h);
+            p.stop_after = crate::ChainStop::Front;
+            let raw = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+            let maximum = raw.data.iter().fold(0f32, |a, &b| a.max(b as f32));
+            let mut pass = gpu.prepare_front_maximum(&p.front).unwrap();
+            let before = gpu.thread_submits();
+            assert!(pass.run(&src, [w, h], &mut || false).is_none());
+            assert!(pass.run(&src[1..], [w, h], &mut || true).is_none());
+            let result = pass.run(&src, [w, h], &mut || true).unwrap();
+            assert_eq!(gpu.thread_submits(), before + 1);
+            assert_eq!([result.width, result.height], [1, 1]);
+            assert!(result.data.iter().all(|&v| (v as f32).to_bits() == maximum.to_bits()));
+            for headroom_ev in [0., 0.42] {
+                let hp = crate::HighlightBoostGpuParams {
+                    max_raw_override: Some(maximum), headroom_ev, headroom_from_ev: -3.,
+                    headroom_to_ev: -0.1, boost_ev: 0.7, boost_range: 2., protect_ev: 0.4,
+                };
+                p.highlight_boost = Some(hp);
+                let reference = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+                for d in [2, 3, 11, 32] {
+                    let mut fast = gpu.prepare_front_boosted_boxes(&p.front, d, hp).unwrap();
+                    assert!(fast.run(&src, [w, h], &mut || false).is_none());
+                    let input = gpu.preupload_export(src.clone());
+                    let out = fast.run_checked(&input, [w, h], &mut || true).unwrap();
+                    assert_eq!([out.width, out.height], [w.div_ceil(d), h.div_ceil(d)]);
+                    for sy in 0..out.height {
+                        for sx in 0..out.width {
+                            let mut sum = [0f64; 3];
+                            let mut count = 0;
+                            for y in sy*d..((sy+1)*d).min(h) {
+                                for x in sx*d..((sx+1)*d).min(w) {
+                                    for c in 0..3 { sum[c] += reference.data[((y*w+x)*3) as usize+c] as f64; }
+                                    count += 1;
+                                }
+                            }
+                            for c in 0..3 {
+                                let a = out.data[((sy*out.width+sx)*3) as usize+c];
+                                let b = spektrafilm_math::precision::from_f64(sum[c] / f64::from(count));
+                                assert_eq!(a.to_bits(), b.to_bits(), "{sx},{sy} d={d} c={c}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature="resource-audit"))]
+    fn real_gpu_preview_box_scatter_and_post_halation_match_full_spatial_endpoints() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        for [w, h] in [[13, 9], [18, 19], [23, 27], [68, 44], [513, 389]] {
+            let src: Vec<_> = (0..w*h*3).map(|i| (i%73) as f32 / 41. + 0.01).collect();
+            let mut p = glare_fence_fixture(&src, w, h);
+            p.camera_lens_blur_px = None;
+            p.stop_after = crate::ChainStop::ScatteredRaw;
+            p.dir_couplers = None;
+            p.grain = None;
+            let reference = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+            let core = [4, 4, w-4, h-4];
+            let rect = [0, 0, w, h];
+            let (rw, rh) = ((w-4).div_ceil(4), (h-4).div_ceil(4));
+            let mut boxes = vec![0.; (rw*rh*3) as usize];
+            let mut out = crate::PreviewOutput::for_scatter_boxes(&src, [w,h], rect, core, &mut boxes).unwrap();
+            p.image = crate::ChainImage::Preview(out.input());
+            let before = gpu.thread_submits();
+            assert!(gpu.try_preview_spatial_into(&p, &mut out, &mut || false).is_none());
+            assert_eq!(gpu.thread_submits(), before);
+            gpu.try_preview_spatial_into(&p, &mut out, &mut || true).unwrap();
+            assert_eq!(gpu.thread_submits(), before + 2);
+            for sy in 0..rh {
+                for sx in 0..rw {
+                    let mut sum = [0f32;3];
+                    let mut count = 0;
+                    for y in 4+sy*4..(8+sy*4).min(h) {
+                        for x in 4+sx*4..(8+sx*4).min(w) {
+                            for c in 0..3 { sum[c] += reference.data[((y*w+x)*3) as usize+c] as f32; }
+                            count += 1;
+                        }
+                    }
+                    for c in 0..3 {
+                        let a = boxes[((sy*rw+sx)*3) as usize+c];
+                        let b = sum[c] * (1. / count as f32);
+                        assert_eq!(a.to_bits(), b.to_bits(), "{sx},{sy} c={c} count={count}");
+                    }
+                }
+            }
+            for post in [false, true] {
+                let mut p = glare_fence_fixture(&src, w, h);
+                p.dir_couplers = None;
+                p.grain = None;
+                p.camera_lens_blur_px = None;
+                p.stop_after = crate::ChainStop::ScatteredRaw;
+                if post {
+                    p.halation = None;
+                    p.start_at = crate::ChainStart::PostHalationRaw;
+                    p.stop_after = crate::ChainStop::FilmLog;
+                }
+                let expected = gpu.try_run_film_chain_controlled(&p, &mut || true).unwrap();
+                let mut dst = vec![0.; src.len()];
+                let mut out = crate::PreviewOutput::for_region(&src, [w,h], rect, rect, &mut dst).unwrap();
+                p.image = crate::ChainImage::Preview(out.input());
+                gpu.try_preview_spatial_into(&p, &mut out, &mut || true).unwrap();
+                assert!(dst.iter().zip(expected.data).all(|(a,b)| a.to_bits() == (b as f32).to_bits()));
+            }
         }
     }
 

@@ -361,6 +361,16 @@ pub trait ComputeBackend: Send + Sync {
     fn prepare_front_maxima<'a>(&'a self, _front: &FrontPass<'a>)
         -> Option<Box<dyn FrontBoxPass + 'a>> { None }
 
+    /// Return the nonnegative maximum across all channels as one RGB pixel.
+    /// The client still folds every submitted strip into a global maximum.
+    fn prepare_front_maximum<'a>(&'a self, _front: &FrontPass<'a>)
+        -> Option<Box<dyn FrontBoxPass + 'a>> { None }
+
+    /// Use the same global boost shader as export, followed by the exact
+    /// row-major f64 box mean. Requires complete cells (except frame edges).
+    fn prepare_front_boosted_boxes<'a>(&'a self, _front: &FrontPass<'a>, _factor: u32,
+        _boost: HighlightBoostGpuParams) -> Option<Box<dyn FrontBoxPass + 'a>> { None }
+
     fn try_front_boxes(
         &self, _params: &FilmChainParams<'_>, _factor: u32,
         _checkpoint: &mut dyn FnMut() -> bool,
@@ -379,6 +389,11 @@ pub trait ComputeBackend: Send + Sync {
     /// Direct readback for refined previews only. The destination remains
     /// private until the whole frame, including every halo, succeeds.
     fn try_preview_into(&self, _params: &FilmChainParams<'_>, _out: &mut PreviewOutput<'_>,
+        _checkpoint: &mut dyn FnMut() -> bool) -> Option<()> { None }
+
+    /// Original-image preview only. No negative replay, export crop, or
+    /// color conversion. The caller owns the unpublished f32 destination.
+    fn try_preview_spatial_into(&self, _params: &FilmChainParams<'_>, _out: &mut PreviewOutput<'_>,
         _checkpoint: &mut dyn FnMut() -> bool) -> Option<()> { None }
 
     /// Only for FilmLog and an admitted on-device SDR finish. An

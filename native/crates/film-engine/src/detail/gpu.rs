@@ -479,7 +479,7 @@ impl GpuDetail {
                         config.width.max(config.height),backend,&small,&plan,||check_completion(cancel).is_ok(),||{})?;
                     Some(DiffusionScatteredFields{camera:Some(spektrafilm_core::pipeline::DiffusionScattered{
                         disk:None,field,small_w:plan.small_w,small_h:plan.small_h,d:plan.d,p_s:plan.p_s,crop:None,
-                    }),..Default::default()})
+                    }),highlight_max_raw:incoming.maximum,..Default::default()})
                 });
             if let Some(owner)=&lease {owner.capture_front(small);}
             result
@@ -487,16 +487,27 @@ impl GpuDetail {
             let size=[config.width,config.height];
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
             let h=&pipe.params.film_render.halation;
+            let highlight=h.boost_ev!=0. || h.headroom_active();
+            let optimized=crate::preview_experiment::fields() && highlight && print.is_none();
             let stream=config.original_patch_only && prepass.width==config.width && prepass.rows<config.height
-                && h.boost_ev==0. && !h.headroom_active() && print.is_none()
+                && (!highlight || optimized) && print.is_none()
                 && camera.is_some_and(|p|(2..=32).contains(&p.d))
                 && strips::admitted(plan.stage_cache_bytes,incoming.tiles.is_empty(),limit)
                 && std::thread::available_parallelism().is_ok_and(|n|n.get()>=4);
             let (result,bytes)=strips::with_reader(stream,&source,size,limit,cancel,
                 |v|backend.preupload_export(v),
-                |provider|pipe.diffusion_scattered_fields_gpu_preview_streamed(size,
-                    [prepass.width,prepass.rows],limit,read,||check_completion(cancel).is_ok(),backend,
-                    |small|if let Some(owner)=&lease {owner.capture_front(small);},provider))?;
+                |provider|{
+                    let capture=|small|if let Some(owner)=&lease {owner.capture_front(small);};
+                    let check=||check_completion(cancel).is_ok();
+                    let grid=[prepass.width,prepass.rows];
+                    if optimized {
+                        pipe.diffusion_scattered_fields_gpu_preview_streamed_optimized(size,grid,limit,read,
+                            check,backend,capture,provider,incoming.maximum)
+                    } else {
+                        pipe.diffusion_scattered_fields_gpu_preview_streamed(size,grid,limit,read,
+                            check,backend,capture,provider)
+                    }
+                })?;
             streamed_bytes=bytes;
             result
         } else {
@@ -533,6 +544,7 @@ impl GpuDetail {
             performance:DetailPerformance{global_fields_ms:Some(global_fields_ms),
                 camera_field_hits:lease.as_ref().map(|_|u64::from(field_hit)),
                 camera_front_hits:lease.as_ref().map(|_|u64::from(front_hit)),
+                maximum_hits:lease.as_ref().map(|_|u64::from(incoming.maximum.is_some() && !field_hit)),
                 ..Default::default()},
             failed:AtomicBool::new(false),completed_submits:AtomicU64::new(backend.thread_submits().saturating_sub(before)),
             brightness:2f64.powf(config.params.brightness_ev),pitch,
@@ -542,13 +554,31 @@ impl GpuDetail {
         };
         // Confirm a complete real scientific chain before publishing this
         // backend/algorithm identity. Availability or a prepass submit is not proof.
+        let key=if config.original_grid && crate::preview_experiment::scheduling()
+            && let Some(point)=cancel.latest_proof_region(full[0],full[1]) {
+            initial_cell(Some(point),full[0],full[1],core_width as usize,core_height as usize)?
+        } else {key};
+        ctx.proof_key=key;
+        if let Some(split)=&mut ctx.split && let Some(view)=config.initial_region {
+            // Estimate only the work of actual display cells, including
+            // their gutters and suffix support. A later pan does not change
+            // the chosen lattice or invalidate any cached rectangle.
+            let x=view.x/ctx.core_width*ctx.core_width;
+            let y=view.y/ctx.core_height*ctx.core_height;
+            let w=((view.x+view.w).div_ceil(ctx.core_width)*ctx.core_width).min(ctx.width)-x;
+            let h=((view.y+view.h).div_ceil(ctx.core_height)*ctx.core_height).min(ctx.height)-y;
+            let r=Rect{x,y,w,h}.expand(ctx.halo+1,ctx.width,ctx.height);
+            split.get_mut().map_err(|_|DetailError::GpuExecutionFailed)?
+                .set_visible([r.x as u32,r.y as u32,r.w as u32,r.h as u32]);
+        }
         let proof=ctx.core(key.0,key.1);
         let core=ctx.payload(proof);
         let proof_started=Instant::now();
         let pixels=expanded_width*expanded_height;
         let scope=(config.original_grid && ctx.split.is_none()).then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
-        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut DetailPerformance::default(),&mut window) {
+        let mut proof_work=DetailPerformance::default();
+        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -578,6 +608,12 @@ impl GpuDetail {
          cache.input=window;
          cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
          ctx.insert(&mut cache,proof,values);}
+        ctx.performance.film_log_blocks=proof_work.film_log_blocks;
+        ctx.performance.film_log_pixels=proof_work.film_log_pixels;
+        ctx.performance.film_log_hit_pixels=proof_work.film_log_hit_pixels;
+        ctx.performance.scatter_pixels=proof_work.scatter_pixels;
+        ctx.performance.box_pixels=proof_work.box_pixels;
+        ctx.performance.reused_rows=proof_work.reused_rows;
         ctx.performance.proof_tile_ms=Some(proof_started.elapsed().as_secs_f64()*1000.);
         ctx.performance.gpu_submit_delta=Some(backend.thread_submits().saturating_sub(before));
         if config.original_grid {ctx.performance.batches=Some(build_batches.finish(backend));}
@@ -647,7 +683,15 @@ impl GpuDetail {
             check_completion(cancel)?;
             if let Some(e)=error {return Err(e);}
             match input {
-                Ok(Some(v))=>v,
+                Ok(Some(v))=>{
+                    *performance.film_log_blocks.get_or_insert(0)+=log.work.film_log_blocks;
+                    *performance.film_log_pixels.get_or_insert(0)+=log.work.film_log_pixels;
+                    *performance.film_log_hit_pixels.get_or_insert(0)+=log.work.film_log_hit_pixels;
+                    *performance.scatter_pixels.get_or_insert(0)+=log.work.scatter_pixels;
+                    *performance.box_pixels.get_or_insert(0)+=log.work.box_pixels;
+                    *performance.reused_rows.get_or_insert(0)+=log.work.reused_rows;
+                    v
+                },
                 _=>{ self.failed.store(true,Ordering::Release); return Err(DetailError::GpuExecutionFailed); }
             }
         } else {
