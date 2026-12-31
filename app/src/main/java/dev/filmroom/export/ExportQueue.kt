@@ -21,6 +21,7 @@ import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.model.EditorState
 import kotlinx.coroutines.*
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
 import kotlinx.coroutines.sync.withLock
@@ -283,14 +284,18 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     catch(_:OutOfMemoryError){thumbnailFile.delete()}
                 }
                 // Preserve every source format from our immutable input, not an edited thumbnail.
-                // A missing optional preview must not prevent the original photo export.
-                try {
-                    RawSourcePreviewStore.writeSource(dir, draft, snapshot, source.linearFile != null,
-                        currentCoroutineContext()) { NativeWorkReservations.snapshot(context) }
+                // Defer large non-Live still source previews past MediaStore commit so click-to-gallery
+                // is never delayed by optional Live-history thumbnail generation.
+                val deferLargeStillPreview = draft.liveEffect == null && maxOf(draft.sourceWidth, draft.sourceHeight) > 480
+                if (!deferLargeStillPreview) {
+                    try {
+                        RawSourcePreviewStore.writeSource(dir, draft, snapshot, source.linearFile != null,
+                            currentCoroutineContext()) { NativeWorkReservations.snapshot(context) }
+                    }
+                    catch(c:CancellationException){throw c}
+                    catch(_:Exception){RawSourcePreviewStore.clear(dir)}
+                    catch(_:OutOfMemoryError){RawSourcePreviewStore.clear(dir)}
                 }
-                catch(c:CancellationException){throw c}
-                catch(_:Exception){RawSourcePreviewStore.clear(dir)}
-                catch(_:OutOfMemoryError){RawSourcePreviewStore.clear(dir)}
                 currentCoroutineContext().ensureActive()
                 finishDerivative()
                 timing.elapsed(ExportStageTime.SOURCE_PREVIEW,sourcePreviewStarted)
@@ -503,9 +508,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 initial.border?.let{BorderExportPolicy.validate(it,initial.format);borderProvider.verifySnapshot(it)}
                 ExportAttemptFiles.clear(dir)
                 val captureMetadata=initial.photoMetadata?.let(PhotoMetadata::fromJson) ?: PhotoMetadata.unavailable()
-                val sourceSnapshot=File(dir,when(initial.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
+                val sourceSnapshot=if(initial.inputKind=="LINEAR") input else File(dir,when(initial.inputKind){"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
                 val linearSnapshot=initial.inputKind in setOf("LINEAR", "LINEAR_SOURCE", "RAW")
-                if (linearSnapshot || (initial.inputKind=="ENCODED" && maxOf(initial.sourceWidth,initial.sourceHeight)>480)) {
+                val needsPreRenderPreview = initial.liveEffect != null || maxOf(initial.sourceWidth, initial.sourceHeight) <= 480
+                if (needsPreRenderPreview && (linearSnapshot || (initial.inputKind=="ENCODED" && maxOf(initial.sourceWidth,initial.sourceHeight)>480))) {
                     try {
                         timing.measure(ExportStageTime.REMAINING_PREVIEW) {
                             RawSourcePreviewStore.completeSourcePreview(dir, initial, sourceSnapshot,linearSnapshot) {
@@ -620,7 +626,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     try {
                         if(initial.maxEdge==null)repository.spoolOriginal(source,prepared){d,t->headWork?.report("input",d,t)}else repository.spoolSized(source,prepared,initial.maxEdge){d,t->headWork?.report("input",d,t)}
                         check(prepared.length()==initial.width.toLong()*initial.height*12)
-                        FileOutputStream(prepared,true).use{it.fd.sync()}
+                        if(initial.maxEdge!=null)FileOutputStream(prepared,true).use{it.fd.sync()}
                         Files.move(prepared.toPath(),input.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE)
                         freshlyPreparedInput=true
                         headWork?.finish("input")
@@ -853,6 +859,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 }
             }
+            // Populate deferred large still source preview after gallery commit (USER_COMMIT)
+            // and before publishing COMPLETED or deleting the durable snapshot.
+            populateDeferredSourcePreview(dir, initial, timing)
             // Publication has returned a durable success. Claim completion under the same
             // lock as cancel before thumbnail/cleanup can observe a CANCELLED record and
             // delete its retained source and clean still. Cosmetic tail work is not cancellable.
@@ -886,7 +895,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 if(current.liveEffect!=null && verification.isFailure) {
                     update{it.copy(state=ExportJobState.PAUSED,failure=ExportJobFailure.RECOVERY_INVALID,message=dev.filmroom.i18n.L10n.text(R.string.text_801eccbf436d),messageUi=UiMessage.of(R.string.text_801eccbf436d))}
                 }
-                else if(committed!=null){outcome=Outcome.SUCCESS;timing.completed();update{it.copy(state=ExportJobState.COMPLETED,message=listOfNotNull(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1bd91a7d0c53),it.metadataWarning).joinToString("；"),messageUi=UiMessage.of(R.string.text_1bd91a7d0c53))};cleanup(id)}
+                else if(committed!=null){
+                    kotlinx.coroutines.withTimeoutOrNull(5_000L) { populateDeferredSourcePreview(dir, current, timing) }
+                    outcome=Outcome.SUCCESS;timing.completed();update{it.copy(state=ExportJobState.COMPLETED,message=listOfNotNull(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1bd91a7d0c53),it.metadataWarning).joinToString("；"),messageUi=UiMessage.of(R.string.text_1bd91a7d0c53))};cleanup(id)
+                }
                 else if(current.state==ExportJobState.CANCELLED){cleanup(id);update{it.copy(message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a37778f17c5f),messageUi=UiMessage.of(R.string.text_a37778f17c5f))}}
                 else update{it.copy(state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3df4e91da12d),messageUi=UiMessage.of(R.string.text_3df4e91da12d))}
             }
@@ -900,6 +912,25 @@ class ExportQueue internal constructor(private val context:Context,private val p
         finally {
             trace?.let{Diagnostics.end(it,outcome,diagnosticContext.enrich(timing.finish(outcome==Outcome.SUCCESS)))}
             negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){output?.delete();framedOutput?.delete();sdrSource?.delete();extendedOutput?.delete();hdrFramedOutput?.delete();preImagingInput?.delete();reusedPayload?.delete();cacheTicket?.close();pngCacheStream?.close()}}
+    }
+    private suspend fun populateDeferredSourcePreview(dir: File, job: ExportJob, timing: ExportAttemptTiming) {
+        if (job.liveEffect != null || maxOf(job.sourceWidth, job.sourceHeight) <= 480) return
+        val snap = File(dir, when(job.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
+        val isLinear = job.inputKind in setOf("LINEAR", "LINEAR_SOURCE", "RAW")
+        if (!snap.isFile) return
+        try {
+            timing.measure(ExportStageTime.REMAINING_PREVIEW) {
+                RawSourcePreviewStore.completeSourcePreview(dir, job, snap, isLinear) {
+                    NativeWorkReservations.snapshot(context)
+                }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            RawSourcePreviewStore.clear(dir)
+        } catch (_: OutOfMemoryError) {
+            RawSourcePreviewStore.clear(dir)
+        }
     }
     /** A Live pair is successful only when every linked row is owned and published.
      * Never turn a half-published pair into success or retry into a duplicate. */

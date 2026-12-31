@@ -17,49 +17,56 @@ struct Params {
     width: u32,
     height: u32,
     lut_size: u32,
-    _pad: u32,
+    mono: u32,
     // Combined matrix: source-RGB → CAT-adapted XYZ (in ref-illuminant white).
     rgb_to_xyz_adapted: mat3x3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> rgb_in: array<f32>;        // [H*W*3]
-@group(0) @binding(2) var<storage, read> tc_lut: array<f32>;        // [size*size*3]
+@group(0) @binding(2) var<storage, read> tc_lut: array<f32>;        // [size*size*3] or [size*size] when mono != 0
 @group(0) @binding(3) var<storage, read_write> raw_out: array<f32>; // [H*W*3]
 
-// Mitchell-Netravali B=C=1/3 weight (Python `fast_interp_lut._cubic_kernel`).
-fn mitchell(t: f32) -> f32 {
-    let at = abs(t);
-    let b = 1.0 / 3.0;
-    let c = 1.0 / 3.0;
-    if at < 1.0 {
-        let t2 = at * at;
-        let t3 = t2 * at;
-        return ((12.0 - 9.0 * b - 6.0 * c) * t3
-            + (-18.0 + 12.0 * b + 6.0 * c) * t2
-            + (6.0 - 2.0 * b)) / 6.0;
-    } else if at < 2.0 {
-        let t2 = at * at;
-        let t3 = t2 * at;
-        return ((-b - 6.0 * c) * t3
-            + (6.0 * b + 30.0 * c) * t2
-            + (-12.0 * b - 48.0 * c) * at
-            + (8.0 * b + 24.0 * c)) / 6.0;
-    } else {
-        return 0.0;
-    }
+// Mitchell-Netravali B=C=1/3 branchless polynomials (partition of unity on [0,1]).
+fn mitchell_inner(u: f32) -> f32 {
+    // ((7/6)*u - 2)*u^2 + 8/9
+    return ((7.0 / 6.0) * u - 2.0) * (u * u) + (8.0 / 9.0);
 }
 
-// Reflected index for bicubic boundary handling.
-fn add_tap(x: u32, y: u32, w: f32, sum: ptr<function,vec3<f32>>, weight: ptr<function,f32>) {
-    let index = (y * params.lut_size + x) * 3u;
-    *weight += w;
-    *sum += w * vec3<f32>(tc_lut[index], tc_lut[index + 1u], tc_lut[index + 2u]);
+fn mitchell_outer(u: f32) -> f32 {
+    // (((-7/18)*u + 2)*u - 10/3)*u + 16/9
+    return (((-7.0 / 18.0) * u + 2.0) * u - (10.0 / 3.0)) * u + (16.0 / 9.0);
+}
+
+fn sample_row_rgb(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> vec3<f32> {
+    let r = y * params.lut_size;
+    let i0 = (r + x0) * 3u;
+    let i1 = (r + x1) * 3u;
+    let i2 = (r + x2) * 3u;
+    let i3 = (r + x3) * 3u;
+    return wx.x * vec3<f32>(tc_lut[i0], tc_lut[i0 + 1u], tc_lut[i0 + 2u])
+         + wx.y * vec3<f32>(tc_lut[i1], tc_lut[i1 + 1u], tc_lut[i1 + 2u])
+         + wx.z * vec3<f32>(tc_lut[i2], tc_lut[i2 + 1u], tc_lut[i2 + 2u])
+         + wx.w * vec3<f32>(tc_lut[i3], tc_lut[i3 + 1u], tc_lut[i3 + 2u]);
+}
+
+fn sample_row_mono(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> f32 {
+    let r = y * params.lut_size;
+    return wx.x * tc_lut[r + x0]
+         + wx.y * tc_lut[r + x1]
+         + wx.z * tc_lut[r + x2]
+         + wx.w * tc_lut[r + x3];
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let size_i = i32(params.lut_size);
-    if size_i < 2 { return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]); }
+    if size_i < 2 {
+        if params.mono != 0u {
+            let v = tc_lut[0];
+            return vec3<f32>(v, v, v);
+        }
+        return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]);
+    }
     let max_xy = f32(size_i - 1);
     let xf = clamp(lut_x, 0.0, max_xy);
     let yf = clamp(lut_y, 0.0, max_xy);
@@ -70,21 +77,19 @@ fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let fx = xf - f32(xi);
     let fy = yf - f32(yi);
 
-    let wx0 = mitchell(fx + 1.0);
-    let wx1 = mitchell(fx);
-    let wx2 = mitchell(fx - 1.0);
-    let wx3 = mitchell(fx - 2.0);
-    let wy0 = mitchell(fy + 1.0);
-    let wy1 = mitchell(fy);
-    let wy2 = mitchell(fy - 1.0);
-    let wy3 = mitchell(fy - 2.0);
+    let wx = vec4<f32>(
+        mitchell_outer(fx + 1.0),
+        mitchell_inner(fx),
+        mitchell_inner(1.0 - fx),
+        mitchell_outer(2.0 - fx),
+    );
+    let wy = vec4<f32>(
+        mitchell_outer(fy + 1.0),
+        mitchell_inner(fy),
+        mitchell_inner(1.0 - fy),
+        mitchell_outer(2.0 - fy),
+    );
 
-    var sum = vec3<f32>(0.0, 0.0, 0.0);
-    var weight_sum = 0.0;
-
-    // The same four reflected columns and rows are used by every tap.
-    // Keep the 16 additions in their original order, without variable
-    // vector indexing and a signed remainder for each sample.
     let x0 = u32(abs(xi - 1i));
     let x1 = u32(xi);
     let x2 = u32(xi + 1i);
@@ -93,26 +98,18 @@ fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let y1 = u32(yi);
     let y2 = u32(yi + 1i);
     let y3 = u32(select(yi + 2i, size_i - 2i, yi + 2i >= size_i));
-    add_tap(x0, y0, wx0 * wy0, &sum, &weight_sum);
-    add_tap(x1, y0, wx1 * wy0, &sum, &weight_sum);
-    add_tap(x2, y0, wx2 * wy0, &sum, &weight_sum);
-    add_tap(x3, y0, wx3 * wy0, &sum, &weight_sum);
-    add_tap(x0, y1, wx0 * wy1, &sum, &weight_sum);
-    add_tap(x1, y1, wx1 * wy1, &sum, &weight_sum);
-    add_tap(x2, y1, wx2 * wy1, &sum, &weight_sum);
-    add_tap(x3, y1, wx3 * wy1, &sum, &weight_sum);
-    add_tap(x0, y2, wx0 * wy2, &sum, &weight_sum);
-    add_tap(x1, y2, wx1 * wy2, &sum, &weight_sum);
-    add_tap(x2, y2, wx2 * wy2, &sum, &weight_sum);
-    add_tap(x3, y2, wx3 * wy2, &sum, &weight_sum);
-    add_tap(x0, y3, wx0 * wy3, &sum, &weight_sum);
-    add_tap(x1, y3, wx1 * wy3, &sum, &weight_sum);
-    add_tap(x2, y3, wx2 * wy3, &sum, &weight_sum);
-    add_tap(x3, y3, wx3 * wy3, &sum, &weight_sum);
-    if weight_sum != 0.0 {
-        sum /= weight_sum;
+
+    if params.mono != 0u {
+        let v = wy.x * sample_row_mono(y0, x0, x1, x2, x3, wx)
+              + wy.y * sample_row_mono(y1, x0, x1, x2, x3, wx)
+              + wy.z * sample_row_mono(y2, x0, x1, x2, x3, wx)
+              + wy.w * sample_row_mono(y3, x0, x1, x2, x3, wx);
+        return vec3<f32>(v, v, v);
     }
-    return sum;
+    return wy.x * sample_row_rgb(y0, x0, x1, x2, x3, wx)
+         + wy.y * sample_row_rgb(y1, x0, x1, x2, x3, wx)
+         + wy.z * sample_row_rgb(y2, x0, x1, x2, x3, wx)
+         + wy.w * sample_row_rgb(y3, x0, x1, x2, x3, wx);
 }
 
 @compute @workgroup_size(256)

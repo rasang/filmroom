@@ -302,37 +302,87 @@ impl Input {
     #[allow(clippy::too_many_arguments)]
     fn reduce(&mut self, src:&mut File, raw:&Input, factor:u32, height:u32, end:u32,
               far:bool, metrics:&mut PhysicalMetrics, check:&mut impl FnMut()->bool) -> io::Result<()> {
+        use rayon::prelude::*;
         if end <= self.loaded { return Ok(()); }
         let stride = raw.width as usize * 3;
-        let mut extra = if far {
+        let out_stride = self.width as usize * 3;
+        let factor_usize = factor as usize;
+        if far {
             src.seek(SeekFrom::Start(u64::from(self.loaded*factor)*stride as u64*4))?;
-            zeros(stride * factor as usize)?
-        } else { Vec::new() };
+            let mut extra = zeros(stride * factor_usize)?;
+            while self.loaded < end {
+                cancelled(check)?;
+                let y = self.loaded * factor;
+                let n = (height-y).min(factor);
+                read_rows(src, &mut extra[..n as usize * stride], metrics, check)?;
+                let start = (self.loaded % self.rows) as usize * out_stride;
+                let line = &mut self.data[start..start+out_stride];
+                let raw_w = raw.width;
+                let extra_slice = &extra[..n as usize * stride];
+                let reduce_pixel = |(x, pixel): (usize, &mut [f32])| {
+                    let x0 = x * factor_usize;
+                    let cols = (raw_w - x as u32 * factor).min(factor);
+                    let mut sum = [0.0f32; 3];
+                    for offset in 0..n as usize {
+                        let row_base = offset * stride + x0 * 3;
+                        let block = &extra_slice[row_base..row_base + cols as usize * 3];
+                        for rgb in block.chunks_exact(3) {
+                            sum[0] += rgb[0];
+                            sum[1] += rgb[1];
+                            sum[2] += rgb[2];
+                        }
+                    }
+                    let k = 1.0 / (n * cols) as f32;
+                    pixel[0] = sum[0] * k;
+                    pixel[1] = sum[1] * k;
+                    pixel[2] = sum[2] * k;
+                };
+                if self.width >= 512 {
+                    line.par_chunks_exact_mut(3).enumerate().for_each(reduce_pixel);
+                } else {
+                    line.chunks_exact_mut(3).enumerate().for_each(reduce_pixel);
+                }
+                self.loaded += 1;
+            }
+            return Ok(());
+        }
+        let raw_w = raw.width;
         while self.loaded < end {
             cancelled(check)?;
-            let y = self.loaded * factor;
-            let n = (height-y).min(factor);
-            if far { read_rows(src, &mut extra[..n as usize * stride], metrics, check)?; }
-            let start = (self.loaded % self.rows) as usize * self.width as usize * 3;
-            let line = &mut self.data[start..start+self.width as usize*3];
-            line.fill(0.);
-            // Preserve the old row-major order for each channel. A quarter
-            // plane is never obtained by re-averaging a half plane.
-            for offset in 0..n {
-                let l = offset as usize * stride;
-                let input = if far { &extra[l..l+stride] } else { raw.row(y+offset) };
-                for (pixel, block) in line.chunks_exact_mut(3).zip(input.chunks(factor as usize * 3)) {
-                    for rgb in block.chunks_exact(3) {
-                        for c in 0..3 { pixel[c] += rgb[c]; }
+            let at = self.loaded % self.rows;
+            let batch = (end - self.loaded).min(self.rows - at);
+            let start_row = self.loaded;
+            let slice = &mut self.data[at as usize * out_stride..(at + batch) as usize * out_stride];
+            let reduce_row = |(di, line): (usize, &mut [f32])| {
+                let row_idx = start_row + di as u32;
+                let y = row_idx * factor;
+                let n = (height - y).min(factor);
+                line.fill(0.0);
+                // Preserve the exact row-major accumulation order for each channel.
+                for offset in 0..n {
+                    let input = raw.row(y + offset);
+                    for (pixel, block) in line.chunks_exact_mut(3).zip(input.chunks(factor_usize * 3)) {
+                        for rgb in block.chunks_exact(3) {
+                            pixel[0] += rgb[0];
+                            pixel[1] += rgb[1];
+                            pixel[2] += rgb[2];
+                        }
                     }
                 }
+                for (x, pixel) in line.chunks_exact_mut(3).enumerate() {
+                    let cols = (raw_w - x as u32 * factor).min(factor);
+                    let k = 1.0 / (n * cols) as f32;
+                    pixel[0] *= k;
+                    pixel[1] *= k;
+                    pixel[2] *= k;
+                }
+            };
+            if batch >= 4 && self.width >= 256 {
+                slice.par_chunks_exact_mut(out_stride).enumerate().for_each(reduce_row);
+            } else {
+                slice.chunks_exact_mut(out_stride).enumerate().for_each(reduce_row);
             }
-            for (x, pixel) in line.chunks_exact_mut(3).enumerate() {
-                let cols = (raw.width - x as u32 * factor).min(factor);
-                let k = 1. / (n * cols) as f32;
-                for v in pixel { *v *= k; }
-            }
-            self.loaded += 1;
+            self.loaded += batch;
         }
         Ok(())
     }
@@ -454,21 +504,80 @@ struct Column(u16, u16, f32);
 
 fn accumulate(term:Term, filtered:&[f32], y:u32, width:u32, sums:&mut [f32],
     columns:&[Column], check:&mut impl FnMut()->bool) -> io::Result<()> {
+    use rayon::prelude::*;
+    cancelled(check)?;
     let p = term.grid;
     let stride = width as usize;
+    let n_rows = sums.len() / stride;
+    let w_term = term.weight;
     if p.factor == 1 {
-        for (row,source) in sums.chunks_exact_mut(stride).zip(filtered.chunks_exact(stride)) {
+        if n_rows >= 8 && stride >= 512 {
+            sums.par_chunks_exact_mut(stride)
+                .zip(filtered.par_chunks_exact(stride))
+                .for_each(|(row, source)| {
+                    for (sum, &v) in row.iter_mut().zip(source) {
+                        *sum += w_term * v;
+                    }
+                });
             cancelled(check)?;
-            for (sum, &v) in row.iter_mut().zip(source) { *sum += term.weight*v; }
+        } else {
+            for (row, source) in sums.chunks_exact_mut(stride).zip(filtered.chunks_exact(stride)) {
+                cancelled(check)?;
+                for (sum, &v) in row.iter_mut().zip(source) {
+                    *sum += w_term * v;
+                }
+            }
         }
         return Ok(());
     }
     let first = (y / p.factor).saturating_sub(1) as usize;
+    let pw = p.width as usize;
+    if n_rows >= 8 && stride >= 512 {
+        // Process row strips of 16 rows in parallel; each worker thread reuses
+        // two interpolated horizontal lines identically to the serial path.
+        const STRIP: usize = 16;
+        sums.par_chunks_mut(stride * STRIP).enumerate().for_each_init(
+            || (vec![0.0f32; stride], vec![0.0f32; stride]),
+            |(upper, lower), (strip_idx, chunk)| {
+                let mut top = usize::MAX;
+                let mut bottom = usize::MAX;
+                let fill = |idx: usize, dest: &mut [f32]| {
+                    let start = (idx - first) * pw;
+                    let line = &filtered[start..start + pw];
+                    for (v, &Column(a, b, t)) in dest.iter_mut().zip(columns) {
+                        *v = line[a as usize] * (1. - t) + line[b as usize] * t;
+                    }
+                };
+                let base_i = strip_idx * STRIP;
+                for (j, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                    let (a, b, weight) = sample_axis(y + (base_i + j) as u32, p.height, p.factor);
+                    if a != top {
+                        if a == bottom {
+                            std::mem::swap(upper, lower);
+                            bottom = top;
+                        } else {
+                            fill(a, upper);
+                        }
+                        top = a;
+                    }
+                    if b != bottom {
+                        fill(b, lower);
+                        bottom = b;
+                    }
+                    for ((sum, &u), &l) in row.iter_mut().zip(upper.iter()).zip(lower.iter()) {
+                        *sum += w_term * (u * (1. - weight) + l * weight);
+                    }
+                }
+            },
+        );
+        cancelled(check)?;
+        return Ok(());
+    }
     let mut upper = zeros(width as usize)?;
     let mut lower = zeros(width as usize)?;
     let fill = |idx:usize, dest:&mut [f32]| {
-        let start = (idx-first)*p.width as usize;
-        let line = &filtered[start..start+p.width as usize];
+        let start = (idx-first)*pw;
+        let line = &filtered[start..start+pw];
         for (v, &Column(a,b,t)) in dest.iter_mut().zip(columns) {
             *v = line[a as usize]*(1.-t) + line[b as usize]*t;
         }
@@ -490,7 +599,7 @@ fn accumulate(term:Term, filtered:&[f32], y:u32, width:u32, sums:&mut [f32],
             bottom = b;
         }
         for ((sum,&u),&l) in row.iter_mut().zip(&upper).zip(&lower) {
-            *sum += term.weight*(u*(1.-weight)+l*weight);
+            *sum += w_term*(u*(1.-weight)+l*weight);
         }
     }
     Ok(())
@@ -500,6 +609,40 @@ impl Bands {
     pub(crate) fn render(&self, input:&Path, output:&Path, scale:[f32;3], renormalize:bool,
         check:&mut impl FnMut()->bool,
         blur:&mut impl FnMut(&[f32], Dispatch)->io::Result<Vec<f32>>) -> io::Result<PhysicalMetrics> {
+        let (metrics, _) = self.render_inner(input, output, scale, renormalize, false, None, check, blur)?;
+        Ok(metrics)
+    }
+
+    /// Stream physical PSF directly to logarithmic FilmLog output (log10(max(v, 1e-10))),
+    /// eliminating the 600 MiB intermediate physical file and the PostHalationRaw GPU pass.
+    /// Returns the flushed output File so the caller can overlap sync_all() with FromFilmLog.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_film_log(
+        &self,
+        input: &Path,
+        output: &Path,
+        scale: [f32; 3],
+        renormalize: bool,
+        proof: Option<crate::film_log_reuse::RowProof<'_>>,
+        check: &mut impl FnMut() -> bool,
+        blur: &mut impl FnMut(&[f32], Dispatch) -> io::Result<Vec<f32>>,
+    ) -> io::Result<(PhysicalMetrics, File)> {
+        self.render_inner(input, output, scale, renormalize, true, proof, check, blur)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inner(
+        &self,
+        input: &Path,
+        output: &Path,
+        scale: [f32; 3],
+        renormalize: bool,
+        emit_log10: bool,
+        mut proof: Option<crate::film_log_reuse::RowProof<'_>>,
+        check: &mut impl FnMut() -> bool,
+        blur: &mut impl FnMut(&[f32], Dispatch) -> io::Result<Vec<f32>>,
+    ) -> io::Result<(PhysicalMetrics, File)> {
+        use rayon::prelude::*;
         let mut metrics = PhysicalMetrics::default();
         let mut src = File::open(input)?;
         let bytes = u64::from(self.width) * u64::from(self.height) * 12;
@@ -527,6 +670,9 @@ impl Bands {
         }
         let stride = self.width as usize * 3;
         let mut sums = zeros(stride * self.rows.min(self.height) as usize)?;
+        let norm = scale.map(|s| 1. / (1. + s));
+        let log10_inv: f32 = 1.0_f32 / 10.0_f32.ln();
+        let width_usize = self.width as usize;
         for y in (0..self.height).step_by(self.rows as usize) {
             let end = (y + self.rows).min(self.height);
             let band = &mut sums[..(end-y) as usize*stride];
@@ -555,25 +701,50 @@ impl Bands {
             // The far box is gone, so its four-row allowance is available
             // again. Keep a small, sequential output buffer without a full
             // second RGB copy. Preserve the reference final-only clamp.
-            let mut output_rows=zeros(stride*4)?;
-            let norm=scale.map(|s|1./(1.+s));
+            let mut output_rows = zeros(stride * 4)?;
+            let grid0 = &grids[0];
             for first in (y..end).step_by(4) {
-                let chunk=&mut output_rows[..(end-first).min(4) as usize*stride];
-                for (index,row) in chunk.chunks_exact_mut(stride).enumerate() {
-                    cancelled(check)?;
-                    let at=first+index as u32;
-                    let source=grids[0].row(at);
-                    let base=(at-y) as usize*self.width as usize;
-                    for (x,(rgb,original)) in row.chunks_exact_mut(3).zip(source.chunks_exact(3)).enumerate() {
+                cancelled(check)?;
+                let n_chunk = (end - first).min(4) as usize;
+                let chunk = &mut output_rows[..n_chunk * stride];
+                let pack_row = |(index, row): (usize, &mut [f32])| -> bool {
+                    let at = first + index as u32;
+                    let source = grid0.row(at);
+                    let base = (at - y) as usize * width_usize;
+                    let mut all_finite = true;
+                    for (x, (rgb, original)) in row.chunks_exact_mut(3).zip(source.chunks_exact(3)).enumerate() {
                         for c in 0..3 {
-                            let v=original[c]+scale[c]*band[c*area+base+x].max(0.);
-                            rgb[c]=if renormalize {v*norm[c]} else {v};
+                            let v = original[c] + scale[c] * band[c * area + base + x].max(0.);
+                            let lin = if renormalize { v * norm[c] } else { v };
+                            if !lin.is_finite() {
+                                all_finite = false;
+                            }
+                            rgb[c] = if emit_log10 {
+                                lin.max(1e-10_f32).ln() * log10_inv
+                            } else {
+                                lin
+                            };
                         }
                     }
+                    all_finite
+                };
+                let ok = if n_chunk >= 2 && width_usize >= 1024 {
+                    chunk.par_chunks_exact_mut(stride).enumerate().all(pack_row)
+                } else {
+                    chunk.chunks_exact_mut(stride).enumerate().all(pack_row)
+                };
+                if !ok || !spektrafilm_gpu::finite_f32(chunk) {
+                    return Err(invalid("Nonfinite physical output"));
                 }
-                if !spektrafilm_gpu::finite_f32(chunk) { return Err(invalid("Nonfinite physical output")); }
-                dst.write_all(bytemuck::cast_slice(chunk))?;
-                metrics.bytes_written += chunk.len() as u64 * 4;
+                let raw_bytes: &[u8] = bytemuck::cast_slice(chunk);
+                dst.write_all(raw_bytes)?;
+                if let Some(p) = proof.as_mut() {
+                    let row_bytes = stride * 4;
+                    for (index, row_slice) in raw_bytes.chunks_exact(row_bytes).enumerate() {
+                        p.record_row(first + index as u32, row_slice);
+                    }
+                }
+                metrics.bytes_written += raw_bytes.len() as u64;
             }
         }
         cancelled(check)?;
@@ -582,7 +753,7 @@ impl Bands {
             return Err(invalid("Incomplete physical output"));
         }
         owner.1 = true;
-        Ok(metrics)
+        Ok((metrics, dst))
     }
 }
 
@@ -827,5 +998,46 @@ mod tests {
         }
         eprintln!("PHYSICAL_VULKAN_AB {w}x{h} disk={ta:?} bands={tb:?} pairs={pairs} singles={singles} carried={overlap} disk_io={} bands_io={} transfer={} submits={} exact_bytes={bytes}",
             a.bytes_read+a.bytes_written,b.bytes_read+b.bytes_written,samples*4,cost.submits);
+    }
+
+    #[test]
+    fn render_film_log_matches_render_plus_log10_and_proof() {
+        for (w, h, mm, normalize) in [(33, 129, 35., true), (43, 97, 18.08, false), (17, 65, 120., true)] {
+            let dir = source(w, h);
+            let input = dir.0.join("in");
+            let linear_out = dir.0.join("lin");
+            let log_out = dir.0.join("log");
+            let components = film(mm);
+            let scale = [0.30, 0.03, 0.003];
+            let mut plan = Bands::plan(w, h, &components, 65536, true).unwrap();
+            plan.rows = 32;
+            plan.pixels = 512;
+            plan.calls = plan.cost().unwrap().calls;
+            let mut run_probe = |v: &[f32], t: Dispatch| {
+                if let Some([head, tail]) = t.pair {
+                    let mut horizontal = v[..(t.width * head) as usize].to_vec();
+                    horizontal.extend(probe(&v[(t.width * head) as usize..], t.width, t.height - head, t.sigma, Axis::Horizontal, 0, t.width));
+                    let mut result = probe(&horizontal, t.width, t.height, t.sigma, Axis::Vertical, t.start, t.kept);
+                    result.extend_from_slice(&horizontal[(t.width * (t.height - tail)) as usize..]);
+                    Ok(result)
+                } else {
+                    Ok(probe(v, t.width, t.height, t.sigma, t.axis, t.start, t.kept))
+                }
+            };
+            plan.render(&input, &linear_out, scale, normalize, &mut || false, &mut run_probe).unwrap();
+            let (_metrics, file) = plan.render_film_log(&input, &log_out, scale, normalize, None, &mut || false, &mut run_probe).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            let lin_bytes = fs::read(&linear_out).unwrap();
+            let log_bytes = fs::read(&log_out).unwrap();
+            assert_eq!(lin_bytes.len(), log_bytes.len());
+            const INV_LN10: f32 = 1.0_f32 / std::f32::consts::LN_10;
+            for (i, (lb, gb)) in lin_bytes.chunks_exact(4).zip(log_bytes.chunks_exact(4)).enumerate() {
+                let lin = f32::from_le_bytes(lb.try_into().unwrap());
+                let expected = lin.max(1e-10_f32).ln() * INV_LN10;
+                let got = f32::from_le_bytes(gb.try_into().unwrap());
+                assert_eq!(got.to_bits(), expected.to_bits(), "mismatch at sample {i} ({w}x{h} {mm}mm)");
+            }
+        }
     }
 }

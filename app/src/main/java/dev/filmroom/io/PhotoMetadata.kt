@@ -255,7 +255,7 @@ data class PhotoMetadata private constructor(private val attributes:Map<String,S
             result.copy(warning=result.warning ?: if(j.isNull("warning"))null else j.optString("warning").take(160).takeIf{it.isNotEmpty()}).withImprintFallback(j.optString("imprintFallback"),j.optString("imprintFallbackKind"))
         }catch(_:Exception){unavailable()}
         internal fun fromAttributes(input:Map<String,String>):PhotoMetadata {
-            val accepted=linkedMapOf<String,String>();val rejected=mutableListOf<MetadataIssue>()
+            val validated=linkedMapOf<String,String>();val rejected=mutableListOf<MetadataIssue>()
             fun reject(key:String,reason:MetadataIssueReason) {
                 val issue=MetadataIssue(MetadataField.fromId(key) ?: MetadataField.UNKNOWN,reason)
                 if(issue !in rejected) {
@@ -263,6 +263,9 @@ data class PhotoMetadata private constructor(private val attributes:Map<String,S
                     else rejected[MetadataIssues.MAX_ITEMS-1]=MetadataIssue(MetadataField.METADATA,MetadataIssueReason.ISSUE_LIMIT)
                 }
             }
+            fun withinBudget(map:Map<String,String>):Boolean =
+                PhotoMetadata(map).toJson().toByteArray().size<=BUDGET-4096 &&
+                    runCatching { PhotoMetadata(map).exifBytes(1,1,"sRGB",0).size<=BUDGET-4096 }.getOrDefault(false)
             input.forEach { (key,raw)->if(key=="DateTime")return@forEach
                 val spec=SCHEMA[key]
                 if(spec==null){reject(key,MetadataIssueReason.UNKNOWN_FIELD);return@forEach}
@@ -275,10 +278,18 @@ data class PhotoMetadata private constructor(private val attributes:Map<String,S
                     if(key.startsWith("OffsetTime")){reason=MetadataIssueReason.INVALID_OFFSET;require(value.matches(Regex("[+-]\\d{2}:\\d{2}")));ZoneOffset.of(value)}
                     if(key.startsWith("SubSec")){reason=MetadataIssueReason.INVALID_SUBSECONDS;require(value.matches(Regex("[0-9]{1,12}")))}
                     reason=if(spec.type in listOf(1,3,4,5,10))MetadataIssueReason.INVALID_NUMERIC else MetadataIssueReason.INVALID_TEXT
-                    encode(spec,value);accepted[key]=value
-                    // Keep the original 48 KiB budget and reserve generated fields/diagnostic codes.
-                    if(PhotoMetadata(accepted).toJson().toByteArray().size>BUDGET-4096 || PhotoMetadata(accepted).exifBytes(1,1,"sRGB",0).size>BUDGET-4096){accepted.remove(key);reject(key,MetadataIssueReason.SNAPSHOT_BUDGET)}
-                }catch(_:Exception){accepted.remove(key);reject(key,reason)}
+                    encode(spec,value);validated[key]=value
+                }catch(_:Exception){validated.remove(key);reject(key,reason)}
+            }
+            // Fast path: check total budget once. Only if oversized, replay in exact insertion order.
+            val accepted = if (withinBudget(validated)) validated else linkedMapOf<String,String>().also { bounded ->
+                validated.forEach { (key, value) ->
+                    bounded[key] = value
+                    if (!withinBudget(bounded)) {
+                        bounded.remove(key)
+                        reject(key, MetadataIssueReason.SNAPSHOT_BUDGET)
+                    }
+                }
             }
             val zone=if(accepted.containsKey("DateTimeOriginal") && !accepted.containsKey("OffsetTimeOriginal"))ZoneId.systemDefault().id else null
             return PhotoMetadata(accepted.toMap(),if(rejected.isNotEmpty())dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_97154723b761) else null,issues=rejected.toList(),indexTimeZone=zone,indexTimeMillis=zone?.let{localIndexTime(accepted,it)},sourceOffsetPresent=input.containsKey("OffsetTimeOriginal")).withImprintFallback(input["DateTime"],"modified").withImprintFallback(accepted["DateTimeDigitized"],"created")

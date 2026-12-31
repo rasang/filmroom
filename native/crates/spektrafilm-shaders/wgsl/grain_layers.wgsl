@@ -42,6 +42,12 @@ struct Params {
 @group(0) @binding(3) var<storage, read> sl_params: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> density_cmy: array<f32>;
 
+// Packed 3-channel workgroup cache (3072 + 9216 = 12288 bytes < 16 KiB limit)
+// for standard <=256-point profiles. Eliminates 24+ global binary-search reads
+// and 18 layer loads per pixel.
+var<workgroup> sh_axis: array<f32, 768>;
+var<workgroup> sh_layers: array<f32, 2304>;
+
 // PCG XSH-RR style 32-bit hash. Cheap to evaluate, well-distributed.
 fn pcg(state: u32) -> u32 {
     var s: u32 = state * 747796405u + 2891336453u;
@@ -116,6 +122,9 @@ fn poisson_sample(state: ptr<function, u32>, lam: f32) -> u32 {
 // uniform with a short inverse-CDF walk. Large counts use the existing normal
 // approximation. This mode changes the draw sequence for a given seed.
 fn poisson_single(state: ptr<function, u32>, lam: f32) -> u32 {
+    if lam <= 0.0 {
+        return 0u;
+    }
     if lam >= 30.0 {
         return poisson_sample(state, lam);
     }
@@ -203,11 +212,25 @@ struct LayerInterval {
     fraction: f32,
 }
 
+fn read_axis(pt: u32, ch: u32, use_shared: bool) -> f32 {
+    if use_shared {
+        return sh_axis[ch * 256u + pt];
+    }
+    return axis[pt][ch];
+}
+
+fn read_layer(pt: u32, ch: u32, sl: u32, use_shared: bool) -> f32 {
+    if use_shared {
+        return sh_layers[ch * 768u + pt * 3u + sl];
+    }
+    return layers[pt * 3u + sl][ch];
+}
+
 // All three layers of a channel share one density axis.
-fn layer_interval(q: f32, ch: u32) -> LayerInterval {
+fn layer_interval(q: f32, ch: u32, use_shared: bool) -> LayerInterval {
     let np = params.n_points;
-    let a_first = axis[0u][ch];
-    let a_last = axis[np - 1u][ch];
+    let a_first = read_axis(0u, ch, use_shared);
+    let a_last = read_axis(np - 1u, ch, use_shared);
     if q <= a_first {
         return LayerInterval(0u, 0u, 0.0);
     }
@@ -218,8 +241,8 @@ fn layer_interval(q: f32, ch: u32) -> LayerInterval {
     var lo = 0u;
     var hi = np;
     while lo < hi {
-        let mid = (lo + hi) / 2u;
-        if axis[mid][ch] <= q {
+        let mid = (lo + hi) >> 1u;
+        if read_axis(mid, ch, use_shared) <= q {
             lo = mid + 1u;
         } else {
             hi = mid;
@@ -227,8 +250,8 @@ fn layer_interval(q: f32, ch: u32) -> LayerInterval {
     }
     let h = min(lo, np - 1u);
     let l = h - 1u;
-    let ax_lo = axis[l][ch];
-    let ax_hi = axis[h][ch];
+    let ax_lo = read_axis(l, ch, use_shared);
+    let ax_hi = read_axis(h, ch, use_shared);
     let dx = ax_hi - ax_lo;
     var t = 0.0;
     if dx != 0.0 {
@@ -237,17 +260,72 @@ fn layer_interval(q: f32, ch: u32) -> LayerInterval {
     return LayerInterval(l, h, t);
 }
 
-fn interp_layer(interval: LayerInterval, ch: u32, sl: u32) -> f32 {
-    let v_lo = layers[interval.lo * 3u + sl][ch];
+fn interp_layer(interval: LayerInterval, ch: u32, sl: u32, use_shared: bool) -> f32 {
+    let v_lo = read_layer(interval.lo, ch, sl, use_shared);
     if interval.lo == interval.hi {
         return v_lo;
     }
-    let v_hi = layers[interval.hi * 3u + sl][ch];
+    let v_hi = read_layer(interval.hi, ch, sl, use_shared);
     return v_lo + interval.fraction * (v_hi - v_lo);
 }
 
+fn grain_channel(d_in: f32, ch: u32, pix_hash: u32, use_shared: bool) -> f32 {
+    let interval = layer_interval(params.sign * d_in, ch, use_shared);
+    let gu = params.grain_uniformity[ch];
+    let seed_ch = select(ch, 0u, params.monochrome != 0u);
+    var sum = 0.0;
+    for (var sl = 0u; sl < 3u; sl = sl + 1u) {
+        let sp = sl_params[ch * 3u + sl];
+        let dmax = sp.x;
+        let od_particle = sp.y;
+        let particles = sp.z;
+        let dmin_sl = sp.w;
+        let value = interp_layer(interval, ch, sl, use_shared) + dmin_sl;
+        let p = clamp(value / dmax, 1e-6, 1.0 - 1e-6);
+        let saturation = 1.0 - p * gu * (1.0 - 1e-6);
+        let lambda = particles / saturation;
+        let layer_seed = seed_ch + sl * 10u + params.base_seed;
+        var rng = splitmix32(layer_seed) ^ pix_hash;
+        var developed: u32;
+        if params.fast_sampling == 1u {
+            developed = poisson_single(&rng, lambda * p);
+        } else {
+            let n_seeds = poisson_sample(&rng, lambda);
+            developed = binomial_sample(&rng, n_seeds, p);
+        }
+        sum = sum + f32(developed) * od_particle * saturation;
+    }
+    return sum - params.density_min[ch];
+}
+
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let use_shared = params.n_points <= 256u;
+    if use_shared {
+        if lid.x < params.n_points {
+            let a = axis[lid.x];
+            sh_axis[lid.x] = a.x;
+            sh_axis[256u + lid.x] = a.y;
+            sh_axis[512u + lid.x] = a.z;
+            let src = lid.x * 3u;
+            let l0 = layers[src];
+            let l1 = layers[src + 1u];
+            let l2 = layers[src + 2u];
+            sh_layers[src] = l0.x;
+            sh_layers[src + 1u] = l1.x;
+            sh_layers[src + 2u] = l2.x;
+            sh_layers[768u + src] = l0.y;
+            sh_layers[768u + src + 1u] = l1.y;
+            sh_layers[768u + src + 2u] = l2.y;
+            sh_layers[1536u + src] = l0.z;
+            sh_layers[1536u + src + 1u] = l1.z;
+            sh_layers[1536u + src + 2u] = l2.z;
+        }
+        workgroupBarrier();
+    }
     let idx = gid.x;
     if idx >= params.n_pixels {
         return;
@@ -257,36 +335,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // banded exports reproduce the whole-frame noise field exactly;
     // buffer addressing above stays band-local.
     let seed_idx = params.pixel_offset + (idx / params.tile_width) * params.full_width + idx % params.tile_width;
-    for (var ch = 0u; ch < 3u; ch = ch + 1u) {
-        let d_in = density_cmy[base + ch];
-        let interval = layer_interval(params.sign * d_in, ch);
-        let gu = params.grain_uniformity[ch];
-        var sum = 0.0;
-        for (var sl = 0u; sl < 3u; sl = sl + 1u) {
-            let sp = sl_params[ch * 3u + sl];
-            let dmax = sp.x;
-            let od_particle = sp.y;
-            let particles = sp.z;
-            let dmin_sl = sp.w;
-            let value = interp_layer(interval, ch, sl) + dmin_sl;
-            let p = clamp(value / dmax, 1e-6, 1.0 - 1e-6);
-            let saturation = 1.0 - p * gu * (1.0 - 1e-6);
-            let lambda = particles / saturation;
-            var seed_ch = ch;
-            if params.monochrome != 0u {
-                seed_ch = 0u;
-            }
-            let layer_seed = seed_ch + sl * 10u + params.base_seed;
-            var rng = splitmix32(layer_seed) ^ splitmix32(seed_idx);
-            var developed: u32;
-            if params.fast_sampling == 1u {
-                developed = poisson_single(&rng, lambda * p);
-            } else {
-                let n_seeds = poisson_sample(&rng, lambda);
-                developed = binomial_sample(&rng, n_seeds, p);
-            }
-            sum = sum + f32(developed) * od_particle * saturation;
-        }
-        density_cmy[base + ch] = sum - params.density_min[ch];
+    let pix_hash = splitmix32(seed_idx);
+    let d0 = density_cmy[base];
+    let d1 = density_cmy[base + 1u];
+    let d2 = density_cmy[base + 2u];
+    if params.monochrome == 2u && d0 == d1 && d1 == d2 {
+        let out0 = grain_channel(d0, 0u, pix_hash, use_shared);
+        density_cmy[base] = out0;
+        density_cmy[base + 1u] = out0;
+        density_cmy[base + 2u] = out0;
+        return;
     }
+    density_cmy[base] = grain_channel(d0, 0u, pix_hash, use_shared);
+    density_cmy[base + 1u] = grain_channel(d1, 1u, pix_hash, use_shared);
+    density_cmy[base + 2u] = grain_channel(d2, 2u, pix_hash, use_shared);
 }

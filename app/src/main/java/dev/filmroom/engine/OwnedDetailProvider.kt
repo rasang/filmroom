@@ -426,6 +426,7 @@ class OwnedDetailSession internal constructor(
                 }
                 currentCoroutineContext().ensureActive();checkCurrent()
                 val bitmap=Bitmap.createBitmap(sample.width,sample.height,Bitmap.Config.ARGB_8888)
+                bitmap.setHasAlpha(false)
                 ownedBitmap=bitmap
                 output.rewind()
                 if(rgba8Output){
@@ -446,6 +447,7 @@ class OwnedDetailSession internal constructor(
                 }
                 }
                 currentCoroutineContext().ensureActive();checkCurrent()
+                runCatching { bitmap.prepareToDraw() }
                 timing.mark(DetailTimingPoint.CONVERSION_END)
                 DetailTile(key,core,sample,bitmap,response.getJSONObject("backend").getBoolean("cpuFallback"),
                     response.getJSONObject("backend").getString("actualBackend"),response.getJSONObject("backend").getString("reason"),response.getString("quality"),timing)

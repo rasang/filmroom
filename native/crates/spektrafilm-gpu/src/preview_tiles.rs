@@ -156,7 +156,11 @@ impl WgpuBackend {
 
 #[cfg(not(feature = "resource-audit"))]
 fn original_plane_limit(pixels: usize) -> u64 {
-    if (1..=crate::ORIGINAL_PATCH_PIXELS as usize).contains(&pixels) { pixels as u64 * 12 } else { 0 }
+    if (1..=crate::ORIGINAL_PATCH_PIXELS as usize).contains(&pixels) {
+        (pixels as u64 * 12).next_multiple_of(wgpu::MAP_ALIGNMENT)
+    } else {
+        0
+    }
 }
 
 pub(super) fn replaying(device: &Device) -> bool {

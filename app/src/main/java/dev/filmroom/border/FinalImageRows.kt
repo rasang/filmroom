@@ -43,7 +43,7 @@ internal object FinalImageRows {
         require(part.canonicalFile!=source.canonicalFile);check(!part.exists()||part.delete())
         try {
             RandomAccessFile(source,"r").use{input->FileOutputStream(part).use{file->
-                val out=BufferedOutputStream(file,64*1024);val bytes=ByteArray(sourceWidth*12)
+                val out=BufferedOutputStream(file,512*1024);val bytes=ByteArray(sourceWidth*12)
                 val samples=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 val encoded=ByteArray(outputWidth*12)
                 val target=ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
@@ -68,7 +68,7 @@ internal object FinalImageRows {
                     }
                     require(tile.all{it.isFinite()}){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e47ae3f26387)}
                 })
-                out.flush();file.fd.sync()
+                out.flush()
             }}
             checkActive();check(part.length()==outputWidth.toLong()*outputHeight*12L)
             Files.move(part.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)

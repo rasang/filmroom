@@ -24,12 +24,34 @@ impl FrontKernel {
     pub(super) fn new(gpu: &WgpuBackend, front: &crate::FrontPass<'_>) -> Self {
         let read = Storage { read_only: true };
         let write = Storage { read_only: false };
-        let (shader, matrix, lut_size, lut) = match front {
+        let (shader, matrix, lut_size, mono, lut) = match front {
             crate::FrontPass::Hanatos2025 {
                 tc_lut,
                 rgb_to_adapted_xyz,
             } => {
-                let buffer =
+                let is_mono = tc_lut.data.len() >= 3
+                    && tc_lut.data.len() % 3 == 0
+                    && tc_lut
+                        .data
+                        .chunks_exact(3)
+                        .all(|c| c[0] == c[1] && c[1] == c[2]);
+                let buffer = if is_mono {
+                    gpu.tables
+                        .upload("tc_lut_mono", bytemuck::cast_slice(&tc_lut.data), || {
+                            let values: Vec<f32> = tc_lut
+                                .data
+                                .chunks_exact(3)
+                                .map(|c| c[0] as f32)
+                                .collect();
+                            gpu.device.census_create_buffer_init(
+                                &wgpu::util::BufferInitDescriptor {
+                                    label: Some("tc_lut_mono"),
+                                    contents: bytemuck::cast_slice(&values),
+                                    usage: wgpu::BufferUsages::STORAGE,
+                                },
+                            )
+                        })
+                } else {
                     gpu.tables
                         .upload("tc_lut", bytemuck::cast_slice(&tc_lut.data), || {
                             let values: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
@@ -40,19 +62,26 @@ impl FrontKernel {
                                     usage: wgpu::BufferUsages::STORAGE,
                                 },
                             )
-                        });
+                        })
+                };
                 let shader = gpu.cached_pipeline(
                     include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
                     &[Uniform, read, read, write],
                 );
-                (shader, rgb_to_adapted_xyz, tc_lut.size as u32, Some(buffer))
+                (
+                    shader,
+                    rgb_to_adapted_xyz,
+                    tc_lut.size as u32,
+                    u32::from(is_mono),
+                    Some(buffer),
+                )
             }
             crate::FrontPass::Mallett2019 { matrix } => {
                 let shader = gpu.cached_pipeline(
                     include_str!("../../spektrafilm-shaders/wgsl/mallett_rgb_to_raw.wgsl"),
                     &[Uniform, read, write],
                 );
-                (shader, matrix, 0, None)
+                (shader, matrix, 0, 0, None)
             }
         };
         let columns = std::array::from_fn(|c| {
@@ -67,7 +96,7 @@ impl FrontKernel {
             width: 0,
             height: 0,
             lut_size,
-            _pad: 0,
+            _pad: mono,
             columns,
         };
         Self {
@@ -223,8 +252,9 @@ pub(super) mod boxes {
         downsample: Option<CachedPipelineRef>,
         method: Method,
         factor: u32,
-        // One completed scratch plane. A shape change cannot accumulate
+        // Completed scratch planes. A shape change cannot accumulate
         // old and new surfaces. Never share a mapping between dispatches.
+        input_scratch: Option<AuditBuffer>,
         scratch: Option<AuditBuffer>,
     }
 
@@ -258,6 +288,7 @@ pub(super) mod boxes {
             downsample,
             method,
             factor,
+            input_scratch: None,
             scratch: None,
         }))
     }
@@ -297,14 +328,16 @@ pub(super) mod boxes {
             }
             let n = w.checked_mul(h)?;
             let bytes = u64::from(n) * 12;
+            let align_map = |v: u64| v.next_multiple_of(wgpu::MAP_ALIGNMENT);
+            let mapped_bytes = align_map(bytes);
             let limit = gpu.device.limits();
             let groups =
                 point_dispatch_groups(n as u64, limit.max_compute_workgroups_per_dimension)?;
             let d = self.factor;
             let (rw, rh) = (w.div_ceil(d), h.div_ceil(d));
             if n == 0 || n > 1024 * 1024
-                || bytes > gpu.max_storage_buffer_binding_size()
-                || bytes > limit.max_buffer_size
+                || mapped_bytes > gpu.max_storage_buffer_binding_size()
+                || mapped_bytes > limit.max_buffer_size
                 || rw.max(rh).div_ceil(16) > limit.max_compute_workgroups_per_dimension
                 || data.len() != n as usize * 3
                 || !checked.map_or_else(|| crate::finite_f32(data), |v| {
@@ -339,17 +372,33 @@ pub(super) mod boxes {
                     *device == gpu.device && buffer.size() == bytes
                         && buffer.usage().contains(if mapped { common } else { Usage::COPY_SRC })
                 });
-            let a = if mapped && prepared.is_some() {
+            let prepared_primary = mapped && prepared.is_some();
+            let a = if prepared_primary {
                 prepared.take()?.1
             } else if mapped {
-                let a = plane("front_input", bytes, common | Usage::MAP_WRITE, true);
-                a.slice(..)
-                    .get_mapped_range_mut()
-                    .copy_from_slice(bytemuck::cast_slice(data));
-                a.unmap();
-                a
+                if let Some(a) = self.input_scratch.take().filter(|buf| buf.size() >= mapped_bytes) {
+                    let slice = a.slice(..mapped_bytes);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Write, move |r| { let _ = tx.send(r); });
+                    gpu.await_maps(&rx, 1);
+                    slice.get_mapped_range_mut()[..bytes as usize]
+                        .copy_from_slice(bytemuck::cast_slice(data));
+                    a.unmap();
+                    a
+                } else {
+                    let a = plane("front_input", mapped_bytes, common | Usage::MAP_WRITE, true);
+                    a.slice(..mapped_bytes)
+                        .get_mapped_range_mut()[..bytes as usize]
+                        .copy_from_slice(bytemuck::cast_slice(data));
+                    a.unmap();
+                    a
+                }
             } else {
-                let a = plane("front_input", bytes, common, false);
+                let a = self
+                    .input_scratch
+                    .take()
+                    .filter(|buf| buf.size() >= bytes)
+                    .unwrap_or_else(|| plane("front_input", bytes, common, false));
                 if prepared.is_none() {
                     gpu.queue
                         .census_write_buffer(&a, 0, bytemuck::cast_slice(data));
@@ -357,14 +406,15 @@ pub(super) mod boxes {
                 a
             };
             let upload_ms = upload.elapsed().as_secs_f64() * 1000.;
+            let b_size = if mapped { mapped_bytes } else { bytes };
             let b = self
                 .scratch
                 .take()
-                .filter(|b| b.size() >= bytes)
+                .filter(|b| b.size() >= b_size)
                 .unwrap_or_else(|| {
                     plane(
                         "front_raw",
-                        bytes,
+                        b_size,
                         if mapped {
                             common | Usage::MAP_READ
                         } else {
@@ -397,7 +447,7 @@ pub(super) mod boxes {
                 bytes
             } else {
                 let job = self.downsample.as_ref()?;
-                let params = gpu.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let params = gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
                     label: Some("front_box"),
                     usage: Usage::UNIFORM,
                     contents: bytemuck::cast_slice(&[w, h, rw, rh, d, 0, 0, 0]),
@@ -423,8 +473,9 @@ pub(super) mod boxes {
                     u64::from(rw * rh) * 12
                 }
             };
+            let reduced_map = align_map(reduced);
             let staging = (!mapped).then(|| {
-                plane("front_readback", reduced, Usage::MAP_READ | Usage::COPY_DST, false)
+                plane("front_readback", reduced_map, Usage::MAP_READ | Usage::COPY_DST, false)
             });
             let target = staging.as_ref().unwrap_or(&b);
             if matches!(self.method, Method::Boosted(_) | Method::Exact) {
@@ -440,7 +491,7 @@ pub(super) mod boxes {
                 completed: false,
             };
             let mut submission = gpu.submit_tracked(encoder.finish());
-            let slice = target.slice(..reduced);
+            let slice = target.slice(..reduced_map);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
@@ -461,7 +512,7 @@ pub(super) mod boxes {
             let copy = Instant::now();
             let result = {
                 let guard = slice.get_mapped_range();
-                let pixels: &[f32] = bytemuck::cast_slice(&guard);
+                let pixels: &[f32] = bytemuck::cast_slice(&guard[..reduced as usize]);
                 match self.method {
                     Method::Boosted(_) | Method::Exact => {
                         // The only submission and map are confirmed. Only this
@@ -480,6 +531,9 @@ pub(super) mod boxes {
             };
             target.unmap();
             if matches!(self.method, Method::Boosted(_) | Method::Exact) && !gpu.is_healthy() { return None; }
+            if !prepared_primary {
+                self.input_scratch = Some(a);
+            }
             self.scratch = Some(b);
             THREAD_TRANSFER_MS.with(|v| {
                 let [setup, upload, read] = v.get();

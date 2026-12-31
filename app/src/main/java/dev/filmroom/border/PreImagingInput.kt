@@ -103,9 +103,11 @@ object PreImagingInput {
         },compose={y,a,b,fy,row->inputRow(s,effective,imprint,map,y,a,b,fy,row)},write={_,row->row.forEach(output::putFloat)})
         checkActive();output.rewind();return LinearPreview(s.outputWidth,s.outputHeight,output)
     }
-    internal fun restoreHoleRow(s:BorderSnapshot,raster:BorderRaster,y:Int,row:FloatArray) {
+    internal fun restoreHoleRow(s:BorderSnapshot,raster:BorderRaster,y:Int,row:FloatArray):Boolean {
         val matte=matte(s)
-        for(x in 0 until s.outputWidth){val h=hole(s,raster,x,y);if(h>0)for(c in 0..2)row[x*3+c]=(row[x*3+c]*(1-h)+matte*h).toFloat()}
+        var changed=false
+        for(x in 0 until s.outputWidth){val h=hole(s,raster,x,y);if(h>0){changed=true;for(c in 0..2)row[x*3+c]=(row[x*3+c]*(1-h)+matte*h).toFloat()}}
+        return changed
     }
     /** Only clear/perforation pixels are masked here. No photograph, rail, text or date
      * is overlaid after imaging, and neutral mattes are invariant across output primaries. */
@@ -141,13 +143,13 @@ object PreImagingInput {
         val part=File(destination.parentFile,destination.name+".part")
         require(part.canonicalFile!=source.canonicalFile);check(!part.exists() || part.delete())
         try {
-            source.inputStream().buffered(65536).use{input->FileOutputStream(part).use{file->
-                val output=BufferedOutputStream(file,65536);val bytes=ByteArray(s.outputWidth*12);val row=FloatArray(s.outputWidth*3)
+            source.inputStream().buffered(512*1024).use{input->FileOutputStream(part).use{file->
+                val output=BufferedOutputStream(file,512*1024);val bytes=ByteArray(s.outputWidth*12);val row=FloatArray(s.outputWidth*3)
                 val data=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 val stream=DataInputStream(input)
                 onProgress?.invoke(0,s.outputHeight)
-                repeat(s.outputHeight){y->checkActive();stream.readFully(bytes);data.position(0);data.get(row);require(row.all{it.isFinite()});restoreHoleRow(s,raster,y,row);data.position(0);data.put(row);output.write(bytes);onProgress?.invoke(y+1,s.outputHeight)}
-                output.flush();file.fd.sync()
+                repeat(s.outputHeight){y->checkActive();stream.readFully(bytes);data.position(0);data.get(row);require(row.all{it.isFinite()});if(restoreHoleRow(s,raster,y,row)){data.position(0);data.put(row)};output.write(bytes);onProgress?.invoke(y+1,s.outputHeight)}
+                output.flush()
             }}
             checkActive();check(part.length()==s.outputBytes)
             Files.move(part.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)

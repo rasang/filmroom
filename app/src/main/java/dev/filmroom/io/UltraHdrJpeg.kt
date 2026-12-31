@@ -54,15 +54,26 @@ internal object UltraHdrJpeg {
         require(ceiling.isFinite() && ceiling > 0f)
         val row = ByteArray(width * 12)
         val values = ByteBuffer.wrap(row).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-        DataInputStream(source.inputStream().buffered()).use { input ->
-            destination.outputStream().buffered().use { out ->
+        val floats = FloatArray(width * 3)
+        DataInputStream(source.inputStream().buffered(512 * 1024)).use { input ->
+            destination.outputStream().buffered(512 * 1024).use { out ->
                 repeat(height) { y ->
                     checkActive()
                     input.readFully(row)
-                    for (i in 0 until values.capacity()) {
-                        val value = values.get(i)
+                    values.position(0)
+                    values.get(floats)
+                    var clamped = false
+                    for (i in floats.indices) {
+                        val value = floats[i]
                         if (!value.isFinite()) throw IOException("Nonfinite HDR render")
-                        if (value > ceiling) values.put(i, ceiling)
+                        if (value > ceiling) {
+                            floats[i] = ceiling
+                            clamped = true
+                        }
+                    }
+                    if (clamped) {
+                        values.position(0)
+                        values.put(floats)
                     }
                     out.write(row)
                     onRow(y + 1)
@@ -224,8 +235,8 @@ internal object UltraHdrJpeg {
             samples.position(0)
             samples.get(dest, 0, count * 3)
         }
-        DataInputStream(sdr.inputStream().buffered()).use { sdrInput ->
-            (if (single) null else DataInputStream(hdr.inputStream().buffered())).use { hdrInput ->
+        DataInputStream(sdr.inputStream().buffered(512 * 1024)).use { sdrInput ->
+            (if (single) null else DataInputStream(hdr.inputStream().buffered(512 * 1024))).use { hdrInput ->
                 repeat(height) { y ->
                     checkActive()
                     val rowOffset = mapIndex(y, height, mapHeight) * mapWidth

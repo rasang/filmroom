@@ -48,11 +48,33 @@ impl Shape {
         u64::from(band)*u64::from(self.width.div_ceil(self.core_width))+u64::from(x/self.core_width)*u64::from(self.core_rows.min(self.height-band))+u64::from(y-band)
     }
 }
-#[derive(Clone)] struct Entry {key:Identity,shape:Shape,proof_digest:String}
+/// Conservative O(1) miss hint: every field strictly participates in the
+/// FilmLog prefix key, so a hint mismatch guarantees a cache miss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixHint {
+    pub width: u32,
+    pub height: u32,
+    pub film_stock: String,
+    pub format_bits: u32,
+    pub exposure_bits: u32,
+    pub camera_diffusion: bool,
+    pub auto_exposure: bool,
+}
+
+#[derive(Clone)] struct Entry {key:Identity,shape:Shape,proof_digest:String,hint:Option<PrefixHint>}
 #[derive(Default)] struct State {root:Option<PathBuf>,entry:Option<Entry>}
 fn global()->&'static Mutex<State>{static CACHE:OnceLock<Mutex<State>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(State::default()))}
 pub(crate) fn definitely_empty() -> bool {
     global().try_lock().is_ok_and(|state| state.entry.is_none())
+}
+fn entry_misses_hint(entry: &Entry, hint: &PrefixHint) -> bool {
+    entry.key.dimensions() != (hint.width, hint.height)
+        || entry.hint.as_ref().is_some_and(|h| h != hint)
+}
+pub(crate) fn definitely_misses(hint: &PrefixHint) -> bool {
+    global().try_lock().is_ok_and(|state| {
+        state.entry.as_ref().is_none_or(|e| entry_misses_hint(e, hint))
+    })
 }
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"Invalid reusable FilmLog")}
 fn check(c:&mut impl FnMut()->bool)->io::Result<()>{if c(){Err(io::ErrorKind::Interrupted.into())}else{Ok(())}}
@@ -106,6 +128,24 @@ impl RowProof<'_> {
         w.hash.update(&digest);
         w.count += 1;
         *self.bytes_written += 32;
+    }
+
+    pub(crate) fn record_row(&mut self, y: u32, row_bytes: &[u8]) {
+        if self.writer.failed {
+            return;
+        }
+        let cw = self.shape.core_width;
+        let expected = self.shape.width as usize * 12;
+        if row_bytes.len() != expected {
+            self.writer.failed = true;
+            return;
+        }
+        let step = cw as usize * 12;
+        let mut x = 0u32;
+        for chunk in row_bytes.chunks(step) {
+            self.record(x, y, chunk);
+            x += cw;
+        }
     }
 }
 struct Reader {file:File,proofs:Vec<u8>,row:Vec<u8>}
@@ -164,7 +204,7 @@ impl VerifiedRows<'_> {
     }
 }
 
-pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Option<Identity>,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
+pub(crate) struct Lease<'a>{state:MutexGuard<'a,State>,_lock:File,key:Option<Identity>,hint:Option<PrefixHint>,shape:Shape,reserve:u64,writer:Option<Writer>,reader:Option<Reader>,pending:Option<String>,complete:bool,read_bytes:u64,write_bytes:u64}
 impl Lease<'static>{
     pub(crate) fn matching(data:&Path,key:Identity,shape:Shape)->Option<Self>{
         let root=cache_root(data)?;
@@ -174,25 +214,34 @@ impl Lease<'static>{
         if state.root.as_deref()!=Some(&root) || entry.key!=key || entry.shape!=shape {return None;}
         let lock=process_lock(&root).ok()?;
         if !admitted(free(&root),reserve,0){return None;}
-        Some(Self{state,_lock:lock,key:Some(key),shape,reserve,writer:None,reader:None,
+        Some(Self{state,_lock:lock,key:Some(key),hint:None,shape,reserve,writer:None,reader:None,
             pending:None,complete:false,read_bytes:0,write_bytes:0})
     }
     // A fresh job may produce proofs while its source hash is still running.
     // Never serve a hit or publish an image until the real identity is bound.
-    pub(crate) fn open_cold(data: &Path, shape: Shape) -> Option<Self> {
-        Self::acquire(global(), &cache_root(data)?, None, shape, crate::export_reuse::disk_reserve()?).ok()
+    pub(crate) fn open_cold(data: &Path, shape: Shape, hint: Option<PrefixHint>) -> Option<Self> {
+        Self::acquire(global(), &cache_root(data)?, None, hint, shape, crate::export_reuse::disk_reserve()?).ok()
     }
     pub(crate) fn open(data:&Path,key:Identity,shape:Shape)->Option<Self>{let reserve=crate::export_reuse::disk_reserve()?;Self::open_in(global(),&cache_root(data)?,key,shape,reserve).ok()}
 }
 impl<'a> Lease<'a>{
-    fn open_in(state:&'a Mutex<State>,root:&Path,key:Identity,shape:Shape,reserve:u64)->io::Result<Self>{
-        Self::acquire(state, root, Some(key), shape, reserve)
+    pub(crate) fn set_hint(&mut self, hint: PrefixHint) {
+        self.hint = Some(hint);
     }
-    fn acquire(state: &'a Mutex<State>, root: &Path, key: Option<Identity>, shape: Shape, reserve: u64) -> io::Result<Self> {
+    fn open_in(state:&'a Mutex<State>,root:&Path,key:Identity,shape:Shape,reserve:u64)->io::Result<Self>{
+        Self::acquire(state, root, Some(key), None, shape, reserve)
+    }
+    fn acquire(state: &'a Mutex<State>, root: &Path, key: Option<Identity>, hint: Option<PrefixHint>, shape: Shape, reserve: u64) -> io::Result<Self> {
         shape.proof_bytes().ok_or_else(invalid)?;
         let mut state=state.try_lock().map_err(|_|io::Error::from(io::ErrorKind::WouldBlock))?;
         // Recheck under the lock. Losing a race only disables optional reuse.
-        if key.is_none() && state.entry.is_some() { return Err(io::ErrorKind::WouldBlock.into()); }
+        if key.is_none() {
+            if let Some(entry) = state.entry.as_ref() {
+                if !hint.as_ref().is_some_and(|h| entry_misses_hint(entry, h)) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
+        }
         let lock=OWNER.open(root,true)?;
         if state.root.as_deref()!=Some(root){
             // Switching test/app roots must not delete another process's lease.
@@ -205,7 +254,7 @@ impl<'a> Lease<'a>{
         }
         if state.entry.as_ref().is_none_or(|e|Some(&e.key)!=key.as_ref()||e.shape!=shape){retire(&mut state)?;}
         if !admitted(free(root),reserve,0){retire(&mut state)?;return Err(io::ErrorKind::StorageFull.into());}
-        Ok(Self{state,_lock:lock,key,shape,reserve,writer:None,reader:None,pending:None,complete:false,read_bytes:0,write_bytes:0})
+        Ok(Self{state,_lock:lock,key,hint,shape,reserve,writer:None,reader:None,pending:None,complete:false,read_bytes:0,write_bytes:0})
     }
     pub(crate) fn bind_cold(&mut self, key: Identity) -> io::Result<()> {
         if self.key.is_some() || self.reader.is_some() || self.state.entry.is_some() {
@@ -292,7 +341,7 @@ impl<'a> Lease<'a>{
             if !admitted(free(self.root()),self.reserve,0){return Err(io::ErrorKind::StorageFull.into());}
             fs::rename(source,self.path())?;fs::rename(self.root().join("pending.proof"),self.root().join("proof.bin"))?;
             File::open(self.root())?.sync_all()?;check(c)?;
-            self.state.entry=Some(Entry{key,shape:self.shape,proof_digest:digest});self.complete=true;Ok(true)
+            self.state.entry=Some(Entry{key,shape:self.shape,proof_digest:digest,hint:self.hint.clone()});self.complete=true;Ok(true)
         })();
         match result{Ok(value)=>value,Err(_)=>{self.invalidate();false}}
     }
@@ -343,7 +392,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     fn cold_proofs_require_a_verified_identity_and_never_evict_a_hit() {
         let t = Temp::new();
         let state = Mutex::new(State::default());
-        let cold = || Lease::acquire(&state, &t.root(), None, shape(), 1);
+        let cold = || Lease::acquire(&state, &t.root(), None, None, shape(), 1);
         {
             let mut lease = cold().unwrap();
             assert!(!lease.load(&mut || false));
@@ -459,7 +508,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         let planning=include_str!("../../../../app/src/main/java/dev/filmroom/engine/ExportPlanning.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         let queue=include_str!("../../../../app/src/main/java/dev/filmroom/export/ExportQueue.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         assert!(planning.contains("privateconstvalAPP_RESERVE=64L*1024*1024"));
-        assert!(queue.contains("vallinked=ExportSnapshotCopy.link(sourceFile,snapshot,sourceKey)"));
+        assert!(queue.contains("ExportSnapshotCopy.link(sourceFile,snapshot,sourceKey)"));
         assert!(queue.contains("valcaptureReserve=Math.addExact(if(linked)0Lelsebytes,64L*1024*1024+reservedBytes.get())"));
         assert!(queue.contains("if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw"));
         let optional_growth=crate::export_reuse::MAX_DISK_BYTES.checked_add(MAX_PROOF_BYTES).unwrap();

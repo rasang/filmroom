@@ -26,7 +26,8 @@ fn rgb(argb: u32, lut: &[f32; 256]) -> [f32; 3] {
 // band. Subtracting the rectangle's origin makes its transform local.
 fn pack(src: &[i32], width: usize, rows: usize, orientation: i32,
         first: usize, dst: &mut [f32], lut: &[f32; 256]) {
-    for (row, line) in dst.chunks_exact_mut(width * 3).enumerate() {
+    use rayon::prelude::*;
+    let pack_row = |(row, line): (usize, &mut [f32])| {
         let y = first + row;
         let raw = match orientation {
             1 | 2 => y * width,
@@ -41,6 +42,11 @@ fn pack(src: &[i32], width: usize, rows: usize, orientation: i32,
             let index = raw + (if backwards { width - 1 - x } else { x }) * step;
             out.copy_from_slice(&rgb(src[index] as u32, lut));
         }
+    };
+    if dst.len() >= 65_536 {
+        dst.par_chunks_exact_mut(width * 3).enumerate().for_each(pack_row);
+    } else {
+        dst.chunks_exact_mut(width * 3).enumerate().for_each(pack_row);
     }
 }
 
