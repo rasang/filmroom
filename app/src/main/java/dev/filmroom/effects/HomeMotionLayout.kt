@@ -36,7 +36,7 @@ internal class HomeMotionStage(
             if (field == value) return
             field = value
             // Also restore after a reversal where the parent already has its final bounds.
-            if (!value) requestLayout()
+            if (!value && (player.width != width || player.height != height)) requestLayout()
         }
 
     init {

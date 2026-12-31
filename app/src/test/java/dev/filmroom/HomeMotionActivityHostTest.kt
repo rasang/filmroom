@@ -148,7 +148,7 @@ class HomeMotionActivityHostTest {
             if(action==MotionEvent.ACTION_DOWN)downTime=now
             val event=if(action==MotionEvent.ACTION_POINTER_DOWN) {
                 val properties=Array(2){i->MotionEvent.PointerProperties().apply{id=i;toolType=MotionEvent.TOOL_TYPE_FINGER}}
-                val positions=Array(2){i->MotionEvent.PointerCoords().apply{this.x=x+60f*i;y=100f;pressure=1f;size=1f}}
+                val positions=Array(2){i->MotionEvent.PointerCoords().apply{this.x=x+60f*i;this.y=y;pressure=1f;size=1f}}
                 MotionEvent.obtain(downTime,now,action or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,
                     properties,positions,0,0,1f,1f,0,0,0,0)
             } else MotionEvent.obtain(downTime,now,action,x,y,0)
@@ -185,11 +185,16 @@ class HomeMotionActivityHostTest {
                 assertFalse(press.held || press.waiting)
                 assertTrue(player.isPlaying)
             }
+            set(a, "homeMotionRequestedAutoplay", true)
             swipe(100f, 210f)
+            assertEquals(View.INVISIBLE, panel.visibility)
             swipe(210f, 100f)
+            assertEquals(View.VISIBLE, panel.visibility)
+            assertEquals(true, field(a, "homeMotionRequestedAutoplay"))
             press.send(MotionEvent.ACTION_DOWN)
             press.send(MotionEvent.ACTION_UP)
             assertFalse(player.isPlaying)
+            assertEquals(false, field(a, "homeMotionRequestedAutoplay"))
         } finally {
             set(a, "homeMotion", null)
             player.close()

@@ -858,6 +858,11 @@ class MainActivity:ComponentActivity() {
             player.isPlaying, player.saveViewport().scale)
     }
 
+    private fun stopTouchPlayback() {
+        homeMotionRequestedAutoplay = false
+        homeMotion?.takeIf { it.isPlaying }?.showCover()
+    }
+
     private fun handleHomeMotionTouch(event:MotionEvent):Boolean {
         if(model.state.value.compare){cancelHomeMotionHold();homeMotion?.cancelViewportGesture();return false}
         val live=homeMotion.takeIf{liveOwnsViewport()}
@@ -866,8 +871,7 @@ class MainActivity:ComponentActivity() {
             MotionEvent.ACTION_DOWN->{
                 // A down can become a panel swipe. Let playback continue until
                 // the tap is confirmed. A claimed swipe ends this stream with CANCEL.
-                homeMotionRequestedAutoplay=false
-                if (live?.isPlaying != true || !canSwipePreview()) homeMotion?.showCover()
+                if (!canSwipePreview()) stopTouchPlayback()
                 cancelHomeMotionHold()
                 homeMotionHeld=false
                 homeMotionDownX=event.x;homeMotionDownY=event.y
@@ -902,11 +906,11 @@ class MainActivity:ComponentActivity() {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (homeMotionHold != null || homeMotionWaiting)
                     HomeMotionLog.record(HomeMotionEvent.REJECT, homeMotionKind, HomeMotionReason.MULTITOUCH)
-                if (!releaseHomeMotionHold() && live?.isPlaying == true) live.showCover()
+                if (!releaseHomeMotionHold()) stopTouchPlayback()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (releaseHomeMotionHold()) return true
-                if (event.actionMasked == MotionEvent.ACTION_UP && live?.isPlaying == true) live.showCover()
+                if (event.actionMasked == MotionEvent.ACTION_UP) stopTouchPlayback()
             }
         }
         // While a Live cover owns the picture, never pan/zoom an invisible ordinary preview.
