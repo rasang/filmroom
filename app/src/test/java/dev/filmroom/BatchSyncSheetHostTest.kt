@@ -3,10 +3,19 @@ package dev.filmroom
 import android.app.Activity
 import android.app.Application
 import android.app.Dialog
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
 import android.os.Looper
 import android.view.View
+import android.view.WindowManager
 import android.widget.ScrollView
 import androidx.activity.ComponentActivity
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
@@ -55,6 +64,79 @@ class BatchSyncSheetHostTest {
                 settle()
             }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test @Config(sdk = [29, 35])
+    fun dialogOwnsTransparentSystemBarsWithLightIcons() = withSheet {
+        val win = requireNotNull(dialog.window)
+        val flags = win.attributes.flags
+        assertTrue(flags and WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS != 0)
+        assertEquals(0, flags and (WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION or
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS))
+        assertEquals(Color.TRANSPARENT, win.navigationBarColor)
+        assertEquals(Color.TRANSPARENT, win.navigationBarDividerColor)
+        assertEquals(Color.TRANSPARENT, win.statusBarColor)
+        assertFalse(win.isNavigationBarContrastEnforced)
+        assertFalse(win.isStatusBarContrastEnforced)
+        val bars = WindowCompat.getInsetsController(win, win.decorView)
+        assertFalse(bars.isAppearanceLightNavigationBars)
+        assertFalse(bars.isAppearanceLightStatusBars)
+    }
+
+    @Test @Config(sdk = [35])
+    fun phoneSheetPaintsUnderBothBarsWithoutMovingControlsIntoThem() = checkSafeArea(0, 0, 26)
+
+    @Test @Config(sdk = [35], qualifiers = "w840dp-h680dp-land-mdpi")
+    fun wideSheetReservesSideAndTaskbarInsetsOnBothPages() = checkSafeArea(18, 42, 56)
+
+    private fun checkSafeArea(left: Int, right: Int, bottom: Int) = withSheet {
+        val sheet = view("sheet") as BatchSyncMotion
+        val host = sheet.parent as View
+        val top = 32
+        fun applyInsets(nav: Int) {
+            ViewCompat.dispatchApplyWindowInsets(host, WindowInsetsCompat.Builder()
+                .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, top, 0, 0))
+                .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(left, 0, right, nav))
+                .build())
+            settle()
+        }
+        fun checkPage(full: Boolean, details: Boolean, nav: Int) {
+            assertEquals(0, sheet.top)
+            assertEquals(host.height, sheet.bottom)
+            assertEquals(Color.rgb(36,36,36), (sheet.background as ColorDrawable).color)
+            assertTrue(sheet.clipToOutline)
+            val outline = Outline()
+            requireNotNull(sheet.outlineProvider).getOutline(sheet, outline)
+            val clip = Rect()
+            assertTrue(outline.getRect(clip))
+            if (full) assertEquals(0, clip.top) else assertTrue(clip.top > top)
+            assertTrue(clip.bottom >= host.height)
+            assertEquals(top, sheet.paddingTop)
+            assertEquals(nav, sheet.paddingBottom)
+            val page = view(if (details) "details" else "photos")
+            assertTrue(page.isShown)
+            assertEquals(left, page.left)
+            assertEquals(host.width - right, page.right)
+            fun bounds(tag: String) = view(tag).let { child ->
+                Rect(0, 0, child.width, child.height).also { sheet.offsetDescendantRectToMyCoords(child, it) }
+            }
+            assertTrue(bounds(if (details) "detail-handle" else "handle").top >= top)
+            assertTrue(bounds(if (details) "done" else "apply").bottom <= host.height - nav)
+        }
+        applyInsets(bottom)
+        checkPage(false, false, bottom)
+        tap("handle")
+        settle()
+        checkPage(true, false, bottom)
+        tap("choose")
+        settle()
+        checkPage(true, true, bottom)
+        applyInsets(48)
+        checkPage(true, true, 48)
+        tap("detail-handle")
+        settle()
+        checkPage(false, true, 48)
     }
 
     @Test fun sameWindowAndStableRowsDiscardTemporarySelectionThenApplyOnce() = withSheet {

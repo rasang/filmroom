@@ -109,7 +109,10 @@ class EffectGlRenderer(private val kind:EffectKind,private val source:Bitmap,pri
         val finderWidth=finder?.rasterWidth ?: width
         val finderHeight=finder?.rasterHeight ?: height
         val finderAspect=finder?.aspect ?: (result.width.toFloat()/result.height)
-        if(kind==EffectKind.OPTICAL_LEAK && (width!=marksWidth || height!=marksHeight)) {
+        val s=EffectTimeline.at(kind,timeMs,slow)
+        // The settled result never samples the finder overlays. Leave the cached
+        // dimensions untouched so replay still uploads them at the correct size.
+        if(kind==EffectKind.OPTICAL_LEAK && !s.showResult && (width!=marksWidth || height!=marksHeight)) {
             val marks=EffectTextures.marks(finderWidth,finderHeight,source.width.toFloat()/source.height,finderAspect)
             try {glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,textures[3]);GLUtils.texImage2D(GL_TEXTURE_2D,0,marks,0)
                 check(glGetError()==GL_NO_ERROR){"Viewfinder marks upload failed"}
@@ -137,7 +140,6 @@ class EffectGlRenderer(private val kind:EffectKind,private val source:Bitmap,pri
         glUniform1f(location("finderAspect"),finderAspect)
         glUniform1f(location("resultAspect"),result.width.toFloat()/result.height)
         glUniform1i(location("kind"),if(kind==EffectKind.LIGHT_TABLE)0 else 1)
-        val s=EffectTimeline.at(kind,timeMs,slow)
         glUniform4f(location("light"),s.gain,s.lamp,s.bloom,s.cool)
         glUniform4f(location("optical"),s.cover,s.settling,s.leak,s.leakDrift)
         glUniform1f(location("spill"),s.spill);glUniform1f(location("showResult"),if(s.showResult)1f else 0f)

@@ -26,7 +26,7 @@ internal class HomeMotionGestures(context: Context, private val viewport: HomeMo
             return true
         }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (!multiple && !scale.isInProgress) {
+            if (!multiple && !scale.isInProgress && viewport.scale() > 1f) {
                 viewport.pan(-dx,-dy); changed(viewport.scale(),true)
             }
             return true

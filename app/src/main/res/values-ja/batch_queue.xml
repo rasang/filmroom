@@ -13,7 +13,8 @@
     <string name="batch_queue_confirm">残りの書き出しをキャンセルしますか？</string>
     <string name="batch_queue_message">保存済みの写真と元画像は残ります。</string>
     <string name="batch_queue_delete">このグループの履歴を削除しますか？</string>
-    <string name="batch_queue_records">履歴からグループを削除します。写真は残ります。</string>
+    <string name="batch_queue_records">このグループの履歴は %1$d 件、保存済みの写真は %2$d 枚です。</string>
+    <string name="batch_queue_retry_warning">削除すると、このグループの未完了の書き出しを再開できません。</string>
     <string name="batch_queue_open">%1$d 枚目をギャラリーで開く</string>
     <string name="batch_queue_original">元のサイズ</string>
     <string name="batch_queue_missing">表示不可</string>

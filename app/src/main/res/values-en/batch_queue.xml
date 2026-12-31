@@ -13,7 +13,8 @@
     <string name="batch_queue_confirm">Cancel remaining exports?</string>
     <string name="batch_queue_message">Saved photos and originals will be kept.</string>
     <string name="batch_queue_delete">Delete these records?</string>
-    <string name="batch_queue_records">Remove the group from the list and keep the photos.</string>
+    <string name="batch_queue_records">This batch contains %1$d records and %2$d saved photos.</string>
+    <string name="batch_queue_retry_warning">You won’t be able to resume unfinished exports in this batch.</string>
     <string name="batch_queue_open">View photo %1$d in gallery</string>
     <string name="batch_queue_original">Original</string>
     <string name="batch_queue_missing">Missing</string>

@@ -178,7 +178,15 @@ class PresetResetSettingsHostTest {
             switches.single{it.contentDescription=="导入新照片时重置参数"}.performClick()
             switches.single{it.contentDescription=="启动时恢复上次照片"}.performClick()
             assertFalse(prefs.resetOnImport);assertFalse(prefs.restoreLastPhoto)
-            c.recreate();assertTrue(all(root(c.get())).filterIsInstance<Switch>().none{it.isChecked})
+            // The independent photo-navigation switch defaults to on. Toggling
+            // reset and restore must not turn it off, including after recreation.
+            val swipeLabel = c.get().getString(R.string.bp_swipe)
+            assertTrue(switches.single { it.contentDescription == swipeLabel }.isChecked)
+            c.recreate()
+            val restored = all(root(c.get())).filterIsInstance<Switch>()
+            assertFalse(restored.single { it.contentDescription == "导入新照片时重置参数" }.isChecked)
+            assertFalse(restored.single { it.contentDescription == "启动时恢复上次照片" }.isChecked)
+            assertTrue(restored.single { it.contentDescription == swipeLabel }.isChecked)
         }
         val session=app.getSharedPreferences("local-session",0)
         session.edit().putString("source","deliberately-missing-last-photo").putString("parameters",EditorState(brightness=2f).json()).commit()

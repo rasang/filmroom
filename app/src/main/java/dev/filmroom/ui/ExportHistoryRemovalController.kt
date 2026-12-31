@@ -56,7 +56,8 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
             operation?.let{queue?.store?.releaseHistory(it)}
         }
     }
-    fun request(action:ExportHistoryAction,snapshots:List<ExportHistorySnapshot>,preview:Bitmap?=null){
+    fun request(action:ExportHistoryAction,snapshots:List<ExportHistorySnapshot>,preview:Bitmap?=null,
+                batch:BatchQueueRow?=null){
         if(busy || chooser?.isShowing==true)return
         restoredId?.let{abandoned->
             // A lost OS callback is not approval and must not lock out a fresh explicit action.
@@ -65,25 +66,37 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
                 try{withContext(NonCancellable+Dispatchers.IO){queue?.store?.readHistoryOperation(abandoned)?.let{old->queue?.store?.releaseHistory(old);queue?.store?.updateHistoryOperation(old.copy(status="abandoned"))}}}
                 catch(_:Exception){toast(HistoryText.INTERRUPTED)}
                 finally{busy=false;changed()}
-                request(action,snapshots,preview)
+                request(action,snapshots,preview,batch)
             };return
         }
         if(snapshots.isEmpty()){toast(HistoryText.PROTECTED);return}
-        val saved=preferences.get(action)
+        // An entirely cancelled/failed batch has no saved photos to offer for deletion.
+        val saved=if(batch?.saved==0) ExportHistoryMode.RECORDS_ONLY else preferences.get(action)
+        val warnRetry=batch?.canRetry ?: snapshots.any{it.state==ExportJobState.FAILED}
         // A remembered mode is only a default, never consent for this deletion.
-        chooser=showHistoryPrompt(activity,action,snapshots.any{it.state==ExportJobState.FAILED},snapshots.size,saved, snapshots.singleOrNull(),preview){mode,remember->
+        chooser=showHistoryPrompt(activity,action,warnRetry,snapshots.size,saved,
+            snapshots.singleOrNull(),preview,batch){mode,remember->
             if(remember){try{preferences.set(action,mode)}catch(_:Exception){toast(HistoryText.SAVE_FAILED);return@showHistoryPrompt}}
-            start(action,snapshots,mode==ExportHistoryMode.RECORDS_AND_PHOTOS)
+            start(action,snapshots,mode==ExportHistoryMode.RECORDS_AND_PHOTOS,batch?.tag?.id)
         }.also{dialog->dialog.setOnDismissListener{if(chooser===dialog)chooser=null}}
     }
-    private fun start(action:ExportHistoryAction,snapshots:List<ExportHistorySnapshot>,deletePhotos:Boolean){
-        singleRemovalId=if(action==ExportHistoryAction.SINGLE)snapshots.singleOrNull()?.id else null
+    private fun start(action:ExportHistoryAction,snapshots:List<ExportHistorySnapshot>,deletePhotos:Boolean,batchId:String?){
+        singleRemovalId=if(action==ExportHistoryAction.SINGLE && batchId==null)snapshots.singleOrNull()?.id else null
         val q=queue ?: return;busy=true;failures=false;changed()
         task=activity.lifecycleScope.launch {
             try{
                 withContext(NonCancellable){operation=q.beginHistoryRemoval(snapshots,deletePhotos)}
                 currentCoroutineContext().ensureActive()
-                if(operation!!.targets.size!=snapshots.size){failures=true;toast(HistoryText.PROTECTED)}
+                val incomplete = operation!!.targets.size != snapshots.size
+                // A changed group must be confirmed again in its entirety. Never start a
+                // partial group deletion because one member became busy during the prompt.
+                if (batchId != null && (incomplete || batchId in q.batchIntakes.value ||
+                        q.jobs.value.count { it.batch?.id == batchId } != snapshots.size)) {
+                    failures=true
+                    toast(HistoryText.PROTECTED)
+                    return@launch
+                }
+                if(incomplete){failures=true;toast(HistoryText.PROTECTED)}
                 process()
             }catch(c:CancellationException){throw c}
             catch(_:Exception){failures=true;toast(HistoryText.FAILED);finish()}
@@ -97,8 +110,15 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
         while(true){
             val op=operation ?: return;val snapshot=op.remaining.firstOrNull() ?: break
             if(!q.store.historyMatches(snapshot)){failures=true;toast(HistoryText.PROTECTED);outcome(snapshot,"changed");continue}
-            if(!op.deletePhotos || q.store.get(snapshot.id)?.archivedHistory==true){
+            val job=q.store.get(snapshot.id)
+            if(!op.deletePhotos || job?.archivedHistory==true){
                 if(q.removeHistoryRecord(op,snapshot))outcome(snapshot,"record-removed")else{failures=true;toast(HistoryText.PROTECTED);outcome(snapshot,"changed")}
+                continue
+            }
+            // A cancelled or failed batch item can still have a staging URI. It is
+            // not a published photo, even if the provider still recognizes the URI.
+            if (job?.batch != null && snapshot.state != ExportJobState.COMPLETED) {
+                removeRecordOnly(snapshot, unverified=false)
                 continue
             }
             val uris=snapshot.outputUris
@@ -150,10 +170,10 @@ internal class ExportHistoryRemovalController(private val activity:ComponentActi
         }
         return true
     }
-    private suspend fun removeRecordOnly(snapshot:ExportHistorySnapshot) {
+    private suspend fun removeRecordOnly(snapshot:ExportHistorySnapshot, unverified:Boolean=true) {
         val q=queue ?: return
         write(operation!!.copy(status="record-only:${snapshot.id}",consentUri=null,consentKind=null))
-        if(q.removeHistoryRecord(operation!!,snapshot))outcome(snapshot,"record-only-unverified")
+        if(q.removeHistoryRecord(operation!!,snapshot))outcome(snapshot,if(unverified)"record-only-unverified" else "record-removed")
         else{failures=true;toast(HistoryText.PROTECTED);outcome(snapshot,"changed")}
     }
     private suspend fun completeDeletedRecord(snapshot:ExportHistorySnapshot) {
@@ -222,7 +242,12 @@ private fun AlertDialog.showRemovalSheet(title: String, body: View): AlertDialog
 }
 
 private fun removalSubject(activity: ComponentActivity, ui: ExportPanelViews, body: LinearLayout,
-                           action: ExportHistoryAction, count: Int, record: ExportHistorySnapshot?, preview: Bitmap?) {
+                           action: ExportHistoryAction, count: Int, record: ExportHistorySnapshot?, preview: Bitmap?,
+                           batch: BatchQueueRow?) {
+    if (batch != null) {
+        body.addView(ui.label(activity.getString(R.string.batch_queue_records, count, batch.saved),16f))
+        return
+    }
     if (action==ExportHistoryAction.CLEAR) {
         body.addView(ui.label(L10n.text(R.string.flow_records_count,count),16f))
         body.addView(ui.hint(L10n.text(R.string.flow_active_safe)))
@@ -246,16 +271,16 @@ private fun removalSubject(activity: ComponentActivity, ui: ExportPanelViews, bo
 /** Remembering a scope does not bypass the next confirmation. */
 internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int,
         mode:ExportHistoryMode,record:ExportHistorySnapshot?=null,preview:Bitmap?=null,
-        onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
-    if (mode==ExportHistoryMode.ASK) return showHistoryChoice(activity,action,hasFailures,count,record=record,preview=preview,onConfirm=onConfirm)
+        batch:BatchQueueRow?=null,onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
+    if (mode==ExportHistoryMode.ASK) return showHistoryChoice(activity,action,hasFailures,count,record=record,preview=preview,batch=batch,onConfirm=onConfirm)
     val ui=ExportPanelViews(activity)
-    val title=historyTitle(action,count).text(activity)
+    val title=if(batch!=null) activity.getString(R.string.batch_queue_delete) else historyTitle(action,count).text(activity)
     val photos=mode==ExportHistoryMode.RECORDS_AND_PHOTOS
     val scope=if(photos) HistoryText.CONFIRM_PHOTOS else HistoryText.CONFIRM_RECORDS
     val body=ui.column()
-    removalSubject(activity,ui,body,action,count,record,preview)
+    removalSubject(activity,ui,body,action,count,record,preview,batch)
     body.addView(ui.label(scope.text(activity,count),15f))
-    if (hasFailures) body.addView(ui.hint(HistoryText.RETRY_WARNING.text(activity)))
+    if (hasFailures) body.addView(ui.hint(if(batch!=null) activity.getString(R.string.batch_queue_retry_warning) else HistoryText.RETRY_WARNING.text(activity)))
     return AlertDialog.Builder(activity).setTitle(title)
         .setNegativeButton(HistoryText.CANCEL.text(activity),null)
         .setPositiveButton(removalLabel(action,photos)) { dialog,_ ->
@@ -266,11 +291,11 @@ internal fun showHistoryPrompt(activity:ComponentActivity,action:ExportHistoryAc
 
 internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAction,hasFailures:Boolean,count:Int=1,
         initialMode:ExportHistoryMode=ExportHistoryMode.ASK,record:ExportHistorySnapshot?=null,preview:Bitmap?=null,
-        onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
+        batch:BatchQueueRow?=null,onConfirm:(ExportHistoryMode,Boolean)->Unit):AlertDialog {
     val ui=ExportPanelViews(activity)
-    val title=historyTitle(action,count).text(activity)
+    val title=if(batch!=null) activity.getString(R.string.batch_queue_delete) else historyTitle(action,count).text(activity)
     val body=ui.column()
-    removalSubject(activity,ui,body,action,count,record,preview)
+    removalSubject(activity,ui,body,action,count,record,preview,batch)
     val only=ui.choice(removalLabel(action,false))
     val both=ui.choice(L10n.text(R.string.flow_also_delete))
     val group=RadioGroup(activity).apply {
@@ -282,7 +307,7 @@ internal fun showHistoryChoice(activity:ComponentActivity,action:ExportHistoryAc
     body.addView(group)
     val note=ui.hint("")
     body.addView(note)
-    if (hasFailures) body.addView(ui.hint(HistoryText.RETRY_WARNING.text(activity)))
+    if (hasFailures) body.addView(ui.hint(if(batch!=null) activity.getString(R.string.batch_queue_retry_warning) else HistoryText.RETRY_WARNING.text(activity)))
     val remember=CheckBox(activity).apply {
         text=HistoryText.REMEMBER.text(activity)
         textSize=14f;minHeight=ui.dp(48);setTextColor(ui.ink)

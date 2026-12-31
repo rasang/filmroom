@@ -2,6 +2,8 @@ package dev.filmroom.effects
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Matrix
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 
@@ -15,16 +17,64 @@ internal object HomeMotionLayout {
         return EffectExportSize(fittedWidth.toInt().coerceAtLeast(1), (fittedWidth / aspect).toInt().coerceAtLeast(1))
     }
 }
-internal class HomeMotionStage(context: Context, private val kind: EffectKind,
-    private val resultWidth: Int, private val resultHeight: Int, private val player: View) : FrameLayout(context) {
-    init { setBackgroundColor(Color.rgb(24,24,24)); addView(player, LayoutParams(1,1)); isClickable = false }
-    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-        val width = MeasureSpec.getSize(widthSpec); val height = MeasureSpec.getSize(heightSpec)
-        setMeasuredDimension(width,height)
-        player.measure(MeasureSpec.makeMeasureSpec(width,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(height,MeasureSpec.EXACTLY))
+
+/** Resize the Surface only at rest. During a tools gesture the compositor moves
+ * the same Live frame, fitted to the changing preview area without stretching. */
+internal class HomeMotionStage(
+    context: Context, private val player: View, private val sceneAspect: () -> Float
+) : FrameLayout(context) {
+    var deferResize = false
+        set(value) {
+            if (field == value) return
+            field = value
+            // Also restore after a reversal where the parent already has its final bounds.
+            if (!value) requestLayout()
+        }
+
+    init {
+        setBackgroundColor(Color.rgb(24,24,24))
+        addView(player, LayoutParams(1,1))
+        isClickable = false
     }
+
+    private val inverse = Matrix()
+
+    // Touch comes from the sibling PhotoView. A new pinch or double tap can
+    // arrive before the final native resize, while the surface is transformed.
+    fun forwardTouch(event: MotionEvent, accept: (MotionEvent) -> Boolean): Boolean {
+        if (player.left == 0 && player.top == 0 && player.matrix.isIdentity) return accept(event)
+        if (!player.matrix.invert(inverse)) return false
+        val copy = MotionEvent.obtain(event)
+        return try {
+            copy.offsetLocation(-player.left.toFloat(), -player.top.toFloat())
+            copy.transform(inverse)
+            accept(copy)
+        } finally { copy.recycle() }
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val w = MeasureSpec.getSize(widthSpec)
+        val h = MeasureSpec.getSize(heightSpec)
+        setMeasuredDimension(w,h)
+        val hold = deferResize && player.width > 0 && player.height > 0 && w > 0 && h > 0
+        player.measure(
+            MeasureSpec.makeMeasureSpec(if (hold) player.width else w, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(if (hold) player.height else h, MeasureSpec.EXACTLY)
+        )
+    }
+
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        val x = (width-player.measuredWidth)/2; val y = (height-player.measuredHeight)/2
-        player.layout(x,y,x+player.measuredWidth,y+player.measuredHeight)
+        val w = player.measuredWidth
+        val h = player.measuredHeight
+        val x = (width - w) / 2
+        val y = (height - h) / 2
+        player.layout(x,y,x+w,y+h)
+        // The surface includes letterboxing. Fit the actual scene, not the outer surface.
+        val factor = if (deferResize && w > 0 && h > 0 && width > 0 && height > 0) {
+            val aspect = sceneAspect()
+            minOf(width.toFloat(), height * aspect) / minOf(w.toFloat(), h * aspect)
+        } else 1f
+        player.scaleX = factor
+        player.scaleY = factor
     }
 }

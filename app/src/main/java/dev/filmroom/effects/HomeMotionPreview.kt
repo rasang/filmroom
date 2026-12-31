@@ -40,6 +40,9 @@ internal class HomeMotionPreview(context: Context, private val kind: EffectKind,
     private var warmupBegan = 0L
     private var audioRequested = false
     private val originalAudioEnabled = EffectOriginalAudioPreference.read(context)
+    // Published by the GL thread. A retained player can adopt a different crop.
+    @Volatile var sceneAspect = EffectGeometry.sceneAspect(kind, snapshot.result.width.toFloat() / snapshot.result.height)
+        private set
     private val viewport = HomeMotionViewport()
     private var maxViewportWidth = Int.MAX_VALUE
     private var maxViewportHeight = Int.MAX_VALUE
@@ -51,7 +54,9 @@ internal class HomeMotionPreview(context: Context, private val kind: EffectKind,
     private val gestures = HomeMotionGestures(context,viewport,zoomToggled={haptic()}) { scale,moving ->
         viewportMoving=moving; onViewportChanged?.invoke(scale,moving); requestRender()
     }
-    fun handleViewportTouch(event: MotionEvent): Boolean = gestures.touch(event)
+    private val acceptTouch = gestures::touch
+    fun handleViewportTouch(event: MotionEvent): Boolean =
+        (parent as? HomeMotionStage)?.forwardTouch(event, acceptTouch) ?: gestures.touch(event)
     fun resetViewport() = gestures.reset()
     fun cancelViewportGesture() = gestures.cancel()
     private var widthPx = 1
@@ -225,6 +230,7 @@ internal class HomeMotionPreview(context: Context, private val kind: EffectKind,
                             disposeMotion()
                             val oldRenderer=renderer; val oldSnapshot=snapshot
                             renderer=candidate; candidate=null; snapshot=next
+                            sceneAspect=EffectGeometry.sceneAspect(kind, next.result.width.toFloat() / next.result.height)
                             playing=false; notified.set(false); generation.incrementAndGet()
                             renderMode=RENDERMODE_WHEN_DIRTY
                             runCatching { oldRenderer?.release() }; oldSnapshot.close()
