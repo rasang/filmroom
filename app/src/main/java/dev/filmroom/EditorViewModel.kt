@@ -204,28 +204,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         runCatching{previewAdoptionSink(PreviewAdoptionRecord(context,PreviewDisposition.BOUND,false))}
     }
     private var intakeCancellation:PendingExportCancellation?=null
-    init {
-        // This observation belongs to the ViewModel, not the process-wide export queue.
-        // Queue work continues after the editor is destroyed; its collector does not.
-        viewModelScope.launch {
-            dev.filmroom.engine.ExportWorkAdmissions.active.collect { active ->
-                if(active){idlePrewarmer.stop();trimRefinedCache()}else resumeDeferredRefinement()
-            }
-        }
-        viewModelScope.launch {
-            recoveryGate?.state?.first { recovery ->
-                when(recovery){
-                    StartupRecoveryGate.State.Running->mutable.value=mutable.value.copy(startupReady=false,recoveryFailed=false,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3d05fc7cf7e4),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3d05fc7cf7e4),messageUi=null,messageIsDiagnostic=false,message=null)
-                    is StartupRecoveryGate.State.Failed->mutable.value=mutable.value.copy(startupReady=false,recoveryFailed=true,busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_5ec95121dc94, recovery.report.failed),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5ec95121dc94, recovery.report.failed))
-                    is StartupRecoveryGate.State.Ready->mutable.value=mutable.value.copy(startupReady=false,recoveryFailed=false,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf),messageUi=null,messageIsDiagnostic=false,message=null)
-                }
-                recovery is StartupRecoveryGate.State.Ready
-            }
-            val report=repository.cleanupPendingExports()
-            if(report.unresolved>0)mutable.value=mutable.value.copy(messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_cd6fac59a752),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_cd6fac59a752))
-            restoreSession()
-        }
-    }
+    private val entries = linkedMapOf<String, BatchEntry>()
+    internal var exportDraft: dev.filmroom.ui.BatchExportDraft? = null
+    private val timeline = BatchTimeline()
+    internal var stripExpanded = false
+    internal var toolsCollapsed = false
     private suspend fun restoreSession() {
         val application=getApplication<Application>()
         // Use one snapshot: reopening can suspend while another editor saves a photo.
@@ -342,12 +325,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     fun retryRecovery(){if(mutable.value.recoveryFailed)recoveryGate?.retry()}
     fun dismissImportFailure(){mutable.value=mutable.value.copy(importFailure=null)}
-    private val entries = linkedMapOf<String, BatchEntry>()
     internal fun keepsBatchPhoto(key: String?) = key != null && entries.size > 1 && key in entries
-    internal var exportDraft: dev.filmroom.ui.BatchExportDraft? = null
-    private val timeline = BatchTimeline()
-    internal var stripExpanded = false
-    internal var toolsCollapsed = false
     internal val currentPhotoId: String get() = mutable.value.photo?.cacheKey.orEmpty()
     internal val batchPhotos: List<BatchPhoto> get() {
         if (entries.isEmpty()) return emptyList()
@@ -557,10 +535,14 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         detailInvalidator?.invoke()
         val priorPhoto = mutable.value.photo
         val previousParameters = compositionBaseline ?: mutable.value.parameters
+        val multiImport = uris.size > 1
         val reset = EditorPreferences(getApplication()).resetOnImport
-        val drafts = if (reset) BorderDrafts() else mutable.value.borderDrafts
-        val startingParameters = if (reset) processingPreset(previousParameters).selectFilmBorder(false)
-            else previousParameters
+        val drafts = if (multiImport || reset) BorderDrafts() else mutable.value.borderDrafts
+        val startingParameters = when {
+            multiImport -> EditorState()
+            reset -> processingPreset(previousParameters).selectFilmBorder(false)
+            else -> previousParameters
+        }
         val importParameters = startingParameters.forLiveSessionRestore().copy(
             imprint = startingParameters.imprint.forNewPhoto(), composition = CompositionTransform(), crop = CropSettings()
         )
@@ -1580,6 +1562,29 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 result=resultUi?.render() ?: (e as? PhotoException)?.message
             }
             finally {intake?.close();if(intakeCancellation===cancellation)intakeCancellation=null;mutable.value=mutable.value.copy(busyUi=null,busy=null,messageUi=resultUi,messageIsDiagnostic=resultDiagnostic,message=result,exporting=false,cancelling=false,exportProgress=null);resumeDeferredRefinement()}
+        }
+    }
+    init {
+        // Keep init after all property initializers so immediate coroutines never observe uninitialized fields.
+        // This observation belongs to the ViewModel, not the process-wide export queue.
+        // Queue work continues after the editor is destroyed; its collector does not.
+        viewModelScope.launch {
+            dev.filmroom.engine.ExportWorkAdmissions.active.collect { active ->
+                if(active){idlePrewarmer.stop();trimRefinedCache()}else resumeDeferredRefinement()
+            }
+        }
+        viewModelScope.launch {
+            recoveryGate?.state?.first { recovery ->
+                when(recovery){
+                    StartupRecoveryGate.State.Running->mutable.value=mutable.value.copy(startupReady=false,recoveryFailed=false,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_3d05fc7cf7e4),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3d05fc7cf7e4),messageUi=null,messageIsDiagnostic=false,message=null)
+                    is StartupRecoveryGate.State.Failed->mutable.value=mutable.value.copy(startupReady=false,recoveryFailed=true,busyUi=null,busy=null,messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_5ec95121dc94, recovery.report.failed),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5ec95121dc94, recovery.report.failed))
+                    is StartupRecoveryGate.State.Ready->mutable.value=mutable.value.copy(startupReady=false,recoveryFailed=false,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf),messageUi=null,messageIsDiagnostic=false,message=null)
+                }
+                recovery is StartupRecoveryGate.State.Ready
+            }
+            val report=repository.cleanupPendingExports()
+            if(report.unresolved>0)mutable.value=mutable.value.copy(messageUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_cd6fac59a752),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_cd6fac59a752))
+            restoreSession()
         }
     }
     override fun onCleared() {

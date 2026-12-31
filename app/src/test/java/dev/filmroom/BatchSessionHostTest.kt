@@ -36,7 +36,7 @@ class BatchSessionHostTest {
             isAccessible = true
         }
 
-        private suspend fun await(done: () -> Boolean) = withTimeout(15_000L) {
+        suspend fun await(done: () -> Boolean) = withTimeout(15_000L) {
             while (!done()) {
                 shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
                 delay(5)
@@ -44,7 +44,7 @@ class BatchSessionHostTest {
         }
 
         @Suppress("UNCHECKED_CAST")
-        private suspend fun awaitOperation(vm: EditorViewModel) {
+        suspend fun awaitOperation(vm: EditorViewModel) {
             await { vm.state.value.startupReady && (operation.get(vm) as? Job)?.isCompleted == true }
             // The only unavailable part on the host is the native film renderer.
             if (vm.state.value.engineUnavailable != null) {
@@ -440,5 +440,90 @@ class BatchSessionHostTest {
             assertTrue(children.all { q.store.directory(it.id).resolve("source.image").length() > 0 })
             withContext(Dispatchers.IO) { children.forEach { q.cancel(it.id) } }
         } finally { singleton.set(null,previous) }
+    }
+
+    @Test(timeout = 60000)
+    fun multiImportUsesAppDefaultParametersWithoutOverwritingPriorPhoto() = restartScenario {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = EditorPreferences(app)
+        val previousReset = prefs.resetOnImport
+        try {
+            for (reset in listOf(false, true)) {
+                prefs.resetOnImport = reset
+                launchEditor { vm ->
+                    fun pngUri(name: String, width: Int, color: Int): Uri {
+                        val png = Bitmap.createBitmap(width, 64, Bitmap.Config.ARGB_8888)
+                        png.eraseColor(color)
+                        val bytes = ByteArrayOutputStream()
+                        assertTrue(png.compress(Bitmap.CompressFormat.PNG, 100, bytes))
+                        png.recycle()
+                        return Uri.parse("content://multi-default-test/$reset/$name.png").also {
+                            shadowOf(app.contentResolver).registerInputStream(it, bytes.toByteArray().inputStream())
+                        }
+                    }
+
+                    // 1. Import a single initial photo and heavily customize its parameters + border drafts.
+                    val firstUri = pngUri("initial", 96, 0xffc04030.toInt())
+                    vm.importPhoto(firstUri, ImportOrigin.PHOTO_PICKER)
+                    awaitOperation(vm)
+                    val initialPhoto = vm.batchPhotos.single()
+                    val frame = dev.filmroom.border.IndependentBorderSelection.Template(
+                        dev.filmroom.border.IndependentBorderTemplate.BARCODE_135,
+                        frame = 19,
+                        format135 = dev.filmroom.border.Format135.XPAN,
+                    )
+                    val withFrame = EditorState(
+                        filmStock = "cinestill_800t",
+                        paperStock = "kodak_2383",
+                        brightness = 1.4f,
+                        contrast = 1.3f,
+                        grain = 0.4f,
+                        diffusionFilter = "black_pro_mist",
+                        diffusionStrength = 0.7f,
+                    ).selectIndependentBorder(frame)
+                    vm.parameters(withFrame)
+                    val customized = withFrame.selectIndependentBorder(dev.filmroom.border.IndependentBorderSelection.Off)
+                    vm.parameters(customized)
+                    await { vm.state.value.canExport }
+                    assertEquals(customized, vm.state.value.parameters)
+                    assertEquals(frame, vm.state.value.disabledBorder)
+
+                    // 2. Multi-import two new photos: both must get clean app default EditorState() & BorderDrafts().
+                    val batchUris = listOf(
+                        pngUri("batch0", 97, 0xff309050.toInt()),
+                        pngUri("batch1", 98, 0xff3050b0.toInt()),
+                    )
+                    vm.importPhotos(batchUris, ImportOrigin.PHOTO_PICKER)
+                    awaitOperation(vm)
+
+                    val photos = vm.batchPhotos
+                    assertEquals(3, photos.size)
+                    val imported = photos.filter { it.id != initialPhoto.id }
+                    assertEquals(2, imported.size)
+                    val defaults = EditorState()
+                    for (photo in imported) {
+                        assertEquals("Multi-imported photo must start with app default parameters (reset=$reset)", defaults, photo.parameters)
+                    }
+                    assertEquals("Active multi-imported photo must use app defaults", defaults, vm.state.value.parameters)
+                    assertEquals("Active multi-imported photo must clear borderDrafts", dev.filmroom.model.BorderDrafts(), vm.state.value.borderDrafts)
+                    assertNull("Active multi-imported photo must not inherit disabled border draft", vm.state.value.disabledBorder)
+
+                    // 3. Previously edited photo must keep its custom parameters & border drafts intact when selected back.
+                    val prior = photos.single { it.id == initialPhoto.id }
+                    assertEquals("Prior photo must retain its edited parameters", customized, prior.parameters)
+                    select(vm, prior)
+                    assertEquals(customized, vm.state.value.parameters)
+                    assertEquals(frame, vm.state.value.disabledBorder)
+
+                    // 4. Switching to the second multi-imported photo still shows clean defaults.
+                    select(vm, imported[1])
+                    assertEquals(defaults, vm.state.value.parameters)
+                    assertEquals(dev.filmroom.model.BorderDrafts(), vm.state.value.borderDrafts)
+                }
+                app.getSharedPreferences("local-session", 0).edit().clear().commit()
+            }
+        } finally {
+            prefs.resetOnImport = previousReset
+        }
     }
 }
