@@ -1,0 +1,36 @@
+name: Filmroom unified verification
+on:
+  push:
+    branches: [verify/filmroom-unified-20261231]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      WGPU_BACKEND: vulkan
+      XDG_RUNTIME_DIR: /tmp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: unified-rust-21-${{ github.sha }}
+          restore-keys: unified-rust-21-
+      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
+      - run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib --no-run
+          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib --no-run
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib --no-run
+          cargo test --locked -p spektrafilm-model --features precision-f64 --lib --no-run
+      - run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib gpu_export:: -- --test-threads=1 --nocapture
