@@ -152,7 +152,7 @@ class PreviewNativeContractHostTest {
         fun accepts(edge:Int=2048,pre:Int=768,core:Int=568,wide:Boolean=true,
                     staged:Boolean=edge==3072,budget:Int=if(edge==3072)768 else 512,dual:Boolean=false,
                     printActive:Boolean=dual,square:Boolean=false,delta:Long=0,halo:Int=100,
-                    smallD:Int?=null,bpp:Int=16,change:(JSONObject)->Unit={}):Boolean {
+                    smallD:Int?=null,bpp:Int=16,tier:Int=edge,change:(JSONObject)->Unit={}):Boolean {
             val w=if(square)edge else edge*3/4
             val pixels=w.toLong()*edge
             val external=pixels*bpp
@@ -184,10 +184,22 @@ class PreviewNativeContractHostTest {
                 .put("numericGuardPassed",true).put("cpuFallbacks",0).put("gpuBatches",42)
             val result=JSONObject().put("ok",true).put("outputValid",true).put("width",w).put("height",edge)
                 .put("outputEncoding","srgb-rgba8").put("refinedPlan",plan).put("gpu",gpu)
-                .put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",budget).put("maxPixels",edge*edge)
-            return PreviewNativeContract.refinedOutputMatches(result,w,edge,budget,external,edge,
+                .put("estimatedPeakNativeBytes",peak).put("memoryBudgetMiB",budget).put("maxPixels",tier*tier)
+            return PreviewNativeContract.refinedOutputMatches(result,w,edge,budget,external,tier,
                 stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)
         }
+        assertTrue(accepts(edge=1535,tier=1536,core=312))
+        assertTrue(accepts(edge=1535,tier=1536,square=true,core=312))
+        assertFalse(accepts(edge=1535,tier=1536,core=312,delta=-1))
+        assertFalse(accepts(edge=1535,tier=1536,core=312,wide=false))
+        assertFalse(accepts(edge=1537,tier=1536,core=312))
+        assertFalse(accepts(edge=1024,tier=1536,square=true,core=312))
+        assertTrue(accepts(edge=1536,core=312))
+        assertFalse(accepts(edge=1536,core=312,wide=false))
+        assertFalse(accepts(edge=1536,core=312,delta=-1))
+        assertFalse(accepts(edge=1536,core=312,printActive=true))
+        assertFalse(accepts(edge=1536,core=312){it.put("sourceHalo",299)})
+        assertFalse(accepts(edge=1536,core=312){it.put("negativeBytes",1)})
         assertTrue(accepts(core=312)) // optical prefix peak
         assertTrue(accepts(square=true,core=312))
         assertTrue(accepts(square=true,wide=false,pre=384,core=180)) // Front peak

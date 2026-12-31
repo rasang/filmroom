@@ -32,6 +32,23 @@ internal fun originalSampleFits(width:Int,height:Int)=
  * waiting on I/O, a worker, an admission or a previously cancelled owner. */
 internal class OriginalBuildProgress : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<OriginalBuildProgress>
+    // Main only publishes a pair. The existing cancellation watcher handles
+    // the optional JNI call, scoped to its own session and build operation.
+    @Volatile private var center:Pair<Int,Int>?=null
+    fun target(x:Int,y:Int){center=x to y}
+    fun retract(){center=null}
+    internal class Publisher(private val progress:OriginalBuildProgress) {
+        private var sent:Pair<Int,Int>?=null
+        private var disabled=false
+        fun poll(send:(Int,Int)->Boolean) {
+            val next=progress.center
+            if(disabled || sent==next)return
+            try {
+                if(send(next?.first ?: -1,next?.second ?: -1))sent=next
+            } catch(_:LinkageError){disabled=true}
+              catch(_:Exception){disabled=true}
+        }
+    }
     @Volatile var inNativeBuild=false
         private set
     fun <T> duringBuild(block:()->T):T {
@@ -265,7 +282,8 @@ class OwnedDetailProvider internal constructor(
             session=OwnedDetailSession(api,sessionId,key,parameters.useGpu,retained,source,memory,
                 regionOutput=admission.regionOutput,rgba8Output=rgba8,diagnosticContext=timing.context,
                 outputPool=PreviewBufferPool(if(patches)OriginalPatchBudget.BUFFER_BYTES else (if(originalGrid)18L else 32L)*NativeMemoryPolicy.MIB),
-                originalGrid=originalGrid,patchOnly=patches)
+                originalGrid=originalGrid,patchOnly=patches,
+                focusUpdates=patches && capabilities.opt("originalFocusAbi")==1)
             pressureOwner.set(session)
             retained=null // ownership transferred, including failures/cancellation during build
             owned=session
@@ -307,7 +325,8 @@ class OwnedDetailSession internal constructor(
     private val outputPool:PreviewBufferPool=PreviewBufferPool(32L*1024*1024),
     val diagnosticContext:Long?=null,
     private val originalGrid:Boolean=false,
-    private val patchOnly:Boolean=false
+    private val patchOnly:Boolean=false,
+    private val focusUpdates:Boolean=false
 ):AutoCloseable {
     private val lock=Any()
     @Volatile private var closed=false
@@ -453,7 +472,12 @@ class OwnedDetailSession internal constructor(
         val op=synchronized(lock){if(closed)throw CancellationException("Detail retired");if(workers!=0)throw DetailUnavailable("BUSY");positiveId(status(try{api.nativeBeginOperation(id)}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")},"beginOperation"),"operationId").also{workers++}}
         var invoked=false
         val watcher=CoroutineScope(Dispatchers.Default).launch {
-            while(isActive){if(!caller.isActive || cancelled?.invoke()==true){runCatching{api.nativeCancel(id,op)};break};delay(10)}
+            val focus=if(name=="build" && focusUpdates)caller[OriginalBuildProgress]?.let{OriginalBuildProgress.Publisher(it)} else null
+            while(isActive) {
+                if(!caller.isActive || cancelled?.invoke()==true){runCatching{api.nativeCancel(id,op)};break}
+                focus?.poll{x,y->status(api.nativeUpdateOriginalFocus(id,op,x,y),"originalFocus").opt("accepted")==true}
+                delay(10)
+            }
         }
         try {
             return withContext(Dispatchers.IO) {

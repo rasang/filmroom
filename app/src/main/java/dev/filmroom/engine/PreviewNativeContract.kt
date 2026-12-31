@@ -66,7 +66,11 @@ internal object PreviewNativeContract {
         val abi=count(plan,"abi") ?: return@runCatching false
         val pointwise=abi==5L
         if(pointwise) {
-            if(printDiffusionActive || dualDiffusion || !(maxEdge==2048 && !stagedZoom && budgetMiB<=512 ||
+            // The 1536 tier can contain smaller grids after fitting borders.
+            // Dimensions are bounded above. The ABI 5 checks below enforce
+            // a >1 MP input, an actual wide FilmLog and its full peak.
+            if(printDiffusionActive || dualDiffusion || !(maxEdge==1536 && !stagedZoom && budgetMiB<=512 ||
+                    maxEdge==2048 && !stagedZoom && budgetMiB<=512 ||
                     maxEdge==3072 && stagedZoom && budgetMiB>512))return@runCatching false
         } else if(stagedZoom) {
             if(maxEdge!=3072 || budgetMiB<=512 || abi!=4L)return@runCatching false
@@ -134,6 +138,7 @@ internal object PreviewNativeContract {
                     val bytes=count(plan,"filmLogWorkBytes") ?: return@runCatching false
                     val source=count(plan,"sourceHalo") ?: return@runCatching false
                     if(pixels<=1024L*1024 || source>65536L)return@runCatching false
+                    if(maxEdge==1536 && (source<300L || bytes==0L))return@runCatching false
                     if(bytes==0L) {
                         // Mirror native's 2048 threshold for a 6x6 grid
                         // under the previous full-frame reservation.

@@ -3,7 +3,10 @@
 //! A prefix scope ends before a suffix scope can own any GPU scratch.
 use std::collections::VecDeque;
 use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext, TileCore};
-use spektrafilm_gpu::wgpu_backend::WgpuBackend;
+use spektrafilm_gpu::{CheckedPreviewFields, PreviewCameraField, PreviewOutput, wgpu_backend::WgpuBackend};
+
+mod schedule;
+use schedule::{Grid, Rows, Schedule};
 
 const MIB: u64 = 1 << 20;
 pub(crate) const WORK_BYTES: u64 = 224 * MIB;
@@ -85,11 +88,25 @@ impl Area {
         Self {x,y,w:(self.end_x().div_ceil(factor)*factor).min(w)-x,
             h:(self.end_y().div_ceil(factor)*factor).min(h)-y}
     }
-    fn grid(self, [w,h]:[u32;2], step:u32)->impl Iterator<Item=Self> {
-        (self.y/step*step..self.end_y()).step_by(step as usize).flat_map(move |y|
-            (self.x/step*step..self.end_x()).step_by(step as usize).map(move |x|
-                Self {x,y,w:step.min(w-x),h:step.min(h-y)}))
+    fn rect(self)->[u32;4] { [self.x,self.y,self.w,self.h] }
+}
+
+// Raw contributes the untouched center plus full/half-grid kernels.
+// Quarter-grid components get their own exact, absolutely aligned boxes.
+fn supports(components:&[spektrafilm_gpu::HalationComponentGpu])->Option<(u32,Option<u32>)> {
+    let mut raw=0;
+    let mut widest=None;
+    for s in components.iter().flat_map(|v|v.sigma_px) {
+        let d=spektrafilm_gpu::optical_blur_factor(s);
+        let r=spektrafilm_gpu::back_reflection_fir_radius(s/d as f32)?;
+        match d {
+            1=>raw=raw.max(r),
+            2=>raw=raw.max((r+2)*d),
+            4=>widest=Some(r.max(widest.unwrap_or(0))),
+            _=>return None,
+        }
     }
+    Some((raw,widest))
 }
 
 fn zeros(len:usize)->Option<Vec<f32>> {
@@ -122,6 +139,21 @@ impl Blocks {
         Some(&self.items.front()?.1)
     }
 
+    fn collect_misses(&mut self, cells:impl Iterator<Item=Area>, check:&mut dyn FnMut()->bool,
+        mut copy:impl FnMut(Area,&[f32]))->Option<Vec<Area>> {
+        let mut pending=Vec::new();
+        for cell in cells {
+            if !check() {return None;}
+            if let Some(hit)=self.get(cell) {
+                copy(cell,hit);
+            } else {
+                pending.try_reserve(1).ok()?;
+                pending.push(cell);
+            }
+        }
+        Some(pending)
+    }
+
     fn put(&mut self, key:Area, data:Vec<f32>, limit:usize) {
         let n=data.capacity()*4;
         if n>limit {return;}
@@ -134,7 +166,21 @@ impl Blocks {
     }
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct Work {
+    pub(crate) film_log_blocks: u64,
+    pub(crate) film_log_pixels: u64,
+    pub(crate) film_log_hit_pixels: u64,
+    pub(crate) scatter_pixels: u64,
+    pub(crate) box_pixels: u64,
+    pub(crate) reused_rows: u64,
+}
+
 pub(crate) struct Cache {
+    pub(crate) work: Work,
+    schedule: Option<Schedule>,
+    initial: Option<Area>,
+    rows: Rows,
     log: Blocks,
     boxes: Blocks,
     limit: usize,
@@ -142,53 +188,107 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub(crate) fn new(budget:u32,fields:u64)->Self {
-        Self { log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize }
+        Self { work:Work::default(), schedule:None, initial:None, rows:Rows::default(),
+            log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize }
+    }
+
+    pub(crate) fn set_visible(&mut self, [x,y,w,h]:[u32;4]) {
+        self.initial=Some(Area{x,y,w,h});
     }
 
     #[cfg(test)]
     pub(crate) fn empty(&self)->bool {
-        self.log.items.is_empty() && self.boxes.items.is_empty()
+        self.log.items.is_empty() && self.boxes.items.is_empty() && self.rows.empty()
     }
 
     pub(crate) fn clear(&mut self) {
         self.log=Blocks::default();
         self.boxes=Blocks::default();
+        self.rows=Rows::default();
+        self.work=Work::default();
     }
 
     // This cache is private to a single source stamp, pipeline and optical
     // field. It is never handed to a different session or a different grade.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn region(&mut self, pipe:&Pipeline, gpu:&WgpuBackend, fields:&DiffusionScatteredFields,
+    pub(crate) fn region(&mut self, pipe:&Pipeline, gpu:&WgpuBackend, fields:&CheckedPreviewFields<DiffusionScatteredFields>,
         full:[u32;2], [x,y,w,h]:[u32;4], read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool) -> Option<Vec<f32>> {
         if w==0 || h==0 || x.checked_add(w)?>full[0] || y.checked_add(h)?>full[1]
             || u64::from(w)*u64::from(h)>crate::gpu_export::ZOOM_DISPATCH_PIXELS {return None;}
-        self.assemble(pipe,gpu,fields,full,Area{x,y,w,h},read,check)
+        self.assemble(pipe,gpu,fields,fields.camera_field(),full,Area{x,y,w,h},read,check)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(&mut self,pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScatteredFields,
-        full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
+        field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
         if !check() || fields.enlarger.is_some() || pipe.params.gpu_render_mode.is_reference() {return None;}
-        let (physical,step,front,scatter_halo)=layout(pipe,full)?;
+        let (mut physical,mut step,front,mut scatter_halo)=layout(pipe,full)?;
+        // A settled wide frame can sit just below the original 240 px
+        // crossover. Use the physical route only inside the existing split,
+        // and only when it increases usable core area.
+        if self.initial.is_none() && crate::preview_experiment::hd()
+            && !physical && front>=180 && pipe.gpu_physical_components(full[0],full[1]).is_some()
+        {
+            let halo=pipe.gpu_scattered_raw_halo(full[0],full[1]);
+            let width=SIDE.saturating_sub(halo.saturating_add(80).saturating_mul(2)).min(PATCH)/4*4;
+            if width>step {
+                physical=true;
+                step=width;
+                scatter_halo=halo;
+            }
+        }
+        let geometry=crate::preview_experiment::geometry() && physical;
+        let (raw_halo,widest)=if geometry {
+            supports(&pipe.gpu_physical_components(full[0],full[1])?.0)?
+        } else {(76,None)};
         let mut out=zeros(dest.len()*3)?;
-        // At e.g. 8 mm a single physical component can span almost the
-        // entire source. Keep its 4x box grid resident instead of repeatedly
-        // fetching and processing ~50 MP for every adjacent FilmLog cell.
-        // This moves bytes between the two caches within the same envelope.
-        let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
-        let mut pass=Pass{pipe,gpu,fields,full,read,check,boxes:&mut self.boxes,scatter_halo,box_limit:BOX_CACHE+extra};
-        for cell in dest.grid(full,step) {
-            if !(pass.check)() {return None;}
-            if let Some(hit)=self.log.get(cell) {
+        let schedule=if let Some(plan)=self.schedule {
+            plan
+        } else {
+            let plan=if geometry {
+                Schedule::plan(full,step,dest,self.initial,widest,scatter_halo,self.limit)
+            } else {
+                let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
+                Schedule{log:Grid::fixed(step),boxes:Grid::fixed((SIDE-2*scatter_halo).min(PATCH)/4),
+                    log_bytes:self.limit-extra,box_bytes:BOX_CACHE+extra,row_bytes:0}
+            };
+            self.schedule=Some(plan);
+            plan
+        };
+        self.work=Work::default();
+        let transport=crate::preview_experiment::transport();
+        // Reuse only immutable constants within this prefix. Scratch planes
+        // and mapped readbacks are released before the following endpoint.
+        #[cfg(not(feature="resource-audit"))]
+        let _constants=(physical && transport).then(||gpu.preview_constants_scope());
+        let mut pass=Pass{pipe,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
+            schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo};
+        let mut cells=schedule.log.cells(dest,full);
+        // A miss near the top-left can evict a later hit in the same
+        // request. Copy all existing intersections before admitting misses.
+        // On an empty cache (always true for HD) keep a single streaming pass.
+        let pin=geometry && !self.log.items.is_empty();
+        let missing=if pin {
+            self.log.collect_misses(&mut cells,pass.check,|cell,hit|{
                 copy_rgb(hit,cell,&mut out,dest);
+                pass.work.film_log_hit_pixels+=cell.clip(dest).len() as u64;
+            })?
+        } else {Vec::new()};
+        for cell in missing.into_iter().chain(cells) {
+            if !(pass.check)() {return None;}
+            if !pin && let Some(hit)=self.log.get(cell) {
+                copy_rgb(hit,cell,&mut out,dest);
+                pass.work.film_log_hit_pixels+=cell.clip(dest).len() as u64;
                 continue;
             }
             let pixels=if physical {pass.physical(cell)?} else {pass.log_core(cell,front)?};
             if pixels.len()!=cell.len()*3 || !spektrafilm_gpu::finite_f32(&pixels) || !(pass.check)() {return None;}
             copy_rgb(&pixels,cell,&mut out,dest);
-            if self.limit!=0 {self.log.put(cell,pixels,self.limit-extra);}
+            pass.work.film_log_blocks+=1;
+            pass.work.film_log_pixels+=cell.len() as u64;
+            if schedule.log_bytes!=0 {self.log.put(cell,pixels,schedule.log_bytes);}
         }
         Some(out)
     }
@@ -201,7 +301,10 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
         || input.len()!=w as usize*h as usize*3 {return None;}
     let frame=Area{x:0,y:0,w,h};
     let mut cache=Cache::new(0,0);
-    cache.assemble(pipe,gpu,fields,full,frame,&mut |[x,y,w,h]|{
+    let checked=if crate::preview_experiment::transport() {
+        fields.camera.as_ref().filter(|cam|cam.disk.is_none()).and_then(|cam|PreviewCameraField::new(&cam.field))
+    } else {None};
+    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut |[x,y,w,h]|{
         let r=Area{x,y,w,h};
         let mut pixels=zeros(r.len()*3)?;
         copy_rgb(input,frame,&mut pixels,r);
@@ -217,8 +320,14 @@ struct Pass<'a> {
     read:&'a mut dyn FnMut([u32;4])->Option<Vec<f32>>,
     check:&'a mut dyn FnMut()->bool,
     boxes:&'a mut Blocks,
-    box_limit:usize,
+    field_proof:Option<PreviewCameraField<'a>>,
+    rows:&'a mut Rows,
+    work:&'a mut Work,
+    schedule:Schedule,
+    geometry:bool,
+    transport:bool,
     scatter_halo:u32,
+    raw_halo:u32,
 }
 
 impl Pass<'_> {
@@ -239,10 +348,23 @@ impl Pass<'_> {
 
     /// ScatteredRaw already includes global metering, headroom, diffusion,
     /// lens and scatter. The directional PSF must start here, not from RGB.
-    fn scatter(&mut self,cell:Area)->Option<Vec<f32>> {
-        let halo=self.scatter_halo;
-        let r=cell.expand(halo,self.full);
+    fn scatter(&mut self,cell:Area,boxes:bool)->Option<Vec<f32>> {
+        let r=cell.expand(self.scatter_halo,self.full);
         let input=self.input(r)?;
+        self.work.scatter_pixels+=r.len() as u64;
+        if self.transport {
+            let n=if boxes {cell.w.div_ceil(4) as usize*cell.h.div_ceil(4) as usize} else {cell.len()};
+            let mut data=zeros(n*3)?;
+            let mut tile=if boxes {
+                PreviewOutput::for_scatter_boxes(&input,self.full,r.rect(),cell.rect(),&mut data)?
+            } else {
+                PreviewOutput::for_region(&input,self.full,r.rect(),cell.rect(),&mut data)?
+            };
+            if let Some(proof)=self.field_proof {tile.set_camera_field(proof);}
+            self.pipe.process_gpu_preview_spatial_into(&mut tile,self.gpu,Some(self.fields),false,&mut *self.check)?;
+            return Some(data);
+        }
+        debug_assert!(!boxes);
         let image=self.pipe.process_gpu_spatial_endpoint_controlled(&input,r.w,r.h,
             r.tile(self.full),self.gpu,Some(self.fields),false,&mut *self.check)?;
         let mut data=zeros(cell.len()*3)?;
@@ -260,37 +382,49 @@ impl Pass<'_> {
     /// integer multiple of four in the source, including at clipped edges.
     fn box_strip(&mut self, area:Area, channel:usize, dst:&mut[f32], raw:&[f32], source:Area)->Option<()> {
         let size=self.full.map(|v|v.div_ceil(4));
-        let halo=self.scatter_halo;
-        let step=SIDE.checked_sub(halo.checked_mul(2)?)?.min(PATCH)/4;
-        if step==0 {return None;}
-        for b in area.grid(size,step) {
-            if !(self.check)() {return None;}
-            if self.boxes.get(b).is_none() {
-                let cell=Area { x:b.x*4, y:b.y*4, w:(b.w*4).min(self.full[0]-b.x*4),
-                    h:(b.h*4).min(self.full[1]-b.y*4) };
-                // The center already has full-resolution ScatteredRaw. Reuse
-                // it on completely covered boxes (including partial true edges).
-                let other;
-                let (pixels,origin)=if cell.clip(source)==cell {
-                    (raw,source)
-                } else {
-                    other=self.scatter(cell)?;
-                    (other.as_slice(),cell)
-                };
-                let mut data=zeros(b.len()*3)?;
-                for y in b.y..b.end_y() {
-                    for x in b.x..b.end_x() {
-                        let dest=b.index(x,y)*3;
-                        for c in 0..3 {data[dest+c]=reduce(pixels,origin,x,y,4,c);}
-                    }
-                }
-                self.boxes.put(b,data,self.box_limit);
-            }
-            let rgb=self.boxes.get(b)?;
+        let mut cells=self.schedule.boxes.cells(area,size);
+        let mut copy=|b:Area,rgb:&[f32]|{
             let r=b.clip(area);
             for y in r.y..r.end_y() {
                 for x in r.x..r.end_x() {dst[area.index(x,y)]=rgb[b.index(x,y)*3+channel];}
             }
+        };
+        let pin=self.geometry && !self.boxes.items.is_empty();
+        let missing=if pin {
+            self.boxes.collect_misses(&mut cells,self.check,&mut copy)?
+        } else {Vec::new()};
+        for b in missing.into_iter().chain(cells) {
+            if !(self.check)() {return None;}
+            if pin || self.boxes.get(b).is_none() {
+                let cell=Area { x:b.x*4, y:b.y*4, w:(b.w*4).min(self.full[0]-b.x*4),
+                    h:(b.h*4).min(self.full[1]-b.y*4) };
+                // The center already has full-resolution ScatteredRaw. Reuse
+                // it on completely covered boxes (including partial true edges).
+                let local=cell.clip(source)==cell;
+                let data=if self.transport && !local {
+                    self.scatter(cell,true)?
+                } else {
+                    let other;
+                    let (pixels,origin)=if local {
+                        (raw,source)
+                    } else {
+                        other=self.scatter(cell,false)?;
+                        (other.as_slice(),cell)
+                    };
+                    let mut data=zeros(b.len()*3)?;
+                    for y in b.y..b.end_y() {
+                        for x in b.x..b.end_x() {
+                            let dest=b.index(x,y)*3;
+                            for c in 0..3 {data[dest+c]=reduce(pixels,origin,x,y,4,c);}
+                        }
+                    }
+                    data
+                };
+                if !(self.check)() {return None;}
+                self.work.box_pixels+=b.len() as u64;
+                self.boxes.put(b,data,self.schedule.box_bytes);
+            }
+            copy(b,self.boxes.get(b)?);
         }
         Some(())
     }
@@ -305,7 +439,9 @@ impl Pass<'_> {
         let reduced=sigma/d as f32;
         let radius=spektrafilm_gpu::back_reflection_fir_radius(reduced)?;
         let size=self.full.map(|v|v.div_ceil(d));
+        let direct=self.geometry && d==1;
         let dim=|start:u32,end:u32,n:u32|{
+            if direct {return (start,end-start);}
             let a=sample_axis(start,n,d).0;
             (a,sample_axis(end-1,n,d).1+1-a)
         };
@@ -333,7 +469,9 @@ impl Pass<'_> {
             }
             Some(plane)
         };
-        let term=if WgpuBackend::preview_pair_fits([area.w,area.h],[w,h],radius) {
+        let term=if WgpuBackend::preview_pair_fits([area.w,area.h],[w,h],radius)
+            || (self.transport && WgpuBackend::preview_resident_pair_fits([area.w,area.h],[w,h],radius))
+        {
             let input=plane(self,area)?;
             self.gpu.preview_physical_pair(&input,[area.w,area.h],[x-area.x,y-area.y,w,h],
                 reduced,self.check,[k as u32,channel as u32])?
@@ -344,14 +482,22 @@ impl Pass<'_> {
             let rows=WgpuBackend::preview_halation_axis_lines(area.w,w,radius)?.min(512);
             let cols=WgpuBackend::preview_halation_axis_lines(area.h,h,radius)?;
             let context=Some((k as u32,channel as u32));
-            for y in (area.y..area.end_y()).step_by(rows as usize) {
-                if !(self.check)() {return None;}
-                let strip=Area{y,h:rows.min(area.end_y()-y),..area};
-                let plane=plane(self,strip)?;
-                let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
-                    reduced,true,[x-strip.x,w],32*MIB,self.check,context)?;
-                let dest=mid.index(x,y);
-                horizontal[dest..dest+(w*strip.h) as usize].copy_from_slice(&filtered);
+            let key=[k as u32,channel as u32,sigma.to_bits()];
+            let cache_rows=d==4 && self.schedule.row_bytes!=0;
+            let (lo,hi)=if cache_rows {
+                self.rows.read(key,mid,&mut horizontal)
+            } else {(area.y,area.y)};
+            self.work.reused_rows+=u64::from(hi-lo);
+            for (start,end) in [(area.y,lo),(hi,area.end_y())] {
+                for y in (start..end).step_by(rows as usize) {
+                    if !(self.check)() {return None;}
+                    let strip=Area{y,h:rows.min(end-y),..area};
+                    let plane=plane(self,strip)?;
+                    let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
+                        reduced,true,[x-strip.x,w],32*MIB,self.check,context)?;
+                    let dest=mid.index(x,y);
+                    horizontal[dest..dest+(w*strip.h) as usize].copy_from_slice(&filtered);
+                }
             }
             let mut term=zeros(target.len())?;
             for x in (target.x..target.end_x()).step_by(cols as usize) {
@@ -371,8 +517,23 @@ impl Pass<'_> {
                     term[dst..dst+strip.w as usize].copy_from_slice(&filtered[src..src+strip.w as usize]);
                 }
             }
+            if cache_rows {
+                if !(self.check)() {return None;}
+                self.rows.save(key,mid,horizontal,self.schedule.row_bytes);
+            }
             term
         };
+        if direct {
+            // Identity interpolation. The GPU still checks every result
+            // for nonfinite values and keeps the entire true FIR support.
+            for j in (0..cell.len()).step_by(cell.w as usize) {
+                if !(self.check)() {return None;}
+                for (i,&v) in term[j..j+cell.w as usize].iter().enumerate() {
+                    sums[(j+i)*3+channel]+=weight*v;
+                }
+            }
+            return Some(());
+        }
         // Exactly the export interpolation order and signed accumulation.
         let columns:Vec<_>=(cell.x..cell.end_x()).map(|x|sample_axis(x,size[0],d)).collect();
         for y in cell.y..cell.end_y() {
@@ -391,8 +552,8 @@ impl Pass<'_> {
         let (components,scale,normalize)=self.pipe.gpu_physical_components(self.full[0],self.full[1])?;
         // Below the quarter-resolution threshold sigma < 24. This covers
         // the full ceil(3*sigma) FIR plus box and interpolation neighbours.
-        let source=cell.expand(76,self.full).aligned(self.full,4);
-        let raw=self.scatter(source)?;
+        let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
+        let raw=self.scatter(source,false)?;
         let mut sums=zeros(cell.len()*3)?;
         for (k,component) in components.iter().enumerate() {
             for c in 0..3 {
@@ -410,6 +571,12 @@ impl Pass<'_> {
                     sums[i]=if normalize {v*(1./(1.+scale[c]))} else {v};
                 }
             }
+        }
+        if self.transport {
+            let mut data=zeros(sums.len())?;
+            let mut tile=PreviewOutput::for_region(&sums,self.full,cell.rect(),cell.rect(),&mut data)?;
+            self.pipe.process_gpu_preview_spatial_into(&mut tile,self.gpu,None,true,&mut *self.check)?;
+            return Some(data);
         }
         let log=self.pipe.process_gpu_spatial_endpoint_controlled(&sums,cell.w,cell.h,
             cell.tile(self.full),self.gpu,None,true,&mut *self.check)?;
@@ -444,7 +611,7 @@ mod tests {
         let input:Vec<_>=(0..frame.len()*3).map(|i|(i%151) as f32/127.).collect();
         for target in [frame,Area{x:453,y:95,w:551,h:417},Area{x:1226,y:574,w:9,h:7}] {
             let mut out=vec![f32::NAN;target.len()*3];
-            for cell in target.grid(full,512) {
+            for cell in Grid::fixed(512).cells(target,full) {
                 let mut partial=zeros(cell.len()*3).unwrap();
                 copy_rgb(&input,frame,&mut partial,cell);
                 copy_rgb(&partial,cell,&mut out,target);
@@ -479,6 +646,24 @@ mod tests {
     }
 
     #[test]
+    fn cache_hits_are_read_before_a_miss_can_evict_the_next_cell() {
+        let r=|x|Area{x,y:0,w:1,h:1};
+        let mut blocks=Blocks::default();
+        let mut out=[0.;9];
+        let dest=Area{x:0,y:0,w:3,h:1};
+        for i in [2,1] {blocks.put(r(i),vec![i as f32;3],24);}
+        let missing=blocks.collect_misses(Grid::fixed(1).cells(dest,[3,1]),
+            &mut ||true,|cell,data|copy_rgb(data,cell,&mut out,dest)).unwrap();
+        assert_eq!(missing,vec![r(0)]);
+        blocks.put(r(0),vec![0.;3],24);
+        assert_eq!(out,[0.,0.,0.,1.,1.,1.,2.,2.,2.]);
+        let mut checks=0;
+        assert!(blocks.collect_misses(Grid::fixed(1).cells(dest,[3,1]),
+            &mut ||{checks+=1;checks==1},|_,_|{}).is_none());
+        assert_eq!(checks,2);
+    }
+
+    #[test]
     fn prefix_lru_uses_allocated_capacity_and_drops_both_surfaces() {
         let mut cache=Cache::new(512,0);
         let cell=|x|Area{x,y:0,w:1,h:1};
@@ -487,7 +672,10 @@ mod tests {
         assert!(cache.log.get(cell(0)).is_none());
         assert!(cache.log.get(cell(299)).is_some());
         cache.boxes.put(cell(0),vec![1.;3],32);
+        cache.rows.save([1,2,3],cell(0),vec![4.],1024);
+        assert!(!cache.rows.empty());
         cache.clear();
         assert_eq!(cache.log.bytes+cache.boxes.bytes,0);
+        assert!(cache.empty());
     }
 }

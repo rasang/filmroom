@@ -149,6 +149,19 @@ internal class DetailGridCache(
             throw t
         }
     }
+    /** Evict the encoded-source spool between isolated cold-source trials.
+     * Keep the slot reusable. Active reader leases retain their own reference. */
+    internal suspend fun evictOriginal()=mutex.withLock {
+        check(original)
+        val (entry,timer)=synchronized(publicationLock) {
+            check(!closed)
+            (cached to expiry).also{cached=null;expiry=null}
+        }
+        timer?.cancel()
+        entry?.release()
+        timer?.join()
+        awaitRetirements()
+    }
     override fun close() {
         val old=synchronized(publicationLock){closed=true;expiry?.cancel();expiry=null;cached.also{cached=null}}
         old?.release()

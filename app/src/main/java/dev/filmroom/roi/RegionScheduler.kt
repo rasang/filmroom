@@ -5,6 +5,7 @@ import kotlinx.coroutines.launch
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import dev.filmroom.PreviewExperiment
 import dev.filmroom.diagnostics.*
 import dev.filmroom.engine.DetailUnavailable
 import dev.filmroom.engine.OriginalRegionGrid
@@ -16,6 +17,41 @@ private const val PREFETCH_IDLE_MS=250L
 private const val PREFETCH_STEP_MS=16L
 private const val PREFETCH_LIMIT_MS=900L
 private const val PREFETCH_CELLS=8
+
+/** A local test consumer may enqueue observations, never block a worker or frame. */
+internal object PreviewViewportEvents {
+    @Volatile var listener:((DetailTimingSnapshot)->Unit)?=null
+    internal fun publish(record:DetailTimingSnapshot) {
+        val sink=listener ?: return
+        if(PreviewExperiment.running)runCatching{sink(record)}
+    }
+}
+
+/** Do not start an expensive neighbouring cell just because the first frame
+ * happened to fit. Reserve enough of the existing idle window to finish it. */
+internal fun predictionLimit(limit:Int,costMs:Long,elapsedMs:Long,directed:Boolean,poorAccuracy:Boolean):Int {
+    if(costMs<=0L)return limit
+    val remaining=(PREFETCH_LIMIT_MS-elapsedMs).coerceAtLeast(0L)
+    val affordable=(remaining/costMs).toInt()
+    val cap=when {
+        costMs<PREFETCH_LIMIT_MS/6 -> limit
+        !directed || poorAccuracy -> 0
+        else -> 1
+    }
+    return minOf(limit,cap,affordable)
+}
+
+internal fun OriginalRegionGrid.measurePrediction(prediction:PixelRect,view:PixelRect):DetailPlacementSample? {
+    val proof=placement?.proof ?: return null
+    val cx=(view.left+view.width/2)/coreWidth
+    val cy=(view.top+view.height/2)/coreHeight
+    fun distance(x:Int,y:Int)=maxOf(kotlin.math.abs(x/coreWidth-cx),kotlin.math.abs(y/coreHeight-cy))
+    val w=(minOf(view.right,prediction.right)-maxOf(view.left,prediction.left)).coerceAtLeast(0)
+    val h=(minOf(view.bottom,prediction.bottom)-maxOf(view.top,prediction.top)).coerceAtLeast(0)
+    val coverage=(1000L*w*h/view.width/view.height).toInt()
+    return DetailPlacementSample(distance(prediction.left+prediction.width/2,prediction.top+prediction.height/2),
+        distance(proof.x,proof.y),coverage)
+}
 
 /** One current viewport, one worker. Published bitmap ownership belongs to Canvas/GC. */
 class RegionScheduler(
@@ -41,6 +77,9 @@ class RegionScheduler(
     private val pending=LinkedHashMap<PixelRect,OriginalPatch>()
     private var viewportTiming:DetailTiming?=null
     private var measuredRevision=-1L
+    private var lastMeasuredUp:Long?=null
+    private var costRevision=-1L
+    private var costMs=0L
     private var paused=false
     private var closed=false
     private var flight:OriginalPatch?=null
@@ -124,6 +163,9 @@ class RegionScheduler(
                 previousGrid=null
                 token.set(true)
                 cache.clear()
+                lastMeasuredUp=null
+                costRevision=-1L
+                costMs=0L
                 unused.clear()
                 lastDrawn=null
                 predictions=0
@@ -176,6 +218,14 @@ class RegionScheduler(
     fun setPaused(value:Boolean){
         mainOnly()
         if(closed)return
+        if(value && !paused && viewportTiming!=null) {
+            // A new DOWN or a parameter edit ends the old stationary clock.
+            // Keep already-rendered pixels usable throughout the gesture.
+            viewportTiming?.finish(DetailTimingTerminal.STALE)
+            viewportTiming=null
+            measuredRevision=-1L
+            drawnCells=0
+        }
         paused=value
         if(paused) {
             queued?.cancelled?.set(true)
@@ -216,6 +266,7 @@ class RegionScheduler(
     }
 
     fun onTileDrawn(tile:TileResult?=null) {
+        if(paused || closed)return
         val view=demand ?: return
         if(tile!=null && (tile.key!=key || !tile.coreRect.intersects(view)))return
         viewportTiming?.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
@@ -235,20 +286,28 @@ class RegionScheduler(
     fun onFrameDrawn() {
         val count=drawnCells
         drawnCells=0
-        if(!ready || count==0 || count!=pinned.size)return
-        viewportTiming?.drawn()
+        if(paused || closed || !ready || count==0 || count!=pinned.size)return
+        val completed=viewportTiming
         viewportTiming=null
-        if(paused || closed || plan==null || drawnRevision==viewportRevision)return
-        drawnRevision=viewportRevision
-        val view=checkNotNull(demand)
-        prefetch=Prefetch(checkNotNull(key),view,lastDrawn).also{main.postDelayed(it,PREFETCH_IDLE_MS)}
-        lastDrawn=view
+        if(plan!=null && drawnRevision!=viewportRevision) {
+            drawnRevision=viewportRevision
+            val view=checkNotNull(demand)
+            val previous=lastDrawn
+            lastDrawn=view
+            val adaptive=grid?.patchOnly==true && PreviewExperiment.scheduling()
+            if(!adaptive || previous!=null || predictionLimit(1,costMs,0L,false,false)>0) {
+                prefetch=Prefetch(checkNotNull(key),view,previous,adaptive).also{main.postDelayed(it,PREFETCH_IDLE_MS)}
+            }
+        }
+        // A listener on Main.immediate can synchronously start the next gesture.
+        // Finish all state transitions above before notifying it.
+        completed?.drawn()
     }
 
     /** A single speculative batch after a complete Canvas draw. Each cell borrows
      * the same idle-only native reservation as a visible cell. Never enqueue a
      * second native call while the previous one, even if cancelled, is draining. */
-    private inner class Prefetch(val k:RenderKey,val view:PixelRect,val previous:PixelRect?):Runnable {
+    private inner class Prefetch(val k:RenderKey,val view:PixelRect,val previous:PixelRect?,val adaptive:Boolean):Runnable {
         private val candidates=ArrayDeque<PixelRect>()
         private var started:Long?=null
         private var timing:DetailTiming?=null
@@ -264,7 +323,14 @@ class RegionScheduler(
                 visiblePredictions==0 -> 4
                 else -> PREFETCH_CELLS
             }
-            val limit=minOf(speculation,MAX_VISIBLE_CELLS-cache.size+unused.size)
+            val directed=previous!=null && kotlin.math.abs(previous.width-view.width)<=1 &&
+                kotlin.math.abs(previous.height-view.height)<=1 &&
+                (kotlin.math.abs(previous.left-view.left)>=maxOf(1,checkNotNull(grid).coreWidth/8) ||
+                    kotlin.math.abs(previous.top-view.top)>=maxOf(1,checkNotNull(grid).coreHeight/8))
+            val allowed=if(adaptive)predictionLimit(speculation,costMs,0L,directed,
+                predictions>=4 && adoptedPredictions*4<predictions) else speculation
+            if(adaptive && allowed==0)return
+            val limit=minOf(allowed,MAX_VISIBLE_CELLS-cache.size+unused.size)
             val selected=linkedSetOf<PixelRect>()
             for(cell in checkNotNull(gridFor(view)).neighbours(k,view,previous)) {
                 if(selected.size>=limit)break
@@ -293,7 +359,9 @@ class RegionScheduler(
                 select()
                 if(candidates.isNotEmpty())timing=provider.startTiming()?.prefetch()
             }
-            if(candidates.isEmpty() || now-checkNotNull(started)>=PREFETCH_LIMIT_MS) {
+            val elapsed=now-checkNotNull(started)
+            if(candidates.isEmpty() || elapsed>=PREFETCH_LIMIT_MS ||
+                (adaptive && costMs>PREFETCH_LIMIT_MS-elapsed)) {
                 finish(DetailTimingTerminal.PREFETCH_READY)
                 return
             }
@@ -364,7 +432,13 @@ class RegionScheduler(
         val patches=plan
         if(patches!=null && measuredRevision!=viewportRevision) {
             measuredRevision=viewportRevision
-            viewportTiming=provider.startTiming()?.viewport(patches.size,pinned.size,provider.firstPresentationTiming(),provider.visibleGestureAtMs())
+            val first=provider.firstPresentationTiming()
+            val up=provider.visibleGestureAtMs()?.takeUnless{it==lastMeasuredUp}
+            val placement=if(first==null)null else provider.originalPrediction()?.let{hint->
+                grid?.measurePrediction(hint,checkNotNull(demand))
+            }
+            viewportTiming=provider.startTiming()?.viewport(patches.size,pinned.size,first,up,viewportRevision,placement)
+            if(viewportTiming!=null && up!=null)lastMeasuredUp=up
             viewportTiming?.increment(DetailNativeMetric.PREFETCH_USED,visiblePredictions)
         }
         if(flight!=null)return
@@ -445,12 +519,15 @@ class RegionScheduler(
         var result:TileResult?=null
         var error:Throwable?=null
         var accepted=false
+        var spent=0L
         try {
             check(Looper.myLooper()!=Looper.getMainLooper())
             // Legacy providers still receive the cancellation callback and
             // acknowledge their request even if the worker was queued.
             if(!call.cancelled.get() || (batch==null && grid?.patchOnly!=true)) {
+                val began=SystemClock.uptimeMillis()
                 result=provider.renderTimed(k,call.rect,{call.cancelled.get()},call.timing)
+                spent=(SystemClock.uptimeMillis()-began).coerceAtLeast(0L)
                 accepted=call.accepts(result)
             }
         } catch(t:Exception){error=t}catch(t:LinkageError){error=t}catch(t:OutOfMemoryError){error=t}
@@ -471,6 +548,10 @@ class RegionScheduler(
                 if(!required)checkNotNull(batch).adopt(patch.cell,completed)
                 else {
                     busyRetries=0
+                    if(!paused && grid?.patchOnly==true && batch==null) {
+                        if(costRevision!=viewportRevision){costRevision=viewportRevision;costMs/=2}
+                        costMs=maxOf(costMs,spent)
+                    }
                     if(promoted) {
                         predictions++;adoptedPredictions++;visiblePredictions++
                         viewportTiming?.increment(DetailNativeMetric.PREFETCH_USED)

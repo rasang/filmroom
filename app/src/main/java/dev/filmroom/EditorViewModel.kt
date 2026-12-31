@@ -469,7 +469,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         }
         if(scienceChanged)detailInvalidator?.invoke()
         val drafts = mutable.value.draftsFor(next)
-        if(commit && !mutable.value.compositionEditing) history.update(next,drafts)
+        if(commit && !trialActive && !mutable.value.compositionEditing) history.update(next,drafts)
         mutable.value=mutable.value.copy(parameters=next,borderDrafts=drafts,compare=false,
             canUndo=history.canUndo,canRedo=history.canRedo,messageUi=null,messageIsDiagnostic=false,message=null)
         if(commit) saveSession()
@@ -551,7 +551,45 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     // Leaving the editor must never cancel durable queue work (or an in-flight capture).
     fun processingScreenLeft() {setPrewarmForeground(false);setPreviewForeground(false)}
     fun cancelExportForSharing() = Unit
+    // Do not retain the pre-test bitmaps. Restore through the editor so the
+    // regular render generation guard invalidates all outstanding work.
+    private var trialActive=false
+    internal fun beginPreviewTrial():()->Unit {
+        val s=mutable.value
+        check(PreviewExperiment.running && !trialActive && s.canExport && !s.previewRefining &&
+            !s.compare && !filmPickerExpanded && !exportRenderingActive && parameterDrag==null)
+        val previous=s.parameters
+        val drafts=s.borderDrafts
+        val photo=s.photo
+        trialActive=true
+        idlePrewarmer.stop()
+        return {
+            try {
+                parameterDrag=null
+                if(mutable.value.photo===photo) {
+                    parameters(previous)
+                    mutable.value=mutable.value.copy(borderDrafts=drafts)
+                }
+            } finally { trialActive=false }
+        }
+    }
+    internal suspend fun drainPreviewTrial() {
+        check(trialActive)
+        // Completion may install another request from the single-slot mailbox.
+        // Wait past main-thread handoff as well as native cache retirement.
+        while(!previewSchedulerClosed) {
+            val rendering=renderJob
+            rendering?.join()
+            yield()
+            if(renderJob!=null || pendingScientificRender!=null)continue
+            engine.retireRefinedCaches()
+            if(renderJob!=null || pendingScientificRender!=null)continue
+            clearProcessedCache()
+            break
+        }
+    }
     private fun saveSession() {
+        if(trialActive)return
         val s=mutable.value;val p=s.photo ?: return
         preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name)
             .putString("parameters",(compositionBaseline ?: s.parameters).json())

@@ -133,7 +133,8 @@ pub(crate) fn zoom_frame_fits(engine:&Engine,generation:u64,width:i32,height:i32
         spektrafilm_core::stages::filming::pixel_size_um(prepared.params.camera.film_format_mm,width,height));
     let mut runtime=prepared.params.clone();
     runtime.camera.pixel_size_um_override=Some(pitch);
-    let pipe=prepared.as_ref().clone().with_params(runtime);
+    let pipe=prepared.as_ref().clone().with_params(runtime)
+        .with_refined_camera_tiles(params.zoom_refinement_edge.is_none() && crate::preview_experiment::hd());
     let gpu=full_chain_gpu().filter(|g|g.is_healthy()).ok_or_else(||error("GPU_UNAVAILABLE"))?;
     plan::Stages::new(&pipe,width,height,pipe.gpu_preview_halo_pixels(pitch),params,
         gpu.max_storage_buffer_binding_size(),external)?;
@@ -143,9 +144,25 @@ pub(crate) fn zoom_frame_fits(engine:&Engine,generation:u64,width:i32,height:i32
 #[cfg(all(test,feature="adreno-gpu"))]
 pub(crate) fn matrix_plan(pipe:&Pipeline,width:u32,height:u32,halo:u32,
     params:&MobileParams,binding:u64,external:u64)->Option<(usize,usize)> {
+    // The production render and zoom probe both run preflight before
+    // constructing a tile layout. A tile alone can fit when the final frame
+    // cannot. Exercise that exact rejection without requiring a GPU to test
+    // the geometry of otherwise valid plans.
+    let budget=u64::from(params.memory_budget_mi_b)<<20;
+    let floor=outside_bytes(width,height,external).ok()?.checked_add(MEMORY_FIXED_ESTIMATE_BYTES)?;
+    if floor>=budget {
+        assert_eq!(preflight(width as i32,height as i32,params,external).unwrap_err().code,
+            "MEMORY_BUDGET_TOO_SMALL");
+        return None;
+    }
+    let refined;
+    let pipe=if params.zoom_refinement_edge.is_none() && crate::preview_experiment::hd() {
+        refined=pipe.clone().with_refined_camera_tiles(true);
+        &refined
+    } else {pipe};
     let stages=plan::Stages::new(pipe,width,height,halo,params,binding,external).ok()?;
     let peak=stages.peak(&cache::Ticket::default());
-    assert!(peak<=u64::from(params.memory_budget_mi_b)<<20);
+    assert!(peak<=budget,"{width}x{height} peak={peak} budget={budget} floor={floor} external={external} halo={halo}");
     Some((stages.prepass.count,stages.main.count))
 }
 
@@ -229,7 +246,8 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     // for every prepass/main tile. Never mutate the cached quick-frame pipeline.
     let pitch=prepared.params.camera.pixel_size_um_override.unwrap_or_else(||spektrafilm_core::stages::filming::pixel_size_um(prepared.params.camera.film_format_mm,width,height));
     let mut runtime=prepared.params.clone();runtime.camera.pixel_size_um_override=Some(pitch);
-    let pipe=prepared.as_ref().clone().with_params(runtime);
+    let pipe=prepared.as_ref().clone().with_params(runtime)
+        .with_refined_camera_tiles(params.zoom_refinement_edge.is_none() && crate::preview_experiment::hd());
     let after=engine.prepared_spectral_cache.stats();
     let prepared_spectral=PreparedAssetFrameMetrics {pipeline_prepare_ms:start.elapsed().as_secs_f64()*1000.,
         front_hits:after.hits.saturating_sub(before.hits),front_misses:after.misses.saturating_sub(before.misses),
@@ -318,6 +336,9 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             .and_then(|(old,key)| old.reuse(key)) {
             mode="optics";
             reused
+        } else if crate::preview_experiment::fields() && stages.pointwise {
+            pipe.diffusion_scattered_fields_gpu_preview_bounded_optimized([width,height],[prepass.width,prepass.rows],limit,
+                read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(interrupted)?
         } else {
             pipe.diffusion_scattered_fields_gpu_preview_bounded([width,height],[prepass.width,prepass.rows],limit,
                 read,||check_cancellation(engine,generation).is_ok(),gpu).ok_or_else(interrupted)?
@@ -509,6 +530,11 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         assert_eq!(preflight(3072,3072,&p,3072*3072*16).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");
         assert_eq!(outside_bytes(2048,1536,2048*1536*16).unwrap(),2048*1536*76);
         assert!(outside_bytes(3072,3072,u64::MAX).is_err());
+        p.memory_budget_mi_b=640;
+        p.zoom_staged_budget_abi=Some(1);
+        assert!(p.validate().is_ok());
+        assert_eq!(outside_bytes(3072,3072,3072*3072*8).unwrap()+MEMORY_FIXED_ESTIMATE_BYTES,708<<20);
+        assert_eq!(preflight(3072,3072,&p,3072*3072*8).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");
     }
     #[test]
     fn extra_budgets_are_reserved_for_the_explicit_maximum_zoom() {
@@ -813,6 +839,103 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         drop(lock);
         destroy(id);
     }
+    #[cfg(feature="adreno-gpu")]
+    #[test]
+    #[ignore="explicit full-size A/B, requires a serialized Vulkan queue"]
+    fn real_gpu_wide_hd_legacy_and_candidate_agree_on_every_pixel() {
+        let gpu=full_chain_gpu().filter(|g|g.is_healthy()).expect("Vulkan required");
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let srgb=|v:f32|{
+            let x=f64::from(v.clamp(0.,1.));
+            ((if x<=0.0031308{x*12.92}else{1.055*x.powf(1./2.4)-0.055})*255.+0.5) as u8
+        };
+        for (w,h,mm,mist) in [(1152u32,1536u32,18.08,true),(1536,1153,18.64,false),
+                (1536,2048,35.,true),(2304,3072,35.,true)] {
+            let full=u64::from(w)*u64::from(h);
+            let input:Vec<f32>=(0..w*h*3).map(|i| {
+                let x=i/3%w;
+                if x%512==0 && i%5==0 {2.7}
+                else if i%89==0 {0.} else {0.005+((i*13+i/(w*3)*7)%251) as f32/300.}
+            }).collect();
+            let mut p=MobileParams::default();
+            if h>1536 { p.zoom_refinement_edge=Some(h); }
+            p.zoom_staged_budget_abi=(h==3072).then_some(1);
+            p.memory_budget_mi_b=if h==3072 {768}else{512};
+            p.film_stock="cinestill_800t".into();
+            p.paper_stock="kodak_2383".into();
+            p.film_format_mm=mm;
+            p.diffusion_filter=if mist {"black_pro_mist"} else {"off"}.into();
+            p.diffusion_strength=0.5;
+            let run=|mask|crate::preview_experiment::with_mask(mask,|| {
+                let id=create(path.to_str().unwrap()).unwrap();
+                let engine=get(id).unwrap();
+                let lock=engine.render_lock.lock().unwrap();
+                let generation=engine.cancel_generation.load(Ordering::Acquire);
+                let mut image=Vec::new();
+                let before=gpu.thread_submits();
+                let frame=render_for_bitmap(&engine,generation,input.as_slice().into(),w,h,&p,16*full,
+                    |rgb|{image.extend_from_slice(rgb);Ok(())}).unwrap();
+                let plan=frame.refined_plan.unwrap();
+                assert!(frame.gpu.active && frame.gpu.cpu_fallbacks==0 && gpu.is_healthy());
+                assert!(plan.estimated_peak_bytes<=u64::from(p.memory_budget_mi_b)<<20);
+                if w.max(h)==1536 {assert_eq!(plan.abi,if mask==0{3}else{5});}
+                assert_eq!(image.len(),input.len());
+                drop(lock);destroy(id);
+                (image,gpu.thread_submits()-before)
+            });
+            let (old,a)=run(0);
+            let (new,b)=run(31);
+            let (mut max,mut total,mut levels)=(0f32,0f64,0u8);
+            for (&x,&y) in old.iter().zip(&new) {
+                assert!(x.is_finite() && y.is_finite());
+                let d=(x-y).abs();
+                max=max.max(d);total+=f64::from(d);
+                levels=levels.max(srgb(x).abs_diff(srgb(y)));
+            }
+            let mean=total/old.len() as f64;
+            eprintln!("A/B HD {w}x{h} {mm} mist={mist} submits={a}->{b} max={max} mean={mean} srgb={levels}");
+            assert!(max<0.002 && mean<0.00002 && levels<=1);
+        }
+    }
+    #[cfg(feature="adreno-gpu")]
+    #[test] #[ignore="Serial full-density 1536 camera, including the HD-only arm"]
+    fn actual_1536_saturated_camera_fits_without_a_pointwise_suffix() {
+        let path=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let id=create(path.to_str().unwrap()).unwrap();
+        let engine=get(id).unwrap();
+        let lock=engine.render_lock.lock().unwrap();
+        let generation=engine.cancel_generation.load(Ordering::Acquire);
+        let mut p=MobileParams::default();
+        p.memory_budget_mi_b=512;
+        p.film_stock="cinestill_800t".into();
+        p.paper_stock="kodak_2383".into();
+        p.film_format_mm=120.;
+        p.diffusion_filter="black_pro_mist".into();
+        p.diffusion_strength=0.5;
+        let n=1536*1536;
+        let input:Vec<f32>=(0..n*3).map(|i|0.003+(i%173) as f32/150.).collect();
+        let run=|mask|crate::preview_experiment::with_mask(mask,||
+            render(&engine,generation,&input,1536,1536,&p,16*n as u64));
+        assert_eq!(run(0).err().unwrap().code,"MEMORY_BUDGET_TOO_SMALL");
+        let mut expected=None;
+        for mask in [8,31] {
+            let result=run(mask).unwrap();
+            let plan=result.refined_plan.unwrap();
+            assert!(result.gpu.active && result.gpu.cpu_fallbacks==0);
+            assert_eq!(plan.abi,3);
+            assert!((189<<20..193<<20).contains(&plan.prepass_field_bytes));
+            assert!(plan.estimated_peak_bytes<=512<<20);
+            assert_eq!(result.pixels.len(),n*3);
+            assert!(result.pixels.iter().all(|x|x.is_finite()));
+            if let Some(old)=expected.as_ref() {assert!(old==&result.pixels);}
+            eprintln!("FULL_CAMERA mask={mask} peak={} prepass={} samples={}",
+                plan.estimated_peak_bytes,plan.prepass_field_bytes,result.pixels.len());
+            expected=Some(result.pixels);
+        }
+        drop(lock);
+        destroy(id);
+    }
+
     #[cfg(feature="adreno-gpu")]
     #[test] #[ignore="Explicit 1536 GPU execution, run alone after bounded unit/oracle tests"]
     fn actual_1536_square_bounded_gpu_and_cancel_reentry(){actual_refined_frame(1536,1536,false);}

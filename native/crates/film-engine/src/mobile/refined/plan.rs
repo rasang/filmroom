@@ -156,6 +156,19 @@ pub(super) struct Stages {
 impl Stages {
     pub fn new(pipe: &super::Pipeline, width:u32, height:u32, halo:u32,
         params:&super::MobileParams, binding:u64, external:u64) -> super::Result<Self> {
+        let stages=Self::build(pipe,width,height,halo,params,binding,external)?;
+        // Extreme low-memory grids can fit by admitting hundreds of
+        // thousands of tiny GPU jobs. Reject only after all alternatives
+        // (including the pointwise path) have had a chance to fit.
+        if params.memory_budget_mi_b<512 && width.max(height)<=2048
+            && stages.prepass.count.max(stages.main.count)>256 && crate::preview_experiment::hd() {
+            return Err(super::error("MEMORY_BUDGET_TOO_SMALL"));
+        }
+        Ok(stages)
+    }
+
+    fn build(pipe: &super::Pipeline, width:u32, height:u32, halo:u32,
+        params:&super::MobileParams, binding:u64, external:u64) -> super::Result<Self> {
         use spektrafilm_core::pipeline::DiffusionScatteredFields;
         let budget_err=||super::error("MEMORY_BUDGET_TOO_SMALL");
         let outside=super::outside_bytes(width,height,external)?;
@@ -177,11 +190,14 @@ impl Stages {
         // Legacy callers only deducted scanner planes for dual diffusion.
         let full=u64::from(width)*u64::from(height);
         let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
-        // Limit the extra transfer to opt-in zoom frames with genuinely
-        // wide optics. PrintLinear still needs the complete upstream halo.
-        // QUICK, ordinary 1536, narrow zoom and dual-filter routes retain
-        // their existing tile and cache contracts.
-        let can_split = params.zoom_refinement_edge==Some(2048)
+        if width.max(height)<=super::MAX_EDGE && binding < 768*768*12
+            && pipe.gpu_bounded_camera(width,height) {return Err(budget_err());}
+        // Only consider a full FilmLog split on the settled 1536 route
+        // when the optical footprint is exceptionally wide. Never move
+        // narrow previews, QUICK or dual diffusion onto the extra pass.
+        let heavy_refined=crate::preview_experiment::hd() && params.zoom_refinement_edge.is_none()
+            && width.max(height)<=super::MAX_EDGE && halo>=300 && params.memory_budget_mi_b<=512;
+        let can_split = heavy_refined || params.zoom_refinement_edge==Some(2048)
             || (hd && params.zoom_staged_budget_abi==Some(1));
         if can_split && full>crate::gpu_export::ZOOM_DISPATCH_PIXELS && enlarger.is_none()
             && !pipe.params.gpu_render_mode.is_reference() {
@@ -220,7 +236,7 @@ impl Stages {
             }
             // A large field and a full-frame log may not coexist. Keep
             // every optical tap in the main pass when only Front can split.
-            if (large_front || fragmented) && let Some(front)=pointwise(halo,false) {return Ok(front);}
+            if !heavy_refined && (large_front || fragmented) && let Some(front)=pointwise(halo,false) {return Ok(front);}
         }
         let dual=camera.is_some() && enlarger.is_some();
         let scanner_free=dual || (hd && params.zoom_staged_budget_abi==Some(1));
@@ -389,6 +405,24 @@ mod tests {
         let pipe=if spectral {Pipeline::new_with_spectral(film,paper,runtime,&data).unwrap()}
             else {Pipeline::new(film,paper,runtime)};
         (p,pipe)
+    }
+
+    #[test]
+    fn inset_refined_frame_keeps_the_wide_optical_path_and_respects_its_input_floor() {
+        let (p,pipe)=zoom_fixture("cinestill_800t",8.,1535,false);
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        assert!(halo>=300);
+        let full=1535u64*1535;
+        let plan=Stages::new(&pipe,1535,1535,halo,&p,128<<20,16*full).unwrap();
+        assert!(plan.pointwise && plan.film_log_peak.is_some() && plan.halo<halo);
+        assert!(plan.peak(&super::super::cache::Ticket::default())<=512<<20);
+        let small=Stages::new(&pipe,1024,1024,halo,&p,128<<20,16*1024*1024);
+        assert!(small.is_err() || !small.unwrap().pointwise);
+        let (p,pipe)=zoom_fixture("cinestill_800t",120.,1536,false);
+        let pipe=pipe.with_refined_camera_tiles(true);
+        assert!(pipe.gpu_bounded_camera(1536,1152));
+        let halo=pipe.gpu_preview_halo_pixels(pipe.params.camera.pixel_size_um_override.unwrap());
+        assert!(Stages::new(&pipe,1536,1152,halo,&p,768*768*12-1,16*1536*1152).is_err());
     }
 
     #[test]

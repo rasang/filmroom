@@ -31,6 +31,11 @@ internal fun originalVisibleRegion(photo:PhotoSource,warm:Boolean=false,
     return visible.takeIf{warm || originalSampleFits(sample.width,sample.height)}
 }
 
+/** Ignore only a short dip from a sustained inward pinch. Check cumulative
+ * travel from the peak so a series of tiny reverse steps cannot keep it alive. */
+internal fun preserveInwardFocus(peak:Double,zoom:Double,elapsedMs:Long,dx:Double,dy:Double,tolerance:Double)=
+    elapsedMs in 0L..80L && zoom>=peak*.985 && dx*dx+dy*dy<=tolerance*tolerance
+
 /** Predict the future center without changing the working grid, metering or visible demand.
  * A 2x viewport can be larger than the original output allowance. Keep the hint inside
  * it and leave room for both one-pixel sampling gutters even at an image edge. */
@@ -264,6 +269,13 @@ class EditorDetailController(
         val photo=source ?: return
         val zoom=effectiveZoom()
         val visible=if(originalGrid && !comparing && zoom>=ORIGINAL_MIN_ZOOM)initialRegion(photo) else null
+        // During the global pass, a valid release can still correct the proof.
+        // Never reuse a tap from an old transform or steer on a prediction alone.
+        openingBuild?.takeIf{openingStarted}?.let { progress ->
+            if(!moving && visible!=null && visibleGesture()!=null && dev.filmroom.PreviewExperiment.scheduling())
+                progress.target(visible.left+visible.width/2,visible.top+visible.height/2)
+            else progress.retract()
+        }
         // Below the visible threshold, only a separately qualified inward
         // pinch can borrow the idle lane. Its bounded hint never drives tiles.
         val pinchWarm=direct && moving && zoom>=2.0 && (visible!=null || warmUnderlay()) && photo.linearFile!=null &&
@@ -445,6 +457,7 @@ class EditorDetailController(
                 val created=DetailOutputScheduler(object:TileProvider {
                     override fun prefetchAllowed()=provider.prefetchAllowed()
                     override fun firstPresentationTiming()=firstPresentation
+                    override fun originalPrediction()=firstRegion
                     override fun visibleGestureAtMs()=if(originalGrid && !latestMoving && !standby &&
                         !suspended && foreground && allowed && !comparing)visibleGesture() else null
                     override fun startTiming()=adopted.diagnosticContext?.let{DetailTiming(if(adopted.regionOutput)DetailAttemptKind.REGION else DetailAttemptKind.TILE,it)}
@@ -561,6 +574,7 @@ class EditorDetailController(
         return visibleRegion(geometry)?.takeIf{it.left>=0 && it.top>=0 && it.right<=size.width && it.bottom<=size.height && it.width>0 && it.height>0}
     }
     fun onTileDrawn(output:DetailTiming?=null,tile:TileResult?=null) {
+        if(originalGrid && (latestMoving || standby || suspended || comparing || !foreground || !allowed))return
         firstDraw=true
         deadline?.cancel();deadline=null
         firstPresentation?.let{it.drawnOutput(output);it.drawn()}
@@ -575,6 +589,18 @@ class EditorDetailController(
         retirementJobs+=retirement.launch { runCatching { try{value.close()}finally{value.awaitRetired()} } }
     }
     private fun retirementReady():Boolean {retirementJobs.removeAll{it.isCompleted};return retirementJobs.isEmpty()}
+    internal suspend fun resetTestSession() {
+        // A crop, border or rounded preview aspect changes the effective
+        // content scale even at fit. Reset checks the actual viewer transform.
+        check(dev.filmroom.PreviewExperiment.running && !disposed && viewport.zoom==1.0)
+        retire(reason=DetailRetirementReason.ZOOM_OUT)
+        awaitRetirement()
+        check(!gpuUncertain && !holdsNativeDetail)
+        warmedRevision=null
+        lastGestureEnd=null
+        retryAttempts=0
+        busyAttempts=0
+    }
     internal val holdsNativeDetail get()=session!=null || openingStarted
     internal suspend fun awaitRetirement() {
         // A cancelled provider may still return a session, adding a close
@@ -591,6 +617,7 @@ class EditorDetailController(
         firstPresentation?.finish(DetailTimingTerminal.RETIRED);firstPresentation=null
         retryJob?.cancel();retryJob=null
         generation++
+        openingBuild?.retract()
         val retiringOpen=opening
         retiringOpen?.cancel()
         if(retiringOpen!=null && !retiringOpen.isCompleted)retirementJobs+=retiringOpen

@@ -85,6 +85,7 @@ pub struct PreviewOutput<'a> {
     pixels: &'a mut [f32],
     pub(crate) supports_original_patch: bool,
     pub(crate) original_proof: bool,
+    pub(crate) scatter_boxes: bool,
 }
 
 fn contains([x, y, w, h]: [u32; 4], [l, t, cw, ch]: [u32; 4]) -> bool {
@@ -115,7 +116,7 @@ impl<'a> PreviewSource<'a> {
         if pixels.len() != self.data.len() || !contains([0, 0, width, height], rect)
             || !contains(rect, core) { return None; }
         Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false },
-            core, pixels, supports_original_patch: false, original_proof: false })
+            core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes: false })
     }
 }
 
@@ -158,7 +159,18 @@ impl<'a> PreviewOutput<'a> {
     /// includes every halo, output is a private, tightly packed RGB core.
     pub fn for_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
         core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
-        Self::checked_region(data, full, rect, core, pixels, 1024 * 1024)
+        Self::checked_region(data, full, rect, core, pixels, 1024 * 1024, false)
+    }
+
+    /// Reduce only the globally aligned 4x4 cells owned by this scatter
+    /// tile. Only the frame boundary can truncate a cell. Halos contribute
+    /// to scatter before reduction and still undergo a finite check.
+    pub fn for_scatter_boxes(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
+        core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
+        let [x, y, w, h] = core;
+        if x % 4 != 0 || y % 4 != 0 || (w % 4 != 0 && x.checked_add(w)? != full[0])
+            || (h % 4 != 0 && y.checked_add(h)? != full[1]) { return None; }
+        Self::checked_region(data, full, rect, core, pixels, 1024 * 1024, true)
     }
 
     /// The first tile both validates the chain and supplies the visible center.
@@ -177,7 +189,7 @@ impl<'a> PreviewOutput<'a> {
         core: [u32; 4], pixels: &'a mut [f32]) -> Option<Self> {
         if core[2] > 514 || core[3] > 514 ||
             rect[2] > u16::MAX as u32 || rect[3] > u16::MAX as u32 { return None; }
-        Self::checked_region(data, full, rect, core, pixels, ORIGINAL_PATCH_PIXELS)
+        Self::checked_region(data, full, rect, core, pixels, ORIGINAL_PATCH_PIXELS, false)
     }
 
     /// True only after a successful render with a compatible original
@@ -185,15 +197,18 @@ impl<'a> PreviewOutput<'a> {
     pub fn supports_original_patch(&self) -> bool { self.supports_original_patch }
 
     fn checked_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
-        core: [u32; 4], pixels: &'a mut [f32], limit: u64) -> Option<Self> {
+        core: [u32; 4], pixels: &'a mut [f32], limit: u64, scatter_boxes: bool) -> Option<Self> {
         let area = |r: [u32; 4]| u64::from(r[2]) * u64::from(r[3]);
+        let out = if scatter_boxes {
+            u64::from(core[2].div_ceil(4)) * u64::from(core[3].div_ceil(4))
+        } else { area(core) };
         if full[0].checked_mul(full[1])? == 0 || !contains([0, 0, full[0], full[1]], rect)
             || !contains(rect, core) || area(rect) > limit
-            || data.len() != area(rect) as usize * 3 || pixels.len() != area(core) as usize * 3
+            || data.len() != area(rect) as usize * 3 || pixels.len() != out as usize * 3
             || !finite_source(data) { return None; }
         let source = PreviewSource { data, size: full, camera_field: None };
         Some(Self { input: PreviewInput { source, rect, local: true },
-            core, pixels, supports_original_patch: false, original_proof: false })
+            core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes })
     }
 
     pub fn set_camera_field(&mut self, field: PreviewCameraField<'a>) {
@@ -233,8 +248,16 @@ impl<'a> PreviewOutput<'a> {
     /// destination rows, so no core sample is read twice from GPU memory.
     #[cfg(any(test, feature = "wgpu-backend"))]
     pub(crate) fn read_mapped(&mut self, mapped: &[f32]) -> bool {
-        if mapped.len() != self.input.sample_count() { return false; }
+        if self.scatter_boxes || mapped.len() != self.input.sample_count() { return false; }
         self.read_window(mapped, self.input.rect)
+    }
+
+    #[cfg(any(test, feature = "wgpu-backend"))]
+    pub(crate) fn read_scatter_boxes(&mut self, mapped: &[f32]) -> bool {
+        if !self.scatter_boxes || self.pixels.len() != mapped.len()
+            || mapped.iter().any(|&v| !v.is_finite() || v == f32::MAX) { return false; }
+        self.pixels.copy_from_slice(mapped);
+        true
     }
 
     /// The packed finish is relative to the expanded tile. Validate the
@@ -243,7 +266,7 @@ impl<'a> PreviewOutput<'a> {
     pub(crate) fn read_compact(&mut self, mapped: &[f32], window: [u32; 4]) -> bool {
         let [left, top, w, h] = self.input.rect;
         let Some(core) = self.finish_core() else { return false; };
-        if !contains([0, 0, w, h], window) || !contains(window, core)
+        if self.scatter_boxes || !contains([0, 0, w, h], window) || !contains(window, core)
             || mapped.len() != window[2] as usize * window[3] as usize * 3 { return false; }
         self.read_window(mapped, [left + window[0], top + window[1], window[2], window[3]])
     }
@@ -425,6 +448,34 @@ mod tests {
             expected[to..to+9].copy_from_slice(&pixels[from..from+9]);
         }
         assert_eq!(out,expected);
+    }
+
+    #[test]
+    fn scatter_boxes_reject_misalignment_crossed_modes_and_invalid_halos() {
+        let full = [14, 17];
+        let rect = [2, 3, 12, 14];
+        let src = [1.; 12 * 14 * 3];
+        let core = [4, 4, 10, 13];
+        let mut dst = [0.; 3 * 4 * 3];
+        for bad in [[3, 4, 10, 13], [4, 5, 10, 12], [4, 4, 9, 13], [4, 4, 10, 11]] {
+            assert!(PreviewOutput::for_scatter_boxes(&src, full, rect, bad, &mut dst).is_none());
+        }
+        assert!(PreviewOutput::for_scatter_boxes(&src, full, rect, core, &mut dst[..35]).is_none());
+        let mut bad = src;
+        bad[0] = f32::NAN;
+        assert!(PreviewOutput::for_scatter_boxes(&bad, full, rect, core, &mut dst).is_none());
+        let mut out = PreviewOutput::for_scatter_boxes(&src, full, rect, core, &mut dst).unwrap();
+        assert_eq!(out.region_core(), Some([2, 1, 10, 13]));
+        assert!(!out.read_mapped(&src));
+        assert!(!out.read_compact(&src, [0, 0, 12, 14]));
+        assert!(!out.read_scatter_boxes(&src));
+        for invalid in [f32::MAX, f32::NAN, f32::NEG_INFINITY] {
+            let mut box_values = [0.; 36];
+            box_values[35] = invalid;
+            assert!(!out.read_scatter_boxes(&box_values));
+        }
+        assert!(out.read_scatter_boxes(&[1.5; 36]));
+        assert_eq!(dst, [1.5; 36]);
     }
 
     #[test]

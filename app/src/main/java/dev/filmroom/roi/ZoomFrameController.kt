@@ -131,6 +131,7 @@ class ZoomFrameController(
     private var desired:Int?=null
     private var pressureBlocked=false
     private var quietSince=SystemClock.uptimeMillis()
+    private var fastInwardUntil=0L
     private var direct=false
     private var warmDeadline:Job?=null
     private var warmWindowSpent=false
@@ -195,6 +196,7 @@ class ZoomFrameController(
             pressureBlocked=false
             declined=false
             warmWindowSpent=false
+            fastInwardUntil=0L
             quietSince=SystemClock.uptimeMillis()
         }
         val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters) && baseBitmap?.isRecycled==false
@@ -229,7 +231,14 @@ class ZoomFrameController(
         }
         val wasZoomed=zoomed
         val wasDeep=this.zoom>=2.0
-        if(moving || this.moving || this.zoom!=zoom)quietSince=SystemClock.uptimeMillis()
+        val now=SystemClock.uptimeMillis()
+        // A pinch crossing 1.15x rapidly can request a large source read one
+        // frame before direct original takes the lane. Only hold the optional
+        // read for a few frames. UP, reversal or stationary HD always wins.
+        if(!moving || !this.moving || zoom<this.zoom)fastInwardUntil=0L
+        else if(now-quietSince in 0L..64L && zoom>=this.zoom*1.10 && this.zoom<2.0)
+            fastInwardUntil=now+56L
+        if(moving || this.moving || this.zoom!=zoom)quietSince=now
         this.zoom=zoom;this.moving=moving
         if(wasZoomed!=zoomed) {
             // A real gesture can retry a deferred idle tier. A StateFlow rebind
@@ -284,7 +293,44 @@ class ZoomFrameController(
         invalidate(clear=true)
         trimCaches()
     }
+    internal val testRendering:Boolean get()=dev.filmroom.PreviewExperiment.running && started &&
+        inFlight>0 && attemptEdge!=null && !handingOff && !closed && !resettingTestSession
+    internal val testSettledEdge:Int? get() {
+        val target=desired ?: return null
+        if(!dev.filmroom.PreviewExperiment.running || moving || direct || interactionPaused || gpuUncertain ||
+            inFlight!=0 || attemptEdge!=null || handingOff || bitmap==null)return null
+        return readyEdge.takeIf{readyTier>=target || failedEdge==target}
+    }
+    private var resettingTestSession=false
+    /** Called at fit by the in-process benchmark. Keep the displayed base and
+     * quarantine intact, drain the HD worker, its source and its refinement cache. */
+    internal suspend fun resetTestSession() {
+        check(dev.filmroom.PreviewExperiment.running && !closed && !zoomed && !resettingTestSession)
+        resettingTestSession=true
+        try {
+            invalidate(clear=true)
+            job?.join()
+            preparation?.cancelAndJoin()
+            check(!closed && !zoomed && inFlight==0 && !handingOff && !gpuUncertain)
+            provider.retireForOriginalDetail()
+            currentCoroutineContext().ensureActive()
+            check(!closed && !zoomed && inFlight==0 && !handingOff && !gpuUncertain)
+            cachesInUse=false
+            sourceAttempts=0
+            firstFallbackAvailable=false
+            fallbackGeneration=null
+            warmWindowSpent=false
+            declined=false
+            // A deliberate pressure trial can leave ownsDetail false at fit.
+            // Lift only that latch, after the old native jobs have drained.
+            pressureBlocked=false
+            changed()
+        } finally {
+            resettingTestSession=false
+        }
+    }
     private fun demand() {
+        if(resettingTestSession)return
         val source=key;val input=base
         val target=if(!closed && front && allowed && source!=null && input!=null && !input.isRecycled)
             ZoomFramePolicy.target(if(fitView)ZoomFramePolicy.MIN_ZOOM else zoom,source.photo,source.parameters,maxOf(input.width,input.height)) else null
@@ -369,7 +415,10 @@ class ZoomFrameController(
         // Use the pinch and settle window for the first linear input only.
         // Platform bitmap decodes are not interruptible. Borders may request
         // a different grid. Do not displace a warmed higher tier or retry on pan.
-        if(zoomed && readyTier<ZoomFramePolicy.FIRST_EDGE && preparation?.isCompleted!=false && inFlight==0 &&
+        val deferRead=moving && fitEnabled && SystemClock.uptimeMillis()<fastInwardUntil &&
+            dev.filmroom.PreviewExperiment.scheduling() && !declined && source!!.photo.linearFile!=null &&
+            maxOf(source.photo.originalWidth,source.photo.originalHeight)>ZoomFramePolicy.MAX_EDGE
+        if(!deferRead && zoomed && readyTier<ZoomFramePolicy.FIRST_EDGE && preparation?.isCompleted!=false && inFlight==0 &&
             source!!.photo.linearFile!=null && !source.parameters.preImagingBorder &&
             maxOf(input!!.width,input.height)<ZoomFramePolicy.FIRST_EDGE && failedEdge==null &&
             (!cachesInUse || (!moving && sourceAttempts==1 && attemptEdge==null &&

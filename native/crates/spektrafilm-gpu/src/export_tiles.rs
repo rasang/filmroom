@@ -14,6 +14,7 @@ pub(super) struct Pass {
     // allowance. It can only be retired unmapped after the final fence.
     surfaces: [Option<Buffer>; 6],
     plane_bytes: u64,
+    constants_only: bool,
 }
 
 thread_local! {
@@ -29,12 +30,21 @@ impl Drop for Scope {
 }
 
 pub(super) fn begin(device: &Device, plane_bytes: u64) -> Scope {
+    begin_inner(device, plane_bytes, false)
+}
+
+pub(super) fn constants(device: &Device) -> Scope {
+    begin_inner(device, 0, true)
+}
+
+fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool) -> Scope {
     let pass = Pass {
         device: device.clone(),
         params: Default::default(),
         bytes: 0,
         surfaces: Default::default(),
         plane_bytes,
+        constants_only,
     };
     Scope(ACTIVE.with(|slot| slot.replace(Some(pass))), PhantomData)
 }
@@ -44,7 +54,7 @@ pub(super) fn begin(device: &Device, plane_bytes: u64) -> Scope {
 // move a mapped input, in-flight work, or a larger allocation into a new plan.
 impl Pass {
     fn fits(&self, device: &Device, limit: u64) -> bool {
-        self.device == *device && self.plane_bytes == 0 && limit > 0
+        !self.constants_only && self.device == *device && self.plane_bytes == 0 && limit > 0
             && self.surfaces.iter().flatten().all(|b| b.size() <= limit)
     }
 
@@ -72,6 +82,10 @@ fn with_pass<T>(device: &Device, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
         let pass = slot.as_mut().filter(|p| &p.device == device)?;
         Some(f(pass))
     })
+}
+
+pub(super) fn preview_constants_active(device: &Device) -> bool {
+    with_pass(device, |pass| pass.constants_only).unwrap_or(false)
 }
 
 // Callers label only immutable kernels, curves and uniforms. Compare every byte,
@@ -132,7 +146,10 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
 }
 
 pub(super) fn retire(device: &Device, slot: Slot, buffer: &Buffer) {
-    let old = with_pass(device, |pass| pass.surfaces[slot as usize].replace(buffer.clone()));
+    let old = with_pass(device, |pass| {
+        if pass.constants_only { return None; }
+        pass.surfaces[slot as usize].replace(buffer.clone())
+    });
     drop(old);
 }
 
@@ -149,6 +166,29 @@ pub(super) fn discard_temps(device: &Device) {
 mod tests {
     use super::*;
     use super::super::WgpuBackend;
+
+    #[test]
+    fn preview_completion_slot_and_planes_never_park_in_constants_only_scope() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let _scope = gpu.preview_constants_scope();
+        let weights = BufferInitDescriptor {
+            label: Some("preview_blur_kernel"), contents: &[0; 64], usage: BufferUsages::STORAGE,
+        };
+        assert_eq!(constant(device, &weights).unwrap(), constant(device, &weights).unwrap());
+        for slot in [Slot::Input, Slot::Output, Slot::Temp0, Slot::Completion] {
+            let desc = BufferDescriptor {
+                label: None, size: 64, usage: BufferUsages::COPY_DST, mapped_at_creation: false,
+            };
+            let first = acquire(device, slot, &desc);
+            retire(device, slot, &first);
+            assert_ne!(first, acquire(device, slot, &desc));
+            assert_eq!(with_pass(device, |p| p.bytes()), Some(64));
+        }
+    }
 
     #[test]
     fn preview_completion_slot_is_four_bytes_and_requires_explicit_retirement() {

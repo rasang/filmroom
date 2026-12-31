@@ -6,33 +6,83 @@ use spektrafilm_gpu::{ComputeBackend, DiffusionGpuPlan};
 
 const SIDE: usize = 768;
 
-/// Leave enough room in the execution budget for useful camera
-/// strips even when the entire blur technically fits. At 2MP the old
-/// 384 MiB field would leave just 32 MiB for the 50MP Front prepass.
-pub fn tiled(edge: u32, pixels: u64) -> bool {
-    edge > 1536 && pixels > 1536 * 1024
+/// One choice for both allocation accounting and execution. The default
+/// keeps existing original-resolution and zoom callers unchanged.
+#[derive(Clone, Copy)]
+pub struct Grid {
+    edge: u32,
+    refined: bool,
+}
+impl Grid {
+    pub fn new(edge: u32, refined: bool) -> Self {
+        Self { edge, refined }
+    }
+
+    /// A settled 1536-tier frame need not have a side of exactly 1536
+    /// (borders, rounding, small sources). Only a full-density camera can
+    /// exceed 1 MP in this tier. Keep the zoom and original policy unchanged.
+    pub fn tiled(self, pixels: u64) -> bool {
+        if self.edge > 1536 {
+            pixels > 1536 * 1024
+        } else {
+            self.refined && pixels > 1024 * 1024
+        }
+    }
+
+    /// The accumulator and f64 small image overlap briefly at finish (48 B/px).
+    /// The accumulator then drops. Keep the small image (24 B/px) and the final
+    /// f32 field (12 B/px), plus the existing full Gaussian allowance on exactly
+    /// one expanded tile. Input taps, cached data and physical PSFs are separate.
+    pub fn working_bytes(self, pixels: u64) -> Option<u64> {
+        if !self.tiled(pixels) {
+            return pixels.checked_mul(192);
+        }
+        let scratch = 192 * (SIDE * SIDE) as u64;
+        Some(pixels.checked_mul(48)?.max(pixels.checked_mul(36)?.checked_add(scratch)?))
+    }
+
+    pub fn blur(
+        self, backend: &dyn ComputeBackend, small: &ImageBuf, plan: &DiffusionGpuPlan,
+        checkpoint: impl FnMut() -> bool, component_complete: impl FnMut(),
+    ) -> Option<Vec<f32>> {
+        if !self.tiled(u64::from(plan.small_w) * u64::from(plan.small_h)) {
+            return blur_preview_field_controlled_progress(backend, small, plan, checkpoint, component_complete);
+        }
+        blur_tiles(backend, small, plan, SIDE, checkpoint, component_complete)
+    }
 }
 
-/// The accumulator and f64 small image overlap briefly at finish (48 B/px).
-/// The accumulator then drops. Keep the small image (24 B/px) and the final
-/// f32 field (12 B/px), plus the existing full Gaussian allowance on exactly
-/// one expanded tile. Input taps, cached data and physical PSFs are separate.
+pub fn tiled(edge: u32, pixels: u64) -> bool {
+    Grid::new(edge, false).tiled(pixels)
+}
+
 pub fn working_bytes(edge: u32, pixels: u64) -> Option<u64> {
-    if !tiled(edge, pixels) {
-        return pixels.checked_mul(192);
-    }
-    let scratch = 192 * (SIDE * SIDE) as u64;
-    Some(pixels.checked_mul(48)?.max(pixels.checked_mul(36)?.checked_add(scratch)?))
+    Grid::new(edge, false).working_bytes(pixels)
 }
 
 pub fn blur(
     edge: u32, backend: &dyn ComputeBackend, small: &ImageBuf, plan: &DiffusionGpuPlan,
     checkpoint: impl FnMut() -> bool, component_complete: impl FnMut(),
 ) -> Option<Vec<f32>> {
-    if !tiled(edge, u64::from(plan.small_w) * u64::from(plan.small_h)) {
-        return blur_preview_field_controlled_progress(backend, small, plan, checkpoint, component_complete);
+    Grid::new(edge, false).blur(backend, small, plan, checkpoint, component_complete)
+}
+
+#[test]
+fn refined_camera_opt_in_preserves_zoom_and_small_fields() {
+    let grid = Grid::new(1536, true);
+    assert!(!grid.tiled(768 * 768));
+    assert!(!grid.tiled(1024 * 1024));
+    assert!(grid.tiled(1024 * 1024 + 1));
+    for h in [1023, 1024, 1025] {
+        assert!(grid.tiled(1536 * h));
+        assert!(!tiled(1536, 1536 * h));
     }
-    blur_tiles(backend, small, plan, SIDE, checkpoint, component_complete)
+    assert!(Grid::new(1535, true).tiled(1535 * 1535));
+    assert!(!Grid::new(2048, true).tiled(1536 * 1024));
+    assert_eq!(grid.working_bytes(1536 * 1152), Some(168 * 1048576 + 786432));
+    assert_eq!(grid.working_bytes(1536 * 1536), Some(189 << 20));
+    assert_eq!(working_bytes(1536, 1536 * 1536), Some(432 << 20));
+    assert_eq!(Grid::new(2048, true).working_bytes(2048 * 1536), working_bytes(2048, 2048 * 1536));
 }
 
 fn blur_tiles(

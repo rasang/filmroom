@@ -204,7 +204,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeCapabil
     reply(env, "capabilities", |_| {
         let profiles:Vec<Value>=crate::profile_catalog::FILMS.iter().map(|film|json!({"filmStock":film,"printSupported":!crate::profile_catalog::is_reversal(film),"directSupported":crate::profile_catalog::is_reversal(film),"originalGridDirectSupported":cfg!(feature="adreno-gpu"),"reason":"SUPPORTED_ROUTE_FINITE_GRAIN_ONLY"})).collect();
         Ok(
-            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalReuseAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
+            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalFocusAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalReuseAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
         )
     })
 }
@@ -256,6 +256,22 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeBeginOp
     reply(env, "beginOperation", |_| {
         let operation = bridge::begin_operation(id(session)?).map_err(|e| e.code())?;
         Ok(json!({"ok":true,"code":"OK","outputValid":false,"operationId":operation.to_string()}))
+    })
+}
+fn original_center(x: jint, y: jint) -> Result<Option<(u32, u32)>, &'static str> {
+    match (x, y) {
+        (-1, -1) => Ok(None),
+        (x, y) if x >= 0 && y >= 0 => Ok(Some((x as u32, y as u32))),
+        _ => Err("INVALID_REQUEST"),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeUpdateOriginalFocus(
+    env: JNIEnv<'_>, _: JObject<'_>, session: jlong, operation: jlong, x: jint, y: jint,
+) -> jstring {
+    reply(env, "originalFocus", |_| {
+        let accepted=bridge::update_original_focus(id(session)?,id(operation)?,original_center(x,y)?);
+        Ok(json!({"ok":true,"code":"OK","outputValid":false,"accepted":accepted}))
     })
 }
 #[unsafe(no_mangle)]
@@ -560,6 +576,14 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeRelease
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    #[test]
+    fn original_focus_requires_a_valid_pair_or_explicit_retract() {
+        assert_eq!(original_center(-1, -1), Ok(None));
+        assert_eq!(original_center(0, 0), Ok(Some((0, 0))));
+        for (x, y) in [(-1, 1), (2, -1), (-2, -2)] {
+            assert_eq!(original_center(x, y), Err("INVALID_REQUEST"));
+        }
+    }
     fn request()->Value {json!({"schemaVersion":1,"width":16,"height":12,
         "parameters":{"useGpu":true},"sourceRevision":"s","mappingRevision":"m","dataRevision":"d",
         "memoryBudgetBytes":536870912u64,"diskBudgetBytes":1073741824u64,

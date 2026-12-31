@@ -294,4 +294,81 @@ class DetailTimingHostTest {
         assertEquals(event,DiagnosticEvent.parse(line))
     }
 
+
+    @Test fun originalCountersAreTypedBoundedAndIndependentOfDetailDiskQueue() {
+        val observed=mutableListOf<DetailTimingSnapshot>()
+        val stats=JSONObject().put("filmLogBlocks",2).put("filmLogPixels",1200)
+            .put("filmLogHitPixels",700).put("scatterPixels",32).put("boxPixels",320)
+            .put("reusedRows",5).put("maximumHits",1)
+        val viewport=DetailTiming(DetailAttemptKind.REGION,9,record=observed::add).viewport(2,0)
+        repeat(2) {
+            val patch=DetailTiming(DetailAttemptKind.REGION,9,record=observed::add)
+            patch.collectAsPatch()
+            patch.validatedBackend(native(true).put("detailPerformance",stats))
+            viewport.includePatch(patch)
+        }
+        viewport.drawn()
+        val record=observed.single()
+        assertEquals(4L,record.fields()["detailNativeFILM_LOG_BLOCKS"])
+        assertEquals(2400L,record.fields()["detailNativeFILM_LOG_PIXELS"])
+        assertEquals(1400L,record.fields()["detailNativeFILM_LOG_HIT_PIXELS"])
+        assertEquals(64L,record.fields()["detailNativeSCATTER_PIXELS"])
+        assertEquals(640L,record.fields()["detailNativeBOX_PIXELS"])
+        assertEquals(10L,record.fields()["detailNativeREUSED_ROWS"])
+        assertEquals(2L,record.fields()["detailNativeMAXIMUM_HITS"])
+        assertEquals(record,SafeInfo.parse(SafeInfo(detailTiming=record).fields()).detailTiming)
+        val bad=record.fields().mapValues{it.value.toString()}+mapOf(
+            "detailNativeFILM_LOG_BLOCKS" to "-1","detailNativeREUSED_ROWS" to "2.1",
+            "detailNativeBOX_PIXELS" to "1800000001","dnSCATTER_PIXELS" to "999")
+        val parsed=DetailTimingSnapshot.parse(bad)!!.nativeMetrics
+        assertNull(parsed[DetailNativeMetric.FILM_LOG_BLOCKS])
+        assertNull(parsed[DetailNativeMetric.REUSED_ROWS])
+        assertNull(parsed[DetailNativeMetric.BOX_PIXELS])
+        assertEquals(64.0,parsed.getValue(DetailNativeMetric.SCATTER_PIXELS),0.0)
+    }
+    @Test fun laterPanHasOnlyItsOwnUpClockAndNoSyntheticFirstOpen() {
+        var t=500L
+        val records=mutableListOf<DetailTimingSnapshot>()
+        fun start()=DetailTiming(DetailAttemptKind.REGION,2,now={t},record=records::add)
+        val pan=start().viewport(4,2,up=470L,revision=3)
+        t+=12
+        pan.mark(DetailTimingPoint.CENTER_DRAW)
+        t+=40
+        pan.drawn()
+        val event=records.single()
+        assertNull(event.visibleRequest)
+        assertEquals(3L,event.viewportRevision)
+        assertEquals(42L,event.fields()["detailUpToCenterMs"])
+        assertEquals(82L,event.fields()["detailUpToCompleteMs"])
+        assertFalse("detailRequestToCompleteMs" in event.fields())
+        assertFalse("detailEntry" in event.fields())
+        assertEquals(event,SafeInfo.parse(SafeInfo(detailTiming=event).fields()).detailTiming)
+        start().viewport(3,1,up=t+1,revision=4).drawn()
+        assertNull(records.last().panUpWaitMs)
+        start().viewport(3,1,up=t,revision=5).finish(DetailTimingTerminal.STALE)
+        assertFalse("detailUpToCompleteMs" in records.last().fields())
+        val old=DetailTiming(DetailAttemptKind.FIRST_PRESENTATION,9,now={t},record=records::add)
+        start().viewport(3,1,first=old,up=t,revision=6).drawn()
+        assertNull(records.last().panUpWaitMs)
+        assertNull(records.last().visibleRequest)
+    }
+    @Test fun maximumViewportStorageRetainsBothClocksAndOnlyCoarsePlacement() {
+        val sample=DetailTimingSnapshot(
+            Long.MAX_VALUE,Long.MAX_VALUE,DetailAttemptKind.VIEWPORT,
+            DetailTimingPoint.entries.associateWith{504_800_000L},DetailTimingTerminal.DRAW_CALLBACK,
+            DetailActualBackend.WGPU,DetailActualQuality.APPROXIMATE_SAME_WORKING_GRID,
+            DetailBackendReason.FIELD_CAPACITY,false,false,1_800_000_000L,
+            DetailSourceRoute.DECODE_ORIGINAL,1536,1536,DetailDiagnosticFailure.MEMORY_ADMISSION,1_000_000L,
+            false,DetailRetirementReason.EXTERNAL_INVALIDATION,
+            DetailNativeMetric.entries.associateWith{if(it.count)1_800_000_000.0 else 604_799_999.1234567},
+            128,128,visibleRequest=DetailVisibleRequest(DetailEntry.WARM_IN_PROGRESS,100_000_000,100_000_000),
+            viewportRevision=Long.MAX_VALUE,placement=DetailPlacementSample(65535,65535,1000))
+        val event=DiagnosticEvent(253402300799999L,Long.MAX_VALUE,"f".repeat(32),Long.MAX_VALUE,Long.MAX_VALUE,
+            Operation.PREVIEW_PRESENTATION,Stage.END,Outcome.FAILED,info=SafeInfo(detailTiming=sample))
+        assertEquals(604_800_000L,sample.fields()["detailRequestToCompleteMs"])
+        assertEquals(604_800_000L,sample.fields()["detailUpToCompleteMs"])
+        val line=event.line()
+        assertTrue("Oversized viewport diagnostics ${line.length}",line.length<=4096)
+        assertEquals(event,DiagnosticEvent.parse(line))
+    }
 }

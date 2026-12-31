@@ -178,6 +178,156 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
     }
 }
 
+/// Additional tiers are probes, including devices that cannot retain the
+/// requested field. Keep the original fourteen mandatory grids independent.
+/// The 1536 and 2048 rows precede the larger tiers so their results can be
+/// counted as same-source, lower-resolution alternatives after a rejection.
+#[test]
+fn every_stock_extra_grids_and_lower_budget_fallbacks() {
+    const EXTRA: [[u32; 4]; 32] = [
+        [1152,1536,512,16], [1536,1152,512,16], [1536,1536,512,16],
+        [1152,1536,512,8],  [1536,1152,512,8],  [1536,1536,512,8],
+        [1152,1536,384,16], [1536,1152,384,16], [1536,1536,256,8],
+        [1536,2048,384,16], [2048,1536,384,16], [2048,2048,256,8],
+        [2304,3072,640,16], [3072,2304,640,16], [3072,3072,640,8],
+        [4000,6000,512,0],  [6000,4000,512,0],  [8192,8192,512,0],
+        [6143,8191,512,0],  [8191,6143,512,0],
+        [6144,8192,336,0],  [8192,6144,128,0],
+        [1536,1024,512,16], [1536,1025,512,16], [1536,1152,416,16],
+        [1536,1536,448,16], [2048,1536,416,16], [2048,2048,448,16],
+        [1536,1536,511,16], [2048,2048,511,16],
+        [1536,1023,512,16], [1535,1535,512,16],
+    ];
+    let formats: Vec<f32> = (0..=200).map(|n|8.0 + 112.0*n as f32/200.0).chain([35.0]).collect();
+    assert_eq!(formats.len(),202);
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let (mut films,mut routes)=(0usize,0usize);
+    let mut attempts=[0usize;EXTRA.len()];
+    let mut passed=attempts;
+    let mut lower=attempts;
+    let mut max_work=[(0usize,0usize);EXTRA.len()];
+    let mut plans=HashMap::new();
+    for stock in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&stock.id.as_str()) { continue; }
+        films+=1;
+        let film=load_profile_by_name(&data,&stock.id).unwrap();
+        let paper=load_profile_by_name(&data,&stock.default_paper).unwrap();
+        for route in ["print","direct"] {
+            if !profile_catalog::valid_route(&stock.id,&stock.default_paper,route) { continue; }
+            routes+=1;
+            for filter in ["off","black_pro_mist"] {
+                let mut p=MobileParams::default();
+                p.film_stock=stock.id.clone();
+                p.paper_stock=stock.default_paper.clone();
+                p.output_route=route.into();
+                p.diffusion_filter=filter.into();
+                p.diffusion_strength=0.5;
+                let params=p.preview_runtime_for_film(&film);
+                let mut pipe=Pipeline::new(film.clone(),paper.clone(),params.clone()).with_params(params);
+                let mut c=config(p);
+                for &mm in &formats {
+                    c.params.film_format_mm=f64::from(mm);
+                    pipe.params.camera.film_format_mm=mm;
+                    let mut ok=[false;EXTRA.len()];
+                    let mut support=(0,0,0,0);
+                    for (i,[w,h,budget,bpp]) in EXTRA.into_iter().enumerate() {
+                        attempts[i]+=1;
+                        let edge=w.max(h);
+                        if support.0!=edge {
+                            let pitch=mm*1000./edge as f32;
+                            pipe.params.camera.pixel_size_um_override=Some(pitch);
+                            let halo=pipe.gpu_preview_halo_pixels(pitch);
+                            let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
+                            assert_eq!(halo,prefix+suffix-2);
+                            support=(edge,halo,prefix,suffix);
+                        }
+                        let (_,halo,prefix,suffix)=support;
+                        let d=pipe.gpu_diffusion_plans(w,h).0.map(|p|p.d);
+                        let work=pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META;
+                        let fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
+                        let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
+                        // Only the integer search is memoized, and only when
+                        // both phase supports and all admitted charges match.
+                        let key=(i,prefix,suffix,d,work,fields,physical,route);
+                        let result=*plans.entry(key).or_insert_with(|| {
+                            if bpp==0 {
+                                c.width=w;
+                                c.height=h;
+                                c.memory_budget_bytes=(budget as usize+39)*MIB;
+                                let (vw,vh)=if w>h {(2200,2048)} else {(2048,2200)};
+                                let (x,y)=if w%2!=0 {
+                                    // True right/bottom boundary, including odd last boxes.
+                                    (w as usize-vw,h as usize-vh)
+                                } else {((w as usize-vw)/2,(h as usize-vh)/2)};
+                                c.initial_region=Some(Rect{x,y,w:vw,h:vh});
+                                assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
+                                match DetailContext::preflight(&c) {
+                                    Ok(plan)=>{
+                                        assert!(plan.peak_reserved_bytes<=c.memory_budget_bytes);
+                                        assert_eq!(plan.gpu_execution_budget_bytes,budget as usize*MIB);
+                                    }
+                                    Err(super::DetailError::Unsupported(reason)) if reason=="gpu_detail_memory_budget"=>return None,
+                                    Err(e)=>panic!("unexpected admission failure {route} {mm} {filter} {w}x{h}: {e:?}"),
+                                }
+                                return original(&pipe,&c,halo,suffix,work,fields);
+                            }
+                            let mut p=c.params.clone();
+                            p.zoom_refinement_edge=(edge>1536).then_some(edge);
+                            p.memory_budget_mi_b=budget;
+                            p.zoom_staged_budget_abi=(edge==3072).then_some(1);
+                            p.validate().unwrap();
+                            let probe=||mobile::refined::matrix_plan(&pipe,w,h,halo,&p,BINDING,
+                                u64::from(w)*u64::from(h)*u64::from(bpp));
+                            let candidate=probe();
+                            if edge<=2048 && budget<512 {
+                                assert!(candidate.is_none_or(|(a,b)|a.max(b)<=256));
+                            }
+                            if edge<=1536 && candidate.is_none() {
+                                // Preserve every legacy admission except the explicitly
+                                // rejected low-budget grids with >256 jobs per stage.
+                                let old=crate::preview_experiment::with_mask(0,probe);
+                                assert!(old.is_none_or(|(a,b)|budget<512 && a.max(b)>256),
+                                    "lost {w}x{h} {budget} MiB {mm} {filter} old={old:?}");
+                            }
+                            candidate
+                        });
+                        if let Some((front,main))=result {
+                            assert!(front>0 && main>0);
+                            if bpp==0 {assert!(main<=128);}
+                            max_work[i]=(max_work[i].0.max(front),max_work[i].1.max(main));
+                            passed[i]+=1;
+                            ok[i]=true;
+                        } else if let Some(j)=match i {
+                            9..=11=>Some(i-3), 12=>Some(0), 13=>Some(1), 14=>Some(5), _=>None,
+                        } {
+                            let [tw,th,tier,bytes]=EXTRA[j];
+                            assert!(j<i && tier<=budget && bytes==bpp && tw*h==th*w);
+                            lower[i]+=usize::from(ok[j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(films,profile_catalog::FILMS.len());
+    assert_eq!(routes,216);
+    assert_eq!(attempts,[216*202*2;EXTRA.len()]);
+    for (i,[w,h,budget,bpp]) in EXTRA.into_iter().enumerate() {
+        let denied=attempts[i]-passed[i];
+        assert!(lower[i]<=denied);
+        eprintln!("EXTRA_GRID {w}x{h} budget_mib={budget} bpp={bpp} attempts={} passed={} denied={denied} lower_1536_if_denied={} max_tiles(front,main)={:?}",
+            attempts[i],passed[i],lower[i],max_work[i]);
+    }
+    assert_eq!(passed[..6],attempts[..6]);
+    assert_eq!(passed[22..24],attempts[22..24]);
+    assert_eq!(passed[30..32],attempts[30..32]);
+    assert!(passed[15..20].iter().all(|n|*n>0));
+    assert!(passed.iter().zip(attempts).any(|(&ok,n)|ok<n));
+    eprintln!("EXTRA_MATRIX films={films} routes={routes} formats={} filters=2 grids={} attempts={} passed={} denied={} distinct_plans={}",
+        formats.len(),EXTRA.len(),attempts.iter().sum::<usize>(),passed.iter().sum::<usize>(),
+        attempts.iter().sum::<usize>()-passed.iter().sum::<usize>(),plans.len());
+}
+
 #[test]
 fn android_original_budget_includes_the_patch_gutter_and_preserves_dynamic_caps() {
     let mut c=config(MobileParams::default());
@@ -301,18 +451,21 @@ fn real_gpu_original_large_camera_field_matches_whole_export_at_every_seam() {
     use spektrafilm_math::{image::ImageBuf, precision::from_f64};
     use spektrafilm_model::diffusion::{blur_scattered_field_controlled, preview_camera};
     let backend = mobile::full_chain_gpu().expect("Vulkan backend");
-    let (w, h) = (1539, 1025);
-    let small = ImageBuf::from_data(w, h,
-        (0..w*h*3).map(|i| from_f64((i % 157) as f64 / 73. - 0.2)).collect());
-    let plan = spektrafilm_gpu::DiffusionGpuPlan {
-        small_w:w, small_h:h, d:1, p_s:0.3,
-        sigmas:vec![0.51, 4.215, 18.], coeffs:vec![[0.1,0.3,0.2],[0.7,0.3,0.5],[0.2,0.4,0.3]],
-    };
-    assert!(preview_camera::tiled(2048, u64::from(w)*u64::from(h)));
-    let expected = blur_scattered_field_controlled(backend, &small, &plan, || true).unwrap();
-    let actual = preview_camera::blur(2048, backend, &small, &plan, || true, || {}).unwrap();
-    assert_eq!(actual.len(), expected.len());
-    assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits()==b.to_bits()));
+    for (w,h,edge,refined) in [(1539,1025,2048,false),(1536,1152,1536,true),(1536,1536,1536,true)] {
+        let small = ImageBuf::from_data(w, h,
+            (0..w*h*3).map(|i| from_f64((i % 157) as f64 / 73. - 0.2)).collect());
+        let plan = spektrafilm_gpu::DiffusionGpuPlan {
+            small_w:w, small_h:h, d:1, p_s:0.3,
+            sigmas:vec![0.51, 4.215, 18.], coeffs:vec![[0.1,0.3,0.2],[0.7,0.3,0.5],[0.2,0.4,0.3]],
+        };
+        let grid=preview_camera::Grid::new(edge,refined);
+        assert!(grid.tiled(u64::from(w)*u64::from(h)));
+        let expected = blur_scattered_field_controlled(backend, &small, &plan, || true).unwrap();
+        let actual = grid.blur(backend, &small, &plan, || true, || {}).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits()==b.to_bits()));
+        eprintln!("CAMERA_SEAM {w}x{h} edge={edge} bit_equal={}",actual.len());
+    }
 }
 
 /// Small, odd-sized spectral fixture. Pin the physical *sampling pitch* to

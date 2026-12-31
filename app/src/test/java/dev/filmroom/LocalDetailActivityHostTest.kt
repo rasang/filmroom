@@ -32,6 +32,56 @@ class LocalDetailActivityHostTest {
     @Suppress("UNCHECKED_CAST") private fun state(m:EditorViewModel)=EditorViewModel::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(m) as MutableStateFlow<EditorUiState>
     private fun await(test:()->Boolean){repeat(1000){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10));if(test())return;Thread.sleep(2)};error("Timed out")}
     private fun source(name:String)=PhotoSource(File(RuntimeEnvironment.getApplication().cacheDir,name).apply{writeText("source preserved")},name,"image/heic",4001,3001,1)
+    @Test fun previewBenchOnlyAppearsOnTheQaIdAndCannotWriteTheCurrentSessionOrUndoHistory() {
+        val prefs=RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0)
+        prefs.edit().clear().commit()
+        val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
+        val running=PreviewExperiment::class.java.getDeclaredField("running").apply{isAccessible=true}
+        try {
+            val a=controller.get()
+            val vm=model(a)
+            val operation=EditorViewModel::class.java.getDeclaredField("operationJob").apply{isAccessible=true}
+            await{(operation.get(vm) as? Job)?.isCompleted==true}
+            val bench=MainActivity::class.java.getDeclaredField("previewBench").apply{isAccessible=true}
+            assertEquals(BuildConfig.APPLICATION_ID=="dev.filmroom.previewbench",bench.get(a)!=null)
+            // No native worker is needed to test the exact persistence boundary.
+            val closed=EditorViewModel::class.java.getDeclaredField("previewSchedulerClosed").apply{isAccessible=true}
+            closed.setBoolean(vm,true)
+            val image=Bitmap.createBitmap(40,30,Bitmap.Config.ARGB_8888)
+            val original=EditorState(brightness=.2f,profileCorrections=false)
+            val s=state(vm)
+            val initial=EditorUiState(photo=source("session.heic"),original=image,rendered=image,
+                parameters=original,renderedParameters=original,compositionSource=image)
+            s.value=initial
+            prefs.edit().putString("parameters",original.json()).commit()
+            val saved=prefs.all.toMap()
+            assertTrue(runCatching{vm.beginPreviewTrial()}.isFailure)
+            running.setBoolean(null,true)
+            val restore=vm.beginPreviewTrial()
+            try {
+                assertTrue(runCatching{vm.beginPreviewTrial()}.isFailure)
+                for(c in PreviewTrial.common){
+                    val next=c.parameters(original.profileCorrections)
+                    vm.parameters(next)
+                    assertEquals(next,s.value.parameters)
+                    assertFalse(s.value.canUndo)
+                    assertFalse(s.value.canRedo)
+                    assertEquals(saved,prefs.all)
+                }
+            } finally {restore()}
+            assertEquals(original,s.value.parameters)
+            assertEquals(initial.borderDrafts,s.value.borderDrafts)
+            assertEquals(saved,prefs.all)
+            running.setBoolean(null,false)
+            vm.parameters(original.copy(brightness=.8f))
+            assertTrue(s.value.canUndo)
+            assertNotEquals(saved,prefs.all)
+        } finally {
+            running.setBoolean(null,false)
+            controller.pause().stop().destroy()
+            prefs.edit().clear().commit()
+        }
+    }
     @Test fun refinedFrameActivatesOriginalBeforeEitherWholeFrameTierAndNeverLeaksOldScience() {
         RuntimeEnvironment.setQualifiers("w400dp-h800dp-port-mdpi")
         RuntimeEnvironment.getApplication().getSharedPreferences("local-session",0).edit().clear().commit()
