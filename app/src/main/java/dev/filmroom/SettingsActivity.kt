@@ -141,6 +141,10 @@ class SettingsActivity : ComponentActivity() {
         divider(photoSection)
         preferenceRow(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7daa923cc7e5),dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f08fa1da11e),preferences.restoreLastPhoto){preferences.restoreLastPhoto=it}
         divider(photoSection)
+        if (!dev.filmroom.ui.EditorLayoutPolicy.usesTwoPanes(resources.configuration.screenWidthDp, resources.configuration.screenHeightDp, isInMultiWindowMode)) {
+            preferenceRow(getString(R.string.bp_swipe), "", batchSwipeEnabled) { batchSwipeEnabled = it }
+            divider(photoSection)
+        }
         val rawPreferences=dev.filmroom.model.RawBatchPreferences(this)
         val rawValue=label(getString(rawPreferences.mode.titleRes),14f,accent).apply{tag="raw-batch-value"}
         val rawRow=settingRow(getString(R.string.raw_batch_title),rawValue,"raw-batch-setting")

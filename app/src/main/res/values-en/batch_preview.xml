@@ -1,0 +1,23 @@
+<resources>
+    <string name="bp_sync">Sync</string>
+    <string name="bp_sync_hint">Sync current settings to other photos</string>
+    <string name="bp_collapse">Hide</string>
+    <string name="bp_collapse_hint">Hide filmstrip</string>
+    <string name="bp_expand">Show filmstrip</string>
+    <string name="bp_add">Add photos</string>
+    <string name="bp_manage">Manage photos</string>
+    <string name="bp_first">Already at the first photo</string>
+    <string name="bp_last">Already at the last photo</string>
+    <string name="bp_swipe">Swipe between photos at 1×</string>
+    <string name="bp_hide_tools">Hide editing tools</string>
+    <string name="bp_show_tools">Show editing tools</string>
+    <string name="bp_remove_note">Remove from this group only. Originals stay untouched. Keep at least one photo.</string>
+    <string name="bp_pick">Select %1$s</string>
+    <string name="bp_unpick">Deselect %1$s</string>
+    <string name="bp_count">%1$d of %2$d selected</string>
+    <string name="bp_all">Select all</string>
+    <string name="bp_clear">Deselect all</string>
+    <string name="bp_remove">Remove (%1$d)</string>
+    <string name="bp_removed">Removed %1$d</string>
+    <string name="bp_position">Position</string>
+</resources>

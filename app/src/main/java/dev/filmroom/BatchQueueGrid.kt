@@ -170,7 +170,8 @@ internal class BatchQueueRail(context: Context) : View(context) {
     fun show(value: Float) {
         if (target == value) return
         animator?.cancel()
-        if (target < 0 || !isShown || !ValueAnimator.areAnimatorsEnabled()) {
+        if (target < 0 || !isShown || !hasWindowFocus() || !getGlobalVisibleRect(android.graphics.Rect()) ||
+            !ValueAnimator.areAnimatorsEnabled()) {
             fraction = value
             invalidate()
         } else {

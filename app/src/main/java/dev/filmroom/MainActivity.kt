@@ -93,6 +93,9 @@ class MainActivity:ComponentActivity() {
     private lateinit var root:LinearLayout;private lateinit var photo:PhotoView;private lateinit var tools:LinearLayout
     private lateinit var categoryBar:LinearLayout;private lateinit var badge:TextView
     private lateinit var histogram:dev.filmroom.ui.PreviewHistogramView
+    private lateinit var batchStrip:BatchPreviewStrip
+    private lateinit var batchPanel:BatchPreviewPanel
+    private var comparePress:Pair<String,Boolean>?=null
     private var lastToastMessage:String?=null
     private var lastToastAttempt:Long=0
     private var lastEngineNotice:String?=null
@@ -231,11 +234,16 @@ class MainActivity:ComponentActivity() {
     private val shownSource get() = shownPhoto?.cacheKey
     private val recipeImport: dev.filmroom.presets.RecipeImportDialog by lazy { dev.filmroom.presets.RecipeImportDialog(this,{it.showReadable()},{host -> savedPresetDialogs.open(host = host)}) }
     private val recipeScanner: androidx.activity.result.ActivityResultLauncher<Intent> =registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->recipeImport.accept(result.resultCode,result.data)}
-    private val picker=registerForActivityResult(object:ActivityResultContracts.PickVisualMedia(){
-        override fun createIntent(context:android.content.Context,input:PickVisualMediaRequest):Intent =
-            dev.filmroom.io.PhotoLocationAccess.requestPickerMetadata(super.createIntent(context,input))
-    }){uri->if(uri!=null)model.importPhoto(uri,dev.filmroom.diagnostics.ImportOrigin.PHOTO_PICKER)}
-    private val filePicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri->if(uri!=null)model.importPhoto(uri,dev.filmroom.diagnostics.ImportOrigin.FILES_PICKER)}
+    private val picker = registerForActivityResult(object :
+        androidx.activity.result.contract.ActivityResultContract<PickVisualMediaRequest, List<android.net.Uri>>() {
+        private val delegate = ActivityResultContracts.PickMultipleVisualMedia()
+        override fun createIntent(context: android.content.Context, input: PickVisualMediaRequest): Intent =
+            dev.filmroom.io.PhotoLocationAccess.requestPickerMetadata(delegate.createIntent(context, input))
+        override fun parseResult(resultCode: Int, intent: Intent?) = delegate.parseResult(resultCode, intent)
+    }) { uris -> model.importPhotos(uris, dev.filmroom.diagnostics.ImportOrigin.PHOTO_PICKER) }
+    private val filePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        model.importPhotos(uris, dev.filmroom.diagnostics.ImportOrigin.FILES_PICKER)
+    }
     private val photoLocationPermission=dev.filmroom.ui.PhotoLocationPermission(this){filePicker.launch(arrayOf("image/*", "application/octet-stream"))}
     private fun dp(n:Int)=(n*resources.displayMetrics.density).roundToInt()
     override fun onCreate(savedInstanceState:Bundle?) {
@@ -341,10 +349,15 @@ class MainActivity:ComponentActivity() {
         if(::photo.isInitialized)updateDetailStatus(photo.detailStatus)
         refreshHomeMotion()
     }
-    override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)}
+    override fun onWindowFocusChanged(hasFocus:Boolean){
+        super.onWindowFocusChanged(hasFocus)
+        if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)
+        else cancelPreviewInput()
+    }
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
-    override fun onPause(){previewBench?.stop();if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
+    override fun onPause(){cancelPreviewInput();previewBench?.stop();if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
     override fun onDestroy(){
+        if(::batchStrip.isInitialized)batchStrip.close()
         if (::filmGuide.isInitialized) filmGuide.hide()
         clearFilmStory()
         independentBorderPanel.dismiss()
@@ -510,7 +523,7 @@ class MainActivity:ComponentActivity() {
         val imageColumn=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
         body.addView(imageColumn,if(body.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,-1,1f) else LinearLayout.LayoutParams(-1,0,1f))
         val frame=dev.filmroom.ui.PhotoPreviewFrame(this);homeMotionFrame=frame;imageColumn.addView(frame,LinearLayout.LayoutParams(-1,0,1f))
-        photo=PhotoView(this);photo.setOnTouchListener{_,event->handleHomeMotionTouch(event)};model.detailInvalidator=invalidateDetail;if(model.localDetailEnabled)photo.configureDetail(model.detailProviderFactory());frame.addView(photo,FrameLayout.LayoutParams(-1,-1))
+        photo=PhotoView(this);photo.setOnTouchListener{_,event->handlePreviewTouch(event)};model.detailInvalidator=invalidateDetail;if(model.localDetailEnabled)photo.configureDetail(model.detailProviderFactory());frame.addView(photo,FrameLayout.LayoutParams(-1,-1))
         welcome=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setPadding(dp(if(wideLayout)20 else 28),dp(if(wideLayout)8 else 12),dp(if(wideLayout)20 else 28),dp(if(wideLayout)8 else 12))}
         welcome.addView(ImageView(this).apply{setImageResource(R.drawable.welcome_cplift)},LinearLayout.LayoutParams(dp(if(wideLayout)40 else 76),dp(if(wideLayout)40 else 76)))
         welcome.addView(text(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1f14f4b50d0b),if(wideLayout)18f else 25f).apply{gravity=Gravity.CENTER;setPadding(0,dp(if(wideLayout)6 else 20),0,dp(if(wideLayout)4 else 10))})
@@ -592,11 +605,6 @@ class MainActivity:ComponentActivity() {
         frame.addView(refreshCancel,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin=dp(8)
         })
-        frame.addOnLayoutChangeListener { _,l,_,r,_,_,_,_,_ ->
-            val narrow=r-l<dp(280)
-            refreshCancel.translationX=if(narrow)0f else -dp(56).toFloat()
-            refreshCancel.translationY=if(narrow)-dp(52).toFloat() else 0f
-        }
         compare=iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_36c69988127e),R.drawable.ic_compare){haptic();photo.finishCompositionGesture();model.compare()}
         frame.addView(compare,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{rightMargin=dp(12);bottomMargin=dp(8)})
         recipeButton=iconButton(dev.filmroom.i18n.L10n.text(R.string.saved_preset_import),R.drawable.ic_recipe_bottle){haptic();settleHomeMotion();photo.finishCompositionGesture();savedPresetDialogs.open()}.apply{tag="saved-recipes"}
@@ -622,6 +630,19 @@ class MainActivity:ComponentActivity() {
         infoButton=iconButton(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7c3154414c11),R.drawable.ic_info){settleHomeMotion();photoInfo()}
         frame.addView(infoButton,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.START).apply{leftMargin=dp(12);bottomMargin=dp(8)})
         frame.avoidControls(photo,infoButton,recipeButton,homeMotionButton,compare)
+        frame.liveStage={homeMotionStage}
+        compare.setOnTouchListener { _,event->handleCompareTouch(event) }
+        batchStrip=BatchPreviewStrip(this,model,frame,infoButton,recipeButton,homeMotionButton,compare,
+            refreshCancel,addPhotos={settleHomeMotion();importDialog()},synchronize={
+                val state=model.state.value
+                if(state.editable && !state.compositionEditing && !dragging){
+                    settleHomeMotion()
+                    showBatchSync(this,model.batchPhotos,model.currentPhotoId,model::applyBatchSync)
+                }
+            })
+        batchPanel=BatchPreviewPanel(this,wideLayout,model,photo,batchStrip::step)
+        photo.onPreviewTap={if(batchPanel.canFoldOnTap() && canSwipePreview())batchStrip.collapse()}
+
         val toolColumn=object : LinearLayout(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 if (wideLayout || !inlineScrollableTools || MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.AT_MOST) {
@@ -635,8 +656,10 @@ class MainActivity:ComponentActivity() {
                 super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(available - preview, MeasureSpec.AT_MOST))
             }
         }.apply { orientation=LinearLayout.VERTICAL;setBackgroundColor(surface);setPadding(dp(12),dp(8),dp(12),dp(8)) }
-        editorRoot.toolColumn = toolColumn
-        body.addView(toolColumn,if(wideLayout)LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.45f).roundToInt().coerceAtLeast(240)),-1)else LinearLayout.LayoutParams(-1,-2))
+        batchPanel.addView(toolColumn,FrameLayout.LayoutParams(-1,if(wideLayout)-1 else -2))
+        batchPanel.restoreInitialState()
+        editorRoot.toolColumn = batchPanel
+        body.addView(batchPanel,if(wideLayout)LinearLayout.LayoutParams(dp((resources.configuration.screenWidthDp*0.45f).roundToInt().coerceAtLeast(240)),-1)else LinearLayout.LayoutParams(-1,-2))
         // Measure the category strip at its natural height. Only the weighted editor
         // above it can shrink in the second pass, including after an inline error appears.
         toolHost=FrameLayout(this)
@@ -732,6 +755,62 @@ class MainActivity:ComponentActivity() {
         return true
     }
     private fun liveOwnsViewport()=homeMotion!=null && homeMotionKind!=null && !model.state.value.compare
+    private fun canSwipePreview():Boolean {
+        val state=model.state.value
+        if(!state.editable || state.compositionEditing || state.exporting || dragging ||
+            model.filmPickerExpanded || homeMotionHeld || homeMotionWaiting || comparePress!=null)return false
+        return if(liveOwnsViewport())(homeMotion?.saveViewport()?.scale ?: 1f)<=1f
+            else photo.viewport.zoom<=1.0
+    }
+
+    private fun handlePreviewTouch(event:MotionEvent):Boolean {
+        if(batchPanel.track(event,canSwipePreview())){
+            val cancel=MotionEvent.obtain(event)
+            try {
+                cancel.action=MotionEvent.ACTION_CANCEL
+                if(!handleHomeMotionTouch(cancel))photo.onTouchEvent(cancel)
+            } finally { cancel.recycle() }
+            return true
+        }
+        return handleHomeMotionTouch(event)
+    }
+
+    // A tap still toggles comparison (including keyboard/accessibility clicks).
+    // Holding shows the original immediately and restores the pre-press state.
+    private fun finishComparePress(tap:Boolean=false) {
+        val (key,wasOriginal)=comparePress ?: return
+        comparePress=null
+        compare.isPressed=false
+        if(key!=model.currentPhotoId)return
+        val target=if(tap)!wasOriginal else wasOriginal
+        if(model.state.value.compare!=target){
+            if(tap)compare.performClick() else model.compare()
+        }
+    }
+    private fun handleCompareTouch(event:MotionEvent):Boolean {
+        when(event.actionMasked){
+            MotionEvent.ACTION_DOWN->{
+                if(!compare.isEnabled)return false
+                val wasOriginal=model.state.value.compare
+                comparePress=model.currentPhotoId to wasOriginal
+                compare.isPressed=true
+                if(!wasOriginal)compare.performClick()
+            }
+            MotionEvent.ACTION_UP->finishComparePress(event.eventTime-event.downTime<250L)
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN->finishComparePress()
+            MotionEvent.ACTION_MOVE->{
+                val slop=ViewConfiguration.get(this).scaledTouchSlop
+                if(event.x < -slop || event.y < -slop || event.x>compare.width+slop || event.y>compare.height+slop)
+                    finishComparePress()
+            }
+        }
+        return true
+    }
+    private fun cancelPreviewInput(){
+        if(::batchPanel.isInitialized)batchPanel.cancelDrag(immediate=true)
+        finishComparePress()
+    }
+
     private fun handleHomeMotionTouch(event:MotionEvent):Boolean {
         if(model.state.value.compare){cancelHomeMotionHold();homeMotion?.cancelViewportGesture();return false}
         val live=homeMotion.takeIf{liveOwnsViewport()}
@@ -1063,6 +1142,7 @@ class MainActivity:ComponentActivity() {
         }
         val photoChanged = shownPhoto !== s.photo
         if (photoChanged) {
+            if(sourceChanged)cancelPreviewInput()
             filmPickerCache.clear()
             imprintDraftPreview = null
             if (shownPhoto != null) { independentBorderPanel.dismiss(); imprintDialog?.dismiss(); imprintDialog = null }
@@ -1130,6 +1210,8 @@ class MainActivity:ComponentActivity() {
         infoButton.visibility=if(s.photo!=null)compare.visibility else View.GONE
         recipeButton.visibility=compare.visibility
         homeMotionButton.visibility=compare.visibility;enabled(homeMotionButton,!refreshing && HomeMotionSnapshot.ready(s))
+        batchStrip.bind(s)
+        if(!compare.isEnabled || compare.visibility!=View.VISIBLE)finishComparePress()
         enabled(compositionButton,s.editable && s.rendered!=null && presentationReady && !s.compare)
         if(landscapeEditor)tools.findViewWithTag<View>("crop-adjust")?.let{enabled(it,compositionButton.isEnabled)}
         if(!s.compositionEditing && selected=="composition")restoreCompositionTool()
@@ -2526,6 +2608,9 @@ class MainActivity:ComponentActivity() {
         val zoom=if(detail.width>0 && detail.height>0)"${detail.width} × ${detail.height}" else null
         fact(R.string.ed_zoom,if(detail.failure!=null || zoom==null)detail.label() else zoom)
         fact(R.string.ed_color,"sRGB · SDR")
+        val batch=model.batchPhotos
+        val index=batch.indexOfFirst{it.id==p.cacheKey}
+        if(batch.size>1 && index>=0)fact(R.string.bp_position,"${index+1} / ${batch.size}")
         content.addView(facts,LinearLayout.LayoutParams(-1,-2).apply { setMargins(0,dp(14),0,dp(6)) })
         AlertDialog.Builder(this).setPositiveButton(R.string.text_de32e20193ad,null)
             .setNegativeButton(R.string.text_8824021eb6d7){_,_->photo.resetZoom()}
@@ -2672,6 +2757,15 @@ class MainActivity:ComponentActivity() {
         if(p==null || !s.canExport){exportBackgroundGuidance.finish();return}
         val formats=model.availableExportFormats
         if(formats.isEmpty()){exportBackgroundGuidance.finish();return}
+        val photos = model.batchPhotos
+        if (photos.size > 1) {
+            val picker = dev.filmroom.ui.BatchExportPicker(this, photos, dev.filmroom.ui.ExportPanelViews(this))
+            dev.filmroom.ui.runBatchPhotoPanel(this, p, s.parameters, formats, exportBackgroundGuidance.optionsNotification(),
+                picker, { exportBackgroundGuidance.finish() }) { format, edge, quality, space ->
+                model.exportSelection(picker.snapshot(), format, edge, quality, space)
+            }
+            return
+        }
         showPhotoExportPanel(p,s.parameters,s.rendered,formats,exportBackgroundGuidance.optionsNotification(),
             onDismiss = { exportBackgroundGuidance.finish() }) { format, edge, quality, space ->
             if(edge==null)model.exportOriginal(format,quality,space)

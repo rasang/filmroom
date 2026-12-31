@@ -322,7 +322,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private fun forgetEntries(ids: Set<String>) {
         timeline.forget(ids)
         for (id in ids) entries.remove(id)?.let { repository.discard(it.source) }
-        if (entries.size < 2) stripExpanded = false
+        if (ids.isNotEmpty()) stripExpanded = false
     }
 
     internal fun removeBatchPhoto(id: String) = removeBatchPhotos(setOf(id))

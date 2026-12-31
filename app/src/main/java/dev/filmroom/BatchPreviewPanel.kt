@@ -1,0 +1,154 @@
+package dev.filmroom
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.view.*
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import dev.filmroom.ui.PhotoView
+import kotlin.math.roundToInt
+
+internal var Context.batchSwipeEnabled: Boolean
+    get() = getSharedPreferences("batch-preview", Context.MODE_PRIVATE).getBoolean("swipe", true)
+    set(value) { getSharedPreferences("batch-preview", Context.MODE_PRIVATE).edit().putBoolean("swipe", value).apply() }
+
+/**
+ * Measure the unchanged parameter column at its natural size even while clipped.
+ * Only its slot shrinks. PhotoView keeps its existing source, aspect and viewport.
+ */
+internal class BatchPreviewPanel(
+    context: Context, private val wide: Boolean, private val model: EditorViewModel,
+    private val photo: PhotoView, private val onStep: (Int) -> Unit
+) : FrameLayout(context) {
+    private var fraction = if (model.toolsCollapsed) 0f else 1f
+    private var fullSize = 0
+    private var animator: ValueAnimator? = null
+    private var gesture: BatchPreviewMotion? = null
+    private var startX = 0f
+    private var startY = 0f
+    private var startFraction: Float? = null
+    private var action = -1
+    private var cancelledTap = false
+    private var swipe = true
+    private val density = resources.displayMetrics.density
+
+    init {
+        tag = "batch-preview-panel"
+        updateAction()
+    }
+
+    private fun updateAction() {
+        if (action != -1) ViewCompat.removeAccessibilityAction(photo, action)
+        val label = if (model.toolsCollapsed) R.string.bp_show_tools else R.string.bp_hide_tools
+        action = ViewCompat.addAccessibilityAction(photo, context.getString(label)) { _, _ ->
+            val state = model.state.value
+            if (!state.editable || state.compositionEditing) false
+            else { settle(!model.toolsCollapsed); true }
+        }
+    }
+
+    private fun display(open: Float) {
+        fraction = open.coerceIn(0f, 1f)
+        visibility = if (fraction == 0f) INVISIBLE else VISIBLE
+        requestLayout()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val panel = getChildAt(0)
+        panel.measure(widthMeasureSpec, heightMeasureSpec)
+        fullSize = if (wide) panel.measuredWidth else panel.measuredHeight
+        val current = (fraction * fullSize).roundToInt()
+        setMeasuredDimension(if (wide) current else panel.measuredWidth, if (wide) panel.measuredHeight else current)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val panel = getChildAt(0)
+        panel.layout(0, 0, panel.measuredWidth, panel.measuredHeight)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = fraction < 1f
+    override fun onTouchEvent(event: MotionEvent): Boolean = fraction < 1f
+
+    fun restoreInitialState() { display(fraction) }
+
+    private fun settle(hidden: Boolean, immediate: Boolean = false) {
+        animator?.cancel()
+        if (model.toolsCollapsed != hidden) {
+            model.toolsCollapsed = hidden
+            updateAction()
+        }
+        val target = if (hidden) 0f else 1f
+        if (immediate || target == fraction || !ValueAnimator.areAnimatorsEnabled()) {
+            display(target)
+            return
+        }
+        animator = ValueAnimator.ofFloat(fraction, target).apply {
+            duration = 210L
+            interpolator = PathInterpolator(.2f, .8f, .2f, 1f)
+            addUpdateListener { display(it.animatedValue as Float) }
+            start()
+        }
+    }
+
+    fun cancelDrag(immediate: Boolean = false) {
+        gesture = null
+        cancelledTap = true
+        if (immediate || startFraction != null) settle(model.toolsCollapsed, immediate)
+        startFraction = null
+    }
+
+    fun canFoldOnTap() = !cancelledTap && gesture == null
+
+    /**
+     * Observe the existing Live + PhotoView stream. A second finger always goes back
+     * to the native scale recognizer. A claimed swipe ends that stream with CANCEL.
+     */
+    fun track(event: MotionEvent, maySwipe: Boolean): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            cancelDrag()
+            if (maySwipe && fullSize > 0) {
+                swipe = context.batchSwipeEnabled
+                cancelledTap = false
+                startX = event.x
+                startY = event.y
+                gesture = BatchPreviewMotion(wide, model.toolsCollapsed, fullSize / density, event.eventTime)
+            }
+            return false
+        }
+        val drag = gesture ?: return false
+        if (!maySwipe || event.pointerCount != 1 || event.actionMasked == MotionEvent.ACTION_CANCEL ||
+            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            cancelDrag()
+            return false
+        }
+        fun sample(x: Float, y: Float, ms: Long) {
+            val offset = drag.track((x - startX) / density, (y - startY) / density, ms) ?: return
+            val origin = startFraction ?: fraction.also {
+                animator?.cancel()
+                startFraction = it
+            }
+            display(origin - offset)
+        }
+        for (i in 0 until event.historySize) sample(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
+        sample(event.x, event.y, event.eventTime)
+        if (drag.moved) cancelledTap = true
+        if (event.actionMasked != MotionEvent.ACTION_UP) return false
+        gesture = null
+        startFraction = null
+        if (drag.panel) {
+            settle(if (drag.commit(event.eventTime)) !drag.hidden else drag.hidden)
+            return true
+        }
+        if (swipe && drag.changePhoto() && model.batchPhotos.size > 1) {
+            onStep(if (event.x < startX) 1 else -1)
+            return true
+        }
+        return false
+    }
+
+    override fun onDetachedFromWindow() {
+        animator?.cancel()
+        super.onDetachedFromWindow()
+    }
+}

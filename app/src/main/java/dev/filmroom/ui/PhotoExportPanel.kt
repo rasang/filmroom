@@ -56,6 +56,18 @@ internal fun Activity.showPhotoExportPanel(
     notificationRow: View?,
     onDismiss: () -> Unit,
     onExport: (ExportFormat, Int?, Int, String) -> Unit,
+): AlertDialog = renderPhotoPanel(photo, parameters, rendered, formats, notificationRow, null, onDismiss, onExport)
+
+internal fun runBatchPhotoPanel(
+    host: Activity, photo: PhotoSource, parameters: EditorState, formats: List<ExportFormat>,
+    notificationRow: View?, picker: BatchExportPicker, onDismiss: () -> Unit,
+    onExport: (ExportFormat, Int?, Int, String) -> Unit
+) = host.renderPhotoPanel(photo, parameters, null, formats, notificationRow, picker, onDismiss, onExport)
+
+private fun Activity.renderPhotoPanel(
+    photo: PhotoSource, parameters: EditorState, rendered: Bitmap?, formats: List<ExportFormat>,
+    notificationRow: View?, picker: BatchExportPicker?, onDismiss: () -> Unit,
+    onExport: (ExportFormat, Int?, Int, String) -> Unit
 ): AlertDialog {
     val host = this
     val ui = ExportPanelViews(host)
@@ -82,7 +94,7 @@ internal fun Activity.showPhotoExportPanel(
         lead.show(small)
     }
     lead.title.tag = "export-summary"
-    body.addView(lead.root)
+    if (picker == null) body.addView(lead.root) else picker.attach(body)
     body.addView(ui.label(copy(R.string.text_42a85b8d8038),13f,ui.muted).apply { setPadding(0,dp(6),0,dp(8)) })
     val segments = object : RadioGroup(host) {
         private var cellWidth = 0
@@ -225,10 +237,11 @@ internal fun Activity.showPhotoExportPanel(
     sizeHeader.root.setOnClickListener { toggle(sizes) }
     colorHeader.root.setOnClickListener { toggle(colors) }
 
-    var choices = exportSizeChoices(photo,parameters,format)
-    val sizeButtons = choices.map { option -> ui.choice(option.label).also { sizes.addView(it) } }
+    fun availableSizes() = picker?.choices(format) ?: exportSizeChoices(photo,parameters,format)
+    var choices = availableSizes()
+    val sizeButtons = mutableListOf<RadioButton>()
     var selected: Int? = choices.indexOfLast { it.edge == null && it.available }.takeIf { it >= 0 }
-    val title = copy(R.string.text_cef4e28b1774)
+    val title = copy(if (picker == null) R.string.text_cef4e28b1774 else R.string.batch_save_title)
     val dialog = AlertDialog.Builder(host).setTitle(title)
         .setNegativeButton(copy(R.string.text_2cd0f3be8738),null)
         .setPositiveButton(copy(R.string.text_d14f6e1f0a6f),null)
@@ -255,6 +268,7 @@ internal fun Activity.showPhotoExportPanel(
         sizeNote.text = copy(if (current==null) R.string.flow_blocked else R.string.flow_original)
         sizeNote.setTextColor(if (current==null) ui.accent else ui.muted)
         help.text = listOfNotNull(
+            if (picker != null) copy(R.string.batch_save_about) else null,
             when (format) {
                 ExportFormat.TIFF16 -> copy(R.string.text_6e539699fdb0)
                 ExportFormat.ULTRA_HDR -> copy(R.string.export_ultra_hdr_help)
@@ -262,15 +276,20 @@ internal fun Activity.showPhotoExportPanel(
             },copy(R.string.text_df0877ff9634),copy(R.string.flow_size_help)
         ).joinToString("\n\n")
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-            isEnabled = current != null
+            if (picker != null) text = L10n.text(R.string.batch_save_go, picker.size)
+            isEnabled = current != null && picker?.size != 0
             alpha = if (isEnabled) 1f else .4f
         }
     }
     fun bindSizes() {
         sizes.setOnCheckedChangeListener(null)
+        while (sizeButtons.size > choices.size) sizes.removeView(sizeButtons.removeAt(sizeButtons.lastIndex))
+        while (sizeButtons.size < choices.size) {
+            sizeButtons.add(ui.choice(choices[sizeButtons.size].label).also { sizes.addView(it) })
+        }
         choices.forEachIndexed { index, option ->
             sizeButtons[index].apply {
-                text = option.label+" · "+option.dimensions
+                text = if (option.dimensions.isBlank()) option.label else option.label+" · "+option.dimensions
                 isEnabled = option.available
                 alpha = if (option.available) 1f else .4f
                 setOnClickListener { expand(null) }
@@ -285,6 +304,14 @@ internal fun Activity.showPhotoExportPanel(
         }
     }
     bindSizes()
+    picker?.onChange = {
+        val edge = selected?.let { choices.getOrNull(it)?.edge }
+        choices = availableSizes()
+        selected = choices.indexOfFirst { it.edge == edge }.takeIf { it >= 0 }
+            ?: choices.indexOfFirst { it.edge == null }.takeIf { it >= 0 }
+        bindSizes()
+        refresh()
+    }
     colors.setOnCheckedChangeListener { _, checked ->
         colorButtons.indexOfFirst { it.id==checked }.takeIf { it>=0 }?.let { space = spaces[it] }
         refresh()
@@ -294,12 +321,12 @@ internal fun Activity.showPhotoExportPanel(
         val index = formatButtons.indexOfFirst { it.id==checked }
         if (index>=0) {
             format = formats[index]
-            choices = exportSizeChoices(photo,parameters,format)
+            choices = availableSizes()
             bindSizes()
             refresh()
         }
     }
-    dialog.presentSheet(title,body)
+    dialog.presentSheet(title,body,riseFromBottom = picker != null)
     refresh()
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { view ->
         val chosen = selected?.let { choices.getOrNull(it) }?.takeIf { it.available } ?: return@setOnClickListener

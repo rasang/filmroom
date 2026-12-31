@@ -79,6 +79,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
     private val captures=java.util.concurrent.ConcurrentHashMap<String,Deferred<ExportJob>>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     // An explicit group cancel also closes the gate for photos not yet submitted by the editor.
+    private val cancellingBatches = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val batchGates = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
     private val intakeIds = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
     internal val batchIntakes: kotlinx.coroutines.flow.StateFlow<Set<String>> = intakeIds
@@ -96,12 +97,22 @@ class ExportQueue internal constructor(private val context:Context,private val p
 
     suspend fun cancelBatch(id: String) = withContext(NonCancellable + Dispatchers.IO) {
         batchGates[id]?.set(true)
-        // Cancel queued work first so the worker cannot immediately start another after stopping.
-        val remaining = jobs.value.filter { it.batch?.id == id && it.batchCancellable }
-            .sortedBy { it.state == ExportJobState.RUNNING }
-        for (job in remaining) {
-            if (store.get(job.id)?.batchCancellable == true) cancel(job.id)
-        }
+        if (!cancellingBatches.add(id)) return@withContext
+        try {
+            // Stop the current render promptly. The worker below cannot pick up the next
+            // child while this loop is cancelling the rest of the same batch.
+            val remaining = jobs.value.filter { it.batch?.id == id && it.batchCancellable }
+                .sortedByDescending { it.state == ExportJobState.RUNNING }
+            var failure: Exception? = null
+            for (job in remaining) {
+                try {
+                    if (store.get(job.id)?.batchCancellable == true) cancel(job.id)
+                } catch (e: Exception) {
+                    if (failure == null) failure = e
+                }
+            }
+            failure?.let { throw it }
+        } finally { cancellingBatches.remove(id) }
     }
 
     suspend fun enqueue(source:PhotoSource,parameters:EditorState,format:ExportFormat,maxEdge:Int?,quality:Int,thumbnail:Bitmap?=null,onAccepted:(ExportJob)->Unit={},onEnqueued:(ExportJob)->Unit={},liveEffect:dev.filmroom.effects.EffectKind?=null,liveExportQuality:EffectExportQuality=EffectExportQuality.ORIGINAL,batch:BatchTag?=null):ExportJob=withContext(Dispatchers.IO) {
@@ -249,6 +260,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             repository.cleanupPendingExports()
             while(currentCoroutineContext().isActive) {
                 val job=store.next()
+                if (job?.batch?.let { it.id in cancellingBatches } == true) { delay(40); continue }
                 if(job==null){if(intakes.get()>0){delay(100);continue}else break}
                 coroutineScope {
                     val task=launch(start=CoroutineStart.LAZY) {runOne(job,onChanged)}

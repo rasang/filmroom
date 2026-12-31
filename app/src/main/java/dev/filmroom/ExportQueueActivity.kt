@@ -38,6 +38,7 @@ import dev.filmroom.ui.ExportPreviewView
 import dev.filmroom.ui.ExportContourCache
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collect
 import java.io.File
 
 /** A durable task list, independent of the editor Activity and its preview engine. */
@@ -379,7 +380,13 @@ class ExportQueueActivity : ComponentActivity() {
         renderedJobs=jobs
         clearHistory.isEnabled=!historyFlow.busy && jobs.any{historyRemovable(it)}
         clearHistory.alpha=if(clearHistory.isEnabled)1f else .35f
-        if(readOnlyChange && batches.isEmpty() && focusId==null && restoreScroll==null){jobs.forEach{cards[it.id]?.bind(it)};return}
+        if (readOnlyChange && focusId == null && restoreScroll == null) {
+            jobs.groupBy { it.queueRowId }.forEach { (id, members) ->
+                if (members.first().batch == null) cards[id]?.bind(members.first())
+                else batches[id]?.updateReadStatus(members)
+            }
+            return
+        }
 
         val anchor=orderedRows.entries.firstOrNull{it.value.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.top)}
         val processing=jobs.count{it.state==ExportJobState.RUNNING}
@@ -438,7 +445,7 @@ class ExportQueueActivity : ComponentActivity() {
             }
         }
     }
-    private fun historyRemovable(job:ExportJob)=job.batch?.id !in receiving && job.state in setOf(ExportJobState.COMPLETED,ExportJobState.FAILED,ExportJobState.CANCELLED)
+    private fun historyRemovable(job:ExportJob)=job.batch?.let { it.id in receiving } != true && job.state in setOf(ExportJobState.COMPLETED,ExportJobState.FAILED,ExportJobState.CANCELLED)
     private fun historyDialog(job:ExportJob?) {
         val q=queue ?: return
         val ids=if(job==null)renderedJobs.filter{historyRemovable(it)}.map{it.id}.toSet()else setOf(job.id)
@@ -538,9 +545,12 @@ class ExportQueueActivity : ComponentActivity() {
                 addView(rail, LinearLayout.LayoutParams(-1,dp(4)).apply { topMargin = dp(8) })
             }
             val head = LinearLayout(host).apply {
+                val stacked = resources.configuration.fontScale >= 1.5f && resources.configuration.screenWidthDp < 600
+                orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
                 setPadding(dp(12),dp(12),dp(16),0)
                 addView(stack, LinearLayout.LayoutParams(dp(92),dp(100)))
-                addView(info, LinearLayout.LayoutParams(0,-2,1f))
+                if (stacked) info.setPadding(0,dp(8),0,0)
+                addView(info, if (stacked) LinearLayout.LayoutParams(-1,-2) else LinearLayout.LayoutParams(0,-2,1f))
                 setOnClickListener { toggle() }
                 isFocusable = true
             }
@@ -620,7 +630,13 @@ class ExportQueueActivity : ComponentActivity() {
                 if (active != null) add(getString(R.string.batch_queue_current,requireNotNull(active.batch).index+1,active.progress.label))
                 else if (row.capturing || (receivingMore && !row.complete)) add(getString(R.string.text_544c342feaf0))
                 if (row.paused > 0) add(getString(R.string.batch_queue_paused,row.paused))
-                if (row.failed > 0) add(getString(R.string.batch_queue_failed,row.failed))
+                if (row.failed > 0) {
+                    add(getString(R.string.batch_queue_failed,row.failed))
+                    val failure = row.jobs.first { it.state == ExportJobState.FAILED }
+                    failure.messageUi?.render()?.takeIf { it.isNotBlank() }?.let { reason ->
+                        add(getString(R.string.batch_queue_current,requireNotNull(failure.batch).index+1,reason))
+                    }
+                }
                 if (row.cancelled > 0 && row.cancelled != row.jobs.size) add(getString(R.string.batch_queue_cancelled,row.cancelled))
                 if (!receivingMore && row.jobs.size < row.tag.total) add(getString(R.string.batch_queue_partial,row.jobs.size))
                 if (isEmpty()) add("$format · $size · ${first.parameters.outputColorSpace}")
@@ -671,6 +687,10 @@ class ExportQueueActivity : ComponentActivity() {
             val tile = jobId?.let { tiles[it] } ?: return 0
             val lower = grid.top + tile.bottom
             return if (lower <= scroll.height) 0 else grid.top + tile.top - dp(12)
+        }
+
+        fun updateReadStatus(jobs: List<ExportJob>) {
+            model = BatchQueueRow(jobs)
         }
 
         fun visibleCompletions(): List<ExportJob> {
@@ -942,7 +962,7 @@ class ExportQueueActivity : ComponentActivity() {
             val concise=job.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY,ExportJobState.COMPLETED,ExportJobState.CANCELLED) && id !in expandedIds && !finishingPresentation
             if(compact!=concise) {
                 val anchor=if(compact!=null && scroll.scrollY>0 && container.bottom<=scroll.scrollY)
-                    cards.entries.firstOrNull{it.value.container.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.container.top)} else null
+                    orderedRows.entries.firstOrNull{it.value.bottom>scroll.scrollY}?.let{it.key to (scroll.scrollY-it.value.top)} else null
                 if(compact==false && concise && job.state==ExportJobState.COMPLETED && facts.visibility!=View.VISIBLE)
                     animateCardBounds(container)
                 compact=concise
@@ -956,7 +976,7 @@ class ExportQueueActivity : ComponentActivity() {
                     if(concise){marginStart=dp(12);topMargin=dp(12);if(!horizontal)marginEnd=dp(12)}
                 }
                 info.layoutParams=if(horizontal)LinearLayout.LayoutParams(0,-2,1f)else LinearLayout.LayoutParams(-1,-2)
-                anchor?.let{saved->afterRowsLayout{cards[saved.first]?.let{scroll.scrollTo(0,it.container.top+saved.second)}}}
+                anchor?.let{saved->afterRowsLayout{orderedRows[saved.first]?.let{scroll.scrollTo(0,it.top+saved.second)}}}
             }
             return concise
         }

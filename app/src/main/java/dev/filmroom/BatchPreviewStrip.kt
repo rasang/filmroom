@@ -1,0 +1,305 @@
+package dev.filmroom
+
+import android.animation.ValueAnimator
+import android.app.Dialog
+import android.content.Context
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.view.*
+import android.view.animation.PathInterpolator
+import android.widget.*
+import dev.filmroom.ui.FilmroomPalette as Colors
+import dev.filmroom.ui.PhotoPreviewFrame
+import dev.filmroom.ui.haptic
+import kotlin.math.roundToInt
+
+internal fun Context.bpDp(value: Int) = (resources.displayMetrics.density * value).roundToInt()
+
+internal fun Context.bpShape(color: Int, radius: Int, border: Int? = null) = GradientDrawable().apply {
+    setColor(color)
+    cornerRadius = bpDp(radius).toFloat()
+    if (border != null) setStroke(bpDp(2), border)
+}
+
+internal fun Context.bpLabel(label: String, color: Int = Colors.ink, sp: Float = 14f) = TextView(this).apply {
+    text = label
+    gravity = Gravity.CENTER
+    textSize = sp
+    setTextColor(color)
+    isSingleLine = true
+    setAutoSizeTextTypeUniformWithConfiguration(10, sp.toInt(), 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+}
+
+internal fun Context.bpThumb(item: BatchPhoto, radius: Int = 7) = ImageView(this).apply {
+    scaleType = ImageView.ScaleType.CENTER_CROP
+    background = bpShape(Colors.raised, radius)
+    clipToOutline = true
+    setImageBitmap(item.thumbnail?.takeUnless { it.isRecycled })
+    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+}
+
+private class GridGlyph(context: Context) : View(context) {
+    private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Colors.ink
+        style = Paint.Style.STROKE
+        strokeWidth = resources.displayMetrics.density * 1.5f
+    }
+    override fun onDraw(canvas: Canvas) {
+        val d = resources.displayMetrics.density
+        for (x in listOf(-8f, 1.5f)) for (y in listOf(-8f, 1.5f)) {
+            val l = width / 2f + d * x
+            val t = height / 2f + d * y
+            canvas.drawRoundRect(l, t, l + d * 6.5f, t + d * 6.5f, d, d, pen)
+        }
+    }
+}
+
+internal class BatchPreviewStrip(
+    private val host: MainActivity, private val model: EditorViewModel,
+    private val frame: PhotoPreviewFrame, private val info: Button, private val recipe: Button,
+    private val live: Button, private val compare: Button, private val cancel: View,
+    private val addPhotos: () -> Unit, private val synchronize: () -> Unit
+) {
+    private fun dp(value: Int) = host.bpDp(value)
+    private val stripHeight = dp(if (host.resources.configuration.screenHeightDp < 670) 54 else 64)
+    private var stripAnimation: ValueAnimator? = null
+    private val strip = LinearLayout(host).apply {
+        tag = "batch-strip"
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = View.GONE
+    }
+    private val list = HorizontalScrollView(host).apply { isHorizontalScrollBarEnabled = false }
+    private val frames = LinearLayout(host).apply { gravity = Gravity.CENTER_VERTICAL }
+    private val fold = FrameLayout(host).apply { tag = "batch-fold" }
+    private val sync = host.bpLabel(host.getString(R.string.bp_sync), Colors.accent).apply {
+        tag = "batch-sync"
+        contentDescription = host.getString(R.string.bp_sync_hint)
+        setOnClickListener { haptic(); synchronize() }
+    }
+    private val add = host.bpLabel("+", Colors.ink, 24f).apply {
+        tag = "batch-add"
+        contentDescription = host.getString(R.string.bp_add)
+        background = host.bpShape(Colors.raised, 9)
+        setOnClickListener { haptic(); addPhotos() }
+    }
+    private val manage = GridGlyph(host).apply {
+        tag = "batch-manage"
+        contentDescription = host.getString(R.string.bp_manage)
+        setOnClickListener { haptic(); openManagement() }
+    }
+    private var lastId = ""
+    private var lastItems = emptyList<BatchPhoto>()
+    private var shown = false
+    private var expanded = false
+    private var management: Dialog? = null
+    private var currentThumb: View? = null
+
+    init {
+        strip.addView(add, LinearLayout.LayoutParams(dp(39), dp(46)).apply { marginEnd = dp(5) })
+        list.addView(frames, FrameLayout.LayoutParams(-2, -1))
+        strip.addView(list, LinearLayout.LayoutParams(0, -1, 1f))
+        strip.addView(manage, LinearLayout.LayoutParams(dp(40), dp(48)))
+        frame.addView(strip, FrameLayout.LayoutParams(-1, 0, Gravity.BOTTOM).apply {
+            leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(60)
+        })
+        frame.strip = strip
+        for (v in listOf(fold, sync)) {
+            v.visibility = View.GONE
+            frame.addView(v, FrameLayout.LayoutParams(dp(56), dp(48), Gravity.BOTTOM or Gravity.START).apply { bottomMargin = dp(8) })
+        }
+        fold.setOnClickListener { it.haptic(); expand(!expanded) }
+        frame.organizeControls = ::arrange
+        list.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+            if (r - l != oldR - oldL) center()
+        }
+    }
+
+    /** Preserve original single-image positions. Fit controls into the actual preview pane. */
+    private fun arrange(width: Int) {
+        val twoRows = shown && width < dp(260)
+        val gap = if (!shown || width >= dp(370)) dp(8) else 0
+        val edge = if (!shown || width >= dp(370)) dp(12) else dp(3)
+        val icon = if (!shown || twoRows) dp(48) else ((width - 2 * edge - dp(110)) / 4).coerceIn(dp(36), dp(48))
+        fun slot(button: Button, margin: Int, left: Boolean) {
+            val lp = button.layoutParams as FrameLayout.LayoutParams
+            lp.width = icon
+            if (left) lp.leftMargin = margin else lp.rightMargin = margin
+            val padding = ((icon - dp(24)) / 2).coerceAtLeast(0)
+            if (button.paddingLeft != padding) button.setPadding(padding, dp(10), padding, dp(10))
+        }
+        slot(info, edge, true)
+        slot(compare, edge, false)
+        slot(live, edge + icon + gap, false)
+        slot(recipe, edge + (icon + gap) * 2, false)
+        if (!shown) {
+            cancel.translationX = if (width < dp(280)) 0f else -dp(56).toFloat()
+            cancel.translationY = if (width < dp(280)) -dp(52).toFloat() else 0f
+            return
+        }
+        val start = if (twoRows) (width - dp(134)) / 2 else edge + icon
+        val space = if (twoRows) dp(134) else width - start - edge - icon * 3 - gap * 2
+        val syncWidth = (space - dp(60)).coerceIn(dp(42), dp(58))
+        val fanWidth = (space - syncWidth).coerceAtMost(dp(76))
+        val y = if (twoRows) dp(56) else dp(8)
+        (fold.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = start; this.width = fanWidth; bottomMargin = y
+        }
+        (sync.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = start + fanWidth; this.width = syncWidth; bottomMargin = y
+        }
+        val baseline = y + dp(52)
+        (strip.layoutParams as FrameLayout.LayoutParams).bottomMargin = baseline
+        cancel.translationX = 0f
+        cancel.translationY = -(baseline + strip.layoutParams.height).toFloat()
+    }
+
+    private fun center() {
+        val target = currentThumb ?: return
+        list.post {
+            if (target === currentThumb && expanded) list.scrollTo(target.left - (list.width - target.width) / 2, 0)
+        }
+    }
+
+    fun bind(state: EditorUiState) {
+        val items = model.batchPhotos
+        val id = model.currentPhotoId
+        val many = items.size > 1 && state.photo != null
+        val changed = lastId != id || items.size != lastItems.size || items.indices.any { i ->
+            val a = lastItems[i]
+            val b = items[i]
+            a.id != b.id || a.thumbnail !== b.thumbnail || a.edited != b.edited
+        }
+        val membership = items.size != lastItems.size || items.indices.any { items[it].id != lastItems[it].id }
+        val focusChanged = id != lastId
+        val structureChanged = shown != many || membership
+        shown = many
+        if (structureChanged || changed) {
+            lastItems = items.toList()
+            lastId = id
+            if (membership) management?.dismiss()
+            if (structureChanged) {
+                frames.removeAllViews()
+                currentThumb = null
+                if (many) items.forEach { item ->
+                    val thumb = FrameLayout(host).apply {
+                        contentDescription = item.source.name
+                        tag = "batch-photo:" + item.id
+                        addView(host.bpThumb(item, 5), FrameLayout.LayoutParams(-1, -1))
+                        addView(View(host).apply { background = host.bpShape(Colors.accent, 4) },
+                            FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.START).apply {
+                                leftMargin = dp(4); topMargin = dp(4)
+                            })
+                        setOnClickListener { haptic(); choose(item.id) }
+                    }
+                    frames.addView(thumb, LinearLayout.LayoutParams(dp(50), dp(50)).apply { marginEnd = dp(6) })
+                }
+            }
+            if (many) items.forEachIndexed { i, item ->
+                val thumb = frames.getChildAt(i) as FrameLayout
+                val selected = item.id == id
+                if (selected) currentThumb = thumb
+                thumb.isSelected = selected
+                val inset = if (selected) dp(3) else 0
+                thumb.setPadding(inset, inset, inset, inset)
+                thumb.background = if (selected) host.bpShape(Colors.background, 8, Colors.accent) else null
+                (thumb.getChildAt(0) as ImageView).setImageBitmap(item.thumbnail?.takeUnless { it.isRecycled })
+                thumb.getChildAt(1).visibility = if (item.edited) View.VISIBLE else View.GONE
+            }
+            frame.requestLayout()
+        }
+        if (structureChanged || expanded != (many && model.stripExpanded)) {
+            expanded = many && model.stripExpanded
+            stripAnimation?.cancel()
+            resize(if (expanded) 1f else 0f)
+        }
+        if (changed || structureChanged) buildFold()
+        if (focusChanged || structureChanged) center()
+        val enabled = state.editable && !state.compositionEditing && !state.exporting
+        fold.visibility = if (many && state.busy == null) View.VISIBLE else View.GONE
+        sync.visibility = fold.visibility
+        for (v in listOf(sync, add, manage, fold)) {
+            v.isEnabled = enabled
+            v.alpha = if (enabled) 1f else .38f
+        }
+        for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = enabled && expanded
+    }
+
+    private fun buildFold() {
+        fold.removeAllViews()
+        if (!shown) return
+        fold.contentDescription = host.getString(if (expanded) R.string.bp_collapse_hint else R.string.bp_expand)
+        if (expanded) {
+            fold.addView(host.bpLabel("⌄ " + host.getString(R.string.bp_collapse)).apply {
+                background = host.bpShape(Colors.raised, 10)
+            }, FrameLayout.LayoutParams(-1, dp(40), Gravity.CENTER))
+        } else {
+            val i = lastItems.indexOfFirst { it.id == lastId }.coerceAtLeast(0)
+            val n = lastItems.size
+            for (offset in listOf(-1, 1, 0)) {
+                val item = lastItems[(i + n + offset) % n]
+                val size = if (offset == 0) 23 else 21
+                fold.addView(host.bpThumb(item, 4).apply { rotation = offset * 9f },
+                    FrameLayout.LayoutParams(dp(size), dp(if (offset == 0) 27 else 21), Gravity.CENTER_VERTICAL or Gravity.START)
+                        .apply { leftMargin = dp(12 + offset * 11) })
+            }
+            fold.addView(host.bpLabel("⌃", Colors.muted), FrameLayout.LayoutParams(dp(14), -1, Gravity.END))
+        }
+    }
+
+    fun collapse() { if (shown && expanded && fold.isEnabled) expand(false) }
+
+    private fun resize(value: Float) {
+        val params = strip.layoutParams
+        params.height = (stripHeight * value).roundToInt()
+        strip.layoutParams = params
+        strip.visibility = if (value == 0f) View.GONE else View.VISIBLE
+        val padding = if (stripHeight > dp(54)) dp(6) else dp(2)
+        strip.setPadding(0, (padding * value).roundToInt(), 0, 0)
+        strip.alpha = (value * 190 / 150).coerceAtMost(1f)
+    }
+
+    private fun expand(open: Boolean) {
+        expanded = open
+        model.stripExpanded = open
+        buildFold()
+        stripAnimation?.cancel()
+        val end = if (open) 1f else 0f
+        for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = open
+        if (!ValueAnimator.areAnimatorsEnabled()) resize(end)
+        else stripAnimation = ValueAnimator.ofFloat(strip.layoutParams.height.toFloat() / stripHeight, end).apply {
+            duration = 190
+            interpolator = PathInterpolator(.25f, .1f, .25f, 1f)
+            addUpdateListener { resize(it.animatedValue as Float) }
+            start()
+        }
+        if (open) center()
+    }
+
+    private fun choose(id: String) {
+        if (id != model.currentPhotoId && model.state.value.editable && !model.state.value.compositionEditing)
+            model.selectBatchPhoto(id)
+    }
+
+    fun step(delta: Int) {
+        val photos = model.batchPhotos
+        val index = photos.indexOfFirst { it.id == model.currentPhotoId }
+        if (index < 0 || photos.size < 2) return
+        val target = photos.getOrNull(index + delta)
+        if (target != null) choose(target.id)
+        else Toast.makeText(host, if (delta > 0) R.string.bp_last else R.string.bp_first, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openManagement() {
+        if (management?.isShowing == true || !model.state.value.editable) return
+        management = showBatchPreviewManagement(host, model.batchPhotos) { ids ->
+            model.removeBatchPhotos(ids)
+        }
+    }
+
+    fun close() {
+        stripAnimation?.cancel()
+        management?.dismiss()
+        management = null
+    }
+}

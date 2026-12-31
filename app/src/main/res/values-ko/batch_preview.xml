@@ -1,0 +1,23 @@
+<resources>
+    <string name="bp_sync">동기화</string>
+    <string name="bp_sync_hint">현재 설정을 다른 사진에 동기화</string>
+    <string name="bp_collapse">접기</string>
+    <string name="bp_collapse_hint">사진 목록 접기</string>
+    <string name="bp_expand">사진 목록 펼치기</string>
+    <string name="bp_add">사진 추가</string>
+    <string name="bp_manage">사진 관리</string>
+    <string name="bp_first">첫 번째 사진입니다</string>
+    <string name="bp_last">마지막 사진입니다</string>
+    <string name="bp_swipe">기본 배율에서 좌우로 밀어 사진 전환</string>
+    <string name="bp_hide_tools">조정 패널 접기</string>
+    <string name="bp_show_tools">조정 패널 펼치기</string>
+    <string name="bp_remove_note">이 그룹에서만 제거됩니다. 원본은 유지됩니다. 한 장 이상 남겨 두세요.</string>
+    <string name="bp_pick">%1$s 선택</string>
+    <string name="bp_unpick">%1$s 선택 해제</string>
+    <string name="bp_count">%1$d / %2$d장 선택됨</string>
+    <string name="bp_all">전체 선택</string>
+    <string name="bp_clear">전체 선택 해제</string>
+    <string name="bp_remove">%1$d장 제거</string>
+    <string name="bp_removed">%1$d장 제거됨</string>
+    <string name="bp_position">위치</string>
+</resources>
