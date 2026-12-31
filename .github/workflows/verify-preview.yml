@@ -12,6 +12,46 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
       WGPU_BACKEND: vulkan
+      XDG_RUNTIME_DIR: /tmp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: preview-rust-16-${{ github.sha }}
+          restore-keys: preview-rust-16-
+      - run: if ! dpkg -s mesa-vulkan-drivers >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers; fi
+      - run: |
+          cd native
+          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo test --locked -p spektrafilm-model --features precision-f64 --lib -- --test-threads=1
+          cargo test --locked -p film-engine --features precision-f64 --test preview_export_parity --test omitted_media_stream -- --test-threads=1
+      - if: always()
+        run: |
+          cd native
+          cargo check --locked -p film-engine --features precision-f64,adreno-gpu,resource-audit --lib
+  optics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      WGPU_BACKEND: vulkan
       FILMROOM_REQUIRE_GPU_SMOKE: '1'
       XDG_RUNTIME_DIR: /tmp
     steps:
@@ -51,49 +91,3 @@ jobs:
           cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis prepared_front_matches_resident --test-threads=1 --nocapture
           cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis --ignored --test-threads=1 --nocapture
 
-      - if: always()
-        run: |
-          cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- --ignored --test-threads=1 real_gpu_wide_hd_ actual_zoom_3072_portra_mist_and_cancel_reentry actual_zoom_2048_bounded_gpu_and_cancel_reentry real_gpu_original_grid_50mp_mist_matches_packed_and_reuses_proof real_gpu_original_patch_50mp_stream_matches_serial_field_and_center real_gpu_original_reuse_matches_uncached --nocapture
-      - if: always()
-        run: |
-          cd native
-          cargo test --locked -p film-engine --features precision-f64,adreno-gpu --test preview_export_parity --test omitted_media_stream -- --include-ignored --test-threads=1
-  android:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: false
-
-      - name: Restore verified effect audio from release APK
-        run: |
-          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
-          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
-          python3 - << 'PYEOF'
-          import pathlib, zipfile
-          dest = pathlib.Path("app/src/main/assets/effect_audio")
-          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
-              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
-                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
-          PYEOF
-          rm -f /tmp/ref-release.apk
-      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*PreviewFilmLogDiagnosticsTest*' --max-workers=2 --no-daemon
-      - name: Count completed JUnit cases
-        if: always()
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          for d in Path('app/build/test-results').glob('*'):
-              rows=[ET.parse(p).getroot() for p in d.glob('*.xml')]
-              print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
-          PY

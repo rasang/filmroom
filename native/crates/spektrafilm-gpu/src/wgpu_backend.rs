@@ -1118,7 +1118,17 @@ impl WgpuBackend {
         n_pixels: u32,
         output_idx: usize,
     ) -> Vec<f32> {
-        let _execution = self.acquire_dispatch();
+        self.dispatch_compute_locked(self.acquire_dispatch(), shader_source, bindings, n_pixels, output_idx)
+    }
+
+    fn dispatch_compute_locked(
+        &self,
+        _execution: std::sync::MutexGuard<'_, ()>,
+        shader_source: &'static str,
+        bindings: &[GpuBuffer],
+        n_pixels: u32,
+        output_idx: usize,
+    ) -> Vec<f32> {
         #[cfg(feature = "resource-audit")]
         let _owner_device = crate::resource_audit::resident_owners::DeviceScope::begin_backend(self.audit_device_id, &self.audit_pending_writes);
         assert!(self.is_healthy(), "GPU_DEVICE_RETIRED");
@@ -1302,6 +1312,101 @@ impl WgpuBackend {
         (lines > 0).then_some(lines)
     }
 
+    /// Both axes may share a submit only if their *combined* work fits a
+    /// normal cancellation interval. Otherwise callers keep the strip path.
+    pub fn preview_pair_fits([w,h]:[u32;2], [kw,kh]:[u32;2], r:u32) -> bool {
+        !cfg!(feature="resource-audit") && kw>0 && kh>0 && kw<=w && kh<=h
+            && u64::from(w)*u64::from(h)<=512*1024
+            && u64::from(kw)*(u64::from(h)+u64::from(kh))*(2*u64::from(r)+1)<=64_000_000
+    }
+
+    // The audit build traces the two ordinary axis submissions separately.
+    #[cfg(feature="resource-audit")]
+    pub fn preview_physical_pair(&self, _data:&[f32], _extent:[u32;2], _crop:[u32;4],
+        _sigma:f32, _checkpoint:&mut dyn FnMut()->bool, _context:[u32;2])->Option<Vec<f32>> { None }
+
+    #[cfg(not(feature="resource-audit"))]
+    /// Keep the horizontal intermediate on the device. Vertical reuses the
+    /// original input buffer, overwriting only its already-consumed prefix.
+    /// No staging write is queued before cancellation and all maps are drained.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_physical_pair(&self, data:&[f32], [w,h]:[u32;2], [x,y,kw,kh]:[u32;4],
+        sigma:f32, checkpoint:&mut dyn FnMut()->bool, [component,channel]:[u32;2])->Option<Vec<f32>> {
+        use wgpu::BufferBindingType::{Storage,Uniform};
+        use wgpu::BufferUsages as U;
+        let r=crate::back_reflection_fir_radius(sigma)?;
+        if !Self::preview_pair_fits([w,h],[kw,kh],r) || x.checked_add(kw)?>w || y.checked_add(kh)?>h
+            || data.len()!=w as usize*h as usize || !self.is_healthy() || !checkpoint()
+            || !crate::finite_f32(data) {return None;}
+        let kernel_size=(2*u64::from(r)+1)*4;
+        let pixels=u64::from(w)*u64::from(h);
+        let binding=self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size);
+        if (pixels*4).max(kernel_size)>binding || 48*pixels+4*kernel_size+4096>32<<20 {return None;}
+        let limit=self.device.limits().max_compute_workgroups_per_dimension;
+        let gx=point_dispatch_groups(u64::from(kw)*u64::from(h),limit)?;
+        let gy=point_dispatch_groups(u64::from(kw)*u64::from(kh),limit)?;
+        let weights=physical_fir_kernel(sigma.max(0.01),r);
+        let execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+        let read=Storage{read_only:true};
+        let pipeline=self.cached_pipeline(include_str!("../../spektrafilm-shaders/wgsl/preview_halation_axis.wgsl"),
+            &[Uniform,read,read,Storage{read_only:false}]);
+        let init=|contents:&[u8],usage|self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor{
+            label:Some("preview_axis"),contents,usage});
+        let buf=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
+            label:Some("preview_axis"),size,usage,mapped_at_creation:false});
+        let a=init(bytemuck::cast_slice(data),U::STORAGE|U::COPY_SRC);
+        let mapped=self.device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let b=buf(u64::from(kw*h)*4,U::STORAGE|U::COPY_DST|if mapped {U::MAP_READ} else {U::empty()});
+        let k=init(bytemuck::cast_slice(&weights),U::STORAGE);
+        let reflect=u32::from(sigma<3.);
+        let bind=|p:[u32;8],src:&AuditBuffer,dst:&AuditBuffer|{
+            let params=init(bytemuck::cast_slice(&p),U::UNIFORM);
+            self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                label:Some("preview_axis_pair"),layout:&pipeline.layout,entries:&[
+                    AuditBindGroupEntry{binding:0,resource:params.as_entire_binding()},
+                    AuditBindGroupEntry{binding:1,resource:src.as_entire_binding()},
+                    AuditBindGroupEntry{binding:2,resource:k.as_entire_binding()},
+                    AuditBindGroupEntry{binding:3,resource:dst.as_entire_binding()},
+                ]})
+        };
+        let horizontal=bind([w,h,r,1,reflect,x,kw,h],&a,&b);
+        let vertical=bind([kw,h,r,0,reflect,y,kw,kh],&b,&a);
+        let mut encoder=self.device.audit_create_command_encoder(&Default::default());
+        for (bg,n) in [(&horizontal,gx),(&vertical,gy)] {
+            let mut pass=encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0,bg,&[]);
+            pass.dispatch_workgroups(n,1,1);
+        }
+        let size=u64::from(kw*kh)*4;
+        let staging=(!mapped).then(||buf(size,U::COPY_DST|U::MAP_READ));
+        let target=staging.as_ref().unwrap_or(&b);
+        encoder.copy_buffer_to_buffer(&a,0,target,0,size);
+        struct Restore(Option<BlurWaitContext>);
+        impl Drop for Restore {
+            fn drop(&mut self){THREAD_BLUR_CONTEXT.with(|v|v.set(self.0));}
+        }
+        let _restore=Restore(THREAD_BLUR_CONTEXT.with(|v|v.replace(Some(BlurWaitContext {
+            component,channel,radius:r,width:w,height:h,horizontal:None,
+        }))));
+        failure_trace::reset();
+        THREAD_WAIT_SNAPSHOT.with(|v|v.set(None));
+        let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
+            start:std::time::Instant::now(),completed:false};
+        let mut submission=self.submit_tracked(encoder.finish());
+        let slice=target.slice(..size);
+        let (tx,rx)=std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
+        self.await_maps(&rx,1);
+        submission.complete();
+        attempt.completed=true;
+        Self::record_batch(ResidentStage::Halation,attempt.start.elapsed().as_secs_f64()*1000.);
+        let result:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        target.unmap();
+        drop(execution);
+        (checkpoint() && crate::finite_f32(&result)).then_some(result)
+    }
+
     /// Windowed preview only. The complete input including the true PSF
     /// support is supplied, and [start, length] selects output coordinates
     /// on the filtered axis. Unfiltered coordinates remain unchanged.
@@ -1342,7 +1447,8 @@ impl WgpuBackend {
         THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
         let mut attempt = ResidentBatchAttempt { stage: ResidentStage::Halation,
             start: std::time::Instant::now(), completed: false };
-        let output = self.dispatch_compute(
+        let output = self.dispatch_compute_locked(
+            self.acquire_dispatch_while(&mut *checkpoint)?,
             include_str!("../../spektrafilm-shaders/wgsl/preview_halation_axis.wgsl"),
             &[GpuBuffer::uniform(bytemuck::cast_slice(&params)),
               GpuBuffer::storage_ro(bytemuck::cast_slice(data)),
@@ -8717,6 +8823,23 @@ mod resident_dispatch_tests {
         // very wide support that crosses both true source boundaries.
         for (w,h,sigma) in [(43,17,0.51), (37,23,2.95), (41,19,3.0), (73,49,8.51), (13,9,290.3)] {
             let data: Vec<f32> = (0..w*h).map(|i| (i*71%109) as f32/47. - 0.8).collect();
+            let hor=gpu.physical_blur_axis(&data,w,h,sigma,true,BUDGET,&mut ||true).unwrap();
+            let reference=gpu.physical_blur_axis(&hor,w,h,sigma,false,BUDGET,&mut ||true).unwrap();
+            let before=gpu.thread_submits();
+            let pair=|check:&mut dyn FnMut()->bool|gpu.preview_physical_pair(&data,[w,h],
+                [1,1,w-3,h-2],sigma,check,[0,1]);
+            assert!(pair(&mut ||false).is_none());
+            assert_eq!(gpu.thread_submits(),before);
+            let cropped=pair(&mut ||true).unwrap();
+            assert_eq!(gpu.thread_submits(),before+1);
+            for y in 1..h-1 {
+                for x in 1..w-2 {
+                    assert_eq!(cropped[((y-1)*(w-3)+x-1) as usize].to_bits(),
+                        reference[(y*w+x) as usize].to_bits());
+                }
+            }
+            assert!(pair(&mut ||gpu.thread_submits()==before+1).is_none());
+            assert!(gpu.is_healthy());
             for horizontal in [true,false] {
                 let full = gpu.physical_blur_axis(&data,w,h,sigma,horizontal,BUDGET,&mut ||true).unwrap();
                 let n = if horizontal { w } else { h };
@@ -9867,7 +9990,7 @@ mod resident_dispatch_tests {
                 .validate(&module).unwrap_or_else(|e|panic!("{}: {}",path.display(),e.emit_to_string(&source)));
         }
         // Optical resampling is spatial. Both spectral table kernels are point passes.
-        assert_eq!((points,spatial,reductions,gathers),(36,8,1,1));
+        assert_eq!((points,spatial,reductions,gathers),(37,9,1,1));
     }
 }
 

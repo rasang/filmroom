@@ -255,7 +255,7 @@ impl Pass<'_> {
 
     /// Share a box reduction between all wide components. The origin is an
     /// integer multiple of four in the source, including at clipped edges.
-    fn box_strip(&mut self, area:Area, channel:usize, dst:&mut[f32])->Option<()> {
+    fn box_strip(&mut self, area:Area, channel:usize, dst:&mut[f32], raw:&[f32], source:Area)->Option<()> {
         let size=self.full.map(|v|v.div_ceil(4));
         let halo=self.scatter_halo;
         let step=SIDE.checked_sub(halo.checked_mul(2)?)?.min(PATCH)/4;
@@ -265,12 +265,20 @@ impl Pass<'_> {
             if self.boxes.get(b).is_none() {
                 let cell=Area { x:b.x*4, y:b.y*4, w:(b.w*4).min(self.full[0]-b.x*4),
                     h:(b.h*4).min(self.full[1]-b.y*4) };
-                let raw=self.scatter(cell)?;
+                // The center already has full-resolution ScatteredRaw. Reuse
+                // it on completely covered boxes (including partial true edges).
+                let other;
+                let (pixels,origin)=if cell.clip(source)==cell {
+                    (raw,source)
+                } else {
+                    other=self.scatter(cell)?;
+                    (other.as_slice(),cell)
+                };
                 let mut data=zeros(b.len()*3)?;
                 for y in b.y..b.end_y() {
                     for x in b.x..b.end_x() {
                         let dest=b.index(x,y)*3;
-                        for c in 0..3 {data[dest+c]=reduce(&raw,cell,x,y,4,c);}
+                        for c in 0..3 {data[dest+c]=reduce(pixels,origin,x,y,4,c);}
                     }
                 }
                 self.boxes.put(b,data,self.box_limit);
@@ -306,51 +314,62 @@ impl Pass<'_> {
         // Explicitly cap host scratch even on synthetic super-resolution
         // grids. GPU work per submission is capped independently.
         if mid.len()>1024*1024 || area.w==0 {return None;}
-        let mut horizontal=zeros(mid.len())?;
-        // Keep all read halos. Only the target columns go into the
-        // vertical pass, and only its target rows reach interpolation.
-        let rows=WgpuBackend::preview_halation_axis_lines(area.w,w,radius)?.min(512);
-        let cols=WgpuBackend::preview_halation_axis_lines(area.h,h,radius)?;
-        let context=Some((k as u32,channel as u32));
-        for y in (area.y..area.end_y()).step_by(rows as usize) {
-            if !(self.check)() {return None;}
-            let strip=Area{y,h:rows.min(area.end_y()-y),..area};
+        let plane=|pass:&mut Self,strip:Area|->Option<Vec<f32>> {
             let mut plane=zeros(strip.len())?;
             if d==4 {
-                self.box_strip(strip,channel,&mut plane)?;
+                pass.box_strip(strip,channel,&mut plane,raw,source)?;
             } else {
                 if strip.x*d<source.x || strip.y*d<source.y
-                    || (strip.end_x()*d).min(self.full[0])>source.end_x()
-                    || (strip.end_y()*d).min(self.full[1])>source.end_y() { return None; }
-                for yy in y..strip.end_y() {
+                    || (strip.end_x()*d).min(pass.full[0])>source.end_x()
+                    || (strip.end_y()*d).min(pass.full[1])>source.end_y() { return None; }
+                for yy in strip.y..strip.end_y() {
                     for xx in strip.x..strip.end_x() {
                         plane[strip.index(xx,yy)]=reduce(raw,source,xx,yy,d,channel);
                     }
                 }
             }
-            let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
-                reduced,true,[x-strip.x,w],32*MIB,self.check,context)?;
-            let dest=mid.index(x,y);
-            horizontal[dest..dest+(w*strip.h) as usize].copy_from_slice(&filtered);
-        }
-        let mut term=zeros(target.len())?;
-        for x in (target.x..target.end_x()).step_by(cols as usize) {
-            if !(self.check)() {return None;}
-            let strip=Area{x,w:cols.min(target.end_x()-x),..mid};
-            let mut plane=zeros(strip.len())?;
-            for yy in strip.y..strip.end_y() {
-                let src=mid.index(x,yy);
-                let dst=strip.index(x,yy);
-                plane[dst..dst+strip.w as usize].copy_from_slice(&horizontal[src..src+strip.w as usize]);
+            Some(plane)
+        };
+        let term=if WgpuBackend::preview_pair_fits([area.w,area.h],[w,h],radius) {
+            let input=plane(self,area)?;
+            self.gpu.preview_physical_pair(&input,[area.w,area.h],[x-area.x,y-area.y,w,h],
+                reduced,self.check,[k as u32,channel as u32])?
+        } else {
+            let mut horizontal=zeros(mid.len())?;
+            // Keep all read halos. Only the target columns go into the
+            // vertical pass, and only its target rows reach interpolation.
+            let rows=WgpuBackend::preview_halation_axis_lines(area.w,w,radius)?.min(512);
+            let cols=WgpuBackend::preview_halation_axis_lines(area.h,h,radius)?;
+            let context=Some((k as u32,channel as u32));
+            for y in (area.y..area.end_y()).step_by(rows as usize) {
+                if !(self.check)() {return None;}
+                let strip=Area{y,h:rows.min(area.end_y()-y),..area};
+                let plane=plane(self,strip)?;
+                let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
+                    reduced,true,[x-strip.x,w],32*MIB,self.check,context)?;
+                let dest=mid.index(x,y);
+                horizontal[dest..dest+(w*strip.h) as usize].copy_from_slice(&filtered);
             }
-            let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
-                reduced,false,[target.y-strip.y,h],32*MIB,self.check,context)?;
-            for yy in target.y..target.end_y() {
-                let src=((yy-target.y)*strip.w) as usize;
-                let dst=target.index(x,yy);
-                term[dst..dst+strip.w as usize].copy_from_slice(&filtered[src..src+strip.w as usize]);
+            let mut term=zeros(target.len())?;
+            for x in (target.x..target.end_x()).step_by(cols as usize) {
+                if !(self.check)() {return None;}
+                let strip=Area{x,w:cols.min(target.end_x()-x),..mid};
+                let mut plane=zeros(strip.len())?;
+                for yy in strip.y..strip.end_y() {
+                    let src=mid.index(x,yy);
+                    let dst=strip.index(x,yy);
+                    plane[dst..dst+strip.w as usize].copy_from_slice(&horizontal[src..src+strip.w as usize]);
+                }
+                let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
+                    reduced,false,[target.y-strip.y,h],32*MIB,self.check,context)?;
+                for yy in target.y..target.end_y() {
+                    let src=((yy-target.y)*strip.w) as usize;
+                    let dst=target.index(x,yy);
+                    term[dst..dst+strip.w as usize].copy_from_slice(&filtered[src..src+strip.w as usize]);
+                }
             }
-        }
+            term
+        };
         // Exactly the export interpolation order and signed accumulation.
         let columns:Vec<_>=(cell.x..cell.end_x()).map(|x|sample_axis(x,size[0],d)).collect();
         for y in cell.y..cell.end_y() {
