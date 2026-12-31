@@ -32,7 +32,8 @@ jobs:
                   (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
           PYEOF
           rm -f /tmp/ref-release.apk
-      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*FrameFormatCapabilitiesHostTest*' --tests '*FrameAppearanceContextHostTest*' --tests '*Fixed135CompositionHostTest*' --tests '*MediumFormatCurrentParityHostTest*' --tests '*MediumFormatScanPreviewHostTest*' --tests '*DirectRouteBorderHostTest.allTwentyProfilesSelectRouteAndMatteWithoutChangingPrintContracts' --tests '*PreviewFilmLogDiagnosticsTest*' --max-workers=2 --no-daemon
+      - run: bash -n native/run-preview-regression.sh
+      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --tests '*FrameFormatCapabilitiesHostTest*' --tests '*FrameAppearanceContextHostTest*' --tests '*Fixed135CompositionHostTest*' --tests '*MediumFormatCurrentParityHostTest*' --tests dev.filmroom.border.IndependentNegativeBorderHostTest --tests dev.filmroom.border.IndependentBorderArtworkHostTest.everyPackagedTemplateResolvesWithARealPhotoAperture --tests '*MediumFormatScanPreviewHostTest*' --tests '*DirectRouteBorderHostTest.allTwentyProfilesSelectRouteAndMatteWithoutChangingPrintContracts' --tests '*PreviewFilmLogDiagnosticsTest*' --max-workers=2 --no-daemon
       - name: Count completed JUnit cases
         if: always()
         run: |

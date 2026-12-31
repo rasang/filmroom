@@ -14,6 +14,13 @@ gradle_host() {
   if [[ -n ${GRADLE_BIN:-} ]]; then "$GRADLE_BIN" "$@"; else bash ./gradlew "$@"; fi
 }
 gradle_host :app:verifyPreviewContinuity
+# The linked 120 atlas is a checkout fixture. Validate the active independent
+# material, direct negatives and 135 crop separately from those archived pixels.
+gradle_host :app:testDebugUnitTest \
+    --tests dev.filmroom.MediumFormatCurrentParityHostTest \
+    --tests dev.filmroom.Fixed135CompositionHostTest \
+    --tests dev.filmroom.border.IndependentNegativeBorderHostTest \
+    --tests dev.filmroom.border.IndependentBorderArtworkHostTest.everyPackagedTemplateResolvesWithARealPhotoAperture
 cd native
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}
 export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-4}
