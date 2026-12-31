@@ -76,11 +76,13 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
             if !profile_catalog::valid_route(&stock.id, &stock.default_paper, route) { continue; }
             routes += 1;
             for filter in ["off", "black_pro_mist"] {
-                let mut c = config(MobileParams {
-                    film_stock: stock.id.clone(), paper_stock: stock.default_paper.clone(),
-                    output_route: route.into(), diffusion_filter: filter.into(),
-                    diffusion_strength: 0.5, memory_budget_mi_b: 512, ..MobileParams::default()
-                });
+                let mut c = config(MobileParams::default());
+                c.params.film_stock=stock.id.clone();
+                c.params.paper_stock=stock.default_paper.clone();
+                c.params.output_route=route.into();
+                c.params.diffusion_filter=filter.into();
+                c.params.diffusion_strength=0.5;
+                c.params.memory_budget_mi_b=512;
                 let params = c.params.preview_runtime_for_film(&film);
                 let mut pipe = Pipeline::new(film.clone(), paper.clone(), params.clone()).with_params(params);
                 for &mm in &formats {

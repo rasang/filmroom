@@ -163,7 +163,12 @@ impl Cache {
         if !check() || fields.enlarger.is_some() || pipe.params.gpu_render_mode.is_reference() {return None;}
         let (physical,step,front)=layout(pipe,full)?;
         let mut out=zeros(dest.len()*3)?;
-        let mut pass=Pass{pipe,gpu,fields,full,read,check,boxes:&mut self.boxes};
+        // At e.g. 8 mm a single physical component can span almost the
+        // entire source. Keep its 4x box grid resident instead of repeatedly
+        // fetching and processing ~50 MP for every adjacent FilmLog cell.
+        // This moves bytes between the two caches within the same envelope.
+        let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
+        let mut pass=Pass{pipe,gpu,fields,full,read,check,boxes:&mut self.boxes,box_limit:BOX_CACHE+extra};
         for cell in dest.grid(full,step) {
             if !(pass.check)() {return None;}
             if let Some(hit)=self.log.get(cell) {
@@ -173,7 +178,7 @@ impl Cache {
             let pixels=if physical {pass.physical(cell)?} else {pass.log_core(cell,front)?};
             if pixels.len()!=cell.len()*3 || !spektrafilm_gpu::finite_f32(&pixels) || !(pass.check)() {return None;}
             copy_rgb(&pixels,cell,&mut out,dest);
-            if self.limit!=0 {self.log.put(cell,pixels,self.limit);}
+            if self.limit!=0 {self.log.put(cell,pixels,self.limit-extra);}
         }
         Some(out)
     }
@@ -203,6 +208,7 @@ struct Pass<'a> {
     read:&'a mut dyn FnMut([u32;4])->Option<Vec<f32>>,
     check:&'a mut dyn FnMut()->bool,
     boxes:&'a mut Blocks,
+    box_limit:usize,
 }
 
 impl Pass<'_> {
@@ -260,7 +266,7 @@ impl Pass<'_> {
                         for c in 0..3 {data[dest+c]=reduce(&raw,cell,x,y,4,c);}
                     }
                 }
-                self.boxes.put(b,data,BOX_CACHE);
+                self.boxes.put(b,data,self.box_limit);
             }
             let rgb=self.boxes.get(b)?;
             let r=b.clip(area);
@@ -316,6 +322,7 @@ impl Pass<'_> {
             }
             let filtered=self.gpu.physical_blur_axis_with_context(&plane,strip.w,strip.h,
                 reduced,true,32*MIB,self.check,context)?;
+            if filtered.len()!=strip.len() || !spektrafilm_gpu::finite_f32(&filtered) {return None;}
             for yy in y..strip.end_y() {
                 let src=strip.index(x,yy);
                 let dest=mid.index(x,yy);
@@ -333,6 +340,7 @@ impl Pass<'_> {
             }
             let filtered=self.gpu.physical_blur_axis_with_context(&plane,strip.w,strip.h,
                 reduced,false,32*MIB,self.check,context)?;
+            if filtered.len()!=strip.len() || !spektrafilm_gpu::finite_f32(&filtered) {return None;}
             for yy in target.y..target.end_y() {
                 let src=strip.index(x,yy);
                 let dst=target.index(x,yy);
@@ -365,6 +373,7 @@ impl Pass<'_> {
                 self.component(cell,&raw,source,c,k,component.sigma_px[c],component.weight[c],&mut sums)?;
             }
         }
+        if !spektrafilm_gpu::finite_f32(&sums) {return None;}
         for y in cell.y..cell.end_y() {
             if !(self.check)() {return None;}
             for x in cell.x..cell.end_x() {
