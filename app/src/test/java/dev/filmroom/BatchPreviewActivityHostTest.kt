@@ -73,6 +73,9 @@ class BatchPreviewActivityHostTest {
     fun widePaneKeepsThumbnailActionsInOneColumn() = exercise(820, 660, true, checkMenu = true)
 
     @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
+    fun foldableKeepsTheMenuInsideThePreview() = exercise(680, 810, true, checkMenu = true)
+
+    @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
     fun openedFoldableAlsoUsesHorizontalMotion() = exercise(680, 810, true)
 
     @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
@@ -196,12 +199,16 @@ class BatchPreviewActivityHostTest {
                 assertEquals(copy.left, remove.left)
                 assertEquals(copy.right, remove.right)
                 assertEquals(copy.compoundPaddingStart, remove.compoundPaddingStart)
+                assertTrue("Menu should wrap its actions", copy.width in host.bpDp(144)..host.bpDp(180))
                 assertTrue(remove.height >= host.bpDp(48))
+                val previewBounds = Rect()
+                assertTrue(photo.getGlobalVisibleRect(previewBounds))
                 for (button in listOf(copy,remove)) {
                     val glyph = checkNotNull(button.compoundDrawablesRelative[0])
                     assertTrue(glyph.bounds.width() > 0 && glyph.bounds.height() > 0)
                     val visible = Rect()
                     assertTrue(button.getGlobalVisibleRect(visible))
+                    assertTrue(visible.left >= previewBounds.left && visible.right <= previewBounds.right)
                     assertEquals(button.width, visible.width())
                     assertEquals(button.height, visible.height())
                     assertTrue(button.width > button.compoundPaddingLeft + button.compoundPaddingRight)

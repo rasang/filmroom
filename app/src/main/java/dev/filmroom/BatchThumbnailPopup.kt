@@ -66,11 +66,10 @@ internal class BatchThumbnailPopup(
         orientation = LinearLayout.VERTICAL
         minimumWidth = dp(144)
         background = host.bpShape(surface, 13)
+        dividerDrawable = host.bpShape(0x26ffffff, 0).apply { setSize(dp(1), dp(1)) }
+        showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+        dividerPadding = dp(14)
         addView(action(false, copy), LinearLayout.LayoutParams(-1, -2))
-        addView(View(host).apply { setBackgroundColor(0x26ffffff) }, LinearLayout.LayoutParams(-1, dp(1)).apply {
-            leftMargin = dp(14)
-            rightMargin = dp(14)
-        })
         addView(action(true, remove), LinearLayout.LayoutParams(-1, -2))
     }
 
