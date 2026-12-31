@@ -21,6 +21,8 @@ import dev.filmroom.ui.PhotoView
 import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import org.json.JSONObject
 
 /** Installed only on the separate QA application ID. No exported component,
@@ -46,6 +48,7 @@ internal class PreviewBench(
     private var pending=StringBuilder()
     private val evidence=TrialEvidence()
     private var failures=0
+    private var unmatched=0
     private var total=0
     private var done=0
     private var startedAt=0L
@@ -110,10 +113,12 @@ internal class PreviewBench(
                 done=0
                 startedAt=elapsedRealtime()
                 failures=0
+                unmatched=0
                 pending=StringBuilder()
                 line("Filmroom Preview Lab | base=0641fe1 | app=${BuildConfig.VERSION_NAME} sdk=${android.os.Build.VERSION.SDK_INT}")
                 line("grid=${source.originalWidth}x${source.originalHeight} raw=${source.isRawSource} screen=${photo.width}x${photo.height} long=$longRun")
                 line("A=31 F=63 cases=$total. All times ms. Cold = fresh optical session in existing process. Source decode/cache reported separately.")
+                line("Both masks use this APK. Shared changes include first-draw grace, worker wakeups and common GPU backend changes. No historical binary is timed.")
                 line("No process restart. Screen ends at full VIEWPORT draw. P95 requires >=20 valid matched samples without missing draws. Export reads pre-encoding linear RGB.")
                 flush(reset=true)
                 saved=true
@@ -145,8 +150,8 @@ internal class PreviewBench(
                             photo.restoreViewerState(viewer)
                     }.onFailure {line("restore=${it.javaClass.simpleName}");failures++}
                     if(saved) {
-                        line("SUMMARY $outcome issues=$failures completed=$done/$total elapsedMs=${elapsedRealtime()-startedAt}")
-                        results.forEach{(k,v)->line("$k ${TrialStats.summary(v,paired[k]==v.size)}")}
+                        line("SUMMARY $outcome issues=$failures unmatchedPairs=$unmatched completed=$done/$total elapsedMs=${elapsedRealtime()-startedAt}")
+                        results.forEach{(k,v)->line("$k paired=${paired[k] ?: 0} ${TrialStats.summary(v,paired[k]==v.size)}")}
                         saved=runCatching {flush()}.isSuccess
                     }
                     shield.keepScreenOn=false
@@ -160,7 +165,7 @@ internal class PreviewBench(
                 val summary=if(heavy.isEmpty())"暂无有效冷开数据" else
                     "800T 18.08 黑柔，同温度和缓存状态最大组冷开整屏中位数 ${TrialStats.percentile(heavy,50)} ms，共 ${heavy.size} 次"
                 val ui=AlertDialog.Builder(activity).setTitle("测速$outcome")
-                    .setMessage("$summary\n异常记录 $failures 条。不同温度、缓存状态和失败项详见报告。")
+                    .setMessage("$summary\n异常记录 $failures 条，未配对 $unmatched 组。不同温度、缓存状态和失败项详见报告。")
                     .setNegativeButton("关闭",null)
                 if(saved)ui.setPositiveButton("分享报告"){_,_->share()}
                 ui.show()
@@ -228,6 +233,7 @@ internal class PreviewBench(
     }
 
     private data class Observation(val sample:TrialSample,val pixels:PreviewPixels?,val key:String)
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun viewport(arm:TrialArm,c:PreviewTrial,action:String,source:PhotoSource,
         capture:Boolean=false,gesture:suspend ()->Boolean):Observation {
         val events=Channel<DetailTimingSnapshot?>(128)
@@ -235,6 +241,7 @@ internal class PreviewBench(
         val start=elapsedRealtime()
         val temp=thermal?.currentThermalStatus
         var entry="missing"
+        var endTemp:Int?=null
         var sample=TrialSample(null,null,false)
         var pixels:PreviewPixels?=null
         val dropped=java.util.concurrent.atomic.AtomicInteger()
@@ -251,8 +258,14 @@ internal class PreviewBench(
                     // A settled HD frame may have no admissible original
                     // rectangle. Wait for the matching recipe, never the old
                     // still-visible frame during a stock change.
-                    val result=withTimeoutOrNull(200){events.receiveCatching()}
-                    if(result==null) {
+                    // Select one winner without consuming a draw in a losing
+                    // timeout branch at a 200 ms boundary.
+                    var poll=false
+                    val next=select<DetailTimingSnapshot?> {
+                        events.onReceive{it}
+                        onTimeout(200L){poll=true;null}
+                    }
+                    if(poll) {
                         val s=model.state.value
                         if(s.photo===source && s.canExport && !s.previewRefining &&
                             s.parameters==c.parameters(s.parameters.profileCorrections) &&
@@ -262,9 +275,10 @@ internal class PreviewBench(
                         }
                         continue
                     }
-                    val event=result.getOrNull() ?: break
+                    val event=next ?: break
                     received.add(event)
                     if(event.kind.name=="VIEWPORT" && event.terminal.name=="DRAW_CALLBACK") {
+                        endTemp=thermal?.currentThermalStatus
                         val f=event.fields()
                         val same=received.filter{it.context==event.context}
                         val sourceHit=same.firstNotNullOfOrNull{it.sourceCacheHit}
@@ -274,7 +288,8 @@ internal class PreviewBench(
                         entry="$route srcHit=$sourceHit opticsHit=$opticsHit"
                         val cold=action=="cold" || action=="cold-source"
                         val checked=evidence.accepts(received,source.originalWidth,source.originalHeight) &&
-                            (!cold || (route=="DIRECT" && !opticsHit)) && (action!="cold-source" || sourceHit!=true)
+                            (!cold || (route=="DIRECT" && !opticsHit &&
+                                TrialConditions(sourceHit,temp,endTemp).usable(action=="cold-source")))
                         val basis=if(action=="switch")"detailRequest" else "detailUp"
                         sample=TrialSample((f[basis+"ToCenterMs"] as? Number)?.toLong(),
                             (f[basis+"ToCompleteMs"] as? Number)?.toLong(),checked && dropped.get()==0)
@@ -289,13 +304,13 @@ internal class PreviewBench(
             photo.onTestOriginalFailure=null
             events.close()
             if(!sample.good())line("target=${zoom?.testTargetEdge} stable=${zoom?.testSettledEdge} failed=${zoom?.testFailedEdge}")
-            val key="$arm ${c.tag} $action $entry T$temp"
+            val key="$arm ${c.tag} $action $entry T$temp->$endTemp"
             results.getOrPut(key){mutableListOf()}.add(sample)
             if(!sample.good() || (capture && pixels==null))failures++
             line("$key wall=${elapsedRealtime()-start} draw=$sample samples=${pixels?.count} dropped=${dropped.get()}")
             received.forEach{line(JSONObject(it.fields()).toString())}
         }
-        return Observation(sample,pixels,"$arm ${c.tag} $action $entry T$temp")
+        return Observation(sample,pixels,"$arm ${c.tag} $action $entry T$temp->$endTemp")
     }
 
     private suspend fun compare(source:PhotoSource,c:PreviewTrial,corrections:Boolean,index:Int,
@@ -319,6 +334,7 @@ internal class PreviewBench(
         val match=a!=null && f!=null && a.sample.good() && f.sample.good() && diff!=null && diff<=1 &&
             a.key.substringAfter(' ')==f.key.substringAfter(' ')
         if(match)observed.values.forEach{paired[it.key]=(paired[it.key] ?: 0)+1}
+        else unmatched++
         line("AB ${c.tag} $action maxRGB=$diff matched=$match checkTiming=${a!=null && f!=null && f.sample.isolateAgainst(a.sample)}")
         if(diff==null || diff>1)failures++
     }
@@ -389,16 +405,16 @@ internal class PreviewBench(
         line("pressure handoff requested")
     }
 
-    private suspend fun drag(arm:TrialArm,source:PhotoSource,p:EditorState,axis:String) {
+    private suspend fun drag(arm:TrialArm,source:PhotoSource,p:EditorState,axis:String,wanted:String) {
         select(arm)
         settle(p)
-        val hd=axis=="brightness"
+        val hd=wanted.startsWith("hd")
         check(photo.testViewport(if(hd)2.0 else 6.0))
-        val wanted=when(axis){"brightness"->"hd2048";"print"->"build";else->"region"}
-        val window=withTimeoutOrNull(7500) {
+        val window=withTimeoutOrNull(if(wanted=="hd3072")12_000L else 7_500L) {
             var active:PreviewExperiment.NativeWindow?
             do {
                 delay(4)
+                if(zoom?.testStopped==true || (hd && zoom?.testSettledEdge!=null))return@withTimeoutOrNull null
                 active=PreviewExperiment.window()
                 if(active?.name==wanted) {
                     delay(12)
@@ -440,11 +456,12 @@ internal class PreviewBench(
         var late=0
         val canceled=Channel<DetailTimingSnapshot>(64)
         PreviewViewportEvents.listener={canceled.trySend(it)}
+        val downNanos=System.nanoTime()
         val underway=window!=null && PreviewExperiment.window()===window
-        if(!underway)failures++
-        line("preemptionWindow=$underway stage=$wanted")
         val stroke=model.beginParameterDrag()
         zoom?.setParameterEditing(true)
+        if(!underway)failures++
+        line("preemptionWindow=$underway stage=$wanted")
         photo.postOnAnimation(sampler)
         try {
             try {
@@ -477,6 +494,8 @@ internal class PreviewBench(
                 if(e.terminal.name=="DRAW_CALLBACK" && e.kind.name=="VIEWPORT")late++
                 if(e.terminal.name=="CANCELLED" || e.kind.name=="VIEWPORT")line(JSONObject(e.fields()).toString())
             }
+            val drainMs=if(underway)window?.endedNanos?.let{(it-downNanos)/1_000_000} else null
+            line("stage=$wanted downToJniExitMs=$drainMs")
             line("drag=$axis from=${if(hd)"HD" else "original"} feedback=${draw.firstOrNull()} frames=${draw.size} "+
                 "stale=$stale ageP50=${TrialStats.percentile(ages,50)} maxAge=${ages.maxOrNull()} "+
                 "p50=${TrialStats.percentile(intervals,50)} p95=${if(intervals.size>=20)TrialStats.percentile(intervals,95) else "insufficient"} longestGap=${gaps.maxOrNull()} "+
@@ -516,7 +535,9 @@ internal class PreviewBench(
         for(arm in PreviewTrial.order(1)) {
             for(c in listOf(heavy,heavy.copy(mm=35f)))attempt("$arm 高清 ${c.mm}"){hd(arm,c,c.parameters(corrections))}
             attempt("$arm 预热和平移"){pan(arm,source,p)}
-            for(axis in listOf("brightness","print","exposure"))attempt("$arm 拖动 $axis"){drag(arm,source,p,axis)}
+            for((axis,stage) in PreviewTrial.strokes)attempt("$arm 拖动 $axis $stage"){
+                drag(arm,source,p,axis,stage)
+            }
         }
         for(c in listOf(heavy,PreviewTrial.portra))attempt("独立导出 ${c.film}") {
             proof(c.copy(auto=false),source,corrections)

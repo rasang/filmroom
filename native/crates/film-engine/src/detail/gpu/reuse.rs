@@ -118,7 +118,7 @@ impl Keys {
             return None;
         }
         let stamp = serde_json::to_vec(&(
-            ("original-pass-v2", crate::preview_experiment::geometry(),
+            ("original-pass-v3", crate::preview_experiment::v18(), crate::preview_experiment::geometry(),
                 crate::preview_experiment::transport(), crate::preview_experiment::fields()),
             ORIGINAL_ALGORITHM,
             spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,
@@ -506,6 +506,15 @@ mod tests {
             enlarger: None,
             highlight_max_raw: key.highlight.then_some(10.),
         }
+    }
+
+    #[test]
+    fn cold_comparison_never_reuses_other_arm_fields_or_final_tiles() {
+        let (c,pipe)=fixture();
+        let a=crate::preview_experiment::with_mask(31,||keys(&c,&pipe));
+        let b=crate::preview_experiment::with_mask(63,||keys(&c,&pipe));
+        assert_ne!(a.linear,b.linear);
+        assert_ne!(a.camera.unwrap().scatter,b.camera.unwrap().scatter);
     }
 
     #[test]

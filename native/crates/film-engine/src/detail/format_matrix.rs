@@ -607,3 +607,105 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
     assert!(worst_srgb8<=1);
     assert_eq!(failures,0);
 }
+
+#[test]
+fn serial_print_budget_covers_camera_during_enlarger_and_rejects_overflow() {
+    use super::serial_print_bytes;
+    let m=MIB as u64;
+    assert_eq!(serial_print_bytes(8192,3*m,3*m),Some(324*m));
+    assert_eq!(serial_print_bytes(8192,3*m,0),Some(216*m));
+    assert_eq!(serial_print_bytes(8192,m,2*m),Some(216*m));
+    assert_eq!(serial_print_bytes(1536,m,m),Some(228*m));
+    assert_eq!(serial_print_bytes(8192,0,u64::MAX),None);
+    assert_eq!(serial_print_bytes(8192,u64::MAX,1),None);
+}
+
+// Real stock, paper, pitch and filter models. Only the integer planner
+// results for identical inputs are reused. This is admission, not timing.
+#[test]
+fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
+    let filters=["off","black_pro_mist","glimmerglass","pro_mist","cinebloom"];
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let [w,h]=SOURCE;
+    let mut plans=HashMap::new();
+    let mut totals=[0usize;5];
+    let mut denied=[0usize;5];
+    let mut lost=0;
+    let mut old_denied=0;
+    let mut worst=(0,0);
+    for stock in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&stock.id.as_str()) {continue;}
+        let film=load_profile_by_name(&data,&stock.id).unwrap();
+        let paper=load_profile_by_name(&data,&stock.default_paper).unwrap();
+        for route in ["direct","print"] {
+            if !profile_catalog::valid_route(&stock.id,&stock.default_paper,route) {continue;}
+            let mut c=config(MobileParams::default());
+            c.params.film_stock=stock.id.clone();
+            c.params.paper_stock=stock.default_paper.clone();
+            c.params.output_route=route.into();
+            c.params.diffusion_strength=0.5;
+            c.params.print_diffusion_strength=0.5;
+            let params=c.params.preview_runtime_for_film(&film);
+            let mut pipe=Pipeline::new(film.clone(),paper.clone(),params.clone()).with_params(params);
+            for camera in filters {
+                c.params.diffusion_filter=camera.into();
+                for (pi,print) in filters.into_iter().enumerate() {
+                    if route=="direct" && pi>0 {continue;}
+                    c.params.print_diffusion_filter=print.into();
+                    let p=c.params.preview_runtime_for_film(&film);
+                    pipe.params.camera.diffusion_filter=p.camera.diffusion_filter;
+                    pipe.params.enlarger.diffusion_filter=p.enlarger.diffusion_filter;
+                    for mm in (0..=200).map(|n|8.+112.*n as f32/200.).chain([35.]) {
+                        let pitch=mm*1000./8192.;
+                        c.params.film_format_mm=f64::from(mm);
+                        pipe.params.camera.film_format_mm=mm;
+                        pipe.params.camera.pixel_size_um_override=Some(pitch);
+                        let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
+                        let halo=pipe.gpu_preview_halo_pixels(pitch);
+                        let (cam,enl)=pipe.gpu_diffusion_plans(w,h);
+                        assert_eq!(enl.is_some(),pi>0);
+                        let pixels=|f:&spektrafilm_gpu::DiffusionGpuPlan|u64::from(f.small_w)*u64::from(f.small_h);
+                        let a=cam.as_ref().map_or(0,pixels);
+                        let b=enl.as_ref().map_or(0,pixels);
+                        let psf=pipe.gpu_halation_working_bytes(w,h).unwrap();
+                        let fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
+                        let old=if pi>0 {(a+b)*192+psf+META}
+                            else {pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META};
+                        let work=if pi>0 {super::serial_print_bytes(8192,a,b).unwrap()+psf+META} else {old};
+                        assert!(fields<=work && work<=old);
+                        let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
+                        let key=(prefix,suffix,a,b,physical,work,old,fields,route);
+                        let (prior,current)=*plans.entry(key).or_insert_with(|| {
+                            assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
+                            let prior=crate::preview_experiment::with_mask(31,||{
+                                assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,old);
+                                if pi>0 && gpu_export::original_tile_plan(w,h,halo,512,BINDING,old).is_err() {
+                                    return None;
+                                }
+                                original(&pipe,&c,halo,suffix,old,fields)
+                            });
+                            pipe.params.enlarger.diffusion_filter.active=false;
+                            let current=original(&pipe,&c,halo,suffix,work,fields);
+                            pipe.params.enlarger.diffusion_filter.active=pi>0;
+                            (prior,current)
+                        });
+                        totals[pi]+=1;
+                        if prior.is_none() && pi>0 {old_denied+=1;}
+                        if let Some((pre,cells))=current {
+                            worst=(worst.0.max(pre),worst.1.max(cells));
+                        } else {
+                            if denied[pi]==0 {eprintln!("PRINT_REJECT {} {mm} {camera} {print} {halo} {fields} {work}",stock.id);}
+                            denied[pi]+=1;
+                            lost+=usize::from(prior.is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("PRINT_MATRIX totals={totals:?} prior_print_denied={old_denied} now_denied={denied:?} lost={lost} max_front_cells={worst:?} unique={}",plans.len());
+    assert_eq!(totals,[218160,93930,93930,93930,93930]);
+    assert_eq!(lost,0);
+    assert_eq!(denied,[0;5]);
+    assert!(old_denied>0);
+}

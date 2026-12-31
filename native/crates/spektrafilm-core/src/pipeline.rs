@@ -2537,8 +2537,16 @@ impl Pipeline {
                 && fields.and_then(|f| f.enlarger.as_ref()).is_none() { return None; }
         }
         if let Some(fields) = fields {
-            for field in [&fields.camera, &fields.enlarger].into_iter().flatten() {
-                if !field.valid_for_tile(tile.x, tile.y, width, height, preview) { return None; }
+            // A resumed film-log pass cannot sample camera light, and the
+            // print tap ends before enlarger diffusion. Avoid rescanning a
+            // full, unused field for each prefix rectangle.
+            if start == spektrafilm_gpu::ChainStart::Rgb && stop != spektrafilm_gpu::ChainStop::Front
+                && fields.camera.as_ref().is_some_and(|f| !f.valid_for_tile(tile.x,tile.y,width,height,preview)) {
+                return None;
+            }
+            if stop == spektrafilm_gpu::ChainStop::Full
+                && fields.enlarger.as_ref().is_some_and(|f| !f.valid_for_tile(tile.x,tile.y,width,height,preview)) {
+                return None;
             }
         }
         Some(())
@@ -2878,7 +2886,7 @@ impl Pipeline {
                 let color = crate::color_reference::ColorReference::compute(
                     &self.film,&self.print,&self.params,&self.print_illuminant,self.print_exposure_factor);
                 let front = self.resident_front(None, &color, None, spektrafilm_gpu::ChainStart::Rgb)?;
-                if exact && large_exact {
+                if exact && !highlight {
                     backend.prepare_front_exact_boxes(&front, d)
                 } else if exact {
                     backend.prepare_front_boosted_boxes(&front, d, self.resident_highlight_boost(Some(fields))?)

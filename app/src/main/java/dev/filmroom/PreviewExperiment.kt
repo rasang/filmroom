@@ -12,10 +12,14 @@ internal object PreviewExperiment {
 
     // Trials drain the editor before changing arms. A completion from a
     // cancelled owner must never close another owner's measurement window.
-    class NativeWindow(val name:String)
+    class NativeWindow(val name:String) {
+        @Volatile var endedNanos:Long?=null
+            private set
+        fun finish(){endedNanos=System.nanoTime()}
+    }
     private val nativeNow=java.util.concurrent.atomic.AtomicReference<NativeWindow?>()
     fun enter(name:String)=NativeWindow(name).also{nativeNow.set(it)}
-    fun leave(window:NativeWindow){nativeNow.compareAndSet(window,null)}
+    fun leave(window:NativeWindow){window.finish();nativeNow.compareAndSet(window,null)}
     fun window():NativeWindow?=nativeNow.get()
     @Volatile var running=false
         private set
@@ -38,13 +42,19 @@ internal object PreviewExperiment {
 internal enum class TrialArm(val bits:Int) { A(31), F(63) }
 
 internal data class PreviewTrial(
-    val film:String,val paper:String,val mm:Float,val mist:Boolean,val auto:Boolean=true
+    val film:String,val paper:String,val mm:Float,val mist:Boolean,val auto:Boolean=true,val printMist:Boolean=false
 ) {
-    val tag get()=listOf(film,mm,if(mist)"mist" else "off",if(auto)"ae" else "manual").joinToString("/")
+    val tag get()=listOf(film,mm,when {
+        mist && printMist -> "dual-mist"
+        printMist -> "print-mist"
+        mist -> "mist"
+        else -> "off"
+    },if(auto)"ae" else "manual").joinToString("/")
     fun parameters(corrections:Boolean)=EditorState(
         filmStock=film,paperStock=paper,filmFormatMm=mm,profileCorrections=corrections,
         outputRoute=if(film=="kodak_trix")"direct" else "print",
         diffusionFilter=if(mist)"black_pro_mist" else "off",diffusionStrength=0.5f,
+        printDiffusionFilter=if(printMist)"black_pro_mist" else "off",printDiffusionStrength=0.5f,
         autoExposure=auto,metering="average",useGpu=true,outputColorSpace="sRGB"
     )
     companion object {
@@ -52,12 +62,14 @@ internal data class PreviewTrial(
         val trix=PreviewTrial("kodak_trix","kodak_2302",18.08f,true)
         val doubleX=PreviewTrial("kodak_doublex","kodak_2302",18.08f,true)
         val portra=PreviewTrial("kodak_portra_400","kodak_portra_endura",35f,false)
-        val common=listOf(heavy,trix,doubleX,heavy.copy(mm=35f),portra,
+        val dual=portra.copy(mist=true,printMist=true)
+        val common=listOf(heavy,trix,doubleX,heavy.copy(mm=35f),portra,dual,
             heavy.copy(mist=false),heavy.copy(mm=35f,mist=false),
             trix.copy(mm=35f,mist=false),doubleX.copy(mm=35f,mist=false),
             heavy.copy(mm=18.64f),trix.copy(mm=8f),portra.copy(mm=120f,mist=true))
+        val strokes=listOf("brightness" to "hd2048","brightness" to "hd3072","print" to "build","exposure" to "region")
         fun attempts(longRun:Boolean,coldSource:Boolean)=
-            2*common.size+2*6+2+(if(coldSource)2 else 0)+(if(longRun)38 else 0)
+            2*common.size+2*(3+strokes.size)+2+(if(coldSource)2 else 0)+(if(longRun)38 else 0)
         fun order(index:Int)=if(index%2==0)listOf(TrialArm.A,TrialArm.F) else listOf(TrialArm.F,TrialArm.A)
     }
 }
@@ -67,6 +79,12 @@ internal data class TrialSample(val center:Long?,val full:Long?,val valid:Boolea
     fun good()=valid && center!=null && full!=null && center in 0..full
     fun isolateAgainst(old:TrialSample)=!good() || !old.good() ||
         full!!>1000 || full>old.full!!*1.1+16 || center!!>old.center!!*1.1+16
+}
+/** Unknown cache or temperature evidence is not a matched run.
+ * The bench pauses at Android THERMAL_STATUS_SEVERE (3) and above. */
+internal data class TrialConditions(val sourceHit:Boolean?,val start:Int?,val end:Int?) {
+    fun usable(coldSource:Boolean)=sourceHit!=null && (!coldSource || !sourceHit) &&
+        start!=null && start in 0..2 && end==start
 }
 internal object TrialStats {
     fun remainingSeconds(elapsed:Long,done:Int,total:Int):Long? {

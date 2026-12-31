@@ -388,6 +388,15 @@ fn gpu_output_bytes(config: &DetailConfig) -> usize {
     else if config.region_output {config.width as usize * config.height as usize * 16 + 128 * 1024}
     else {(CELL+2)*(CELL+2)*16 + 128 * 1024}
 }
+// Camera and enlarger reduction are sequential. At the second reduction
+// charge the live camera plane including device and staging. Both phases
+// retain the physical PSF and inline metadata (charged by the caller).
+fn serial_print_bytes(edge:u32, camera:u64, print:u64)->Option<u64> {
+    use spektrafilm_model::diffusion::preview_camera::working_bytes;
+    let retained=camera.checked_mul(36)?;
+    Some(working_bytes(edge,camera)?.max(retained.checked_add(working_bytes(edge,print)?)?))
+}
+
 /// Same diffusion model/grid as Pipeline::gpu_diffusion_working_bytes. Stock
 /// calibration changes halation; its opted-in kernel reserve is included too.
 /// Use actual downsampled grids rather than pessimistically charging 192*n for
@@ -397,20 +406,25 @@ fn planned_gpu_field_bytes(config: &DetailConfig) -> Option<usize> {
     let pitch=p.camera.film_format_mm*1000./config.width.max(config.height) as f32;
     let mut bytes=std::mem::size_of::<spektrafilm_core::pipeline::DiffusionScatteredFields>();
     let print = !p.io.scan_film && p.enlarger.diffusion_filter.active;
-    for (active,filter) in [
+    let mut grids=[0u64;2];
+    for (i,(active,filter)) in [
         (p.camera.diffusion_filter.active,&p.camera.diffusion_filter),
         (print,&p.enlarger.diffusion_filter),
-    ] {
+    ].into_iter().enumerate() {
         if !active {continue;}
         if let Some(plan)=spektrafilm_model::diffusion::diffusion_gpu_plan(
             &filter.to_model(),pitch as f64,config.width,config.height) {
-            let pixels=u64::from(plan.small_w)*u64::from(plan.small_h);
-            let field=if config.original_grid && !print {
-                spektrafilm_model::diffusion::preview_camera::working_bytes(config.width.max(config.height),pixels)?
-            } else {pixels.checked_mul(192)?};
-            bytes=bytes.checked_add(usize::try_from(field).ok()?)?;
+            grids[i]=u64::from(plan.small_w)*u64::from(plan.small_h);
         }
     }
+    let [camera,print_pixels]=grids;
+    let edge=config.width.max(config.height);
+    let field=if config.original_grid && !print {
+        spektrafilm_model::diffusion::preview_camera::working_bytes(edge,camera)?
+    } else if config.original_grid && print_pixels>0 && crate::preview_experiment::v18() {
+        serial_print_bytes(edge,camera,print_pixels)?
+    } else {camera.checked_add(print_pixels)?.checked_mul(192)?};
+    bytes=bytes.checked_add(usize::try_from(field).ok()?)?;
     // The only current physical-PSF opt-in is this exact product stock.
     // Preflight has no profile yet, but geometry does not depend on its curves.
     let h=&p.film_render.halation;

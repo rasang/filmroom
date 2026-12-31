@@ -15,14 +15,37 @@ class PreviewTrialTest {
         assertEquals(4,PreviewTrial.common.count{it.film=="cinestill_800t" && (it.mm==35f || it.mm==18.08f)})
     }
     @Test fun progressCountsIncludeOnlyRequestedCasesAndNeverDisplayNegativeTime() {
-        assertEquals(38,PreviewTrial.attempts(false,false))
-        assertEquals(40,PreviewTrial.attempts(false,true))
-        assertEquals(76,PreviewTrial.attempts(true,false))
-        assertEquals(78,PreviewTrial.attempts(true,true))
+        assertEquals(42,PreviewTrial.attempts(false,false))
+        assertEquals(44,PreviewTrial.attempts(false,true))
+        assertEquals(80,PreviewTrial.attempts(true,false))
+        assertEquals(82,PreviewTrial.attempts(true,true))
         assertNull(TrialStats.remainingSeconds(300,0,40))
         assertNull(TrialStats.remainingSeconds(300,41,40))
         assertEquals(3L,TrialStats.remainingSeconds(1001,1,3))
         assertEquals(0L,TrialStats.remainingSeconds(1001,40,40))
+    }
+    @Test fun dualDiffusionRunsBothOpticalStagesInAPrintRecipe() {
+        val dual=PreviewTrial.common.single{it.mist && it.printMist}
+        val p=dual.parameters(false)
+        assertEquals("print",p.outputRoute)
+        assertEquals("black_pro_mist",p.diffusionFilter)
+        assertEquals("black_pro_mist",p.printDiffusionFilter)
+        assertTrue(p.diffusionStrength>0 && p.printDiffusionStrength>0)
+        assertNotEquals(dual.tag,dual.copy(printMist=false).tag)
+        assertEquals("off",PreviewTrial.heavy.parameters(false).printDiffusionFilter)
+    }
+    @Test fun rejectMissingCacheEvidenceThermalDriftAndWarmSourceInColdDecode() {
+        assertTrue(TrialConditions(true,0,0).usable(false))
+        assertTrue(TrialConditions(false,1,1).usable(true))
+        assertFalse(TrialConditions(true,1,1).usable(true))
+        for(hit in listOf(null,false,true)) {
+            assertFalse(TrialConditions(hit,1,2).usable(false))
+            assertFalse(TrialConditions(hit,1,null).usable(false))
+            assertFalse(TrialConditions(hit,null,null).usable(false))
+            assertFalse(TrialConditions(hit,3,3).usable(false))
+        }
+        assertFalse(TrialConditions(null,0,0).usable(false))
+        assertFalse(TrialConditions(null,0,0).usable(true))
     }
     @Test fun oldCompletionCannotEndANewerJniWindow() {
         val first=PreviewExperiment.enter("region")

@@ -6,6 +6,7 @@ use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext
 use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput, wgpu_backend::WgpuBackend};
 mod reuse;
 mod strips;
+mod print_field;
 pub(crate) use reuse::ReuseSlot;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -73,6 +74,7 @@ pub(super) struct GpuDetail {
     original_grid: bool,
     proof_key: (usize, usize),
     split: Option<Mutex<crate::wide_preview::Cache>>,
+    print_front: Option<Box<Pipeline>>,
     backend: &'static WgpuBackend,
     fields: CheckedPreviewFields<DiffusionScatteredFields>,
     source_stamp: Option<reuse::Stamp>,
@@ -375,7 +377,19 @@ impl GpuDetail {
         let pitch=pipe.params.camera.pixel_size_um_override
             .ok_or(BuildFailure::Fallback("gpu_full_grid_pitch_required"))?;
         let mut halo=if config.original_grid {pipe.gpu_preview_halo_pixels(pitch)} else {pipe.banded_halo_pixels(pitch)};
-        let field_bytes=if config.original_grid && pipe.gpu_bounded_camera(config.width,config.height) {
+        let (camera_plan,print_plan)=pipe.gpu_diffusion_plans(config.width,config.height);
+        let serial_print=config.original_grid && crate::preview_experiment::v18() && print_plan.is_some();
+        let print_front=serial_print.then(||{
+            let mut front=Box::new(pipe.clone());
+            front.params.enlarger.diffusion_filter.active=false;
+            front
+        });
+        let field_bytes=if serial_print {
+            let pixels=|p:&spektrafilm_gpu::DiffusionGpuPlan|u64::from(p.small_w)*u64::from(p.small_h);
+            super::serial_print_bytes(config.width.max(config.height),camera_plan.as_ref().map_or(0,pixels),
+                print_plan.as_ref().map_or(0,pixels)).and_then(|n|
+                    n.checked_add(pipe.gpu_halation_working_bytes(config.width,config.height)?))
+        } else if config.original_grid && pipe.gpu_bounded_camera(config.width,config.height) {
             pipe.gpu_preview_diffusion_working_bytes(config.width,config.height)
         } else {
             pipe.gpu_diffusion_working_bytes(config.width,config.height)
@@ -393,8 +407,8 @@ impl GpuDetail {
         // main pass, which still pays for every retained field and PSF.
         let mut split=None;
         let (prepass, tile, main_bytes)=if config.original_grid {
-            let print=pipe.gpu_diffusion_plans(config.width,config.height).1.is_some();
-            let prepass=admit(if print {halo} else {0}, field_bytes)?;
+            let print=print_plan.is_some();
+            let prepass=admit(if print && !serial_print {halo} else {0}, field_bytes)?;
             let main=pipe.gpu_diffusion_retained_bytes(config.width,config.height)
                 .and_then(|n|n.checked_add(std::mem::size_of::<DiffusionScatteredFields>() as u64))
                 .filter(|&n|n<=field_bytes).ok_or(BuildFailure::Fallback("gpu_global_field_budget"))?;
@@ -402,8 +416,8 @@ impl GpuDetail {
             // large support otherwise consumes the entire first dispatch,
             // or leaves so few core pixels that a viewport exceeds 128 cells.
             let single=admit(halo,main);
-            let staged=if !print && prefer_split(halo,single.as_ref().ok()) {
-                crate::wide_preview::original_plan(pipe,[config.width,config.height],budget,binding,main)
+            let staged=if (!print || serial_print) && prefer_split(halo,single.as_ref().ok()) {
+                crate::wide_preview::original_plan(print_front.as_deref().unwrap_or(pipe),[config.width,config.height],budget,binding,main)
             } else {None};
             let plan=if let Some(plan)=staged {
                 halo=pipe.gpu_preview_split_halos(pitch).1;
@@ -456,7 +470,7 @@ impl GpuDetail {
             s.take(keys,plan.stage_cache_bytes)
         }).map_or_else(||(None,reuse::Incoming::default()),|(lease,found)|(Some(lease),found));
         let read = |x:u32,y:u32,w:u32,h:u32| {
-            if config.original_grid && u64::from(w)*u64::from(h) > limit { return None; }
+            if config.original_grid && u64::from(w)*u64::from(h) > (if serial_print {crate::gpu_export::ZOOM_DISPATCH_PIXELS} else {limit}) { return None; }
             match read_rect(&source,config.width as usize,config.height as usize,
                 Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize},cancel) {
                 Ok(v)=>{
@@ -494,6 +508,9 @@ impl GpuDetail {
                 });
             if let Some(owner)=&lease {owner.capture_front(small);}
             result
+        } else if let Some(front)=print_front.as_deref() {
+            print_field::build(pipe,front,backend,[config.width,config.height],prepass,tile,
+                halo,split.is_some(),budget,main_bytes,read,||check_completion(cancel).is_ok())
         } else if config.original_grid {
             let size=[config.width,config.height];
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
@@ -504,7 +521,7 @@ impl GpuDetail {
                     && (prepass.width == config.width || prepass.width % p.d == 0));
             let optimized=crate::preview_experiment::fields() && (highlight || exact_large) && print.is_none();
             let camera_scan=exact_large || camera.as_ref().is_some_and(|p|(2..=32).contains(&p.d));
-            let maximum_scan=optimized && incoming.maximum.is_none()
+            let maximum_scan=optimized && highlight && incoming.maximum.is_none()
                 && config.width.max(config.height)>1536
                 && config.params.film_stock!="none" && config.params.paper_stock!="none";
             let scans=if config.original_patch_only && prepass.width==config.width && prepass.rows<config.height
@@ -521,7 +538,9 @@ impl GpuDetail {
                     let capture=|small|if let Some(owner)=&lease {owner.capture_front(small);};
                     let check=||check_completion(cancel).is_ok();
                     let grid=[prepass.width,prepass.rows];
-                    if optimized {
+                    if optimized && crate::preview_experiment::v18() {
+                        pipe.original_camera_fields(size,grid,limit,read,check,backend,capture,provider,incoming.maximum,false)
+                    } else if optimized {
                         pipe.diffusion_scattered_fields_gpu_preview_streamed_optimized(size,grid,limit,read,
                             check,backend,capture,provider,incoming.maximum)
                     } else {
@@ -556,7 +575,7 @@ impl GpuDetail {
         if let Some(stamp)=source_stamp {stamp.check(&source)?;}
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
         let mut ctx=Self {
-            source, original_grid:config.original_grid, proof_key:key, backend, fields, split, source_stamp, reuse:None,
+            source, original_grid:config.original_grid, proof_key:key, backend, fields, print_front:if split.is_some() {print_front} else {None}, split, source_stamp, reuse:None,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
             expanded_width,expanded_height,expanded_pixel_limit:expanded_width*expanded_height,
@@ -691,7 +710,7 @@ impl GpuDetail {
             let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
             let mut error=None;
             let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                log.region(pipe,self.backend,&self.fields,full,rect(outer),&mut |[x,y,w,h]|{
+                log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut |[x,y,w,h]|{
                     let started=Instant::now();
                     let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
                     let data=read_rect(&self.source,self.width,self.height,cell,cancel);
@@ -740,7 +759,7 @@ impl GpuDetail {
                 if self.split.is_some() {
                     // No prefix and suffix buffer pools alive together.
                     let _scope=self.backend.original_tile_scope(1,outer.w*outer.h,None);
-                    pipe.process_gpu_preview_from_log_into(&mut tile,self.backend,None,
+                    pipe.process_gpu_preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
                         ||check_completion(cancel).is_ok())?;
                 } else {
                     if let Some(field)=self.fields.camera_field() {tile.set_camera_field(field);}
@@ -1041,14 +1060,14 @@ mod tests {
         let view=Rect{x:2372,y:3196,w:1400,h:1800};
         let mut reference=BTreeMap::new();
         let mut prior_proof=None;
-        for (stock,route,mm,mask) in [
-            ("kodak_portra_400","print",35.,31),
-            ("cinestill_800t","print",35.,31),
-            ("cinestill_800t","print",18.08,0),
-            ("cinestill_800t","print",18.08,31),
-            ("kodak_trix","direct",8.,31),
-            ("kodak_portra_400","direct",120.,31),
+        for (stock,route,mm) in [
+            ("kodak_portra_400","print",35.),
+            ("cinestill_800t","print",35.),
+            ("cinestill_800t","print",18.08),
+            ("kodak_trix","direct",8.),
+            ("kodak_portra_400","direct",120.),
         ] {
+          for mask in [31,63] {
           crate::preview_experiment::with_mask(mask,|| {
             let token=CancellationToken::new();
             let mut c=original_config(w,h);
@@ -1079,7 +1098,7 @@ mod tests {
             let proof_work=work;
             if mm==18.08 {
                 assert!(gpu.split.is_some() && work[0]>0 && work[3]>0 && work[4]>0);
-                if mask==0 {prior_proof=Some((work[0],work[1]));}
+                if mask==31 {prior_proof=Some((work[0],work[1]));}
                 else {
                     let (blocks,pixels)=prior_proof.unwrap();
                     assert!(work[0]<=blocks && work[1]<=pixels);
@@ -1100,9 +1119,9 @@ mod tests {
                     let report=ctx.render_region_into_measured(core,&mut tile,&token).unwrap().unwrap();
                     for (n,amount) in work.iter_mut().zip(collect(&report)) {*n+=amount;}
                     assert!(spektrafilm_gpu::finite_f32(&tile));
-                    if mm==18.08 && mask==0 {
+                    if mask==31 {
                         assert!(reference.insert(core,tile).is_none());
-                    } else if mm==18.08 {
+                    } else if mask==63 {
                         let old=reference.remove(&core).unwrap();
                         assert_eq!(old.len(),tile.len());
                         for (a,b) in old.into_iter().zip(tile) {
@@ -1122,13 +1141,14 @@ mod tests {
             assert!(cells<=128 && gpu.backend.is_healthy());
             eprintln!("COLD_NATIVE_50MP {stock} {mm}mm {route} mask={mask} split={} cells={cells} center={center:?} complete={:?} field={:?} proof={:?} [blocks,log_px,hit_px,scatter_px,box_px,rows,submits] proof_work={proof_work:?} complete_work={work:?}",
                 gpu.split.is_some(),start.elapsed(),gpu.performance.global_fields_ms,gpu.performance.proof_tile_ms);
-            if mm==18.08 && mask!=0 {
+            if mask==63 {
                 assert!(reference.is_empty() && samples>=covered*3);
                 let mean=sum/samples as f64;
-                eprintln!("A/B original 800T 18.08 samples={samples} peak={peak} mean={mean} srgb={levels}");
+                eprintln!("A/B original {stock} {mm} samples={samples} peak={peak} mean={mean} srgb={levels}");
                 assert!(peak<0.002 && mean<0.00002 && levels<=1);
             }
           });
+          }
         }
     }
 
@@ -1136,13 +1156,18 @@ mod tests {
     #[ignore="serialized Vulkan: real original source, proof, shifted ROI, export and cache eviction"]
     fn real_gpu_wide_original_matches_export_and_keeps_global_phase() {
         let token=CancellationToken::new();
-        for (stock,route,w,h,mm) in [
-            ("cinestill_800t","print",2053u32,83u32,8.),
-            ("cinestill_800t","print",4099,297,8.),
-            ("cinestill_800t","print",4099,297,18.08),
-            ("cinestill_800t","print",4099,297,18.64),
-            ("kodak_trix","direct",8192,147,8.),
-            ("kodak_portra_400","direct",6147,189,9.),
+        for (stock,route,w,h,mm,print) in [
+            ("cinestill_800t","print",2053u32,83u32,8.,"off"),
+            ("cinestill_800t","print",4099,297,8.,"off"),
+            ("cinestill_800t","print",4099,297,18.08,"off"),
+            ("cinestill_800t","print",4099,297,18.64,"off"),
+            ("kodak_trix","direct",8192,147,8.,"off"),
+            ("kodak_portra_400","direct",6147,189,9.,"off"),
+            ("cinestill_800t","print",8192,147,8.,"off"),
+            ("cinestill_800t","print",4099,297,18.08,"pro_mist"),
+            ("kodak_portra_400","print",2053,83,35.,"black_pro_mist"),
+            ("kodak_portra_400","print",2049,117,120.,"cinebloom"),
+            ("kodak_portra_400","print",6147,189,9.,"glimmerglass"),
         ] {
             let dir=root();
             let (path,input)=source(&dir.0,w,h);
@@ -1152,11 +1177,15 @@ mod tests {
             c.params.film_stock=stock.into();
             c.params.output_route=route.into();
             c.params.film_format_mm=mm;
+            c.params.print_diffusion_filter=print.into();
+            c.params.print_diffusion_strength=0.5;
+            if mm==120. {c.params.diffusion_filter="off".into();}
             c.params.diffusion_strength=0.5;
             c.params.paper_stock=if stock=="kodak_trix" {"kodak_2302"} else {"kodak_2383"}.into();
             c.initial_region=Some(Rect{x:w as usize/2-47,y:1,w:128,h:h as usize-3});
             let ctx=DetailContext::build(c.clone(),&data_dir(),&path,&dir.0,&token).unwrap();
             let gpu=ctx.gpu.as_ref().unwrap();
+            assert_eq!(gpu.fields.enlarger.is_some(),print!="off");
             assert_eq!(gpu.split.is_some(),w*h>1024*1024,"{stock} {w}×{h}");
             if stock=="cinestill_800t" {
                 let mut params=ctx.pipe.params.clone();
@@ -1222,7 +1251,7 @@ mod tests {
                 }
             }
             let mean=sum/count as f64;
-            eprintln!("INDEPENDENT_WIDE {stock} {mm}mm {w}x{h} samples={count} peak={max} mean={mean} srgb={levels}");
+            eprintln!("INDEPENDENT_WIDE {stock} {mm}mm {w}x{h} print={print} samples={count} peak={max} mean={mean} srgb={levels}");
             assert!(count>0 && levels<=1);
             assert!(max<0.002 && mean<0.00002);
             ctx.clear_cache().unwrap();
