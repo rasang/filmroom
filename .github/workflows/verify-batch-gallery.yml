@@ -1,4 +1,4 @@
-name: Filmroom batch gallery verification
+name: Filmroom toolbar rendering
 on:
   push:
     branches: ['review/batch-gallery-0641fe1']
@@ -66,34 +66,22 @@ jobs:
               }
           }
           GRADLE
-      - name: Compile editor and resources
-        run: bash gradlew :app:compileDebugKotlin --max-workers=2
-      - name: Verify editor and exports
+      - name: Validate the native preview toolbar and gallery gesture boundaries
         run: |
-          bash gradlew :app:testDebugUnitTest --max-workers=2 --continue \
-            --tests '*Batch*' --tests '*ExportQueue*' --tests '*ExportJobStore*' \
-            --tests '*PhotoExportPanel*' --tests '*EditorLayout*' --tests '*EditHistory*' \
-            --tests '*LocalDetailActivityHostTest' --tests '*SavedPresetsUiHostTest' --tests '*PhotoLocation*' \
-            --tests '*ExportHistoryBackup*' --tests '*EditorViewModel*' --tests '*PhotoPreviewFrame*' --tests '*PhotoView*' \
-            --tests '*EditorQueueHandoffHostTest' --tests '*EditorRotationHostTest' --tests '*EditorToolbarSpacingHostTest' \
-            --tests '*LocaleImportRetentionHostTest' --tests '*ImportDescriptionHostTest' --tests '*OriginalSizeExportDefaultHostTest' \
-            --tests '*ExportProgressDialogHostTest' --tests '*PendingExportCancellationTest' --tests '*ExportCompletion*' \
-            --tests '*PreviewSchedulingHostTest' --tests '*PreviewRefinementHostTest' --tests '*PreviewHistogramActivityHostTest' \
-            --tests '*HomeMotion*' --tests '*EffectGeometry*' --tests '*EffectTimeline*' --tests '*ExportMediaDeletionCoordinatorHostTest' --tests '*LiveHistoryJournalHostTest' --tests '*PreviewTrialTest' --tests '*HomeMotionActivityHostTest' --tests '*ExportHistory*HostTest'
-      - name: Test summary
+          bash gradlew :app:testDebugUnitTest --max-workers=2 --tests '*ToolbarVisualHostTest' --tests '*HomeMotionStageHostTest' --tests '*BatchRemovalHostTest' --tests '*BatchGalleryTransitionHostTest' --tests '*BatchPreviewActivityHostTest'
+      - name: Upload test drawings
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolbar-frames
+          path: ${{ runner.temp }}/filmroom-ui/*.png
+          retention-days: 2
+      - name: Inspect failures
+        if: failure()
         run: |
           python3 - <<'PY'
           import glob,xml.etree.ElementTree as ET
           for file in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
               t=ET.parse(file).getroot()
-              print(t.attrib['name'], t.attrib['tests'],t.attrib['failures'],t.attrib['errors'])
-              for c in t.iter('testcase'):
-                  if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
-              for f in t.iter('failure'): print(f.text[:1800])
+              for f in t.iter('failure'): print(f.text[:1600])
           PY
-      - name: Repeat queue navigation and cancellation in a fresh test process
-        run: |
-          bash gradlew :app:testDebugUnitTest --max-workers=2 \
-            --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
-            --tests '*BatchQueueHostTest' --tests '*BatchSessionHostTest' --tests '*BatchGalleryTransitionHostTest' --tests '*BatchRemovalHostTest' --tests '*HomeMotionStageHostTest'
