@@ -198,9 +198,10 @@ internal object PreviewNativeContract {
                 // In the split route FilmLog first replaces the not-yet-
                 // allocated output, then coexists with it during the suffix.
                 val logFrame=if(work!=0L)pixels*12L else 0L
+                val mainFrame=if(pointwise)pixels*24L+logFrame else pixels*36L
                 stagePeak=maxOf(base+preFrame+construction+prePixels*REFINED_TILE_BYTES_PER_PIXEL,
                     if(work!=0L)base+pixels*24L+fields+work else 0L,
-                    base+pixels*36L+logFrame+fields+mainPixels*(REFINED_TILE_BYTES_PER_PIXEL+24L)+neg+overhead,
+                    base+mainFrame+fields+mainPixels*(REFINED_TILE_BYTES_PER_PIXEL+24L)+neg+overhead,
                     base+full+cacheBytes)
             }
             else -> return@runCatching false

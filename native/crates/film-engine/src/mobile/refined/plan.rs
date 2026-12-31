@@ -201,8 +201,8 @@ impl Stages {
             let constrained=legacy_front.saturating_add(super::MEMORY_FIXED_ESTIMATE_BYTES)
                 .saturating_add(prepass_fields).saturating_add(512*512*BAND_BYTES_PER_PIXEL)
                 >u64::from(params.memory_budget_mi_b)<<20;
-            let large_front=camera.is_some() && prepass_fields>=64<<20 && (constrained ||
-                (prepass_fields>=128<<20 && (halo>=160 || pipe.gpu_bounded_camera(width,height))));
+            let large_front=camera.is_some() && prepass_fields>=64<<20 &&
+                (constrained || halo>=160 || pipe.gpu_bounded_camera(width,height));
             let pointwise=|radius,log|Self::pointwise(width,height,radius,log,
                 params.memory_budget_mi_b,binding,external,prepass_fields,main_fields);
             if separate && let Some(split)=pointwise(suffix,true) {
@@ -303,16 +303,20 @@ impl Stages {
             let reserve=charge.max(budget.saturating_sub(fixed+ZOOM_DISPATCH_PIXELS*BAND_BYTES_PER_PIXEL));
             let planner=if super::extended_budget(mib) {crate::gpu_export::zoom_tile_plan}
                 else {crate::gpu_export::tile_plan};
-            let mut tile=planner(width,height,halo,mib,binding,reserve).ok()?;
-            tile.estimated_bytes-=reserve-charge;
+            let tile=planner(width,height,halo,mib,binding,reserve).ok()?;
             let grid=Layout::choose(tile,width,height,halo,true);
+            let mut grid=zoom_alternative(grid,width,height,halo,mib,binding,reserve).unwrap_or(grid);
+            grid.tile.estimated_bytes-=reserve-charge;
             (u64::from(grid.tile.expanded_width)*u64::from(grid.tile.expanded_rows)
                 <=ZOOM_DISPATCH_PIXELS).then_some(grid)
         };
         // Maximum and camera scatter taps are pointwise. The complete
         // spatial support is applied exactly once by the subsequent prefix.
         let prepass=layout(0,front.checked_add(prepass_fields)?)?;
-        let resident=external.checked_add(if separate {48*full}else{36*full})?.checked_add(main_fields)?;
+        // The JNI bitmap path owns or borrows exactly one native RGB
+        // input. Charge it even for a borrowed buffer. Conversion cannot
+        // start until scope.finish() and drop(log) have both completed.
+        let resident=external.checked_add(if separate {36*full}else{24*full})?.checked_add(main_fields)?;
         let scanner=zoom_scanner_pixels(full,resident.checked_add(24*full)?,budget)?;
         let main=layout(suffix,resident.checked_add(24*scanner)?)?;
         let expanded=u64::from(main.tile.expanded_width)*u64::from(main.tile.expanded_rows);
@@ -397,7 +401,7 @@ mod tests {
                     assert!(pixels(st.prepass).max(pixels(st.main))<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
                     assert_eq!(st.prepass_frame_reserve_bytes,Some(12*full));
                     assert_eq!(st.prepass.tile.estimated_bytes,base-24*full+st.prepass_fields+272*pixels(st.prepass));
-                    assert_eq!(st.main_base,base+12*full+st.main_fields+296*pixels(st.main));
+                    assert_eq!(st.main_base,base+st.main_fields+296*pixels(st.main));
                     assert_eq!(st.finish_base,base+24*full);
                     let peak=st.peak(&super::super::cache::Ticket::default());
                     assert!(peak<=u64::from(p.memory_budget_mi_b)*MIB);
@@ -477,6 +481,7 @@ mod tests {
     #[test]
     #[ignore="requires serialized real Vulkan execution window"]
     fn real_gpu_wide_zoom_prefix_and_suffix_match_unsplit_preview() {
+        use spektrafilm_core::pipeline::{TileContext,TileCore};
         use spektrafilm_gpu::{PreviewSource,wgpu_backend::WgpuBackend};
         let gpu=WgpuBackend::new().expect("Vulkan required");
         // A partial source box and an interior prefix seam at x=512.
@@ -502,6 +507,17 @@ mod tests {
             let mut tile=source.tile(entire,entire,&mut original).unwrap();
             pipe.process_gpu_preview_into(&mut tile,&gpu,Some(&fields),||true).unwrap();
             let log=crate::wide_preview::film_log(&pipe,&gpu,&fields,[w,h],&input,&mut ||true).unwrap();
+            // Independently render the complete export prefix. Checking
+            // the unclamped FilmLog catches errors hidden by paper or scan.
+            let reference=pipe.clone().with_export_optics().tap_export_log_core(
+                &input,w,h,TileContext{full_width:w,full_height:h,x:0,y:0},
+                TileCore{x:0,y:0,width:w,height:h},&gpu,Some(&fields),||true).unwrap();
+            assert_eq!(log.len(),reference.data.len());
+            let differences=||reference.data.iter().zip(&log).map(|(a,b)|(*a as f32-*b).abs());
+            let log_peak=differences().fold(0f32,f32::max);
+            let log_mean=differences().map(f64::from).sum::<f64>()/log.len() as f64;
+            eprintln!("wide preview vs export FilmLog {film} {mm}mm max={log_peak} mean={log_mean}");
+            assert!(log_mean<0.00002 && log_peak<0.002);
             let source=PreviewSource::new(&log,w,h).unwrap();
             let mut staged=vec![0.;input.len()];
             let scope=gpu.preview_tile_scope(2,0,None);

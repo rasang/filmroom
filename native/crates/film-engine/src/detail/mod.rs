@@ -413,7 +413,11 @@ fn planned_execution_reservation(config: &DetailConfig, cpu_peak: usize)
     // DOWN the cap and UP the requested bound, never borrow unreserved fractions.
     let available_mib=(available/MIB).min(512);
     let n=config.width as usize*config.height as usize;
-    let whole=96usize.checked_mul(MIB).and_then(|v|v.checked_add(n.checked_mul(crate::adreno::BAND_BYTES_PER_PIXEL as usize)?))
+    // original_tile_plan prices input, scanner and output separately.
+    // A thin panorama can fit the entire GPU grid yet lose its last valid
+    // core if the requested peak omits this 60 B/px allowance.
+    let per_pixel=crate::adreno::BAND_BYTES_PER_PIXEL as usize+if config.original_grid {60} else {0};
+    let whole=96usize.checked_mul(MIB).and_then(|v|v.checked_add(n.checked_mul(per_pixel)?))
         .and_then(|v|v.checked_add(field_bytes)).ok_or_else(overflow)?;
     let desired_mib=whole.checked_add(MIB-1).ok_or_else(overflow)?.checked_div(MIB).unwrap().max(128);
     let execution=desired_mib.min(available_mib)*MIB;

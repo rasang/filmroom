@@ -43,3 +43,9 @@ jobs:
         run: |
           cd native
           cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib real_gpu_wide_cold -- --ignored --test-threads=1 --nocapture
+      - if: always()
+        run: |
+          cd native
+          export FILMROOM_REQUIRE_GPU_SMOKE=1
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis prepared_front_matches_resident --test-threads=1 --nocapture
+          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib -- preview_halation_axis --ignored --test-threads=1 --nocapture

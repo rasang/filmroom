@@ -161,7 +161,7 @@ class PreviewNativeContractHostTest {
             val fields=(if(wide)12L else if(square)144L else 108L)*mib
             val expanded=core+200
             val peak=base+maxOf(pixels*12+construction+pre*pre*272L,if(wide)pixels*24+fields+work else 0L,
-                pixels*(if(wide)48 else 36)+fields+expanded*expanded*296L,pixels*60)+delta
+                pixels*(if(wide)36 else 24)+fields+expanded*expanded*296L,pixels*60)+delta
             val plan=JSONObject().put("abi",5).put("estimatedPeakBytes",peak).put("externalBytes",external)
                 .put("fullFrameReserveBytes",pixels*60).put("prepassFrameReserveBytes",pixels*12)
                 .put("globalFieldReserveBytes",fields).put("coreWidth",core).put("coreHeight",core)
@@ -193,7 +193,7 @@ class PreviewNativeContractHostTest {
         assertFalse(accepts(edge=1536))
         assertFalse(accepts(delta=-1))
         assertFalse(accepts(edge=3072,delta=-1))
-        assertFalse(accepts(edge=3072,budget=640))
+        assertFalse(accepts(edge=3072,budget=640,core=640))
         assertFalse(accepts(edge=3072,pre=1025,budget=1024))
         assertFalse(accepts(edge=3072,core=825,budget=1024))
         assertFalse(accepts {it.remove("sourceHalo")})

@@ -6,15 +6,11 @@ use spektrafilm_gpu::{ComputeBackend, DiffusionGpuPlan};
 
 const SIDE: usize = 768;
 
-/// A small field remains a single upload. Leave the interactive and 1536
-/// paths alone. Above 3072 the detail engine has at most 416 MiB after its
-/// fixed allocation. HD also has live full-frame input and output surfaces.
+/// Leave enough room in the execution budget for useful camera
+/// strips even when the entire blur technically fits. At 2MP the old
+/// 384 MiB field would leave just 32 MiB for the 50MP Front prepass.
 pub fn tiled(edge: u32, pixels: u64) -> bool {
-    match edge {
-        ..=1536 => false,
-        ..=3072 => pixels > 1536 * 1024,
-        _ => pixels > (416 << 20) / 192,
-    }
+    edge > 1536 && pixels > 1536 * 1024
 }
 
 /// The accumulator and f64 small image overlap briefly at finish (48 B/px).
@@ -142,7 +138,8 @@ mod tests {
         assert_eq!(working_bytes(1536, pixels), Some(576 * MIB));
         assert_eq!(working_bytes(2048, pixels), Some(216 * MIB));
         assert_eq!(working_bytes(8192, pixels), Some(216 * MIB));
-        assert_eq!(working_bytes(8192, 2*MIB), Some(384 * MIB));
+        assert_eq!(working_bytes(8192, 2*MIB), Some(180 * MIB));
+        assert_eq!(working_bytes(8192, 1536*1024), Some(288 * MIB));
         assert_eq!(working_bytes(8192, 10*MIB), Some(480 * MIB));
         assert_eq!(working_bytes(8192, u64::MAX), None);
     }

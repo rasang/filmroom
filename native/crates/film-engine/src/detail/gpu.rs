@@ -1018,8 +1018,9 @@ mod tests {
         let token=CancellationToken::new();
         for (stock,route,w,h,mm) in [
             ("cinestill_800t","print",2053u32,83u32,8.),
-            ("kodak_trix","direct",8192,73,8.),
-            ("kodak_portra_400","direct",6147,87,9.),
+            ("cinestill_800t","print",4099,297,8.),
+            ("kodak_trix","direct",8192,147,8.),
+            ("kodak_portra_400","direct",6147,189,9.),
         ] {
             let dir=root();
             let (path,input)=source(&dir.0,w,h);
@@ -1034,7 +1035,7 @@ mod tests {
             c.initial_region=Some(Rect{x:w as usize/2-47,y:1,w:128,h:h as usize-3});
             let ctx=DetailContext::build(c.clone(),&data_dir(),&path,&dir.0,&token).unwrap();
             let gpu=ctx.gpu.as_ref().unwrap();
-            assert!(gpu.split.is_some(),"{stock}");
+            assert_eq!(gpu.split.is_some(),w*h>1024*1024,"{stock} {w}×{h}");
             if stock=="cinestill_800t" {
                 let mut params=ctx.pipe.params.clone();
                 params.film_render.halation.boost_ev=0.;
@@ -1080,6 +1081,7 @@ mod tests {
             eprintln!("WIDE_ORIGINAL {stock} samples={count} peak={max} mean={mean}");
             assert!(max<0.002 && mean<0.00002);
             ctx.clear_cache().unwrap();
+            if let Some(state)=&gpu.split {assert!(state.lock().unwrap().empty());}
             let cut=CancellationToken::new();
             cut.cancel_after_checks(18);
             assert!(matches!(ctx.render_region(proof,&cut),Err(DetailError::Cancelled)));

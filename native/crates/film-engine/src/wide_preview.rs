@@ -141,6 +141,11 @@ impl Cache {
         Self { log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget) as usize }
     }
 
+    #[cfg(test)]
+    pub(crate) fn empty(&self)->bool {
+        self.log.items.is_empty() && self.boxes.items.is_empty()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.log=Blocks::default();
         self.boxes=Blocks::default();
@@ -302,12 +307,13 @@ impl Pass<'_> {
         // grids. GPU work per submission is capped independently.
         if mid.len()>1024*1024 || area.w==0 {return None;}
         let mut horizontal=zeros(mid.len())?;
-        let cap=crate::gpu_spatial::directional_pixel_cap(radius,512*1024) as u32;
-        let rows=cap.checked_div(area.w)?.min(512);
-        let cols=cap.checked_div(area.h)?;
-        if rows==0 || cols==0 {return None;}
+        // Keep all read halos. Only the target columns go into the
+        // vertical pass, and only its target rows reach interpolation.
+        let rows=WgpuBackend::preview_halation_axis_lines(area.w,w,radius)?.min(512);
+        let cols=WgpuBackend::preview_halation_axis_lines(area.h,h,radius)?;
         let context=Some((k as u32,channel as u32));
         for y in (area.y..area.end_y()).step_by(rows as usize) {
+            if !(self.check)() {return None;}
             let strip=Area{y,h:rows.min(area.end_y()-y),..area};
             let mut plane=zeros(strip.len())?;
             if d==4 {
@@ -322,17 +328,14 @@ impl Pass<'_> {
                     }
                 }
             }
-            let filtered=self.gpu.physical_blur_axis_with_context(&plane,strip.w,strip.h,
-                reduced,true,32*MIB,self.check,context)?;
-            if filtered.len()!=strip.len() || !spektrafilm_gpu::finite_f32(&filtered) {return None;}
-            for yy in y..strip.end_y() {
-                let src=strip.index(x,yy);
-                let dest=mid.index(x,yy);
-                horizontal[dest..dest+w as usize].copy_from_slice(&filtered[src..src+w as usize]);
-            }
+            let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
+                reduced,true,[x-strip.x,w],32*MIB,self.check,context)?;
+            let dest=mid.index(x,y);
+            horizontal[dest..dest+(w*strip.h) as usize].copy_from_slice(&filtered);
         }
         let mut term=zeros(target.len())?;
         for x in (target.x..target.end_x()).step_by(cols as usize) {
+            if !(self.check)() {return None;}
             let strip=Area{x,w:cols.min(target.end_x()-x),..mid};
             let mut plane=zeros(strip.len())?;
             for yy in strip.y..strip.end_y() {
@@ -340,11 +343,10 @@ impl Pass<'_> {
                 let dst=strip.index(x,yy);
                 plane[dst..dst+strip.w as usize].copy_from_slice(&horizontal[src..src+strip.w as usize]);
             }
-            let filtered=self.gpu.physical_blur_axis_with_context(&plane,strip.w,strip.h,
-                reduced,false,32*MIB,self.check,context)?;
-            if filtered.len()!=strip.len() || !spektrafilm_gpu::finite_f32(&filtered) {return None;}
+            let filtered=self.gpu.preview_physical_blur_axis(&plane,strip.w,strip.h,
+                reduced,false,[target.y-strip.y,h],32*MIB,self.check,context)?;
             for yy in target.y..target.end_y() {
-                let src=strip.index(x,yy);
+                let src=((yy-target.y)*strip.w) as usize;
                 let dst=target.index(x,yy);
                 term[dst..dst+strip.w as usize].copy_from_slice(&filtered[src..src+strip.w as usize]);
             }
@@ -352,6 +354,7 @@ impl Pass<'_> {
         // Exactly the export interpolation order and signed accumulation.
         let columns:Vec<_>=(cell.x..cell.end_x()).map(|x|sample_axis(x,size[0],d)).collect();
         for y in cell.y..cell.end_y() {
+            if !(self.check)() {return None;}
             let (top,bottom,wy)=sample_axis(y,size[1],d);
             for (i,&(left,right,wx)) in columns.iter().enumerate() {
                 let a=term[target.index(left,top)]*(1.-wx)+term[target.index(right,top)]*wx;
