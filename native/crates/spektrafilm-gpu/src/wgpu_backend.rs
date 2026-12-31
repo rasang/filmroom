@@ -1494,15 +1494,27 @@ impl WgpuBackend {
         (checkpoint() && crate::finite_f32(&result)).then_some(result)
     }
 
+    // Only aligned full-width vertical clamp passes can use vector loads.
+    // Keep small jobs on the existing scalar pipeline to retain occupancy.
+    #[cfg(not(feature = "resource-audit"))]
+    fn export_vertical4(params: &[u32; 12]) -> bool {
+        params[3] == 0 && params[4] == 0 && params[2] >= 12
+            && params[0] == params[6] && params[0] % 4 == 0
+            && params[8] % 4 == 0 && params[9] % 4 == 0 && params[9] >= 32768
+    }
+
     /// A wide component that cannot keep both axes resident still has one
     /// complete, compact output per strip. Upload borrowed samples directly
     /// and reuse only immutable constants. The output is written in full.
     #[cfg(not(feature = "resource-audit"))]
     fn preview_axis_strip(&self, source: &'static str, data: &[f32], kernel: &[f32],
-        params: &[u32; 12], checkpoint: &mut dyn FnMut() -> bool) -> Option<Vec<f32>> {
+        params: &[u32; 12], checkpoint: &mut dyn FnMut() -> bool, export: bool) -> Option<Vec<f32>> {
         use wgpu::BufferBindingType::{Storage, Uniform};
         use wgpu::BufferUsages as U;
         let count = params[9];
+        let vector = export && Self::export_vertical4(params);
+        let source = if vector { include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl") }
+            else { source };
         let bytes = u64::from(count) * 4;
         let execution = self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() { return None; }
@@ -1539,7 +1551,8 @@ impl WgpuBackend {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(count.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+            let lanes = if vector {count/4} else {count};
+            pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
         }
         if let Some(target) = &staging {
             encoder.copy_buffer_to_buffer(&output, 0, target, 0, bytes);
@@ -1601,8 +1614,9 @@ impl WgpuBackend {
                 work+=u64::from(height-head)*u64::from(width);
                 if 4*u64::from(len+tail)*u64::from(width)>self.device.limits().max_buffer_size { return None; }
             }
-            if pixels > 1024 * 1024
-                || work > 64_000_000 / (2 * u64::from(radius) + 1) {
+            let cap = 64_000_000 / (2 * u64::from(radius) + 1);
+            let limit = if pair.is_some() { 8 * (cap & !3) } else { cap };
+            if pixels > 1024 * 1024 || work > limit {
                 return None;
             }
         } else if lines > Self::preview_halation_axis_lines(span, len, radius)? { return None; }
@@ -1638,7 +1652,7 @@ impl WgpuBackend {
         let (source, words) = self.preview_axis_shader();
         #[cfg(not(feature = "resource-audit"))]
         if words == 12 {
-            return self.preview_axis_strip(source, data, &kernel, &params, checkpoint);
+            return self.preview_axis_strip(source, data, &kernel, &params, checkpoint, export);
         }
         let zeros = vec![0u8; count as usize * 4];
         let output = self.dispatch_compute_locked(
@@ -1652,9 +1666,9 @@ impl WgpuBackend {
         Some(output)
     }
 
-    /// Only new horizontal rows need FIR work. Keep them on device until
-    /// the vertical pass is complete. One map returns V and the live H tail.
-    /// The combined workload was checked against a single cancellation fence.
+    /// A pair uploads each strip once. The completed H plane stays on the
+    /// device across bounded dispatches until the last vertical output.
+    /// Only the V window and the still-live H suffix cross back to the host.
     #[cfg(not(feature="resource-audit"))]
     fn export_axis_pair(&self, data:&[f32], kernel:&[f32], params:[u32;12], [head,tail]:[u32;2],
         checkpoint:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
@@ -1663,11 +1677,17 @@ impl WgpuBackend {
         let source=include_str!("../../spektrafilm-shaders/wgsl/preview_halation_resident.wgsl");
         let [w,h,r,_,reflect,_,_,kept,_,_,_,_]=params;
         let fresh=(h-head)*w;
+        let total=fresh+kept*w;
+        // Keep the split aligned for the optional four-column V kernel.
+        let cap=(64_000_000/(2*r+1)) & !3;
         if fresh>0 {point_dispatch_groups(u64::from(fresh),self.device.limits().max_compute_workgroups_per_dimension)?;}
-        let execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+        let mut execution=self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() {return None;}
         let read=Storage{read_only:true};
-        let pipeline=self.cached_pipeline(source,&[Uniform,read,read,Storage{read_only:false}]);
+        let layout=[Uniform,read,read,Storage{read_only:false}];
+        let pipeline=self.cached_pipeline(source,&layout);
+        let packed=Self::export_vertical4(&params).then(||self.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/export_halation_vertical4.wgsl"),&layout));
         let buffer=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
             label:Some("export_psf_strip"),size,usage,mapped_at_creation:false});
         let bytes=|rows:u32| u64::from(rows)*u64::from(w)*4;
@@ -1676,11 +1696,12 @@ impl WgpuBackend {
             usage:U::STORAGE|U::COPY_SRC});
         let b=buffer(bytes(h),U::STORAGE|U::COPY_SRC|U::COPY_DST);
         let readback=buffer(bytes(kept+tail),U::MAP_READ|U::COPY_DST);
+        let fence=(total>cap).then(||buffer(4,U::MAP_READ|U::COPY_DST));
         let k=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label:Some("preview_blur_kernel"),contents:bytemuck::cast_slice(kernel),usage:U::STORAGE});
-        let mut encoder=self.device.audit_create_command_encoder(&Default::default());
-        if head>0 {encoder.copy_buffer_to_buffer(&a,0,&b,0,bytes(head));}
         let pass=|encoder:&mut AuditCommandEncoder,p:[u32;12],src:&AuditBuffer,dst:&AuditBuffer| {
+            let vector=packed.as_ref().filter(|_| Self::export_vertical4(&p));
+            let pipeline=vector.unwrap_or(&pipeline);
             let uniform=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label:Some("preview_axis_params"),contents:bytemuck::cast_slice(&p),usage:U::UNIFORM});
             let bg=self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
@@ -1693,24 +1714,58 @@ impl WgpuBackend {
             let mut pass=encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0,&bg,&[]);
-            pass.dispatch_workgroups(p[9].div_ceil(POINT_WORKGROUP_SIZE),1,1);
+            let lanes=if vector.is_some() {p[9]/4} else {p[9]};
+            pass.dispatch_workgroups(lanes.div_ceil(POINT_WORKGROUP_SIZE),1,1);
         };
-        if fresh!=0 {pass(&mut encoder,[w,h,r,1,reflect,0,w,h,head*w,fresh,0,0],&a,&b);}
-        pass(&mut encoder,params,&b,&a);
-        encoder.copy_buffer_to_buffer(&a,0,&readback,0,bytes(kept));
-        if tail!=0 {encoder.copy_buffer_to_buffer(&b,bytes(h-tail),&readback,bytes(kept),bytes(tail));}
-        let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
-            start:std::time::Instant::now(),completed:false};
-        let mut submission=self.submit_tracked(encoder.finish());
-        let slice=readback.slice(..);
-        let (tx,rx)=std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
-        self.await_maps(&rx,1);
-        submission.complete();
-        attempt.completed=true;
-        Self::record_batch(ResidentStage::Halation,attempt.start.elapsed().as_secs_f64()*1000.);
+        let mut done=0;
+        while done<total {
+            let mut encoder=self.device.audit_create_command_encoder(&Default::default());
+            if done==0 && head>0 {encoder.copy_buffer_to_buffer(&a,0,&b,0,bytes(head));}
+            let end=(done+cap).min(total);
+            if done<fresh {
+                let count=end.min(fresh)-done;
+                pass(&mut encoder,[w,h,r,1,reflect,0,w,h,head*w+done,count,0,0],&a,&b);
+                done+=count;
+            }
+            if done<end {
+                let mut v=params;
+                v[8]=done-fresh;
+                v[9]=end-done;
+                pass(&mut encoder,v,&b,&a);
+                done=end;
+            }
+            let target=if done==total {
+                encoder.copy_buffer_to_buffer(&a,0,&readback,0,bytes(kept));
+                if tail!=0 {encoder.copy_buffer_to_buffer(&b,bytes(h-tail),&readback,bytes(kept),bytes(tail));}
+                &readback
+            } else {
+                let signal=fence.as_ref()?;
+                encoder.copy_buffer_to_buffer(if done<=fresh {&b} else {&a},0,signal,0,4);
+                signal
+            };
+            failure_trace::reset();
+            THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
+            let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
+                start:std::time::Instant::now(),completed:false};
+            let mut submission=self.submit_tracked(encoder.finish());
+            let (tx,rx)=std::sync::mpsc::channel();
+            target.slice(..).map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
+            self.await_maps(&rx,1);
+            submission.complete();
+            attempt.completed=true;
+            Self::record_batch(ResidentStage::Halation,attempt.start.elapsed().as_secs_f64()*1000.);
+            if done==total {break;}
+            target.unmap();
+            // No submitted or mapped work survives the yield. A cancelled
+            // request must never be re-entered with an old partial buffer.
+            drop(submission);
+            drop(execution);
+            if !checkpoint() {return None;}
+            execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+            if !self.is_healthy() {return None;}
+        }
         drop(execution);
-        let values:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let values:Vec<f32>=bytemuck::cast_slice(&readback.slice(..).get_mapped_range()).to_vec();
         readback.unmap();
         (checkpoint() && crate::finite_f32(&values)).then_some(values)
     }
@@ -9507,6 +9562,61 @@ mod resident_dispatch_tests {
 
     #[cfg(not(feature = "resource-audit"))]
     #[test]
+    fn export_vertical4_only_admits_aligned_clamped_long_passes() {
+        let base=[512,256,14,0,0,3,512,128,0,65536,0,0];
+        assert!(WgpuBackend::export_vertical4(&base));
+        for (field,value) in [(0,511),(2,11),(3,1),(4,1),(6,511),(8,1),(9,65535),(9,32764)] {
+            let mut bad=base;
+            bad[field]=value;
+            assert!(!WgpuBackend::export_vertical4(&bad));
+        }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
+    #[ignore = "requires serialized Vulkan execution window"]
+    fn real_gpu_export_halation_axis_keeps_history_and_yields_between_fences() {
+        let gpu=WgpuBackend::new().expect("Vulkan required");
+        let _scope=gpu.preview_constants_scope();
+        const BUDGET:u64=32<<20;
+        // First and last full-width vectors, a partly carried prefix,
+        // and the scalar fallback both exercise an interior fence.
+        for (w,h,sigma,head,tail,start,len) in [
+            (604,628,36.0,0,0,0,628),
+            (604,628,36.0,111,47,39,523),
+            (603,628,36.0,107,52,23,575),
+            (512,128,5.0,128,0,0,128),
+        ] {
+            let data:Vec<f32>=(0..w*h).map(|i| (i*19%139) as f32/47.-0.25).collect();
+            let hor=gpu.physical_blur_axis(&data,w,h,sigma,true,BUDGET,&mut ||true).unwrap();
+            let reference=gpu.physical_blur_axis(&hor,w,h,sigma,false,BUDGET,&mut ||true).unwrap();
+            let mut input=data;
+            input[..(head*w) as usize].copy_from_slice(&hor[..(head*w) as usize]);
+            let run=|check:&mut dyn FnMut()->bool|gpu.export_physical_blur_axis(
+                &input,w,h,sigma,false,[start,len],Some([head,tail]),BUDGET,check,(0,1));
+            let r=crate::back_reflection_fir_radius(sigma).unwrap();
+            let cap=(64_000_000/(2*r+1)) & !3;
+            let fences=((h-head+len)*w).div_ceil(cap);
+            let before=gpu.thread_submits();
+            assert!(run(&mut || gpu.thread_submits()==before).is_none());
+            assert_eq!(gpu.thread_submits(),before+1);
+            let got=run(&mut ||true).unwrap();
+            assert_eq!(gpu.thread_submits(),before+1+u64::from(fences));
+            let expected=reference[(start*w) as usize..((start+len)*w) as usize].iter()
+                .chain(&hor[((h-tail)*w) as usize..]);
+            assert!(got.iter().map(|v|v.to_bits()).eq(expected.map(|v|v.to_bits())));
+            let n=len.min(cap/w);
+            let vertical=gpu.export_physical_blur_axis(&hor,w,h,sigma,false,[start,n],None,
+                BUDGET,&mut ||true,(0,1)).unwrap();
+            assert!(vertical.iter().map(|v|v.to_bits()).eq(
+                reference[(start*w) as usize..((start+n)*w) as usize].iter().map(|v|v.to_bits())));
+            assert!(gpu.is_healthy());
+            eprintln!("PHYSICAL_RESIDENT_PAIR {w}x{h} head={head} tail={tail} fences={fences}");
+        }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
     #[ignore = "requires serialized Vulkan execution window"]
     fn real_gpu_preview_halation_axis_split_keeps_intermediate_and_cancels_between_fences() {
         let gpu = WgpuBackend::new().expect("Vulkan required");
@@ -10742,7 +10852,7 @@ mod resident_dispatch_tests {
             else {assert!(source.contains(&expected),"{}",path.display());points+=1;}
             let module=wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e|panic!("{}: {}",path.display(),e.emit_to_string(&source)));
             let group=match name {
-                "preview_front_max.wgsl" | "preview_halation_resident.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
+                "preview_front_max.wgsl" | "preview_halation_resident.wgsl" | "export_halation_vertical4.wgsl" => Some([POINT_WORKGROUP_SIZE,1,1]),
                 "preview_scatter_boxes.wgsl" => Some([16,16,1]),
                 _ => None,
             };
@@ -10759,7 +10869,7 @@ mod resident_dispatch_tests {
         // Optical resampling is spatial. Both spectral table kernels are point passes.
         // The split FIR is pointwise, the 4x4 scatter pack is spatial
         // and the scalar preview maximum is a second reduction module.
-        assert_eq!((points,spatial,reductions,gathers),(38,10,2,1));
+        assert_eq!((points,spatial,reductions,gathers),(39,10,2,1));
     }
 }
 

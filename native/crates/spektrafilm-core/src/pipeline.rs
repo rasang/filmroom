@@ -2804,6 +2804,20 @@ impl Pipeline {
             front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {}, None, true, None, None)
     }
 
+    /// Export retains its own grid, full-source meter and numerical order.
+    /// A checked reader may pre-stage one full-width camera strip only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_scattered_fields(
+        &self, size: [u32; 2], core: [u32; 2], front: [u32; 2],
+        read_rect: impl FnMut(u32, u32, u32, u32) -> Option<Vec<f32>>,
+        checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
+        progress: impl FnMut(u64, u64), strips: Option<&mut FrontStripReader<'_>>,
+    ) -> Option<DiffusionScatteredFields> {
+        self.diffusion_scattered_fields_gpu_tiled_impl(size[0], size[1], core[0], core[1],
+            front[0], front[1], read_rect, checkpoint, backend, progress, None, |_| {},
+            strips, true, None, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn diffusion_scattered_fields_gpu_tiled_impl(
         &self, width: u32, height: u32, core_width: u32, core_height: u32,
@@ -2861,7 +2875,7 @@ impl Pipeline {
         // When the immutable reader is used twice, request exactly the
         // same full-width partition. Include the clipped final strip.
         let whole_strip = |[w,h]: [u32; 2]| w >= width && h > 0
-            && u64::from(width) * u64::from(h.min(height)) <= preview_limit.unwrap_or(0).min(1024*1024);
+            && u64::from(width) * u64::from(h.min(height)) <= preview_limit.unwrap_or(if export_front {1024*1024} else {0}).min(1024*1024);
         let max_strip = exact_grid.or_else(|| cam_plan.is_none().then_some([front_width, front_height]))
             .filter(|&grid| optimized && highlight && enl_plan.is_none() && strips.is_some()
                 && front_width == width && whole_strip(grid));

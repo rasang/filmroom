@@ -54,6 +54,9 @@ enum class ExportStageTime(val stage: String, val field: String) {
     CACHE_SAVED("gpu_film_log_cache_committed", "exportFilmLogSavedMs"),
     CACHE_RETAINED("gpu_film_log_cache_retained", "exportFilmLogRetainedMs"),
     CACHE_DISCARDED("gpu_film_log_cache_not_stored", "exportFilmLogNotStoredMs"),
+    FRONT_STREAMED("in_front_streamed", "exportFrontStreamedMs"),
+    CACHE_HIT_ONLY("gpu_film_log_cache_hit_only", "exportFilmLogHitOnlyMs"),
+    CACHE_REJECTED_GRID("gpu_film_log_cache_rejected_grid", "exportFilmLogGridRejectedMs"),
     PRINT_FROM_LOG("in_print_from_log", "exportPrintFromLogMs"),
     PHYSICAL("in_physical", "exportPhysicalMs"),
     SPATIAL_ENDPOINTS("in_spatial_endpoints", "exportSpatialEndpointsMs"),
@@ -82,6 +85,15 @@ enum class ExportStageTime(val stage: String, val field: String) {
     SOURCE_PREVIEW("app_source_preview","exportSourcePreviewMs"),
     QUEUE_WAIT("app_queue","exportQueueWaitMs"),
     SOURCE_HASH("app_hash","exportSourceHashMs"),
+    LOOKUP("app_lookup", "exportCacheLookupMs"),
+    REPLAY("app_replay", "exportCacheReplayMs"),
+    PLAN("app_plan", "exportPlanMs"),
+    RENDER("app_render", "exportRenderMs"),
+    SAVE("app_save", "exportEncodeAndSaveMs"),
+    SCAN("app_scan", "exportScanSampleMs"),
+    CLEANUP("app_cleanup", "exportCleanupMs"),
+    REMAINING_PREVIEW("app_preview_retry", "exportDelayedSourcePreviewMs"),
+    FINAL_THUMBNAIL("app_final_thumbnail", "exportFinalThumbnailMs"),
     SOURCE_DECODE("app_decode","exportSourceDecodeMs"),
     PRE_BORDER("app_border","exportPreBorderMs"),
     HDR("app_hdr","exportHdrRenderMs"),
@@ -92,6 +104,8 @@ enum class ExportStageTime(val stage: String, val field: String) {
     MEDIA_PUBLISH("app_media_publish","exportMediaPublishMs"),
     WORKER_COMMIT("app_worker_commit","exportRunToMediaMs"),
     USER_COMMIT("app_user_commit","exportClickToMediaMs"),
+    USER_STOP("app_user_stop", "exportClickToStopMs"),
+    USER_COMPLETED("app_user_completed", "exportClickToCompletedMs"),
     USER_DONE("app_user_done","exportClickToDoneMs");
 
     companion object {
@@ -115,7 +129,8 @@ object ExportExecutionInfo {
     fun fromNativeResult(result: JSONObject): SafeInfo {
         val base = GpuRuntimeInfo.fromNativeResult(result)
         val metrics = result.optJSONObject("metrics") ?: return base
-        val execution = metrics.optJSONObject("exportExecution") ?: return base
+        val stages = ExportStageTime.fromNative(metrics)
+        val execution = metrics.optJSONObject("exportExecution") ?: return base.copy(exportStageTimes = stages)
         fun count(key: String, max: Long = 1_800_000_000L): Long? {
             val raw = execution.opt(key)
             val value = when (raw) { is Int -> raw.toLong(); is Long -> raw; else -> return null }
@@ -124,7 +139,7 @@ object ExportExecutionInfo {
         fun duration(key: String) = (execution.opt(key) as? Number)?.toDouble()
             ?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }
         return base.copy(
-            exportStageTimes = ExportStageTime.fromNative(metrics),
+            exportStageTimes = stages,
             exportPoolStatus = ExportPoolStatus.entries.firstOrNull { it.id == execution.opt("poolStatus") },
             exportWorkers = count("activePoolWorkers", 4),
             exportParallelChunks = count("parallelParticleChunks"),

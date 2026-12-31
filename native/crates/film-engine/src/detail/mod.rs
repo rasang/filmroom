@@ -5,7 +5,7 @@ mod global;
 #[cfg(feature = "adreno-gpu")]
 mod gpu;
 #[cfg(feature = "adreno-gpu")]
-pub(crate) use gpu::camera_window;
+pub(crate) use gpu::{camera_window, strips as front_strips};
 use crate::mobile::MobileParams;
 pub use fft::CacheStats as DetailPrintCacheStats;
 pub use global::PregrainMetrics;

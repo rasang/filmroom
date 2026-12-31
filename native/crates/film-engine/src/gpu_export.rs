@@ -58,10 +58,15 @@ pub(crate) struct TilePlan {pub width:u32,pub rows:u32,pub expanded_width:u32,pu
 struct TileCost { expanded_pixels:u64, row_io:u64, tiles:u64 }
 fn tile_cost(width:u32,height:u32,halo:u32,core_w:u32,core_h:u32)->TileCost {
     fn expanded_axis(n:u32,core:u32,halo:u32)->u64 {
-        (0..n).step_by(core as usize).map(|x| {
-            let end=x.saturating_add(core).saturating_add(halo).min(n);
-            u64::from(end-x.saturating_sub(halo))
-        }).sum()
+        // Each internal cut adds the clipped halo on both sides. Sum
+        // the two arithmetic series in O(1), including the short last core.
+        let (n, core, halo) = (u64::from(n), u64::from(core), u64::from(halo));
+        let cuts = (n - 1) / core;
+        let side = |first: u64| {
+            let k = halo.saturating_sub(first).div_ceil(core).min(cuts);
+            first * k + (k * k.saturating_sub(1) / 2) * core + (cuts - k) * halo
+        };
+        n + side(core) + side(n - cuts * core)
     }
     let nx=u64::from(width.div_ceil(core_w));let ny=u64::from(height.div_ceil(core_h));
     let sx=expanded_axis(width,core_w,halo);let sy=expanded_axis(height,core_h,halo);
@@ -114,9 +119,8 @@ fn plan_rectangles(width:u32,height:u32,halo:u32,budget_mib:u32,binding:u64,fiel
     if width as u64*height as u64<=pixels{return Ok(TilePlan{width,rows:height,expanded_width:width,expanded_rows:height,estimated_bytes:fixed+width as u64*height as u64*BAND_BYTES_PER_PIXEL,whole:true});}
     let pad=halo as u64*2;
     let mut best:Option<TilePlan>=None;
-    for core_w in 1..=width {
-        // Keep jobs responsive, except when using an entire short dimension.
-        if core_w>1024&&core_w!=width{continue;}
+    // Only an entire axis may exceed the interactive batch limit.
+    for core_w in (1..=width.min(1024)).chain((width>1024).then_some(width)) {
         let ew=(core_w as u64+pad).min(width as u64);
         let max_h=(pixels/ew).min(height as u64);
         let core_h=if max_h==height as u64{height as u64}else{max_h.saturating_sub(pad).min(1024)};
@@ -155,6 +159,13 @@ fn optional_plan_admitted(width:u32,height:u32,halo:u32,base:TilePlan,candidate:
     let a=tile_cost(width,height,halo,base.width,base.rows);
     let b=tile_cost(width,height,halo,candidate.width,candidate.rows);
     b.expanded_pixels<=a.expanded_pixels && b.row_io<=a.row_io && b.tiles<=a.tiles
+}
+/// Only an authenticated hit skips an entire prefix. Allow up to 12.5%
+/// extra suffix work in that case. A miss keeps its original suffix grid.
+fn hit_work_is_bounded(width:u32,height:u32,halo:u32,base:TilePlan,hit:TilePlan)->bool {
+    let a=tile_cost(width,height,halo,base.width,base.rows);
+    let b=tile_cost(width,height,halo,hit.width,hit.rows);
+    b.expanded_pixels*8<=a.expanded_pixels*9 && b.row_io*8<=a.row_io*9 && b.tiles*8<=a.tiles*9
 }
 /// Explicit source row stride; only the requested rectangle is materialized.
 fn read_rect(path:&Path,full_width:u32,full_height:u32,x:u32,y:u32,width:u32,height:u32)->Result<Vec<f32>> {
@@ -934,7 +945,12 @@ fn open_gpu_checkpoint(
     brightness: f64, cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(Checkpoints, &'static str)> {
     let path = root.join(GPU_CHECKPOINT_DIR);
-    if !path.join("manifest.json").try_exists().map_err(io)? {
+    // Older plans could drop the active DIR tail at tile seams when
+    // the core radius was zero. Never restore those pre-fix pixels.
+    let dir=&params.film_render.dir_couplers;
+    let compatible=!(dir.active && dir.diffusion_size_um==0. &&
+        dir.diffusion_tail_weight>0. && dir.diffusion_tail_um>0.);
+    if compatible && !path.join("manifest.json").try_exists().map_err(io)? {
         // A completed prior job keeps its own identity. New work,
         // global fields, FilmLog and encoded payloads always use v10.
         for (dir, algorithm) in [(V9_DIR, V9_ALGORITHM),
@@ -952,7 +968,7 @@ fn open_gpu_checkpoint(
         }
     }
     let legacy_path = root.join(LEGACY_GPU_CHECKPOINT_DIR);
-    if !path.join("manifest.json").try_exists().map_err(io)?
+    if compatible && !path.join("manifest.json").try_exists().map_err(io)?
         && legacy_path.join("manifest.json").try_exists().map_err(io)?
     {
         // Recover completed pixels for this job using their original identity.
@@ -1191,7 +1207,29 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             front_plan.whole = false;
         }
     }
-    let print_taps=prepass&&pipe.gpu_diffusion_plans(width,height).1.is_some();
+    // Front is pointwise. Prepay a second CPU input and upload from the
+    // unused part of the same envelope. Never shrink the main render tile.
+    use crate::detail::front_strips::{self, Scans};
+    let front_pixels=u64::from(front_plan.width)*u64::from(front_plan.rows);
+    let front_fixed=FIXED_BYTES+prepass_fields;
+    let front_live=front_fixed+front_pixels*BAND_BYTES_PER_PIXEL;
+    let spare=(u64::from(budget)<<20).saturating_sub(front_live);
+    let highlight=pipe.params.film_render.halation.headroom_active()
+        || pipe.params.film_render.halation.boost_ev!=0.;
+    let camera_scan=camera_plan.as_ref().is_some_and(|p| (2..=1024).contains(&p.d)
+        && p.d<=front_plan.rows && p.d<=front_plan.width);
+    let maximum_scan=highlight && width.max(height)>1536;
+    let scans=if prepass && !disk_diffusion && front_plan.width==width && front_plan.rows<height
+        && enlarger_plan.is_none() && !params.gpu_render_mode.is_reference()
+        && !film.is_omitted() && !paper.is_omitted() && (maximum_scan || camera_scan)
+        && front_strips::admitted(spare as usize,true,front_pixels)
+        && std::thread::available_parallelism().is_ok_and(|n|n.get()>=4) {
+        if maximum_scan && camera_scan {Scans::MaximumThenCamera} else {Scans::Once}
+    } else { Scans::Disabled };
+    if scans!=Scans::Disabled {
+        front_plan.estimated_bytes=front_plan.estimated_bytes.max(front_live+front_pixels*24+(1<<20));
+    }
+    let print_taps=prepass&&enlarger_plan.is_some();
     let prepass_plan=if print_taps {
         let print_halo=if defer_print {pipe.gpu_split_halo_pixels(pitch).1} else {halo};
         tile_plan(width,height,print_halo,budget,gpu.max_storage_buffer_binding_size(),prepass_fields)?
@@ -1246,13 +1284,30 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 |x,y,w,h|match read_rect(input,width,height,x,y,w,h){Ok(v)=>{bytes_read+=w as u64*h as u64*12;Some(v)},Err(e)=>{read_error=Some(e);None}},
                 ||!cancelled(),gpu,|done,total|progress.pass("gpu_diffusion_prepass",done,total))
         }else{
+            let mut streamed_ms=None;
             let mut build = || {
-                pipe.diffusion_scattered_fields_gpu_tiled_progress(width,height,prepass_plan.width,prepass_plan.rows,
-                    front_plan.width,front_plan.rows,
-                    |x,y,w,h|match read_rect(input,width,height,x,y,w,h){Ok(v)=>{bytes_read+=w as u64*h as u64*12;Some(v)},Err(e)=>{read_error=Some(e);None}},
-                    ||!cancelled(),gpu,|done,total|progress.pass("gpu_diffusion_prepass",done,total))
+                let source=match File::open(input) {
+                    Ok(f)=>f,Err(e)=>{read_error=Some(io(e));return None;}
+                };
+                let started=Instant::now();
+                let stop=crate::detail::CancellationToken::new();
+                let result=front_strips::with_reader(scans,&source,[width,height],front_pixels,&stop,
+                    |v|gpu.preupload_export(v), |reader| {
+                    pipe.export_scattered_fields([width,height],[prepass_plan.width,prepass_plan.rows],
+                        [front_plan.width,front_plan.rows],
+                        |x,y,w,h|match read_rect(input,width,height,x,y,w,h){
+                            Ok(v)=>{bytes_read+=u64::from(w)*u64::from(h)*12;Some(v)},
+                            Err(e)=>{read_error=Some(e);None}},
+                        ||{if cancelled(){stop.cancel();false}else{true}},gpu,
+                        |done,total|progress.pass("gpu_diffusion_prepass",done,total),reader)
+                });
+                match result {
+                    Ok((v,n))=>{bytes_read+=n;if n>0 {streamed_ms=Some(started.elapsed().as_secs_f64()*1000.);} v},
+                    Err(crate::detail::DetailError::Cancelled)=>{read_error=Some(err("CANCELLED"));None},
+                    Err(_)=>{read_error=Some(err("IO_ERROR"));None},
+                }
             };
-            if let Some((root, config)) = fresh_job.take() {
+            let built = if let Some((root, config)) = fresh_job.take() {
                 let (fields, identity_result, finished) = with_input_identity(
                     data_dir, input, width, height, config, build, Option::is_none);
                 if fields.is_some() {
@@ -1270,7 +1325,9 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 fields
             } else {
                 build()
-            }
+            };
+            if let Some(elapsed_ms)=streamed_ms {stages.push(StageMetrics{stage:"in_front_streamed",elapsed_ms});}
+            built
         };
         if let Some(e)=read_error{return Err(e);}cancel(cancelled)?;
         // Disk construction failures are terminal: never turn storage/short-read
@@ -1413,35 +1470,40 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         }
         let (cold_prefix,cold_suffix)=match chosen{Some(p)=>p,None=>make_plans(0)?};
         let (mut prefix,mut suffix)=(cold_prefix,cold_suffix);
-        // Cache admission cannot displace either negative producer. Try a fully
-        // prepaid proof/read workspace; otherwise retain the original cold plan.
-        let mut cache_prepaid=false;
-        if !defer_print && (current_identity.is_some() || prefix_job.is_some()) && crate::export_reuse::disk_reserve().is_some() {
-            // Keep camera fields prepaid through a hit suffix, so a corrupt
-            // cached read can safely replay without reallocation or cloning.
-            // Rollback keeps the camera field during the suffix. It is
-            // already included in the prefix plan. Recompute proof bytes
-            // after every change of layout, including short right edges.
+        // Stream proofs with the prefix. A cache miss never allocates the
+        // proof vector, nor does it keep the camera field in the suffix.
+        // A hit instead pays for both, so it can replay corrupted data.
+        let mut hit_plan=None;
+        if !defer_print && (current_identity.is_some() || prefix_job.is_some())
+            && crate::export_reuse::disk_reserve().is_some() {
             let rollback=retained.saturating_sub(suffix_retained);
-            let mut reserve=0u64;
+            let mut writer=crate::film_log_reuse::WRITER_BYTES;
+            let mut reader=0u64;
             for _ in 0..8 {
-                let Some(suffix_extra)=reserve.checked_add(rollback) else {break};
-                let Ok((a,b))=split_plans(reserve,suffix_extra)else{break};
+                let Ok((a,b))=split_plans(writer,reader) else {break};
                 let shape=crate::film_log_reuse::Shape{width,height,core_width:a.width,core_rows:a.rows};
                 let Some(extra)=shape.working_bytes() else{break};
-                let actual=if let Some(assembly)=negative.as_ref(){
-                    assembly.peak_reservation(a.width,a.rows).zip(assembly.peak_reservation(b.width,b.rows)).and_then(|(a,b)|a.max(b).checked_add(extra))
-                }else{Some(extra)};
-                let Some(actual)=actual else{break};
-                if actual<=reserve{
-                    if physical_capacity(cold_prefix,a)&&optional_plan_admitted(width,height,prefix_halo,cold_prefix,a)&&optional_plan_admitted(width,height,suffix_halo,cold_suffix,b){prefix=a;suffix=b;cache_prepaid=true;}
+                let capture=|t:TilePlan|negative.as_ref().map_or(Some(0),|v|v.peak_reservation(t.width,t.rows));
+                let Some(write_peak)=capture(a).and_then(|n|n.checked_add(crate::film_log_reuse::WRITER_BYTES)) else {break};
+                let Some(read_peak)=capture(b).and_then(|n|n.checked_add(extra)).and_then(|n|n.checked_add(rollback)) else {break};
+                if write_peak<=writer && read_peak<=reader {
+                    if physical_capacity(cold_prefix,a)
+                        && optional_plan_admitted(width,height,prefix_halo,cold_prefix,a)
+                        && hit_work_is_bounded(width,height,suffix_halo,cold_suffix,b) {
+                        prefix=a;
+                        hit_plan=Some(b);
+                    }
                     break;
                 }
-                reserve=actual;
+                writer=writer.max(write_peak);
+                reader=reader.max(read_peak);
+            }
+            if hit_plan.is_none() {
+                stages.push(StageMetrics{stage:"gpu_film_log_cache_rejected_grid",elapsed_ms:0.});
             }
         }
         let mut pending_config = None;
-        if cache_prepaid {
+        if hit_plan.is_some() {
             let shape = crate::film_log_reuse::Shape { width, height, core_width: prefix.width, core_rows: prefix.rows };
             if let Some(config) = film_log_configuration(&pipe,fields.as_ref(),ev,pitch,gpu as *const _ as usize,
                     gpu.adapter_name(),prefix,prepass_plan,prefix_halo,cancelled) {
@@ -1454,7 +1516,16 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
                 }
             }
         }
-        if film_log_cache.is_none(){prefix=cold_prefix;suffix=cold_suffix;}
+        let at=Instant::now();
+        let hit=film_log_cache.as_mut().is_some_and(|cache|cache.load(cancelled));cancel(cancelled)?;
+        stages.push(StageMetrics{stage:if hit{"gpu_film_log_cache_hit"}else if film_log_cache.is_some(){"gpu_film_log_cache_miss"}else{"gpu_film_log_cache_unavailable"},elapsed_ms:at.elapsed().as_secs_f64()*1000.});
+        if film_log_cache.is_none(){prefix=cold_prefix;}
+        if hit {
+            suffix=hit_plan.ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
+            if !optional_plan_admitted(width,height,suffix_halo,cold_suffix,suffix) {
+                stages.push(StageMetrics{stage:"gpu_film_log_cache_hit_only",elapsed_ms:0.});
+            }
+        }
         let old_prefix=negative.as_ref().and_then(|a|a.peak_reservation(prefix.width,prefix.rows)).unwrap_or(0);
         let old_suffix=negative.as_ref().and_then(|a|a.peak_reservation(suffix.width,suffix.rows)).unwrap_or(0);
         negative=negative.take().and_then(|a|a.upgrade_for_plans(&[
@@ -1465,9 +1536,6 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             prefix.estimated_bytes+=a.peak_reservation(prefix.width,prefix.rows).unwrap_or(old_prefix).saturating_sub(old_prefix);
             suffix.estimated_bytes+=a.peak_reservation(suffix.width,suffix.rows).unwrap_or(old_suffix).saturating_sub(old_suffix);
         }
-        let at=Instant::now();
-        let hit=film_log_cache.as_mut().is_some_and(|cache|cache.load(cancelled));cancel(cancelled)?;
-        stages.push(StageMetrics{stage:if hit{"gpu_film_log_cache_hit"}else if film_log_cache.is_some(){"gpu_film_log_cache_miss"}else{"gpu_film_log_cache_unavailable"},elapsed_ms:at.elapsed().as_secs_f64()*1000.});
         // A reusable FilmLog lease must keep its regular proof/read grid.
         let edge = if adaptive && film_log_cache.is_none() {
             combo::balance(width,height,suffix_halo,budget,binding,suffix,negative.as_ref(),added_split.unwrap_or(0))
@@ -1787,6 +1855,17 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         let config=checkpoint_configuration(algorithm,film,paper,params,brightness).unwrap();
         Identity::new(&data,&input,1,1,config,&mut ||false).unwrap()
     };
+    let mut tail=params.clone();
+    tail.film_render.dir_couplers.active=true;
+    tail.film_render.dir_couplers.diffusion_size_um=0.;
+    tail.film_render.dir_couplers.diffusion_tail_weight=0.06;
+    tail.film_render.dir_couplers.diffusion_tail_um=200.;
+    let stale=root.join("stale-tail");
+    fs::create_dir(&stale).unwrap();
+    let mut prior=Checkpoints::open(&stale.join(V9_DIR),identity(V9_ALGORITHM,&tail,0.),&mut ||false).unwrap();
+    prior.commit(6,std::slice::from_ref(&input),None,&mut ||false).unwrap();
+    let (fresh,version)=open_gpu_checkpoint(&stale,identity(ALGORITHM,&tail,0.),film,paper,&tail,0.,&mut ||false).unwrap();
+    assert_eq!((fresh.stage(),version),(0,ALGORITHM));
     for (index,(algorithm,mode)) in [
         (LEGACY_GPU_ALGORITHM,GpuRenderMode::Reference),
         (LEGACY_GPU_ALGORITHM,GpuRenderMode::Optimized),

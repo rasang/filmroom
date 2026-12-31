@@ -115,10 +115,10 @@ internal class PreviewBench(
                 failures=0
                 unmatched=0
                 pending=StringBuilder()
-                line("Filmroom Preview Lab | base=0641fe1 | app=${BuildConfig.VERSION_NAME} sdk=${android.os.Build.VERSION.SDK_INT}")
+                line("Filmroom Preview Lab | base=428e8c6 | app=${BuildConfig.VERSION_NAME} sdk=${android.os.Build.VERSION.SDK_INT}")
                 line("grid=${source.originalWidth}x${source.originalHeight} raw=${source.isRawSource} screen=${photo.width}x${photo.height} long=$longRun")
-                line("A=31 F=63 cases=$total. All times ms. Cold = fresh optical session in existing process. Source decode/cache reported separately.")
-                line("Both masks use this APK. Shared changes include first-draw grace, worker wakeups and common GPU backend changes. No historical binary is timed.")
+                line("A=${TrialArm.A.bits} F=${TrialArm.F.bits} cases=$total. All times ms. Cold = fresh optical session in existing process. Source decode/cache reported separately.")
+                line("Both masks use this APK. They share the GPU backend, export fixes and timing code. No historical binary is timed.")
                 line("No process restart. Screen ends at full VIEWPORT draw. P95 requires >=20 valid matched samples without missing draws. Export reads pre-encoding linear RGB.")
                 flush(reset=true)
                 saved=true
@@ -293,7 +293,7 @@ internal class PreviewBench(
                         val basis=if(action=="switch")"detailRequest" else "detailUp"
                         sample=TrialSample((f[basis+"ToCenterMs"] as? Number)?.toLong(),
                             (f[basis+"ToCompleteMs"] as? Number)?.toLong(),checked && dropped.get()==0)
-                        if(capture)pixels=runCatching{PreviewPixels.capture(photo,source)}.getOrNull()
+                        if(capture)pixels=runCatching{PreviewPixels.capture(photo,source,compareLayouts=cold)}.getOrNull()
                         break
                     }
                     if(event.kind.name=="VIEWPORT" && event.terminal.name=="FAILED")break

@@ -112,11 +112,31 @@ internal fun OriginalRegionGrid.forFirstViewport(key:RenderKey,view:PixelRect,bu
     val cx=view.left+view.width/2
     val cy=view.top+view.height/2
     val keepProof=cx in proof.left until proof.right && cy in proof.top until proof.bottom
-    if(keepProof && !wide)return this
+    if(keepProof && !wide && (!patchOnly || !dev.filmroom.PreviewExperiment.unified()))return this
     val oldX=AxisCost(view.left,view.width,width,coreWidth,0,coreWidth,pad)
     val oldY=AxisCost(view.top,view.height,height,coreHeight,0,coreHeight,pad)
     // At a source edge keep the existing cheaper center and clipped halo.
     if(oldX.center*oldY.center<pixels)return this
+    if(keepProof && !wide) {
+        // Split optical routes often use the entire native envelope. The
+        // proof fixes only its own row, not the horizontal phase of all
+        // other rows. Keep the exact hit and the admitted pitch. Re-anchor
+        // only when a complete column and its repeated halo disappear.
+        val slots=(view.width+coreWidth-1)/coreWidth
+        if(slots>=oldX.cells || oldY.cells<2 || hint.expandedPixelLimit==null ||
+            4L*oldX.display*oldY.display>budget)return this
+        val start=view.left-(slots*coreWidth-view.width)/2
+        val origin=start+(cx-start)/coreWidth*coreWidth
+        val outer=AxisCost(view.left,view.width,width,coreWidth,origin,coreWidth,pad)
+        val saved=oldX.cells-outer.cells
+        // A vertical pan may lose the center row entirely, which only
+        // helps the new layout. Bound the sum of all four quarter pans.
+        if(saved<=0 || outer.expanded>=oldX.expanded ||
+            (outer.pans-oldX.pans)*(oldY.cells-1)>saved*(oldY.pans-2) ||
+            outer.additions>oldX.additions+2*saved)return this
+        return OriginalRegionGrid(coreWidth,coreHeight,anchor=hint.proof,patchOnly=true,
+            outerColumns=OriginalRegionGrid.Columns(origin,coreWidth))
+    }
     val hits=if(proof.intersects(view))1 else 0
     val misses=oldX.cells*oldY.cells-hits
     val work=oldX.expanded*oldY.expanded-hits*pixels

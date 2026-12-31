@@ -263,7 +263,7 @@ class EditorDetailController(
             // A control DOWN or picker can end without a science change. Yield
             // immediately but keep only an existing, evictable, paid session.
             if(opening!=null || busyRetry!=null)retire(reason=DetailRetirementReason.ELIGIBILITY_CHANGED)
-            scheduler?.setPaused(true)
+            scheduler?.yieldToInteraction()
             if(session!=null && suspensionExpiry==null) {
                 val request=generation
                 suspensionExpiry=scope.launch {

@@ -36,7 +36,7 @@ internal fun predictionLimit(limit:Int,costMs:Long,elapsedMs:Long,directed:Boole
     val cap=when {
         // A speculative patch can be substantially larger than the visible
         // clipped edge. Do not repeatedly spend long frames without a direction.
-        costMs>=PREFETCH_LIMIT_MS/12 && (!directed || poorAccuracy) -> 0
+        PreviewExperiment.unified() && costMs>=PREFETCH_LIMIT_MS/12 && (!directed || poorAccuracy) -> 0
         costMs<PREFETCH_LIMIT_MS/6 -> limit
         !directed || poorAccuracy -> 0
         else -> 1
@@ -234,6 +234,17 @@ class RegionScheduler(
         pump()
     }
 
+    // A slider or the picker hides every patch. Unlike a pan, neither
+    // can promote an in-flight prediction. Signal the worker immediately
+    // and retain only already published immutable pixels for a quick return.
+    internal fun yieldToInteraction() {
+        setPaused(true)
+        if(closed || grid?.patchOnly!=true || !PreviewExperiment.unified())return
+        token.set(true)
+        prefetch?.finish(DetailTimingTerminal.CANCELLED)
+        clearRetry()
+    }
+
     fun setPaused(value:Boolean){
         mainOnly()
         if(closed)return
@@ -288,6 +299,13 @@ class RegionScheduler(
         if(paused || closed)return
         val view=demand ?: return
         if(tile!=null && (tile.key!=key || !tile.coreRect.intersects(view)))return
+        if(tile!=null && viewportTiming!=null) {
+            // Same-key callbacks from a replaced edge can still intersect
+            // this view. Only the exact owner emitted by forEachDrawable
+            // may contribute area or an apparent center hit.
+            val cell=gridFor(view)?.centerCell(tile.key,tile.coreRect) ?: return
+            if(cache[cell]!==tile)return
+        }
         viewportTiming?.mark(DetailTimingPoint.FIRST_PATCH_DRAW)
         if(tile==null) {
             // Callers reporting one completed frame instead of individual cells.
@@ -405,7 +423,7 @@ class RegionScheduler(
         }
 
         fun adopt(cell:PixelRect,tile:TileResult,spent:Long) {
-            if(adaptive)costMs=maxOf(costMs,spent)
+            if(adaptive && PreviewExperiment.unified())costMs=maxOf(costMs,spent)
             // No foreground mutation is possible without cancelling this batch.
             cache[cell]=tile
             unused+=cell
@@ -414,7 +432,7 @@ class RegionScheduler(
             cacheBytes+=tile.bitmap.allocationByteCount
             timing?.includePatch(tile.diagnosticTiming)
             // A slow first speculation can invalidate the original cost estimate.
-            if(paused || candidates.isEmpty() || (adaptive && costMs>=PREFETCH_LIMIT_MS/6))
+            if(paused || candidates.isEmpty() || (adaptive && PreviewExperiment.unified() && costMs>=PREFETCH_LIMIT_MS/6))
                 finish(DetailTimingTerminal.PREFETCH_READY)
             else main.postDelayed(this,PREFETCH_STEP_MS)
         }

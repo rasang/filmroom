@@ -12,6 +12,36 @@ const MIB: u64 = 1 << 20;
 const MAX_DISPATCH: u64 = 1024 * 1024;
 const FACTORS: [u32; 3] = [1, 2, 4];
 
+// A pair carries only the H rows that a later dispatch will consume. Earlier
+// rows in the overlap have already been retained in History. Return no tail
+// at the physical bottom, including the clipped last cell of a small grid.
+#[derive(Clone, Copy)]
+struct Pair {
+    lo: u32,
+    hi: u32,
+    fresh: u32,
+    keep: u32,
+}
+
+impl Pair {
+    fn window(p: PhysicalBlurPlan, start: u32, end: u32) -> Self {
+        let lo = start.saturating_sub(p.radius);
+        let hi = (end + p.radius).min(p.height);
+        let fresh = if start == 0 { 0 } else { (start + p.radius).min(p.height) };
+        let keep = if end == p.height { hi } else { fresh.max(end.saturating_sub(p.radius)) };
+        Self { lo, hi, fresh, keep }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    calls: u32,
+    submits: u32,
+    // Logical f32 samples crossing the host/device boundary, both directions.
+    samples: u64,
+}
+
+
 #[derive(Clone, Copy)]
 pub(crate) struct Dispatch {
     pub component: u32,
@@ -49,6 +79,7 @@ struct Coverage {
     rows_per_call: u32,
     cols_per_call: u32,
     paired: Option<u32>,
+    cost: Cost,
 }
 
 impl Term {
@@ -66,15 +97,39 @@ impl Term {
         let rows_per_call = (pixels as u32).min(taps) / p.width;
         let cols_per_call = (pixels as u32 / (bottom - top).max(1)).min(taps / (v1-v0).max(1));
         if rows_per_call == 0 || cols_per_call == 0 { return None; }
-        let separate = (bottom-filled).div_ceil(rows_per_call) + p.width.div_ceil(cols_per_call);
-        // A paired strip keeps its horizontal plane on device. Except at
-        // the very top, the first 2*r rows are already filtered, so only
-        // two outputs (H,V) per fresh input sample count against the fence.
-        let head = if v0==0 {p.radius} else {0};
+        let count = (bottom-filled).div_ceil(rows_per_call)
+            + if v0<v1 {p.width.div_ceil(cols_per_call)} else {0};
+        let mut cost = Cost {
+            calls: count, submits: count,
+            samples: if v0<v1 {
+                u64::from(2*(bottom-filled)+(bottom-top)+(v1-v0))*u64::from(p.width)
+            } else { 0 },
+        };
+        // Keep H on the device for up to eight normal cancellation intervals.
+        // Chunk boundaries are aligned for the optional four-column FIR.
+        let fence = taps & !3;
+        let head = if v0 == 0 {p.radius} else {0};
         let rows = (pixels as u32 / p.width).saturating_sub(2*p.radius)
-            .min((taps / p.width).saturating_sub(head) / 2);
-        let paired = (v0<v1 && rows!=0 && (v1-v0).div_ceil(rows)<separate).then_some(rows);
-        Some(Coverage { v0, v1, top, bottom, filled, rows_per_call, cols_per_call, paired })
+            .min((8*fence / p.width).saturating_sub(head) / 2);
+        let mut paired = None;
+        if v0<v1 && rows!=0 && (v1-v0).div_ceil(rows) < count {
+            let mut candidate = Cost::default();
+            for start in (v0..v1).step_by(rows as usize) {
+                let end = (start+rows).min(v1);
+                let Pair {lo,hi,fresh,keep} = Pair::window(p,start,end);
+                let work = (hi-fresh+end-start)*p.width;
+                candidate.submits += work.div_ceil(fence);
+                candidate.calls += 1;
+                candidate.samples += u64::from(hi-lo+hi-keep+end-start)*u64::from(p.width);
+            }
+            // When the halo nearly fills the input, adjacent pairs may
+            // exchange more than two ordinary strips. Avoid that inversion.
+            if candidate.submits <= cost.submits && candidate.samples <= cost.samples {
+                paired = Some(rows);
+                cost = candidate;
+            }
+        }
+        Some(Coverage { v0, v1, top, bottom, filled, rows_per_call, cols_per_call, paired, cost })
     }
 }
 
@@ -126,12 +181,14 @@ impl Bands {
                 plan.rows = rows;
                 let peak = plan.peak();
                 if peak > budget { continue; }
-                if let Some(calls) = plan.count() {
-                    // Prefer a single source scan. When a very deep lookahead
-                    // forces tiny strips, allow a second scan to avoid stalls.
-                    let cost = u64::from(calls) * 4 + if far { 2 * u64::from(calls) } else { 0 };
-                    if best.is_none_or(|(c,_,_,_,_)| cost < c) {
-                        best = Some((cost, rows, far, calls, peak));
+                if let Some(cost) = plan.cost() {
+                    // A full map costs more than a four-byte completion fence.
+                    // Charge the extra source scan explicitly and use bytes
+                    // to break ties between equally batched windows.
+                    let extra = if far { u64::from(cost.submits) } else { 0 };
+                    let score = (u64::from(cost.submits)+u64::from(cost.calls)+extra, cost.samples);
+                    if best.is_none_or(|(prev,_,_,_,_)| score < prev) {
+                        best = Some((score, rows, far, cost.calls, peak));
                     }
                 }
             }
@@ -145,23 +202,18 @@ impl Bands {
         if self.far { near } else { near.max(self.ahead[2] * 4) }
     }
 
-    fn count(&self) -> Option<u32> {
-        let mut calls = 0u32;
+    fn cost(&self) -> Option<Cost> {
+        let mut total = Cost::default();
         for start in (0..self.height).step_by(self.rows as usize) {
             let end = (start+self.rows).min(self.height);
             for term in &self.terms {
-                let a = term.coverage(start, end, self.pixels)?;
-                if let Some(rows)=a.paired {
-                    calls=calls.checked_add((a.v1-a.v0).div_ceil(rows))?;
-                    continue;
-                }
-                calls = calls.checked_add((a.bottom - a.filled).div_ceil(a.rows_per_call))?;
-                if a.v0 < a.v1 {
-                    calls = calls.checked_add(term.grid.width.div_ceil(a.cols_per_call))?;
-                }
+                let cost = term.coverage(start, end, self.pixels)?.cost;
+                total.calls = total.calls.checked_add(cost.calls)?;
+                total.submits = total.submits.checked_add(cost.submits)?;
+                total.samples = total.samples.checked_add(cost.samples)?;
             }
         }
-        Some(calls)
+        Some(total)
     }
 
     fn grid_rows(&self, i: usize) -> u32 {
@@ -307,7 +359,7 @@ impl History {
         let p = term.grid;
         let w = p.width as usize;
         let c = term.channel as usize;
-        let Coverage {v0,v1,top,bottom,filled,rows_per_call,cols_per_call,paired} = cover;
+        let Coverage {v0,v1,top,bottom,filled,rows_per_call,cols_per_call,paired,..} = cover;
         let pos = |row:u32| (row-top) as usize * w;
         // Slide the overlap rather than regenerating it on the next band.
         let skip = (top - self.top) as usize * w;
@@ -315,12 +367,15 @@ impl History {
         self.top = top;
         let template = Dispatch { component:term.component, channel:term.channel, sigma:p.sigma,
             axis:Axis::Horizontal, width:p.width, height:0, start:0, kept:p.width, radius:p.radius, pair:None };
-        let mut submit = |v:&[f32], job:Dispatch| -> io::Result<Vec<f32>> {
+        let mut submit = |v:&[f32], job:Dispatch, check: &mut dyn FnMut()->bool| -> io::Result<Vec<f32>> {
             let count = job.kept as usize * if job.axis==Axis::Horizontal {
                 job.height as usize
             } else { job.width as usize };
             let count=count + job.pair.map_or(0,|[_,tail]| tail as usize*w);
             let values = blur(v,job)?;
+            // A callback can complete while the request is cancelled. Retire
+            // it without publishing or interpreting the interrupted payload.
+            cancelled(&mut ||check())?;
             if values.len() != count || !spektrafilm_gpu::finite_f32(&values) {
                 return Err(invalid("Invalid physical callback output"));
             }
@@ -338,18 +393,16 @@ impl History {
             for start in (v0..v1).step_by(rows as usize) {
                 cancelled(check)?;
                 let end = (start+rows).min(v1);
-                let lo = start.saturating_sub(p.radius);
-                let hi = (end+p.radius).min(p.height);
-                let fresh = if start==0 {0} else {(start+p.radius).min(p.height)};
-                let keep = end.saturating_sub(p.radius);
-                let mut plane=zeros(pos(hi)-pos(lo))?;
+                let Pair {lo,hi,fresh,keep} = Pair::window(p,start,end);
+                // Rows that have not seen H are scratch until the callback
+                // returns. Write directly behind the retained overlap.
+                let plane = &mut self.horizontal[pos(lo)..pos(hi)];
                 let prefix = pos(fresh)-pos(lo);
-                plane[..prefix].copy_from_slice(&self.horizontal[pos(lo)..pos(fresh)]);
                 for (dst,row) in plane[prefix..].chunks_exact_mut(w).zip(fresh..hi) {
                     for (v,rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v=rgb[c]; }
                 }
-                let values=submit(&plane, Dispatch {axis:Axis::Vertical,height:hi-lo,
-                    start:start-lo, kept:end-start, pair:Some([fresh-lo,hi-keep]), ..template})?;
+                let values=submit(plane, Dispatch {axis:Axis::Vertical,height:hi-lo,
+                    start:start-lo, kept:end-start, pair:Some([fresh-lo,hi-keep]), ..template},check)?;
                 let (vertical,tail)=values.split_at(pos(end)-pos(start));
                 term_rows[(start-first) as usize*w..(end-first) as usize*w].copy_from_slice(vertical);
                 self.horizontal[pos(keep)..pos(hi)].copy_from_slice(tail);
@@ -358,12 +411,12 @@ impl History {
             for start in (filled..bottom).step_by(rows_per_call as usize) {
                 cancelled(check)?;
                 let n = rows_per_call.min(bottom-start);
-                let mut plane = zeros(w*n as usize)?;
+                let plane = &mut self.horizontal[pos(start)..pos(start+n)];
                 for (dst,row) in plane.chunks_exact_mut(w).zip(start..start+n) {
                     for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
                 }
-                let values = submit(&plane,Dispatch { height:n,..template })?;
-                self.horizontal[pos(start)..pos(start+n)].copy_from_slice(&values);
+                let values = submit(plane,Dispatch { height:n,..template },check)?;
+                plane.copy_from_slice(&values);
             }
             if v1 > v0 {
                 for col in (0..p.width).step_by(cols_per_call as usize) {
@@ -381,7 +434,7 @@ impl History {
                         &cropped[..]
                     };
                     let values = submit(plane, Dispatch { axis:Axis::Vertical, width:n as u32,
-                        height:bottom-top, start:v0-top, kept:v1-v0,..template })?;
+                        height:bottom-top, start:v0-top, kept:v1-v0,..template },check)?;
                     for (dst,src) in term_rows[saved..].chunks_exact_mut(w).zip(values.chunks_exact(n)) {
                         dst[col as usize..col as usize+n].copy_from_slice(src);
                     }
@@ -592,14 +645,15 @@ mod tests {
             plan.rows=64;
             plan.far=far;
             plan.pixels=512; // force column splits as well as row splits
-            plan.calls=plan.count().unwrap();
+            plan.calls=plan.cost().unwrap().calls;
             let output=dir.0.join("stream");
             let mut computed=0;
             let new=plan.render(&input,&output,scale,normalize,&mut ||false,&mut |v,t| {
                 assert!(v.len() as u64<=plan.pixels);
                 let (w,h)=(t.width,t.height);
                 if let Some([head,tail]) = t.pair {
-                    assert!((h-head+t.kept)*w<=64_000_000/(2*t.radius+1));
+                    assert!((h-head+t.kept)*w<=8*((64_000_000/(2*t.radius+1)) & !3));
+                    assert!(tail<=h-head);
                     let mut horizontal=v[..(w*head) as usize].to_vec();
                     horizontal.extend(probe(&v[(w*head) as usize..],w,h-head,t.sigma,
                         Axis::Horizontal,0,w));
@@ -645,8 +699,9 @@ mod tests {
                 }
                 if mm == 35. {
                     assert!(!p.far);
-                    eprintln!("PHYSICAL_BAND_PLAN {w}x{h} mm={mm} rows={} calls={} bytes={}",
-                        p.rows,p.calls,p.peak_bytes);
+                    let cost = p.cost().unwrap();
+                    eprintln!("PHYSICAL_BAND_PLAN {w}x{h} mm={mm} rows={} calls={} submits={} transfer={} bytes={}",
+                        p.rows,p.calls,cost.submits,cost.samples*4,p.peak_bytes);
                 }
                 count += 1;
             }
@@ -664,15 +719,19 @@ mod tests {
         let output=dir.0.join("out");
         let plan=Bands::plan(w,h,&film(35.),65536,true).unwrap();
         let interrupted=std::cell::Cell::new(false);
-        let run=|mode|plan.render(&input,&output,[1.;3],true,&mut ||interrupted.get(),&mut |v,t| {
-            if mode==1 { return Ok(vec![f32::NAN;v.len()]); }
+        let run=|mode|plan.render(&input,&output,[1.;3],true,&mut ||interrupted.get(),&mut |_,t| {
+            let len = t.kept as usize * if t.axis==Axis::Horizontal {t.height} else {t.width} as usize
+                + t.pair.map_or(0,|[_,tail]| (tail*t.width) as usize);
+            if mode==1 { return Ok(vec![f32::NAN;len]); }
+            if mode==4 { return Ok(vec![0.;len-1]); }
             if mode==2 { return Err(invalid("Injected backend failure")); }
             interrupted.set(true);
-            Ok(probe(v,t.width,t.height,t.sigma,t.axis,t.start,t.kept))
+            Ok(vec![0.;len])
         });
-        for mode in 1..=3 {
+        for mode in [1,2,4,3] {
             let err=run(mode).unwrap_err();
             if mode==3 { assert_eq!(err.kind(),io::ErrorKind::Interrupted); }
+            else { assert_eq!(err.kind(),io::ErrorKind::InvalidInput); }
             assert!(!output.exists());
         }
         interrupted.set(false);
@@ -694,7 +753,7 @@ mod tests {
         let mut p=Bands::plan(w,h,&components,65536,true).unwrap();
         p.rows=64;
         p.pixels=16*1024; // force paired and ordinary strips on the same frame
-        p.calls=p.count().unwrap();
+        p.calls=p.cost().unwrap().calls;
         let scale=[0.3,0.03,0.003];
         let t=std::time::Instant::now();
         let a=super::super::physical(&input,&old,w,h,&components,scale,true,65536,true,

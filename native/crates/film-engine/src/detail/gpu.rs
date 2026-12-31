@@ -5,7 +5,7 @@ use super::{CancellationToken, DetailConfig, DetailError, DetailPerformance, Pre
 use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext};
 use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput, wgpu_backend::WgpuBackend};
 mod reuse;
-mod strips;
+pub(crate) mod strips;
 mod print_field;
 pub(crate) use print_field::camera_window;
 pub(crate) use reuse::ReuseSlot;
@@ -51,7 +51,7 @@ struct Cache {
     tiles: BTreeMap<Rect, CachedTile>,
     bytes: usize,
     clock: u64,
-    input: Option<SourceWindow>,
+    input: Option<RetainedInput>,
     // Part of the execution reservation, separate from the CPU stage LRU.
     scratch: Option<spektrafilm_gpu::wgpu_backend::OriginalScratch>,
 }
@@ -59,13 +59,25 @@ struct Cache {
 // This window belongs to one leased, immutable source and one serial worker. The
 // Vec moves between the renderer and the cache. There is no second source copy.
 struct SourceWindow { rect: Rect, values: Vec<f32> }
+enum RetainedInput {
+    Source(SourceWindow),
+    Split(crate::wide_preview::Continuation),
+}
+impl RetainedInput {
+    fn bytes(&self)->usize {
+        match self {
+            Self::Source(v)=>v.values.capacity()*4,
+            Self::Split(v)=>v.bytes(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TilePhase { Proof, Fill }
 
 impl Cache {
     fn input_bytes(&self) -> usize {
-        self.input.as_ref().map_or(0, |src| src.values.capacity()*4)
+        self.input.as_ref().map_or(0, RetainedInput::bytes)
     }
 }
 
@@ -268,7 +280,7 @@ fn late_proof_cell(predicted:(usize,usize),view:Option<Rect>,full:[usize;2],core
                    cancel:&CancellationToken,enabled:bool)->Result<((usize,usize),Option<Rect>),DetailError> {
     if enabled && let Some(point)=cancel.latest_proof_region(full[0],full[1]) {
         let key=initial_cell(Some(point),full[0],full[1],core[0],core[1])?;
-        let aligned=if crate::preview_experiment::v18() {
+        let aligned=if crate::preview_experiment::unified() {
             view.filter(|r|r.valid(full[0],full[1])).map(|r|Rect {
                 x:point.x.saturating_sub(r.w/2).min(full[0]-r.w),
                 y:point.y.saturating_sub(r.h/2).min(full[1]-r.h),
@@ -677,7 +689,7 @@ impl GpuDetail {
         let scope=(config.original_grid && ctx.split.is_none()).then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
         let mut proof_work=DetailPerformance::default();
-        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window) {
+        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,ctx.cache_limit.saturating_sub(incoming.tiles.values().map(|v|v.values.capacity()*4).sum())) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -704,7 +716,7 @@ impl GpuDetail {
          cache.tiles=incoming.tiles;
          cache.clock=cache.tiles.values().map(|v|v.touched).max().unwrap_or(0);
          cache.bytes=cache.tiles.values().map(|v|v.values.capacity()*4).sum();
-         cache.input=window;
+         cache.input=window.filter(|w|w.bytes()<=ctx.cache_limit.saturating_sub(cache.bytes));
          cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
          ctx.insert(&mut cache,proof,values);}
         ctx.performance.film_log_blocks=proof_work.film_log_blocks;
@@ -754,7 +766,7 @@ impl GpuDetail {
     }
     fn render_one(&self,pipe:&Pipeline,core:Rect,phase:TilePhase,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
-                  window:&mut Option<SourceWindow>)->Result<(Vec<f32>,bool),DetailError> {
+                  window:&mut Option<RetainedInput>,available:usize)->Result<(Vec<f32>,bool),DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
         let outer=core.expand(self.halo,self.width,self.height);
@@ -770,8 +782,12 @@ impl GpuDetail {
         let input=if let Some(state)=&self.split {
             let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
             let mut error=None;
+            let mut continuation=match window.take() {
+                Some(RetainedInput::Split(v))=>Some(v),
+                _=>None,
+            };
             let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut |[x,y,w,h],prior|{
+                log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut continuation,&mut |[x,y,w,h],prior|{
                     let started=Instant::now();
                     let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
                     let reuse=prior.map(|([x,y,w,h],values)| SourceWindow {
@@ -780,7 +796,7 @@ impl GpuDetail {
                     // No worker contention during proof. The fill may use
                     // the same bounded row workers as a single-pass pan.
                     let data=fill_window(&self.source,self.width,self.height,cell,reuse,cancel,
-                        phase==TilePhase::Fill && crate::preview_experiment::v18());
+                        phase==TilePhase::Fill && crate::preview_experiment::unified());
                     read_ms+=started.elapsed().as_secs_f64()*1000.;
                     data.map_err(|e|error=Some(e)).ok()
                 },&mut ||check_completion(cancel).is_ok())
@@ -789,6 +805,10 @@ impl GpuDetail {
             if let Some(e)=error {return Err(e);}
             match input {
                 Ok(Some(v))=>{
+                    // Only hold the last input when the stage has room through
+                    // the suffix. Never evict a ready tile to retain a raw halo.
+                    *window=continuation.filter(|c|c.bytes()<=available.min(self.cache_limit/2))
+                        .map(RetainedInput::Split);
                     *performance.film_log_blocks.get_or_insert(0)+=log.work.film_log_blocks;
                     *performance.film_log_pixels.get_or_insert(0)+=log.work.film_log_pixels;
                     *performance.film_log_hit_pixels.get_or_insert(0)+=log.work.film_log_hit_pixels;
@@ -802,7 +822,11 @@ impl GpuDetail {
         } else {
             // Keep the first center off the shared fill worker queue.
             let data=if self.original_grid && phase==TilePhase::Fill {
-                read_window(&self.source,self.width,self.height,outer,window.take(),cancel)?
+                let prior=match window.take() {
+                    Some(RetainedInput::Source(v))=>Some(v),
+                    _=>None,
+                };
+                read_window(&self.source,self.width,self.height,outer,prior,cancel)?
             } else {read_rect(&self.source,self.width,self.height,outer,cancel)?};
             read_ms=chain_started.elapsed().as_secs_f64()*1000.;
             data
@@ -884,7 +908,7 @@ impl GpuDetail {
         // Keep at most one successfully validated expanded input, never more
         // than half the stage cache. Small budgets preserve output tiles only.
         if self.original_grid && self.split.is_none() && self.halo>0 && input.capacity()*4<=self.cache_limit/2 {
-            *window=Some(SourceWindow{rect:outer,values:input});
+            *window=Some(RetainedInput::Source(SourceWindow{rect:outer,values:input}));
         }
         Ok((values,can_expand))
     }
@@ -977,14 +1001,18 @@ impl GpuDetail {
                 let payload=self.payload(cell);
                 *performance.tile_cache_misses.as_mut().unwrap()+=1;
                 let mut window=cache.input.take();
-                let (values,_)=self.render_one(pipe,payload,TilePhase::Fill,cancel,&mut performance,&mut window)?;
+                let available=self.cache_limit.saturating_sub(cache.bytes);
+                let (values,_)=self.render_one(pipe,payload,TilePhase::Fill,cancel,&mut performance,&mut window,available)?;
                 let started=Instant::now();
                 copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                 *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
                 check_completion(cancel)?;
                 // Commit the pair only after the output copy and its last
                 // cancellation check. Multi-cell callers keep the entire output LRU.
-                if total==1 {cache.input=window;}
+                if total==1 {
+                    cache.input=window.filter(|w|self.split.is_none() ||
+                        w.bytes()+values.capacity()*4<=available);
+                }
                 self.insert(&mut cache,cell,values);
             }
         }
@@ -1129,7 +1157,7 @@ mod tests {
         // Keep comparison and transfer encoding outside both clocks. Allow
         // independent host processes to counterbalance pipeline warm-up.
         let order=if std::env::var("FILMROOM_TEST_CANDIDATE_FIRST").as_deref()==Ok("1")
-            {[63,31]} else {[31,63]};
+            {[127,63]} else {[63,127]};
         let mut reference=BTreeMap::new();
         let mut prior_proof=None;
         for (stock,route,mm) in [
@@ -1178,7 +1206,7 @@ mod tests {
                 if arm==0 {prior_proof=Some((work[0],work[1]));}
                 else {
                     let (blocks,pixels)=prior_proof.unwrap();
-                    if mask==63 {assert!(work[0]<=blocks && work[1]<=pixels);}
+                    if mask==127 {assert!(work[0]<=blocks && work[1]<=pixels);}
                     else {assert!(blocks<=work[0] && pixels<=work[1]);}
                 }
             }
@@ -2251,7 +2279,7 @@ mod tests {
             assert_eq!(pick(false),(1,2));
             assert_eq!(pick(true),(x as usize/384,y as usize/256));
             assert_eq!(plan(false).1,Some(view));
-            crate::preview_experiment::with_mask(31,||assert_eq!(plan(true).1,Some(view)));
+            crate::preview_experiment::with_mask(63,||assert_eq!(plan(true).1,Some(view)));
             let adjusted=plan(true).1.unwrap();
             assert_eq!((adjusted.w,adjusted.h),(view.w,view.h));
             assert!(adjusted.valid(8192,6144));

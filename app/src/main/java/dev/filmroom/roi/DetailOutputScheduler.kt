@@ -25,6 +25,7 @@ internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,
         demand=rect
         if(region!=null)region.update(key,rect) else cells!!.update(key,rect?.coveringCells(key) ?: emptyList())
     }
+    fun yieldToInteraction(){region?.yieldToInteraction();cells?.setPaused(true)}
     fun setPaused(value:Boolean){region?.setPaused(value);cells?.setPaused(value)}
     fun drawableTiles():List<TileResult> = region?.drawableTiles() ?: cells?.drawableTiles() ?: emptyList()
     fun onTileDrawn(tile:TileResult?=null){region?.onTileDrawn(tile)}

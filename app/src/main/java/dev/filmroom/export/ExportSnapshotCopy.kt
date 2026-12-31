@@ -1,6 +1,10 @@
 package dev.filmroom.export
 
+import java.io.File
 import java.io.FileInputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.attribute.BasicFileAttributes
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -10,6 +14,22 @@ import kotlinx.coroutines.ensureActive
 /** The source descriptor was opened before enqueue. A new import can unlink its path. */
 internal object ExportSnapshotCopy {
     private const val CHUNK = 8L * 1024 * 1024
+
+    /** Capture the file key at open time. Never trust a later path alone:
+     * re-import can replace it with a different file having the same size. */
+    fun fileKey(file: File): Any? = try {
+        Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            .takeIf { it.isRegularFile }?.fileKey()
+    } catch (_: Exception) { null }
+
+    fun link(source: File, destination: File, originalKey: Any?): Boolean {
+        if (originalKey == null) return false
+        try { Files.createLink(destination.toPath(), source.toPath()) }
+        catch (_: Exception) { return false }
+        if (fileKey(destination) == originalKey) return true
+        Files.delete(destination.toPath())
+        return false
+    }
 
     fun copy(
         source: FileInputStream, target: FileOutputStream, expected: Long, job: CoroutineContext,

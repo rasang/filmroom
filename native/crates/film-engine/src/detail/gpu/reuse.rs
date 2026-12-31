@@ -118,7 +118,7 @@ impl Keys {
             return None;
         }
         let stamp = serde_json::to_vec(&(
-            ("original-pass-v3", crate::preview_experiment::v18(), crate::preview_experiment::geometry(),
+            ("original-pass-v4", crate::preview_experiment::unified(), crate::preview_experiment::v18(), crate::preview_experiment::geometry(),
                 crate::preview_experiment::transport(), crate::preview_experiment::fields()),
             ORIGINAL_ALGORITHM,
             spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,
@@ -226,7 +226,7 @@ struct State {
 
 impl State {
     fn remember(&mut self, key:CameraKey, fields:DiffusionScatteredFields) {
-        if !crate::preview_experiment::v18() || !key.matches(&fields) {return;}
+        if !crate::preview_experiment::unified() || !key.matches(&fields) {return;}
         self.history.retain(|(k,_)|k.scatter!=key.scatter);
         self.history.insert(0,(key,fields));
         self.history.truncate(3);
@@ -375,7 +375,7 @@ impl ReuseSlot {
                 }
             }
         }
-        if incoming.fields.is_none() && crate::preview_experiment::v18()
+        if incoming.fields.is_none() && crate::preview_experiment::unified()
             && let Some(new)=keys.camera
             && let Some(i)=s.history.iter().position(|(old,fields)| {
                 old.scatter==new.scatter && old.matches(fields)
@@ -564,6 +564,9 @@ mod tests {
         let b=crate::preview_experiment::with_mask(63,||keys(&c,&pipe));
         assert_ne!(a.linear,b.linear);
         assert_ne!(a.camera.unwrap().scatter,b.camera.unwrap().scatter);
+        let current=keys(&c,&pipe);
+        assert_ne!(current.linear,b.linear);
+        assert_ne!(current.camera.unwrap().scatter,b.camera.unwrap().scatter);
     }
 
     #[test]

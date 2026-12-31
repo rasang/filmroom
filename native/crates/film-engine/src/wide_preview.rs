@@ -281,6 +281,19 @@ pub(crate) struct Work {
 // FilmLog read in the same call. Never copy it into a long-lived cache.
 pub(crate) type PreviousSource = Option<([u32;4], Vec<f32>)>;
 
+/// A serial original-grid session can carry a single allocation from
+/// one clipped patch to the next. The owning stage charges Vec capacity
+/// independently of both execution passes. Never cross the two domains.
+pub(crate) struct Continuation {
+    area: Area,
+    pixels: Vec<f32>,
+    scattered: bool,
+}
+
+impl Continuation {
+    pub(crate) fn bytes(&self) -> usize { self.pixels.capacity()*4 }
+}
+
 fn snake(cells: &mut [Area]) {
     // Turn at the end of each row, instead of returning diagonally to
     // the opposite edge, so consecutive reads can reuse their halos.
@@ -327,16 +340,16 @@ impl Cache {
     // field. It is never handed to a different session or a different grade.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn region(&mut self, pipe:&Pipeline, gpu:&WgpuBackend, fields:&CheckedPreviewFields<DiffusionScatteredFields>,
-        full:[u32;2], [x,y,w,h]:[u32;4], read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
+        full:[u32;2], [x,y,w,h]:[u32;4], continuation:&mut Option<Continuation>, read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool) -> Option<Vec<f32>> {
         if w==0 || h==0 || x.checked_add(w)?>full[0] || y.checked_add(h)?>full[1]
             || u64::from(w)*u64::from(h)>crate::gpu_export::ZOOM_DISPATCH_PIXELS {return None;}
-        self.assemble(pipe,gpu,fields,fields.camera_field(),full,Area{x,y,w,h},read,check)
+        self.assemble(pipe,gpu,fields,fields.camera_field(),full,Area{x,y,w,h},continuation,read,check)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(&mut self,pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScatteredFields,
-        field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
+        field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,continuation:&mut Option<Continuation>,read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
         // An original session may already own its print field. Its log-only
         // prefix uses a pipeline without the enlarger, still enforced by
@@ -394,7 +407,7 @@ impl Cache {
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
             v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None};
         if self.initial.is_none() && self.ordinary.is_none() && geometry && transport
-            && crate::preview_experiment::v18() && crate::preview_experiment::hd()
+            && crate::preview_experiment::unified() && crate::preview_experiment::hd()
         {
             pass.v18=true;
             if pass.settled(step,widest.is_some(),&mut out)? { return Some(out); }
@@ -403,9 +416,10 @@ impl Cache {
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
         // On an empty cache (always true for HD) keep a single streaming pass.
-        let roll_raw=geometry && transport && v18 && self.initial.is_some();
+        let unified=crate::preview_experiment::unified() && self.initial.is_some();
+        let roll_raw=geometry && transport && unified;
         let mut previous_raw=None;
-        let rolling=roll_raw || (ordinary.is_some() && self.initial.is_some());
+        let rolling=roll_raw || (ordinary.is_some() && unified);
         let pin=rolling || ((geometry || ordinary.is_some()) && !self.log.items.is_empty());
         let mut missing=if pin {
             self.log.collect_misses(&mut cells,pass.check,|cell,hit|{
@@ -413,7 +427,30 @@ impl Cache {
                 pass.work.film_log_hit_pixels+=cell.clip(dest).len() as u64;
             })?
         } else {Vec::new()};
-        if rolling { snake(&mut missing); }
+        if rolling {
+            snake(&mut missing);
+            if let Some(prior)=continuation.take().filter(|v|v.scattered==roll_raw) {
+                // A snake and its reverse have identical internal overlaps.
+                // Pick the end nearest the last real miss, ignoring log hits.
+                let reuse=|cell:Area| {
+                    if roll_raw {
+                        let request=cell.expand(raw_halo,full).aligned(full,4);
+                        request.edge_strip(prior.area,12).map_or(0,|(a,_)|a.len())
+                    } else {
+                        let request=cell.expand(front,full);
+                        if request.len()*3>prior.pixels.capacity() {0}
+                        else {request.clip(prior.area).len()}
+                    }
+                };
+                if let (Some(&first),Some(&last))=(missing.first(),missing.last())
+                    && reuse(last)>reuse(first)
+                {
+                    missing.reverse();
+                }
+                if roll_raw { previous_raw=Some((prior.area,prior.pixels)); }
+                else { pass.previous=Some((prior.area.rect(),prior.pixels)); }
+            }
+        }
         for cell in missing.into_iter().chain(cells) {
             if !(pass.check)() {return None;}
             if !pin && let Some(hit)=self.log.get(cell) {
@@ -427,6 +464,13 @@ impl Cache {
             pass.work.film_log_blocks+=1;
             pass.work.film_log_pixels+=cell.len() as u64;
             if schedule.log_bytes!=0 {self.log.put(cell,pixels,schedule.log_bytes);}
+        }
+        if rolling {
+            *continuation=if roll_raw {
+                previous_raw.map(|(area,pixels)|Continuation{area,pixels,scattered:true})
+            } else {
+                pass.previous.map(|([x,y,w,h],pixels)|Continuation{area:Area{x,y,w,h},pixels,scattered:false})
+            };
         }
         Some(out)
     }
@@ -442,7 +486,7 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
     let checked=if crate::preview_experiment::transport() {
         fields.camera.as_ref().filter(|cam|cam.disk.is_none()).and_then(|cam|PreviewCameraField::new(&cam.field))
     } else {None};
-    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut |[x,y,w,h],_|{
+    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut None,&mut |[x,y,w,h],_|{
         let r=Area{x,y,w,h};
         let mut pixels=zeros(r.len()*3)?;
         copy_rgb(input,frame,&mut pixels,r);
@@ -498,7 +542,7 @@ impl Pass<'_> {
             let fields=self.fields;
             let log=self.pipe.export_rgb_tile(&input,r.w,r.h,r.tile(self.full),crop,
                 self.gpu,Some(fields),spektrafilm_gpu::ChainStart::Rgb,None,self.check)?;
-            self.previous=Some((r.rect(),input.into_pixels()));
+            if crate::preview_experiment::unified() {self.previous=Some((r.rect(),input.into_pixels()));}
             return Some(log.data);
         }
         let log=self.pipe.tap_export_log_core(&input,r.w,r.h,r.tile(self.full),crop,

@@ -11,6 +11,9 @@ use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path,Pa
 const OWNER:crate::cache_root_owner::Layout=crate::cache_root_owner::Layout{marker:b"Filmroom owned split FilmLog cache v1\n",files:&["image.bin","proof.bin","pending.proof"]};
 
 pub(crate) const MAX_IMAGE_BYTES:u64=640*1024*1024;
+// 32 KiB buffered writer plus hash state, fixed metadata and temporary
+// digests. Only verification allocates the complete proof grid.
+pub(crate) const WRITER_BYTES:u64=64*1024;
 pub(crate) const MAX_PROOF_BYTES:u64=4*1024*1024;
 /// Proof vector + one <=40,000-pixel RGB32 row + <=1MiB row/hash/key overhead.
 /// Added to the existing 256B/pixel + 96MiB planner, never taken from it.

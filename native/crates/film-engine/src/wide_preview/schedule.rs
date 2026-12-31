@@ -247,7 +247,7 @@ impl Schedule {
         let step=(side-2*radius).min(PATCH)/4*4;
         let log=Grid::choose(base,4,full,proof,visible,radius)
             .widen(step,4,full,proof,visible,radius,false);
-        let log=if initial.is_some() && crate::preview_experiment::v18() {
+        let log=if initial.is_some() && crate::preview_experiment::unified() {
             log.tighten(full,proof,visible,step,radius)
         } else {log};
         Self{log,boxes:Grid::fixed(128),log_bytes:limit,box_bytes:0,row_bytes:0}
@@ -296,7 +296,7 @@ impl Schedule {
             // or populate the host rows. Leave those bytes to FilmLog.
             let dst = step.div_ceil(4) + 2;
             let src = dst.saturating_add(r.saturating_mul(2));
-            let resident = initial.is_some() && crate::preview_experiment::v18()
+            let resident = initial.is_some() && crate::preview_experiment::unified()
                 && crate::preview_experiment::transport()
                 && spektrafilm_gpu::wgpu_backend::WgpuBackend::preview_resident_pair_fits(
                     [src;2], [dst;2], r);
@@ -307,7 +307,7 @@ impl Schedule {
         }
         // Keep the existing box plan. Tightening admits only a subset of
         // each old footprint, so the estimate still holds for every axis.
-        let log=if initial.is_some() && crate::preview_experiment::v18() {
+        let log=if initial.is_some() && crate::preview_experiment::unified() {
             log.tighten(full,proof,visible,step,scatter_halo+80)
         } else {log};
         Self {
@@ -550,7 +550,7 @@ mod tests {
         let proof=Area{x:2976,y:3968,w:496,h:496}.expand(262,full);
         let view=Area{x:2480,y:2976,w:1488,h:1984}.expand(262,full);
         let plan=|radius|Schedule::plan(full,512,proof,Some(view),Some(radius),40,48<<20,SIDE);
-        let prior=crate::preview_experiment::with_mask(61,||plan(265));
+        let prior=crate::preview_experiment::with_mask(63,||plan(265));
         let current=plan(265);
         assert_eq!(current.row_bytes,0);
         assert!(prior.row_bytes>0);

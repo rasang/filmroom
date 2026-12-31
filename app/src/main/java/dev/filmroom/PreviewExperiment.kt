@@ -7,7 +7,8 @@ import kotlin.math.pow
 /** No external parameters, Intents or stored settings control the selection. */
 internal object PreviewExperiment {
     val available get()=BuildConfig.APPLICATION_ID=="dev.filmroom.previewbench"
-    @Volatile private var switches=63
+    @Volatile private var switches=TrialArm.F.bits
+    fun unified()=switches and 64!=0
     fun currentSchedule()=switches and 32!=0
 
     // Trials drain the editor before changing arms. A completion from a
@@ -39,7 +40,7 @@ internal object PreviewExperiment {
     }
 }
 
-internal enum class TrialArm(val bits:Int) { A(31), F(63) }
+internal enum class TrialArm(val bits:Int) { A(63), F(127) }
 
 internal data class PreviewTrial(
     val film:String,val paper:String,val mm:Float,val mist:Boolean,val auto:Boolean=true,val printMist:Boolean=false

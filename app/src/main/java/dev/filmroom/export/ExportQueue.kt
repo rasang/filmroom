@@ -44,7 +44,7 @@ internal class ExportAttemptTiming(
     private var pending:Long?=null
     private val times=linkedMapOf<ExportStageTime,Double>()
     fun mark()=now()
-    fun elapsed(field:ExportStageTime,start:Long,end:Long=now()) {
+    @Synchronized fun elapsed(field:ExportStageTime,start:Long,end:Long=now()) {
         val ms=(end-start)/1_000_000.0
         if(ms in 0.0..604_800_000.0)times[field]=ms
     }
@@ -65,9 +65,23 @@ internal class ExportAttemptTiming(
         worker?.let{elapsed(ExportStageTime.WORKER_COMMIT,it,at)}
         clickNanos?.let{elapsed(ExportStageTime.USER_COMMIT,it,at)}
     }
-    fun finish(done:Boolean):SafeInfo {
-        if(done)clickNanos?.let{elapsed(ExportStageTime.USER_DONE,it)}
+    fun completed() {
+        clickNanos?.let{elapsed(ExportStageTime.USER_COMPLETED,it)}
+    }
+    inline fun <T> measure(field: ExportStageTime, block: () -> T): T {
+        val start = mark()
+        return try { block() } finally { elapsed(field, start) }
+    }
+    @Synchronized fun finish(done:Boolean):SafeInfo {
+        clickNanos?.let { elapsed(if(done) ExportStageTime.USER_DONE else ExportStageTime.USER_STOP,it) }
         return SafeInfo(exportStageTimes=times.toMap())
+    }
+
+    /** Failures and cancellations before a worker took ownership still need
+     * an endpoint, but must never report a media commit or expose a job ID. */
+    fun stopped(outcome: Outcome) {
+        val trace = Diagnostics.begin(Operation.EXPORT_ATTEMPT)
+        Diagnostics.end(trace, outcome, finish(false))
     }
 }
 
@@ -122,6 +136,11 @@ class ExportQueue internal constructor(private val context:Context,private val p
     @Volatile private var activeId:String?=null
     @Volatile private var activeTask:Job?=null
     private val storageLock=kotlinx.coroutines.sync.Mutex()
+    // Keep FIFO capture ownership independent from I/O admission. Only one
+    // source derivative is ever being made, even in a large batch.
+    private val captureLock=kotlinx.coroutines.sync.Mutex()
+    private val derivativeReserve=java.util.concurrent.atomic.AtomicLong(0)
+    private fun diskReserve()=Math.addExact(reservedBytes.get(),derivativeReserve.get())
     private val reservedBytes=java.util.concurrent.atomic.AtomicLong(0)
     private val runLock=kotlinx.coroutines.sync.Mutex()
     private val intakeReady=kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
@@ -188,7 +207,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
         val kind=frozenInputKind(source.linearFile!=null,source.originalWidth,source.originalHeight,size.width,size.height)
         val sourceFile=source.linearFile ?: source.localFile
         // 先持有文件描述符；即使后续导入删除源缓存，回退复制仍有自己的读端。
+        val openingKey=ExportSnapshotCopy.fileKey(sourceFile)
         val opened=sourceFile.inputStream()
+        val sourceKey=openingKey?.takeIf { it == ExportSnapshotCopy.fileKey(sourceFile) }
         val preview=runCatching{thumbnail?.let { borrowed ->
             val scale=minOf(1.0,480.0/maxOf(borrowed.width,borrowed.height))
             val small=Bitmap.createScaledBitmap(borrowed,maxOf(1,(borrowed.width*scale).toInt()),maxOf(1,(borrowed.height*scale).toInt()),true)
@@ -197,7 +218,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         }}.getOrNull()
         val generation=currentCoroutineContext()[ExportIntakeGeneration]?.generation ?: pauseGeneration.get()
         intakes.incrementAndGet()
-        val task=captureScope.async(start=CoroutineStart.LAZY) {storageLock.withLock {
+        val task=captureScope.async(start=CoroutineStart.LAZY) {captureLock.withLock {
             if (stop?.get() == true) throw CancellationException("Batch cancelled")
             val dir=store.directory(id);check(dir.mkdirs())
             val snapshot=File(dir,when(kind){"LINEAR"->"input.rgb";"LINEAR_SOURCE"->"source.rgb";else->"source.image"})
@@ -207,23 +228,40 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 store.update(draft);accepted=true;runCatching{onAccepted(draft)}
                 if (stop?.get() == true) throw CancellationException("Batch cancelled")
                 beforeCapture(draft)
-                val bytes=opened.channel.size()
-                val captureReserve=bytes+64L*1024*1024+reservedBytes.get()
-                encodedCache.trimForReserve(captureReserve){android.os.StatFs(dir.path).availableBytes}
-                processing.trimCacheForReserve(captureReserve)
-                if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw EngineException(EngineFailure.STORAGE)
-                val snapshotStarted=timing.mark()
-                val linked=runCatching{Files.createLink(snapshot.toPath(),sourceFile.toPath());true}.getOrDefault(false)
-                if (linked) FileOutputStream(snapshot, true).use { it.fd.sync() }
-                else FileOutputStream(snapshot).use { out ->
-                    ExportSnapshotCopy.copy(opened, out, bytes, currentCoroutineContext())
+                storageLock.withLock {
+                    val bytes=opened.channel.size()
+                    val snapshotStarted=timing.mark()
+                    val linked=ExportSnapshotCopy.link(sourceFile,snapshot,sourceKey)
+                    // A hard link owns the existing inode. Charge for a full
+                    // additional file only on actual descriptor-copy fallback.
+                    val captureReserve=Math.addExact(if(linked) 0L else bytes,64L*1024*1024+reservedBytes.get())
+                    encodedCache.trimForReserve(captureReserve){android.os.StatFs(dir.path).availableBytes}
+                    processing.trimCacheForReserve(captureReserve)
+                    if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw EngineException(EngineFailure.STORAGE)
+                    if (linked) FileOutputStream(snapshot, true).use { it.fd.sync() }
+                    else {
+                        check(snapshot.createNewFile())
+                        FileOutputStream(snapshot).use { out ->
+                            ExportSnapshotCopy.copy(opened, out, bytes, currentCoroutineContext())
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    check(snapshot.length()==bytes)
+                    if(kind!="ENCODED")check(bytes==source.originalWidth.toLong()*source.originalHeight*12)
+                    timing.elapsed(ExportStageTime.SNAPSHOT,snapshotStarted)
+                    // Reserve the two private JPEGs and their manifests before
+                    // releasing the lock. Worker admission includes this until
+                    // the actual bytes are visible to StatFs.
+                    derivativeReserve.set(32L*1024*1024)
                 }
-                currentCoroutineContext().ensureActive();check(snapshot.length()==bytes);if(kind!="ENCODED")check(bytes==source.originalWidth.toLong()*source.originalHeight*12)
-                timing.elapsed(ExportStageTime.SNAPSHOT,snapshotStarted)
                 val sourcePreviewStarted=timing.mark()
-                // The private capture is already capped at 480 on its longest edge.
                 preview?.let { bitmap ->
-                    FileOutputStream(File(dir,"original-preview.jpg")).use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,85,it));it.fd.sync()}
+                    val thumbnailFile=File(dir,"original-preview.jpg")
+                    try {
+                        FileOutputStream(thumbnailFile).use{check(bitmap.compress(Bitmap.CompressFormat.JPEG,85,it));it.fd.sync()}
+                    } catch(c:CancellationException){throw c}
+                    catch(_:Exception){thumbnailFile.delete()}
+                    catch(_:OutOfMemoryError){thumbnailFile.delete()}
                 }
                 // Preserve every source format from our immutable input, not an edited thumbnail.
                 // A missing optional preview must not prevent the original photo export.
@@ -234,12 +272,14 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 catch(c:CancellationException){throw c}
                 catch(_:Exception){RawSourcePreviewStore.clear(dir)}
                 catch(_:OutOfMemoryError){RawSourcePreviewStore.clear(dir)}
+                currentCoroutineContext().ensureActive()
+                derivativeReserve.set(0)
                 timing.elapsed(ExportStageTime.SOURCE_PREVIEW,sourcePreviewStarted)
                 val startupBlocked=startupGate?.state?.value is StartupRecoveryGate.State.Failed
                 val paused=generation!=pauseGeneration.get() || startupBlocked
                 draft.copy(state=if(paused)ExportJobState.PAUSED else ExportJobState.PENDING,message=if(startupBlocked)STARTUP_BLOCKED_MESSAGE else if(paused)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b)else null,messageUi=if(startupBlocked)UiMessage.of(R.string.text_31912f0eff0f)else if(paused)UiMessage.of(R.string.text_bb72ee12ba8b)else null,inputReady=true).also{ready->
+                    timing.captured()
                     if(!paused) {
-                        timing.captured()
                         synchronized(timings) {
                             if(timings.size>=128)timings.remove(timings.keys.first())
                             timings[id]=timing
@@ -247,17 +287,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     }
                     store.completeInput(ready)
                     durable=true
+                    if(paused)timing.stopped(Outcome.ABANDONED)
                     intakeReady.trySend(Unit)
                     runCatching{onEnqueued(ready)}
                 }
             } catch(t:Throwable) {
                 if(!durable)withContext(NonCancellable) {
                     synchronized(timings){timings.remove(id)}
+                    timing.stopped(if(t is CancellationException)Outcome.CANCELLED else Outcome.FAILED)
                     if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else if(stop?.get()==true)old.copy(state=ExportJobState.CANCELLED,message=null,messageUi=null) else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
                     else dir.deleteRecursively()
                 }
                 throw t
-            }
+            } finally { derivativeReserve.set(0) }
         }}
         captures[id]=task
         task.invokeOnCompletion{try{runCatching{opened.close()};preview?.recycle()}finally{intakes.decrementAndGet();captures.remove(id)}}
@@ -290,6 +332,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         fun retain(job: ExportJob) = allowResume && job.batch != null && job.canRetry
         if(store.historyReserved(id))return
         captures[id]?.cancelAndJoin()
+        synchronized(timings){timings.remove(id)}?.stopped(Outcome.CANCELLED)
         storageLock.withLock {
         val task=synchronized(activeLock) {
             if(store.get(id)?.state==ExportJobState.COMPLETED)return@synchronized null
@@ -316,7 +359,11 @@ class ExportQueue internal constructor(private val context:Context,private val p
         return PauseRequest(generation,jobs.value.filter{it.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY)}.map{it.id}.toSet())
     }
     fun applyPause(request:PauseRequest) {
-        request.ids.forEach{id->store.change(id){if(it.requestGeneration<request.generation && it.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY))it.copy(state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b),messageUi=UiMessage.of(R.string.text_bb72ee12ba8b))else it}}
+        request.ids.forEach{id->
+            val job=store.change(id){if(it.requestGeneration<request.generation && it.state in setOf(ExportJobState.PENDING,ExportJobState.RETRY))it.copy(state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b),messageUi=UiMessage.of(R.string.text_bb72ee12ba8b))else it}
+            if(job?.state==ExportJobState.PAUSED && job.requestGeneration<request.generation)
+                synchronized(timings){timings.remove(id)}?.stopped(Outcome.ABANDONED)
+        }
     }
     fun pauseWaiting()=applyPause(requestPause())
     /** 服务返回前等待 native 退出；不会只取消 Kotlin 等待而留下后台写盘线程。 */
@@ -408,7 +455,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 else if(initial.requestGeneration!=pauseGeneration.get()) {update{it.copy(state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b),messageUi=UiMessage.of(R.string.text_bb72ee12ba8b))};false}
                 else {previewAttempt=runCatching{ScanPreviewStore.begin(dir)}.getOrNull();update{it.copy(state=ExportJobState.RUNNING,message=null,messageUi=null)};true}
             }
-            if(!accepted)return
+            if(!accepted) {
+                timing.stopped(if(store.get(id)?.state==ExportJobState.CANCELLED)Outcome.CANCELLED else Outcome.ABANDONED)
+                return
+            }
             trace=Diagnostics.begin(Operation.EXPORT_ATTEMPT,SafeInfo(width=renderWidth,height=renderHeight))
             previewAttempt?.let{negativeDiagnostics=NegativePreviewDiagnostics(dir,it)}
             if(initial.liveEffect!=null) {
@@ -431,8 +481,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val sourceSnapshot=File(dir,when(initial.inputKind){"LINEAR"->"input.rgb";"RAW","LINEAR_SOURCE"->"source.rgb";else->"source.image"})
                 if (initial.inputKind in setOf("LINEAR", "LINEAR_SOURCE", "RAW")) {
                     try {
-                        RawSourcePreviewStore.completeLinearPreview(dir, initial, sourceSnapshot) {
-                            NativeWorkReservations.snapshot(context)
+                        timing.measure(ExportStageTime.REMAINING_PREVIEW) {
+                            RawSourcePreviewStore.completeLinearPreview(dir, initial, sourceSnapshot) {
+                                NativeWorkReservations.snapshot(context)
+                            }
                         }
                     } catch (c: CancellationException) {
                         throw c
@@ -454,7 +506,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val sourceHasher=EncodedSourceHash(initial.inputKind,
                     if(initial.inputKind=="LINEAR")initial.width else initial.sourceWidth,
                     if(initial.inputKind=="LINEAR")initial.height else initial.sourceHeight,sourceHashNanoTime)
-                val eligible = encodedCache.enabled && initial.liveEffect == null && EncodedExportIdentity.supported(initial)
+                val presentation = if (encodedCache.enabled && initial.liveEffect == null && EncodedExportIdentity.supported(initial))
+                    optionalCache { EncodedExportIdentity.presentation(initial, captureMetadata) } else null
                 // On a cold cache, plan while reading the large immutable source. Finish the
                 // digest before rendering and recheck the bytes before publishing a cache entry.
                 fun validatedDigest(job:kotlin.coroutines.CoroutineContext):String? {
@@ -462,29 +515,36 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     return try { sourceHasher.hash(sourceSnapshot){job.ensureActive()} }
                     finally { timing.elapsed(ExportStageTime.SOURCE_HASH,start) }
                 }
-                val (sourceDigest, coldPlan) = if (eligible && sourceSnapshot.length() >= 8L * 1024 * 1024 &&
-                    !encodedCache.hasEntry()) coroutineScope {
+                val (sourceDigest, coldPlan) = if (presentation != null && sourceSnapshot.length() >= 8L * 1024 * 1024 &&
+                    !encodedCache.mayMatch(presentation)) coroutineScope {
                     val digest = async(Dispatchers.IO) {
                         val worker = currentCoroutineContext()
                         optionalCache { validatedDigest(worker) }
                     }
-                    val plan = storageLock.withLock { processing.plan(initial.width, initial.height, initial.parameters) }
+                    val plan = timing.measure(ExportStageTime.PLAN) { processing.plan(initial.width, initial.height, initial.parameters) }
                     digest.await() to plan
                 } else {
-                    optionalCache { if (eligible) validatedDigest(cacheJob) else null } to null
+                    optionalCache { if (presentation != null) validatedDigest(cacheJob) else null } to null
                 }
-                val lookupIdentity=if(sourceDigest!=null && coldPlan==null)optionalCache {processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)}else null
+                val lookupIdentity=if(sourceDigest!=null && coldPlan==null)optionalCache {
+                    timing.measure(ExportStageTime.LOOKUP) {
+                        processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)
+                    }
+                }else null
                 if(lookupIdentity!=null)optionalCache {
-                    val key=EncodedExportIdentity.key(initial,checkNotNull(sourceDigest),lookupIdentity,captureMetadata)
+                    val key=checkNotNull(presentation).bind(checkNotNull(sourceDigest),lookupIdentity)
                     storageLock.withLock {
                         encodedCache.acquire(key)?.use { lease ->
                             // Destination, transactional metadata replacement, and MediaStore copy.
                             val required=64L*1024*1024+3*lease.bytes+2*PhotoMetadata.BUDGET
-                            processing.trimCacheForReserve(required)
-                            if(android.os.StatFs(dir.path).availableBytes>=required) {
+                            val admission=required+derivativeReserve.get()
+                            processing.trimCacheForReserve(admission)
+                            if(android.os.StatFs(dir.path).availableBytes>=admission) {
                                 val target=File(dir,"codec-reused-${java.util.UUID.randomUUID()}.${initial.format.extension}")
                                 val reuseWork=MeasuredStageWork(1,listOf("copy")){p->progress(p)}.also{it.start()}
-                                lease.copyTo(target,{d,t->reuseWork.report("copy",d,t)}){cacheJob.ensureActive()}
+                                timing.measure(ExportStageTime.REPLAY) {
+                                    lease.copyTo(target,{d,t->reuseWork.report("copy",d,t)}){cacheJob.ensureActive()}
+                                }
                                 reuseWork.finish("copy")
                                 reusedPayload=target;reservedBytes.set(required)
                                 val backend=org.json.JSONObject(lease.receipt).optJSONObject("probe")?.optString("backend")
@@ -495,10 +555,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 var freshlyPreparedInput=false
                 if(reusedPayload==null) {
+                val plan=coldPlan ?: timing.measure(ExportStageTime.PLAN) {
+                    if(preImaging==null)processing.plan(initial.width,initial.height,initial.parameters)
+                    else processing.planPreImaging(preImaging.outputWidth,preImaging.outputHeight,initial.parameters,PreImagingInput.nativeJson(preImaging,input))
+                }
                 storageLock.withLock {
-                    val pre=initial.border?.takeIf{initial.parameters.preImagingBorder}
-                    val plan=if(pre==null)coldPlan ?: processing.plan(initial.width,initial.height,initial.parameters)
-                        else processing.planPreImaging(pre.outputWidth,pre.outputHeight,initial.parameters,PreImagingInput.nativeJson(pre,input))
+                    val pre=preImaging
                     val sourceReady=input.length()==initial.width.toLong()*initial.height*12
                     val inputAndNative=if(pre!=null)PreImagingInput.nativeAndPendingSourceDiskBytes(plan,pre,sourceReady)
                         else if(sourceReady)ExportStoragePolicy.afterInput(plan)else ExportStoragePolicy.beforeInput(plan)
@@ -510,9 +572,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                             (if(hasPresentation)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L) + 8L*1024*1024
                     } else 0L
                     val required=inputAndNative+plan.checkpointReserveBytes+hdrDisk+(initial.border?.let{BorderExportPolicy.additionalDiskBytes(it)+(if(initial.parameters.preImagingBorder)PreImagingInput.additionalDiskBytes(it) else 0L)} ?: initial.crop?.let{CropCompositor.additionalDiskBytes(it,initial.parameters.imprint.enabled)} ?: 0L)
-                    encodedCache.trimForReserve(required){android.os.StatFs(dir.path).availableBytes}
-                    processing.trimCacheForReserve(required)
-                    if(!ExportStoragePolicy.hasSpace(android.os.StatFs(dir.path).availableBytes,required))throw EngineException(EngineFailure.STORAGE)
+                    val admission=required+derivativeReserve.get()
+                    encodedCache.trimForReserve(admission){android.os.StatFs(dir.path).availableBytes}
+                    processing.trimCacheForReserve(admission)
+                    if(!ExportStoragePolicy.hasSpace(android.os.StatFs(dir.path).availableBytes,admission))throw EngineException(EngineFailure.STORAGE)
                     reservedBytes.set(required)
                 }
                 val needsInput=input.length()!=initial.width.toLong()*initial.height*12
@@ -561,15 +624,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val onNativeProgress:(EngineProgress)->Unit={p->
                     if(!previewAttempted && p.display.stage==6 && p.scanPreview!=null && previewAttempt!=null){
                         previewAttempted=true
+                        val scanStarted=timing.mark()
                         try {BorderMemoryAdmission.withBudget(ScanPreviewStore.WORKING_BYTES,{NativeWorkReservations.snapshot(context)}){
                             ScanPreviewStore.publish(dir,checkNotNull(previewAttempt),p.scanPreview,initial,borderProvider){previewContext.ensureActive()}
                         }}catch(c:CancellationException){throw c}catch(_:Exception){}catch(_:OutOfMemoryError){}
+                        finally { timing.elapsed(ExportStageTime.SCAN,scanStarted) }
                     }
                     progress(p.display,fromNative=true)
                 }
-                output=if(generatedHdr && !separateHdrRender)processing.renderHdr(nativeInput,renderWidth,renderHeight,initial.parameters,dir,reservedBytes.get(),pre?.let{PreImagingInput.nativeJson(it,input)},true,onNativeProgress)
-                    else if(pre==null)processing.renderReserved(nativeInput,initial.width,initial.height,initial.parameters,dir,reservedBytes.get(),onNativeProgress)
-                    else processing.renderPreImaging(nativeInput,pre.outputWidth,pre.outputHeight,initial.parameters,dir,reservedBytes.get(),PreImagingInput.nativeJson(pre,input),onNativeProgress)
+                output=timing.measure(ExportStageTime.RENDER) {
+                    if(generatedHdr && !separateHdrRender)processing.renderHdr(nativeInput,renderWidth,renderHeight,initial.parameters,dir,diskReserve(),pre?.let{PreImagingInput.nativeJson(it,input)},true,onNativeProgress)
+                    else if(pre==null)processing.renderReserved(nativeInput,initial.width,initial.height,initial.parameters,dir,diskReserve(),onNativeProgress)
+                    else processing.renderPreImaging(nativeInput,pre.outputWidth,pre.outputHeight,initial.parameters,dir,diskReserve(),PreImagingInput.nativeJson(pre,input),onNativeProgress)
+                }
                 if(separateHdrRender)companionInput=nativeInput
                 }
                 val hasComposition=reusedPayload==null && hasPresentation
@@ -593,14 +660,16 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val prepared:(ExportResult)->Unit={result->timing.prepared();update{it.copy(mediaUri=result.uri.toString(),outputName=result.displayName)}}
                 val committed:(ExportResult)->Unit={result->timing.committed();update{it.copy(mediaUri=result.uri.toString(),outputName=result.displayName,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e0cc395f6b84),messageUi=UiMessage.of(R.string.text_e0cc395f6b84))}}
                 if(reusedPayload!=null) {
-                    repository.exportEncodedPayload(checkNotNull(reusedPayload),initial.outputWidth,initial.outputHeight,initial.format,
+                    timing.measure(ExportStageTime.SAVE) {
+                        repository.exportEncodedPayload(checkNotNull(reusedPayload),initial.outputWidth,initial.outputHeight,initial.format,
                         initial.parameters.outputColorSpace,captureMetadata,checkNotNull(exportRecord.exportMillis),prepared,committed,cacheSourceBackend=reusedBackend,
                         onMetadataWarning={warning->update{it.copy(metadataWarning=warning)}},onWork=onTailWork)
+                    }
                 } else {
                 val render=checkNotNull(output)
                 val extended=if(separateHdrRender) {
                     val hdrStarted=timing.mark()
-                    processing.renderHdr(checkNotNull(companionInput),renderWidth,renderHeight,initial.parameters,dir,reservedBytes.get(),
+                    processing.renderHdr(checkNotNull(companionInput),renderWidth,renderHeight,initial.parameters,dir,diskReserve(),
                         preImaging?.let{PreImagingInput.nativeJson(it,input)},false){progress->
                         val display=progress.display
                         val done=(display.displayStage.coerceIn(1,6)-1)*100+(display.displayPercent ?: 0)
@@ -679,13 +748,13 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     val completion=processing.completedEncodedReuseIdentity() ?: return@optionalCache null
                     if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)!=completion.identity)return@optionalCache null
                     if(sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()}!=sourceDigest)return@optionalCache null
-                    val key=EncodedExportIdentity.key(initial,sourceDigest,completion.identity,captureMetadata)
+                    val key=checkNotNull(presentation).bind(sourceDigest,completion.identity)
                     storageLock.withLock {
                         pngCacheStream=encodedCache.beginStream(key,completion.receipt){bytes,write->
                             // Never wait while holding the cache monitor: intake takes these locks
                             // in the opposite order. A busy intake merely drops this optional tee.
                             if(!storageLock.tryLock())false else try {
-                                if(android.os.StatFs(dir.path).availableBytes<Math.addExact(reservedBytes.get(),bytes.toLong()))false
+                                if(android.os.StatFs(dir.path).availableBytes<Math.addExact(diskReserve(),bytes.toLong()))false
                                 else {cacheJob.ensureActive();write();true}
                             }finally{storageLock.unlock()}
                         }
@@ -707,7 +776,8 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         update{it.copy(mediaUri=uri.toString(),outputName=saved.asset.image.file.name,livePublishedUris=saved.publishedUris.map{u->u.toString()},livePublishedNames=saved.asset.parts.map{it.file.name},liveOutputSize=actualSize)}
                     }
                     timing.elapsed(ExportStageTime.LIVE_PAIR,pairStart)
-                } else repository.exportLinear(encodingInput,initial.outputWidth,initial.outputHeight,initial.format,initial.quality,
+                } else timing.measure(ExportStageTime.SAVE) {
+                    repository.exportLinear(encodingInput,initial.outputWidth,initial.outputHeight,initial.format,initial.quality,
                     onPrepared=prepared,
                     onCommitted=committed,
                     outputColorSpace=initial.parameters.outputColorSpace,
@@ -736,13 +806,14 @@ class ExportQueue internal constructor(private val context:Context,private val p
                             // which became quarantined during presentation/encoding.
                             if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)!=completion.identity)return@optionalCache null
                             if(sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()}!=sourceDigest)return@optionalCache null
-                            val key=EncodedExportIdentity.key(initial,sourceDigest,completion.identity,captureMetadata)
+                            val key=checkNotNull(presentation).bind(sourceDigest,completion.identity)
                             storageLock.withLock {
-                                cacheTicket=encodedCache.stage(key,encoded,completion.receipt,reservedBytes.get(),{android.os.StatFs(dir.path).availableBytes}){cacheJob.ensureActive()}
+                                cacheTicket=encodedCache.stage(key,encoded,completion.receipt,diskReserve(),{android.os.StatFs(dir.path).availableBytes}){cacheJob.ensureActive()}
                                 timing.elapsed(ExportStageTime.CACHE_STAGE,stageStarted)
                             }
                         }
                     })
+                }
                 currentCoroutineContext().ensureActive()
                 optionalCache {
                     if(pngCacheStream?.canFinish()==true && pngCompletion!=null && sourceDigest!=null) {
@@ -762,14 +833,17 @@ class ExportQueue internal constructor(private val context:Context,private val p
             withContext(NonCancellable+Dispatchers.IO) {
                 synchronized(activeLock) { update{it.copy(state=ExportJobState.COMPLETED)} }
                 outcome=Outcome.SUCCESS
+                timing.completed()
                 tailWork?.finish("publish")
                 store.get(id)?.mediaUri?.let { uri->
                     val diagnostic=Diagnostics.begin(Operation.FINAL_PREVIEW)
-                    val saved=runCatching{finalThumbnailWriter?.invoke(uri,dir) ?: saveFinalThumbnail(uri,dir)}.isSuccess
+                    val saved=timing.measure(ExportStageTime.FINAL_THUMBNAIL) {
+                        runCatching{finalThumbnailWriter?.invoke(uri,dir) ?: saveFinalThumbnail(uri,dir)}.isSuccess
+                    }
                     Diagnostics.end(diagnostic,if(saved)Outcome.SUCCESS else Outcome.FAILED)
                 }
                 output?.delete();output=null
-                val clean=cleanup(id)
+                val clean=timing.measure(ExportStageTime.CLEANUP){ cleanup(id) }
                 update{it.copy(state=ExportJobState.COMPLETED,progress=ExportDisplayProgress(8,if(clean)1 else 0,1,measured=tailWork!=null),message=listOfNotNull(if(clean)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1bd91a7d0c53)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_598870cac16e),it.metadataWarning).joinToString("；"),messageUi=UiMessage.of(if(clean)R.string.text_1bd91a7d0c53 else R.string.text_598870cac16e))}
             }
         } catch(c:CancellationException) {
@@ -786,7 +860,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 if(current.liveEffect!=null && verification.isFailure) {
                     update{it.copy(state=ExportJobState.PAUSED,failure=ExportJobFailure.RECOVERY_INVALID,message=dev.filmroom.i18n.L10n.text(R.string.text_801eccbf436d),messageUi=UiMessage.of(R.string.text_801eccbf436d))}
                 }
-                else if(committed!=null){update{it.copy(state=ExportJobState.COMPLETED,message=listOfNotNull(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1bd91a7d0c53),it.metadataWarning).joinToString("；"),messageUi=UiMessage.of(R.string.text_1bd91a7d0c53))};cleanup(id)}
+                else if(committed!=null){outcome=Outcome.SUCCESS;timing.completed();update{it.copy(state=ExportJobState.COMPLETED,message=listOfNotNull(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1bd91a7d0c53),it.metadataWarning).joinToString("；"),messageUi=UiMessage.of(R.string.text_1bd91a7d0c53))};cleanup(id)}
                 else if(current.state==ExportJobState.CANCELLED){cleanup(id);update{it.copy(message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a37778f17c5f),messageUi=UiMessage.of(R.string.text_a37778f17c5f))}}
                 else update{it.copy(state=ExportJobState.PAUSED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_3df4e91da12d),messageUi=UiMessage.of(R.string.text_3df4e91da12d))}
             }

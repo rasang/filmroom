@@ -6,9 +6,10 @@ import org.junit.Test
 
 class PreviewTrialTest {
     @Test fun oldAndNewArmsAreCounterbalanced() {
-        assertEquals(31,TrialArm.A.bits)
-        assertEquals(63,TrialArm.F.bits)
-        assertEquals(32,TrialArm.A.bits xor TrialArm.F.bits)
+        assertEquals(63,TrialArm.A.bits)
+        assertEquals(127,TrialArm.F.bits)
+        assertEquals(64,TrialArm.A.bits xor TrialArm.F.bits)
+        assertTrue(PreviewExperiment.unified() && PreviewExperiment.currentSchedule())
         assertEquals(PreviewTrial.order(0),PreviewTrial.order(1).reversed())
         assertEquals(PreviewTrial.common.size,PreviewTrial.common.map{it.tag}.distinct().size)
         assertTrue(PreviewTrial.common.map{it.mm}.containsAll(listOf(8f,18.08f,18.64f,35f,120f)))

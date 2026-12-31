@@ -885,8 +885,8 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             });
             // Retain the historical unsplit control and compare the new
             // in-place scatter against the already staged HD implementation.
-            let (prior,p0,t0)=run(31);
-            let (new,b,t1)=run(63);
+            let (prior,p0,t0)=run(63);
+            let (new,b,t1)=run(127);
             assert!(t1.is_some());
             let (mut worst,mut sum,mut delta)=(0f32,0f64,0u8);
             for (&x,&y) in prior.iter().zip(&new) {
