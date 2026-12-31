@@ -91,6 +91,24 @@ impl Area {
     fn rect(self)->[u32;4] { [self.x,self.y,self.w,self.h] }
 }
 
+// Raw contributes the untouched center plus full/half-grid kernels.
+// Quarter-grid components get their own exact, absolutely aligned boxes.
+fn supports(components:&[spektrafilm_gpu::HalationComponentGpu])->Option<(u32,Option<u32>)> {
+    let mut raw=0;
+    let mut widest=None;
+    for s in components.iter().flat_map(|v|v.sigma_px) {
+        let d=spektrafilm_gpu::optical_blur_factor(s);
+        let r=spektrafilm_gpu::back_reflection_fir_radius(s/d as f32)?;
+        match d {
+            1=>raw=raw.max(r),
+            2=>raw=raw.max((r+2)*d),
+            4=>widest=Some(r.max(widest.unwrap_or(0))),
+            _=>return None,
+        }
+    }
+    Some((raw,widest))
+}
+
 fn zeros(len:usize)->Option<Vec<f32>> {
     let mut v=Vec::new();
     v.try_reserve_exact(len).ok()?;
@@ -222,19 +240,14 @@ impl Cache {
             }
         }
         let geometry=crate::preview_experiment::geometry() && physical;
+        let (raw_halo,widest)=if geometry {
+            supports(&pipe.gpu_physical_components(full[0],full[1])?.0)?
+        } else {(76,None)};
         let mut out=zeros(dest.len()*3)?;
         let schedule=if let Some(plan)=self.schedule {
             plan
         } else {
             let plan=if geometry {
-                let (components,_,_)=pipe.gpu_physical_components(full[0],full[1])?;
-                let mut widest=None;
-                for s in components.iter().flat_map(|v|v.sigma_px) {
-                    if spektrafilm_gpu::optical_blur_factor(s)==4 {
-                        let radius=spektrafilm_gpu::back_reflection_fir_radius(s/4.)?;
-                        widest=Some(radius.max(widest.unwrap_or(0)));
-                    }
-                }
                 Schedule::plan(full,step,dest,self.initial,widest,scatter_halo,self.limit)
             } else {
                 let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
@@ -245,8 +258,13 @@ impl Cache {
             plan
         };
         self.work=Work::default();
+        let transport=crate::preview_experiment::transport();
+        // Reuse only immutable constants within this prefix. Scratch planes
+        // and mapped readbacks are released before the following endpoint.
+        #[cfg(not(feature="resource-audit"))]
+        let _constants=(physical && transport).then(||gpu.preview_constants_scope());
         let mut pass=Pass{pipe,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
-            schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport:crate::preview_experiment::transport()};
+            schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo};
         let mut cells=schedule.log.cells(dest,full);
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
@@ -309,6 +327,7 @@ struct Pass<'a> {
     geometry:bool,
     transport:bool,
     scatter_halo:u32,
+    raw_halo:u32,
 }
 
 impl Pass<'_> {
@@ -450,7 +469,9 @@ impl Pass<'_> {
             }
             Some(plane)
         };
-        let term=if WgpuBackend::preview_pair_fits([area.w,area.h],[w,h],radius) {
+        let term=if WgpuBackend::preview_pair_fits([area.w,area.h],[w,h],radius)
+            || (self.transport && WgpuBackend::preview_resident_pair_fits([area.w,area.h],[w,h],radius))
+        {
             let input=plane(self,area)?;
             self.gpu.preview_physical_pair(&input,[area.w,area.h],[x-area.x,y-area.y,w,h],
                 reduced,self.check,[k as u32,channel as u32])?
@@ -531,17 +552,7 @@ impl Pass<'_> {
         let (components,scale,normalize)=self.pipe.gpu_physical_components(self.full[0],self.full[1])?;
         // Below the quarter-resolution threshold sigma < 24. This covers
         // the full ceil(3*sigma) FIR plus box and interpolation neighbours.
-        let mut support=76;
-        if self.geometry {
-            support=0;
-            for s in components.iter().flat_map(|v|v.sigma_px) {
-                let d=spektrafilm_gpu::optical_blur_factor(s);
-                if d==4 {continue;}
-                let r=spektrafilm_gpu::back_reflection_fir_radius(s/d as f32)?;
-                support=support.max(if d==1 {r} else {(r+2)*d});
-            }
-        }
-        let source=cell.expand(support,self.full).aligned(self.full,4);
+        let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
         let raw=self.scatter(source,false)?;
         let mut sums=zeros(cell.len()*3)?;
         for (k,component) in components.iter().enumerate() {

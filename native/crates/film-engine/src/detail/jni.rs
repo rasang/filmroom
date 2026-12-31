@@ -267,14 +267,12 @@ fn original_center(x: jint, y: jint) -> Result<Option<(u32, u32)>, &'static str>
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeUpdateOriginalFocus(
-    _: JNIEnv<'_>, _: JObject<'_>, session: jlong, operation: jlong, x: jint, y: jint,
-) -> jni::sys::jboolean {
-    catch_unwind(|| {
-        let (Ok(s), Ok(op), Ok(center)) = (id(session), id(operation), original_center(x, y)) else {
-            return false;
-        };
-        bridge::update_original_focus(s, op, center)
-    }).unwrap_or(false) as jni::sys::jboolean
+    env: JNIEnv<'_>, _: JObject<'_>, session: jlong, operation: jlong, x: jint, y: jint,
+) -> jstring {
+    reply(env, "originalFocus", |_| {
+        let accepted=bridge::update_original_focus(id(session)?,id(operation)?,original_center(x,y)?);
+        Ok(json!({"ok":true,"code":"OK","outputValid":false,"accepted":accepted}))
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeCancel(

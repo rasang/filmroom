@@ -188,6 +188,12 @@ class PreviewNativeContractHostTest {
             return PreviewNativeContract.refinedOutputMatches(result,w,edge,budget,external,edge,
                 stagedZoom=staged,dualDiffusion=dual,printDiffusionActive=printActive)
         }
+        assertTrue(accepts(edge=1536,core=312))
+        assertFalse(accepts(edge=1536,core=312,wide=false))
+        assertFalse(accepts(edge=1536,core=312,delta=-1))
+        assertFalse(accepts(edge=1536,core=312,printActive=true))
+        assertFalse(accepts(edge=1536,core=312){it.put("sourceHalo",299)})
+        assertFalse(accepts(edge=1536,core=312){it.put("negativeBytes",1)})
         assertTrue(accepts(core=312)) // optical prefix peak
         assertTrue(accepts(square=true,core=312))
         assertTrue(accepts(square=true,wide=false,pre=384,core=180)) // Front peak

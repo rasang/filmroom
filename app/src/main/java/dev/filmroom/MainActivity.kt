@@ -75,6 +75,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlin.math.roundToInt
 
 class MainActivity:ComponentActivity() {
+    private var previewBench:PreviewBench?=null
     private var startupUpdateUi:dev.filmroom.update.UpdateSettingsUi?=null
     private var zoomFrames:dev.filmroom.roi.ZoomFrameController?=null
     private var zoomExporting=false
@@ -283,6 +284,7 @@ class MainActivity:ComponentActivity() {
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if(previewBench?.stop()==true)return
                 if (filmGuide.skip()) return
                 filmStory?.let { it.dismiss(); return }
                 if (storyRequest?.isActive == true) { storyRequest?.cancel(); return }
@@ -326,7 +328,7 @@ class MainActivity:ComponentActivity() {
             }
         }
     }
-    override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){filmPickerCache.clear();zoomFrames?.releaseForPressure();dev.filmroom.border.BorderCatalog.clearCache();if(::photo.isInitialized){model.trimRefinedCache();photo.releaseDetail()}}}
+    override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)previewBench?.stop();if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){filmPickerCache.clear();zoomFrames?.releaseForPressure();dev.filmroom.border.BorderCatalog.clearCache();if(::photo.isInitialized){model.trimRefinedCache();photo.releaseDetail()}}}
     override fun onStart(){super.onStart();if(::photo.isInitialized)photo.setForeground(!model.filmPickerExpanded);if(::histogram.isInitialized)histogram.setForeground(true)}
     override fun onResume(){
         super.onResume()
@@ -341,7 +343,7 @@ class MainActivity:ComponentActivity() {
     }
     override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)dev.filmroom.ui.EditorSystemBars.apply(this)}
     override fun onMultiWindowModeChanged(inMultiWindowMode:Boolean,newConfig:android.content.res.Configuration){super.onMultiWindowModeChanged(inMultiWindowMode,newConfig);dev.filmroom.ui.EditorSystemBars.apply(this);if(::photo.isInitialized && renderedTwoPane!=landscapeEditor){recreate();return};androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)}
-    override fun onPause(){if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
+    override fun onPause(){previewBench?.stop();if(::homeMotionButton.isInitialized)HomeLiveIconPulse.reset(homeMotionButton);detailForeground=false;homeMotionChooser?.dismiss();homeMotionHeld=false;homeMotionRequestedAutoplay=false;pauseHomeMotion();zoomFrames?.foreground(false);model.setPrewarmForeground(false);model.setPreviewForeground(false);if(::photo.isInitialized)photo.finishCompositionGesture();detailForeground=false;if(::detailLoading.isInitialized)detailLoading.visibility=View.INVISIBLE;super.onPause()}
     override fun onDestroy(){
         if (::filmGuide.isInitialized) filmGuide.hide()
         clearFilmStory()
@@ -416,6 +418,12 @@ class MainActivity:ComponentActivity() {
         editorHost=FrameLayout(this).apply{addView(root,FrameLayout.LayoutParams(-1,-1))}
         filmGuide = FilmGuidePresenter(editorHost, root, model.filmGuide, ::prepareGuidedStory)
         setContentView(editorHost)
+        if(PreviewExperiment.available)editorHost.post {
+            if(!isDestroyed && !isFinishing && ::photo.isInitialized && previewBench==null)
+                previewBench=PreviewBench(this,editorHost,model,photo,zoomFrames,
+                    ready={detailForeground && !dragging && !liveOwnsViewport() && !zoomExporting &&
+                        !model.filmPickerExpanded && model.filmGuide.step==null})
+        }
         // Keep seven semantic touch targets; use compact visual glyphs and spend spare
         // space at group boundaries, rather than squeezing seven painted tiles together.
         fun toolbarGlyph(view:Button,label:String,icon:Int) {
@@ -1075,7 +1083,10 @@ class MainActivity:ComponentActivity() {
             if(lastBitmap!==shown){
                 photo.onNextPreviewDraw=null
                 if(!s.compare && shown!=null && shown===s.rendered)s.renderedDiagnosticContext?.let { diagnostic ->
-                    photo.onNextPreviewDraw={drawn->if(drawn===shown)diagnostic.timing?.nextDraw(diagnostic)}
+                    photo.onNextPreviewDraw={drawn->if(drawn===shown){
+                        diagnostic.timing?.nextDraw(diagnostic)
+                        previewBench?.draw(diagnostic.kind.name,s.renderedParameters)
+                    }}
                 }
                 photo.bitmap=shown;lastBitmap=shown
                 if(!s.compare && shown!=null && shown===s.rendered)s.renderedDiagnosticContext?.let(model::previewBound)

@@ -603,6 +603,97 @@ mod tests {
     }
 
     #[test]
+    fn original_maximum_is_independent_of_camera_filter_but_bound_to_the_front() {
+        let (mut c, mut pipe) = fixture();
+        pipe.params.film_render.halation.boost_ev = 1.;
+        let first = keys(&c, &pipe);
+        assert!(first.maximum.is_some());
+        assert!(first.camera.unwrap().highlight);
+        c.params.diffusion_filter = "off".into();
+        c.params.diffusion_size = 2.;
+        c.params.print_exposure_ev += 0.25;
+        c.params.brightness_ev -= 0.4;
+        pipe.params.camera.diffusion_filter.active = false;
+        let off = keys(&c, &pipe);
+        assert!(off.camera.is_none());
+        assert_eq!(first.maximum, off.maximum);
+        let edits: &[fn(&mut DetailConfig)] = &[
+            |v| v.source_revision.push('x'),
+            |v| v.mapping_revision.push('y'),
+            |v| v.data_revision.push('z'),
+            |v| v.params.film_stock = "kodak_portra_160".into(),
+            |v| v.params.film_exposure_ev += 0.2,
+            |v| v.params.highlight_boost_ev += 0.5,
+            |v| v.params.preview_metering.as_mut().unwrap().ev += 0.2,
+            |v| v.params.seed += 1,
+            |v| v.width -= 1,
+        ];
+        for edit in edits {
+            let mut changed = c.clone();
+            edit(&mut changed);
+            assert_ne!(keys(&changed, &pipe).maximum, first.maximum);
+        }
+        let different = |stamp, assets, grid, pixels, adapter, binding| {
+            Keys::new(&c, &pipe, stamp, assets, grid, pixels, [330, 322, 348], adapter, binding)
+                .unwrap().maximum
+        };
+        let stamp = Stamp([1; 7]);
+        assert_ne!(different(Stamp([2; 7]), [1;32], [1024,1024], 1<<20, "gpu", 128<<20), first.maximum);
+        assert_ne!(different(stamp, [9;32], [1024,1024], 1<<20, "gpu", 128<<20), first.maximum);
+        assert_ne!(different(stamp, [1;32], [1023,1024], 1<<20, "gpu", 128<<20), first.maximum);
+        assert_ne!(different(stamp, [1;32], [1024,1024], 1<<19, "gpu", 128<<20), first.maximum);
+        assert_ne!(different(stamp, [1;32], [1024,1024], 1<<20, "other", 128<<20), first.maximum);
+        assert_ne!(different(stamp, [1;32], [1024,1024], 1<<20, "gpu", 64<<20), first.maximum);
+        crate::preview_experiment::with_mask(0, || assert!(keys(&c, &pipe).maximum.is_none()));
+        pipe.params.camera.pixel_size_um_override = Some(5.);
+        assert_ne!(keys(&c, &pipe).maximum, first.maximum);
+        pipe.params.film_render.halation.boost_ev = 0.;
+        assert_eq!(keys(&c, &pipe).maximum, None);
+    }
+
+    #[test]
+    fn original_maximum_and_highlighted_camera_survive_filter_toggle_only_after_proof() {
+        let (mut c, mut pipe) = fixture();
+        pipe.params.film_render.halation.boost_ev = 1.;
+        let on = keys(&c, &pipe);
+        let key = on.camera.unwrap();
+        let slot = Arc::new(ReuseSlot::new(Path::new("fixture"), 48*MIB).unwrap());
+        let (lease, cold) = slot.take(on, MIB).unwrap();
+        assert!(cold.maximum.is_none());
+        let field = fields(key);
+        let ptr = field.camera.as_ref().unwrap().field.as_ptr();
+        lease.park(field, Tiles::new());
+        c.params.diffusion_filter = "off".into();
+        pipe.params.camera.diffusion_filter.active = false;
+        let off = keys(&c, &pipe);
+        for _ in 0..2 {
+            let (lease, warm) = slot.take(off, MIB).unwrap();
+            assert_eq!(warm.maximum, Some(10.));
+            assert!(warm.fields.is_none() && warm.front.is_none());
+            lease.park(DiffusionScatteredFields {highlight_max_raw: Some(10.), ..Default::default()}, Tiles::new());
+            let s = slot.state.lock().unwrap();
+            assert!(s.spare.is_some() && s.small.is_none());
+        }
+        let (lease, warm) = slot.take(on, MIB).unwrap();
+        assert_eq!(warm.maximum, Some(10.));
+        assert_eq!(warm.fields.unwrap().camera.unwrap().field.as_ptr(), ptr);
+        drop(lease);
+        c.params.film_exposure_ev += 0.2;
+        let edited = keys(&c, &pipe);
+        let (late, cold) = slot.take(edited, MIB).unwrap();
+        assert!(cold.maximum.is_none());
+        let (invalid, _) = slot.take(edited, MIB).unwrap();
+        late.park(DiffusionScatteredFields {highlight_max_raw:Some(99.), ..Default::default()}, Tiles::new());
+        invalid.park(DiffusionScatteredFields {highlight_max_raw:Some(f32::NAN), ..Default::default()}, Tiles::new());
+        let (expired, cold) = slot.take(edited, MIB).unwrap();
+        assert!(cold.maximum.is_none());
+        slot.retire().unwrap();
+        expired.park(DiffusionScatteredFields {highlight_max_raw:Some(9.), ..Default::default()}, Tiles::new());
+        let s = slot.state.lock().unwrap();
+        assert!(s.spare.is_none() && s.maxima.iter().all(|entry|entry.is_none()));
+    }
+
+    #[test]
     fn original_cache_moves_the_field_and_bounds_actual_capacity() {
         let (mut c, mut pipe) = fixture();
         let first = keys(&c, &pipe);

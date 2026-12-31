@@ -838,6 +838,14 @@ impl WgpuBackend {
         export_tiles::begin(&self.device, bytes)
     }
 
+    /// Physical preview kernels and uniforms only. No input, output, scratch
+    /// or staging plane survives a tile, including on cancellation.
+    #[cfg(not(feature = "resource-audit"))]
+    #[must_use]
+    pub fn preview_constants_scope(&self) -> impl Drop + use<> {
+        export_tiles::constants(&self.device)
+    }
+
     /// Fill an independent mapped buffer while another tile is running.
     /// This does not touch the queue, encode commands, poll the device or
     /// borrow a resident buffer. Only the export thread submits GPU work.
@@ -1328,6 +1336,18 @@ impl WgpuBackend {
             && u64::from(kw)*(u64::from(h)+u64::from(kh))*(2*u64::from(r)+1)<=64_000_000
     }
 
+    /// Each axis can be split at any output sample without changing its
+    /// reduction. Keep the same input limit and fence every 64 million taps.
+    /// Larger work stays on the ordinary separately cropped strip route.
+    pub fn preview_resident_pair_fits([w,h]:[u32;2], [kw,kh]:[u32;2], r:u32) -> bool {
+        let pixels = u64::from(w) * u64::from(h);
+        let taps = 2 * u64::from(r) + 1;
+        !cfg!(feature = "resource-audit") && kw > 0 && kh > 0 && kw <= w && kh <= h
+            && pixels <= 512*1024 && 48*pixels + 16*taps + 4096 <= 32<<20
+            && taps <= 64_000_000
+            && u64::from(kw) * (u64::from(h) + u64::from(kh)) <= 8 * (64_000_000 / taps)
+    }
+
     // The audit build traces the two ordinary axis submissions separately.
     #[cfg(feature="resource-audit")]
     pub fn preview_physical_pair(&self, _data:&[f32], _extent:[u32;2], _crop:[u32;4],
@@ -1343,7 +1363,7 @@ impl WgpuBackend {
         use wgpu::BufferBindingType::{Storage,Uniform};
         use wgpu::BufferUsages as U;
         let r=crate::back_reflection_fir_radius(sigma)?;
-        if !Self::preview_pair_fits([w,h],[kw,kh],r) || x.checked_add(kw)?>w || y.checked_add(kh)?>h
+        if !Self::preview_resident_pair_fits([w,h],[kw,kh],r) || x.checked_add(kw)?>w || y.checked_add(kh)?>h
             || data.len()!=w as usize*h as usize || !self.is_healthy() || !checkpoint()
             || !crate::finite_f32(data) {return None;}
         let kernel_size=(2*u64::from(r)+1)*4;
@@ -1351,26 +1371,27 @@ impl WgpuBackend {
         let binding=self.max_storage_buffer_binding_size().min(self.device.limits().max_buffer_size);
         if (pixels*4).max(kernel_size)>binding || 48*pixels+4*kernel_size+4096>32<<20 {return None;}
         let limit=self.device.limits().max_compute_workgroups_per_dimension;
-        let gx=point_dispatch_groups(u64::from(kw)*u64::from(h),limit)?;
-        let gy=point_dispatch_groups(u64::from(kw)*u64::from(kh),limit)?;
+        point_dispatch_groups(u64::from(kw)*u64::from(h),limit)?;
+        point_dispatch_groups(u64::from(kw)*u64::from(kh),limit)?;
         let weights=physical_fir_kernel(sigma.max(0.01),r);
         if !checkpoint() {return None;}
-        let execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+        let mut execution=self.acquire_dispatch_while(&mut *checkpoint)?;
         if !self.is_healthy() {return None;}
         let read=Storage{read_only:true};
         let pipeline=self.cached_pipeline(include_str!("../../spektrafilm-shaders/wgsl/preview_halation_axis.wgsl"),
             &[Uniform,read,read,Storage{read_only:false}]);
-        let init=|contents:&[u8],usage|self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor{
-            label:Some("preview_axis"),contents,usage});
         let buf=|size,usage|self.device.census_create_buffer(&wgpu::BufferDescriptor {
             label:Some("preview_axis"),size,usage,mapped_at_creation:false});
-        let a=init(bytemuck::cast_slice(data),U::STORAGE|U::COPY_SRC);
+        let a=self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label:Some("preview_axis"), contents:bytemuck::cast_slice(data), usage:U::STORAGE|U::COPY_SRC});
         let mapped=self.device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-        let b=buf(u64::from(kw*h)*4,U::STORAGE|U::COPY_DST|if mapped {U::MAP_READ} else {U::empty()});
-        let k=init(bytemuck::cast_slice(&weights),U::STORAGE);
+        let b=buf(u64::from(kw*h)*4,U::STORAGE|U::COPY_DST|U::COPY_SRC|if mapped {U::MAP_READ} else {U::empty()});
+        let k=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+            label:Some("preview_blur_kernel"), contents:bytemuck::cast_slice(&weights), usage:U::STORAGE});
         let reflect=u32::from(sigma<3.);
-        let bind=|p:[u32;8],src:&AuditBuffer,dst:&AuditBuffer|{
-            let params=init(bytemuck::cast_slice(&p),U::UNIFORM);
+        let bind=|p:[u32;12],src:&AuditBuffer,dst:&AuditBuffer|{
+            let params=self.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                label:Some("preview_axis_params"), contents:bytemuck::cast_slice(&p), usage:U::UNIFORM});
             self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
                 label:Some("preview_axis_pair"),layout:&pipeline.layout,entries:&[
                     AuditBindGroupEntry{binding:0,resource:params.as_entire_binding()},
@@ -1379,19 +1400,12 @@ impl WgpuBackend {
                     AuditBindGroupEntry{binding:3,resource:dst.as_entire_binding()},
                 ]})
         };
-        let horizontal=bind([w,h,r,1,reflect,x,kw,h],&a,&b);
-        let vertical=bind([kw,h,r,0,reflect,y,kw,kh],&b,&a);
-        let mut encoder=self.device.audit_create_command_encoder(&Default::default());
-        for (bg,n) in [(&horizontal,gx),(&vertical,gy)] {
-            let mut pass=encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0,bg,&[]);
-            pass.dispatch_workgroups(n,1,1);
-        }
         let size=u64::from(kw*kh)*4;
         let staging=(!mapped).then(||buf(size,U::COPY_DST|U::MAP_READ));
         let target=staging.as_ref().unwrap_or(&b);
-        encoder.copy_buffer_to_buffer(&a,0,target,0,size);
+        let cap=64_000_000/(2*r+1);
+        let total=kw*(h+kh);
+        let fence=(total>cap).then(||buf(4,U::COPY_DST|U::MAP_READ));
         struct Restore(Option<BlurWaitContext>);
         impl Drop for Restore {
             fn drop(&mut self){THREAD_BLUR_CONTEXT.with(|v|v.set(self.0));}
@@ -1399,18 +1413,55 @@ impl WgpuBackend {
         let _restore=Restore(THREAD_BLUR_CONTEXT.with(|v|v.replace(Some(BlurWaitContext {
             component,channel,radius:r,width:w,height:h,horizontal:None,
         }))));
-        failure_trace::reset();
-        THREAD_WAIT_SNAPSHOT.with(|v|v.set(None));
-        let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
-            start:std::time::Instant::now(),completed:false};
-        let mut submission=self.submit_tracked(encoder.finish());
+        let mut done=0;
+        while done<total {
+            let mut encoder=self.device.audit_create_command_encoder(&Default::default());
+            let end=total.min(done+cap);
+            while done<end {
+                let horizontal=done<kw*h;
+                let count=if horizontal {end.min(kw*h)-done} else {end-done};
+                let bg=if horizontal {
+                    bind([w,h,r,1,reflect,x,kw,h,done,count,0,0],&a,&b)
+                } else {
+                    bind([kw,h,r,0,reflect,y,kw,kh,done-kw*h,count,0,0],&b,&a)
+                };
+                let mut pass=encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline.pipeline);
+                pass.set_bind_group(0,&bg,&[]);
+                pass.dispatch_workgroups(count.div_ceil(POINT_WORKGROUP_SIZE),1,1);
+                done+=count;
+            }
+            let (completed,bytes)=if done==total {
+                encoder.copy_buffer_to_buffer(&a,0,target,0,size);
+                (target,size)
+            } else {
+                let f=fence.as_ref()?;
+                encoder.copy_buffer_to_buffer(if done<=kw*h {&b} else {&a},0,f,0,4);
+                (f,4)
+            };
+            failure_trace::reset();
+            THREAD_WAIT_SNAPSHOT.with(|v|v.set(None));
+            let mut attempt=ResidentBatchAttempt{stage:ResidentStage::Halation,
+                start:std::time::Instant::now(),completed:false};
+            let mut submission=self.submit_tracked(encoder.finish());
+            let slice=completed.slice(..bytes);
+            let (tx,rx)=std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
+            self.await_maps(&rx,1);
+            submission.complete();
+            attempt.completed=true;
+            Self::record_batch(ResidentStage::Halation,attempt.start.elapsed().as_secs_f64()*1000.);
+            if done==total {break;}
+            completed.unmap();
+            // No encoder is pending. Keep both planes exclusively owned by
+            // this invocation while the slider may preempt at this fence.
+            drop(submission);
+            drop(execution);
+            if !checkpoint() {return None;}
+            execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+            if !self.is_healthy() {return None;}
+        }
         let slice=target.slice(..size);
-        let (tx,rx)=std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read,move |s|{let _=tx.send(s);});
-        self.await_maps(&rx,1);
-        submission.complete();
-        attempt.completed=true;
-        Self::record_batch(ResidentStage::Halation,attempt.start.elapsed().as_secs_f64()*1000.);
         let result:Vec<f32>=bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         target.unmap();
         drop(execution);
@@ -1442,7 +1493,7 @@ impl WgpuBackend {
             || point_dispatch_groups(u64::from(count), self.device.limits().max_compute_workgroups_per_dimension).is_none()
             || !crate::finite_f32(data) { return None; }
         let kernel = physical_fir_kernel(sigma, radius);
-        let params = [width, height, radius, u32::from(horizontal), u32::from(sigma < 3.0), start, ow, oh];
+        let params = [width, height, radius, u32::from(horizontal), u32::from(sigma < 3.0), start, ow, oh, 0, count, 0, 0];
         let zeros = vec![0u8; count as usize * 4];
         if !checkpoint() { return None; }
         struct ContextGuard(Option<BlurWaitContext>);
@@ -8977,6 +9028,12 @@ mod resident_dispatch_tests {
         let pair = WgpuBackend::preview_pair_fits;
         assert_eq!(pair([512,512],[500,500],4), !cfg!(feature="resource-audit"));
         assert!(!pair([512,512],[500,500],128));
+        let split = WgpuBackend::preview_resident_pair_fits;
+        assert_eq!(split([512,512],[500,500],128), !cfg!(feature="resource-audit"));
+        assert!(!split([512,512],[500,500],2048));
+        assert!(!split([1024,513],[1,1],1));
+        assert!(!split([100,10],[101,1],1));
+        assert!(!split([0,8],[0,0],u32::MAX));
         assert!(!pair([1024,513],[1,1],1));
         assert!(!pair([100,10],[101,1],1));
         assert!(!pair([0,8],[0,0],u32::MAX));
@@ -8995,6 +9052,31 @@ mod resident_dispatch_tests {
                                      (1,1,u32::MAX), (u32::MAX,u32::MAX,u32::MAX)] {
             assert_eq!(lines(span, kept, radius), None);
         }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    #[test]
+    #[ignore = "requires serialized Vulkan execution window"]
+    fn real_gpu_preview_halation_axis_split_keeps_intermediate_and_cancels_between_fences() {
+        let gpu = WgpuBackend::new().expect("Vulkan required");
+        let _constants = gpu.preview_constants_scope();
+        let [w,h] = [401, 383];
+        let sigma = 36.;
+        let r = crate::back_reflection_fir_radius(sigma).unwrap();
+        assert!(!WgpuBackend::preview_pair_fits([w,h], [w,h], r));
+        assert!(WgpuBackend::preview_resident_pair_fits([w,h], [w,h], r));
+        let data: Vec<f32> = (0..w*h).map(|i| (i*19%139) as f32/47. - 0.25).collect();
+        let first = gpu.physical_blur_axis(&data,w,h,sigma,true,32<<20,&mut ||true).unwrap();
+        let expected = gpu.physical_blur_axis(&first,w,h,sigma,false,32<<20,&mut ||true).unwrap();
+        let run = |check:&mut dyn FnMut()->bool| gpu.preview_physical_pair(
+            &data,[w,h],[0,0,w,h],sigma,check,[1,0]);
+        let before = gpu.thread_submits();
+        assert!(run(&mut || gpu.thread_submits() == before).is_none());
+        assert_eq!(gpu.thread_submits(), before + 1);
+        let result = run(&mut || true).unwrap();
+        assert_eq!(gpu.thread_submits(), before + 3);
+        assert_eq!(result.len(), expected.len());
+        assert!(result.iter().zip(expected).all(|(a,b)| a.to_bits() == b.to_bits()));
     }
 
     #[cfg(not(feature = "resource-audit"))]

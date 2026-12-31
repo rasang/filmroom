@@ -4719,6 +4719,76 @@ mod resident_contract_tests {
     }
 
     #[test]
+    fn preview_front_maximum_reuse_is_opt_in_validated_and_cancellable() {
+        let mut pipe = pipe();
+        pipe.params.film_render.halation.boost_ev = 0.65;
+        let backend = Probe::default();
+        let known = |pipe: &Pipeline, maximum, active| {
+            pipe.diffusion_scattered_fields_gpu_preview_streamed_optimized(
+                [19, 11], [13, 7], 128, |_, _, _, _| panic!("unexpected full-frame read"),
+                || active, &backend, |_| panic!("no camera field"), None, Some(maximum))
+        };
+        for bad in [f32::NAN, -1., f32::INFINITY] {
+            assert!(known(&pipe, bad, true).is_none());
+        }
+        assert!(known(&pipe, 0.7, false).is_none());
+        for value in [0., 0.7] {
+            assert_eq!(known(&pipe, value, true).unwrap().highlight_max_raw, Some(value));
+        }
+        assert!(backend.calls.lock().unwrap().is_empty());
+        let mut read_pixels = 0;
+        let result = pipe.diffusion_scattered_fields_gpu_preview_bounded_optimized(
+            [19, 11], [13, 7], 128, |x, y, w, h| {
+                read_pixels += w*h;
+                Some(vec![(x+y+w+h) as f32; (w*h*3) as usize])
+            }, || true, &backend).unwrap();
+        assert_eq!(read_pixels, 19*11);
+        assert_eq!(result.highlight_max_raw, Some(30.));
+        pipe.params.film_render.halation.boost_ev = 0.;
+        pipe.params.film_render.halation.headroom_ev = 0.;
+        assert!(known(&pipe, 0.7, true).is_none());
+    }
+
+    #[cfg(all(feature="wgpu-backend",not(feature="resource-audit")))]
+    #[test]
+    fn real_gpu_prepared_preview_boosted_field_matches_f64_and_known_maximum() {
+        let Some(gpu) = spektrafilm_gpu::wgpu_backend::WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let mut pipe = pipe();
+        pipe.params.camera.diffusion_filter.active = true;
+        pipe.params.film_render.halation.boost_ev = 0.7;
+        pipe.params.film_render.halation.back_reflection = true;
+        pipe.params.camera.auto_exposure = true;
+        pipe.params.camera.preview_metered_ev = Some(0.23);
+        pipe.params.gpu_render_mode = crate::params::GpuRenderMode::Optimized;
+        let size = [1541, 51];
+        let [w, h] = size;
+        let read = |x, y, width, height| {
+            Some((y..y+height).flat_map(|r| (x..x+width).flat_map(move |c|
+                [(c%17) as f32/11., (r%9) as f32/19., (c*r%47) as f32/28.])).collect())
+        };
+        let control = pipe.diffusion_scattered_fields_gpu_preview_bounded(
+            size, [w, 31], u64::from(w * 31), read, || true, &gpu).unwrap();
+        let reference = control.camera.unwrap();
+        for known in [None, control.highlight_max_raw] {
+            let mut count = 0;
+            let mut captured = false;
+            let out = pipe.diffusion_scattered_fields_gpu_preview_streamed_optimized(
+                size, [w, 31], u64::from(w * 31),
+                |x, y, tw, th| { count += tw*th; read(x, y, tw, th) },
+                || true, &gpu, |_| captured = true, None, known).unwrap();
+            assert!(captured);
+            assert_eq!(count, w*h * if known.is_some() {1} else {2});
+            assert_eq!(out.highlight_max_raw, control.highlight_max_raw);
+            let camera = out.camera.unwrap();
+            assert_eq!(reference.field.len(), camera.field.len());
+            assert!(reference.field.iter().zip(camera.field).all(|(a,b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
     fn preview_front_never_captures_unaligned_highlight_or_enlarger_work() {
         let mut pipe = pipe();
         pipe.params.camera.diffusion_filter.active = true;

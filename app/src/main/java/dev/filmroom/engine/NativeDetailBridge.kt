@@ -14,6 +14,7 @@ interface DetailNativeApi {
     fun nativeRegion(sessionId:Long,operationId:Long,x:Int,y:Int,width:Int,height:Int,output:ByteBuffer):String = throw UnsupportedOperationException("Region ABI unavailable")
     fun nativeTileRgba8(sessionId:Long,operationId:Long,cellX:Int,cellY:Int,output:ByteBuffer):String = throw UnsupportedOperationException("RGBA8 ABI unavailable")
     fun nativeRegionRgba8(sessionId:Long,operationId:Long,x:Int,y:Int,width:Int,height:Int,output:ByteBuffer):String = throw UnsupportedOperationException("RGBA8 ABI unavailable")
+    fun nativeUpdateOriginalFocus(sessionId:Long,operationId:Long,x:Int,y:Int):String = throw UnsupportedOperationException("Focus ABI unavailable")
     fun nativeCancel(sessionId:Long,operationId:Long):String
     fun nativeReleaseOperation(sessionId:Long,operationId:Long):String
     fun nativeDestroy(sessionId:Long):String
@@ -30,6 +31,7 @@ object NativeDetailBridge:DetailNativeApi {
     external override fun nativeRegion(sessionId:Long,operationId:Long,x:Int,y:Int,width:Int,height:Int,output:ByteBuffer):String
     external override fun nativeTileRgba8(sessionId:Long,operationId:Long,cellX:Int,cellY:Int,output:ByteBuffer):String
     external override fun nativeRegionRgba8(sessionId:Long,operationId:Long,x:Int,y:Int,width:Int,height:Int,output:ByteBuffer):String
+    external override fun nativeUpdateOriginalFocus(sessionId:Long,operationId:Long,x:Int,y:Int):String
     external override fun nativeCancel(sessionId:Long,operationId:Long):String
     external override fun nativeReleaseOperation(sessionId:Long,operationId:Long):String
     external override fun nativeDestroy(sessionId:Long):String

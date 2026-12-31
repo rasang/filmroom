@@ -16,8 +16,11 @@ android {
     defaultConfig { applicationId = "dev.filmroom"; minSdk = 29; targetSdk = 35; versionCode = 122; versionName = "1.0.24.1"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     // Opt-in side-by-side installation for UI QA. Regular builds keep the release identity.
     val previewInstall = providers.gradleProperty("filmroomUiReview").orNull == "true"
+    val previewBench = providers.gradleProperty("filmroomPreviewBench").orNull == "true"
+    require(!previewInstall || !previewBench)
+    if (previewBench) defaultConfig.applicationId = "dev.filmroom.previewbench"
     if (previewInstall) defaultConfig.applicationId = "dev.filmroom.review2"
-    defaultConfig.manifestPlaceholders["launcherName"] = if (previewInstall) "Filmroom UI 2" else "@string/app_name"
+    defaultConfig.manifestPlaceholders["launcherName"] = if (previewBench) "Filmroom 测速" else if (previewInstall) "Filmroom UI 2" else "@string/app_name"
     // Optional distribution ABI filter; default source build retains both tested ABIs.
     providers.gradleProperty("filmroomAbi").orNull?.let { abi ->
         require(abi in setOf("arm64-v8a", "x86_64")) { "Unsupported filmroomAbi" }
@@ -203,6 +206,7 @@ val verifyPreviewContinuity by tasks.registering(Test::class) {
         "dev.filmroom.roi.OriginalPrefetchTest",
         "dev.filmroom.roi.DirectOriginalHostTest",
         "dev.filmroom.PreviewSchedulingHostTest",
+        "dev.filmroom.PreviewTrialTest",
     ), classesPerFork = 3)
     // Never overlap two Android simulation workers during a release build.
     mustRunAfter(verifySavedPresetCompatibility)

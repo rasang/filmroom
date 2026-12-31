@@ -26,6 +26,9 @@ enum class DetailNativeMetric(val id:String,val count:Boolean=false,val stage:In
     WORKER_QUEUE_MS("workerQueueMs"), ADMIT_MS("admitMs"), OUTPUT_MS("outputMs"),
     VALIDATION_MS("validationMs"), MAIN_HANDOFF_MS("mainHandoffMs"), PREFETCH_USED("prefetchUsed",true),
     BUSY_RETRIES("busyRetries",true),
+    FILM_LOG_BLOCKS("filmLogBlocks",true), FILM_LOG_PIXELS("filmLogPixels",true),
+    FILM_LOG_HIT_PIXELS("filmLogHitPixels",true), SCATTER_PIXELS("scatterPixels",true),
+    BOX_PIXELS("boxPixels",true), REUSED_ROWS("reusedRows",true), MAXIMUM_HITS("maximumHits",true),
     CAMERA_FIELD_HITS("cameraFieldHits",true), CAMERA_FRONT_HITS("cameraFrontHits",true),
     SPECTRAL_HITS("spectralHits",true), CALIBRATION_HITS("calibrationHits",true),
     LINEAR_TILES_RESTORED("linearTilesRestored",true), LONGEST_WAIT_MS("longestWaitMs"),
@@ -51,6 +54,10 @@ data class DetailMemorySample(val capacityMiB:Int,val reservedMiB:Int,val budget
 /** DIRECT can still hit the retained optical fields. Use CAMERA_FIELD_HITS to distinguish that case. */
 enum class DetailEntry { DIRECT, WARM_IN_PROGRESS, WARM_READY }
 data class DetailVisibleRequest(val entry:DetailEntry,val waitMs:Long,val upWaitMs:Long?=null)
+/** Only grid-cell distances and a coverage fraction, never image positions. */
+data class DetailPlacementSample(val predictedGapCells:Int,val proofGapCells:Int,val coveragePermille:Int) {
+    internal fun valid()=predictedGapCells in 0..65535 && proofGapCells in 0..65535 && coveragePermille in 0..1000
+}
 data class DetailTimingSnapshot(
     val attempt:Long,val context:Long,val kind:DetailAttemptKind,val offsets:Map<DetailTimingPoint,Long>,val terminal:DetailTimingTerminal,
     val backend:DetailActualBackend?=null,val quality:DetailActualQuality?=null,val reason:DetailBackendReason?=null,
@@ -58,8 +65,20 @@ data class DetailTimingSnapshot(
     val sourceRoute:DetailSourceRoute?=null,val width:Int?=null,val height:Int?=null,val failure:DetailDiagnosticFailure?=null,val suppressed:Long=0,
     val sourceCacheHit:Boolean?=null,val retirementReason:DetailRetirementReason?=null,val nativeMetrics:Map<DetailNativeMetric,Double> = emptyMap(),
     val viewportCells:Int?=null,val reusedCells:Int?=null,val memory:DetailMemorySample?=null,val visibleRequest:DetailVisibleRequest?=null,
+    val viewportRevision:Long?=null,val panUpWaitMs:Long?=null,val placement:DetailPlacementSample?=null,
 ) {
-    fun fields():Map<String,Any> = buildMap {
+    // Even all stages at their individual maxima must fit a 4096-byte
+    // DiagnosticEvent. Shorten only repeated enum prefixes on outlier rows.
+    fun fields():Map<String,Any> {
+        val full=fullFields()
+        if(full.size<65 || full.entries.sumOf{it.key.length+it.value.toString().length+2}<=3500)return full
+        return full.mapKeys{(key,_)->when {
+            key.startsWith("detailTiming") -> "dt"+key.removePrefix("detailTiming")
+            key.startsWith("detailNative") -> "dn"+key.removePrefix("detailNative")
+            else -> key
+        }}
+    }
+    private fun fullFields():Map<String,Any> = buildMap {
         if(attempt>0)put("detailAttempt",attempt);if(context>0)put("detailContext",context)
         put("detailKind",kind.name);put("detailTerminal",terminal.name)
         offsets.forEach{(k,v)->if(v in 0..604_800_000L)put("detailTiming"+k.name,v)}
@@ -78,22 +97,31 @@ data class DetailTimingSnapshot(
             put("detailReusedCells",reusedCells)
             // Keep all existing viewport offsets relative to the first patch request.
             // A stale/partial view must never contribute a complete draw sample.
-            visibleRequest?.takeIf{it.waitMs in 0..604_800_000L}?.let{ request->
+            viewportRevision?.takeIf{it>0}?.let{put("detailViewportRevision",it)}
+            placement?.takeIf{it.valid()}?.let{
+                put("detailPredictionGapCells",it.predictedGapCells)
+                put("detailProofGapCells",it.proofGapCells)
+                put("detailPredictionCoveragePermille",it.coveragePermille)
+            }
+            fun totals(prefix:String,wait:Long) {
+                fun total(point:DetailTimingPoint,key:String) {
+                    offsets[point]?.takeIf{it in 0..604_800_000L-wait}?.let{put(prefix+key,wait+it)}
+                }
+                total(DetailTimingPoint.CENTER_DRAW,"ToCenterMs")
+                if(terminal==DetailTimingTerminal.DRAW_CALLBACK)
+                    total(DetailTimingPoint.FIRST_DRAW,"ToCompleteMs")
+            }
+            val request=visibleRequest?.takeIf{it.waitMs in 0..604_800_000L}
+            if(request!=null) {
                 put("detailEntry",request.entry.name)
                 put("detailRequestWaitMs",request.waitMs)
-                fun totals(prefix:String,wait:Long) {
-                    fun total(point:DetailTimingPoint,key:String) {
-                        offsets[point]?.takeIf{it in 0..604_800_000L-wait}?.let{put(prefix+key,wait+it)}
-                    }
-                    total(DetailTimingPoint.CENTER_DRAW,"ToCenterMs")
-                    if(terminal==DetailTimingTerminal.DRAW_CALLBACK)
-                        total(DetailTimingPoint.FIRST_DRAW,"ToCompleteMs")
-                }
                 totals("detailRequest",request.waitMs)
-                request.upWaitMs?.takeIf{it in 0..604_800_000L}?.let{
-                    put("detailUpWaitMs",it)
-                    totals("detailUp",it)
-                }
+            }
+            val up=if(visibleRequest!=null)request?.upWaitMs else panUpWaitMs
+            up?.takeIf{it in 0..604_800_000L}?.let{
+                if(request==null)put("detailPan",true)
+                put("detailUpWaitMs",it)
+                totals("detailUp",it)
             }
         }
         if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)memory?.takeIf{it.valid()}?.let{
@@ -119,16 +147,23 @@ data class DetailTimingSnapshot(
             val wait=f["detailRequestWaitMs"]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}
             val up=f["detailUpWaitMs"]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}
             val visible=if(entry!=null && wait!=null && reused!=null)DetailVisibleRequest(entry,wait,up) else null
+            val revision=f["detailViewportRevision"]?.toLongOrNull()?.takeIf{reused!=null && it>0}
+            val pan=up?.takeIf{reused!=null && f["detailPan"]=="true" && !f.containsKey("detailEntry") && !f.containsKey("detailRequestWaitMs")}
+            val placement=if(reused!=null)DetailPlacementSample(
+                f["detailPredictionGapCells"]?.toIntOrNull() ?: -1,
+                f["detailProofGapCells"]?.toIntOrNull() ?: -1,
+                f["detailPredictionCoveragePermille"]?.toIntOrNull() ?: -1
+            ).takeIf{it.valid()} else null
             val memory=if(kind==DetailAttemptKind.OPEN || kind==DetailAttemptKind.PREWARM)
                 DetailMemorySample(f["detailCapacityMiB"]?.toIntOrNull() ?: -1,f["detailReservedMiB"]?.toIntOrNull() ?: -1,
                     f["detailBudgetMiB"]?.toIntOrNull() ?: -1).takeIf{it.valid()} else null
-            return DetailTimingSnapshot(attempt,context,kind,DetailTimingPoint.entries.mapNotNull{k->f["detailTiming"+k.name]?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it}}.toMap(),terminal,
+            return DetailTimingSnapshot(attempt,context,kind,DetailTimingPoint.entries.mapNotNull{k->(f["detailTiming"+k.name] ?: f["dt"+k.name])?.toLongOrNull()?.takeIf{it in 0..604_800_000L}?.let{k to it}}.toMap(),terminal,
                 DetailActualBackend.entries.firstOrNull{it.name==f["detailActualBackend"]},DetailActualQuality.entries.firstOrNull{it.name==f["detailActualQuality"]},f["detailBackendReason"]?.let(DetailBackendReason::fromId),
                 f["detailRequestedGpu"]?.toBooleanStrictOrNull(),f["detailCpuFallback"]?.toBooleanStrictOrNull(),f["detailConfirmedSubmits"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000L},
                 DetailSourceRoute.entries.firstOrNull{it.name==f["detailSourceRoute"]},w.takeIf{valid},h.takeIf{valid},
                 DetailDiagnosticFailure.entries.firstOrNull{it.name==f["detailFailure"]},f["detailSuppressed"]?.toLongOrNull()?.takeIf{it in 0..1_000_000} ?: 0,
                 f["detailSourceCacheHit"]?.toBooleanStrictOrNull(),DetailRetirementReason.entries.firstOrNull{it.name==f["detailRetirementReason"]},
-                DetailNativeMetric.entries.mapNotNull{k->f["detailNative"+k.name]?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory,visible)
+                DetailNativeMetric.entries.mapNotNull{k->(f["detailNative"+k.name] ?: f["dn"+k.name])?.toDoubleOrNull()?.takeIf(k::accepts)?.let{k to it}}.toMap(),cells.takeIf{reused!=null},reused,memory,visible,revision,pan,placement)
         }
     }
 }
@@ -184,6 +219,9 @@ class DetailTiming(
     private var reusedCells:Int?=null
     internal fun prefetch()=DetailTiming(DetailAttemptKind.PREFETCH,context,now,started,record)
     private var visibleRequest:DetailVisibleRequest?=null
+    private var viewportRevision:Long?=null
+    private var panUpWaitMs:Long?=null
+    private var placement:DetailPlacementSample?=null
     @Synchronized private fun visibleAt(token:Long,at:Long,up:Long?):DetailVisibleRequest? {
         if(finished || kind!=DetailAttemptKind.FIRST_PRESENTATION || token!=context || at<started)return null
         val entry=when {
@@ -193,11 +231,15 @@ class DetailTiming(
         }
         return DetailVisibleRequest(entry,at-started,up?.takeIf{it in 0..at}?.let{at-it})
     }
-    internal fun viewport(cells:Int,reused:Int,first:DetailTiming?=null,up:Long?=null)=
+    internal fun viewport(cells:Int,reused:Int,first:DetailTiming?=null,up:Long?=null,
+                          revision:Long?=null,placement:DetailPlacementSample?=null)=
         DetailTiming(DetailAttemptKind.VIEWPORT,context,now,started,record).also{
             it.viewportCells=cells
             it.reusedCells=reused
             it.visibleRequest=first?.visibleAt(context,started,up)
+            it.viewportRevision=revision
+            it.placement=placement
+            if(first==null && revision!=null)it.panUpWaitMs=up?.takeIf{time->time in 0..started}?.let{time->started-time}
         }
     @Synchronized internal fun increment(metric:DetailNativeMetric,amount:Int=1) {
         if(!finished && amount>0)nativeMetrics=nativeMetrics+(metric to ((nativeMetrics[metric] ?: 0.0)+amount))
@@ -263,7 +305,7 @@ class DetailTiming(
             if(drawDeadlineReported)return;drawDeadlineReported=true
         }else finished=true
         if(patchOnly)return
-        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells,memory=memorySample,visibleRequest=visibleRequest))
+        record(DetailTimingSnapshot(attempt,context,kind,points.toMap(),terminal,backend,quality,reason,requested,fallback,submits,sourceRoute,width,height,failure,sourceCacheHit=sourceCacheHit,retirementReason=retirementReason,nativeMetrics=nativeMetrics,viewportCells=viewportCells,reusedCells=reusedCells,memory=memorySample,visibleRequest=visibleRequest,viewportRevision=viewportRevision,panUpWaitMs=panUpWaitMs,placement=placement))
     }
     fun monitor(job:Job){job.invokeOnCompletion{cause->if(cause!=null)failed(cause)}}
     fun failed(error:Throwable){finish(if(error is CancellationException)DetailTimingTerminal.CANCELLED else DetailTimingTerminal.FAILED,detailDiagnosticFailure(error))}
@@ -303,5 +345,9 @@ internal object DetailDiagnostics {
         val id=Diagnostics.begin(Operation.PREVIEW_PRESENTATION,info)
         Diagnostics.end(id,when(record.terminal){DetailTimingTerminal.FAILED->Outcome.FAILED;DetailTimingTerminal.CANCELLED,DetailTimingTerminal.RETIRED,DetailTimingTerminal.STALE->Outcome.CANCELLED;else->Outcome.SUCCESS})
     }}}
-    fun record(record:DetailTimingSnapshot){if(!queue.trySend(record).isSuccess)dropped.updateAndGet{(it+1).coerceAtMost(1_000_000)}}
+    fun record(record:DetailTimingSnapshot) {
+        // The experiment listens before disk throttling or queue rejection.
+        dev.filmroom.roi.PreviewViewportEvents.publish(record)
+        if(!queue.trySend(record).isSuccess)dropped.updateAndGet{(it+1).coerceAtMost(1_000_000)}
+    }
 }

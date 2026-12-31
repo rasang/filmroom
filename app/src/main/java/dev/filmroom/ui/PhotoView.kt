@@ -3,6 +3,7 @@ package dev.filmroom.ui
 import android.content.Context
 import android.graphics.*
 import android.view.*
+import dev.filmroom.PreviewExperiment
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
 import dev.filmroom.model.CompositionTransform
@@ -237,7 +238,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     // parameters. Keep its UP across a native handoff, never a new gesture.
     private var gestureRevision:String?=null
     private var gestureUp:Long?=null
-    private fun clearGestureTime(){gestureRevision=null;gestureUp=null}
+    private var gestureRegion:PixelRect?=null
+    private fun clearGestureTime(){gestureRevision=null;gestureUp=null;gestureRegion=null}
     private fun gestureSource():PhotoSource? {
         if(!wholeFrameDetailActive || interactionPaused || externalBlocked)return null
         val source=detailSource ?: return null
@@ -248,7 +250,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         val at=gestureUp ?: return null
         val source=gestureSource()
         if(!moving && source!=null && source.previewSourceRevision()==gestureRevision &&
-            viewport.zoom>=ORIGINAL_MIN_ZOOM && originalVisibleRegion(source,visibleRegion=viewport::visibleRect)!=null)return at
+            viewport.zoom>=ORIGINAL_MIN_ZOOM && gestureRegion!=null &&
+            gestureRegion==originalVisibleRegion(source,visibleRegion=viewport::visibleRect))return at
         clearGestureTime()
         return null
     }
@@ -260,6 +263,11 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     private var presentedParameters:EditorState?=null
     private var warmFocus:Pair<Double,Double>?=null
     private var pinchOrigin=1.0
+    private var peakZoom=1.0
+    private var inwardAtMs=0L
+    private var inwardX=0.0
+    private var inwardY=0.0
+    private val focusTolerance=ViewConfiguration.get(context).scaledTouchSlop*2.0
     // Ignore ordinary 2x double taps, finger jitter and motion away from the
     // photo. This is only a prediction, never permission to show pixels.
     private val inwardPinch get()=warmFocus!=null && viewport.zoom>2.0 && viewport.zoom>=pinchOrigin*1.08
@@ -441,11 +449,20 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             if(a.width()<=0 || a.height()<=0)return
             editComposition(composition.zoomBy(factor,(x-a.left)/a.width(),(y-a.top)/a.height(),canonicalWidth,canonicalHeight));return}
         if(detail!=null){
-            if(warmFocus==null)pinchOrigin=viewport.zoom
+            if(warmFocus==null){pinchOrigin=viewport.zoom;peakZoom=pinchOrigin}
             viewport.pinch(factor,x,y)
-            warmFocus=detailSource?.takeIf{factor>1.0 && viewport.imageWidth>0 && viewport.imageHeight>0}?.let{
-                ((x-viewport.left)/viewport.imageWidth).coerceIn(0.0,1.0)*it.originalWidth to
-                    ((y-viewport.top)/viewport.imageHeight).coerceIn(0.0,1.0)*it.originalHeight
+            val now=android.os.SystemClock.uptimeMillis()
+            val forward=factor>1.0 && viewport.imageWidth>0 && viewport.imageHeight>0
+            val jitter=!forward && moving && inwardPinch && factor>0.0 && PreviewExperiment.scheduling() &&
+                preserveInwardFocus(peakZoom,viewport.zoom,now-inwardAtMs,x-inwardX,y-inwardY,focusTolerance)
+            if(!jitter) {
+                warmFocus=detailSource?.takeIf{forward}?.let{
+                    if(viewport.zoom>peakZoom) {
+                        inwardAtMs=now;peakZoom=viewport.zoom;inwardX=x;inwardY=y
+                    }
+                    ((x-viewport.left)/viewport.imageWidth).coerceIn(0.0,1.0)*it.originalWidth to
+                        ((y-viewport.top)/viewport.imageHeight).coerceIn(0.0,1.0)*it.originalHeight
+                }
             }
         }
         else if(factor.isFinite() && factor>0){
@@ -486,6 +503,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         applyPendingTransform();if(compositionEditing)viewport.reset();changed()
     }
     var onNextPreviewDraw:((Bitmap)->Unit)?=null
+    internal var onTestHdDraw:((edge:Int,atElapsedMs:Long)->Unit)?=null
     override fun onDraw(canvas:Canvas) {
         super.onDraw(canvas);val b=bitmap?.takeUnless{it.isRecycled} ?: return
         target.set(viewport.left.toFloat(),viewport.top.toFloat(),(viewport.left+viewport.imageWidth).toFloat(),(viewport.top+viewport.imageHeight).toFloat())
@@ -497,7 +515,12 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             presentation==null && cropPresentation?.isIdentity!=false && onNextPreviewDraw==null &&
             target.left<=-1f && target.top<=-1f && target.right>=width+1f && target.bottom>=height+1f
         if(!covered)canvas.drawBitmap(b,null,target,paint)
-        fullDetail?.let{canvas.drawBitmap(it,null,target,paint)}
+        fullDetail?.let{
+            canvas.drawBitmap(it,null,target,paint)
+            val observer=onTestHdDraw
+            if(observer!=null && PreviewExperiment.running && detail?.displayingOriginalGrid!=true)
+                observer(maxOf(it.width,it.height),android.os.SystemClock.elapsedRealtime())
+        }
         onNextPreviewDraw?.also{onNextPreviewDraw=null}?.invoke(b)
         // An older 1536-grid ROI must never cover a newer full-frame refinement.
         val original=detail?.displayingOriginalGrid==true
@@ -669,12 +692,75 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         if(!zoom.isFinite() || zoom<1.0-1e-9 || zoom>16.0+1e-9)return
         editComposition(CropSettings.fromRect(CompositionTransform.Rect(l,top,rw,rh),canonicalWidth,canonicalHeight,straightenDegrees=composition.straightenDegrees).transform)
     }
-    override fun onTouchEvent(e:MotionEvent):Boolean {
-        if(e.actionMasked==MotionEvent.ACTION_DOWN){
-            clearGestureTime()
-            gestureRevision=gestureSource()?.previewSourceRevision()
-            warmFocus=null;moving=true;onZoomViewportChanged?.invoke(viewport.zoom,true);detail?.demand(true)
+    private fun beginViewportGesture() {
+        clearGestureTime()
+        gestureRevision=gestureSource()?.previewSourceRevision()
+        warmFocus=null
+        moving=true
+        onZoomViewportChanged?.invoke(viewport.zoom,true)
+        detail?.demand(true)
+    }
+    private fun endViewportGesture(up:Boolean) {
+        if(!up){clearGestureTime();warmFocus=null}
+        else if(gestureRevision!=null) {
+            gestureUp=android.os.SystemClock.elapsedRealtime()
+            gestureRegion=detailSource?.takeIf{viewport.zoom>=ORIGINAL_MIN_ZOOM}?.let{
+                originalVisibleRegion(it,visibleRegion=viewport::visibleRect)
+            }
         }
+        finishCompositionGesture()
+        handle=0
+        moving=false
+        visibleGestureAtMs()
+        changed()
+    }
+    private fun acceptsTestGesture(zoom:Double,focusX:Double,focusY:Double)=
+        PreviewExperiment.running && android.os.Looper.myLooper()==android.os.Looper.getMainLooper() &&
+            !disposed && !moving && width>0 && height>0 && !compositionEditing && gestureSource()!=null &&
+            zoom in 1.0..6.0 && focusX in 0.0..1.0 && focusY in 0.0..1.0
+    /** Uses the very same DOWN, transform, UP and asynchronous draw path as touch.
+     * Positions and drag are fractions of the actual, laid-out view. */
+    internal fun testViewport(zoom:Double,focusX:Double=.5,focusY:Double=.5,panX:Double=0.0,panY:Double=0.0):Boolean {
+        if(!acceptsTestGesture(zoom,focusX,focusY) || !panX.isFinite() || !panY.isFinite())return false
+        beginViewportGesture()
+        if(zoom!=viewport.zoom)pinch(zoom/viewport.zoom,focusX*width,focusY*height)
+        if(panX!=0.0 || panY!=0.0)pan(panX*width,panY*height)
+        endViewportGesture(true)
+        return true
+    }
+    internal suspend fun testWarmViewport(zoom:Double,focusX:Double=.5,focusY:Double=.5,holdMillis:Long=180L):Boolean {
+        if(!acceptsTestGesture(zoom,focusX,focusY) || zoom<ORIGINAL_MIN_ZOOM || viewport.zoom!=1.0)return false
+        val source=detailSource
+        beginViewportGesture()
+        var completed=false
+        try {
+            pinch(2.6,focusX*width,focusY*height)
+            kotlinx.coroutines.delay(holdMillis)
+            if(!PreviewExperiment.running || source!==gestureSource() || gestureRevision==null || !moving)return false
+            pinch(zoom/viewport.zoom,focusX*width,focusY*height)
+            completed=true
+            return true
+        } finally {
+            if(moving)endViewportGesture(completed)
+        }
+    }
+    internal fun forEachTestTile(visit:(TileResult)->Unit) {
+        if(PreviewExperiment.running && detail?.displayingOriginalGrid==true)detail?.forEachDrawable(visit)
+    }
+    internal suspend fun resetTestViewport(zoomFrames:ZoomFrameController?=null,coldSource:Boolean=false) {
+        check(PreviewExperiment.running && android.os.Looper.myLooper()==android.os.Looper.getMainLooper() && !disposed && !moving)
+        val source=detailSource
+        resetZoom()
+        zoomFrames?.resetTestSession()
+        detail?.resetTestSession()
+        if(source!=null)kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            source.originalReuse.retire()
+            if(coldSource && source.linearFile==null)source.originalGridCache.evictOriginal()
+        }
+        check(detailSource===source && !disposed && viewport.zoom==1.0 && !moving)
+    }
+    override fun onTouchEvent(e:MotionEvent):Boolean {
+        if(e.actionMasked==MotionEvent.ACTION_DOWN)beginViewportGesture()
         scale.onTouchEvent(e);taps.onTouchEvent(e)
         when(e.actionMasked) {
             MotionEvent.ACTION_DOWN->{handle=hitCropHandle(e.x,e.y);lastX=e.x;lastY=e.y;parent?.requestDisallowInterceptTouchEvent(true)}
@@ -683,11 +769,8 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             MotionEvent.ACTION_MOVE->{if(!scale.isInProgress&&e.pointerCount==1){if(handle!=0)resizeCrop(e.x,e.y)else pan((e.x-lastX).toDouble(),(e.y-lastY).toDouble())};lastX=e.x;lastY=e.y}
             MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{
                 val up=e.actionMasked==MotionEvent.ACTION_UP
-                if(!up){clearGestureTime();warmFocus=null}
-                else if(gestureRevision!=null)gestureUp=android.os.SystemClock.elapsedRealtime()
-                finishCompositionGesture();handle=0;moving=false
-                visibleGestureAtMs() // Reject inadmissible UP before the synchronous demand.
-                changed();parent?.requestDisallowInterceptTouchEvent(false);if(up)performClick()
+                endViewportGesture(up)
+                parent?.requestDisallowInterceptTouchEvent(false);if(up)performClick()
             }
         };return true
     }
@@ -697,6 +780,6 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     }
     override fun onDetachedFromWindow(){clearGestureTime();cancelMotionUpdate();moving=false;onNextPreviewDraw=null;finishCompositionGesture();detail?.foreground(false);super.onDetachedFromWindow()}
     override fun onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)detail?.foreground(foreground)}
-    override fun close(){if(disposed)return;cancelMotionUpdate();onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
+    override fun close(){if(disposed)return;cancelMotionUpdate();onTestHdDraw=null;onOriginalFailure=null;originalBase=null;finishCompositionGesture();disposed=true;zoomFrame=null;onZoomViewportChanged=null;bindImprint(null);compositionChanged=null;compositionSource=null;interactiveFrame=null;liveComposition=false;detail?.close();detail=null;bitmap=null}
     override fun performClick():Boolean {super.performClick();return true}
 }

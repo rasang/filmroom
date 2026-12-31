@@ -52,7 +52,7 @@ impl Grid {
 
     // Each axis must improve (or match) both count and work, including
     // clipping. Check the proof and the projected union independently.
-    fn choose(step: u32, quantum: u32, full: [u32; 2], proof: Area, visible: Area) -> Self {
+    fn choose(step: u32, quantum: u32, full: [u32; 2], proof: Area, visible: Area, halo: u32) -> Self {
         let mut grid = Self::fixed(step);
         for axis in 0..2 {
             let measure = |grid: Self| {
@@ -60,18 +60,24 @@ impl Grid {
                     let span = &grid.axes(a)[axis];
                     let start = grid.edge(*span.start(), axis, full);
                     let end = grid.edge(*span.end() + 1, axis, full);
-                    [*span.end() - *span.start() + 1, end - start]
+                    let expanded = span.clone().map(|i| {
+                        let lo = grid.edge(i, axis, full).saturating_sub(halo);
+                        let hi = (grid.edge(i + 1, axis, full) + halo).min(full[axis]);
+                        hi - lo
+                    }).sum::<u32>();
+                    [*span.end() - *span.start() + 1, end - start, expanded]
                 };
-                let [n, p] = work(proof);
-                let [m, q] = work(visible);
-                [n, p, m, q]
+                let [n, p, a] = work(proof);
+                let [m, q, b] = work(visible);
+                [n, p, a, m, q, b]
             };
             let mut score = measure(grid);
             let packed = |a: Area| {
                 let extent = [a.w, a.h][axis];
                 let n = extent.div_ceil(step);
                 // Never produce tiny cells when the viewport is small.
-                (extent.div_ceil(n).div_ceil(quantum) * quantum).max(step/2/quantum*quantum)
+                let minimum = (step * 7 / 8).div_ceil(quantum) * quantum;
+                (extent.div_ceil(n).div_ceil(quantum) * quantum).max(minimum)
             };
             for pitch in [step, packed(proof), packed(visible)] {
                 for a in [proof, visible] {
@@ -108,8 +114,9 @@ impl Schedule {
         full: [u32; 2], step: u32, proof: Area, initial: Option<Area>,
         radius: Option<u32>, scatter_halo: u32, limit: usize,
     ) -> Self {
-        let visible = initial.unwrap_or(proof);
-        let log = Grid::choose(step, 4, full, proof, visible);
+        // A stale viewport can be superseded by the latest gesture center.
+        let visible = initial.filter(|a| a.clip(proof).len() > 0).unwrap_or(proof);
+        let log = Grid::choose(step, 4, full, proof, visible, scatter_halo + 80);
         let size = full.map(|v| v.div_ceil(4));
         let grid_step = (SIDE - 2 * scatter_halo).min(PATCH) / 4;
         let mut boxes = Grid::fixed(grid_step);
@@ -129,7 +136,7 @@ impl Schedule {
             };
             let first = need(proof);
             let view = need(visible);
-            boxes = Grid::choose(grid_step, 1, size, first, view);
+            boxes = Grid::choose(grid_step, 1, size, first, view, scatter_halo.div_ceil(4));
             // Charge at most the previous 36 MiB box ceiling. The same
             // total capacity covers all three LRUs, including at 8 mm.
             let estimate = boxes.extent(first, size).len().max(boxes.extent(view, size).len()) * 12;
@@ -208,7 +215,7 @@ mod tests {
             for (left, top) in [(0,0),(1,1),(w/2,h/2),(w-1,h-1)] {
                 let proof = Area { x:left, y:top, w:(w-left).min(1018), h:(h-top).min(1020) };
                 for step in [32, 196, 512] {
-                    let grid=Grid::choose(step,4,[w,h],proof,frame);
+                    let grid=Grid::choose(step,4,[w,h],proof,frame,76);
                     for a in [frame,proof] {
                         let mut n=0;
                         let mut pixels=0;

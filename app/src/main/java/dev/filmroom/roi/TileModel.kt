@@ -39,6 +39,7 @@ fun interface TileProvider {
     /** Main thread only. Null on later pans, even if the context is still warm. */
     fun firstPresentationTiming():DetailTiming?=null
     fun visibleGestureAtMs():Long?=null
+    fun originalPrediction():PixelRect?=null
     fun renderTimed(key:RenderKey,outputRect:PixelRect,cancelled:()->Boolean,timing:DetailTiming?):TileResult=render(key,outputRect,cancelled)
     /** Only worker calls this. Return the requested core and its 1px valid-image sampleRect.
      * RegionScheduler may request one native-aligned part of the visible area at a time.

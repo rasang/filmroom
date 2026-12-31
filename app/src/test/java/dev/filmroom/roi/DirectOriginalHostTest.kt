@@ -688,4 +688,123 @@ class DirectOriginalHostTest {
         assertEquals(centered.width,predicted.width)
         assertEquals(centered.height,predicted.height)
     }
+
+    @Test fun rapidTransitionSkipsOnlyTheUnusedHdSourceRead() {
+        for(stop in listOf(false,true))Fixture().use { f->
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(1.6,110.0,145.0)
+            advance(12)
+            assertEquals(0,f.reads)
+            if(!stop)f.view.pinch(2.8,110.0,145.0)
+            f.touch(MotionEvent.ACTION_UP)
+            if(stop) {
+                advance(300)
+                assertEquals(1,f.reads)
+                assertEquals(listOf(2048),f.frames)
+            } else {
+                await{f.view.detailCacheBytes>0}
+                assertEquals(0,f.reads)
+                assertTrue(f.frames.isEmpty())
+            }
+        }
+    }
+    @Test fun onlyShortNearPeakPinchJitterKeepsTheWarmFocus() {
+        assertTrue(preserveInwardFocus(3.0,2.99,30,2.0,-3.0,8.0))
+        assertFalse(preserveInwardFocus(3.0,2.94,30,2.0,-3.0,8.0))
+        assertFalse(preserveInwardFocus(3.0,2.99,81,2.0,-3.0,8.0))
+        assertFalse(preserveInwardFocus(3.0,2.99,30,7.0,-7.0,8.0))
+        Fixture().use { f->
+            f.bind()
+            f.touch(MotionEvent.ACTION_DOWN)
+            f.view.pinch(2.35,110.0,145.0)
+            advance(30)
+            f.view.pinch(.998,110.0,145.0)
+            advance(40)
+            assertEquals(1,f.fake.openCalls)
+            assertTrue(f.fake.sessions.single().calls.isEmpty())
+        }
+    }
+    @Test fun onlyValidUpCanCorrectAStillBuildingOriginalProof() {
+        Fixture().use { f->
+            val gate=CompletableDeferred<Unit>()
+            var build:OriginalBuildProgress?=null
+            f.view.configureDetail(object:EditorDetailProvider by f.fake {
+                override suspend fun openOriginal(source:PhotoSource,parameters:EditorState,initialRegion:PixelRect):EditorDetailSession {
+                    build=currentCoroutineContext()[OriginalBuildProgress]
+                    gate.await()
+                    return f.fake.openOriginal(source,parameters,initialRegion)
+                }
+            })
+            try {
+                f.bind()
+                f.touch(MotionEvent.ACTION_DOWN)
+                f.view.pinch(2.4,85.0,110.0)
+                advance(80)
+                val sender=OriginalBuildProgress.Publisher(checkNotNull(build))
+                val sent=mutableListOf<Pair<Int,Int>>()
+                fun poll()=sender.poll{x,y->sent+=x to y;true}
+                f.view.pinch(2.0,128.0,200.0)
+                poll();assertTrue(sent.isEmpty())
+                f.touch(MotionEvent.ACTION_UP)
+                poll();poll()
+                val region=checkNotNull(originalVisibleRegion(f.source,visibleRegion=f.view.viewport::visibleRect))
+                assertEquals(listOf((region.left+region.width/2) to (region.top+region.height/2)),sent)
+                f.touch(MotionEvent.ACTION_DOWN)
+                poll()
+                assertEquals(-1 to -1,sent.last())
+                f.touch(MotionEvent.ACTION_CANCEL)
+                poll();assertEquals(2,sent.size)
+            } finally {gate.complete(Unit)}
+        }
+    }
+    @Test fun proofUpdatesCoalesceRetryContentionAndTolerateAnOlderBridge() {
+        val progress=OriginalBuildProgress()
+        val sender=OriginalBuildProgress.Publisher(progress)
+        val sent=mutableListOf<Pair<Int,Int>>()
+        fun poll(ok:Boolean)=sender.poll{x,y->sent+=x to y;ok}
+        progress.target(1,2);progress.target(3,4)
+        poll(false);poll(true);poll(true)
+        progress.retract();poll(true);poll(true)
+        assertEquals(listOf(3 to 4,3 to 4,-1 to -1),sent)
+        progress.target(0,0)
+        sender.poll{_,_->throw UnsatisfiedLinkError()}
+        poll(true)
+        assertEquals(3,sent.size)
+    }
+    @Test fun testHooksCannotDriveTheOrdinaryEditor() {
+        Fixture().use { f->
+            f.bind()
+            assertFalse(f.view.testViewport(6.0))
+            assertEquals(1.0,f.view.viewport.zoom,0.0)
+            assertNull(f.zoom.testSettledEdge)
+            f.view.forEachTestTile{fail("editor output escaped")}
+        }
+    }
+
+    @Test fun coldSourceEvictionPreservesReadersAndAllowsTheNextDecode()=runBlocking {
+        val cache=dev.filmroom.io.DetailGridCache(original=true,enqueueCleanup={it()})
+        var builds=0
+        var releases=0
+        suspend fun acquire()=cache.acquire("photo") {
+            builds++
+            dev.filmroom.io.DetailGridCache.Built(
+                dev.filmroom.io.DetailSource(2048,1536,"source","grid","test") { releases++ }
+            ){true}
+        }.source
+        try {
+            val old=acquire()
+            acquire().use{assertTrue(it.cacheHit)}
+            cache.evictOriginal()
+            assertEquals(0,releases)
+            acquire().use{assertFalse(it.cacheHit)}
+            assertEquals(2,builds)
+            old.close()
+            assertEquals(1,releases)
+            cache.evictOriginal()
+            assertEquals(2,releases)
+            cache.evictOriginal()
+            assertEquals(2,releases)
+        } finally {cache.close()}
+    }
 }

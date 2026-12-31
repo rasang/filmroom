@@ -406,4 +406,57 @@ class OriginalPrefetchTest {
         assertEquals(128*bytes,s.cacheBytes)
         s.close()
     }
+
+    @Test fun expensivePredictionsRequireDirectionAccuracyAndEnoughTime() {
+        assertEquals(1,predictionLimit(1,65,0,false,false))
+        assertEquals(0,predictionLimit(1,150,0,false,false))
+        assertEquals(0,predictionLimit(4,279,0,true,true))
+        assertEquals(1,predictionLimit(8,279,0,true,false))
+        assertEquals(0,predictionLimit(8,279,635,true,false))
+        assertEquals(0,predictionLimit(8,910,0,true,false))
+        assertEquals(3,predictionLimit(8,50,750,true,false))
+        assertEquals(0,predictionLimit(0,10,0,true,false))
+    }
+    @Test fun placementDistinguishesPredictionFromRealProofAndDoesNotRecordCoordinates() {
+        val shifted=grid.copy(placement=OriginalRegionGrid.Placement(32,dev.filmroom.engine.DetailRect(256,256,64,64)))
+        assertEquals(DetailPlacementSample(0,0,1000),shifted.measurePrediction(cell,cell))
+        assertEquals(DetailPlacementSample(2,0,0),
+            shifted.measurePrediction(PixelRect(128,256,192,320),cell))
+        assertEquals(DetailPlacementSample(0,1,1000),
+            shifted.measurePrediction(PixelRect(320,256,384,320),PixelRect(320,256,384,320)))
+        assertEquals(500,shifted.measurePrediction(PixelRect(288,256,352,320),cell)!!.coveragePermille)
+        assertNull(grid.measurePrediction(cell,cell))
+    }
+    @Test fun movingFramesRetireStaleTimingAndRebindCannotChargeAnEarlierUp() {
+        var now=130L
+        var up=100L
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val provider=object:TileProvider by fake {
+            override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,7L,now={now},record=records::add)
+            override fun visibleGestureAtMs()=up
+        }
+        val s=RegionScheduler(provider,16*bytes,worker,grid.copy(patchOnly=true))
+        try {
+            s.update(key,cell)
+            worker.drain()
+            s.setPaused(true)
+            s.onTileDrawn(s.drawableTiles().single())
+            s.onFrameDrawn()
+            assertEquals(DetailTimingTerminal.STALE,records.single().terminal)
+            assertNull(records.single().fields()["detailUpToCompleteMs"])
+            now=250;up=240
+            s.setPaused(false)
+            now+=5
+            s.onTileDrawn(s.drawableTiles().single())
+            s.onFrameDrawn()
+            assertEquals(15L,records.last().fields()["detailUpToCompleteMs"])
+            val next=cell.copy(right=384)
+            s.update(key,next);worker.drain()
+            s.drawableTiles().forEach{s.onTileDrawn(it)}
+            s.onFrameDrawn()
+            assertEquals(DetailTimingTerminal.DRAW_CALLBACK,records.last().terminal)
+            assertNull(records.last().panUpWaitMs)
+            assertEquals(s.viewportRevision,records.last().viewportRevision)
+        } finally {s.close()}
+    }
 }
