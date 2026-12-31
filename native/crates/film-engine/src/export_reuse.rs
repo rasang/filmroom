@@ -21,8 +21,21 @@ pub(crate) fn with_disk_reserve<T>(reserve:Option<u64>,work:impl FnOnce()->T)->T
     let _reset=Reset(DISK_RESERVE.replace(reserve.filter(|v|*v>0)));
     work()
 }
+/// Conservative O(1) miss hint: every field strictly participates in the
+/// global-fields configuration key, so a hint mismatch guarantees a cache miss.
+/// A matching hint still requires full Identity verification before reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CacheHint {
+    pub width: u32,
+    pub height: u32,
+    pub film_stock: String,
+    pub format_bits: u32,
+    pub camera_diffusion: bool,
+    pub enlarger_diffusion: bool,
+}
+
 #[derive(Clone)]
-struct Entry {key:Identity, bytes:u64, digest:String}
+struct Entry {key:Identity, bytes:u64, digest:String, hint:Option<CacheHint>}
 #[derive(Default)]
 struct State {root:Option<PathBuf>, entry:Option<Entry>}
 fn global()->&'static Mutex<State> {static CACHE:OnceLock<Mutex<State>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(State::default()))}
@@ -30,6 +43,14 @@ fn global()->&'static Mutex<State> {static CACHE:OnceLock<Mutex<State>>=OnceLock
 /// contain a hit, so resolve the full identity first in that case.
 pub(crate) fn definitely_empty() -> bool {
     global().try_lock().is_ok_and(|state| state.entry.is_none())
+}
+pub(crate) fn definitely_misses(hint: &CacheHint) -> bool {
+    global().try_lock().is_ok_and(|state| {
+        state.entry.as_ref().is_none_or(|e| {
+            e.key.dimensions() != (hint.width, hint.height)
+                || e.hint.as_ref().is_some_and(|h| h != hint)
+        })
+    })
 }
 fn invalid()->io::Error {io::Error::new(io::ErrorKind::InvalidData,"Invalid reusable global fields")}
 fn check(c:&mut impl FnMut()->bool)->io::Result<()> {if c(){Err(io::ErrorKind::Interrupted.into())}else{Ok(())}}
@@ -75,7 +96,7 @@ fn trim_in(cache:&Mutex<State>,root:&Path,reserve:u64){
 }
 
 pub(crate) struct Lease<'a> {
-    state:MutexGuard<'a,State>, _process_lock:File, key:Identity, reserve:u64,
+    state:MutexGuard<'a,State>, _process_lock:File, key:Identity, hint:Option<CacheHint>, reserve:u64,
     pending:Option<Entry>, hit:bool, writable:bool, bytes_read:u64, bytes_written:u64,
 }
 impl Lease<'static> {
@@ -88,7 +109,7 @@ impl Lease<'static> {
         if state.root.as_deref()!=Some(&root) || state.entry.as_ref()?.key!=key {return None;}
         let lock=OWNER.open(&root,false).ok()?;
         if !admitted(free_bytes(&root),reserve,0) {return None;}
-        Some(Self{state,_process_lock:lock,key,reserve,pending:None,hit:false,writable:false,
+        Some(Self{state,_process_lock:lock,key,hint:None,reserve,pending:None,hit:false,writable:false,
             bytes_read:0,bytes_written:0})
     }
     pub(crate) fn open(data:&Path,key:Identity)->Option<Self> {
@@ -97,6 +118,9 @@ impl Lease<'static> {
     }
 }
 impl<'a> Lease<'a> {
+    pub(crate) fn set_hint(&mut self, hint: CacheHint) {
+        self.hint = Some(hint);
+    }
     fn open_in(state:&'a Mutex<State>,root:&Path,key:Identity,reserve:u64)->io::Result<Self> {
         let mut state=state.try_lock().map_err(|_|io::Error::from(io::ErrorKind::WouldBlock))?;
         let lock=OWNER.open(root,true)?;
@@ -111,7 +135,7 @@ impl<'a> Lease<'a> {
         if state.entry.as_ref().is_none_or(|entry|entry.key!=key) {retire(&mut state)?;}
         // A process restart has no Entry/digest and removes, never imports, leftovers.
         if !admitted(free_bytes(root),reserve,0) {retire(&mut state)?;return Err(io::ErrorKind::StorageFull.into());}
-        Ok(Self{state,_process_lock:lock,key,reserve,pending:None,hit:false,writable:true,bytes_read:0,bytes_written:0})
+        Ok(Self{state,_process_lock:lock,key,hint:None,reserve,pending:None,hit:false,writable:true,bytes_read:0,bytes_written:0})
     }
     fn root(&self)->&Path {self.state.root.as_deref().expect("lease owns root")}
     pub(crate) fn load(&mut self,max_working_bytes:u64,c:&mut impl FnMut()->bool)->Option<DiffusionScatteredFields> {
@@ -140,7 +164,7 @@ impl<'a> Lease<'a> {
             let path=self.root().join("pending.bin");
             let digest=write_fields(&path,fields,c)?;regular(&path,bytes)?;
             self.bytes_written+=bytes;check(c)?;
-            self.pending=Some(Entry{key:self.key.clone(),bytes,digest});Ok(bytes)
+            self.pending=Some(Entry{key:self.key.clone(),bytes,digest,hint:self.hint.clone()});Ok(bytes)
         })();
         match result {Ok(bytes)=>bytes,Err(_)=>{self.pending=None;self.writable=false;let _=remove_owned(&self.root().join("pending.bin"));0}}
     }

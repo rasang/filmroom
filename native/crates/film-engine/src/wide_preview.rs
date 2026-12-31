@@ -415,13 +415,15 @@ impl Cache {
         };
         self.work=Work::default();
         let transport=crate::preview_experiment::transport();
-        // Reuse only immutable constants within this prefix. Scratch planes
-        // and mapped readbacks are released before the following endpoint.
+        // Pool scalar strip buffers + immutable constants within this physical prefix.
+        // Scatter does not touch TileSlot (pool=false, upload=None), and the scope drops
+        // before any following suffix endpoint.
         #[cfg(not(feature="resource-audit"))]
-        let _constants=(physical && transport).then(||gpu.preview_constants_scope());
+        let _constants=(physical && transport).then(||gpu.export_physical_scope());
         #[cfg(not(feature="resource-audit"))]
         let _pool=ordinary.map(|v|gpu.export_tile_scope(u64::from(v.side).pow(2)));
-        let mut pass=Pass{pipe,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
+        let session=pipe.export_session();
+        let mut pass=Pass{pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
             v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None};
         if self.initial.is_none() && self.ordinary.is_none() && geometry && transport
@@ -498,6 +500,7 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
 
 struct Pass<'a> {
     pipe:&'a Pipeline,
+    session:&'a spektrafilm_core::pipeline::ExportSession<'a>,
     gpu:&'a WgpuBackend,
     fields:&'a DiffusionScatteredFields,
     full:[u32;2],
@@ -559,6 +562,8 @@ impl Pass<'_> {
         let input=self.input(r)?;
         self.work.scatter_pixels+=r.len() as u64;
         if self.transport {
+            #[cfg(not(feature = "resource-audit"))]
+            self.gpu.release_physical_surfaces();
             let n=if boxes {cell.w.div_ceil(4) as usize*cell.h.div_ceil(4) as usize} else {cell.len()};
             let mut data=zeros(n*3)?;
             let mut tile=if boxes {
@@ -567,7 +572,7 @@ impl Pass<'_> {
                 PreviewOutput::for_region(&input,self.full,r.rect(),cell.rect(),&mut data)?
             };
             if let Some(proof)=self.field_proof {tile.set_camera_field(proof);}
-            self.pipe.process_gpu_preview_spatial_into(&mut tile,self.gpu,Some(self.fields),false,&mut *self.check)?;
+            self.session.preview_spatial_into(&mut tile,self.gpu,Some(self.fields),false,&mut *self.check)?;
             return Some(data);
         }
         debug_assert!(!boxes);
@@ -828,9 +833,11 @@ impl Pass<'_> {
             }
         }
         if self.transport {
+            #[cfg(not(feature = "resource-audit"))]
+            self.gpu.release_physical_surfaces();
             let mut data=zeros(sums.len())?;
             let mut tile=PreviewOutput::for_region(&sums,self.full,cell.rect(),cell.rect(),&mut data)?;
-            self.pipe.process_gpu_preview_spatial_into(&mut tile,self.gpu,None,true,&mut *self.check)?;
+            self.session.preview_spatial_into(&mut tile,self.gpu,None,true,&mut *self.check)?;
             return Some(data);
         }
         let log=self.pipe.process_gpu_spatial_endpoint_controlled(&sums,cell.w,cell.h,

@@ -382,6 +382,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         }};
         let scope=gpu.preview_tile_scope(layout.count,ticket.negative_bytes,previous);
         if scope.replaying()!=replay {return Err(error("GPU_EXECUTION_FAILED"));}
+        let session=pipe.export_session();
         for y in (0..height).step_by(plan.rows as usize) {for x in (0..width).step_by(plan.width as usize) {
             check_cancellation(engine,generation)?;
             let endx=(x+plan.width).min(width);let endy=(y+plan.rows).min(height);
@@ -396,9 +397,9 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             if separate {
                 // The input already includes the global camera scatter
                 // and complete optical support. Never apply it twice.
-                pipe.process_gpu_preview_from_log_into(&mut tile,gpu,None,check)
+                session.preview_from_log_into(&mut tile,gpu,None,check)
             } else {
-                pipe.process_gpu_preview_into(&mut tile,gpu,Some(&fields),check)
+                session.preview_into(&mut tile,gpu,Some(&fields),check)
             }.ok_or_else(interrupted)?;
             check_cancellation(engine,generation)?;
         }}

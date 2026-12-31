@@ -691,7 +691,8 @@ impl GpuDetail {
         let mut proof_work=DetailPerformance::default();
         let restored_bytes=incoming.tiles.values().map(|v|v.values.capacity()*4).sum();
         let room=ctx.cache_limit.saturating_sub(restored_bytes);
-        let (values,can_expand)=match ctx.render_one(pipe,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,room) {
+        let proof_session=pipe.export_session();
+        let (values,can_expand)=match ctx.render_one(pipe,&proof_session,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,room) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -767,7 +768,100 @@ impl GpuDetail {
         cache.bytes+=bytes;
         cache.tiles.insert(key,CachedTile{values,touched:cache.clock});
     }
-    fn render_one(&self,pipe:&Pipeline,core:Rect,phase:TilePhase,
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_prefix(&self,pipe:&Pipeline,outer:Rect,phase:TilePhase,
+                           cancel:&CancellationToken,performance:&mut DetailPerformance,
+                           window:&mut Option<RetainedInput>,available:usize)->Result<Vec<f32>,DetailError> {
+        check_completion(cancel)?;
+        if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
+        let within_axes=outer.w<=self.expanded_width && outer.h<=self.expanded_height;
+        if !within_axes && !(self.original_grid && self.patch_fits(outer)) {
+            return Err(DetailError::GpuExecutionFailed);
+        }
+        let state=self.split.as_ref().ok_or(DetailError::GpuExecutionFailed)?;
+        let prefix_started=Instant::now();
+        let before=self.backend.thread_submits();
+        let mut read_ms=0.;
+        let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
+        let full=[self.width as u32,self.height as u32];
+        let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
+        let mut error=None;
+        let mut continuation=match window.take() {
+            Some(RetainedInput::Split(v))=>Some(v),
+            _=>None,
+        };
+        let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut continuation,&mut |[x,y,w,h],prior|{
+                let started=Instant::now();
+                let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
+                let reuse=prior.map(|([x,y,w,h],values)| SourceWindow {
+                    rect:Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize},values,
+                });
+                let data=fill_window(&self.source,self.width,self.height,cell,reuse,cancel,
+                    phase==TilePhase::Fill && crate::preview_experiment::unified());
+                read_ms+=started.elapsed().as_secs_f64()*1000.;
+                data.map_err(|e|error=Some(e)).ok()
+            },&mut ||check_completion(cancel).is_ok())
+        }));
+        check_completion(cancel)?;
+        if let Some(e)=error {return Err(e);}
+        let submits=self.backend.thread_submits().saturating_sub(before);
+        match input {
+            Ok(Some(v))=>{
+                *window=continuation.filter(|c|c.bytes()<=available.min(self.cache_limit/2))
+                    .map(RetainedInput::Split);
+                *performance.source_read_ms.get_or_insert(0.)+=read_ms;
+                *performance.chain_ms.get_or_insert(0.)+=(prefix_started.elapsed().as_secs_f64()*1000.-read_ms).max(0.);
+                self.completed_submits.fetch_add(submits,Ordering::AcqRel);
+                *performance.film_log_blocks.get_or_insert(0)+=log.work.film_log_blocks;
+                *performance.film_log_pixels.get_or_insert(0)+=log.work.film_log_pixels;
+                *performance.film_log_hit_pixels.get_or_insert(0)+=log.work.film_log_hit_pixels;
+                *performance.scatter_pixels.get_or_insert(0)+=log.work.scatter_pixels;
+                *performance.box_pixels.get_or_insert(0)+=log.work.box_pixels;
+                *performance.reused_rows.get_or_insert(0)+=log.work.reused_rows;
+                Ok(v)
+            },
+            _=>{ self.failed.store(true,Ordering::Release); Err(DetailError::GpuExecutionFailed) }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_suffix(&self,session:&spektrafilm_core::pipeline::ExportSession<'_>,
+                           core:Rect,outer:Rect,phase:TilePhase,input:&[f32],
+                           cancel:&CancellationToken,performance:&mut DetailPerformance)->Result<Vec<f32>,DetailError> {
+        check_completion(cancel)?;
+        if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
+        let chain_started=Instant::now();
+        let before=self.backend.thread_submits();
+        let rect=|r:Rect|[r.x as u32,r.y as u32,r.w as u32,r.h as u32];
+        let full=[self.width as u32,self.height as u32];
+        let mut values=Vec::with_capacity(core.w*core.h*3);
+        let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.resize(core.w*core.h*3,0.);
+            let mut tile=if phase==TilePhase::Proof {
+                PreviewOutput::for_original_proof(input,full,rect(outer),rect(core),&mut values)?
+            } else if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
+                PreviewOutput::for_original_patch(input,full,rect(outer),rect(core),&mut values)?
+            } else {
+                PreviewOutput::for_region(input,full,rect(outer),rect(core),&mut values)?
+            };
+            if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
+            session.preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
+                ||check_completion(cancel).is_ok())?;
+            Some(())
+        }));
+        check_completion(cancel)?;
+        let submits=self.backend.thread_submits().saturating_sub(before);
+        if !matches!(attempt,Ok(Some(()))) || submits==0 {
+            self.failed.store(true,Ordering::Release);
+            return Err(DetailError::GpuExecutionFailed);
+        }
+        *performance.chain_ms.get_or_insert(0.)+=chain_started.elapsed().as_secs_f64()*1000.;
+        self.completed_submits.fetch_add(submits,Ordering::AcqRel);
+        Ok(values)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_one(&self,pipe:&Pipeline,session:&spektrafilm_core::pipeline::ExportSession<'_>,
+                  core:Rect,phase:TilePhase,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
                   window:&mut Option<RetainedInput>,available:usize)->Result<(Vec<f32>,bool),DetailError> {
         check_completion(cancel)?;
@@ -854,11 +948,11 @@ impl GpuDetail {
                 if self.split.is_some() {
                     // No prefix and suffix buffer pools alive together.
                     let _scope=self.backend.original_tile_scope(1,outer.w*outer.h,None);
-                    pipe.process_gpu_preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
+                    session.preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
                         ||check_completion(cancel).is_ok())?;
                 } else {
                     if let Some(field)=self.fields.camera_field() {tile.set_camera_field(field);}
-                    pipe.process_gpu_preview_into(&mut tile,self.backend,Some(&self.fields),
+                    session.preview_into(&mut tile,self.backend,Some(&self.fields),
                         ||check_completion(cancel).is_ok())?;
                     can_expand=tile.supports_original_patch();
                 }
@@ -961,6 +1055,7 @@ impl GpuDetail {
         let mut missing=Vec::with_capacity(group);
         let pixels=self.expanded_pixel_limit;
         let mut scope=None;
+        let session=pipe.export_session();
         if let Some(stamp)=self.source_stamp {stamp.check(&self.source)?;}
         let batches=self.original_grid.then(||BatchSample::begin(self.backend));
         for start in (0..total).step_by(group) {
@@ -999,24 +1094,79 @@ impl GpuDetail {
                     (dx*dx+dy*dy,cell.y,cell.x)
                 });
             }
-            for &cell in &missing {
-                check_completion(cancel)?;
-                let payload=self.payload(cell);
-                *performance.tile_cache_misses.as_mut().unwrap()+=1;
-                let mut window=cache.input.take();
-                let available=self.cache_limit.saturating_sub(cache.bytes);
-                let (values,_)=self.render_one(pipe,payload,TilePhase::Fill,cancel,&mut performance,&mut window,available)?;
-                let started=Instant::now();
-                copy_core(&values,payload,cell,demand,sample,output,cancel)?;
-                *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
-                check_completion(cancel)?;
-                // Commit the pair only after the output copy and its last
-                // cancellation check. Multi-cell callers keep the entire output LRU.
-                if total==1 {
-                    cache.input=window.filter(|w|self.split.is_none() ||
-                        w.bytes()+values.capacity()*4<=available);
+            if self.original_grid && self.split.is_some() && missing.len()>1 {
+                let mut idx=0;
+                while idx<missing.len() {
+                    check_completion(cancel)?;
+                    // Never keep suffix GPU scratch alive across a prefix phase.
+                    cache.scratch=None;
+                    let chunk_budget=self.cache_limit.saturating_sub(cache.bytes).min(16*1024*1024);
+                    let mut chunk_cells=Vec::new();
+                    let mut chunk_bytes=0usize;
+                    while idx<missing.len() {
+                        let cell=missing[idx];
+                        let payload=self.payload(cell);
+                        let outer=payload.expand(self.halo,self.width,self.height);
+                        let need=outer.w.saturating_mul(outer.h).saturating_mul(12);
+                        if !chunk_cells.is_empty() && chunk_bytes.saturating_add(need)>chunk_budget {
+                            break;
+                        }
+                        chunk_cells.push((cell,payload,outer));
+                        chunk_bytes=chunk_bytes.saturating_add(need);
+                        idx+=1;
+                    }
+                    let mut prepared:Vec<(Rect,Rect,Rect,Vec<f32>)>=Vec::with_capacity(chunk_cells.len());
+                    let mut chunk_window=cache.input.take();
+                    let last_in_chunk=chunk_cells.len().saturating_sub(1);
+                    for (ci,(cell,payload,outer)) in chunk_cells.into_iter().enumerate() {
+                        check_completion(cancel)?;
+                        let queued:usize=prepared.iter().map(|(_,_,_,v)|v.capacity()*4).sum();
+                        let need=outer.w.saturating_mul(outer.h).saturating_mul(12);
+                        let avail=if ci==last_in_chunk {
+                            0
+                        } else {
+                            self.cache_limit
+                                .saturating_sub(cache.bytes)
+                                .saturating_sub(queued)
+                                .saturating_sub(need)
+                        };
+                        let input=self.render_split_prefix(pipe,outer,TilePhase::Fill,cancel,&mut performance,&mut chunk_window,avail)?;
+                        prepared.push((cell,payload,outer,input));
+                    }
+                    drop(chunk_window);
+                    let _suffix_scope=self.backend.original_tile_scope(prepared.len(),pixels,None);
+                    for (cell,payload,outer,input) in prepared {
+                        check_completion(cancel)?;
+                        *performance.tile_cache_misses.as_mut().unwrap()+=1;
+                        let values=self.render_split_suffix(&session,payload,outer,TilePhase::Fill,&input,cancel,&mut performance)?;
+                        drop(input);
+                        let started=Instant::now();
+                        copy_core(&values,payload,cell,demand,sample,output,cancel)?;
+                        *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
+                        check_completion(cancel)?;
+                        self.insert(&mut cache,cell,values);
+                    }
                 }
-                self.insert(&mut cache,cell,values);
+            } else {
+                for &cell in &missing {
+                    check_completion(cancel)?;
+                    let payload=self.payload(cell);
+                    *performance.tile_cache_misses.as_mut().unwrap()+=1;
+                    let mut window=cache.input.take();
+                    let available=self.cache_limit.saturating_sub(cache.bytes);
+                    let (values,_)=self.render_one(pipe,&session,payload,TilePhase::Fill,cancel,&mut performance,&mut window,available)?;
+                    let started=Instant::now();
+                    copy_core(&values,payload,cell,demand,sample,output,cancel)?;
+                    *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;
+                    check_completion(cancel)?;
+                    // Commit the pair only after the output copy and its last
+                    // cancellation check. Multi-cell callers keep the entire output LRU.
+                    if total==1 {
+                        cache.input=window.filter(|w|self.split.is_none() ||
+                            w.bytes()+values.capacity()*4<=available);
+                    }
+                    self.insert(&mut cache,cell,values);
+                }
             }
         }
         check_completion(cancel)?;

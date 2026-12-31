@@ -145,6 +145,274 @@ impl Sampler {
         Ok(Some(target))
     }
 }
+
+/// Bounded-RAM tile-order thumbnail sampler for finalized GPU/tiled exports.
+/// Captures directly from finalized in-memory tile cores (in any disjoint tile order)
+/// so stage-6 scan preview avoids re-reading the 600 MiB output file from disk.
+/// Pixels whose 2×2 sample strata fall inside a single tile are encoded directly
+/// without intermediate row storage; only boundary pixels straddling a tile seam
+/// live in `partials` (at most `w + h` entries in band-order exports, ~150 KiB).
+pub struct TileSampler {
+    width: u32,
+    height: u32,
+    w: u32,
+    h: u32,
+    pixels: Vec<u8>,
+    completed: Vec<u8>,
+    space: String,
+    col_x: Vec<[u32; 2]>,
+    row_y: Vec<[u32; 2]>,
+    partials: std::collections::HashMap<(u32, u32), PartialPixel>,
+    completed_pixels: u64,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct PartialPixel {
+    samples: [[f64; 3]; 4],
+    mask: u8,
+}
+
+// Hard cap keeping total sampler memory (pixels + bitset + partials map) strictly
+// inside MEMORY_RESERVATION_BYTES (3 MiB). Normal tiled exports hold <= w + h <= 1536.
+const TILE_SAMPLER_MAX_PARTIALS: usize = 4096;
+
+impl TileSampler {
+    pub fn new(width: u32, height: u32, space: &str) -> io::Result<Self> {
+        let edge = restored_edge(width, height)?;
+        let (w, h) = dimensions(width, height, edge)?;
+        let col_x = (0..w)
+            .map(|x| [coordinate(x, 0, width, w), coordinate(x, 1, width, w)])
+            .collect();
+        let row_y = (0..h)
+            .map(|y| [coordinate(y, 0, height, h), coordinate(y, 1, height, h)])
+            .collect();
+        let total = w as usize * h as usize;
+        Ok(Self {
+            width,
+            height,
+            w,
+            h,
+            pixels: zeroed(total * 3, 0)?,
+            completed: zeroed(total.div_ceil(8), 0)?,
+            space: space.to_owned(),
+            col_x,
+            row_y,
+            partials: std::collections::HashMap::new(),
+            completed_pixels: 0,
+            failed: false,
+        })
+    }
+
+    #[inline]
+    fn is_pixel_completed(&self, nx: u32, ny: u32) -> bool {
+        let idx = ny as usize * self.w as usize + nx as usize;
+        (self.completed[idx >> 3] & (1u8 << (idx & 7))) != 0
+    }
+
+    #[inline]
+    fn encode_pixel(&mut self, nx: u32, ny: u32, samples: [[f64; 3]; 4]) -> bool {
+        // Exact same f64 accumulation order as Sampler::sample_row:
+        // sy0/sx0, sy0/sx1, sy1/sx0, sy1/sx1.
+        let mut acc = [0.0f64; 3];
+        for s in samples {
+            for c in 0..3 {
+                acc[c] += s[c] * 0.25;
+            }
+        }
+        let rgb = spektrafilm_core::output_color::to_linear_srgb(acc, &self.space);
+        let idx = ny as usize * self.w as usize + nx as usize;
+        let dst = idx * 3;
+        for (channel, value) in rgb.into_iter().enumerate() {
+            if !value.is_finite() {
+                self.failed = true;
+                return false;
+            }
+            let value = value.clamp(0., 1.);
+            let encoded = if value <= 0.0031308 {
+                12.92 * value
+            } else {
+                1.055 * value.powf(1. / 2.4) - 0.055
+            };
+            self.pixels[dst + channel] = (encoded * 255.).round().clamp(0., 255.) as u8;
+        }
+        self.completed[idx >> 3] |= 1u8 << (idx & 7);
+        self.completed_pixels += 1;
+        true
+    }
+
+    /// Capture a finalized, already-exposure-scaled little-endian f32 tile core.
+    /// `data` has shape `(tile_h * tile_w * 3)` covering `[tx..tx+tile_w, ty..ty+tile_h)`.
+    pub fn capture_f32(&mut self, tx: u32, ty: u32, tile_w: u32, tile_h: u32, data: &[f32]) {
+        if self.failed {
+            return;
+        }
+        let Some(tx_end) = tx.checked_add(tile_w) else {
+            self.failed = true;
+            return;
+        };
+        let Some(ty_end) = ty.checked_add(tile_h) else {
+            self.failed = true;
+            return;
+        };
+        let expected_len = (tile_w as usize)
+            .checked_mul(tile_h as usize)
+            .and_then(|n| n.checked_mul(3));
+        if tile_w == 0
+            || tile_h == 0
+            || tx_end > self.width
+            || ty_end > self.height
+            || expected_len != Some(data.len())
+        {
+            self.failed = true;
+            return;
+        }
+        // Binary search thumbnail rows whose [iy0, iy1] overlaps [ty, ty_end).
+        let first_ny = self.row_y.partition_point(|&[_, iy1]| iy1 < ty) as u32;
+        let last_ny = self.row_y.partition_point(|&[iy0, _]| iy0 < ty_end) as u32;
+        if first_ny >= last_ny {
+            return;
+        }
+        // Binary search thumbnail columns whose [ix0, ix1] overlaps [tx, tx_end).
+        let first_nx = self.col_x.partition_point(|&[_, ix1]| ix1 < tx);
+        let last_nx = self.col_x.partition_point(|&[ix0, _]| ix0 < tx_end);
+        if first_nx >= last_nx {
+            return;
+        }
+        let tile_stride = tile_w as usize * 3;
+        let read_px = |iy: u32, ix: u32| -> Option<[f64; 3]> {
+            let off = (iy - ty) as usize * tile_stride + (ix - tx) as usize * 3;
+            let rgb = [
+                f64::from(data[off]),
+                f64::from(data[off + 1]),
+                f64::from(data[off + 2]),
+            ];
+            (rgb[0].is_finite() && rgb[1].is_finite() && rgb[2].is_finite()).then_some(rgb)
+        };
+        for ny in first_ny..last_ny {
+            let [iy0, iy1] = self.row_y[ny as usize];
+            let hy0 = iy0 >= ty && iy0 < ty_end;
+            let hy1 = iy1 >= ty && iy1 < ty_end;
+            if !hy0 && !hy1 {
+                continue;
+            }
+            for nx in first_nx..last_nx {
+                let [ix0, ix1] = self.col_x[nx];
+                let hx0 = ix0 >= tx && ix0 < tx_end;
+                let hx1 = ix1 >= tx && ix1 < tx_end;
+                if !hx0 && !hx1 {
+                    continue;
+                }
+                if self.is_pixel_completed(nx as u32, ny) {
+                    self.failed = true;
+                    return;
+                }
+                if hy0 && hy1 && hx0 && hx1 {
+                    if self.partials.contains_key(&(nx as u32, ny)) {
+                        self.failed = true;
+                        return;
+                    }
+                    let (Some(s00), Some(s01), Some(s10), Some(s11)) = (
+                        read_px(iy0, ix0),
+                        read_px(iy0, ix1),
+                        read_px(iy1, ix0),
+                        read_px(iy1, ix1),
+                    ) else {
+                        self.failed = true;
+                        return;
+                    };
+                    if !self.encode_pixel(nx as u32, ny, [s00, s01, s10, s11]) {
+                        return;
+                    }
+                    continue;
+                }
+                let key = (nx as u32, ny);
+                if !self.partials.contains_key(&key)
+                    && self.partials.len() >= TILE_SAMPLER_MAX_PARTIALS
+                {
+                    self.failed = true;
+                    return;
+                }
+                let entry = self.partials.entry(key).or_default();
+                let mut add = |slot: usize, iy: u32, ix: u32| -> bool {
+                    let bit = 1u8 << slot;
+                    if entry.mask & bit != 0 {
+                        return false;
+                    }
+                    let Some(rgb) = read_px(iy, ix) else {
+                        return false;
+                    };
+                    entry.samples[slot] = rgb;
+                    entry.mask |= bit;
+                    true
+                };
+                if hy0 && hx0 && !add(0, iy0, ix0) {
+                    self.failed = true;
+                    return;
+                }
+                if hy0 && hx1 && !add(1, iy0, ix1) {
+                    self.failed = true;
+                    return;
+                }
+                if hy1 && hx0 && !add(2, iy1, ix0) {
+                    self.failed = true;
+                    return;
+                }
+                if hy1 && hx1 && !add(3, iy1, ix1) {
+                    self.failed = true;
+                    return;
+                }
+                if entry.mask == 0b1111 {
+                    let samples = entry.samples;
+                    self.partials.remove(&key);
+                    if !self.encode_pixel(nx as u32, ny, samples) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.failed
+            && self.completed_pixels == u64::from(self.w) * u64::from(self.h)
+            && self.partials.is_empty()
+    }
+
+    pub fn publish(
+        &self,
+        output: &Path,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> io::Result<Option<PathBuf>> {
+        active(cancel)?;
+        let Some(target) = path(output) else {
+            return Ok(None);
+        };
+        if !self.is_complete() {
+            return Err(invalid());
+        }
+        let temp = target.with_extension("png.tmp");
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        match fs::remove_file(&temp) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let _guard = Guard(temp.clone());
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+        write_png(&mut file, self.w, self.h, &self.pixels, cancel)?;
+        file.sync_all()?;
+        drop(file);
+        active(cancel)?;
+        fs::rename(&temp, &target)?;
+        Ok(Some(target))
+    }
+}
 fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc ^= byte as u32;
@@ -542,5 +810,53 @@ pub fn publish_restored(output: &Path, width: u32, height: u32, space: &str,
              eprintln!("GPU_SCAN_CHECKPOINT_PASS fresh_output RGB_and_PNG_bytes_identical brightness_ev=0.5");
          }
      }
+ }
+
+ #[test]
+ fn tile_sampler_matches_publish_restored_byte_for_byte() {
+     for (width, height, tile_w, tile_h, space) in [
+         (917u32, 1223u32, 211u32, 193u32, "sRGB"),
+         (1201, 803, 307, 251, "Display P3"),
+         (777, 151, 128, 64, "Adobe RGB (1998)"),
+         (13, 11, 5, 4, "sRGB"),
+     ] {
+         let dir = temp();
+         let full: Vec<f32> = (0..width as usize * height as usize * 3)
+             .map(|i| ((i * 73 + 19) % 1009) as f32 / 900.0 - 0.05)
+             .collect();
+         let restored_rgb = dir.0.join("film-result-11111111-1111-1111-1111-111111111111.rgb");
+         let tiled_rgb = dir.0.join("film-result-22222222-2222-2222-2222-222222222222.rgb");
+         let raw_bytes: Vec<u8> = full.iter().flat_map(|v| v.to_le_bytes()).collect();
+         fs::write(&restored_rgb, &raw_bytes).unwrap();
+         publish_restored(&restored_rgb, width, height, space, &mut || false).unwrap();
+
+         let mut sampler = TileSampler::new(width, height, space).unwrap();
+         for ty in (0..height).step_by(tile_h as usize) {
+             let th = tile_h.min(height - ty);
+             for tx in (0..width).step_by(tile_w as usize) {
+                 let tw = tile_w.min(width - tx);
+                 let mut tile = Vec::with_capacity(tw as usize * th as usize * 3);
+                 for y in ty..ty + th {
+                     let start = (y as usize * width as usize + tx as usize) * 3;
+                     tile.extend_from_slice(&full[start..start + tw as usize * 3]);
+                 }
+                 sampler.capture_f32(tx, ty, tw, th, &tile);
+             }
+         }
+         assert!(sampler.is_complete(), "incomplete for {width}x{height} tile={tile_w}x{tile_h}");
+         sampler.publish(&tiled_rgb, &mut || false).unwrap();
+         let expected_png = fs::read(path(&restored_rgb).unwrap()).unwrap();
+         let actual_png = fs::read(path(&tiled_rgb).unwrap()).unwrap();
+         assert_eq!(actual_png, expected_png, "PNG mismatch for {width}x{height} {space}");
+     }
+     // Overlapping tile capture must fail immediately even if total count matches.
+     let mut dup = TileSampler::new(16, 16, "sRGB").unwrap();
+     let zeros = vec![0.25f32; 8 * 8 * 3];
+     dup.capture_f32(0, 0, 8, 8, &zeros);
+     dup.capture_f32(0, 0, 8, 8, &zeros);
+     dup.capture_f32(8, 0, 8, 8, &zeros);
+     dup.capture_f32(0, 8, 8, 8, &zeros);
+     assert!(dup.failed);
+     assert!(!dup.is_complete());
  }
 }
