@@ -30,7 +30,7 @@ internal object ExportAttemptFiles {
         // or a partial copy. No committed stage refers to this scratch name.
         val checkpoints = root.resolve("checkpoint")
         if (!Files.isDirectory(checkpoints, NOFOLLOW_LINKS)) return
-        for (version in 7..9) {
+        for (version in 7..10) {
             val gpu = checkpoints.resolve("gpu-v41-approx-filmlog-ae-v$version")
             if (!Files.isDirectory(gpu, NOFOLLOW_LINKS)) continue
             removeRegular(gpu.resolve("staging-output.tmp"))

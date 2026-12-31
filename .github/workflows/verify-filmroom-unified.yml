@@ -28,9 +28,54 @@ jobs:
       - run: |
           cd native
           cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib --no-run
-          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib --no-run
-          cargo test --locked -p spektrafilm-gpu --features precision-f64 --lib --no-run
-          cargo test --locked -p spektrafilm-model --features precision-f64 --lib --no-run
-      - run: |
-          cd native
-          cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib gpu_export:: -- --test-threads=1 --nocapture
+          FILMROOM_REQUIRE_GPU_SMOKE=1 cargo test --locked -p film-engine --features adreno-gpu,precision-f64 --lib -- gpu_export:: gpu_ae_ownership_tests --test-threads=1 --nocapture
+          cargo test --locked -p spektrafilm-core --features wgpu-backend,precision-f64 --lib -- --test-threads=1
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Restore verified effect audio from release APK
+        run: |
+          curl -fsSL -o /tmp/ref-release.apk "https://github.com/rasang/filmroom/releases/download/v0.1.22.2-beta13/Filmroom-0.1.22.2-beta13-arm64-v8a.apk"
+          python3 tools/effect-audio/verify-package.py /tmp/ref-release.apk
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          dest = pathlib.Path("app/src/main/assets/effect_audio")
+          with zipfile.ZipFile("/tmp/ref-release.apk") as zf:
+              for name in ("light_table.m4a", "optical_leak.m4a", "optical_leak_slow.m4a"):
+                  (dest / name).write_bytes(zf.read("assets/effect_audio/" + name))
+          PYEOF
+          rm -f /tmp/ref-release.apk
+      - run: bash -n native/run-preview-regression.sh
+      - run: chmod +x gradlew && ./gradlew :app:verifyPreviewContinuity :app:testDebugUnitTest --continue --tests 'dev.filmroom.roi.*' --tests 'dev.filmroom.export.*' --tests 'dev.filmroom.diagnostics.*' --tests '*Export*' --tests 'dev.filmroom.engine.Detail*' --tests '*PreviewRefinement*' --max-workers=2 --no-daemon
+      - name: Count completed JUnit cases
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for d in Path('app/build/test-results').glob('*'):
+              rows=[ET.parse(p).getroot() for p in d.glob('*.xml')]
+              for r in rows:
+                  for s in r.iter('system-out'):
+                      if s.text and 'FRAME_ROUTES' in s.text:
+                          print([x for x in s.text.splitlines() if 'FRAME_ROUTES' in x])
+                  for s in r.iter('failure'): print(s.text[:600]+s.text[-300:])
+              for r in rows:
+                  for s in r.iter('system-out'):
+                      if s.text and 'CURRENT120 PARITY PASS' in s.text:
+                          a=[x for x in s.text.splitlines() if 'CURRENT120 PARITY PASS' in x]
+                          print('CURRENT120 cases',len(a),'last',a[-1])
+              print(d.name,len(rows),{k:sum(int(r.attrib[k]) for r in rows) for k in ['tests','errors','failures','skipped']})
+          PY

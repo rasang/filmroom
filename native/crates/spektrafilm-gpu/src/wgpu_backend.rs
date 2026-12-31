@@ -4723,7 +4723,8 @@ impl ComputeBackend for WgpuBackend {
         let (iw,ih) = (params.image.width(), params.image.height());
         if w == 0 || h == 0 || x.checked_add(w)? > iw || y.checked_add(h)? > ih { return None; }
         let partial = match (params.start_at, params.stop_after) {
-            (ChainStart::Rgb, ChainStop::FilmLog) if capture.is_none() =>
+            (ChainStart::Rgb, ChainStop::FilmLog | ChainStop::ScatteredRaw)
+            | (ChainStart::PostHalationRaw, ChainStop::FilmLog) if capture.is_none() =>
                 Some(ExportReadback::Log(core)),
             (ChainStart::FilmLog, ChainStop::Full) if !params.defer_gamut_to_cpu => None,
             _ => return None,

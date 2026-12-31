@@ -1863,7 +1863,7 @@ mod encoded_reuse_probe_tests {
         #[cfg(feature="adreno-gpu")]
         {
             assert!(crate::gpu_export::ALGORITHM.contains("-cinestill4g-v1-donor-portra-v1-"));
-            assert!(crate::gpu_export::ALGORITHM.ends_with("-multiscale-default-v5"));
+            assert!(crate::gpu_export::ALGORITHM.ends_with("-multiscale-default-v6"));
         }
     }
     #[test]

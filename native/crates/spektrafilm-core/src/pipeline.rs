@@ -2254,7 +2254,18 @@ impl Pipeline {
     pub fn export_rgb_tile(
         &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext, core: TileCore,
         backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
-        start: spektrafilm_gpu::ChainStart, mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        start: spektrafilm_gpu::ChainStart, capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
+        checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<spektrafilm_gpu::ExportRgb> {
+        self.export_rgb_endpoint(data, width, height, tile, core, backend, fields, start, false, capture, checkpoint)
+    }
+
+    /// Also preserve f32 for the two sides of the physical halation pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_rgb_endpoint(
+        &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext, core: TileCore,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        start: spektrafilm_gpu::ChainStart, scatter_only: bool, mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
         use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
@@ -2262,7 +2273,9 @@ impl Pipeline {
         backend.reset_thread_resident_progress();
         if !checkpoint() || !core.fits(width, height) { return None; }
         let stop = match start {
-            ChainStart::Rgb if capture.is_none() => ChainStop::FilmLog,
+            ChainStart::Rgb if capture.is_none() && scatter_only => ChainStop::ScatteredRaw,
+            _ if scatter_only => return None,
+            ChainStart::Rgb | ChainStart::PostHalationRaw if capture.is_none() => ChainStop::FilmLog,
             ChainStart::FilmLog if self.can_finish_export_on_device()
                 && backend.resident_chain_applies_post_scan()
                 && (self.spectral.tc_lut.is_some() || self.spectral.mallett_core.is_some()) => ChainStop::Full,
@@ -2278,7 +2291,7 @@ impl Pipeline {
             &pipe.params, &pipe.print_illuminant, pipe.print_exposure_factor);
         if !checkpoint() { return None; }
         let out = pipe.with_resident_params(
-            ChainImage::F32(data,width,height), &color, stop == ChainStop::FilmLog,
+            ChainImage::F32(data,width,height), &color, stop != ChainStop::Full,
             Some(band), stop, start, fields, checkpoint,
             |p, check| backend.try_export_rgb(p, [core.x,core.y,core.width,core.height], data,
                 capture.as_deref_mut(), check),
@@ -2297,7 +2310,11 @@ impl Pipeline {
         self.can_defer_gpu_gamut() && !self.params.io.preserve_output_highlights
             && !self.params.io.output_cctf_encoding && self.params.io.output_color_space == "sRGB"
             && self.output_gamut.gpu_params().is_some_and(|p| p.mode == 3)
-            && !self.params.io.scan_film && self.donor_grain.is_none()
+            // Scan and print are complete before CAM16-UCS. Both use
+            // the same post-scan order on GPU. Keep neutral-media and
+            // donor semantics out of the direct-scan fast path.
+            && (!self.params.io.scan_film || (!self.film.is_omitted() && !self.print.is_omitted()))
+            && self.donor_grain.is_none()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2746,7 +2763,7 @@ impl Pipeline {
         progress: impl FnMut(u64, u64),
     ) -> Option<DiffusionScatteredFields> {
         self.diffusion_scattered_fields_gpu_tiled_impl(width, height, core_width, core_height,
-            front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {}, None, false, None, None)
+            front_width, front_height, read_rect, checkpoint, backend, progress, None, |_| {}, None, true, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2782,8 +2799,12 @@ impl Pipeline {
         // d > 32 cannot use the GPU mean shader. Its legacy path added
         // each f32 Front sample to a row-major f64 accumulator. Only regroup
         // if the old tile grid never split a cell horizontally.
-        let large_exact = original_for_print.is_some() && cam_plan.as_ref().is_some_and(|p| p.d > 32);
-        let exact_grid = cam_plan.as_ref().filter(|plan| optimized && preview && (highlight || large_exact || original_for_print == Some(true))
+        let export_front = !preview && optimized && enl_plan.is_none()
+            && !self.film.is_omitted() && !self.print.is_omitted()
+            && !self.params.gpu_render_mode.is_reference();
+        let large_exact = (original_for_print.is_some() || export_front)
+            && cam_plan.as_ref().is_some_and(|p| p.d > 32);
+        let exact_grid = cam_plan.as_ref().filter(|plan| optimized && (preview || export_front) && (highlight || large_exact || original_for_print == Some(true))
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
             && !(self.params.film_render.halation.headroom_active()
                 && self.params.film_render.halation.boost_ev < 0.)
@@ -2817,9 +2838,9 @@ impl Pipeline {
             let unboosted = self.clone().with_params(params);
             // This is a reduction of the exact same full-grid exposure,
             // including clipped boundary pixels. Keep the original route
-            // for export, small/interactive previews and omitted media.
+            // for small/interactive previews and omitted media.
             let mut scalar_max = false;
-            let mut maxima = if preview && width.max(height)>1536
+            let mut maxima = if (preview || export_front) && width.max(height)>1536
                 && u64::from(width.min(front_width))*u64::from(height.min(front_height))<=1024*1024
                 && !self.params.gpu_render_mode.is_reference()
                 && !self.film.is_omitted() && !self.print.is_omitted() {
@@ -2878,7 +2899,7 @@ impl Pipeline {
             let front_tap = stop == spektrafilm_gpu::ChainStop::Front;
             let exact = front_tap && exact_grid.is_some();
             let factor = boxes.filter(|_| front_tap).or_else(|| exact.then_some(plan.d));
-            let mut prepared = if let Some(d) = factor.filter(|_| preview
+            let mut prepared = if let Some(d) = factor.filter(|_| (preview || export_front)
                 && u64::from(width.min(front_width))*u64::from(height.min(front_height)) <= 1024*1024
                 && !self.film.is_omitted() && !self.print.is_omitted()) {
                 if !checkpoint() { return None; }
@@ -3087,25 +3108,18 @@ impl Pipeline {
         prefix.saturating_add(suffix).saturating_sub(2)
     }
 
-    /// Refined preview's DIR shader still mixes the exponential tail when
-    /// the user sets the core radius to zero. Keep the export and detail
-    /// planning contracts independent of this preview-specific boundary.
+    /// Preview and export run the same DIR shader. Even a zero-width
+    /// Gaussian core can mix the three-Gaussian tail across a tile seam.
     pub fn gpu_preview_halo_pixels(&self, pitch_um: f32) -> u32 {
-        let (prefix, suffix) = self.gpu_split_halo_pixels_impl(pitch_um, true);
-        prefix.saturating_add(suffix).saturating_sub(2)
+        self.banded_halo_pixels(pitch_um)
     }
 
-    /// Include the preview-only DIR tail even with a zero core radius.
-    pub fn gpu_preview_split_halos(&self, pitch_um: f32) -> (u32, u32) {
-        self.gpu_split_halo_pixels_impl(pitch_um, true)
+    pub fn gpu_preview_split_halos(&self, pitch_um: f32) -> (u32,u32) {
+        self.gpu_split_halo_pixels(pitch_um)
     }
 
     /// Independent supports for RGB-to-film-log and film-log-to-output passes.
     pub fn gpu_split_halo_pixels(&self, pitch_um: f32) -> (u32, u32) {
-        self.gpu_split_halo_pixels_impl(pitch_um, false)
-    }
-
-    fn gpu_split_halo_pixels_impl(&self, pitch_um: f32, preview: bool) -> (u32, u32) {
         let p = &self.params;
         let pitch = pitch_um as f64;
         let support = |radius, sigma| {
@@ -3150,7 +3164,7 @@ impl Pipeline {
         // DIR coupler diffusion (film density): core Gaussian vs the
         // 3-Gaussian exponential tail (widest component ratio 2.7684).
         let d = &p.film_render.dir_couplers;
-        if d.active && (preview || d.diffusion_size_um > 0.0) {
+        if d.active {
             let core_px = d.diffusion_size_um / pitch;
             let tail_px = if d.diffusion_tail_weight > 0.0 {
                 2.7684 * d.diffusion_tail_um / pitch
@@ -5091,9 +5105,17 @@ mod resident_contract_tests {
         dir.diffusion_tail_weight = 0.06;
         dir.diffusion_tail_um = 200.;
         dir.diffusion_size_um = 0.;
+        dir.diffusion_tail_weight = 0.;
         let legacy = pipe.banded_halo_pixels(pitch);
+        pipe.params.film_render.dir_couplers.diffusion_tail_weight = 0.06;
         let halo = pipe.gpu_preview_halo_pixels(pitch);
         assert_eq!(halo, legacy + 37);
+        assert_eq!(pipe.banded_halo_pixels(pitch), halo);
+        for pitch in [8000. / 8192., 35000. / 8192., 120000. / 2560.] {
+            let (front,finish) = pipe.gpu_split_halo_pixels(pitch);
+            assert_eq!(front, 2);
+            assert_eq!(finish, 2 + ((3.0 * 2.7684 * 200.0 / f64::from(pitch)).ceil() as u32).min(256));
+        }
 
         let backend = Probe::default();
         let mut taps = Vec::new();

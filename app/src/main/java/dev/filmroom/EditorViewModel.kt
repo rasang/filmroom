@@ -1444,6 +1444,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             startExport(format, selection.first().edgeFor(edge), quality, space)
             return
         }
+        val clickNanos = System.nanoTime()
         stopSwitch()
         detailInvalidator?.invoke()
         val preparing = dev.filmroom.i18n.UiMessage.of(R.string.text_be0d9af082d8)
@@ -1464,7 +1465,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     ?: dev.filmroom.export.ExportQueue.currentGeneration()
                 val q = withContext(Dispatchers.IO) { dev.filmroom.export.ExportQueue.get(getApplication<Application>()) }
                 queue = q
-                withContext(dev.filmroom.export.ExportIntakeGeneration(token)) {
+                withContext(dev.filmroom.export.ExportIntakeGeneration(token, clickNanos)) {
                     for ((i, photo) in selection.withIndex()) {
                         ensureActive()
                         if (cancellation.requested || (batchId != null && q.isBatchCancelled(batchId))) {
@@ -1538,6 +1539,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val snapshot=mutable.value
         if(!snapshot.canExport || format !in availableExportFormats)return
         if(outputColorSpace !in setOf("sRGB","Display P3","Adobe RGB (1998)"))return
+        val clickNanos = System.nanoTime()
         stopSwitch()
         val exportParameters=snapshot.parameters.copy(outputColorSpace=outputColorSpace,
             outputGamut=snapshot.parameters.outputGamut&&outputColorSpace=="sRGB")
@@ -1556,7 +1558,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 // Start the service during the foreground user action, before slow IO or decoding.
                 intake=beginExportIntake()
                 val generation=(intake as? dev.filmroom.export.ExportQueue.IntakeLease)?.generation ?: dev.filmroom.export.ExportQueue.currentGeneration()
-                withContext(dev.filmroom.export.ExportIntakeGeneration(generation)){
+                withContext(dev.filmroom.export.ExportIntakeGeneration(generation, clickNanos)){
                     if(liveEffect==null)submitExport(checkNotNull(snapshot.photo),exportParameters,format,maxEdge,quality,snapshot.original,cancellation::accepted){durable.set(true)}
                     else {
                         val queue=withContext(Dispatchers.IO){dev.filmroom.export.ExportQueue.get(getApplication<Application>())}

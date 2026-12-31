@@ -9,8 +9,10 @@ mod combo;
 
 // Export ownership semantics are independent of the preview/detail protocol.
 // Every export checkpoint, global-field/FilmLog reuse key, and reuse probe uses this ID.
-pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v5";
-pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v9";
+const V9_ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v5";
+pub(crate) const ALGORITHM:&str="export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v6";
+pub(crate) const GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v10";
+const V9_DIR: &str = "gpu-v41-approx-filmlog-ae-v9";
 const PREVIOUS_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v6";
 const PREVIOUS_GPU_ALGORITHM: &str = "export-ae-owned-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1-cinestill4g-v1-donor-portra-v1-front-prepass-v3-disk-diffusion-v1-spatial-psf-v1-multiscale-default-v2";
 const LEGACY_GPU_CHECKPOINT_DIR: &str = "gpu-v41-approx-filmlog-ae-v4";
@@ -343,10 +345,11 @@ impl PackedCore {
     }
 }
 
-const IO_STAGES: [&str; 12] = [
+const IO_STAGES: [&str; 16] = [
     "in_io_read", "in_io_tail", "in_io_sync", "in_upload_worker",
     "in_read_worker", "in_write_worker", "in_wait_read", "in_wait_upload",
     "in_wait_write", "in_wait_backup", "in_wait_join", "in_wait_final",
+    "in_physical", "in_direct_write", "in_direct_gamut", "in_spatial_endpoints",
 ];
 thread_local! {
     static TILE_IO_MS: std::cell::Cell<[f64;IO_STAGES.len()]> =
@@ -443,7 +446,10 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
     let allowance = u64::from(plan.expanded_width) * u64::from(plan.expanded_rows)
         * DONOR_SLOT_BYTES_PER_PIXEL;
-    let compact_io = (phase == TilePhase::FilmLog || on_device)
+    let spatial_endpoint = matches!(phase, TilePhase::ScatteredRaw | TilePhase::PostHalationRaw);
+    let endpoint_started = spatial_endpoint.then(Instant::now);
+    let produces_log = matches!(phase, TilePhase::FilmLog | TilePhase::PostHalationRaw);
+    let compact_io = (phase == TilePhase::FilmLog || spatial_endpoint || on_device)
         && !pipe.params.gpu_render_mode.is_reference();
     // On f64 builds the removed widening allocation accounted for 24 bytes
     // per expanded pixel. Use 12 for the next input and 12 for its upload. Use the free
@@ -551,10 +557,15 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             let mut capture=(!request.is_empty()).then(||spektrafilm_gpu::FilmDensityCapture{samples:request,result:None});
             let mut render = || {
                 if compact_io {
-                    let start = if on_device { spektrafilm_gpu::ChainStart::FilmLog }
-                        else { spektrafilm_gpu::ChainStart::Rgb };
-                    return pipe.export_rgb_tile(&values, ew, eh, tile, core, gpu, fields,
-                        start, capture.as_mut(), &mut checkpoint).map(TileResult::Packed);
+                    use spektrafilm_gpu::ChainStart;
+                    let start = match phase {
+                        TilePhase::FromFilmLog => ChainStart::FilmLog,
+                        TilePhase::PostHalationRaw => ChainStart::PostHalationRaw,
+                        _ => ChainStart::Rgb,
+                    };
+                    return pipe.export_rgb_endpoint(&values, ew, eh, tile, core, gpu, fields,
+                        start, phase == TilePhase::ScatteredRaw, capture.as_mut(),
+                        &mut checkpoint).map(TileResult::Packed);
                 }
                 if overlap {
                     return pipe.begin_gpu_film_log_output(
@@ -603,7 +614,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                 let mut progress_io=Ok(());
                 // Exactly one previous core can be outstanding. The scope
                 // joins before the next borrow or the final synchronous tile.
-                let (proof, reader) = if phase == TilePhase::FilmLog {
+                let (proof, reader) = if produces_log {
                     (log_cache.as_deref_mut().and_then(|c| c.row_proof()), None)
                 } else if verified_read && next.is_some() {
                     let cache = log_cache.as_deref_mut().ok_or_else(||err("FILMLOG_CACHE_CORRUPT"))?;
@@ -664,13 +675,24 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             } else if let Some(previous) = pending.take() {
                 let mut finished = None;
                 let current = rayon::in_place_scope(|scope| {
-                    scope.spawn(|_| finished = previous.work.finish());
+                    scope.spawn(|_| {
+                        let at = Instant::now();
+                        finished = Some((previous.work.finish(), at.elapsed()));
+                    });
                     render()
                 });
                 cancel(cancelled)?;
-                let rgb = finished.ok_or_else(|| err("NONFINITE_OUTPUT"))?;
+                let (result, duration) = finished.ok_or_else(|| err("NONFINITE_OUTPUT"))?;
+                // Collect the worker duration on the calling thread. It
+                // overlaps the GPU, so keep it out of in_io_tail.
+                TILE_IO_MS.with(|c| {
+                    let mut t=c.get(); t[14]+=duration.as_secs_f64()*1000.; c.set(t);
+                });
+                let rgb = result.ok_or_else(|| err("NONFINITE_OUTPUT"))?;
+                let at = Instant::now();
                 written += write_core(&mut out, &rgb, width, previous.x, previous.y,
                     previous.x, previous.y, previous.right, previous.end, exposure, cancelled, None)?;
+                record_io(13, at);
                 current
             } else {
                 render()
@@ -696,7 +718,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                         previous_core=Some(tile);
                     } else {
                         let at = Instant::now();
-                        let proof=if phase==TilePhase::FilmLog {log_cache.as_deref_mut().and_then(|c|c.row_proof())} else {None};
+                        let proof=if produces_log {log_cache.as_deref_mut().and_then(|c|c.row_proof())} else {None};
                         written+=tile.write(&mut out, width, exposure, proof)?;
                         if right==width {complete_rows=end;}
                         record_io(1, at);
@@ -707,7 +729,12 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                     pending = Some(GamutTile { work, x, y, right, end });
                     None
                 }
-                TileResult::Linear(work) => Some(work.finish().ok_or_else(|| err("NONFINITE_OUTPUT"))?),
+                TileResult::Linear(work) => {
+                    let at = Instant::now();
+                    let rgb = work.finish().ok_or_else(|| err("NONFINITE_OUTPUT"))?;
+                    record_io(14, at);
+                    Some(rgb)
+                },
                 TileResult::Ready(rgb) => Some(rgb),
             };
             if let Some(rendered) = ready {
@@ -720,7 +747,9 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                 if rendered.data.iter().any(|v|!v.is_finite()){return Err(err("NONFINITE_OUTPUT"));}
                 #[cfg(test)]
                 if std::env::var("FILMROOM_LARGE_GPU_SMOKE").as_deref()==Ok("1"){eprintln!("GPU_TILE_COMPLETE x={x} y={y} completedSubmits={} elapsedSeconds={}",gpu.thread_submits(),start.elapsed().as_secs_f64());}
-                written+=write_core(&mut out,&rendered,width,out_x,out_y,x,y,right,end,exposure,cancelled,if matches!(phase,TilePhase::FilmLog|TilePhase::PostHalationRaw){log_cache.as_deref_mut()}else{None})?;
+                let write_started=Instant::now();
+                written+=write_core(&mut out,&rendered,width,out_x,out_y,x,y,right,end,exposure,cancelled,if produces_log{log_cache.as_deref_mut()}else{None})?;
+                if phase==TilePhase::FromFilmLog {record_io(13,write_started);}
             }
             report_main_tile(progress,stage,y as u64*width as u64+(end-y)as u64*right as u64,height as u64*width as u64,*tile_index,tile_total,main_fraction);
             x=right;
@@ -743,6 +772,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     }
     cancel(cancelled)?;
     record_io(2, at);
+    if let Some(t) = endpoint_started {record_io(15, t);}
     if fs::metadata(output).map_err(io)?.len()!=width as u64*height as u64*12{return Err(err("INVALID_OUTPUT_SHAPE"));}
     owned.keep=true;
     Ok((bytes_read,written))
@@ -852,15 +882,20 @@ fn open_gpu_checkpoint(
 ) -> Result<(Checkpoints, &'static str)> {
     let path = root.join(GPU_CHECKPOINT_DIR);
     if !path.join("manifest.json").try_exists().map_err(io)? {
-        let previous_path = root.join(PREVIOUS_GPU_CHECKPOINT_DIR);
+        // A completed prior job keeps its own identity. New work,
+        // global fields, FilmLog and encoded payloads always use v10.
+        for (dir, algorithm) in [(V9_DIR, V9_ALGORITHM),
+                                 (PREVIOUS_GPU_CHECKPOINT_DIR, PREVIOUS_GPU_ALGORITHM)] {
+        let previous_path = root.join(dir);
         if previous_path.join("manifest.json").try_exists().map_err(io)? {
-            let previous = checkpoint_configuration(PREVIOUS_GPU_ALGORITHM, film, paper, params, brightness)?;
+            let previous = checkpoint_configuration(algorithm, film, paper, params, brightness)?;
             match Checkpoints::open(&previous_path, identity.with_configuration(previous).map_err(io)?, cancelled) {
-                Ok(checkpoint) if checkpoint.stage() == 6 => return Ok((checkpoint, PREVIOUS_GPU_ALGORITHM)),
+                Ok(checkpoint) if checkpoint.stage() == 6 => return Ok((checkpoint, algorithm)),
                 Ok(_) => {},
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound) => {},
                 Err(e) => return Err(io(e)),
             }
+        }
         }
     }
     let legacy_path = root.join(LEGACY_GPU_CHECKPOINT_DIR);
@@ -1058,7 +1093,22 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     // taps or a later FilmLog split. PrintLinear still needs the spatial halo.
     let resident_probe=tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),prepass_fields);
     let prepass=global_effect&&(disk_diffusion||force_split==Some(true)||resident_probe.as_ref().map_or(true,|p|!p.whole));
-    let front_plan=tile_plan(width,height,0,budget,gpu.max_storage_buffer_binding_size(),prepass_fields)?;
+    let mut front_plan=tile_plan(width,height,0,budget,gpu.max_storage_buffer_binding_size(),prepass_fields)?;
+    // Use the bounded prepared GPU reduction without inheriting the
+    // preview blur, meter or pitch. Only split rows, never bisect an
+    // additional horizontal box. The upper bound includes clipped tails.
+    if prepass && !disk_diffusion && enlarger_plan.is_none() && !params.gpu_render_mode.is_reference()
+        && (pipe.params.film_render.halation.headroom_active()
+            || pipe.params.film_render.halation.boost_ev != 0.
+            || camera_plan.as_ref().is_some_and(|p| p.d > 32))
+    {
+        let rows = (ZOOM_DISPATCH_PIXELS / u64::from(front_plan.width)) as u32;
+        if rows > 0 && rows < front_plan.rows {
+            front_plan.rows = rows;
+            front_plan.expanded_rows = rows;
+            front_plan.whole = false;
+        }
+    }
     let print_taps=prepass&&pipe.gpu_diffusion_plans(width,height).1.is_some();
     let prepass_plan=if print_taps {
         tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),prepass_fields)?
@@ -2043,7 +2093,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     }.record(at(30), at(32));
     let v = TILE_IO_MS.with(|c| c.replace(original));
     assert_eq!(v[1], 18.);
-    assert_eq!(&v[6..], &[2., 5., 1., 4., 6., 0.]);
+    assert_eq!(&v[6..12], &[2., 5., 1., 4., 6., 0.]);
  }
 
  #[test]
@@ -2195,7 +2245,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             assert!(metrics.stages.iter().any(|s| s.stage == "in_backup_worker"));
             assert!(metrics.stages.iter().any(|s| s.stage == "in_read_worker" && s.elapsed_ms > 0.));
             let ms = |name: &str| metrics.stages.iter().find(|s| s.stage == name).unwrap().elapsed_ms;
-            let parts = IO_STAGES[6..].iter().map(|&name| ms(name)).sum::<f64>();
+            let parts = IO_STAGES[6..12].iter().map(|&name| ms(name)).sum::<f64>();
             assert!((ms("in_io_tail") - parts).abs() < 0.001);
         }
         if mode == "cold" {
