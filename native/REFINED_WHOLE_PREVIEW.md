@@ -72,6 +72,13 @@ also use 640 through 752 MiB in 16 MiB increments on a device with at least
 5 GiB of RAM. Allow at most one quarter of free headroom and leave the
 interactive reserve intact. Each grid at an intermediate tier must fit in
 64 jobs and at most five times the full pixel count including halos.
+Plan ABI 5 separates the wide FilmLog prefix from the scanner suffix. Charge
+the global fields, the live log, and the larger of the two workspaces. Check
+each phase independently before submission. Only the reduced scanner halo
+is used after all inputs for the prefix have been produced. Until then, the
+physical kernel retains the complete optical support, global coordinates and
+the original per-channel signed weights. Wide camera-only fields can be
+assembled in padded tiles with the same whole-frame filtering coefficients.
 Plan ABI 4 reports 36 B/px for the front or print prepass because neither
 uses the scanner planes. The main pass still pays for both scanner planes
 per expanded tile and the final frame retains the full 60 B/px charge.
@@ -162,8 +169,10 @@ interactive preview tiers, export policy or memory ceiling are required.
 ### Reusing work during deep zoom
 
 A continued inward pinch above 2x can lend the idle slot to a linear
-original while the matching base is displayed. The controller keeps a
-running 2048 render, gives a prediction on 2048 up to 768 ms to finish
+original while the matching base is displayed. A prediction alone keeps a
+running 2048 render. A validated visible inward pinch may interrupt it,
+wait for drain and take over the slot. The controller gives a prediction
+on 2048 up to 768 ms to finish
 after motion stops and drains it before resuming 3072. Only an eligible
 visible demand at 3x or higher can display original pixels.
 A settled 3072 frame with a leased linear source can prepare an original-grid

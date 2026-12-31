@@ -1118,7 +1118,7 @@ impl WgpuBackend {
         n_pixels: u32,
         output_idx: usize,
     ) -> Vec<f32> {
-        self.dispatch_compute_locked(self.acquire_dispatch(), shader_source, bindings, n_pixels, output_idx)
+        self.dispatch_compute_locked(self.acquire_dispatch(), shader_source, bindings, n_pixels, output_idx, None)
     }
 
     fn dispatch_compute_locked(
@@ -1128,6 +1128,7 @@ impl WgpuBackend {
         bindings: &[GpuBuffer],
         n_pixels: u32,
         output_idx: usize,
+        preview_stage: Option<ResidentStage>,
     ) -> Vec<f32> {
         #[cfg(feature = "resource-audit")]
         let _owner_device = crate::resource_audit::resident_owners::DeviceScope::begin_backend(self.audit_device_id, &self.audit_pending_writes);
@@ -1225,6 +1226,9 @@ impl WgpuBackend {
         let command = encoder.finish();
         #[cfg(feature = "resource-audit")]
         { owners.command(); owners.submitting(); }
+        let mut attempt = preview_stage.map(|stage| ResidentBatchAttempt {
+            stage, start: std::time::Instant::now(), completed: false,
+        });
         let mut submission = self.submit_tracked(command);
 
         // Read back
@@ -1235,6 +1239,10 @@ impl WgpuBackend {
         });
         self.await_maps(&rx, 1);
         submission.complete();
+        if let Some(attempt) = &mut attempt {
+            attempt.completed = true;
+            Self::record_batch(attempt.stage, attempt.start.elapsed().as_secs_f64()*1000.);
+        }
         #[cfg(feature = "resource-audit")]
         owners.completed();
 
@@ -1346,7 +1354,9 @@ impl WgpuBackend {
         let gx=point_dispatch_groups(u64::from(kw)*u64::from(h),limit)?;
         let gy=point_dispatch_groups(u64::from(kw)*u64::from(kh),limit)?;
         let weights=physical_fir_kernel(sigma.max(0.01),r);
+        if !checkpoint() {return None;}
         let execution=self.acquire_dispatch_while(&mut *checkpoint)?;
+        if !self.is_healthy() {return None;}
         let read=Storage{read_only:true};
         let pipeline=self.cached_pipeline(include_str!("../../spektrafilm-shaders/wgsl/preview_halation_axis.wgsl"),
             &[Uniform,read,read,Storage{read_only:false}]);
@@ -1445,16 +1455,13 @@ impl WgpuBackend {
         }))));
         failure_trace::reset();
         THREAD_WAIT_SNAPSHOT.with(|v| v.set(None));
-        let mut attempt = ResidentBatchAttempt { stage: ResidentStage::Halation,
-            start: std::time::Instant::now(), completed: false };
         let output = self.dispatch_compute_locked(
             self.acquire_dispatch_while(&mut *checkpoint)?,
             include_str!("../../spektrafilm-shaders/wgsl/preview_halation_axis.wgsl"),
             &[GpuBuffer::uniform(bytemuck::cast_slice(&params)),
               GpuBuffer::storage_ro(bytemuck::cast_slice(data)),
               GpuBuffer::storage_ro(bytemuck::cast_slice(&kernel)), GpuBuffer::storage_rw(&zeros)],
-            count, 3);
-        attempt.completed = true;
+            count, 3, Some(ResidentStage::Halation));
         if !checkpoint() || output.len() != count as usize || !crate::finite_f32(&output) { return None; }
         Some(output)
     }
@@ -8796,6 +8803,12 @@ mod resident_dispatch_tests {
 
     #[test]
     fn preview_halation_axis_bounds_input_and_consumed_taps_separately() {
+        let pair = WgpuBackend::preview_pair_fits;
+        assert_eq!(pair([512,512],[500,500],4), !cfg!(feature="resource-audit"));
+        assert!(!pair([512,512],[500,500],128));
+        assert!(!pair([1024,513],[1,1],1));
+        assert!(!pair([100,10],[101,1],1));
+        assert!(!pair([0,8],[0,0],u32::MAX));
         let lines = WgpuBackend::preview_halation_axis_lines;
         for (span, kept, radius) in [(1,1,0), (507,483,12), (997,130,433), (1536,130,871),
                                      (1871,129,872), (512*1024,1,1)] {

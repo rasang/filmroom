@@ -9,12 +9,16 @@ use spektrafilm_core::{
 use std::collections::HashMap;
 
 const SOURCE: [u32; 2] = [6144, 8192];
-// Width, height and execution budget in MiB. A full 3072 square requires
-// the highest Android tier. Lower memory classes may decline it at the probe.
-const GRIDS: [[u32; 3]; 8] = [
-    [6144, 8192, 512], [8192, 6144, 512],
-    [1536, 2048, 512], [2048, 1536, 512], [2048, 2048, 512],
-    [2304, 3072, 768], [3072, 2304, 768], [3072, 3072, 1024],
+// Width, height, execution MiB and external bytes per pixel. The Android
+// original has a separate file and patch allowance. The two zoom inputs
+// are float RGB or an RGBA bitmap, each with an RGBA destination. Smaller
+// memory tiers may legitimately decline the larger frames at the probe.
+const GRIDS: [[u32; 4]; 14] = [
+    [6144, 8192, 512, 0], [8192, 6144, 512, 0],
+    [1536, 2048, 512, 16], [2048, 1536, 512, 16], [2048, 2048, 512, 16],
+    [1536, 2048, 512, 8], [2048, 1536, 512, 8], [2048, 2048, 512, 8],
+    [2304, 3072, 768, 16], [3072, 2304, 768, 16], [3072, 3072, 1024, 16],
+    [2304, 3072, 768, 8], [3072, 2304, 768, 8], [3072, 3072, 1024, 8],
 ];
 const BINDING: u64 = 128 << 20;
 const VIEW: Rect = Rect { x: 2039, y: 2981, w: 2048, h: 2200 };
@@ -91,7 +95,6 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                 c.params.output_route=route.into();
                 c.params.diffusion_filter=filter.into();
                 c.params.diffusion_strength=0.5;
-                c.params.memory_budget_mi_b=512;
                 let params = c.params.preview_runtime_for_film(&film);
                 let mut pipe = Pipeline::new(film.clone(), paper.clone(), params.clone()).with_params(params);
                 for &mm in &formats {
@@ -101,7 +104,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                     // stock-dependent support once per long edge and all
                     // dimension-dependent plans for each exact orientation.
                     let mut support = (0,0,0,0);
-                    for (i, [w,h,budget]) in GRIDS.into_iter().enumerate() {
+                    for (i, [w,h,budget,bpp]) in GRIDS.into_iter().enumerate() {
                         let edge = w.max(h);
                         if support.0 != edge {
                             let pitch = mm*1000./edge as f32;
@@ -117,7 +120,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                         let camera = pipe.gpu_diffusion_plans(w, h).0.map(|p| p.d);
                         let work = pipe.gpu_preview_diffusion_working_bytes(w, h).unwrap() + META;
                         let fields = pipe.gpu_diffusion_retained_bytes(w, h).unwrap() + META;
-                        let physical = pipe.params.film_render.halation.back_reflection;
+                        let physical = pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
                         let key = (i, prefix, suffix, camera, work, fields, physical, route);
                         if edge == 8192 {
                             c.width = w;
@@ -141,7 +144,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                             p.zoom_staged_budget_abi = (edge == 3072).then_some(1);
                             p.validate().unwrap();
                             mobile::refined::matrix_plan(&pipe, w, h, halo, &p, BINDING,
-                                u64::from(w)*u64::from(h)*16)
+                                u64::from(w)*u64::from(h)*u64::from(bpp))
                         });
                         attempts[i] += 1;
                         if let Some((pre, main)) = result {
@@ -150,7 +153,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                         } else {
                             denied[i] += 1;
                             if denied[i] <= 6 {
-                                eprintln!("rejected {} {route} {mm}mm {filter} {w}x{h} halo={halo} work={work} fields={fields}",stock.id);
+                                eprintln!("rejected {} {route} {mm}mm {filter} {w}x{h} {bpp}B/px halo={halo} work={work} fields={fields}",stock.id);
                             }
                         }
                     }
@@ -164,6 +167,89 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
     eprintln!("stock matrix: {stocks} films, {routes} routes, {} formats, 2 camera settings, {} distinct plans, old 1MP halo failures={old_halo_limit}, old global field failures={old_field_limit}, grids={GRIDS:?} attempts={attempts:?} rejected={denied:?} max(prepass,main)={max_work:?}", formats.len(), plans.len());
     assert!(old_halo_limit>0 && old_field_limit>0);
     assert_eq!(denied, [0; GRIDS.len()]);
+    // A successful plan with hundreds of tiny jobs used to pass admission.
+    // These are geometry limits, independent of GPU speed and cache hits.
+    for ([w,h,_,bpp], (pre,main)) in GRIDS.into_iter().zip(max_work) {
+        let (front_limit,main_limit) = if w.max(h)==8192 { (110,128) }
+            else if w==h { (80,80) } else { (40,40) };
+        assert!(pre<=front_limit && main<=main_limit,
+            "excessive tile count on {w}x{h} {bpp}B/px: {pre} front, {main} main");
+    }
+}
+
+#[test]
+fn android_original_budget_includes_the_patch_gutter_and_preserves_dynamic_caps() {
+    let mut c=config(MobileParams::default());
+    assert_eq!(super::gpu_output_bytes(&c),514*514*24+128*1024);
+    for (total,execution) in [(375,336),(512,473),(550,511),(551,512)] {
+        c.memory_budget_bytes=total*MIB;
+        let plan=DetailContext::preflight(&c).unwrap();
+        assert_eq!(plan.gpu_execution_budget_bytes,execution*MIB);
+        assert!(plan.peak_reserved_bytes<=total*MIB);
+    }
+    c.initial_region=Some(Rect{x:0,y:0,w:4096,h:1024});
+    assert!(matches!(DetailContext::preflight(&c),Err(super::DetailError::InvalidGeometry(_))));
+}
+
+#[test]
+fn omitted_paper_and_film_use_the_real_scan_route_and_guard_donor_grain() {
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    // Removing paper can retain the prior "print" preference. With no
+    // film, residual grain requires the whole-photo route. A saved direct
+    // preference alone cannot authorize a nonexistent film on the ROI path.
+    for (stock,paper,route,grain,scan,roi) in [
+        ("kodak_portra_400","none","print",1.,true,true),
+        ("cinestill_800t","none","direct",1.,true,true),
+        ("kodak_trix","none","direct",1.,true,true),
+        ("none","kodak_portra_endura","print",1.,false,false),
+        ("none","kodak_portra_endura","print",0.,false,true),
+        ("none","kodak_portra_endura","direct",0.,false,false),
+        ("none","none","print",0.,true,true),
+    ] {
+        let mut p=MobileParams::default();
+        p.film_stock=stock.into();
+        p.paper_stock=paper.into();
+        p.output_route=route.into();
+        p.grain_amount=grain;
+        p.film_format_mm=if stock=="none" {35.} else {8.};
+        p.validate().unwrap();
+        let c=config(p.clone());
+        let decision=DetailContext::preflight(&c);
+        if roi {
+            assert_eq!(decision.unwrap().gpu_execution_budget_bytes,512*MIB);
+        } else {
+            assert!(matches!(decision,Err(super::DetailError::Unsupported(_))));
+        }
+        let film=load_profile_by_name(&data,stock).unwrap();
+        let params=p.preview_runtime_for_film(&film);
+        let sheet=load_profile_by_name(&data,paper).unwrap();
+        let mut pipe=Pipeline::new_with_spectral(film,sheet,params,&data).unwrap();
+        assert_eq!(pipe.params.io.scan_film,scan);
+        assert_eq!(pipe.donor_grain.is_some(),stock=="none" && grain>0.);
+        for [w,h,budget,bpp] in [GRIDS[0],GRIDS[2],GRIDS[11]] {
+            let edge=w.max(h);
+            let pitch=p.film_format_mm as f32*1000./edge as f32;
+            pipe.params.camera.pixel_size_um_override=Some(pitch);
+            let halo=pipe.gpu_preview_halo_pixels(pitch);
+            if edge==8192 {
+                if !roi { continue; }
+                let (_,suffix)=pipe.gpu_preview_split_halos(pitch);
+                let work=pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META;
+                let fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
+                assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
+                assert!(original(&pipe,&c,halo,suffix,work,fields).is_some(),"{stock}/{paper}");
+            } else {
+                let mut zoom=p.clone();
+                zoom.zoom_refinement_edge=Some(edge);
+                zoom.memory_budget_mi_b=budget;
+                zoom.zoom_staged_budget_abi=(edge==3072).then_some(1);
+                zoom.validate().unwrap();
+                let external=u64::from(w)*u64::from(h)*u64::from(bpp);
+                assert!(mobile::refined::matrix_plan(&pipe,w,h,halo,&zoom,BINDING,external).is_some(),
+                    "{stock}/{paper} {edge}");
+            }
+        }
+    }
 }
 
 #[test]
