@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="batch_copy_to">設定のコピー先を選択</string>
+    <string name="batch_copy_to">設定をコピー…</string>
     <string name="batch_sync_title">他の写真に設定をコピー</string>
     <string name="batch_sync_pick">コピーする設定を選択</string>
     <string name="batch_sync_settings">コピーする設定</string>

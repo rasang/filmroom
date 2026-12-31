@@ -156,6 +156,7 @@ internal class BatchSyncMotion(
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
                 WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            invalidateOutline()
             insets
         }
         host.setOnClickListener { dialog.cancel() }

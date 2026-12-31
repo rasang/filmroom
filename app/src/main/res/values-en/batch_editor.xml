@@ -11,5 +11,4 @@
     <string name="batch_save_limit">Long edge up to %1$d px</string>
     <string name="batch_save_about">Each photo keeps its film, adjustments and crop. Format, quality, color space and size apply to the selection.</string>
     <string name="batch_restore_result">Restored %1$d of %2$d photos. The others are unavailable.</string>
-    <string name="batch_restore_setting">Restore last photo session on startup</string>
 </resources>

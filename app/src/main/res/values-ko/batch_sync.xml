@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="batch_copy_to">설정 복사 대상 선택</string>
+    <string name="batch_copy_to">설정 복사…</string>
     <string name="batch_sync_title">다른 사진에 설정 복사</string>
     <string name="batch_sync_pick">복사할 설정 선택</string>
     <string name="batch_sync_settings">복사할 설정</string>

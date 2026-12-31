@@ -139,7 +139,7 @@ class SettingsActivity : ComponentActivity() {
         }
         preferenceRow(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_2413c386102e),dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_712623100497),preferences.resetOnImport){preferences.resetOnImport=it}
         divider(photoSection)
-        preferenceRow(getString(R.string.batch_restore_setting),dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f08fa1da11e),preferences.restoreLastPhoto){preferences.restoreLastPhoto=it}
+        preferenceRow(dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_7daa923cc7e5),dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_5f08fa1da11e),preferences.restoreLastPhoto){preferences.restoreLastPhoto=it}
         divider(photoSection)
         if (!dev.filmroom.ui.EditorLayoutPolicy.usesTwoPanes(resources.configuration.screenWidthDp, resources.configuration.screenHeightDp, isInMultiWindowMode)) {
             preferenceRow(getString(R.string.bp_swipe), "", batchSwipeEnabled) { batchSwipeEnabled = it }

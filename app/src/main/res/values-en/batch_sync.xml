@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="batch_copy_to">Copy settings to…</string>
+    <string name="batch_copy_to">Copy settings…</string>
     <string name="batch_sync_title">Copy settings to other photos</string>
     <string name="batch_sync_pick">Select settings to copy</string>
     <string name="batch_sync_settings">Settings to copy</string>

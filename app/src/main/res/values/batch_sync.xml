@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="batch_copy_to">复制参数至</string>
+    <string name="batch_copy_to">复制参数…</string>
     <string name="batch_sync_title">复制参数至其他照片</string>
     <string name="batch_sync_pick">选择要复制的参数</string>
     <string name="batch_sync_settings">复制参数</string>

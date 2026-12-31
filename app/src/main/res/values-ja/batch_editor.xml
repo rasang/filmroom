@@ -11,5 +11,4 @@
     <string name="batch_save_limit">長辺は最大 %1$d px</string>
     <string name="batch_save_about">フィルム、補正、構図は写真ごとに保持されます。形式、画質、色空間、サイズは選択した写真に共通です。</string>
     <string name="batch_restore_result">写真 %2$d 枚のうち %1$d 枚を復元しました。残りは現在読み込めません。</string>
-    <string name="batch_restore_setting">起動時に前回の編集写真を復元</string>
 </resources>

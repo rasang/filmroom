@@ -11,5 +11,4 @@
     <string name="batch_save_limit">长边不超过 %1$d px</string>
     <string name="batch_save_about">每张照片保留自己的胶卷、调色和构图。格式、质量、色彩空间和尺寸统一应用到勾选的照片。</string>
     <string name="batch_restore_result">已恢复 %1$d / %2$d 张照片，其余照片暂时无法读取</string>
-    <string name="batch_restore_setting">启动时恢复上次编辑的照片</string>
 </resources>

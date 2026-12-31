@@ -11,5 +11,4 @@
     <string name="batch_save_limit">긴 변 최대 %1$d px</string>
     <string name="batch_save_about">각 사진의 필름, 보정 및 구도는 유지됩니다. 형식, 품질, 색 공간과 크기는 선택한 사진에 공통으로 적용됩니다.</string>
     <string name="batch_restore_result">사진 %2$d장 중 %1$d장을 복원했습니다. 나머지는 현재 읽을 수 없습니다.</string>
-    <string name="batch_restore_setting">시작 시 마지막으로 편집한 사진 복원</string>
 </resources>
