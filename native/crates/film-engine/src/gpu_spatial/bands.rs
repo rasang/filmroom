@@ -133,6 +133,9 @@ impl Term {
     }
 }
 
+const OUT_CHUNK_ROWS: usize = 8;
+const MAX_OVERLAP_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) struct Bands {
     width: u32,
     height: u32,
@@ -142,6 +145,8 @@ pub(crate) struct Bands {
     far: bool,
     terms: Vec<Term>,
     pixels: u64,
+    out_chunk_rows: usize,
+    overlap_cap: usize,
     pub calls: u32,
     pub peak_bytes: u64,
 }
@@ -171,7 +176,7 @@ impl Bands {
             }
         }
         let mut plan = Self { width, height, terms, ahead, far:false, rows:0,
-            pixels:max_pixels.min(MAX_DISPATCH), calls:0, peak_bytes:0 };
+            pixels:max_pixels.min(MAX_DISPATCH), out_chunk_rows:1, overlap_cap:0, calls:0, peak_bytes:0 };
         let budget = max_pixels.checked_mul(crate::adreno::BAND_BYTES_PER_PIXEL)?;
         let mut best = None;
         for far in [false, true] {
@@ -194,7 +199,23 @@ impl Bands {
             }
         }
         let (_,rows,far,calls,peak_bytes) = best?;
-        Some(Self {rows,far,calls,peak_bytes,..plan})
+        let term_slot = u64::from(width) * u64::from(rows.min(height) + 2) * 4;
+        let row_bytes = u64::from(width) * 12;
+        // output_rows is allocated only after all term/pending buffers are dropped,
+        // so it reuses the budgeted term_slot without increasing peak RAM.
+        let out_chunk_rows = if row_bytes > 0 {
+            (term_slot / row_bytes).clamp(1, OUT_CHUNK_ROWS as u64) as usize
+        } else { 1 };
+        let overlap_cap = budget.saturating_sub(peak_bytes).min(MAX_OVERLAP_BYTES as u64) as usize;
+        Some(Self {
+            rows,
+            far,
+            out_chunk_rows,
+            overlap_cap,
+            calls,
+            peak_bytes: peak_bytes + overlap_cap as u64,
+            ..plan
+        })
     }
 
     fn raw_ahead(&self) -> u32 {
@@ -240,9 +261,31 @@ impl Bands {
             // Horizontal history plus the two bilinear carry rows per term.
             peak += u64::from(p.width) * u64::from((self.rows/p.factor + 2*p.radius + 1).min(p.height) + 2) * 4;
         }
-        // One current vertical term is consumed before computing the next.
+        // Single-term vertical output slot (also reused exclusively by output_rows after terms finish).
         peak + w * (rows + 2) * 4
     }
+}
+
+// Inline Cody-Waite degree-7 log10 approximation for normal positive finite f32
+// (caller clamps >= 1e-10 and verifies finiteness). Max abs error vs f64::log10
+// across [1e-10, 1e7] is <= 5.1e-7 (< 2e-6 EV), avoiding 151M libm logf calls.
+#[inline(always)]
+fn fast_log10_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let adj = bits.wrapping_sub(0x3f35_04f3);
+    let e = (adj as i32 >> 23) as f32;
+    let m = f32::from_bits((adj & 0x007f_ffff).wrapping_add(0x3f35_04f3));
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    // Split log10(2) so e * LOG10_2_HI is exact in f32 for |e| <= 128.
+    const LOG10_2_HI: f32 = 0.301025390625;
+    const LOG10_2_LO: f32 = 4.605038981195214e-6;
+    const C1: f32 = 0.8685889638065037;
+    const C3: f32 = 0.2895296546021679;
+    const C5: f32 = 0.17371779276130073;
+    const C7: f32 = 0.12408413768664338;
+    let poly = C1 + z2 * (C3 + z2 * (C5 + z2 * C7));
+    e * LOG10_2_HI + (e * LOG10_2_LO + z * poly)
 }
 
 // Interleaved full-width RGB rows. Wrap only between complete rows.
@@ -263,7 +306,7 @@ fn zeros(len: usize) -> io::Result<Vec<f32>> {
 
 fn read_rows(src: &mut File, values: &mut [f32], metrics: &mut PhysicalMetrics,
              check: &mut impl FnMut()->bool) -> io::Result<()> {
-    for chunk in values.chunks_mut(256*1024) {
+    for chunk in values.chunks_mut(512*1024) {
         cancelled(check)?;
         src.read_exact(bytemuck::cast_slice_mut(chunk))?;
         if !spektrafilm_gpu::finite_f32(chunk) { return Err(invalid("Nonfinite physical input")); }
@@ -448,8 +491,16 @@ impl History {
                 // returns. Write directly behind the retained overlap.
                 let plane = &mut self.horizontal[pos(lo)..pos(hi)];
                 let prefix = pos(fresh)-pos(lo);
-                for (dst,row) in plane[prefix..].chunks_exact_mut(w).zip(fresh..hi) {
-                    for (v,rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v=rgb[c]; }
+                if hi - fresh >= 8 && w >= 512 {
+                    use rayon::prelude::*;
+                    plane[prefix..].par_chunks_exact_mut(w).enumerate().for_each(|(di, dst)| {
+                        let row = fresh + di as u32;
+                        for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
+                    });
+                } else {
+                    for (dst,row) in plane[prefix..].chunks_exact_mut(w).zip(fresh..hi) {
+                        for (v,rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v=rgb[c]; }
+                    }
                 }
                 let values=submit(plane, Dispatch {axis:Axis::Vertical,height:hi-lo,
                     start:start-lo, kept:end-start, pair:Some([fresh-lo,hi-keep]), ..template},check)?;
@@ -462,8 +513,16 @@ impl History {
                 cancelled(check)?;
                 let n = rows_per_call.min(bottom-start);
                 let plane = &mut self.horizontal[pos(start)..pos(start+n)];
-                for (dst,row) in plane.chunks_exact_mut(w).zip(start..start+n) {
-                    for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
+                if n >= 8 && w >= 512 {
+                    use rayon::prelude::*;
+                    plane.par_chunks_exact_mut(w).enumerate().for_each(|(di, dst)| {
+                        let row = start + di as u32;
+                        for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
+                    });
+                } else {
+                    for (dst,row) in plane.chunks_exact_mut(w).zip(start..start+n) {
+                        for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
+                    }
                 }
                 let values = submit(plane,Dispatch { height:n,..template },check)?;
                 plane.copy_from_slice(&values);
@@ -650,6 +709,11 @@ impl Bands {
             return Err(invalid("Invalid physical input or scale"));
         }
         cancelled(check)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let _ = libc::posix_fadvise(src.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
         let mut dst = OpenOptions::new().create_new(true).write(true).open(output)?;
         let mut owner = OwnedOutput(output.to_owned(), false);
         let mut grids = vec![Input::new(self.width,self.grid_rows(0))?];
@@ -670,14 +734,21 @@ impl Bands {
         }
         let stride = self.width as usize * 3;
         let mut sums = zeros(stride * self.rows.min(self.height) as usize)?;
+        let term_slot_bytes = u64::from(self.width) * u64::from(self.rows.min(self.height) + 2) * 4;
+        let overlap_budget_bytes = term_slot_bytes.saturating_add(self.overlap_cap as u64);
         let norm = scale.map(|s| 1. / (1. + s));
-        let log10_inv: f32 = 1.0_f32 / 10.0_f32.ln();
         let width_usize = self.width as usize;
         for y in (0..self.height).step_by(self.rows as usize) {
             let end = (y + self.rows).min(self.height);
             let band = &mut sums[..(end-y) as usize*stride];
-            band.fill(0.);
-            grids[0].read(&mut src,(end+self.raw_ahead()).min(self.height),&mut metrics,check)?;
+            if band.len() >= 1024 * 1024 {
+                band.par_chunks_mut(stride * 16).for_each(|c| c.fill(0.));
+            } else {
+                band.fill(0.);
+            }
+            let raw_until = (end + self.raw_ahead()).min(self.height);
+            grids[0].read(&mut src, raw_until, &mut metrics, check)?;
+
             let (raw, smaller) = grids.split_at_mut(1);
             for (i,d) in [(1,2), (2,4)] {
                 if self.ahead[i] == 0 { continue; }
@@ -687,25 +758,77 @@ impl Bands {
             }
             // Each term walks a contiguous channel, retaining signed order.
             // Interleave RGB just once, when the finished rows are written.
-            let area=band.len()/3;
-            for (state, &term) in states.iter_mut().zip(&self.terms) {
+            let area = band.len() / 3;
+            let (band_r, rest) = band.split_at_mut(area);
+            let (band_g, band_b) = rest.split_at_mut(area);
+            let band_ch: [&mut [f32]; 3] = [band_r, band_g, band_b];
+            let mut pending: Option<(Term, Vec<f32>, usize)> = None;
+            for (term_idx, (state, &term)) in states.iter_mut().zip(&self.terms).enumerate() {
                 let i = term.grid.factor.trailing_zeros() as usize;
                 let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
-                let filtered = state.evaluate(term,&grids[i],y,cover,check,&mut metrics,blur)?;
-                let offset=term.channel as usize*area;
-                let started=std::time::Instant::now();
-                accumulate(term,&filtered,y,self.width,&mut band[offset..offset+area],&columns[i],check)?;
+                let filtered = if let Some((prev_term, prev_filtered, prev_i)) = pending.take() {
+                    let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+                    let cancel_ref = &cancel_flag;
+                    let prev_sums = &mut *band_ch[prev_term.channel as usize];
+                    let prev_cols = &columns[prev_i];
+                    let mut acc_res: io::Result<()> = Ok(());
+                    let mut acc_done = std::time::Instant::now();
+                    let mut wait_start = std::time::Instant::now();
+                    let mut eval_res: io::Result<Vec<f32>> = Err(invalid("Invalid physical plan"));
+                    rayon::in_place_scope(|s| {
+                        let acc_res_ref = &mut acc_res;
+                        let acc_done_ref = &mut acc_done;
+                        s.spawn(move |_| {
+                            let mut c = || cancel_ref.load(std::sync::atomic::Ordering::Relaxed);
+                            *acc_res_ref = accumulate(prev_term, &prev_filtered, y, self.width, prev_sums, prev_cols, &mut c);
+                            *acc_done_ref = std::time::Instant::now();
+                        });
+                        let mut bridged_check = || {
+                            let stop = check();
+                            if stop {
+                                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            stop
+                        };
+                        eval_res = state.evaluate(term, &grids[i], y, cover, &mut bridged_check, &mut metrics, blur);
+                        if eval_res.is_err() {
+                            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        wait_start = std::time::Instant::now();
+                    });
+                    metrics.accumulation += acc_done.saturating_duration_since(wait_start);
+                    let filtered = eval_res?;
+                    acc_res?;
+                    filtered
+                } else {
+                    state.evaluate(term, &grids[i], y, cover, check, &mut metrics, blur)?
+                };
+                let next_fits = self.terms.get(term_idx + 1).is_some_and(|next| {
+                    let next_rows = (end - y).div_ceil(next.grid.factor) + 2;
+                    let next_bytes = u64::from(next.grid.width) * u64::from(next_rows) * 4;
+                    (filtered.len() as u64 * 4).saturating_add(next_bytes) <= overlap_budget_bytes
+                });
+                if next_fits {
+                    pending = Some((term, filtered, i));
+                } else {
+                    let started = std::time::Instant::now();
+                    accumulate(term, &filtered, y, self.width, band_ch[term.channel as usize], &columns[i], check)?;
+                    metrics.accumulation += started.elapsed();
+                }
+            }
+            if let Some((prev_term, prev_filtered, prev_i)) = pending.take() {
+                let started = std::time::Instant::now();
+                accumulate(prev_term, &prev_filtered, y, self.width, band_ch[prev_term.channel as usize], &columns[prev_i], check)?;
                 metrics.accumulation += started.elapsed();
             }
-            if !spektrafilm_gpu::finite_f32(band) { return Err(invalid("Nonfinite physical accumulator")); }
-            // The far box is gone, so its four-row allowance is available
-            // again. Keep a small, sequential output buffer without a full
-            // second RGB copy. Preserve the reference final-only clamp.
-            let mut output_rows = zeros(stride * 4)?;
+            // Keep a small, sequential output buffer without a full second RGB
+            // copy. Allocated strictly after term/pending buffers are dropped so
+            // it reuses term_slot_bytes without increasing peak RAM.
             let grid0 = &grids[0];
-            for first in (y..end).step_by(4) {
+            let mut output_rows = zeros(stride * self.out_chunk_rows)?;
+            for first in (y..end).step_by(self.out_chunk_rows) {
                 cancelled(check)?;
-                let n_chunk = (end - first).min(4) as usize;
+                let n_chunk = (end - first).min(self.out_chunk_rows as u32) as usize;
                 let chunk = &mut output_rows[..n_chunk * stride];
                 let pack_row = |(index, row): (usize, &mut [f32])| -> bool {
                     let at = first + index as u32;
@@ -714,16 +837,18 @@ impl Bands {
                     let mut all_finite = true;
                     for (x, (rgb, original)) in row.chunks_exact_mut(3).zip(source.chunks_exact(3)).enumerate() {
                         for c in 0..3 {
-                            let v = original[c] + scale[c] * band[c * area + base + x].max(0.);
+                            let acc = band[c * area + base + x];
+                            let v = original[c] + scale[c] * acc.max(0.);
                             let lin = if renormalize { v * norm[c] } else { v };
-                            if !lin.is_finite() {
-                                all_finite = false;
-                            }
-                            rgb[c] = if emit_log10 {
-                                lin.max(1e-10_f32).ln() * log10_inv
+                            let out = if emit_log10 {
+                                fast_log10_f32(lin.max(1e-10_f32))
                             } else {
                                 lin
                             };
+                            if !acc.is_finite() || !lin.is_finite() || !out.is_finite() {
+                                all_finite = false;
+                            }
+                            rgb[c] = out;
                         }
                     }
                     all_finite
@@ -733,15 +858,35 @@ impl Bands {
                 } else {
                     chunk.chunks_exact_mut(stride).enumerate().all(pack_row)
                 };
-                if !ok || !spektrafilm_gpu::finite_f32(chunk) {
+                if !ok {
                     return Err(invalid("Nonfinite physical output"));
                 }
                 let raw_bytes: &[u8] = bytemuck::cast_slice(chunk);
-                dst.write_all(raw_bytes)?;
-                if let Some(p) = proof.as_mut() {
-                    let row_bytes = stride * 4;
-                    for (index, row_slice) in raw_bytes.chunks_exact(row_bytes).enumerate() {
-                        p.record_row(first + index as u32, row_slice);
+                let batch_plan = proof
+                    .as_ref()
+                    .filter(|p| p.can_batch_rows(first, n_chunk as u32, raw_bytes.len()))
+                    .map(|p| p.row_digest_plan());
+                if let Some((pw, pcw)) = batch_plan {
+                    let mut write_res: io::Result<()> = Ok(());
+                    let mut digests = Vec::new();
+                    rayon::in_place_scope(|s| {
+                        let digests_ref = &mut digests;
+                        s.spawn(move |_| {
+                            *digests_ref = crate::film_log_reuse::hash_rows_parallel(pw, pcw, raw_bytes);
+                        });
+                        write_res = dst.write_all(raw_bytes);
+                    });
+                    write_res?;
+                    if let Some(p) = proof.as_mut() {
+                        p.commit_row_digests(first, n_chunk as u32, &digests);
+                    }
+                } else {
+                    dst.write_all(raw_bytes)?;
+                    if let Some(p) = proof.as_mut() {
+                        let row_bytes = stride * 4;
+                        for (index, row_slice) in raw_bytes.chunks_exact(row_bytes).enumerate() {
+                            p.record_row(first + index as u32, row_slice);
+                        }
                     }
                 }
                 metrics.bytes_written += raw_bytes.len() as u64;
@@ -1032,12 +1177,49 @@ mod tests {
             let log_bytes = fs::read(&log_out).unwrap();
             assert_eq!(lin_bytes.len(), log_bytes.len());
             const INV_LN10: f32 = 1.0_f32 / std::f32::consts::LN_10;
+            let mut max_err_f64 = 0.0_f64;
+            let mut max_err_f32 = 0.0_f32;
             for (i, (lb, gb)) in lin_bytes.chunks_exact(4).zip(log_bytes.chunks_exact(4)).enumerate() {
                 let lin = f32::from_le_bytes(lb.try_into().unwrap());
-                let expected = lin.max(1e-10_f32).ln() * INV_LN10;
+                let clamped = lin.max(1e-10_f32);
+                let expected = clamped.ln() * INV_LN10;
+                let expected_f64 = f64::from(clamped).log10();
                 let got = f32::from_le_bytes(gb.try_into().unwrap());
-                assert_eq!(got.to_bits(), expected.to_bits(), "mismatch at sample {i} ({w}x{h} {mm}mm)");
+                assert!(got.is_finite(), "non-finite at sample {i} ({w}x{h} {mm}mm)");
+                let err_f64 = (f64::from(got) - expected_f64).abs();
+                let err_f32 = (got - expected).abs();
+                max_err_f64 = max_err_f64.max(err_f64);
+                max_err_f32 = max_err_f32.max(err_f32);
+                assert!(err_f64 <= 6e-7, "f64 err {err_f64} at sample {i} ({w}x{h} {mm}mm)");
+                assert!(err_f32 <= 1e-6, "f32 err {err_f32} at sample {i} ({w}x{h} {mm}mm)");
+            }
+            assert!(max_err_f64 <= 6e-7 && max_err_f32 <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn fast_log10_f32_accuracy_and_monotonicity() {
+        let mut prev = f32::NEG_INFINITY;
+        let mut max_err = 0.0_f64;
+        // Dense sweep across [1e-10, 1e7] covering every exponent decade and mantissa boundary.
+        for exp in -34i32..=24 {
+            let base = 2.0_f32.powi(exp);
+            for step in 0..2048u32 {
+                let x = base * (1.0 + step as f32 / 2048.0);
+                if x < 1e-10 || x > 1e7 { continue; }
+                let got = fast_log10_f32(x);
+                assert!(got.is_finite());
+                assert!(got >= prev, "non-monotonic at x={x}: {got} < {prev}");
+                prev = got;
+                let err = (f64::from(got) - f64::from(x).log10()).abs();
+                max_err = max_err.max(err);
+                assert!(err <= 6e-7, "err {err} at x={x}");
             }
         }
+        for &exact in &[1e-10_f32, 1e-6, 1e-3, 0.1, 0.5, 1.0, 2.0, 10.0, 100.0, 1000.0, 1e6] {
+            let err = (f64::from(fast_log10_f32(exact)) - f64::from(exact).log10()).abs();
+            assert!(err <= 6e-7, "exact probe err {err} at {exact}");
+        }
+        assert!(max_err <= 6e-7);
     }
 }

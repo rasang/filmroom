@@ -147,6 +147,69 @@ impl RowProof<'_> {
             x += cw;
         }
     }
+
+    pub(crate) fn can_batch_rows(&self, first_y: u32, n_rows: u32, rows_bytes_len: usize) -> bool {
+        !self.writer.failed
+            && self.shape.core_rows == 1
+            && n_rows > 0
+            && first_y.checked_add(n_rows).is_some_and(|e| e <= self.shape.height)
+            && rows_bytes_len == n_rows as usize * self.shape.width as usize * 12
+            && self.shape.index(0, first_y) == self.writer.count
+    }
+
+    pub(crate) fn row_digest_plan(&self) -> (u32, u32) {
+        (self.shape.width, self.shape.core_width)
+    }
+
+    pub(crate) fn commit_row_digests(&mut self, first_y: u32, n_rows: u32, digests: &[[u8; 32]]) {
+        let w = &mut self.writer;
+        if w.failed {
+            return;
+        }
+        let chunks_per_row = self.shape.width.div_ceil(self.shape.core_width) as usize;
+        if self.shape.core_rows != 1
+            || n_rows == 0
+            || !first_y.checked_add(n_rows).is_some_and(|e| e <= self.shape.height)
+            || self.shape.index(0, first_y) != w.count
+            || digests.len() != n_rows as usize * chunks_per_row
+        {
+            w.failed = true;
+            return;
+        }
+        for d in digests {
+            if w.file.write_all(d).is_err() {
+                w.failed = true;
+                return;
+            }
+            w.hash.update(d);
+            w.count += 1;
+            *self.bytes_written += 32;
+        }
+    }
+}
+
+pub(crate) fn hash_rows_parallel(width: u32, core_width: u32, rows_bytes: &[u8]) -> Vec<[u8; 32]> {
+    use rayon::prelude::*;
+    let row_bytes = width as usize * 12;
+    let step = core_width as usize * 12;
+    let chunks_per_row = width.div_ceil(core_width) as usize;
+    let n_rows = rows_bytes.len() / row_bytes;
+    let total = n_rows * chunks_per_row;
+    let mut digests = vec![[0u8; 32]; total];
+    let compute = |(idx, out): (usize, &mut [u8; 32])| {
+        let r = idx / chunks_per_row;
+        let c = idx % chunks_per_row;
+        let row = &rows_bytes[r * row_bytes..(r + 1) * row_bytes];
+        let lo = c * step;
+        let hi = (lo + step).min(row_bytes);
+        *out = digest(&row[lo..hi]);
+    };
+    if total >= 8 && row_bytes >= 4096 {
+        digests.par_iter_mut().enumerate().for_each(compute);
+    } else {
+        digests.iter_mut().enumerate().for_each(compute);
+    }
+    digests
 }
 struct Reader {file:File,proofs:Vec<u8>,row:Vec<u8>}
 /// A scoped task borrows only the verified descriptor, row scratch and
@@ -517,6 +580,58 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         assert_eq!(scratch,n*152+64*1024*1024);assert!(n*12+optional_growth<=scratch);
         let plan=crate::mobile::plan_export(6144,8192,&crate::mobile::MobileParams::default()).unwrap();
         assert_eq!(plan.checkpoint_reserve_bytes,n*48+1024*1024);
+    }
+
+    #[test]
+    fn parallel_batched_row_proof_matches_serial_record_row() {
+        let (w, h, cw) = (517u32, 13u32, 128u32);
+        let row_bytes = w as usize * 12;
+        let payload: Vec<u8> = (0..(w * h * 3) as usize)
+            .flat_map(|i| (((i % 997) as f32 - 300.0) / 37.0).to_le_bytes())
+            .collect();
+        let shape = Shape { width: w, height: h, core_width: cw, core_rows: 1 };
+        let run = |batched: bool| -> (Vec<u8>, String) {
+            let t = Temp::new();
+            fs::write(t.0.join("input.rgb"), &payload).unwrap();
+            fs::write(t.spool(), &payload).unwrap();
+            let key = Identity::new(&t.0.join("data"), &t.0.join("input.rgb"), w, h, "prefix".into(), &mut || false).unwrap();
+            let state = Mutex::new(State::default());
+            let mut lease = Lease::open_in(&state, &t.root(), key.clone(), shape, 1).unwrap();
+            lease.begin_prefix(&mut || false);
+            {
+                let mut proof = lease.row_proof().unwrap();
+                if batched {
+                    for y0 in (0..h).step_by(4) {
+                        let n = (h - y0).min(4);
+                        let slice = &payload[y0 as usize * row_bytes..(y0 + n) as usize * row_bytes];
+                        assert!(proof.can_batch_rows(y0, n, slice.len()));
+                        let (pw, pcw) = proof.row_digest_plan();
+                        let digests = hash_rows_parallel(pw, pcw, slice);
+                        proof.commit_row_digests(y0, n, &digests);
+                    }
+                } else {
+                    for y in 0..h {
+                        proof.record_row(y, &payload[y as usize * row_bytes..(y + 1) as usize * row_bytes]);
+                    }
+                }
+            }
+            lease.finish_prefix(&mut || false);
+            assert!(lease.has_pending());
+            let pending = lease.pending.clone().unwrap();
+            assert!(lease.complete(Some(&t.spool()), &mut || false));
+            let proof_bin = fs::read(t.root().join("proof.bin")).unwrap();
+            drop(lease);
+            // Verify reads succeed against the generated proof.
+            let mut hit = Lease::open_in(&state, &t.root(), key, shape, 1).unwrap();
+            assert!(hit.load(&mut || false));
+            let got = hit.read_rect(100, 3, 200, 5, &mut || false).unwrap();
+            assert_eq!(got.len(), 200 * 5 * 3);
+            (proof_bin, pending)
+        };
+        let (serial_bin, serial_digest) = run(false);
+        let (par_bin, par_digest) = run(true);
+        assert_eq!(serial_bin, par_bin);
+        assert_eq!(serial_digest, par_digest);
     }
 
 }

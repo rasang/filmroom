@@ -81,8 +81,69 @@ impl Cache {
     }
 }
 
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+struct MappedDetailSource {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Send for MappedDetailSource {}
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Sync for MappedDetailSource {}
+
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+impl MappedDetailSource {
+    fn try_map(file: &File, expected_bytes: u64) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        if expected_bytes == 0 || expected_bytes > isize::MAX as u64 || expected_bytes % 4 != 0 {
+            return None;
+        }
+        if file.metadata().ok()?.len() != expected_bytes {
+            return None;
+        }
+        let len = usize::try_from(expected_bytes).ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        if (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+            unsafe { libc::munmap(ptr, len) };
+            return None;
+        }
+        Some(Self { ptr, len })
+    }
+
+    #[inline]
+    fn as_f32(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.len / 4) }
+    }
+}
+
+#[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+impl Drop for MappedDetailSource {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::madvise(self.ptr, self.len, libc::MADV_DONTNEED);
+            let _ = libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
 pub(super) struct GpuDetail {
     // Single-worker context. Keep the same inode across all prepass and ROI reads.
+    // Drop the mapping before closing the file descriptor.
+    #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+    mapped_source: Option<MappedDetailSource>,
     source: File,
     original_grid: bool,
     proof_key: (usize, usize),
@@ -121,16 +182,18 @@ fn camera_read_ahead(width:usize,height:usize,rect:Rect)->Option<(usize,usize)> 
 
 fn read_rect(source: &File, full_width: usize, full_height: usize, rect: Rect,
              cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
-    fill_window(source, full_width, full_height, rect, None, cancel, false)
+    fill_window_mapped(source, None, full_width, full_height, rect, None, cancel, false)
 }
 
+#[cfg(test)]
 fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
                prior: Option<SourceWindow>, cancel: &CancellationToken) -> Result<Vec<f32>, DetailError> {
-    fill_window(source, full_width, full_height, rect, prior, cancel, true)
+    fill_window_mapped(source, None, full_width, full_height, rect, prior, cancel, true)
 }
 
-fn fill_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
-               prior: Option<SourceWindow>, cancel: &CancellationToken, original: bool)
+#[allow(clippy::too_many_arguments)]
+fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, full_height: usize, rect: Rect,
+                      prior: Option<SourceWindow>, cancel: &CancellationToken, original: bool)
     -> Result<Vec<f32>, DetailError> {
     check_completion(cancel)?;
     if !rect.valid(full_width, full_height) {
@@ -138,9 +201,11 @@ fn fill_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
     }
     let len = rect.w.checked_mul(rect.h).and_then(|n|n.checked_mul(3))
         .ok_or_else(||DetailError::InvalidGeometry("GPU rectangle overflow".into()))?;
-    if source.metadata()?.len() != full_width as u64 * full_height as u64 * 12 {
+    let expected_bytes = full_width as u64 * full_height as u64 * 12;
+    if source.metadata()?.len() != expected_bytes {
         return Err(DetailError::InvalidGeometry("GPU source length changed".into()));
     }
+    let mapped = mapped.filter(|m| (m.len() as u64).checked_mul(4) == Some(expected_bytes));
     // A wider surrounding cell and a smaller center may have different
     // strides. Keep one working Vec. Delay truncation until all shared
     // pixels have moved, because their old rows may lie beyond the new end.
@@ -157,6 +222,19 @@ fn fill_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
     let mut file = source;
     let read = |position:u64, dst:&mut [f32]| -> Result<(),DetailError> {
         check_completion(cancel)?;
+        if let Some(m) = mapped {
+            let start = (position / 4) as usize;
+            let src_slice = &m[start..start + dst.len()];
+            let mut ok = true;
+            for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
+                if !s.is_finite() { ok = false; }
+                *d = s;
+            }
+            if !ok {
+                return Err(DetailError::Processing("GPU source is nonfinite".into()));
+            }
+            return Ok(());
+        }
         let bytes=bytemuck::cast_slice_mut(dst);
         #[cfg(unix)]
         source.read_exact_at(bytes,position)?;
@@ -647,8 +725,13 @@ impl GpuDetail {
             .ok_or(BuildFailure::Fallback("gpu_global_field_execution_failed"))?;
         if let Some(stamp)=source_stamp {stamp.check(&source)?;}
         let global_fields_ms=fields_started.elapsed().as_secs_f64()*1000.;
+        #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+        let mapped_source = MappedDetailSource::try_map(&source, u64::from(config.width) * u64::from(config.height) * 12);
         let mut ctx=Self {
-            source, original_grid:config.original_grid, proof_key:key, backend, fields, print_front:if split.is_some() {print_front} else {None}, split, source_stamp, reuse:None,
+            source,
+            #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+            mapped_source,
+            original_grid:config.original_grid, proof_key:key, backend, fields, print_front:if split.is_some() {print_front} else {None}, split, source_stamp, reuse:None,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
             expanded_width,expanded_height,expanded_pixel_limit:expanded_width*expanded_height,
@@ -797,7 +880,7 @@ impl GpuDetail {
                 let reuse=prior.map(|([x,y,w,h],values)| SourceWindow {
                     rect:Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize},values,
                 });
-                let data=fill_window(&self.source,self.width,self.height,cell,reuse,cancel,
+                let data=fill_window_mapped(&self.source,self.mapped_slice(),self.width,self.height,cell,reuse,cancel,
                     phase==TilePhase::Fill && crate::preview_experiment::unified());
                 read_ms+=started.elapsed().as_secs_f64()*1000.;
                 data.map_err(|e|error=Some(e)).ok()
@@ -823,6 +906,13 @@ impl GpuDetail {
             },
             _=>{ self.failed.store(true,Ordering::Release); Err(DetailError::GpuExecutionFailed) }
         }
+    }
+    #[inline]
+    fn mapped_slice(&self) -> Option<&[f32]> {
+        #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
+        { self.mapped_source.as_ref().map(MappedDetailSource::as_f32) }
+        #[cfg(not(all(unix, not(feature = "resource-audit"), target_endian = "little")))]
+        { None }
     }
     #[allow(clippy::too_many_arguments)]
     fn render_split_suffix(&self,session:&spektrafilm_core::pipeline::ExportSession<'_>,
@@ -892,7 +982,7 @@ impl GpuDetail {
                     });
                     // No worker contention during proof. The fill may use
                     // the same bounded row workers as a single-pass pan.
-                    let data=fill_window(&self.source,self.width,self.height,cell,reuse,cancel,
+                    let data=fill_window_mapped(&self.source,self.mapped_slice(),self.width,self.height,cell,reuse,cancel,
                         phase==TilePhase::Fill && crate::preview_experiment::unified());
                     read_ms+=started.elapsed().as_secs_f64()*1000.;
                     data.map_err(|e|error=Some(e)).ok()
@@ -923,8 +1013,8 @@ impl GpuDetail {
                     Some(RetainedInput::Source(v))=>Some(v),
                     _=>None,
                 };
-                read_window(&self.source,self.width,self.height,outer,prior,cancel)?
-            } else {read_rect(&self.source,self.width,self.height,outer,cancel)?};
+                fill_window_mapped(&self.source,self.mapped_slice(),self.width,self.height,outer,prior,cancel,true)?
+            } else {fill_window_mapped(&self.source,self.mapped_slice(),self.width,self.height,outer,None,cancel,false)?};
             read_ms=chain_started.elapsed().as_secs_f64()*1000.;
             data
         };

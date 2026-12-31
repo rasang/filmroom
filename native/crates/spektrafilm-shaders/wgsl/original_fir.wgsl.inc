@@ -1,7 +1,10 @@
-// Only for bounded original-grid detail. Each workgroup still covers 16×16
+// Only for bounded original-grid detail. Each workgroup still covers 16x16
 // outputs, including partial groups. Four adjacent results keep independent
 // f32 sums in the same tap order as gaussian_blur_h/v. Shift *samples*, never
 // weights or partial sums: N taps now need N + 3 RGB reads instead of 4N.
+// Uses a branchless interior fast path (zero clamps/multiplies per tap, zero
+// LDS or barrier overhead so Adreno 830 runs at full wave occupancy while
+// broadcasting uniform kernel_buf[k] via L1/UCHE).
 struct Params {
     width: u32,
     height: u32,
@@ -39,27 +42,65 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stride = select(params.width, 1u, HORIZONTAL);
     let extent = select(params.height, params.width, HORIZONTAL);
     let index = select(y, x, HORIZONTAL);
-    let start = i32(index) - i32(params.radius);
-    let end = i32(extent) - 1i;
-    var a = load_rgb(base, stride, start, end);
-    var b = load_rgb(base, stride, start + 1i, end);
-    var c = load_rgb(base, stride, start + 2i, end);
+    let kernel_size = 2u * params.radius + 1u;
     var s0 = vec3<f32>(0.0);
     var s1 = vec3<f32>(0.0);
     var s2 = vec3<f32>(0.0);
     var s3 = vec3<f32>(0.0);
-    let kernel_size = 2u * params.radius + 1u;
-    for (var k = 0u; k < kernel_size; k++) {
-        let d = load_rgb(base, stride, start + i32(k) + 3i, end);
-        let w = kernel_buf[k];
-        s0 += w * a;
-        s1 += w * b;
-        s2 += w * c;
-        s3 += w * d;
-        a = b;
-        b = c;
-        c = d;
+
+    if index >= params.radius && index + 3u + params.radius < extent {
+        let step = stride * 3u;
+        var src_idx = (base + stride * (index - params.radius)) * 3u;
+        var a = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+        var b = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+        var c = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+        var k = 0u;
+        while k + 4u <= kernel_size {
+            let d0 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            let w0 = kernel_buf[k];
+            s0 += w0 * a; s1 += w0 * b; s2 += w0 * c; s3 += w0 * d0;
+
+            let d1 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            let w1 = kernel_buf[k + 1u];
+            s0 += w1 * b; s1 += w1 * c; s2 += w1 * d0; s3 += w1 * d1;
+
+            let d2 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            let w2 = kernel_buf[k + 2u];
+            s0 += w2 * c; s1 += w2 * d0; s2 += w2 * d1; s3 += w2 * d2;
+
+            let d3 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            let w3 = kernel_buf[k + 3u];
+            s0 += w3 * d0; s1 += w3 * d1; s2 += w3 * d2; s3 += w3 * d3;
+
+            a = d1; b = d2; c = d3;
+            k += 4u;
+        }
+        while k < kernel_size {
+            let d = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            let w = kernel_buf[k];
+            s0 += w * a; s1 += w * b; s2 += w * c; s3 += w * d;
+            a = b; b = c; c = d;
+            k += 1u;
+        }
+    } else {
+        let start = i32(index) - i32(params.radius);
+        let end = i32(extent) - 1i;
+        var a = load_rgb(base, stride, start, end);
+        var b = load_rgb(base, stride, start + 1i, end);
+        var c = load_rgb(base, stride, start + 2i, end);
+        for (var k = 0u; k < kernel_size; k++) {
+            let d = load_rgb(base, stride, start + i32(k) + 3i, end);
+            let w = kernel_buf[k];
+            s0 += w * a;
+            s1 += w * b;
+            s2 += w * c;
+            s3 += w * d;
+            a = b;
+            b = c;
+            c = d;
+        }
     }
+
     let pixel = y * params.width + x;
     store_rgb(pixel, s0);
     if index + 1u < extent { store_rgb(pixel + stride, s1); }

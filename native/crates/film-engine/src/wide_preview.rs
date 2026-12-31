@@ -811,8 +811,184 @@ impl Pass<'_> {
         Some(log)
     }
 
+    #[cfg(not(feature = "resource-audit"))]
+    fn finish_raw_batched(
+        &mut self,
+        cell: Area,
+        source: Area,
+        raw: &[f32],
+        components: &[spektrafilm_gpu::HalationComponentGpu; 4],
+        scale: [f32; 3],
+        normalize: bool,
+    ) -> Option<Option<Vec<f32>>> {
+        if !(self.transport && self.geometry && self.v18) {
+            return Some(None);
+        }
+        let align_f32 = self.gpu.storage_offset_align_f32() as usize;
+        struct PlanEntry {
+            area: Area,
+            target: Area,
+            size: [u32; 2],
+            d: u32,
+            c: usize,
+            k: usize,
+            reduced: f32,
+            weight: f32,
+            in_offset_f32: usize,
+        }
+        let mut entries = Vec::with_capacity(12);
+        let mut in_cursor: usize = 0;
+        let mut out_cursor: usize = 0;
+        let mut max_mid_floats: usize = 0;
+
+        for (k, component) in components.iter().enumerate() {
+            for c in 0..3 {
+                let sigma = component.sigma_px[c];
+                let d = spektrafilm_gpu::optical_blur_factor(sigma);
+                if !matches!(d, 1 | 2 | 4) {
+                    return Some(None);
+                }
+                let reduced = sigma / d as f32;
+                let Some(radius) = spektrafilm_gpu::back_reflection_fir_radius(reduced) else {
+                    return None;
+                };
+                let size = self.full.map(|v| v.div_ceil(d));
+                let direct = d == 1;
+                let dim = |start: u32, end: u32, n: u32| {
+                    if direct {
+                        return (start, end - start);
+                    }
+                    let a = sample_axis(start, n, d).0;
+                    (a, sample_axis(end - 1, n, d).1 + 1 - a)
+                };
+                let (x, w) = dim(cell.x, cell.end_x(), size[0]);
+                let (y, h) = dim(cell.y, cell.end_y(), size[1]);
+                let target = Area { x, y, w, h };
+                let area = target.expand(radius, size);
+                let mid = Area { x, w, ..area };
+                if mid.len() > 1024 * 1024 || area.w == 0 {
+                    return None;
+                }
+                if !WgpuBackend::preview_resident_pair_fits([area.w, area.h], [w, h], radius) {
+                    return Some(None);
+                }
+                if d != 4 {
+                    if area.x * d < source.x
+                        || area.y * d < source.y
+                        || (area.end_x() * d).min(self.full[0]) > source.end_x()
+                        || (area.end_y() * d).min(self.full[1]) > source.end_y()
+                    {
+                        return None;
+                    }
+                }
+                let in_offset_f32 = in_cursor;
+                in_cursor = in_cursor.checked_add(area.len().next_multiple_of(align_f32))?;
+                out_cursor = out_cursor.checked_add(target.len().next_multiple_of(align_f32))?;
+                max_mid_floats = max_mid_floats.max(mid.len());
+                entries.push(PlanEntry {
+                    area,
+                    target,
+                    size,
+                    d,
+                    c,
+                    k,
+                    reduced,
+                    weight: component.weight[c],
+                    in_offset_f32,
+                });
+            }
+        }
+
+        let raw_offset_f32 = in_cursor;
+        let raw_floats = cell.len().checked_mul(3)?;
+        let total_in_floats = raw_offset_f32
+            .checked_add(raw_floats)?
+            .next_multiple_of(align_f32);
+        // Conservative byte envelope check matching WgpuBackend::preview_physical_block.
+        let est_bytes = (total_in_floats as u64)
+            .checked_add(out_cursor as u64)?
+            .checked_add(max_mid_floats as u64)?
+            .checked_add(raw_floats as u64)?
+            .checked_mul(4)?;
+        if est_bytes > 26 << 20 {
+            return Some(None);
+        }
+
+        let Some(mut packed_inputs) = zeros(total_in_floats) else {
+            return Some(None);
+        };
+        let mut gpu_terms = Vec::with_capacity(entries.len());
+        for e in &entries {
+            if !(self.check)() {
+                return None;
+            }
+            let slice = &mut packed_inputs[e.in_offset_f32..e.in_offset_f32 + e.area.len()];
+            if e.d == 4 {
+                self.box_strip(e.area, e.c, slice, raw, source)?;
+            } else if e.d == 1 {
+                for y in e.area.y..e.area.end_y() {
+                    let src = source.index(e.area.x, y) * 3;
+                    let out = e.area.index(e.area.x, y);
+                    for (p, rgb) in slice[out..out + e.area.w as usize]
+                        .iter_mut()
+                        .zip(raw[src..].chunks_exact(3))
+                    {
+                        *p = 0.0 + rgb[e.c];
+                    }
+                }
+            } else {
+                for yy in e.area.y..e.area.end_y() {
+                    for xx in e.area.x..e.area.end_x() {
+                        slice[e.area.index(xx, yy)] = reduce(raw, source, xx, yy, e.d, e.c);
+                    }
+                }
+            }
+            gpu_terms.push(spektrafilm_gpu::PreviewPhysicalTerm {
+                in_offset_f32: u32::try_from(e.in_offset_f32).ok()?,
+                extent: [e.area.w, e.area.h],
+                crop: [
+                    e.target.x - e.area.x,
+                    e.target.y - e.area.y,
+                    e.target.w,
+                    e.target.h,
+                ],
+                target: [e.target.x, e.target.y, e.target.w, e.target.h],
+                grid: e.size,
+                d: e.d,
+                channel: e.c as u32,
+                component: e.k as u32,
+                sigma: e.reduced,
+                weight: e.weight,
+            });
+        }
+        if !(self.check)() {
+            return None;
+        }
+        let raw_dst = &mut packed_inputs[raw_offset_f32..raw_offset_f32 + raw_floats];
+        copy_rgb(raw, source, raw_dst, cell);
+
+        let block = spektrafilm_gpu::PreviewPhysicalBlock {
+            cell: cell.rect(),
+            raw_offset_f32: u32::try_from(raw_offset_f32).ok()?,
+            scale,
+            normalize,
+        };
+        match self.gpu.preview_physical_block(&packed_inputs, &gpu_terms, block, self.check) {
+            Some(log) => Some(Some(log)),
+            None if !(self.check)() || !self.gpu.is_healthy() => None,
+            None => {
+                self.gpu.release_physical_surfaces();
+                Some(None)
+            }
+        }
+    }
+
     fn finish_raw(&mut self,cell:Area,source:Area,raw:&[f32])->Option<Vec<f32>> {
         let (components,scale,normalize)=self.pipe.gpu_physical_components(self.full[0],self.full[1])?;
+        #[cfg(not(feature = "resource-audit"))]
+        if let Some(log) = self.finish_raw_batched(cell, source, raw, &components, scale, normalize)? {
+            return Some(log);
+        }
         let mut sums=zeros(cell.len()*3)?;
         let mut filters=[None,None];
         for (k,component) in components.iter().enumerate() {

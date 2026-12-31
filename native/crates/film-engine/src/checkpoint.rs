@@ -8,7 +8,9 @@ use std::{
 };
 const VERSION: &str = "filmroom-streamed-f64-checkpoint-v2";
 const BEFORE_DIR_AND_GAMUT_FIX: &str = "filmroom-streamed-f64-checkpoint-v1";
+#[cfg(feature = "adreno-gpu")]
 const BUFFER: usize = 128 * 1024;
+const IO_BUFFER: usize = 1024 * 1024;
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -178,7 +180,7 @@ impl RollingOutput {
     fn open(root: &Path, src: &Path, total: u64, allow_link: bool) -> io::Result<Self> {
         let reader=File::open(src)?;
         let staging=root.join("staging-output.tmp");
-        let buf=vec![0; BUFFER];
+        let buf=vec![0; IO_BUFFER];
         let copy=if allow_link && fs::hard_link(src,&staging).is_ok() {None}
             else {Some(OpenOptions::new().create_new(true).write(true).open(&staging)?)};
         Ok(Self { staging, src:src.to_path_buf(), reader, copy, digest:Sha256::new(),
@@ -189,7 +191,7 @@ impl RollingOutput {
         if to>self.total || to<self.done {return Err(invalid());}
         while self.done<to {
             cancelled(cancel)?;
-            let n=(to-self.done).min(BUFFER as u64) as usize;
+            let n=(to-self.done).min(self.buf.len() as u64) as usize;
             let chunk=&mut self.buf[..n];
             self.reader.read_exact(chunk)?;
             self.digest.update(chunk);
@@ -556,7 +558,7 @@ fn copy_into_synced(
     mut input: File, output: &mut File, c: &mut (impl FnMut() -> bool + ?Sized),
 ) -> io::Result<String> {
     let mut hash = Sha256::new();
-    let mut buf = vec![0; BUFFER];
+    let mut buf = vec![0; IO_BUFFER];
     loop {
         cancelled(c)?;
         let n = input.read(&mut buf)?;
@@ -572,7 +574,7 @@ fn copy_into_synced(
 pub fn hash_file(path: &Path, c: &mut impl FnMut() -> bool) -> io::Result<String> {
     let mut input = File::open(path)?;
     let mut h = Sha256::new();
-    let mut buf = vec![0; BUFFER];
+    let mut buf = vec![0; IO_BUFFER];
     loop {
         cancelled(c)?;
         let n = input.read(&mut buf)?;

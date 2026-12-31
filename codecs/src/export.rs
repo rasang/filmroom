@@ -114,6 +114,7 @@ mod jpeg_quantizer;
 
 struct JpegRows<'a> {
     file: &'a File,
+    band_bytes: Option<&'a [u8]>,
     width: u16,
     height: u16,
     first_row: u16,
@@ -136,18 +137,48 @@ impl ImageBuffer for JpegRows<'_> {
         self.height
     }
     fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-        let mut row = self.row.borrow_mut();
-        let good = check(self.cancel, &self.reason)
-            .and_then(|_| read_at_all(self.file, &mut row, u64::from(self.first_row + y) * u64::from(self.width) * 12));
-        if let Err(e) = good {
-            if self.reason.borrow().is_none() {
-                *self.reason.borrow_mut() = Some(io_error(e, "encode"));
+        let row_bytes = usize::from(self.width) * 12;
+        let mut row_guard = None;
+        let row_slice: &[u8] = if let Some(band) = self.band_bytes {
+            if let Err(e) = check(self.cancel, &self.reason) {
+                if self.reason.borrow().is_none() {
+                    *self.reason.borrow_mut() = Some(io_error(e, "encode"));
+                }
+                for b in &mut buffers[..3] {
+                    b.extend(std::iter::repeat_n(0, self.width as usize));
+                }
+                return;
             }
-            for b in &mut buffers[..3] {
-                b.extend(std::iter::repeat_n(0, self.width as usize));
+            let start = usize::from(y).saturating_mul(row_bytes);
+            match start.checked_add(row_bytes).and_then(|end| band.get(start..end)) {
+                Some(s) => s,
+                None => {
+                    if self.reason.borrow().is_none() {
+                        *self.reason.borrow_mut() = Some(io_error(io::ErrorKind::UnexpectedEof.into(), "encode"));
+                    }
+                    for b in &mut buffers[..3] {
+                        b.extend(std::iter::repeat_n(0, self.width as usize));
+                    }
+                    return;
+                }
             }
-            return;
-        }
+        } else {
+            let offset_u64 = u64::from(self.first_row + y) * u64::from(self.width) * 12;
+            let mut row = self.row.borrow_mut();
+            let good = check(self.cancel, &self.reason)
+                .and_then(|_| read_at_all(self.file, &mut row, offset_u64));
+            if let Err(e) = good {
+                if self.reason.borrow().is_none() {
+                    *self.reason.borrow_mut() = Some(io_error(e, "encode"));
+                }
+                for b in &mut buffers[..3] {
+                    b.extend(std::iter::repeat_n(0, self.width as usize));
+                }
+                return;
+            }
+            row_guard = Some(row);
+            row_guard.as_deref().unwrap()
+        };
         let count_clipping = self.last_counted_y.replace(Some(y)) != Some(y);
         let mut clipped = 0u64;
         // The encoder can append multiple scanlines to one MCU band. Grow
@@ -158,7 +189,7 @@ impl ImageBuffer for JpegRows<'_> {
         luma.resize(a + n, 0);
         blue.resize(b + n, 0);
         red.resize(d + n, 0);
-        for (((pix, y_out), cb_out), cr_out) in row.chunks_exact(12)
+        for (((pix, y_out), cb_out), cr_out) in row_slice.chunks_exact(12)
             .zip(&mut luma[a..])
             .zip(&mut blue[b..])
             .zip(&mut red[d..])
@@ -181,6 +212,7 @@ impl ImageBuffer for JpegRows<'_> {
             *cb_out = cb;
             *cr_out = cr;
         }
+        drop(row_guard);
         if count_clipping { *self.clipped.borrow_mut() += clipped; }
         if self.reason.borrow().is_none() && count_clipping {
             (self.progress)(u32::from(y) + 1, u32::from(self.height), false);
@@ -223,13 +255,30 @@ fn encode_rows(
     icc: &[u8],
     progress: EncodeProgress<'_>,
 ) -> Result<u64> {
+    encode_rows_with_band(input, None, writer, p, range, restart, cancel, reason, Some(icc), progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rows_with_band(
+    input: &File,
+    band_bytes: Option<&[u8]>,
+    writer: &mut impl Write,
+    p: &ExportParams,
+    range: std::ops::Range<u16>,
+    restart: u16,
+    cancel: &AtomicBool,
+    reason: Reason,
+    icc: Option<&[u8]>,
+    progress: EncodeProgress<'_>,
+) -> Result<u64> {
     let clipped = Rc::new(RefCell::new(0));
     let rows = JpegRows {
         file: input,
+        band_bytes,
         width: p.width as u16,
         first_row: range.start,
         height: range.end - range.start,
-        row: RefCell::new(vec![0; p.width as usize * 12]),
+        row: RefCell::new(if band_bytes.is_some() { Vec::new() } else { vec![0; p.width as usize * 12] }),
         cancel,
         reason: reason.clone(),
         clipped: clipped.clone(),
@@ -244,9 +293,11 @@ fn encode_rows(
     encoder.set_progressive(false);
     encoder.set_optimized_huffman_tables(false);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    encoder
-        .add_icc_profile(icc)
-        .map_err(|_| err("ENCODE_FAILED", "encode"))?;
+    if let Some(profile) = icc {
+        encoder
+            .add_icc_profile(profile)
+            .map_err(|_| err("ENCODE_FAILED", "encode"))?;
+    }
     let r = encoder.encode_image(rows);
     if let Some(e) = reason.borrow_mut().take() {
         return Err(e);
