@@ -18,6 +18,7 @@ import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditHistory
 import dev.filmroom.model.EditorState
+import dev.filmroom.ui.FilmroomPalette
 import dev.filmroom.ui.PhotoView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,6 +67,12 @@ class BatchPreviewActivityHostTest {
     @Test @Config(qualifiers = "w820dp-h660dp-land-mdpi")
     fun tabletMovesOnlyTheSidePanel() = exercise(820, 660, true)
 
+    @Test @Config(qualifiers = "w360dp-h400dp-port-mdpi")
+    fun compactSelectionOverlaysTheThumbnail() = exercise(360, 400, false, checkSelection = true)
+
+    @Test @Config(qualifiers = "w820dp-h660dp-land-mdpi")
+    fun wideSelectionOverlaysTheThumbnail() = exercise(820, 660, true, checkSelection = true)
+
     @Test @Config(qualifiers = "w320dp-h680dp-port-mdpi")
     fun longPressTargetsOnlyTheHeldThumbnail() = exercise(320, 680, false, checkMenu = true)
 
@@ -84,7 +91,7 @@ class BatchPreviewActivityHostTest {
 
     @Suppress("UNCHECKED_CAST")
     private fun exercise(width: Int, height: Int, wide: Boolean, checkManagement: Boolean = false,
-                         checkMenu: Boolean = false) {
+                         checkMenu: Boolean = false, checkSelection: Boolean = false) {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
             val host = controller.get()
@@ -138,7 +145,12 @@ class BatchPreviewActivityHostTest {
             layout()
             assertEquals(View.GONE,strip.visibility)
             assertEquals(View.GONE,fold.visibility)
-            add(2);add(3)
+            val second = add(2)
+            add(3)
+            if (checkSelection) {
+                image.eraseColor(Color.BLUE)
+                entries[second.cacheKey] = BatchEntry(second, EditHistory(params), image, params.copy(useGpu = true))
+            }
             state.value = state.value.copy(batchRevision=1L)
             waitFor { fold.visibility == View.VISIBLE }
             layout()
@@ -172,6 +184,27 @@ class BatchPreviewActivityHostTest {
             layout()
             assertTrue(vm.stripExpanded)
             assertEquals(chevronBounds, checkChevron(true))
+            if (checkSelection) {
+                fun checkThumb(source: PhotoSource, selected: Boolean) {
+                    val tile = root.findViewWithTag<ViewGroup>("batch-photo:" + source.cacheKey)
+                    assertEquals(selected, tile.isSelected)
+                    assertEquals(bounds(tile), bounds(tile.getChildAt(0)))
+                    val pixels = Bitmap.createBitmap(tile.width, tile.height, Bitmap.Config.ARGB_8888)
+                    tile.draw(Canvas(pixels))
+                    val accent = FilmroomPalette.accent
+                    assertEquals(if (selected) accent else Color.BLUE, pixels.getPixel(tile.width / 2, 1))
+                    assertEquals(Color.BLUE, pixels.getPixel(tile.width / 2, tile.height / 2))
+                    assertEquals(if (source === second) accent else Color.BLUE, pixels.getPixel(8, 8))
+                    pixels.recycle()
+                }
+                for (active in listOf(src, second, src)) {
+                    state.value = state.value.copy(photo = active)
+                    layout()
+                    checkThumb(src, active === src)
+                    checkThumb(second, active === second)
+                }
+                return
+            }
             if (checkMenu) {
                 fun menu() = host.window.decorView.findViewWithTag<View>("batch-thumbnail-popup")
                 fun hold(i: Int) {
