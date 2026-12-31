@@ -204,6 +204,12 @@ pub trait ComputeBackend: Send + Sync {
     fn gaussian_blur_session<'a>(&'a self, _img: &'a ImageBuf)
         -> Option<Box<dyn FnMut(f32) -> ImageBuf + 'a>> { None }
 
+    /// Serial components of a padded RGB tile. Each returned image contains
+    /// exactly the requested [x, y, width, height] core. The support and edge
+    /// rules are identical to blurring the entire input and then cropping.
+    fn gaussian_blur_core_session<'a>(&'a self, _img: &'a ImageBuf, _core: [u32; 4])
+        -> Option<Box<dyn FnMut(f32) -> ImageBuf + 'a>> { None }
+
     /// Blur `img` with each of `sigmas`, returning one image per sigma.
     /// GPU backends fuse the work into a single command buffer (one upload,
     /// one submit, one readback) — much cheaper than N independent
@@ -364,6 +370,11 @@ pub trait ComputeBackend: Send + Sync {
     /// Return the nonnegative maximum across all channels as one RGB pixel.
     /// The client still folds every submitted strip into a global maximum.
     fn prepare_front_maximum<'a>(&'a self, _front: &FrontPass<'a>)
+        -> Option<Box<dyn FrontBoxPass + 'a>> { None }
+
+    /// Original previews only. Fold complete large cells on mapped Front output,
+    /// in the same row-major f64 order as the untiled downsample accumulator.
+    fn prepare_front_exact_boxes<'a>(&'a self, _front: &FrontPass<'a>, _factor: u32)
         -> Option<Box<dyn FrontBoxPass + 'a>> { None }
 
     /// Use the same global boost shader as export, followed by the exact

@@ -1182,18 +1182,27 @@ pub fn blur_preview_field_controlled_progress(
 fn accumulate_field(
     small: &ImageBuf,
     plan: &spektrafilm_gpu::DiffusionGpuPlan,
-    mut checkpoint: impl FnMut() -> bool,
-    mut component_complete: impl FnMut(),
+    checkpoint: impl FnMut() -> bool,
+    component_complete: impl FnMut(),
+    blur: impl FnMut(f32) -> ImageBuf,
+) -> Option<Vec<f32>> {
+    if small.data.len() != (small.width as usize).checked_mul(small.height as usize)?.checked_mul(3)? { return None; }
+    accumulate_shape([small.width, small.height], plan, checkpoint, component_complete, blur)
+}
+
+fn accumulate_shape(
+    [width, height]: [u32; 2], plan: &spektrafilm_gpu::DiffusionGpuPlan,
+    mut checkpoint: impl FnMut() -> bool, mut component_complete: impl FnMut(),
     mut blur: impl FnMut(f32) -> ImageBuf,
 ) -> Option<Vec<f32>> {
     use rayon::prelude::*;
     if plan.sigmas.len() != plan.coeffs.len() || !checkpoint() { return None; }
-    let mut acc = vec![0.0f64; small.data.len()];
+    let mut acc = vec![0.0f64; (width as usize).checked_mul(height as usize)?.checked_mul(3)?];
     for (&sigma, cf) in plan.sigmas.iter().zip(plan.coeffs.iter()) {
         if !checkpoint() { return None; }
         let blur = blur(sigma);
-        if blur.width != small.width || blur.height != small.height
-            || blur.data.len() != small.data.len() { return None; }
+        if blur.width != width || blur.height != height
+            || blur.data.len() != acc.len() { return None; }
         acc.par_chunks_mut(3)
             .zip(blur.data.par_chunks(3))
             .for_each(|(a, b)| {

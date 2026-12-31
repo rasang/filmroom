@@ -24,6 +24,11 @@ const BINDING: u64 = 128 << 20;
 const VIEW: Rect = Rect { x: 2039, y: 2981, w: 2048, h: 2200 };
 const META: u64 = std::mem::size_of::<DiffusionScatteredFields>() as u64;
 
+fn highlights(pipe:&Pipeline)->bool {
+    let h=&pipe.params.film_render.halation;
+    h.boost_ev!=0. || h.headroom_active()
+}
+
 fn config(params: MobileParams) -> DetailConfig {
     DetailConfig {
         original_grid: true, original_patch_only: true, region_output: true, gpu_attempt: true,
@@ -40,10 +45,18 @@ fn original(pipe: &Pipeline, c: &DetailConfig, halo: u32, suffix: u32, work: u64
     let view = c.initial_region?;
     let budget = u32::try_from(DetailContext::preflight(c).ok()?.gpu_execution_budget_bytes/MIB).ok()?;
     let plan = |radius, bytes| gpu_export::original_tile_plan(w, h, radius, budget, BINDING, bytes).ok();
-    let prepass = plan(0, work)?;
+    let prepass = gpu::original_prepass(pipe,[w,h],budget,BINDING,work)?;
     let ordinary = plan(halo, fields);
     let staged = if gpu::prefer_split(halo,ordinary.as_ref()) {
-        wide_preview::original_plan(pipe, [w,h], budget, BINDING, fields)
+        if crate::preview_experiment::v18() && pipe.gpu_diffusion_plans(w,h).1.is_some() {
+            // The camera prepass above sees both fields. Only the split front
+            // for print-linear taps receives a pipeline without the enlarger.
+            let mut front=pipe.clone();
+            front.params.enlarger.diffusion_filter.active=false;
+            wide_preview::original_plan(&front,[w,h],budget,BINDING,fields)
+        } else {
+            wide_preview::original_plan(pipe,[w,h],budget,BINDING,fields)
+        }
     } else { None };
     let radius = if staged.is_some() {suffix} else {halo};
     let tile = staged.or(ordinary)?;
@@ -122,7 +135,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
                         let work = pipe.gpu_preview_diffusion_working_bytes(w, h).unwrap() + META;
                         let fields = pipe.gpu_diffusion_retained_bytes(w, h).unwrap() + META;
                         let physical = pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
-                        let key = (i, prefix, suffix, camera, work, fields, physical, route);
+                        let key = (i, prefix, suffix, camera, work, fields, physical, route,highlights(&pipe));
                         if edge == 8192 {
                             c.width = w;
                             c.height = h;
@@ -248,7 +261,7 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
                         let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
                         // Only the integer search is memoized, and only when
                         // both phase supports and all admitted charges match.
-                        let key=(i,prefix,suffix,d,work,fields,physical,route);
+                        let key=(i,prefix,suffix,d,work,fields,physical,route,highlights(&pipe));
                         let result=*plans.entry(key).or_insert_with(|| {
                             if bpp==0 {
                                 c.width=w;
@@ -606,4 +619,183 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
     assert_eq!(checked_codes,input.len()*comparisons);
     assert!(worst_srgb8<=1);
     assert_eq!(failures,0);
+}
+
+#[test]
+fn serial_print_budget_covers_tap_and_render_without_full_gpu_uploads() {
+    use super::{serial_print_bytes,print_grid};
+    let (peak,main)=serial_print_bytes(SOURCE,Some(3),3).unwrap();
+    let (n,window)=print_grid(SOURCE,3).unwrap();
+    assert_eq!(n,2048*2731);
+    assert!(main>=36*n+36*window && main>=24*n+48*window);
+    assert!(peak>=48*n+108*1048576 && peak+96*1048576<512*1048576);
+    assert!(serial_print_bytes([30001,1],Some(1),3).is_none());
+    assert!(serial_print_bytes(SOURCE,None,0).is_none());
+    for [w,h] in [SOURCE,[30000,31],[33,29999],[1001,2003],[2049,1311]] {
+        for d in [1,2,3,4,7,32,48,177,512] {
+            let (_,limit)=print_grid([w,h],d).unwrap();
+            for tw in (1..=w).step_by(31).chain([w]) {
+                let th=h.min((spektrafilm_gpu::ORIGINAL_PATCH_PIXELS/tw as u64) as u32);
+                for (x,y) in [(0,0),(w-tw,h-th),((w-tw)/2,(h-th)/2)] {
+                    let [_,_,cw,ch]=spektrafilm_gpu::DiffusionScatteredGpu::required_crop(
+                        w.div_ceil(d),h.div_ceil(d),d,x,y,tw,th).unwrap();
+                    assert!(u64::from(cw)*u64::from(ch)<=limit);
+                }
+            }
+        }
+    }
+}
+
+// Real stock, paper, pitch and filter models. Only the integer planner
+// results for identical inputs are reused. This is admission, not timing.
+#[test]
+fn every_original_camera_and_print_filter_pair_at_every_film_pitch() {
+    let filters=["off","black_pro_mist","glimmerglass","pro_mist","cinebloom"];
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let [w,h]=SOURCE;
+    let mut plans=HashMap::new();
+    let mut totals=[0usize;5];
+    let mut denied=[0usize;5];
+    let mut lost=0;
+    let mut old_denied=0;
+    let mut worst=(0,0);
+    for stock in profile_catalog::catalog().profiles {
+        if !profile_catalog::FILMS.contains(&stock.id.as_str()) {continue;}
+        let film=load_profile_by_name(&data,&stock.id).unwrap();
+        let paper=load_profile_by_name(&data,&stock.default_paper).unwrap();
+        for route in ["direct","print"] {
+            if !profile_catalog::valid_route(&stock.id,&stock.default_paper,route) {continue;}
+            let mut c=config(MobileParams::default());
+            c.params.film_stock=stock.id.clone();
+            c.params.paper_stock=stock.default_paper.clone();
+            c.params.output_route=route.into();
+            c.params.diffusion_strength=0.5;
+            c.params.print_diffusion_strength=0.5;
+            let params=c.params.preview_runtime_for_film(&film);
+            let mut pipe=Pipeline::new(film.clone(),paper.clone(),params.clone()).with_params(params);
+            for camera in filters {
+                c.params.diffusion_filter=camera.into();
+                for (pi,print) in filters.into_iter().enumerate() {
+                    if route=="direct" && pi>0 {continue;}
+                    c.params.print_diffusion_filter=print.into();
+                    let p=c.params.preview_runtime_for_film(&film);
+                    pipe.params.camera.diffusion_filter=p.camera.diffusion_filter;
+                    pipe.params.enlarger.diffusion_filter=p.enlarger.diffusion_filter;
+                    for mm in (0..=200).map(|n|8.+112.*n as f32/200.).chain([35.]) {
+                        let pitch=mm*1000./8192.;
+                        c.params.film_format_mm=f64::from(mm);
+                        pipe.params.camera.film_format_mm=mm;
+                        pipe.params.camera.pixel_size_um_override=Some(pitch);
+                        let (prefix,suffix)=pipe.gpu_preview_split_halos(pitch);
+                        let halo=pipe.gpu_preview_halo_pixels(pitch);
+                        let (cam,enl)=pipe.gpu_diffusion_plans(w,h);
+                        assert_eq!(enl.is_some(),pi>0);
+                        let pixels=|f:&spektrafilm_gpu::DiffusionGpuPlan|u64::from(f.small_w)*u64::from(f.small_h);
+                        let a=cam.as_ref().map_or(0,pixels);
+                        let b=enl.as_ref().map_or(0,pixels);
+                        let psf=pipe.gpu_halation_working_bytes(w,h).unwrap();
+                        let original_fields=pipe.gpu_diffusion_retained_bytes(w,h).unwrap()+META;
+                        let old=if pi>0 {(a+b)*192+psf+META}
+                            else {pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META};
+                        let (work,fields)=if let Some(plan)=enl.as_ref() {
+                            let (peak,main)=super::serial_print_bytes(SOURCE,cam.as_ref().map(|p|p.d),plan.d).unwrap();
+                            (peak+psf+META,main+psf+META)
+                        } else {(old,original_fields)};
+                        assert!(fields<=work && work<=old);
+                        let physical=pipe.params.film_render.halation.back_reflection.then_some(mm.to_bits());
+                        let key=(prefix,suffix,a,b,physical,work,old,fields,route,highlights(&pipe),cam.as_ref().map(|p|p.d));
+                        let (prior,current)=*plans.entry(key).or_insert_with(|| {
+                            assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,work);
+                            let prior=crate::preview_experiment::with_mask(31,||{
+                                assert_eq!(planned_gpu_field_bytes(&c).unwrap() as u64,old);
+                                original(&pipe,&c,halo,suffix,old,original_fields)
+                            });
+                            let current=original(&pipe,&c,halo,suffix,work,fields);
+                            (prior,current)
+                        });
+                        totals[pi]+=1;
+                        if prior.is_none() && pi>0 {old_denied+=1;}
+                        if let Some((pre,cells))=current {
+                            worst=(worst.0.max(pre),worst.1.max(cells));
+                        } else {
+                            if denied[pi]==0 {eprintln!("PRINT_REJECT {} {mm} {camera} {print} {halo} {fields} {work}",stock.id);}
+                            denied[pi]+=1;
+                            lost+=usize::from(prior.is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("PRINT_MATRIX totals={totals:?} prior_print_denied={old_denied} now_denied={denied:?} lost={lost} max_front_cells={worst:?} unique={}",plans.len());
+    assert_eq!(totals,[218160,93930,93930,93930,93930]);
+    assert_eq!(lost,0);
+    assert_eq!(denied,[0;5]);
+    assert!(old_denied>0);
+}
+
+#[test]
+fn original_front_releases_its_rgb_tiles_before_large_dual_blurs() {
+    let mut c=config(MobileParams::default());
+    c.params.film_stock="kodak_portra_400".into();
+    c.params.paper_stock="kodak_portra_endura".into();
+    c.params.output_route="print".into();
+    c.params.film_format_mm=120.;
+    c.params.diffusion_filter="glimmerglass".into();
+    c.params.print_diffusion_filter="glimmerglass".into();
+    c.params.diffusion_strength=0.5;
+    c.params.print_diffusion_strength=0.5;
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let film=load_profile_by_name(&data,&c.params.film_stock).unwrap();
+    let paper=load_profile_by_name(&data,&c.params.paper_stock).unwrap();
+    let mut p=c.params.preview_runtime_for_film(&film);
+    p.camera.pixel_size_um_override=Some(120000./8192.);
+    let pipe=Pipeline::new(film,paper,p.clone()).with_params(p).with_export_optics();
+    let [w,h]=SOURCE;
+    let (a,b)=pipe.gpu_diffusion_plans(w,h);
+    assert_eq!((a.unwrap().d,b.unwrap().d),(3,3));
+    let work=planned_gpu_field_bytes(&c).unwrap() as u64;
+    let prior=gpu_export::original_tile_plan(w,h,0,512,BINDING,work).unwrap();
+    let plan=gpu::original_prepass(&pipe,SOURCE,512,BINDING,work).unwrap();
+    let count=|t:gpu_export::TilePlan|w.div_ceil(t.width)*h.div_ceil(t.rows);
+    assert!(count(plan)<count(prior) && count(plan)<=64);
+    assert!(plan.estimated_bytes>=work+(96<<20) && plan.estimated_bytes<=512<<20);
+    assert!(gpu::original_prepass(&pipe,SOURCE,450,BINDING,work).is_none());
+    assert!(gpu::original_prepass(&pipe,SOURCE,512,BINDING,0).is_none());
+    assert!(gpu::original_prepass(&pipe,SOURCE,512,BINDING,u64::MAX).is_none());
+    eprintln!("DUAL_PREPASS old_tiles={} new_tiles={} peak={}",count(prior),count(plan),plan.estimated_bytes);
+}
+
+#[test]
+fn original_camera_keeps_responsive_strips_without_starving_narrow_budgets() {
+    let mut c=config(MobileParams::default());
+    c.params.film_stock="kodak_portra_400".into();
+    c.params.paper_stock="kodak_2383".into();
+    c.params.output_route="direct".into();
+    c.params.film_format_mm=120.;
+    c.params.diffusion_filter="black_pro_mist".into();
+    c.params.diffusion_strength=0.5;
+    let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let film=load_profile_by_name(&data,&c.params.film_stock).unwrap();
+    let paper=load_profile_by_name(&data,&c.params.paper_stock).unwrap();
+    let mut p=c.params.preview_runtime_for_film(&film);
+    p.camera.pixel_size_um_override=Some(120000./8192.);
+    let pipe=Pipeline::new(film,paper,p.clone()).with_params(p).with_export_optics();
+    for [w,h] in [SOURCE,[8192,6144]] {
+        let (cam,enl)=pipe.gpu_diffusion_plans(w,h);
+        assert_eq!(cam.unwrap().d,4);
+        assert!(!highlights(&pipe) && enl.is_none());
+        let work=pipe.gpu_preview_diffusion_working_bytes(w,h).unwrap()+META;
+        for budget in [448,512] {
+            let old=crate::gpu_export::original_tile_plan(w,h,0,budget,BINDING,work).unwrap();
+            let current=gpu::original_prepass(&pipe,[w,h],budget,BINDING,work).unwrap();
+            assert_eq!((old.width,current.width),(w,w));
+            assert!(current.estimated_bytes <= u64::from(budget)<<20);
+            if budget==512 {
+                assert_eq!(current.rows,old.rows);
+            } else {
+                assert!(current.rows>old.rows);
+            }
+        }
+    }
 }

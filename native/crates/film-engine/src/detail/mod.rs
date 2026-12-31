@@ -4,6 +4,8 @@ mod fft;
 mod global;
 #[cfg(feature = "adreno-gpu")]
 mod gpu;
+#[cfg(feature = "adreno-gpu")]
+pub(crate) use gpu::camera_window;
 use crate::mobile::MobileParams;
 pub use fft::CacheStats as DetailPrintCacheStats;
 pub use global::PregrainMetrics;
@@ -388,6 +390,39 @@ fn gpu_output_bytes(config: &DetailConfig) -> usize {
     else if config.region_output {config.width as usize * config.height as usize * 16 + 128 * 1024}
     else {(CELL+2)*(CELL+2)*16 + 128 * 1024}
 }
+// The resident WGPU mix borrows the host field, and creates a buffer
+// only for DiffusionScatteredGpu::required_crop. A bilinear footprint has
+// at most axis/d+4 samples (neighbours, rounding, f32 error below 30k).
+// Expand the product using the maximum patch AREA and both full dimensions,
+// so it still bounds thin panoramas, off-grid origins and enlarged fills.
+fn print_grid(full:[u32;2], d:u32)->Option<(u64,u64)> {
+    let [w,h]=full;
+    if w==0 || h==0 || w.max(h)>ORIGINAL_MAX_EDGE || d==0 {return None;}
+    let n=u64::from(w.div_ceil(d))*u64::from(h.div_ceil(d));
+    let factor=u64::from(d);
+    let crop=spektrafilm_gpu::ORIGINAL_PATCH_PIXELS.div_ceil(factor*factor)
+        +4*(u64::from(w)+u64::from(h)).div_ceil(factor)+16;
+    Some((n,crop.min(n)))
+}
+
+// Return (construction peak, render peak), excluding the common PSF and
+// metadata. PrintLinear needs the host camera, its device/staging windows
+// and a full f64 accumulator. Only the host camera survives into print blur.
+// The final RGB pass may sample both fields simultaneously.
+fn serial_print_bytes(full:[u32;2], camera:Option<u32>, print:u32)->Option<(u64,u64)> {
+    use spektrafilm_model::diffusion::preview_camera::working_bytes;
+    let (a,ca)=if let Some(d)=camera {print_grid(full,d)?} else {(0,0)};
+    let (b,cb)=print_grid(full,print)?;
+    let edge=full[0].max(full[1]);
+    // Ordinary PrintLinear can pack one host window in addition to
+    // device and staging. The split alternative borrows the whole plane.
+    let tap=12*a+36*ca+24*b;
+    let mix=12*(a+b)+24*(ca+cb);
+    let main=tap.max(mix);
+    let peak=working_bytes(edge,a)?.max(12*a+working_bytes(edge,b)?).max(main);
+    Some((peak,main))
+}
+
 /// Same diffusion model/grid as Pipeline::gpu_diffusion_working_bytes. Stock
 /// calibration changes halation; its opted-in kernel reserve is included too.
 /// Use actual downsampled grids rather than pessimistically charging 192*n for
@@ -397,20 +432,27 @@ fn planned_gpu_field_bytes(config: &DetailConfig) -> Option<usize> {
     let pitch=p.camera.film_format_mm*1000./config.width.max(config.height) as f32;
     let mut bytes=std::mem::size_of::<spektrafilm_core::pipeline::DiffusionScatteredFields>();
     let print = !p.io.scan_film && p.enlarger.diffusion_filter.active;
-    for (active,filter) in [
+    let mut grids=[0u64;2];
+    let mut factors=[None;2];
+    for (i,(active,filter)) in [
         (p.camera.diffusion_filter.active,&p.camera.diffusion_filter),
         (print,&p.enlarger.diffusion_filter),
-    ] {
+    ].into_iter().enumerate() {
         if !active {continue;}
         if let Some(plan)=spektrafilm_model::diffusion::diffusion_gpu_plan(
             &filter.to_model(),pitch as f64,config.width,config.height) {
-            let pixels=u64::from(plan.small_w)*u64::from(plan.small_h);
-            let field=if config.original_grid && !print {
-                spektrafilm_model::diffusion::preview_camera::working_bytes(config.width.max(config.height),pixels)?
-            } else {pixels.checked_mul(192)?};
-            bytes=bytes.checked_add(usize::try_from(field).ok()?)?;
+            grids[i]=u64::from(plan.small_w)*u64::from(plan.small_h);
+            factors[i]=Some(plan.d);
         }
     }
+    let [camera,print_pixels]=grids;
+    let edge=config.width.max(config.height);
+    let field=if config.original_grid && !print {
+        spektrafilm_model::diffusion::preview_camera::working_bytes(edge,camera)?
+    } else if config.original_grid && print_pixels>0 && crate::preview_experiment::v18() {
+        serial_print_bytes([config.width,config.height],factors[0],factors[1]?)?.0
+    } else {camera.checked_add(print_pixels)?.checked_mul(192)?};
+    bytes=bytes.checked_add(usize::try_from(field).ok()?)?;
     // The only current physical-PSF opt-in is this exact product stock.
     // Preflight has no profile yet, but geometry does not depend on its curves.
     let h=&p.film_render.halation;

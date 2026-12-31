@@ -11,6 +11,13 @@ import kotlinx.coroutines.*
 
 internal const val ORIGINAL_REGION_REVISION="owned-roi-api-v4-original-export-optics"
 internal const val ORIGINAL_MIN_ZOOM=3.0
+
+// Leave the original deadline alone for I/O, admission, or an old ready
+// session. Only a recently finished native proof can need a few more frames.
+internal fun firstDrawGraceMs(readyAt:Long?,now:Long,timeout:Long):Long {
+    if(readyAt==null || readyAt>now || timeout<=0L)return 0L
+    return (minOf(100L,timeout)-(now-readyAt)).coerceAtLeast(0L)
+}
 private const val STANDBY_SETTLE_MS=180L
 private const val PINCH_PREPARE_MS=96L
 private const val EARLY_PREPARE_MS=56L
@@ -160,6 +167,7 @@ class EditorDetailController(
     private var revision:String?=null
     private var direct=false
     private var firstDraw=false
+    private var proofCompletedAt:Long?=null
     private var deadline:Job?=null
     private var suspended=false
     private var suspensionExpiry:Job?=null
@@ -348,12 +356,12 @@ class EditorDetailController(
             val request=generation
             deadline=scope.launch {
                 delay(firstDrawTimeoutMillis)
-                // Large optical supports can still be building the original
-                // proof. Permit one bounded extension only inside that JNI call.
-                // A ready session missing its Canvas callback keeps the usual
-                // deadline. Motion, edits and retirement still cancel at once.
+                // Never stack grace with the extension for a still-running
+                // proof. Retirement always cancels this generation's deadline.
                 if(openingStarted && openingBuild?.inNativeBuild==true)
                     delay(2*firstDrawTimeoutMillis)
+                else delay(firstDrawGraceMs(openingBuild?.completedAt ?: proofCompletedAt,
+                    SystemClock.uptimeMillis(),firstDrawTimeoutMillis))
                 if(request==generation && direct && !firstDraw && !suspended && !latestMoving) {
                     fallbackReason=DetailFailure.RenderFailed
                     retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)
@@ -451,6 +459,7 @@ class EditorDetailController(
                         (adopted.regionGrid?.cellCount(region) ?: 0L)>MAX_VISIBLE_CELLS
                     }==true)throw DetailUnavailable("BUDGET_EXCEEDED")
                 } else require(maxOf(adopted.key.virtualFullWidth,adopted.key.virtualFullHeight)<=1536)
+                proofCompletedAt=progress?.completedAt
                 session=adopted; opened=null;busyAttempts=0
                 timing.finish(DetailTimingTerminal.OPEN_READY)
                 if(!standby && firstPresentation==null)firstPresentation=timing.presentation()
@@ -608,7 +617,7 @@ class EditorDetailController(
         while(!retirementReady())retirementJobs.toList().forEach{it.join()}
     }
     private fun retire(resetFailure: Boolean = true,reason:DetailRetirementReason=DetailRetirementReason.PROVIDER_ERROR) {
-        deadline?.cancel();deadline=null;firstDraw=false
+        deadline?.cancel();deadline=null;firstDraw=false;proofCompletedAt=null
         suspensionExpiry?.cancel();suspensionExpiry=null
         busyRetry?.cancel();busyRetry=null
         expiry?.cancel();expiry=null;standby=false

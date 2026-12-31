@@ -609,6 +609,13 @@ class PreviewSchedulingHostTest {
             assertEquals(s.value.parameters,s.value.renderedParameters);vm.cancel()
         }finally{Dispatchers.resetMain()}
     }
+    @Test fun queuedMovePaysOnlyTheRemainingDebounceAndCannotBorrowFromFutureTime() {
+        assertEquals(64L,EditorViewModel.moveDelay(80L,79L))
+        assertEquals(64L,EditorViewModel.moveDelay(80L,80L))
+        assertEquals(24L,EditorViewModel.moveDelay(80L,120L))
+        assertEquals(0L,EditorViewModel.moveDelay(80L,144L))
+        assertEquals(0L,EditorViewModel.moveDelay(80L,1200L))
+    }
     @Test fun sustainedDragMakesProgressWithoutRefiningIntermediateStates()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

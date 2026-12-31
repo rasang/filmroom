@@ -65,6 +65,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     companion object {
         const val ENGINE_EDGE=dev.filmroom.engine.NativeMemoryPolicy.DETAIL_PREVIEW_EDGE
         internal const val SCIENCE_DEBOUNCE_MS=64L
+        // Only an overlapping MOVE in this gesture can pay for the next
+        // deadline. Its latest value still owns the diagnostic input time.
+        internal fun moveDelay(firstMoveAt:Long,now:Long)=
+            SCIENCE_DEBOUNCE_MS-(now-firstMoveAt).coerceIn(0L,SCIENCE_DEBOUNCE_MS)
         internal const val REFINEMENT_SETTLE_MS=50L
         private const val STOCK_LEAD_MS=24L
         private const val SLIDER_LEAD_MS=16L
@@ -900,11 +904,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     internal fun beginPreviewTrial():()->Unit {
         val s=mutable.value
         check(PreviewExperiment.running && !trialActive && s.canExport && !s.previewRefining &&
-            !s.compare && !filmPickerExpanded && !exportRenderingActive && parameterDrag==null)
+            !s.compare && !filmPickerExpanded && !exportRenderingActive && parameterDrag==null &&
+            switchJob?.isActive!=true)
         val previous=s.parameters
         val drafts=s.borderDrafts
         val photo=s.photo
         trialActive=true
+        thumbnailJob?.cancel()
         idlePrewarmer.stop()
         return {
             try {
@@ -1017,7 +1023,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(sameScienceAwaitingResult()){pendingPresentationSettled=true;return}
         scheduleRender(settled=true,requestRefinement=false)
     }
-    private data class PendingScientificRender(val photo:PhotoSource?,val settled:Boolean,val presentationOnly:Boolean,val requestRefinement:Boolean,val inputStarted:Long,val cachedPresentation:Boolean,val drag:ParameterDrag?)
+    private data class PendingScientificRender(val firstMoveAt:Long,val photo:PhotoSource?,val settled:Boolean,val presentationOnly:Boolean,val requestRefinement:Boolean,val inputStarted:Long,val cachedPresentation:Boolean,val drag:ParameterDrag?)
     // Main-thread, single-slot mailbox. It never owns a bitmap or a native handle.
     private var pendingScientificRender:PendingScientificRender?=null
     private var previewSchedulerClosed=false
@@ -1042,7 +1048,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     // Import and restore have already selected a new source. There is no
     // stream of slider values to debounce while the first bitmap is missing.
     internal fun renderLoadedPhoto()=scheduleRender(initialSource=true)
-    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false,initialSource:Boolean=false) {
+    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false,initialSource:Boolean=false,queuedMoveAt:Long?=null) {
         idlePrewarmer.stop()
         if(previewSchedulerClosed || !mutable.value.startupReady)return
         val s=mutable.value;var source=s.original ?: return
@@ -1060,7 +1066,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // event. Invalidate final publication immediately, retaining only the latest request.
         // The running coroutine drains this slot after its current stage has released ownership.
         if(renderJob?.isCompleted==false && renderingPhoto===activePhoto && activePresentationRequest==null){
-            pendingScientificRender=PendingScientificRender(activePhoto,settled,effectivePresentationOnly,requestRefinement,inputStarted,cachedPresentation,drag)
+            val firstMoveAt=pendingScientificRender?.takeIf {
+                drag!=null && it.drag===drag && it.photo===activePhoto && !it.settled && !settled
+            }?.firstMoveAt ?: inputStarted
+            pendingScientificRender=PendingScientificRender(firstMoveAt,activePhoto,settled,effectivePresentationOnly,requestRefinement,inputStarted,cachedPresentation,drag)
             generation++
             mutable.value=s.copy(updating=true,previewRefining=true)
             if((activeRefinementRequest!=null || activeRedevelopRequest!=null) && renderingScience!=scienceKey && renderJob?.isActive==true){
@@ -1108,7 +1117,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val startImmediately=initialSource && !needsRawRedevelop && !cachedPresentation && s.rendered==null
         renderJob=viewModelScope.launch {
             try {
-                val debounceMs=if(cachedPresentation || effectivePresentationOnly)16L else if(skipScienceDebounce)0L else SCIENCE_DEBOUNCE_MS
+                val debounceMs=when {
+                    cachedPresentation || effectivePresentationOnly -> 16L
+                    skipScienceDebounce -> 0L
+                    queuedMoveAt!=null && !settled && drag!=null && drag===parameterDrag &&
+                        !needsRawRedevelop && PreviewExperiment.currentSchedule() ->
+                        moveDelay(queuedMoveAt,android.os.SystemClock.elapsedRealtime())
+                    else -> SCIENCE_DEBOUNCE_MS
+                }
+                if(queuedMoveAt!=null && debounceMs==0L)yield()
                 var overlapFilmSettle=startImmediately
                 if(overlapFilmSettle) {
                     yield() // allow the job owner to attach before launching QUICK
@@ -1396,7 +1413,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 if(mutable.value.photo!==pending.photo)return@launch
                 // A second slider can start while the first slider's last edit is waiting.
                 scheduleRender(pending.settled,pending.presentationOnly,pending.requestRefinement,pending.inputStarted,
-                    skipScienceDebounce=debounceElapsed && !enteredScience,drag=pending.drag)
+                    skipScienceDebounce=debounceElapsed && !enteredScience,drag=pending.drag,
+                    queuedMoveAt=if(enteredScience && !settled && drag!=null && drag===pending.drag &&
+                        !needsRawRedevelop && !effectivePresentationOnly)pending.firstMoveAt else null)
             }
         }
     }

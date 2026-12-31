@@ -665,12 +665,18 @@ class FilmEngine(private val context: Context) {
                     trace.previewStage(PreviewFailureStage.NATIVE_RENDER)
                     val started=System.nanoTime()
                     var jniMs:Long
+                    val bench=dev.filmroom.PreviewExperiment
+                    val signal=if(zoom && bench.running)bench.enter("hd$frameEdge") else null
                     val native=try {
                         if(composite!=null)NativeFilmBridge.nativeRenderRefinedLinearBitmap(created,composite.buffer(),destination,width,height,params)
                         else input.bitmap?.let{NativeFilmBridge.nativeRenderRefinedBitmap(created,it,destination,width,height,params)}
                             ?: NativeFilmBridge.nativeRenderRefinedLinearBitmap(created,checkNotNull(input.linear).buffer(),destination,width,height,params)
                     } catch(_:LinkageError) {throw EngineException(EngineFailure.UNAVAILABLE)}
-                    finally {jniMs=(System.nanoTime()-started)/1_000_000;timing?.mark(PreviewTimingPoint.JNI_EXIT)}
+                    finally {
+                        signal?.let(bench::leave)
+                        jniMs=(System.nanoTime()-started)/1_000_000
+                        timing?.mark(PreviewTimingPoint.JNI_EXIT)
+                    }
                     trace.previewStage(PreviewFailureStage.NATIVE_RESULT)
                     val result=JSONObject(native)
                     if(!job.isActive && PreviewNativeContract.confirmedRefinedCancellation(result)) {

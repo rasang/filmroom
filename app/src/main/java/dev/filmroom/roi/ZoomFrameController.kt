@@ -295,6 +295,11 @@ class ZoomFrameController(
     }
     internal val testRendering:Boolean get()=dev.filmroom.PreviewExperiment.running && started &&
         inFlight>0 && attemptEdge!=null && !handingOff && !closed && !resettingTestSession
+    internal val testTargetEdge:Int? get()=desired.takeIf{dev.filmroom.PreviewExperiment.running}
+    internal val testFailedEdge:Int? get()=failedEdge.takeIf{dev.filmroom.PreviewExperiment.running}
+    internal val testStopped:Boolean get()=dev.filmroom.PreviewExperiment.running && !moving &&
+        !resettingTestSession && !handingOff && inFlight==0 && attemptEdge==null && !interactionPaused &&
+        (gpuUncertain || pressureBlocked || (failedEdge!=null && ready==null && !direct))
     internal val testSettledEdge:Int? get() {
         val target=desired ?: return null
         if(!dev.filmroom.PreviewExperiment.running || moving || direct || interactionPaused || gpuUncertain ||
@@ -418,6 +423,12 @@ class ZoomFrameController(
         val deferRead=moving && fitEnabled && SystemClock.uptimeMillis()<fastInwardUntil &&
             dev.filmroom.PreviewExperiment.scheduling() && !declined && source!!.photo.linearFile!=null &&
             maxOf(source.photo.originalWidth,source.photo.originalHeight)>ZoomFramePolicy.MAX_EDGE
+        // A slow beginning to the same gesture may already have launched
+        // an optional read before it accelerated past the HD tiers. Cancel
+        // only the speculative read. Handoff still joins it before reuse.
+        if(deferRead && dev.filmroom.PreviewExperiment.currentSchedule() &&
+            inFlight==0 && attemptEdge==null && readyTier==0 && preparation?.isActive==true)
+            preparation?.cancel()
         if(!deferRead && zoomed && readyTier<ZoomFramePolicy.FIRST_EDGE && preparation?.isCompleted!=false && inFlight==0 &&
             source!!.photo.linearFile!=null && !source.parameters.preImagingBorder &&
             maxOf(input!!.width,input.height)<ZoomFramePolicy.FIRST_EDGE && failedEdge==null &&

@@ -4,7 +4,6 @@ import android.app.ActivityManager
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -73,6 +72,9 @@ object NativeWorkReservations {
 /** Tiny process-local ledger. A fresh OS snapshot is checked on every cancellable retry. */
 internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
     val idleChanges = PickerRetrySignal()
+    // Full-idle notifications deliberately exclude foreground waiters.
+    // A task waiting for capacity also needs partial releases.
+    private val capacityChanges=PickerRetrySignal()
     private val lock=Any()
     private var foregroundWaiters=0
     private var idlePreempt:(()->Unit)?=null
@@ -137,6 +139,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             update()
             count == 0 && foregroundWaiters == 0 && evicting.isEmpty()
         }
+        capacityChanges.changed()
         if (idle && idleAllowed()) idleChanges.changed()
     }
     private sealed class Attempt {
@@ -225,6 +228,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
                 foregroundWaiting()
                 try { while(!acquired){
                     currentCoroutineContext().ensureActive()
+                    val ticket=capacityChanges.ticket()
                     val snapshot=memory()
                     acquired=synchronized(lock){
                         if(closed)throw kotlinx.coroutines.CancellationException("Retained owner closed")
@@ -234,7 +238,7 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
                         if(snapshot.lowMemory || reserved>capacity)throw NativeWorkUnavailable()
                         if(count>=2 || workers!=0)false else {count++;workers++;true}
                     }
-                    if(!acquired)delay(100)
+                    if(!acquired)ticket.await(100L)
                 }
                 } finally {foregroundReady()}
                 try {currentCoroutineContext().ensureActive();work()}
@@ -290,9 +294,11 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         foregroundWaiting()
         try { while(lease==null) {
             currentCoroutineContext().ensureActive()
+            // Subscribe before testing admission. A wake is only a hint.
+            val ticket=capacityChanges.ticket()
             when(val result=acquire(estimate,memory())) {
                 is Attempt.Ready->lease=result.lease
-                Attempt.Wait->delay(100)
+                Attempt.Wait->ticket.await(100L)
                 Attempt.Reject->throw NativeWorkUnavailable()
                 is Attempt.Evict->result.callbacks.forEachIndexed { index,(_,retire)->
                     try {retire()} catch(t:Throwable) {

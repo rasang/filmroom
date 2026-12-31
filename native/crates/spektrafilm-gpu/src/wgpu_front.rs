@@ -137,6 +137,7 @@ pub(super) mod boxes {
     #[derive(Clone, Copy)]
     pub(in super::super) enum Method {
         Mean,
+        Exact,
         Maxima,
         Maximum,
         Boosted(crate::HighlightBoostGpuParams),
@@ -190,6 +191,31 @@ pub(super) mod boxes {
         valid.into_iter().all(|v| v).then(|| ImageBuf::from_data(rw, rh, data))
     }
 
+    #[test]
+    fn preview_exact_boxes_match_row_major_f64_and_reject_nonfinite_tail() {
+        let (w,h)=(517u32,389u32);
+        let mut src=(0..w*h*3).map(|i| match i%17 {
+            0=>1.0e6, 1=>-1.0e6, _=>(i%91) as f32/73.-0.37,
+        }).collect::<Vec<_>>();
+        for d in [2u32,32,33,48,250,1024] {
+            let got=exact_boxes(&src,[w,h],d).unwrap();
+            let mut sum=vec![0f64;got.data.len()];
+            let mut count=vec![0u32;got.data.len()/3];
+            for (idx,pixel) in src.chunks_exact(3).enumerate() {
+                let at=((idx as u32/w/d)*w.div_ceil(d)+(idx as u32%w/d)) as usize;
+                count[at]+=1;
+                for k in 0..3 { sum[at*3+k]+=f64::from(pixel[k]); }
+            }
+            for (i,value) in got.data.iter().enumerate() {
+                assert_eq!(*value,spektrafilm_math::precision::from_f64(sum[i]/count[i/3] as f64));
+            }
+        }
+        for value in [f32::NAN,f32::INFINITY,f32::NEG_INFINITY] {
+            *src.last_mut().unwrap()=value;
+            assert!(exact_boxes(&src,[w,h],48).is_none());
+        }
+    }
+
     pub(super) struct Pass<'a> {
         gpu: &'a WgpuBackend,
         exposure: crate::FrontPass<'a>,
@@ -208,11 +234,13 @@ pub(super) mod boxes {
         factor: u32,
         method: Method,
     ) -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
-        if !gpu.is_healthy() || !(2..=32).contains(&factor) {
+        let cpu_fold = matches!(method, Method::Boosted(_) | Method::Exact);
+        if !gpu.is_healthy() || factor < 2 || factor > if cpu_fold { 1024 } else { 32 } {
             return None;
         }
         let _guard = gpu.acquire_dispatch();
         let source = match method {
+            Method::Exact => None,
             Method::Mean => Some(include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl")),
             Method::Maxima => Some(include_str!("../../spektrafilm-shaders/wgsl/front_maximum.wgsl")),
             Method::Maximum => Some(include_str!("../../spektrafilm-shaders/wgsl/preview_front_max.wgsl")),
@@ -365,6 +393,8 @@ pub(super) mod boxes {
                 let state = build_highlight_boost_state(&gpu.device, &hp, n, &b, gpu);
                 state.encode_passes(&mut encoder);
                 bytes
+            } else if matches!(self.method, Method::Exact) {
+                bytes
             } else {
                 let job = self.downsample.as_ref()?;
                 let params = gpu.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -397,7 +427,7 @@ pub(super) mod boxes {
                 plane("front_readback", reduced, Usage::MAP_READ | Usage::COPY_DST, false)
             });
             let target = staging.as_ref().unwrap_or(&b);
-            if matches!(self.method, Method::Boosted(_)) {
+            if matches!(self.method, Method::Boosted(_) | Method::Exact) {
                 if staging.is_some() { encoder.copy_buffer_to_buffer(&b, 0, target, 0, reduced); }
             } else {
                 encoder.copy_buffer_to_buffer(&a, 0, target, 0, reduced);
@@ -433,7 +463,7 @@ pub(super) mod boxes {
                 let guard = slice.get_mapped_range();
                 let pixels: &[f32] = bytemuck::cast_slice(&guard);
                 match self.method {
-                    Method::Boosted(_) => {
+                    Method::Boosted(_) | Method::Exact => {
                         // The only submission and map are confirmed. Only this
                         // pass owns these private bytes. No GPU pool or
                         // callback can see them until after unmap and join.
@@ -449,7 +479,7 @@ pub(super) mod boxes {
                 }
             };
             target.unmap();
-            if matches!(self.method, Method::Boosted(_)) && !gpu.is_healthy() { return None; }
+            if matches!(self.method, Method::Boosted(_) | Method::Exact) && !gpu.is_healthy() { return None; }
             self.scratch = Some(b);
             THREAD_TRANSFER_MS.with(|v| {
                 let [setup, upload, read] = v.get();

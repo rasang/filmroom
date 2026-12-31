@@ -41,6 +41,15 @@ internal fun predictionLimit(limit:Int,costMs:Long,elapsedMs:Long,directed:Boole
     return minOf(limit,cap,affordable)
 }
 
+// While under actual pressure, evict older pan history before pieces of
+// the previous view. Keep its center longest for an immediate reversal.
+internal fun panBackRank(cell:PixelRect,previous:PixelRect):Int = when {
+    !cell.intersects(previous) -> 0
+    previous.left+previous.width/2 in cell.left until cell.right &&
+        previous.top+previous.height/2 in cell.top until cell.bottom -> 2
+    else -> 1
+}
+
 internal fun OriginalRegionGrid.measurePrediction(prediction:PixelRect,view:PixelRect):DetailPlacementSample? {
     val proof=placement?.proof ?: return null
     val cx=(view.left+view.width/2)/coreWidth
@@ -404,12 +413,19 @@ class RegionScheduler(
         }
         // The planner charged the sum of all visible outputs. Never evict an already
         // accepted part of this view to make room for a later one.
-        val entries=cache.entries.iterator()
+        val previous=lastDrawn?.takeIf{grid?.patchOnly==true && PreviewExperiment.currentSchedule()}
         while(cacheBytes+bytes>byteBudget || cache.size>=MAX_VISIBLE_CELLS) {
-            val entry=entries.next()
-            if(entry.key in pinned)continue
-            cacheBytes-=entry.value.bitmap.allocationByteCount
-            entries.remove()
+            // Ties preserve the access-order map's LRU order. This scan is
+            // bounded by MAX_VISIBLE_CELLS and never runs on the first draw.
+            var victim:PixelRect?=null
+            var best=Int.MAX_VALUE
+            for((cell,value) in cache) {
+                if(cell in pinned)continue
+                val rank=if(previous==null)0 else panBackRank(value.coreRect,previous)
+                if(rank<best){victim=cell;best=rank}
+                if(best==0)break
+            }
+            cacheBytes-=cache.remove(checkNotNull(victim))!!.bitmap.allocationByteCount
         }
         cache[patch.cell]=tile
         cacheBytes+=bytes

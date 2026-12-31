@@ -172,6 +172,31 @@ class ZoomFrameControllerHostTest {
             }finally{f.close()}
         }
     }
+    @Test fun acceleratingDuringAPendingHdReadCancelsOnlyTheSpeculativeInput() {
+        val f=Fixture(baseWidth=1536)
+        val raw=linear()
+        var started=0
+        var cancelled=0
+        f.provider.sourceReady=false
+        f.provider.prepare={_,_->
+            if(++started==1)try{awaitCancellation()}finally{cancelled++}
+        }
+        try {
+            f.controller.bind(raw,EditorState(useGpu=true,filmBorder=false),f.base,true)
+            f.controller.viewport(1.2,true)
+            pump(20)
+            assertEquals(1,started)
+            f.controller.viewport(1.9,true)
+            pump(20)
+            assertEquals(1,cancelled)
+            assertTrue(f.provider.calls.isEmpty())
+            f.controller.viewport(1.9,false)
+            pump(300)
+            assertEquals(2,started)
+            assertEquals(listOf(2048),f.provider.calls)
+            assertEquals(2048,f.controller.bitmap?.width)
+        } finally { f.close() }
+    }
     @Test fun rawZoomPreparesOnceDuringPinchAndKeepsReadingWhileRenderSettles(){
         val f=Fixture();val raw=linear();val plain=EditorState(useGpu=true,filmBorder=false)
         val gate=CompletableDeferred<Unit>()

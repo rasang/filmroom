@@ -26,7 +26,46 @@ fn cache_bytes(budget: u32, fields:u64) -> u64 {
         .saturating_sub(fields).min(48*MIB)
 }
 
-fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32,u32)> {
+const WIDE_SIDE:u32=960;
+const PREFIX_BPP:u64=crate::adreno::BAND_BYTES_PER_PIXEL+60;
+// Two original diffusion fields can leave less than LOG_WORKSPACE. Keep
+// all fixed allocations (including the full box LRU) and reduce only the
+// maximum expanded RGB dispatch. HD and previously admitted grids keep SIDE.
+const COMPACT_SIDE:u32=704;
+const COMPACT_WORKSPACE:u64=(96+12+44)*MIB + COMPACT_SIDE as u64*COMPACT_SIDE as u64*PREFIX_BPP;
+fn prefix_side(budget:u32,fields:u64)->u32 {
+    if budget>0 && crate::preview_experiment::v18()
+        && u64::from(budget)*MIB<LOG_WORKSPACE.saturating_add(fields)
+    {COMPACT_SIDE} else {SIDE}
+}
+
+const _: () = assert!(WIDE_SIDE as u64 * WIDE_SIDE as u64 <= crate::gpu_export::ZOOM_DISPATCH_PIXELS
+    && WIDE_SIDE as u64 * WIDE_SIDE as u64 * 12 <= 12 * MIB * 9 / 10);
+
+#[derive(Clone,Copy)]
+struct Ordinary {
+    side:u32,
+    log_bytes:usize,
+    peak:u64,
+}
+
+// Use only the slack left by this exact original session. Keep the old
+// allowance for all non-pixel work, do not release or borrow optical fields.
+// The ordinary route has no box LRU: its otherwise idle allocation may hold
+// completed FilmLog cores only if also covered during the enlarged prefix.
+fn ordinary_budget(budget:u32,fields:u64)->Ordinary {
+    let limit=cache_bytes(budget,fields);
+    let cap=u64::from(budget)*MIB;
+    let fixed=((96+12+44)*MIB).saturating_add(fields).saturating_add(limit);
+    let side=if prefix_side(budget,fields)==COMPACT_SIDE {u64::from(COMPACT_SIDE)} else {
+        (cap.saturating_sub(fixed)/PREFIX_BPP).isqrt().clamp(u64::from(SIDE),u64::from(WIDE_SIDE))
+    };
+    let used=fixed.saturating_add(side*side*PREFIX_BPP);
+    let extra=cap.saturating_sub(used).min(BOX_CACHE as u64);
+    Ordinary{side:side as u32,log_bytes:(limit+extra) as usize,peak:used+extra}
+}
+
+fn layout(pipe:&Pipeline,full:[u32;2],side:u32)->Option<(bool,u32,u32,u32)> {
     if full.contains(&0) || pipe.donor_grain.is_some() || pipe.params.gpu_render_mode.is_reference()
         || pipe.gpu_diffusion_plans(full[0],full[1]).1.is_some() { return None; }
     let pitch=pipe.params.camera.pixel_size_um_override.unwrap_or_else(||
@@ -35,25 +74,31 @@ fn layout(pipe:&Pipeline,full:[u32;2])->Option<(bool,u32,u32,u32)> {
     let physical=front>240 && pipe.gpu_physical_components(full[0],full[1]).is_some();
     let scatter_halo=if physical {pipe.gpu_scattered_raw_halo(full[0],full[1])} else {0};
     let margin=if physical {scatter_halo.checked_add(80)?} else {front};
-    let step=SIDE.checked_sub(margin.checked_mul(2)?)?.min(PATCH)/4*4;
+    let step=side.checked_sub(margin.checked_mul(2)?)?.min(PATCH)/4*4;
     if step<32 {return None;}
     Some((physical,step,front,scatter_halo))
 }
 
 pub(crate) fn supported(pipe:&Pipeline, full:[u32;2])->bool {
-    layout(pipe,full).is_some()
+    layout(pipe,full,SIDE).is_some()
 }
 
 pub(crate) fn original_plan(pipe: &Pipeline, full: [u32; 2], budget_mib: u32, binding: u64,
     fields: u64) -> Option<crate::gpu_export::TilePlan> {
     let [w,h] = full;
-    if binding < 12*MIB || !supported(pipe,full) { return None; }
+    if binding < 12*MIB { return None; }
+    let side=prefix_side(budget_mib,fields);
+    let (physical,_,_,_)=layout(pipe,full,side)?;
     let pitch = pipe.params.camera.pixel_size_um_override?;
     let (_,suffix) = pipe.gpu_preview_split_halos(pitch);
     let reserved = fields.checked_add(cache_bytes(budget_mib,fields))?;
     // One assembled log input up to 1 MP. Device scratch, scanner and
     // readback in the suffix are still charged by original_tile_plan.
-    let peak = LOG_WORKSPACE.checked_add(reserved)?;
+    let workspace=if side==COMPACT_SIDE {COMPACT_WORKSPACE} else {LOG_WORKSPACE};
+    let mut peak = workspace.checked_add(reserved)?;
+    if !physical && crate::preview_experiment::v18() {
+        peak=peak.max(ordinary_budget(budget_mib,fields).peak);
+    }
     if peak > u64::from(budget_mib)*MIB { return None; }
     let mut plan = crate::gpu_export::original_tile_plan(w,h,suffix,budget_mib,binding,reserved+BOX_CACHE as u64).ok()?;
     plan.estimated_bytes = plan.estimated_bytes.max(peak);
@@ -89,6 +134,31 @@ impl Area {
             h:(self.end_y().div_ceil(factor)*factor).min(h)-y}
     }
     fn rect(self)->[u32;4] { [self.x,self.y,self.w,self.h] }
+
+    fn quarter(self)->Self {
+        let x=self.x/4;
+        let y=self.y/4;
+        Self{x,y,w:self.end_x().div_ceil(4)-x,h:self.end_y().div_ceil(4)-y}
+    }
+
+    // Both inputs are absolute 4x-aligned apart from a real image edge.
+    // Only trim a whole strip: the remainder must still be a single GPU
+    // scatter job. Never trade a tiny overlap for multiple extra submissions.
+    fn shared_strip(self, source:Self)->Option<(Self,Self)> {
+        let a=self.clip(source);
+        if a==self || a.len()*4<self.len() {return None;}
+        let rest=if a.w==self.w && a.y==self.y {
+            Self{y:a.end_y(),h:self.h-a.h,..self}
+        } else if a.w==self.w && a.end_y()==self.end_y() {
+            Self{h:self.h-a.h,..self}
+        } else if a.h==self.h && a.x==self.x {
+            Self{x:a.end_x(),w:self.w-a.w,..self}
+        } else if a.h==self.h && a.end_x()==self.end_x() {
+            Self{w:self.w-a.w,..self}
+        } else {return None};
+        // Only a physical right/bottom frame edge can cut a 4x4 group.
+        (a.quarter().len()+rest.quarter().len()==self.quarter().len()).then_some((a,rest))
+    }
 }
 
 // Raw contributes the untouched center plus full/half-grid kernels.
@@ -184,12 +254,14 @@ pub(crate) struct Cache {
     log: Blocks,
     boxes: Blocks,
     limit: usize,
+    ordinary: Option<Ordinary>,
 }
 
 impl Cache {
     pub(crate) fn new(budget:u32,fields:u64)->Self {
         Self { work:Work::default(), schedule:None, initial:None, rows:Rows::default(),
-            log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize }
+            log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize,
+            ordinary:(budget>0).then(||ordinary_budget(budget,fields)) }
     }
 
     pub(crate) fn set_visible(&mut self, [x,y,w,h]:[u32;4]) {
@@ -223,8 +295,14 @@ impl Cache {
     fn assemble(&mut self,pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScatteredFields,
         field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,read:&mut dyn FnMut([u32;4])->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
-        if !check() || fields.enlarger.is_some() || pipe.params.gpu_render_mode.is_reference() {return None;}
-        let (mut physical,mut step,front,mut scatter_halo)=layout(pipe,full)?;
+        // An original session may already own its print field. Its log-only
+        // prefix uses a pipeline without the enlarger, still enforced by
+        // layout(); a complete HD pass must not silently skip this stage.
+        let print_ready=self.initial.is_some() && crate::preview_experiment::v18();
+        if !check() || (fields.enlarger.is_some() && !print_ready)
+            || pipe.params.gpu_render_mode.is_reference() {return None;}
+        let side=self.ordinary.map_or(SIDE,|v|v.side.min(SIDE));
+        let (mut physical,mut step,front,mut scatter_halo)=layout(pipe,full,side)?;
         // A settled wide frame can sit just below the original 240 px
         // crossover. Use the physical route only inside the existing split,
         // and only when it increases usable core area.
@@ -232,13 +310,15 @@ impl Cache {
             && !physical && front>=180 && pipe.gpu_physical_components(full[0],full[1]).is_some()
         {
             let halo=pipe.gpu_scattered_raw_halo(full[0],full[1]);
-            let width=SIDE.saturating_sub(halo.saturating_add(80).saturating_mul(2)).min(PATCH)/4*4;
+            let width=side.saturating_sub(halo.saturating_add(80).saturating_mul(2)).min(PATCH)/4*4;
             if width>step {
                 physical=true;
                 step=width;
                 scatter_halo=halo;
             }
         }
+        let v18=self.ordinary.is_some() && crate::preview_experiment::v18();
+        let ordinary=self.ordinary.filter(|_|v18 && !physical);
         let geometry=crate::preview_experiment::geometry() && physical;
         let (raw_halo,widest)=if geometry {
             supports(&pipe.gpu_physical_components(full[0],full[1])?.0)?
@@ -248,10 +328,12 @@ impl Cache {
             plan
         } else {
             let plan=if geometry {
-                Schedule::plan(full,step,dest,self.initial,widest,scatter_halo,self.limit)
+                Schedule::plan(full,step,dest,self.initial,widest,scatter_halo,self.limit,side)
+            } else if let Some(v)=ordinary {
+                Schedule::ordinary(full,step,dest,self.initial,front,v.side,v.log_bytes)
             } else {
                 let extra=if physical && front>1536 {self.limit.min(20 << 20)} else {0};
-                Schedule{log:Grid::fixed(step),boxes:Grid::fixed((SIDE-2*scatter_halo).min(PATCH)/4),
+                Schedule{log:Grid::fixed(step),boxes:Grid::fixed((side-2*scatter_halo).min(PATCH)/4),
                     log_bytes:self.limit-extra,box_bytes:BOX_CACHE+extra,row_bytes:0}
             };
             self.schedule=Some(plan);
@@ -263,13 +345,16 @@ impl Cache {
         // and mapped readbacks are released before the following endpoint.
         #[cfg(not(feature="resource-audit"))]
         let _constants=(physical && transport).then(||gpu.preview_constants_scope());
+        #[cfg(not(feature="resource-audit"))]
+        let _pool=ordinary.map(|v|gpu.export_tile_scope(u64::from(v.side).pow(2)));
         let mut pass=Pass{pipe,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
-            schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo};
+            schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
+            v18,side:ordinary.map_or(side,|v|v.side)};
         let mut cells=schedule.log.cells(dest,full);
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
         // On an empty cache (always true for HD) keep a single streaming pass.
-        let pin=geometry && !self.log.items.is_empty();
+        let pin=(geometry || ordinary.is_some()) && !self.log.items.is_empty();
         let missing=if pin {
             self.log.collect_misses(&mut cells,pass.check,|cell,hit|{
                 copy_rgb(hit,cell,&mut out,dest);
@@ -328,11 +413,13 @@ struct Pass<'a> {
     transport:bool,
     scatter_halo:u32,
     raw_halo:u32,
+    v18:bool,
+    side:u32,
 }
 
 impl Pass<'_> {
     fn input(&mut self,r:Area)->Option<Vec<f32>> {
-        if r.w>SIDE || r.h>SIDE || !(self.check)() {return None;}
+        if r.w>self.side || r.h>self.side || !(self.check)() {return None;}
         let v=(self.read)([r.x,r.y,r.w,r.h])?;
         (v.len()==r.len()*3 && (self.check)()).then_some(v)
     }
@@ -341,6 +428,21 @@ impl Pass<'_> {
         let r=cell.expand(radius,self.full);
         let input=self.input(r)?;
         let crop=TileCore{x:cell.x-r.x,y:cell.y-r.y,width:cell.w,height:cell.h};
+        if self.v18 {
+            let input=spektrafilm_gpu::ExportInput::from(input);
+            // The export endpoint has no PreviewInput allocation proof.
+            // Validate only its exact bilinear footprint when it is small
+            // enough for host, upload and device storage together.
+            #[cfg(feature="precision-f64")]
+            let window=crate::detail::camera_window(self.fields,self.full,r.rect())?;
+            #[cfg(feature="precision-f64")]
+            let fields=window.as_ref().unwrap_or(self.fields);
+            #[cfg(not(feature="precision-f64"))]
+            let fields=self.fields;
+            let log=self.pipe.export_rgb_tile(&input,r.w,r.h,r.tile(self.full),crop,
+                self.gpu,Some(fields),spektrafilm_gpu::ChainStart::Rgb,None,self.check)?;
+            return Some(log.data);
+        }
         let log=self.pipe.tap_export_log_core(&input,r.w,r.h,r.tile(self.full),crop,
             self.gpu,Some(self.fields),&mut *self.check)?;
         Some(log.data.into_iter().map(|v|v as f32).collect())
@@ -401,7 +503,23 @@ impl Pass<'_> {
                 // The center already has full-resolution ScatteredRaw. Reuse
                 // it on completely covered boxes (including partial true edges).
                 let local=cell.clip(source)==cell;
-                let data=if self.transport && !local {
+                let shared=if self.v18 && self.transport && !local {
+                    cell.shared_strip(source)
+                } else {None};
+                let data=if let Some((fragment,rest))=shared {
+                    let mut data=zeros(b.len()*3)?;
+                    let partial=self.scatter(rest,true)?;
+                    copy_rgb(&partial,rest.quarter(),&mut data,b);
+                    let q=fragment.quarter();
+                    for y in q.y..q.end_y() {
+                        if !(self.check)() {return None;}
+                        for x in q.x..q.end_x() {
+                            let dest=b.index(x,y)*3;
+                            for c in 0..3 {data[dest+c]=reduce(raw,source,x,y,4,c);}
+                        }
+                    }
+                    data
+                } else if self.transport && !local {
                     self.scatter(cell,true)?
                 } else {
                     let other;
@@ -434,7 +552,7 @@ impl Pass<'_> {
     /// by the vertical pass and each pass has its own cancellation fences.
     #[allow(clippy::too_many_arguments)]
     fn component(&mut self, cell:Area, raw:&[f32], source:Area, channel:usize,
-        k:usize, sigma:f32, weight:f32, sums:&mut [f32])->Option<()> {
+        k:usize, sigma:f32, weight:f32, sums:&mut [f32], filters:&mut [Option<Interpolation>;2])->Option<()> {
         let d=spektrafilm_gpu::optical_blur_factor(sigma);
         let reduced=sigma/d as f32;
         let radius=spektrafilm_gpu::back_reflection_fir_radius(reduced)?;
@@ -461,9 +579,20 @@ impl Pass<'_> {
                 if strip.x*d<source.x || strip.y*d<source.y
                     || (strip.end_x()*d).min(pass.full[0])>source.end_x()
                     || (strip.end_y()*d).min(pass.full[1])>source.end_y() { return None; }
-                for yy in strip.y..strip.end_y() {
-                    for xx in strip.x..strip.end_x() {
-                        plane[strip.index(xx,yy)]=reduce(raw,source,xx,yy,d,channel);
+                if pass.v18 && d==1 {
+                    for y in strip.y..strip.end_y() {
+                        let src=source.index(strip.x,y)*3;
+                        let out=strip.index(strip.x,y);
+                        for (p,rgb) in plane[out..out+strip.w as usize].iter_mut()
+                            .zip(raw[src..].chunks_exact(3)) {
+                            *p=0.0+rgb[channel];
+                        }
+                    }
+                } else {
+                    for yy in strip.y..strip.end_y() {
+                        for xx in strip.x..strip.end_x() {
+                            plane[strip.index(xx,yy)]=reduce(raw,source,xx,yy,d,channel);
+                        }
                     }
                 }
             }
@@ -534,6 +663,11 @@ impl Pass<'_> {
             }
             return Some(());
         }
+        if self.v18 && matches!(d,2|4) {
+            let slot=&mut filters[usize::from(d==4)];
+            if slot.is_none() {*slot=Some(Interpolation::new(cell,target,size,d)?);}
+            return slot.as_mut()?.accumulate(&term,target,channel,weight,sums,self.check);
+        }
         // Exactly the export interpolation order and signed accumulation.
         let columns:Vec<_>=(cell.x..cell.end_x()).map(|x|sample_axis(x,size[0],d)).collect();
         for y in cell.y..cell.end_y() {
@@ -555,10 +689,11 @@ impl Pass<'_> {
         let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
         let raw=self.scatter(source,false)?;
         let mut sums=zeros(cell.len()*3)?;
+        let mut filters=[None,None];
         for (k,component) in components.iter().enumerate() {
             for c in 0..3 {
                 if !(self.check)() {return None;}
-                self.component(cell,&raw,source,c,k,component.sigma_px[c],component.weight[c],&mut sums)?;
+                self.component(cell,&raw,source,c,k,component.sigma_px[c],component.weight[c],&mut sums,&mut filters)?;
             }
         }
         if !spektrafilm_gpu::finite_f32(&sums) {return None;}
@@ -600,9 +735,186 @@ fn sample_axis(px:u32,n:u32,d:u32)->(u32,u32,f32) {
     (i,(i+1).min(n-1),p-i as f32)
 }
 
+// All components at the same scale and phase share the two index tables.
+// Only the two horizontal interpolants survive from one output row to the
+// next. Reset row identities for every kernel. Weighted f32 operations stay
+// in their original order, including at signed weights and clamped edges.
+struct Interpolation {
+    target: Area,
+    columns: Vec<(u32,u32,f32)>,
+    rows: Vec<(u32,u32,f32)>,
+    top: Vec<f32>,
+    bottom: Vec<f32>,
+}
+
+impl Interpolation {
+    fn new(cell:Area,target:Area,size:[u32;2],d:u32)->Option<Self> {
+        let offsets=|start:u32,count:u32,n:u32,origin:u32|{
+            (start..start+count).map(|i|{
+                let (a,b,t)=sample_axis(i,n,d);
+                (a-origin,b-origin,t)
+            }).collect::<Vec<_>>()
+        };
+        Some(Self {
+            target,
+            columns:offsets(cell.x,cell.w,size[0],target.x),
+            rows:offsets(cell.y,cell.h,size[1],target.y),
+            top:zeros(cell.w as usize)?,bottom:zeros(cell.w as usize)?,
+        })
+    }
+
+    fn accumulate(&mut self, term:&[f32],target:Area,channel:usize,weight:f32,sums:&mut [f32],
+        check:&mut dyn FnMut()->bool)->Option<()> {
+        let w=self.columns.len();
+        if self.target!=target || term.len()!=target.len() || sums.len()!=3*w*self.rows.len() {return None;}
+        let fill=|y:u32,dst:&mut [f32]|{
+            let row=&term[y as usize*target.w as usize..];
+            for (v,&(a,b,wx)) in dst.iter_mut().zip(&self.columns) {
+                *v=row[a as usize]*(1.-wx)+row[b as usize]*wx;
+            }
+        };
+        let (mut lo,mut hi)=(u32::MAX,u32::MAX);
+        for (&(a,b,wy),out) in self.rows.iter().zip(sums.chunks_exact_mut(w*3)) {
+            if !check() {return None;}
+            if a!=lo {
+                if a==hi {
+                    std::mem::swap(&mut self.top,&mut self.bottom);
+                    hi=lo;
+                } else {fill(a,&mut self.top);}
+                lo=a;
+            }
+            if b!=hi {
+                fill(b,&mut self.bottom);
+                hi=b;
+            }
+            for ((rgb,&u),&v) in out.chunks_exact_mut(3).zip(&self.top).zip(&self.bottom) {
+                rgb[channel]+=weight*(u*(1.-wy)+v*wy);
+            }
+        }
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_prefix_never_borrows_suffix_or_display_bytes() {
+        assert!(Cache::new(0,0).ordinary.is_none());
+        for fields in [0,1,16*MIB+7,48*MIB,110*MIB,180*MIB] {
+            for budget in 332..=512 {
+                let cap=u64::from(budget)*MIB;
+                if LOG_WORKSPACE+fields>cap {continue;}
+                let limit=cache_bytes(budget,fields);
+                let p=ordinary_budget(budget,fields);
+                assert!((SIDE..=960).contains(&p.side));
+                assert!((limit..=limit+BOX_CACHE as u64).contains(&(p.log_bytes as u64)));
+                assert!(p.peak<=cap);
+                assert_eq!(p.peak,(96+12+44)*MIB+fields+p.log_bytes as u64
+                    +u64::from(p.side).pow(2)*PREFIX_BPP);
+            }
+        }
+        assert_eq!(ordinary_budget(512,MIB).side,WIDE_SIDE);
+    }
+
+    #[test]
+    fn compact_prefix_only_reclaims_rgb_work_when_original_fields_need_it() {
+        let fields=196*MIB+37728+4096;
+        assert!(COMPACT_WORKSPACE+fields<505*MIB && LOG_WORKSPACE+fields>512*MIB);
+        assert!(Cache::new(0,fields).ordinary.is_none());
+        assert_eq!(prefix_side(0,fields),SIDE);
+        crate::preview_experiment::with_mask(31,||{
+            assert_eq!(prefix_side(512,fields),SIDE);
+            assert!(ordinary_budget(512,fields).peak>512*MIB);
+        });
+        for budget in 332..=512 {
+            let cap=u64::from(budget)*MIB;
+            let previous=cap-LOG_WORKSPACE;
+            assert_eq!(prefix_side(budget,previous),SIDE);
+            assert!(ordinary_budget(budget,previous).side>=SIDE);
+            for live in [previous+1,cap-COMPACT_WORKSPACE,cap-COMPACT_WORKSPACE+1] {
+                let cache=Cache::new(budget,live);
+                let plan=cache.ordinary.unwrap();
+                assert_eq!(prefix_side(budget,live),COMPACT_SIDE);
+                assert_eq!(plan.side,COMPACT_SIDE);
+                assert_eq!(cache.limit,0);
+                assert!(plan.log_bytes<=BOX_CACHE);
+                assert_eq!(plan.peak,COMPACT_WORKSPACE+live+plan.log_bytes as u64);
+                assert_eq!(plan.peak<=cap,COMPACT_WORKSPACE+live<=cap);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_scatter_reuse_preserves_all_global_boxes_including_odd_edges() {
+        let cell=Area{x:100,y:96,w:131,h:127};
+        let q=cell.quarter();
+        for source in [
+            Area{x:0,y:0,w:160,h:223},
+            Area{x:148,y:0,w:83,h:223},
+            Area{x:0,y:0,w:231,h:176},
+            Area{x:0,y:160,w:231,h:63},
+        ] {
+            let (a,b)=cell.shared_strip(source).unwrap();
+            assert_eq!(a.clip(source),a);
+            assert_eq!(b.clip(source).len(),0);
+            assert_eq!(a.len()+b.len(),cell.len());
+            assert_eq!(a.quarter().clip(b.quarter()).len(),0);
+            let src:Vec<_>=(0..cell.len()*3).map(|i|((i%137)as f32-51.)/37.).collect();
+            let values=|v:Area|{
+                let t=v.quarter();
+                let mut pixels=vec![0.;v.len()*3];
+                copy_rgb(&src,cell,&mut pixels,v);
+                let mut out=vec![0.;t.len()*3];
+                for y in t.y..t.end_y() {for x in t.x..t.end_x() {for c in 0..3 {
+                    out[t.index(x,y)*3+c]=reduce(&pixels,v,x,y,4,c);
+                }}}
+                out
+            };
+            let mut compact=vec![f32::NAN;q.len()*3];
+            for r in [a,b] {copy_rgb(&values(r),r.quarter(),&mut compact,q);}
+            assert_eq!(compact,values(cell));
+        }
+        for bad in [cell,Area{x:100,y:96,w:16,h:128},Area{x:112,y:128,w:112,h:64},
+            Area{x:0,y:0,w:177,h:223},Area{x:256,y:0,w:16,h:36}] {
+            assert!(cell.shared_strip(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn row_interpolation_is_bit_exact_across_components_and_clipped_phases() {
+        let frame=Area{x:0,y:0,w:197,h:141};
+        for cell in [frame,Area{x:10,y:7,w:95,h:63},Area{x:195,y:139,w:2,h:2}] {
+            for d in [2,4] {
+                let size=[frame.w.div_ceil(d),frame.h.div_ceil(d)];
+                let x=sample_axis(cell.x,size[0],d).0;
+                let y=sample_axis(cell.y,size[1],d).0;
+                let target=Area{x,y,w:sample_axis(cell.end_x()-1,size[0],d).1+1-x,
+                    h:sample_axis(cell.end_y()-1,size[1],d).1+1-y};
+                let mut lut=Interpolation::new(cell,target,size,d).unwrap();
+                let mut actual=vec![0.;cell.len()*3];
+                let mut expected=actual.clone();
+                for (j,weight) in [0.1875,-0.5,1.0331,-0.1875,0.3,1.142].into_iter().enumerate() {
+                    let input:Vec<_>=(0..target.len()).map(|i|(((j+31)*i+11*j)%113)as f32/71.-0.25).collect();
+                    lut.accumulate(&input,target,j%3,weight,&mut actual,&mut ||true).unwrap();
+                    for yy in cell.y..cell.end_y() {
+                        let (t,b,ty)=sample_axis(yy,size[1],d);
+                        for xx in cell.x..cell.end_x() {
+                            let (l,r,tx)=sample_axis(xx,size[0],d);
+                            let a=input[target.index(l,t)]*(1.-tx)+input[target.index(r,t)]*tx;
+                            let z=input[target.index(l,b)]*(1.-tx)+input[target.index(r,b)]*tx;
+                            expected[cell.index(xx,yy)*3+j%3]+=weight*(a*(1.-ty)+z*ty);
+                        }
+                    }
+                }
+                assert!(actual.iter().zip(&expected).all(|(a,b)|a.to_bits()==b.to_bits()));
+                let same=actual.clone();
+                assert!(lut.accumulate(&vec![0.;target.len()],target,2,1.,&mut actual,&mut ||false).is_none());
+                assert_eq!(actual,same);
+            }
+        }
+    }
 
     #[test]
     fn odd_and_clipped_regions_have_one_absolute_box_grid() {
