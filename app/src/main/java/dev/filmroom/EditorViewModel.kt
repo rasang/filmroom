@@ -332,10 +332,22 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if (currentPhotoId in changed) applyHistory() else if (changed.isNotEmpty()) changedBatch()
     }
 
-    private fun forgetEntries(ids: Set<String>) {
+    private fun forgetEntries(ids: Set<String>): List<PhotoSource> {
+        if (ids.isEmpty()) return emptyList()
         timeline.forget(ids)
-        for (id in ids) entries.remove(id)?.let { repository.discard(it.source) }
-        if (ids.isNotEmpty()) stripExpanded = false
+        stripExpanded = false
+        return ids.mapNotNull { entries.remove(it)?.source }
+    }
+
+    private fun releaseRemoved(removed: List<PhotoSource>) {
+        if (removed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            // Wait for the pending session preference write before unlinking the previous
+            // source. An interrupted removal may leave an orphan but never a broken restore.
+            if (preferences.edit().commit()) {
+                for (source in removed) runCatching { repository.discard(source) }
+            }
+        }
     }
 
     internal fun removeBatchPhoto(id: String) = removeBatchPhotos(setOf(id))
@@ -349,8 +361,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             switchPhoto(entries.keys.first { it !in selected }, selected)
         } else {
             stopSwitch()
-            forgetEntries(selected)
+            val removed = forgetEntries(selected)
             changedBatch()
+            releaseRemoved(removed)
         }
     }
 
@@ -406,7 +419,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 compositionGestureActive = false
                 compositionBaseline = null
                 history = target.history
-                forgetEntries(removing)
+                val removed = forgetEntries(removing)
                 mutable.value = EditorUiState(photo = source, original = next, parameters = history.current,
                     borderDrafts = history.borderDrafts, canUndo = timeline.canUndo,
                     canRedo = timeline.canRedo, engineUnavailable = mutable.value.engineUnavailable,
@@ -414,6 +427,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 next = null
                 interrupted = false
                 saveSession()
+                releaseRemoved(removed)
                 renderLoadedPhoto()
             } catch (e: CancellationException) {
                 throw e
@@ -477,6 +491,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         compositionGestureActive = false
         mutable.value = mutable.value.copy(restoreRetryAvailable = false)
         detailInvalidator?.invoke()
+        val priorPhoto = mutable.value.photo
         val previousParameters = compositionBaseline ?: mutable.value.parameters
         val reset = EditorPreferences(getApplication()).resetOnImport
         val drafts = if (reset) BorderDrafts() else mutable.value.borderDrafts
@@ -585,6 +600,14 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 if (!adopted) {
                     firstPreview?.recycle()
                     for (entry in staged) { entry.thumbnail?.recycle(); repository.discard(entry.source) }
+                    // Cancelling the picker also stops any unfinished first frame. Keep the
+                    // previous photo editable and render its last committed parameters.
+                    val prior = mutable.value
+                    if (priorPhoto != null && prior.photo === priorPhoto && prior.editable &&
+                        !previewSchedulerClosed && !prior.compositionEditing && renderJob?.isActive != true &&
+                        (prior.rendered == null || prior.renderedParameters != prior.parameters)) {
+                        renderLoadedPhoto()
+                    }
                 }
                 resumeDeferredRefinement()
             }

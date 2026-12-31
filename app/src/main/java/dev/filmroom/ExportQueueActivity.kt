@@ -740,7 +740,7 @@ class ExportQueueActivity : ComponentActivity() {
                         withContext(NonCancellable + Dispatchers.IO) {
                             for (item in row.jobs) if (item.batchRetryable) q.retry(item.id,intake.generation)
                         }
-                    } else q.cancelBatch(row.tag.id)
+                    } else q.cancelBatch(row.tag.id, allowResume = true)
                 } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { toast(getString(if (retry) R.string.toast_resume else R.string.toast_cancel_failed)) }
                 finally {

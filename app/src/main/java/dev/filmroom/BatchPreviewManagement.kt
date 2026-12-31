@@ -6,16 +6,48 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.view.*
 import android.widget.*
+import androidx.lifecycle.ViewModel
 import dev.filmroom.ui.FilmroomPalette as Colors
 import dev.filmroom.ui.haptic
 
+/** Only IDs survive window recreation. The dialog and its bitmaps stay with the Activity. */
+internal class BatchManagementSession : ViewModel() {
+    class Draft(val source: String, val ids: List<String>) {
+        val selected = linkedSetOf<String>()
+        var firstVisible = 0
+    }
+    private var pending: Draft? = null
+    val active get() = pending != null
+
+    fun begin(source: String, ids: List<String>, restore: Boolean): Draft? {
+        val previous = pending
+        pending = when {
+            ids.size < 2 || source !in ids -> null
+            !restore -> Draft(source, ids)
+            previous != null && previous.source == source && previous.ids == ids -> previous
+            else -> null
+        }
+        return pending
+    }
+
+    fun clear(draft: Draft) {
+        if (pending === draft) pending = null
+    }
+}
+
 /** A local selection only. Removing from the session never touches the original media. */
 internal fun showBatchPreviewManagement(
-    host: MainActivity, items: List<BatchPhoto>, remove: (Set<String>) -> Unit
+    host: MainActivity, items: List<BatchPhoto>, draft: BatchManagementSession.Draft,
+    clearDraft: () -> Unit, remove: (Set<String>) -> Unit
 ): Dialog = with(host) {
-    val dialog = Dialog(host)
+    val dialog = object : Dialog(host) {
+        override fun dismiss() {
+            if (!host.isChangingConfigurations) clearDraft()
+            super.dismiss()
+        }
+    }
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-    val selected = linkedSetOf<String>()
+    val selected = draft.selected
     val root = LinearLayout(host).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(bpDp(16), bpDp(12), bpDp(16), bpDp(14))
@@ -115,6 +147,14 @@ internal fun showBatchPreviewManagement(
         photoAdapter.notifyDataSetChanged()
     }
     grid.adapter = photoAdapter
+    if (draft.firstVisible > 0) grid.setSelection(draft.firstVisible)
+    val initialPosition = draft.firstVisible
+    grid.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            draft.firstVisible = if (grid.childCount > 0) grid.firstVisiblePosition else initialPosition
+        }
+    })
     grid.setOnItemClickListener { _, view, position, _ ->
         val id = items[position].id
         if (!selected.add(id)) selected.remove(id)

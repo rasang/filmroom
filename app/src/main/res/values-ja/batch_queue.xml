@@ -16,4 +16,5 @@
     <string name="batch_queue_records">履歴からグループを削除します。写真は残ります。</string>
     <string name="batch_queue_open">%1$d 枚目をギャラリーで開く</string>
     <string name="batch_queue_original">元のサイズ</string>
+    <string name="batch_queue_missing">表示不可</string>
 </resources>

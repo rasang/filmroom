@@ -93,6 +93,48 @@ class BatchSessionHostTest {
         assertFalse(queue.isBatchCancelled(batch))
     }
 
+    @Test fun stopFromQueueKeepsOnlyDurableUnfinishedInputsAndResumesAfterRestart() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        org.robolectric.shadows.ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000)
+        val batch = java.util.UUID.randomUUID().toString()
+        val queue = ExportQueue(app)
+        val input = app.cacheDir.resolve("batch-resume.png")
+        val b = Bitmap.createBitmap(64,64,Bitmap.Config.ARGB_8888)
+        input.outputStream().use { assertTrue(b.compress(Bitmap.CompressFormat.PNG,100,it)) }
+        val photo = dev.filmroom.io.PhotoSource(input,input.name,"image/png",64,64,input.length())
+        try {
+            val jobs = (0..2).map { i -> queue.enqueue(photo,EditorState(brightness = i * .1f),ExportFormat.PNG,null,95,b,
+                batch = dev.filmroom.export.BatchTag(batch,i,3)) }
+            queue.finishBatchIntake(batch)
+            val done = jobs.first().copy(state=dev.filmroom.export.ExportJobState.COMPLETED,mediaUri="content://media/external/images/media/42")
+            queue.store.update(done)
+            queue.cancelBatch(batch, allowResume = true)
+            val restored = ExportQueue(app)
+            for (job in jobs.drop(1)) {
+                val cancelled = requireNotNull(restored.store.get(job.id))
+                assertEquals(dev.filmroom.export.ExportJobState.CANCELLED,cancelled.state)
+                assertTrue(cancelled.retainedBatchInput)
+                val held = restored.store.directory(job.id).resolve("source.image")
+                assertArrayEquals(input.readBytes(),held.readBytes())
+                restored.retry(job.id)
+                val resumed = requireNotNull(restored.store.get(job.id))
+                assertEquals(dev.filmroom.export.ExportJobState.RETRY,resumed.state)
+                assertEquals(job.parameters,resumed.parameters)
+                assertFalse(resumed.retainedBatchInput)
+                restored.cancel(job.id)
+                assertFalse(held.exists())
+            }
+            restored.retry(done.id)
+            assertEquals(done.mediaUri,restored.store.get(done.id)?.mediaUri)
+            assertEquals(dev.filmroom.export.ExportJobState.COMPLETED,restored.store.get(done.id)?.state)
+            assertTrue(input.exists())
+        } finally {
+            queue.finishBatchIntake(batch)
+            b.recycle()
+            input.delete()
+        }
+    }
+
     // Real picker streams, private copies, Binder-independent queue and file journal.
     // The host has no phone JNI renderer. Only the preview renderer is substituted here.
     @Suppress("UNCHECKED_CAST")
@@ -172,7 +214,7 @@ class BatchSessionHostTest {
             vm.removeBatchPhotos(setOf(b.id,c.id))
             await { vm.currentPhotoId == a.id }
             assertEquals(1,vm.batchPhotos.size)
-            assertFalse(b.source.localFile.exists())
+            await { !b.source.localFile.exists() && !c.source.localFile.exists() }
             assertTrue(a.source.localFile.exists())
             assertTrue(children.all { q.store.directory(it.id).resolve("source.image").length() > 0 })
             withContext(Dispatchers.IO) { children.forEach { q.cancel(it.id) } }

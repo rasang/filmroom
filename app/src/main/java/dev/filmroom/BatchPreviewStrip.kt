@@ -9,6 +9,7 @@ import android.view.*
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.*
+import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.ui.FilmroomPalette as Colors
 import dev.filmroom.ui.PhotoPreviewFrame
 import dev.filmroom.ui.haptic
@@ -102,6 +103,7 @@ internal class BatchPreviewStrip(
     private var shown = false
     private var expanded = false
     private var management: Dialog? = null
+    private val managementSession by lazy { ViewModelProvider(host)[BatchManagementSession::class.java] }
     private var currentThumb: View? = null
 
     init {
@@ -241,6 +243,7 @@ internal class BatchPreviewStrip(
             v.alpha = if (enabled) 1f else .38f
         }
         for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = enabled && expanded
+        if (management == null && managementSession.active && enabled) openManagement(restore = true)
     }
 
     private fun buildFold() {
@@ -319,12 +322,13 @@ internal class BatchPreviewStrip(
         else Toast.makeText(host, if (delta > 0) R.string.bp_last else R.string.bp_first, Toast.LENGTH_SHORT).show()
     }
 
-    private fun openManagement() {
-        if (management?.isShowing == true || !model.state.value.editable) return
-        model.settleBatchSelection()
-        management = showBatchPreviewManagement(host, model.batchPhotos) { ids ->
-            model.removeBatchPhotos(ids)
-        }
+    private fun openManagement(restore: Boolean = false) {
+        if (host.isFinishing || host.isDestroyed || management?.isShowing == true || !model.state.value.editable) return
+        if (!restore) model.settleBatchSelection()
+        val items = model.batchPhotos
+        val draft = managementSession.begin(model.currentPhotoId, items.map { it.id }, restore) ?: return
+        management = showBatchPreviewManagement(host, items, draft,
+            clearDraft = { managementSession.clear(draft); management = null }, remove = model::removeBatchPhotos)
     }
 
     fun close() {

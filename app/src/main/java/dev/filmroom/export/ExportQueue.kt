@@ -95,7 +95,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         intakeIds.value = intakeIds.value - id
     }
 
-    suspend fun cancelBatch(id: String) = withContext(NonCancellable + Dispatchers.IO) {
+    suspend fun cancelBatch(id: String, allowResume: Boolean = false) = withContext(NonCancellable + Dispatchers.IO) {
         batchGates[id]?.set(true)
         if (!cancellingBatches.add(id)) return@withContext
         try {
@@ -109,7 +109,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             var failure: Exception? = null
             for (job in remaining) {
                 try {
-                    if (store.get(job.id)?.batchCancellable == true) cancel(job.id)
+                    if (store.get(job.id)?.batchCancellable == true) cancelWork(job.id, allowResume)
                 } catch (e: Exception) {
                     if (failure == null) failure = e
                 }
@@ -207,23 +207,26 @@ class ExportQueue internal constructor(private val context:Context,private val p
     }}}
     fun start(context:Context) {context.startForegroundService(Intent(context,ExportService::class.java))}
     fun retry(id:String,generation:Long=pauseGeneration.get()) {
-        if(store.get(id)?.let{it.canRetry && it.state in setOf(ExportJobState.PAUSED,ExportJobState.FAILED)}==true)ExportPresentationStore.clear(context,id)
+        if(store.get(id)?.let{it.batchRetryable}==true)ExportPresentationStore.clear(context,id)
         val startupBlocked=startupGate?.state?.value is StartupRecoveryGate.State.Failed
-        store.change(id){if(it.canRetry && it.state in setOf(ExportJobState.PAUSED,ExportJobState.FAILED))it.copy(
+        store.change(id){if(it.batchRetryable)it.copy(
+            retainedBatchInput=false,
             state=if(!startupBlocked && generation==pauseGeneration.get())ExportJobState.RETRY else ExportJobState.PAUSED,
             message=if(startupBlocked)STARTUP_BLOCKED_MESSAGE else if(generation==pauseGeneration.get())null else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_bb72ee12ba8b),messageUi=if(startupBlocked)UiMessage.of(R.string.text_31912f0eff0f)else if(generation==pauseGeneration.get())null else UiMessage.of(R.string.text_bb72ee12ba8b),requestGeneration=generation)else it}
     }
-    suspend fun cancel(id:String) {
+    suspend fun cancel(id:String) = cancelWork(id, allowResume = false)
+    private suspend fun cancelWork(id: String, allowResume: Boolean) {
+        fun retain(job: ExportJob) = allowResume && job.batch != null && job.canRetry
         if(store.historyReserved(id))return
         captures[id]?.cancelAndJoin()
         storageLock.withLock {
         val task=synchronized(activeLock) {
             if(store.get(id)?.state==ExportJobState.COMPLETED)return@synchronized null
             if(activeId==id) {
-                runCatching{store.change(id){it.copy(state=ExportJobState.CANCELLED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0b58e0113da6),messageUi=UiMessage.of(R.string.text_0b58e0113da6))}}.onFailure{store.cancelInMemory(id)}
+                runCatching{store.change(id){it.copy(state=ExportJobState.CANCELLED,retainedBatchInput=retain(it),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_0b58e0113da6),messageUi=UiMessage.of(R.string.text_0b58e0113da6))}}.onFailure{store.cancelInMemory(id)}
                 activeTask?.also{it.cancel();processing.cancel()}
             } else {
-                runCatching{store.change(id){if(it.state==ExportJobState.COMPLETED)it else it.copy(state=ExportJobState.CANCELLED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a37778f17c5f),messageUi=UiMessage.of(R.string.text_a37778f17c5f))}}.onFailure{store.cancelInMemory(id)}
+                runCatching{store.change(id){if(it.state==ExportJobState.COMPLETED)it else it.copy(state=ExportJobState.CANCELLED,retainedBatchInput=retain(it),message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a37778f17c5f),messageUi=UiMessage.of(R.string.text_a37778f17c5f))}}.onFailure{store.cancelInMemory(id)}
                 null
             }
         }
@@ -715,9 +718,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
         catch(_:OutOfMemoryError){save(240,4L*1024*1024)}
     }
     private fun cleanup(id:String):Boolean {
-        if(store.get(id)?.state in setOf(ExportJobState.CANCELLED,ExportJobState.FAILED))ExportPresentationStore.clear(context,id)
+        val current = store.get(id)
+        if(current?.state in setOf(ExportJobState.CANCELLED,ExportJobState.FAILED))ExportPresentationStore.clear(context,id)
+        // Resume reuses this exact frozen input. Never keep intermediate renders, and
+        // never mark a partially copied source or a single-photo cancel as resumable.
+        val retained = current?.takeIf { it.retainedAfterStop }?.let {
+            when (it.inputKind) {
+                "LINEAR" -> "input.rgb"
+                "LINEAR_SOURCE", "RAW" -> "source.rgb"
+                else -> "source.image"
+            }
+        }
         val dir=store.directory(id)
-        return dir.listFiles()?.filter{it.name !in setOf("manifest.json","manifest.json.bak","original-preview.jpg","negative-preview.jpg","negative-preview.png","final-preview.jpg") && !(store.get(id)?.state!=ExportJobState.CANCELLED && RawSourcePreviewStore.retained(it.name)) && !(store.get(id)?.state!=ExportJobState.CANCELLED && CleanResultStore.retained(it.name)) && !(store.get(id)?.state==ExportJobState.COMPLETED && ScanPreviewStore.select(dir)?.name==it.name) && !NegativePreviewStore.retain(dir,it)}
+        return dir.listFiles()?.filter{it.name != retained && it.name !in setOf("manifest.json","manifest.json.bak","original-preview.jpg","negative-preview.jpg","negative-preview.png","final-preview.jpg") && !(store.get(id)?.state!=ExportJobState.CANCELLED && RawSourcePreviewStore.retained(it.name)) && !(store.get(id)?.state!=ExportJobState.CANCELLED && CleanResultStore.retained(it.name)) && !(store.get(id)?.state==ExportJobState.COMPLETED && ScanPreviewStore.select(dir)?.name==it.name) && !NegativePreviewStore.retain(dir,it)}
             ?.map{if(it.isDirectory)it.deleteRecursively()else it.delete()}?.all{it} ?: false
     }
     class IntakeLease internal constructor(val generation:Long,private val release:()->Unit):java.io.Closeable {

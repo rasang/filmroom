@@ -41,6 +41,8 @@ data class ExportJob(
     val liveExportQuality: EffectExportQuality = EffectExportQuality.ORIGINAL,
     val liveOutputSize: EffectExportSize? = null,
     val batch: BatchTag? = null,
+    // Set only for an explicit group stop after this input was durably captured.
+    val retainedBatchInput: Boolean = false,
 ) {
     /** Render app-owned messages in the current language; legacy prose is diagnostics only. */
     val localizedMessage:String? get() {
@@ -318,6 +320,7 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
         private fun validId(id:String)=runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false)
         private fun encode(j:ExportJob)=JSONObject().apply {
             j.batch?.let { put("batchId",it.id); put("batchIndex",it.index); put("batchTotal",it.total) }
+            if (j.retainedBatchInput) put("retainedBatchInput",true)
             put("originalUri",j.originalUri);put("outputName",j.outputName);put("border",j.border?.json());put("crop",j.crop?.json());put("photoMetadata",j.photoMetadata);put("exportMillis",j.exportMillis);put("metadataWarning",j.metadataWarning);
             put("liveEffect",j.liveEffect);if(j.livePublishedUris.isNotEmpty())put("livePublishedUris",org.json.JSONArray(j.livePublishedUris));if(j.livePublishedNames.isNotEmpty())put("livePublishedNames",org.json.JSONArray(j.livePublishedNames))
             if (j.liveExportQuality != EffectExportQuality.ORIGINAL) put("liveExportQuality", j.liveExportQuality.name)
@@ -368,6 +371,7 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
                 liveExportQuality=EffectExportQuality.valueOf(j.optString("liveExportQuality",EffectExportQuality.ORIGINAL.name)),
                 liveOutputSize=j.optJSONObject("liveOutputSize")?.let { EffectExportSize(it.getInt("width"), it.getInt("height")) },
                 // A corrupt optional grouping field must never invalidate an otherwise recoverable job.
+                retainedBatchInput=j.optBoolean("retainedBatchInput",false),
                 batch=if (!j.has("batchId")) null else runCatching {
                     BatchTag(j.getString("batchId"), j.getInt("batchIndex"), j.getInt("batchTotal"))
                 }.getOrNull())

@@ -1,6 +1,7 @@
 package dev.filmroom
 
 import android.app.Application
+import android.app.Dialog
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Looper
@@ -8,6 +9,8 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.GridView
+import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditHistory
@@ -63,8 +66,12 @@ class BatchPreviewActivityHostTest {
     @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
     fun openedFoldableAlsoUsesHorizontalMotion() = exercise(680, 810, true)
 
+    @Test @Config(qualifiers = "w680dp-h810dp-port-mdpi")
+    fun managementRestoresSelectionOnRecreateAndClearsItOnCancel() =
+        exercise(680, 810, true, checkManagement = true)
+
     @Suppress("UNCHECKED_CAST")
-    private fun exercise(width: Int, height: Int, wide: Boolean) {
+    private fun exercise(width: Int, height: Int, wide: Boolean, checkManagement: Boolean = false) {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
             val host = controller.get()
@@ -132,6 +139,36 @@ class BatchPreviewActivityHostTest {
             fold.performClick()
             layout()
             assertTrue(vm.stripExpanded)
+            if (checkManagement) {
+                fun management() = field(field(controller.get(), "batchStrip")!!, "management") as? Dialog
+                fun removeButton(dialog: Dialog) = dialog.window!!.decorView.findViewWithTag<View>("batch-remove")
+                val session = ViewModelProvider(host)[BatchManagementSession::class.java]
+                root.findViewWithTag<View>("batch-manage").performClick()
+                val first = checkNotNull(management())
+                val grid = first.window!!.decorView.findViewWithTag<GridView>("batch-manage-grid")
+                waitFor { grid.childCount > 1 }
+                assertFalse(removeButton(first).isEnabled)
+                grid.performItemClick(grid.getChildAt(1), 1, 1L)
+                assertTrue(removeButton(first).isEnabled)
+                controller.recreate()
+                waitFor { management()?.isShowing == true }
+                assertFalse(first.isShowing)
+                val restored = checkNotNull(management())
+                assertTrue(removeButton(restored).isEnabled)
+                val newGrid = restored.window!!.decorView.findViewWithTag<GridView>("batch-manage-grid")
+                waitFor { newGrid.childCount > 1 }
+                newGrid.performItemClick(newGrid.getChildAt(1), 1, 1L)
+                assertFalse(removeButton(restored).isEnabled)
+                newGrid.performItemClick(newGrid.getChildAt(0), 0, 0L)
+                restored.cancel()
+                assertFalse(session.active)
+                assertEquals(3, vm.batchPhotos.size)
+                val newRoot = field(controller.get(), "root") as ViewGroup
+                newRoot.findViewWithTag<View>("batch-manage").performClick()
+                assertFalse(removeButton(checkNotNull(management())).isEnabled)
+                management()?.dismiss()
+                return
+            }
             assertTrue(strip.height > 0 && strip.isShown)
             assertEquals(initialPhoto.height() - strip.height,photo.height)
             assertEquals(initialCompare,bounds(compare))

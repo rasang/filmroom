@@ -16,4 +16,5 @@
     <string name="batch_queue_records">整组记录将从列表移除，照片会保留。</string>
     <string name="batch_queue_open">在系统相册查看第 %1$d 张</string>
     <string name="batch_queue_original">原尺寸</string>
+    <string name="batch_queue_missing">不可用</string>
 </resources>

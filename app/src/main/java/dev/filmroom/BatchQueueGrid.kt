@@ -90,6 +90,8 @@ internal class BatchQueueTile(
         gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
         textSize = 12f
+        maxLines = 2
+        ellipsize = android.text.TextUtils.TruncateAt.END
         setPadding(0, dip(9), 0, dip(5))
         background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0, 0xcc101010.toInt()))
     }
@@ -126,7 +128,7 @@ internal class BatchQueueTile(
         caption.visibility = if (isEnabled) GONE else VISIBLE
         val status = if (complete && !isEnabled) HistoryText.MISSING.text(host)
             else ExportJobPresentation.from(job).status
-        caption.text = status
+        caption.text = if (complete && !isEnabled) host.getString(R.string.batch_queue_missing) else status
         caption.setTextColor(if (running) FilmroomPalette.accent else Color.WHITE)
         contentDescription = if (isEnabled) host.getString(R.string.batch_queue_open, position)
             else host.getString(R.string.batch_queue_current, position, status)

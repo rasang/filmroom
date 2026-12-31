@@ -16,4 +16,5 @@
     <string name="batch_queue_records">Remove the group from the list and keep the photos.</string>
     <string name="batch_queue_open">View photo %1$d in gallery</string>
     <string name="batch_queue_original">Original</string>
+    <string name="batch_queue_missing">Missing</string>
 </resources>

@@ -13,8 +13,11 @@ data class BatchTag(val id: String, val index: Int, val total: Int) {
 internal val ExportJob.queueRowId: String
     get() = batch?.let { "batch:${it.id}" } ?: id
 
+internal val ExportJob.retainedAfterStop: Boolean
+    get() = batch != null && state == ExportJobState.CANCELLED && retainedBatchInput && canRetry
+
 internal val ExportJob.batchRetryable: Boolean
-    get() = canRetry && (state == ExportJobState.PAUSED || state == ExportJobState.FAILED)
+    get() = canRetry && (state == ExportJobState.PAUSED || state == ExportJobState.FAILED || retainedAfterStop)
 
 internal val ExportJob.batchCancellable: Boolean
     get() = !archivedHistory && !terminal && state != ExportJobState.FAILED

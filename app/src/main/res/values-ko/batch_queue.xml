@@ -16,4 +16,5 @@
     <string name="batch_queue_records">목록에서 그룹만 삭제하고 사진은 유지합니다.</string>
     <string name="batch_queue_open">갤러리에서 %1$d번째 사진 보기</string>
     <string name="batch_queue_original">원본 크기</string>
+    <string name="batch_queue_missing">없음</string>
 </resources>

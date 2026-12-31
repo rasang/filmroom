@@ -97,12 +97,25 @@ class BatchVisualHostTest {
         val id=ExportJobStore.newId()
         val jobs=(0..8).map{i->ExportJob(ExportJobStore.newId(),100L+i,EditorState(),2000,1500,ExportFormat.JPEG,95,
             state=when { i<3->ExportJobState.COMPLETED;i==3->ExportJobState.RUNNING;else->ExportJobState.PENDING },
+            mediaUri=if (i<3) "content://media/external/images/media/${i+1}" else null,
             batch=BatchTag(id,i,9))}
+        val queue=kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) { ExportQueue.get(RuntimeEnvironment.getApplication()) }
+        val colors=listOf(0xffbea05b,0xff587d90,0xffba6346,0xff676953,0xff9b626d,0xff935629,0xff4d8068,0xff68686a,0xff427695)
+        jobs.forEachIndexed { i, job ->
+            queue.store.update(job)
+            val dir=queue.store.directory(job.id)
+            val tile=Bitmap.createBitmap(120,150,Bitmap.Config.ARGB_8888)
+            tile.eraseColor(colors[i].toInt())
+            File(dir,if(i<3) "final-preview.jpg" else "original-preview.jpg").outputStream().use { tile.compress(Bitmap.CompressFormat.JPEG,95,it) }
+            tile.recycle()
+        }
         val intent=android.content.Intent(RuntimeEnvironment.getApplication(),ExportQueueActivity::class.java).putExtra(ExportQueueActivity.EXTRA_JOB_ID,jobs[3].id)
         Robolectric.buildActivity(ExportQueueActivity::class.java,intent).setup().use{controller->
             val a=controller.get()
             pause()
             ExportQueueActivity::class.java.getDeclaredMethod("render",List::class.java).apply{isAccessible=true}.invoke(a,jobs)
+            capture(a.window.decorView,"queue")
+            repeat(32) { pause(20);Thread.sleep(10) }
             capture(a.window.decorView,"queue")
         }
     }
