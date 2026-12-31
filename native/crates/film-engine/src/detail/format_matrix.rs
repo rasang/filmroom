@@ -184,7 +184,7 @@ fn every_stock_at_every_slider_position_and_reset_fits_original_and_hd() {
 /// counted as same-source, lower-resolution alternatives after a rejection.
 #[test]
 fn every_stock_extra_grids_and_lower_budget_fallbacks() {
-    const EXTRA: [[u32; 4]; 22] = [
+    const EXTRA: [[u32; 4]; 30] = [
         [1152,1536,512,16], [1536,1152,512,16], [1536,1536,512,16],
         [1152,1536,512,8],  [1536,1152,512,8],  [1536,1536,512,8],
         [1152,1536,384,16], [1536,1152,384,16], [1536,1536,256,8],
@@ -193,6 +193,9 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
         [4000,6000,512,0],  [6000,4000,512,0],  [8192,8192,512,0],
         [6143,8191,512,0],  [8191,6143,512,0],
         [6144,8192,336,0],  [8192,6144,128,0],
+        [1536,1024,512,16], [1536,1025,512,16], [1536,1152,416,16],
+        [1536,1536,448,16], [2048,1536,416,16], [2048,2048,448,16],
+        [1536,1536,511,16], [2048,2048,511,16],
     ];
     let formats: Vec<f32> = (0..=200).map(|n|8.0 + 112.0*n as f32/200.0).chain([35.0]).collect();
     assert_eq!(formats.len(),202);
@@ -275,10 +278,15 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
                             let probe=||mobile::refined::matrix_plan(&pipe,w,h,halo,&p,BINDING,
                                 u64::from(w)*u64::from(h)*u64::from(bpp));
                             let candidate=probe();
+                            if edge<=2048 && budget<512 {
+                                assert!(candidate.is_none_or(|(a,b)|a.max(b)<=256));
+                            }
                             if edge==1536 && candidate.is_none() {
-                                // The new staged plan must preserve every
-                                // 1536 request previously admitted.
-                                assert!(crate::preview_experiment::with_mask(0,probe).is_none());
+                                // Preserve every legacy admission except the explicitly
+                                // rejected low-budget grids with >256 jobs per stage.
+                                let old=crate::preview_experiment::with_mask(0,probe);
+                                assert!(old.is_none_or(|(a,b)|budget<512 && a.max(b)>256),
+                                    "lost {w}x{h} {budget} MiB {mm} {filter} old={old:?}");
                             }
                             candidate
                         });
@@ -309,7 +317,8 @@ fn every_stock_extra_grids_and_lower_budget_fallbacks() {
         eprintln!("EXTRA_GRID {w}x{h} budget_mib={budget} bpp={bpp} attempts={} passed={} denied={denied} lower_1536_if_denied={} max_tiles(front,main)={:?}",
             attempts[i],passed[i],lower[i],max_work[i]);
     }
-    assert!(passed[..6].iter().all(|n|*n>0));
+    assert_eq!(passed[..6],attempts[..6]);
+    assert_eq!(passed[22..24],attempts[22..24]);
     assert!(passed[15..20].iter().all(|n|*n>0));
     assert!(passed.iter().zip(attempts).any(|(&ok,n)|ok<n));
     eprintln!("EXTRA_MATRIX films={films} routes={routes} formats={} filters=2 grids={} attempts={} passed={} denied={} distinct_plans={}",
@@ -440,18 +449,21 @@ fn real_gpu_original_large_camera_field_matches_whole_export_at_every_seam() {
     use spektrafilm_math::{image::ImageBuf, precision::from_f64};
     use spektrafilm_model::diffusion::{blur_scattered_field_controlled, preview_camera};
     let backend = mobile::full_chain_gpu().expect("Vulkan backend");
-    let (w, h) = (1539, 1025);
-    let small = ImageBuf::from_data(w, h,
-        (0..w*h*3).map(|i| from_f64((i % 157) as f64 / 73. - 0.2)).collect());
-    let plan = spektrafilm_gpu::DiffusionGpuPlan {
-        small_w:w, small_h:h, d:1, p_s:0.3,
-        sigmas:vec![0.51, 4.215, 18.], coeffs:vec![[0.1,0.3,0.2],[0.7,0.3,0.5],[0.2,0.4,0.3]],
-    };
-    assert!(preview_camera::tiled(2048, u64::from(w)*u64::from(h)));
-    let expected = blur_scattered_field_controlled(backend, &small, &plan, || true).unwrap();
-    let actual = preview_camera::blur(2048, backend, &small, &plan, || true, || {}).unwrap();
-    assert_eq!(actual.len(), expected.len());
-    assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits()==b.to_bits()));
+    for (w,h,edge,refined) in [(1539,1025,2048,false),(1536,1152,1536,true),(1536,1536,1536,true)] {
+        let small = ImageBuf::from_data(w, h,
+            (0..w*h*3).map(|i| from_f64((i % 157) as f64 / 73. - 0.2)).collect());
+        let plan = spektrafilm_gpu::DiffusionGpuPlan {
+            small_w:w, small_h:h, d:1, p_s:0.3,
+            sigmas:vec![0.51, 4.215, 18.], coeffs:vec![[0.1,0.3,0.2],[0.7,0.3,0.5],[0.2,0.4,0.3]],
+        };
+        let grid=preview_camera::Grid::new(edge,refined);
+        assert!(grid.tiled(u64::from(w)*u64::from(h)));
+        let expected = blur_scattered_field_controlled(backend, &small, &plan, || true).unwrap();
+        let actual = grid.blur(backend, &small, &plan, || true, || {}).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits()==b.to_bits()));
+        eprintln!("CAMERA_SEAM {w}x{h} edge={edge} bit_equal={}",actual.len());
+    }
 }
 
 /// Small, odd-sized spectral fixture. Pin the physical *sampling pitch* to

@@ -156,6 +156,7 @@ pub struct Pipeline {
     film_log_front_identity: Option<String>,
     // Explicit scope: detail and preview also use the F32 resident chain.
     export_optics: bool,
+    refined_camera_tiles: bool,
     /// Print exposure normalization factor (1/geomean of midgray raw through enlarger).
     print_exposure_factor: f64,
     /// Filtered enlarger illuminant for printing stage (f64 for Python parity).
@@ -330,6 +331,17 @@ impl Pipeline {
     pub fn with_export_optics(mut self) -> Self {
         self.export_optics = true;
         self
+    }
+
+    /// Opt in only on a private copy of the settled preview pipeline.
+    /// The same setting is used during planning and both prepass variants.
+    pub fn with_refined_camera_tiles(mut self, enabled: bool) -> Self {
+        self.refined_camera_tiles = enabled;
+        self
+    }
+
+    fn preview_camera_grid(&self, width: u32, height: u32) -> spektrafilm_model::diffusion::preview_camera::Grid {
+        spektrafilm_model::diffusion::preview_camera::Grid::new(width.max(height), self.refined_camera_tiles)
     }
 
     /// Return a copy of this calibrated pipeline with updated runtime params.
@@ -761,6 +773,7 @@ impl Pipeline {
             spectral: Arc::new(crate::prepared_spectral::PreparedSpectral::without_lut(front_illuminant)),
             film_log_front_identity: None,
             export_optics: false,
+            refined_camera_tiles: false,
             print_exposure_factor: 1.0,
             print_illuminant,
             preflash_raw: [0.0; 3],
@@ -1031,6 +1044,7 @@ impl Pipeline {
             spectral,
             film_log_front_identity,
             export_optics: false,
+            refined_camera_tiles: false,
             print_exposure_factor: calibration.print_exposure_factor,
             print_illuminant: calibration.print_illuminant,
             preflash_raw: calibration.preflash_raw,
@@ -2918,8 +2932,8 @@ impl Pipeline {
             drop(acc);
             let progress = || { completed += 1; progress(completed, total); };
             let field = if preview && stop == spektrafilm_gpu::ChainStop::Front && enl_plan.is_none() {
-                spektrafilm_model::diffusion::preview_camera::blur(
-                    width.max(height), backend, &small, plan, &mut checkpoint, progress)?
+                self.preview_camera_grid(width, height).blur(
+                    backend, &small, plan, &mut checkpoint, progress)?
             } else if preview {
                 spektrafilm_model::diffusion::blur_preview_field_controlled_progress(
                     backend, &small, plan, &mut checkpoint, progress)?
@@ -2968,8 +2982,7 @@ impl Pipeline {
     pub fn gpu_bounded_camera(&self, width: u32, height: u32) -> bool {
         let (camera, enlarger) = self.gpu_diffusion_plans(width, height);
         enlarger.is_none() && camera.is_some_and(|p| {
-            spektrafilm_model::diffusion::preview_camera::tiled(
-                width.max(height), u64::from(p.small_w) * u64::from(p.small_h))
+            self.preview_camera_grid(width, height).tiled(u64::from(p.small_w) * u64::from(p.small_h))
         })
     }
 
@@ -2980,7 +2993,7 @@ impl Pipeline {
         };
         let camera = pixels(camera);
         let front = if serial && enlarger.is_none() {
-            spektrafilm_model::diffusion::preview_camera::working_bytes(width.max(height), camera)?
+            self.preview_camera_grid(width, height).working_bytes(camera)?
         } else { camera.checked_mul(192)? };
         let print = pixels(enlarger).checked_mul(192)?;
         let bytes = if serial {

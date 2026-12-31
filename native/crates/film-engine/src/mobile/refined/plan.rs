@@ -156,6 +156,19 @@ pub(super) struct Stages {
 impl Stages {
     pub fn new(pipe: &super::Pipeline, width:u32, height:u32, halo:u32,
         params:&super::MobileParams, binding:u64, external:u64) -> super::Result<Self> {
+        let stages=Self::build(pipe,width,height,halo,params,binding,external)?;
+        // Extreme low-memory grids can fit by admitting hundreds of
+        // thousands of tiny GPU jobs. Reject only after all alternatives
+        // (including the pointwise path) have had a chance to fit.
+        if params.memory_budget_mi_b<512 && width.max(height)<=2048
+            && stages.prepass.count.max(stages.main.count)>256 && crate::preview_experiment::hd() {
+            return Err(super::error("MEMORY_BUDGET_TOO_SMALL"));
+        }
+        Ok(stages)
+    }
+
+    fn build(pipe: &super::Pipeline, width:u32, height:u32, halo:u32,
+        params:&super::MobileParams, binding:u64, external:u64) -> super::Result<Self> {
         use spektrafilm_core::pipeline::DiffusionScatteredFields;
         let budget_err=||super::error("MEMORY_BUDGET_TOO_SMALL");
         let outside=super::outside_bytes(width,height,external)?;
@@ -177,6 +190,8 @@ impl Stages {
         // Legacy callers only deducted scanner planes for dual diffusion.
         let full=u64::from(width)*u64::from(height);
         let (camera,enlarger)=pipe.gpu_diffusion_plans(width,height);
+        if width.max(height)==super::MAX_EDGE && binding < 768*768*12
+            && pipe.gpu_bounded_camera(width,height) {return Err(budget_err());}
         // Only consider a full FilmLog split on the settled 1536 route
         // when the optical footprint is exceptionally wide. Never move
         // narrow previews, QUICK or dual diffusion onto the extra pass.
