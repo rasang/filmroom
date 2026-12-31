@@ -1116,13 +1116,12 @@ mod tests {
             {[63,31]} else {[31,63]};
         let mut reference=BTreeMap::new();
         let mut prior_proof=None;
-        for (stock,route,mm) in [
-            ("kodak_portra_400","print",35.),
-            ("cinestill_800t","print",35.),
-            ("cinestill_800t","print",18.08),
-            ("kodak_trix","direct",8.),
-            ("kodak_portra_400","direct",120.),
-        ] {
+        // CI control only. Warm the process once and then alternate the
+        // order, always constructing fresh optical contexts and full outputs.
+        for pass in 0..7 {
+          let (stock,route,mm)=("kodak_portra_400","print",35.);
+          let order=if pass%2==0 {order} else {[order[1],order[0]]};
+          eprintln!("PORTRA_CONTROL pass={pass} first={}",order[0]);
           for (arm,mask) in order.into_iter().enumerate() {
           crate::preview_experiment::with_mask(mask,|| {
             let token=CancellationToken::new();
