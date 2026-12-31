@@ -56,6 +56,35 @@ private class GridGlyph(context: Context) : View(context) {
     }
 }
 
+private class StripChevron(context: Context, expanded: Boolean) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Colors.ink
+        style = Paint.Style.STROKE
+        strokeWidth = 1.65f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val chevron = Path().apply {
+        val tip = (if (expanded) 2.25f else -2.25f) * density
+        moveTo(-4.5f * density, -tip)
+        lineTo(0f, tip)
+        lineTo(4.5f * density, -tip)
+    }
+
+    init {
+        tag = "batch-fold-chevron"
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val saved = canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        canvas.drawPath(chevron, pen)
+        canvas.restoreToCount(saved)
+    }
+}
+
 internal class BatchPreviewStrip(
     private val host: MainActivity, private val model: EditorViewModel,
     private val frame: PhotoPreviewFrame, private val info: Button, private val recipe: Button,
@@ -250,21 +279,31 @@ internal class BatchPreviewStrip(
         fold.removeAllViews()
         if (!shown) return
         fold.contentDescription = host.getString(if (expanded) R.string.bp_collapse_hint else R.string.bp_expand)
+        // Reserve the same leading slot in both states. A translated label must
+        // never move the arrow or squeeze the thumbnail stack.
+        val row = LinearLayout(host).apply {
+            gravity = Gravity.CENTER
+            if (expanded) background = host.bpShape(Colors.raised, 10)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(StripChevron(host, expanded), LinearLayout.LayoutParams(dp(14), dp(16)).apply { marginEnd = dp(3) })
+        }
+        fold.addView(row, FrameLayout.LayoutParams(-1, dp(40), Gravity.CENTER))
+        val content = LinearLayout.LayoutParams(dp(42), -1)
         if (expanded) {
-            fold.addView(host.bpLabel("⌄ " + host.getString(R.string.bp_collapse)).apply {
-                background = host.bpShape(Colors.raised, 10)
-            }, FrameLayout.LayoutParams(-1, dp(40), Gravity.CENTER))
+            row.addView(host.bpLabel(host.getString(R.string.bp_collapse)), content)
         } else {
+            val stack = FrameLayout(host)
+            row.addView(stack, content)
             val i = lastItems.indexOfFirst { it.id == lastId }.coerceAtLeast(0)
             val n = lastItems.size
             for (offset in listOf(-1, 1, 0)) {
                 val item = lastItems[(i + n + offset) % n]
                 val size = if (offset == 0) 23 else 21
-                fold.addView(host.bpThumb(item, 4).apply { rotation = offset * 9f },
-                    FrameLayout.LayoutParams(dp(size), dp(if (offset == 0) 27 else 21), Gravity.CENTER_VERTICAL or Gravity.START)
-                        .apply { leftMargin = dp(12 + offset * 11) })
+                stack.addView(host.bpThumb(item, 4).apply {
+                    rotation = offset * 9f
+                    translationX = offset * dp(9).toFloat()
+                }, FrameLayout.LayoutParams(dp(size), dp(if (offset == 0) 27 else 21), Gravity.CENTER))
             }
-            fold.addView(host.bpLabel("⌃", Colors.muted), FrameLayout.LayoutParams(dp(14), -1, Gravity.END))
         }
     }
 

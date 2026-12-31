@@ -3,6 +3,8 @@ package dev.filmroom
 import android.app.Application
 import android.app.Dialog
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
@@ -10,6 +12,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.GridView
+import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
 import dev.filmroom.i18n.L10n
 import dev.filmroom.io.PhotoSource
@@ -136,9 +139,29 @@ class BatchPreviewActivityHostTest {
             assertTrue(photo.height > 0 && photo.width > 0)
             assertTrue(sync.isShown)
             assertFalse(Rect.intersects(bounds(sync),bounds(field(host,"recipeButton") as View)))
+            fun checkChevron(expanded: Boolean): Rect {
+                val icon = checkNotNull(fold.findViewWithTag<View>("batch-fold-chevron"))
+                assertFalse(icon is TextView)
+                assertTrue(icon.isShown && bounds(fold).contains(bounds(icon)))
+                assertEquals(bounds(fold).centerY(), bounds(icon).centerY())
+                val content = (icon.parent as ViewGroup).getChildAt(1)
+                assertTrue(bounds(icon).right < bounds(content).left)
+                val bitmap = Bitmap.createBitmap(icon.width, icon.height, Bitmap.Config.ARGB_8888)
+                icon.draw(Canvas(bitmap))
+                // Check the painted V in both directions, independently of font metrics.
+                fun peak(x: Int) = (0 until icon.height).maxBy { Color.alpha(bitmap.getPixel(x, it)) }
+                val center = peak(icon.width / 2)
+                for (edge in listOf(peak(icon.width / 4), peak(3 * icon.width / 4))) {
+                    assertTrue(if (expanded) center > edge else center < edge)
+                }
+                if (expanded) assertEquals(host.getString(R.string.bp_collapse), (content as TextView).text.toString())
+                return bounds(icon)
+            }
+            val chevronBounds = checkChevron(false)
             fold.performClick()
             layout()
             assertTrue(vm.stripExpanded)
+            assertEquals(chevronBounds, checkChevron(true))
             if (checkManagement) {
                 fun management() = field(field(controller.get(), "batchStrip")!!, "management") as? Dialog
                 fun removeButton(dialog: Dialog) = dialog.window!!.decorView.findViewWithTag<View>("batch-remove")

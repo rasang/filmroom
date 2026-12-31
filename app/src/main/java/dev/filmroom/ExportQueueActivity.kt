@@ -212,7 +212,7 @@ class ExportQueueActivity : ComponentActivity() {
         setOnClickListener{action()}
     }
     override fun onResume(){foregroundSince=previewWallClock();super.onResume();if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate();if(::scroll.isInitialized)scroll.post{updateVisibleImages()}}
-    override fun onPause(){releaseBatchImages();finishCompletionAnimations();cards.values.forEach{it.pauseVisuals()};super.onPause()}
+    override fun onPause(){finishCompletionAnimations();cards.values.forEach{it.pauseVisuals()};super.onPause()}
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){effectEntry?.close();effectEntry=null;ExportContourCache.clear()}}
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
@@ -351,7 +351,15 @@ class ExportQueueActivity : ComponentActivity() {
         super.onDestroy()
     }
     override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus && ::scroll.isInitialized)scroll.invalidate()}
-    override fun onStop(){effectEntry?.close();effectEntry=null;finishRemovalAnimations();cards.values.forEach{it.pauseVisuals()};super.onStop()}
+    override fun onStop() {
+        effectEntry?.close()
+        effectEntry = null
+        finishRemovalAnimations()
+        cards.values.forEach { it.pauseVisuals() }
+        // The outgoing list is still visible during the system gallery's entrance.
+        releaseBatchImages()
+        super.onStop()
+    }
     override fun onNewIntent(intent:Intent){super.onNewIntent(intent);setIntent(intent);focusId=intent.getStringExtra(EXTRA_JOB_ID);focusId?.let{expandedIds.add(it)};queue?.jobs?.value?.let(::render)}
     override fun onSaveInstanceState(out:Bundle){
         historyFlow.save(out)
@@ -523,6 +531,7 @@ class ExportQueueActivity : ComponentActivity() {
         private val tiles = linkedMapOf<String, BatchQueueTile>()
         private val more = button("") { toggle() }.apply { setTextColor(accent) }
         private val remove = button(HistoryText.DELETE.text(host)) { deleteRecords() }.apply {
+            tag = "history-delete:$key"
             setCompoundDrawablesRelative(HistoryActionIcon(muted,false).apply { setBounds(0,0,dp(18),dp(18)) },null,null,null)
             compoundDrawablePadding = dp(6)
         }
@@ -691,7 +700,7 @@ class ExportQueueActivity : ComponentActivity() {
             cancel.isEnabled = !working
             resume.isEnabled = !working
             // A recoverable failure survives global clear. Only this group's explicit,
-            // warned record-removal confirmation may discard that retry opportunity.
+            // warned deletion confirmation may discard that retry opportunity.
             remove.isEnabled = !working && !receivingMore && !row.canCancel
             remove.alpha = if (remove.isEnabled) 1f else .28f
             updateVisibility()
@@ -754,33 +763,16 @@ class ExportQueueActivity : ComponentActivity() {
         private fun deleteRecords() {
             val q = queue ?: return
             if (!remove.isEnabled) return
-            val snapshots = q.historySnapshot(model.jobs.map { it.id }.toSet())
-            if (snapshots.size != model.jobs.size) { toast(HistoryText.PROTECTED.text(host)); return }
-            val warning = if (model.canRetry) "\n" + HistoryText.RETRY_WARNING.text(host) else ""
-            android.app.AlertDialog.Builder(host).setTitle(R.string.batch_queue_delete)
-                .setMessage(getString(R.string.batch_queue_records) + warning)
-                .setNegativeButton(HistoryText.CANCEL.text(host),null)
-                .setPositiveButton(HistoryText.DELETE.text(host)) { _,_ ->
-                    if (!busyBatches.add(key)) return@setPositiveButton
-                    bind(model)
-                    lifecycleScope.launch {
-                        try {
-                            withContext(NonCancellable + Dispatchers.IO) {
-                                val op = q.beginHistoryRemoval(snapshots,deletePhotos=false)
-                                try {
-                                    check(op.targets.size == snapshots.size)
-                                    for (snapshot in op.targets) check(q.removeHistoryRecord(op,snapshot))
-                                    q.store.updateHistoryOperation(op.copy(status="finished"))
-                                } finally { q.store.releaseHistory(op) }
-                            }
-                        } catch (e: CancellationException) { throw e }
-                          catch (_: Exception) { toast(HistoryText.FAILED.text(host)) }
-                        finally {
-                            busyBatches.remove(key)
-                            if (!isDestroyed) render(q.jobs.value)
-                        }
-                    }
-                }.show()
+            val row = model
+            val ids = row.jobs.mapTo(hashSetOf()) { it.id }
+            val snapshots = q.historySnapshot(ids)
+            if (snapshots.size != row.jobs.size || row.tag.id in q.batchIntakes.value ||
+                q.jobs.value.filter { it.batch?.id == row.tag.id }.map { it.id }.toSet() != ids) {
+                toast(HistoryText.PROTECTED.text(host))
+                return
+            }
+            // A batch card is a single list entry. CLEAR has its own, independent preference.
+            historyFlow.request(ExportHistoryAction.SINGLE, snapshots, batch = row)
         }
     }
 

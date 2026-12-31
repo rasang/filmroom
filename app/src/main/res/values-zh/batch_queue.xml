@@ -13,7 +13,8 @@
     <string name="batch_queue_confirm">取消剩余导出？</string>
     <string name="batch_queue_message">已保存的照片会保留，原片不受影响。</string>
     <string name="batch_queue_delete">删除这组记录？</string>
-    <string name="batch_queue_records">整组记录将从列表移除，照片会保留。</string>
+    <string name="batch_queue_records">本批次共 %1$d 条记录，已保存 %2$d 张照片。</string>
+    <string name="batch_queue_retry_warning">删除后将无法继续本批次未完成的导出。</string>
     <string name="batch_queue_open">在系统相册查看第 %1$d 张</string>
     <string name="batch_queue_original">原尺寸</string>
     <string name="batch_queue_missing">不可用</string>
