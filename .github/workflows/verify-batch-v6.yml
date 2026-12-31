@@ -79,11 +79,8 @@ jobs:
                   if c.find('skipped') is not None: print('Skipped',c.attrib.get('name'))
               for f in t.iter('failure'): print(f.text[:1800])
           PY
-      - name: Review native Android layouts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: filmroom-views
-          path: ${{ runner.temp }}/filmroom-ui/*.png
-          if-no-files-found: warn
-          retention-days: 1
+      - name: Repeat queue navigation and cancellation in a fresh test process
+        run: |
+          bash gradlew :app:testDebugUnitTest --max-workers=2 \
+            --tests '*ExportQueueActivityHostTest' --tests '*ExportQueueEntryHostTest' \
+            --tests '*BatchQueueHostTest' --tests '*BatchSessionHostTest'
