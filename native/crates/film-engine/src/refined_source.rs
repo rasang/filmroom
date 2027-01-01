@@ -165,6 +165,26 @@ fn sample_row(a: &[f32], b: &[f32], xs: &[(usize,usize,f32,f32)], t:f32, row:&mu
     let inv_t = 1. - t;
     let mut finite = true;
     for (&(l,r,inv_s,s), out) in xs.iter().zip(row.chunks_exact_mut(3)) {
+        #[cfg(all(target_arch="aarch64", target_feature="neon"))]
+        if l.max(r).saturating_add(4) <= a.len().min(b.len()) {
+            use core::arch::aarch64::*;
+            // SAFETY: both unaligned four-float loads fit in *each* source
+            // row. The extra lane never reaches output or validation. At
+            // the right edge the three-component scalar path remains exact.
+            let mut lanes = [0f32; 4];
+            unsafe {
+                let blend = |src: &[f32]| {
+                    let left = vld1q_f32(src.as_ptr().add(l));
+                    let right = vld1q_f32(src.as_ptr().add(r));
+                    vaddq_f32(vmulq_n_f32(left, inv_s), vmulq_n_f32(right, s))
+                };
+                let v = vaddq_f32(vmulq_n_f32(blend(a), inv_t), vmulq_n_f32(blend(b), t));
+                vst1q_f32(lanes.as_mut_ptr(), v);
+            }
+            out.copy_from_slice(&lanes[..3]);
+            finite &= lanes[0].is_finite() && lanes[1].is_finite() && lanes[2].is_finite();
+            continue;
+        }
         let (al,ar) = (&a[l..l+3], &a[r..r+3]);
         let (bl,br) = (&b[l..l+3], &b[r..r+3]);
         for c in 0..3 {
