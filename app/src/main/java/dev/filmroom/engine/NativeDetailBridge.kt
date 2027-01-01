@@ -22,6 +22,8 @@ interface DetailNativeApi {
 object NativeDetailBridge:DetailNativeApi {
     init { check(NativeFilmBridge.loadError==null) }
     external override fun nativeCapabilities():String
+    internal val capabilitiesJson:String by lazy { nativeCapabilities() }
+    external fun nativeRegionBitmap(sessionId:Long,operationId:Long,x:Int,y:Int,width:Int,height:Int,output:android.graphics.Bitmap):String
     external override fun nativePlan(requestJson:String):String
     external override fun nativeCreate(canonicalPrivateAppRoot:String):String
     external override fun nativeSetOriginalReuse(sessionId:Long,ownerId:Long,bytes:Long):String
@@ -39,6 +41,7 @@ object NativeDetailBridge:DetailNativeApi {
 
 /** Negotiate before beginning an operation: never discover the output shape by a failed JNI call. */
 internal object DetailNativeContract {
+    fun bitmapAvailable(capabilities:org.json.JSONObject)=rgba8Available(capabilities) && capabilities.opt("outputRegionBitmapAbi")==1
     fun rgba8Available(capabilities:org.json.JSONObject)=
         capabilities.opt("outputRgba8")==true && capabilities.opt("outputRgba8Abi")==1
 }

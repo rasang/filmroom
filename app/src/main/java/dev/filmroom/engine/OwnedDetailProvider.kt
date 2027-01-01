@@ -145,10 +145,11 @@ class OwnedDetailProvider internal constructor(
             ExportWorkAdmissions.prewarmBlocked,!NativeWorkReservations.detailRetryIdle(),false)
     }.getOrDefault(false)
     private val api:DetailNativeApi get()=try{suppliedApi ?: NativeDetailBridge}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")}
+    private fun capabilitiesJson()=suppliedApi?.nativeCapabilities() ?: NativeDetailBridge.capabilitiesJson
     private val root:File get()=suppliedRoot.canonicalFile
     private val sources:DetailSourceFactory get()=DetailSourceFactory(suppliedRoot,memory)
     fun supportsRegions():Boolean {
-        val caps=status(try{api.nativeCapabilities()}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")},"capabilities")
+        val caps=status(try{capabilitiesJson()}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")},"capabilities")
         return caps.optBoolean("visibleRegion")
     }
     suspend fun cleanupOwnedOrphans()=withContext(Dispatchers.IO) {
@@ -178,7 +179,7 @@ class OwnedDetailProvider internal constructor(
                 timing.admission(NativeWorkReservations.originalPatchBudget(snapshot))
                 throw NativeWorkUnavailable()
             }
-            val caps=status(api.nativeCapabilities(),"capabilities")
+            val caps=status(capabilitiesJson(),"capabilities")
             if(caps.optInt("originalGridAbi")!=1 || !DetailNativeContract.rgba8Available(caps))
                 throw DetailUnavailable("UNSUPPORTED")
             val patchOnly=preferPatches && caps.opt("originalPatchAbi")==1
@@ -197,7 +198,8 @@ class OwnedDetailProvider internal constructor(
         val job=currentCoroutineContext()
         timing.mark(DetailTimingPoint.DATA_HASH_START)
         val dataRevision=if(originalGrid) {
-            DetailSourceFactory.sha256(File(dataRoot,".prepared-v2"),job)
+            val marker=File(dataRoot,".prepared-v2")
+            VersionedEngineAssets.verifiedRevision(marker) ?: DetailSourceFactory.sha256(marker,job)
         } else {
             val digest=MessageDigest.getInstance("SHA-256")
             dataRoot.walkTopDown().filter{it.isFile}.sortedBy{it.relativeTo(dataRoot).path}.forEach {
@@ -280,14 +282,15 @@ class OwnedDetailProvider internal constructor(
             timing.mark(DetailTimingPoint.CONTEXT_CREATE_START)
             sessionId=positiveId(status(api.nativeCreate(root.path),"create"),"sessionId")
             timing.mark(DetailTimingPoint.CONTEXT_CREATE_END)
-            val capabilities=status(api.nativeCapabilities(),"capabilities")
+            val capabilities=status(capabilitiesJson(),"capabilities")
             val rgba8=DetailNativeContract.rgba8Available(capabilities)
             if(originalGrid && !rgba8)throw DetailUnavailable("UNSUPPORTED")
             session=OwnedDetailSession(api,sessionId,key,parameters.useGpu,retained,source,memory,
                 regionOutput=admission.regionOutput,rgba8Output=rgba8,diagnosticContext=timing.context,
                 outputPool=PreviewBufferPool(if(patches)OriginalPatchBudget.BUFFER_BYTES else (if(originalGrid)18L else 32L)*NativeMemoryPolicy.MIB),
                 originalGrid=originalGrid,patchOnly=patches,
-                focusUpdates=patches && capabilities.opt("originalFocusAbi")==1)
+                focusUpdates=patches && capabilities.opt("originalFocusAbi")==1,
+                directBitmap=suppliedApi==null && DetailNativeContract.bitmapAvailable(capabilities))
             pressureOwner.set(session)
             retained=null // ownership transferred, including failures/cancellation during build
             owned=session
@@ -330,7 +333,8 @@ class OwnedDetailSession internal constructor(
     val diagnosticContext:Long?=null,
     private val originalGrid:Boolean=false,
     private val patchOnly:Boolean=false,
-    private val focusUpdates:Boolean=false
+    private val focusUpdates:Boolean=false,
+    private val directBitmap:Boolean=false
 ):AutoCloseable {
     private val lock=Any()
     @Volatile private var closed=false
@@ -395,18 +399,26 @@ class OwnedDetailSession internal constructor(
         val sample=core.withGutter(key.width,key.height)
         if(originalGrid && (cancelled==null || !originalSampleFits(sample.width,sample.height)))
             throw DetailUnavailable("BUDGET_EXCEEDED")
+        val bitmapRegion=directBitmap && rgba8Output && cancelled!=null
+        val bytes=Math.multiplyExact(Math.multiplyExact(sample.width,sample.height),if(rgba8Output)4 else 12)
         lateinit var output:ByteBuffer
         var outputLease:PreviewBufferPool.Lease?=null
         var ownedBitmap:Bitmap?=null
         try { return operationWithResult(if(cancelled==null)"tile" else "region",cancelled,timing,work={ op,enter ->
             timing.mark(DetailTimingPoint.OUTPUT_ALLOCATION_START)
-            val bytes=Math.multiplyExact(Math.multiplyExact(sample.width,sample.height),if(rgba8Output)4 else 12)
-            outputLease=outputPool.acquire(if(rgba8Output)PreviewBufferPool.Kind.RGBA8_OUTPUT else PreviewBufferPool.Kind.LINEAR_OUTPUT,bytes)
-                ?: throw DetailUnavailable("RESOURCE_PRESSURE")
-            output=checkNotNull(outputLease).buffer
+            if(bitmapRegion) {
+                ownedBitmap=Bitmap.createBitmap(sample.width,sample.height,Bitmap.Config.ARGB_8888)
+                ownedBitmap!!.setHasAlpha(false)
+            } else {
+                outputLease=outputPool.acquire(if(rgba8Output)PreviewBufferPool.Kind.RGBA8_OUTPUT else PreviewBufferPool.Kind.LINEAR_OUTPUT,bytes)
+                    ?: throw DetailUnavailable("RESOURCE_PRESSURE")
+                output=checkNotNull(outputLease).buffer
+            }
             timing.mark(DetailTimingPoint.OUTPUT_ALLOCATION_END)
             enter()
-            if(rgba8Output){
+            if(bitmapRegion) {
+                NativeDetailBridge.nativeRegionBitmap(id,op,core.x,core.y,core.width,core.height,checkNotNull(ownedBitmap))
+            }else if(rgba8Output){
                 if(cancelled==null)api.nativeTileRgba8(id,op,core.x/256,core.y/256,output) else api.nativeRegionRgba8(id,op,core.x,core.y,core.width,core.height,output)
             }else if(cancelled==null)api.nativeTile(id,op,core.x/256,core.y/256,output) else api.nativeRegion(id,op,core.x,core.y,core.width,core.height,output)
         }) { response ->
@@ -414,22 +426,25 @@ class OwnedDetailSession internal constructor(
             validateIdentity(response,identity ?: throw DetailUnavailable("INVALID_RESULT"))
             timing.validatedBackend(response)
             if(rgba8Output && response.optString("outputFormat")!="srgb-rgba8")throw DetailUnavailable("INVALID_RESULT")
-            if(!response.getBoolean("outputValid") || response.getLong("bytesWritten")!=output.capacity().toLong() || rect(response.getJSONObject("coreRect"))!=core || rect(response.getJSONObject("sampleRect"))!=sample)throw DetailUnavailable("INVALID_RESULT")
+            if(!response.getBoolean("outputValid") || response.getLong("bytesWritten")!=bytes.toLong() || rect(response.getJSONObject("coreRect"))!=core || rect(response.getJSONObject("sampleRect"))!=sample)throw DetailUnavailable("INVALID_RESULT")
             timing.mark(DetailTimingPoint.VALIDATION_END)
             // Keep session workers and the retained-work slot through postprocessing,
             // not merely through JNI: direct RGB, IntArray and bitmap still overlap.
             timing.mark(DetailTimingPoint.CONVERSION_START)
-            withContext(conversionDispatcher ?: if(rgba8Output)Dispatchers.IO else Dispatchers.Default) {
+            withContext(conversionDispatcher ?: if(bitmapRegion)kotlin.coroutines.EmptyCoroutineContext else if(rgba8Output)Dispatchers.IO else Dispatchers.Default) {
                 fun checkCurrent(){
                     if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
                     synchronized(lock){if(closed)throw CancellationException("Detail retired")}
                 }
                 currentCoroutineContext().ensureActive();checkCurrent()
-                val bitmap=Bitmap.createBitmap(sample.width,sample.height,Bitmap.Config.ARGB_8888)
-                bitmap.setHasAlpha(false)
-                ownedBitmap=bitmap
-                output.rewind()
-                if(rgba8Output){
+                val bitmap=ownedBitmap ?: Bitmap.createBitmap(sample.width,sample.height,Bitmap.Config.ARGB_8888).also {
+                    ownedBitmap=it
+                    it.setHasAlpha(false)
+                }
+                if(!bitmapRegion)output.rewind()
+                if(bitmapRegion) {
+                    // The private bitmap now holds the validated native sample, gutter included.
+                }else if(rgba8Output){
                     val conversionContext=currentCoroutineContext()
                     PreviewDisplay.copyRgba8(bitmap,output){conversionContext.ensureActive();checkCurrent()}
                 }else {
@@ -477,7 +492,8 @@ class OwnedDetailSession internal constructor(
         val caller=currentCoroutineContext();val diagnostic=timing ?: caller[DetailTiming];caller.ensureActive();if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
         val op=synchronized(lock){if(closed)throw CancellationException("Detail retired");if(workers!=0)throw DetailUnavailable("BUSY");positiveId(status(try{api.nativeBeginOperation(id)}catch(_:LinkageError){throw DetailUnavailable("UNAVAILABLE")},"beginOperation"),"operationId").also{workers++}}
         var invoked=false
-        val watcher=CoroutineScope(Dispatchers.Default).launch {
+        val region=cancelled as? RegionCancellation
+        val watcher=if(region!=null)null else CoroutineScope(Dispatchers.Default).launch {
             val focus=if(name=="build" && focusUpdates)caller[OriginalBuildProgress]?.let{OriginalBuildProgress.Publisher(it)} else null
             while(isActive) {
                 if(!caller.isActive || cancelled?.invoke()==true){runCatching{api.nativeCancel(id,op)};break}
@@ -486,7 +502,10 @@ class OwnedDetailSession internal constructor(
             }
         }
         try {
-            return withContext(Dispatchers.IO) {
+            // RegionScheduler already owns a serial background worker. Only
+            // dispatch the JNI notification if the viewport actually changes.
+            region?.watch { CoroutineScope(Dispatchers.Default).launch { runCatching{api.nativeCancel(id,op)} } }
+            return withContext(if(region!=null)kotlin.coroutines.EmptyCoroutineContext else Dispatchers.IO) {
                 diagnostic?.mark(DetailTimingPoint.RESERVATION_REQUESTED)
                 reservation.run({if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport");synchronized(lock){if(closed)throw CancellationException("Detail retired")};memory()}) {
                     diagnostic?.mark(DetailTimingPoint.RESERVATION_ACQUIRED)
@@ -522,7 +541,8 @@ class OwnedDetailSession internal constructor(
             invoked=false // symbol lookup failed before entering JNI; abandon the pending token
             throw DetailUnavailable("UNAVAILABLE")
         } finally {
-            watcher.cancel()
+            region?.done()
+            watcher?.cancel()
             try{if(!invoked)runCatching{api.nativeReleaseOperation(id,op)}}finally{synchronized(lock){workers--;releaseIfDone()}}
         }
     }
@@ -557,4 +577,26 @@ internal fun jsonEquivalent(a:Any?,b:Any?):Boolean=when {
     a is Number && b is Number -> a.toDouble()==b.toDouble()
     a is JSONObject && b is JSONObject -> a.length()==b.length() && a.keys().asSequence().all { b.has(it) && jsonEquivalent(a.get(it),b.get(it)) }
     else -> a==b
+}
+
+/** One operation on RegionScheduler's serial worker. A cancellation before
+ * registration is delivered immediately, and never targets a later call. */
+internal class RegionCancellation : ()->Boolean {
+    @Volatile private var stopped=false
+    private var callback:(()->Unit)?=null
+    override fun invoke()=stopped
+    fun get()=stopped
+    @Synchronized fun set(value:Boolean) {
+        require(value)
+        if(!stopped) {
+            stopped=true
+            callback?.invoke()
+        }
+    }
+    @Synchronized fun watch(callback:()->Unit) {
+        check(this.callback==null)
+        this.callback=callback
+        if(stopped)callback()
+    }
+    @Synchronized fun done(){callback=null}
 }

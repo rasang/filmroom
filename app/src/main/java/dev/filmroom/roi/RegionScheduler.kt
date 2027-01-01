@@ -11,7 +11,7 @@ import dev.filmroom.engine.DetailUnavailable
 import dev.filmroom.engine.OriginalRegionGrid
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import dev.filmroom.engine.RegionCancellation
 
 private const val PREFETCH_IDLE_MS=250L
 private const val PREFETCH_STEP_MS=16L
@@ -95,7 +95,7 @@ class RegionScheduler(
     private var paused=false
     private var closed=false
     private var flight:OriginalPatch?=null
-    private var token=AtomicBoolean(false)
+    private var token=RegionCancellation()
     private var queued:RenderCall?=null
     private var idleFlight=false
     private var prefetch:Prefetch?=null
@@ -509,7 +509,7 @@ class RegionScheduler(
     }
 
     private class RenderCall(val key:RenderKey,val patch:OriginalPatch,val timing:DetailTiming?) {
-        val cancelled=AtomicBoolean(false)
+        val cancelled=RegionCancellation()
         val rect=patch.output
         val sample=rect.sampleRect(key)
         fun accepts(tile:TileResult)=tile.key==key && tile.coreRect==rect && tile.sampleRect==sample &&
@@ -588,7 +588,7 @@ class RegionScheduler(
             // acknowledge their request even if the worker was queued.
             if(!call.cancelled.get() || (batch==null && grid?.patchOnly!=true)) {
                 val began=SystemClock.uptimeMillis()
-                result=provider.renderTimed(k,call.rect,{call.cancelled.get()},call.timing)
+                result=provider.renderTimed(k,call.rect,call.cancelled,call.timing)
                 spent=(SystemClock.uptimeMillis()-began).coerceAtLeast(0L)
                 accepted=call.accepts(result)
             }
