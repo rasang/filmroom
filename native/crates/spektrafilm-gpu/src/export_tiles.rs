@@ -70,7 +70,8 @@ impl Pass {
     fn fits(&self, device: &Device, limit: u64) -> bool {
         !self.constants_only && !self.resident_axis && self.device == *device && self.plane_bytes <= limit && limit > 0
             && self.surfaces.iter().flatten().all(|b| b.size() <= limit)
-            && !self.active_uniforms && !self.has_unretired_handles()
+            && !self.active_uniforms && !self.uniforms.values().any(|u| u.busy)
+            && !self.has_unretired_handles()
     }
 
     // A cancelled chain can leave a borrowed surface out of its slot.
@@ -78,6 +79,20 @@ impl Pass {
     fn has_unretired_handles(&self) -> bool {
         self.bindings.ids.len() > self.surfaces.iter().flatten().count()
             + self.params[0].len() + self.params[1].len() + self.uniforms.len()
+    }
+
+    // A cancelled acquire can strand cached handles outside every slot.
+    // Re-index *all* surviving owners after resetting descriptors. Otherwise
+    // the next cancellation could be hidden by an unindexed constant.
+    fn reset_bindings(&mut self) -> BindGroupCache {
+        let old = std::mem::take(&mut self.bindings);
+        for buffer in self.params.iter().flat_map(|m| m.values())
+            .chain(self.uniforms.values().map(|u| &u.buffer))
+            .chain(self.surfaces.iter().flatten())
+        {
+            self.bindings.track(buffer);
+        }
+        old
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -355,7 +370,7 @@ pub(super) fn discard_temps(device: &Device) {
 pub(super) fn trim_physical(device: &Device, needed: [u64; 9], mut spare: u64) {
     let retired = with_pass(device, |pass| {
         if !pass.resident_axis || pass.constants_only { return None; }
-        let orphaned = pass.has_unretired_handles().then(|| std::mem::take(&mut pass.bindings));
+        let orphaned = pass.has_unretired_handles().then(|| pass.reset_bindings());
         let buffers: [Option<Buffer>; 9] = std::array::from_fn(|i| {
             let slot = &mut pass.surfaces[i];
             let excess = slot.as_ref()?.size().saturating_sub(needed[i]);
@@ -376,7 +391,7 @@ pub(super) fn trim_physical(device: &Device, needed: [u64; 9], mut spare: u64) {
 /// immutable cached constants (kernels and uniforms).
 pub(super) fn discard_surfaces(device: &Device) {
     let retired = with_pass(device, |pass| {
-        let bindings = pass.has_unretired_handles().then(|| std::mem::take(&mut pass.bindings));
+        let bindings = pass.has_unretired_handles().then(|| pass.reset_bindings());
         (std::mem::take(&mut pass.surfaces), bindings)
     }).map(|(buffers, _)| buffers);
     for buffer in retired.into_iter().flatten().flatten() {
@@ -388,6 +403,16 @@ pub(super) fn discard_surfaces(device: &Device) {
 mod tests {
     use super::*;
     use super::super::WgpuBackend;
+
+    #[test]
+    fn independent_backend_devices_cannot_resume_each_others_surfaces() {
+        let Some(first) = WgpuBackend::new() else { return; };
+        let Some(second) = WgpuBackend::new() else { return; };
+        let mut scope = begin(&first.device, 128);
+        assert!(with_pass(&second.device, |_| ()).is_none());
+        let parked = scope.park(&first.device, 128).unwrap();
+        assert!(!parked.fits(&second.device, 128));
+    }
 
     #[test]
     fn physical_overcapacity_is_charged_once_and_orphans_are_dropped() {
@@ -408,6 +433,15 @@ mod tests {
         drop(acquire(device, Slot::Input, &desc)); // cancelled before retirement
         discard_surfaces(device);
         assert_eq!(with_pass(device, |p| (p.bytes(), p.bindings.ids.len())), Some((0, 0)));
+        let uniform = BufferInitDescriptor { label: Some("constant"), contents: &[0; 16], usage: BufferUsages::UNIFORM };
+        let _constant = constant(device, &uniform).unwrap();
+        for _ in 0..2 {
+            retire(device, Slot::Input, &acquire(device, Slot::Input, &desc));
+            drop(acquire(device, Slot::Input, &desc));
+            assert_eq!(with_pass(device, |p| p.has_unretired_handles()), Some(true));
+            discard_surfaces(device);
+            assert_eq!(with_pass(device, |p| (p.bytes(), p.bindings.ids.len())), Some((16, 1)));
+        }
     }
 
     #[test]

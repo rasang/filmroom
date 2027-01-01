@@ -871,10 +871,14 @@ impl WgpuBackend {
 
     /// Select an adapter before creating a device. The default constructor remains unrestricted.
     pub fn new_with_adapter_filter(accept: impl FnOnce(&wgpu::AdapterInfo) -> bool) -> Option<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        // wgpu-core handle IDs are scoped to an Instance. Keep all backend
+        // devices in one registry so equality in TLS / parked-pass guards
+        // can never alias the first device of an unrelated registry.
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        let instance = INSTANCE.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
-        });
+        }));
 
         let adapter = bounded_init(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -4817,7 +4821,24 @@ impl WgpuBackend {
             // No submitted work remains. Never invoke client code under the
             // device mutex, including callbacks that wait for ExportPermit.
             drop(execution.take());
-            if !checkpoint() { return false; }
+            if !checkpoint() {
+                // Queue writes (including initialization through mapped staging)
+                // are retained until a submit. When cancelling a joined stage,
+                // drain only those writes, never the abandoned computation.
+                #[cfg(not(feature = "resource-audit"))]
+                if skip_empty {
+                    let _execution = self.acquire_dispatch();
+                    let mut drain = self.device.audit_create_command_encoder(&Default::default());
+                    drain.clear_buffer(fence, 0, None);
+                    let mut submission = self.submit_tracked(drain.finish());
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    fence.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+                    self.await_maps(&rx, 1);
+                    submission.complete();
+                    fence.unmap();
+                }
+                return false;
+            }
             execution = Some(self.acquire_dispatch());
             true
         };
@@ -4897,7 +4918,12 @@ impl WgpuBackend {
                 && hs.scatter_blurs.iter().all(|job| job.resampling.is_none())
                 && hs.scatter_blurs.iter().map(|job| job._kernel_buf.size() / 4 + 1).sum::<u64>()
                     .saturating_mul(u64::from(wg_xy.0) * u64::from(wg_xy.1) * 16 * 16 * 2) <= 128 * 1024 * 1024;
-            let optics_to_density = scatter_to_map || preview_batches.optics_to_density ||
+            let preview_fences = if preview_batches.optics_to_density && hs.scatter_blurs.iter()
+                .chain(&hs.halation_blurs).all(|job| job.resampling.is_none()) {
+                hd_optical_fences(wg_xy, hs.scatter_blurs.iter().chain(&hs.halation_blurs)
+                    .map(|job| job._kernel_buf.size() / 4))
+            } else { None };
+            let optics_to_density = scatter_to_map || preview_fences == Some(0) ||
                 ((original_batches || fast_prefix) && export_optics && hs.halation_blurs.len() <= 3 &&
                  bounded_original_optics(wg_xy, hs.scatter_blurs.iter().chain(&hs.halation_blurs)
                     .map(|job| (job._kernel_buf.size() / 4,
@@ -4918,7 +4944,10 @@ impl WgpuBackend {
                 join_density.set(work.saturating_mul(u64::from(wg_xy.0) * u64::from(wg_xy.1) * 256)
                     <= 80 * 1024 * 1024);
             }
-            let hd_fences = if !cfg!(feature = "resource-audit") && !original_region
+            let hd_fences = if preview_batches.optics_to_density {
+                // A missing estimate must fence each job, never all jobs at once.
+                Some(preview_fences.unwrap_or(u8::MAX))
+            } else if !cfg!(feature = "resource-audit") && !original_region
                 && !optics_to_density && p.stage_batched && p.multiscale_origin.is_some()
                 && p.camera_lens_blur_px.is_none() && p.neutral_media.is_none()
                 && preview_in.is_some_and(|input| {
@@ -5067,10 +5096,9 @@ impl WgpuBackend {
                     let [w,h] = input.size();
                     (1024..=3072).contains(&w.max(h)) && input.sample_count() <= 3*1024*1024
                 });
-            let mut fences = if fast_finish || compact_batches || hd_dir || join_density.get() {
+            let mut fences = if fast_finish || compact_batches || hd_dir || join_density.get() || preview_batches.dir {
                 dir_fences
-            } else if preview_batches.dir { 0 }
-                else { u8::MAX };
+            } else { u8::MAX };
             let dir_mid = if dir_log_in_a { &buf_b } else { &buf_a };
             if !ds.encode_passes_batched(&mut encoder, dir_mid, n_pixels, workgroup_size, wg_xy,
                 &mut |enc| {
