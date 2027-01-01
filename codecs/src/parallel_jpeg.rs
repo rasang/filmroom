@@ -11,17 +11,18 @@ const MIB: usize = 1024 * 1024;
 const MAX_PADDED_PIXELS: usize = 131_072;
 const MAX_BAND_BYTES: usize = 2 * MIB;
 
-// The first dimension of admission (width * 1024) covers MCU planes. In
-// addition, reserve all worker stacks, 1 MiB for the output writer and 1 MiB
-// for tables, metadata and bookkeeping. Limit both the workers AND the number
-// of encoded bands in flight, instead of doubling the latter unconditionally.
-fn limits(threads: usize, raw_bytes: usize) -> (usize, usize) {
-    let available = (32 - threads - 2) * MIB;
-    let workers = threads.min(available / (MAX_BAND_BYTES + raw_bytes));
-    let window = (available - workers * raw_bytes) / MAX_BAND_BYTES;
-    (workers, window.min(2 * workers))
-}
-const INITIAL_BAND_CAPACITY: usize = 256 * 1024;
+// Fixed 32 MiB allowance: 8 worker stacks, writer + metadata (2 MiB),
+// sixteen normal outputs (6 MiB), and up to eight large outputs (16 MiB).
+// A worker that needs an oversized buffer waits for that interval to be
+// consumed before encoding again. Even reallocating all eight outputs at
+// once fits, including the old allocations. No wait depends on a later
+// interval, so incompressible frames cannot deadlock the ordered writer.
+// The separate width*1024 allowance covers eight RGB32F rows and eight
+// YCbCr rows per worker (8*8*(12+3) = 960 bytes per column, plus padding).
+const INITIAL_BAND_CAPACITY: usize = 384 * 1024;
+const READ_ROWS: usize = 8;
+const _: () = assert!((WORKERS + 2) * MIB +
+    WORKERS * (2 * INITIAL_BAND_CAPACITY + MAX_BAND_BYTES) <= 32 * MIB);
 
 pub(super) fn shared_pool() -> Option<(&'static rayon::ThreadPool, usize)> {
     static POOL: OnceLock<Option<(rayon::ThreadPool, usize)>> = OnceLock::new();
@@ -54,12 +55,16 @@ struct Band {
     raw: Vec<u8>,
 }
 
-struct BandWriter<'a>(&'a mut Vec<u8>);
+struct BandWriter(Vec<u8>);
 
-impl Write for BandWriter<'_> {
+impl Write for BandWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.len() > MAX_BAND_BYTES - self.0.len() {
             return Err(io::Error::other("JPEG band limit"));
+        }
+        if buf.len() > self.0.capacity() - self.0.len() {
+            self.0.try_reserve_exact(MAX_BAND_BYTES - self.0.len())
+                .map_err(|_| io::Error::other("JPEG band allocation failed"))?;
         }
         self.0.extend_from_slice(buf);
         Ok(buf.len())
@@ -106,13 +111,9 @@ pub(super) fn try_encode(
         return None;
     }
     let (pool, count) = shared_pool()?;
-    let (rows, _) = layout(p.width as u16);
-    let band_raw_bytes = usize::from(rows) * p.width as usize * 12;
-    // Read full restart intervals in one pread each. Unlike mapping the
-    // whole file this keeps resident pages bounded and turns truncated input
-    // into an ordinary recoverable read error instead of SIGBUS.
-    let (count, _) = limits(count, band_raw_bytes);
-    if count < 2 { return None; }
+    // Keep the original DRI and pread a whole MCU row at a time. Short
+    // and truncated files remain recoverable read errors, never SIGBUS.
+    let band_raw_bytes = READ_ROWS * p.width as usize * 12;
     let mut bands = Vec::with_capacity(count);
     for _ in 0..count {
         let mut bytes = Vec::new();
@@ -146,6 +147,22 @@ struct SharedState {
     stop: bool,
 }
 
+// Rayon waits for every scoped task during unwinding. Wake peers blocked on
+// either condition variable if an encoder, writer or progress callback panics.
+struct StopOnPanic<'a>(&'a Mutex<SharedState>, &'a Condvar, &'a Condvar);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+            state.err.get_or_insert_with(|| err("ENCODE_FAILED", "encode"));
+            self.1.notify_all();
+            self.2.notify_all();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode(
     pool: &rayon::ThreadPool, bands: &mut [Band], input: &File, out: &mut impl Write,
@@ -153,10 +170,9 @@ fn encode(
 ) -> Result<u64> {
     let (rows, interval) = layout(p.width as u16);
     let height = p.height as u16;
-    let row_bytes = p.width as usize * 12;
     let total = usize::from(height.div_ceil(rows));
     let workers = bands.len().min(total).max(1);
-    let window = limits(pool.current_num_threads().min(WORKERS), usize::from(rows) * row_bytes).1.min(total).max(workers);
+    let window = (workers * 2).min(total);
 
     // Pre-populate recycled band output buffers (up to 2x workers in flight).
     let mut free_bufs = Vec::with_capacity(window);
@@ -184,12 +200,17 @@ fn encode(
 
     let mut clipped = 0u64;
     let write_res: Result<()> = pool.in_place_scope(|s| {
+        let _writer_guard = StopOnPanic(&state, &work_cv, &done_cv);
         for band in bands.iter_mut().take(workers) {
             let raw_buf = &mut band.raw;
             let state_ref = &state;
             let work_cv_ref = &work_cv;
             let done_cv_ref = &done_cv;
             s.spawn(move |_| {
+                let _worker_guard = StopOnPanic(state_ref, work_cv_ref, done_cv_ref);
+                let mut encoder = jpeg_encoder::RestartEncoder::new(
+                    BandWriter(Vec::new()), p.quality.unwrap_or(95), interval,
+                );
                 loop {
                     let (band_idx, mut buf) = {
                         let mut guard = state_ref.lock().unwrap();
@@ -217,33 +238,25 @@ fn encode(
 
                     let start = band_idx as u16 * rows;
                     let end = height.min(start + rows);
-                    let band_len = usize::from(end - start) * row_bytes;
                     buf.clear();
                     let reason = Rc::new(RefCell::new(None));
-                    // Only band 0 emits the header and ICC profile. Later bands
-                    // emit entropy and an EOI for the final stitching step.
-                    let band_icc = if band_idx == 0 { Some(icc) } else { None };
-                    let band_slice = if raw_buf.len() >= band_len {
-                        let offset = u64::from(start) * row_bytes as u64;
-                        if let Err(e) = read_at_all(input, &mut raw_buf[..band_len], offset) {
-                            let mut guard = state_ref.lock().unwrap();
-                            guard.err.get_or_insert_with(|| io_error(e, "encode"));
-                            guard.stop = true;
-                            guard.free_bufs.push(buf);
-                            work_cv_ref.notify_all();
-                            done_cv_ref.notify_all();
-                            return;
-                        }
-                        Some(&raw_buf[..band_len])
+                    // Only the first band needs an ICC profile and header.
+                    // Later bands reuse the worker's quantizers and MCU planes.
+                    encoder.writer_mut().0 = buf;
+                    let encoded = if band_idx == 0 {
+                        encode_rows(
+                            input, encoder.writer_mut(), p, start..end, interval, cancel,
+                            reason, icc, &|_, _, _| {},
+                        )
                     } else {
-                        None
+                        encode_rows_with_scratch(
+                            input, raw_buf, p, start..end, cancel, reason, &|_, _, _| {},
+                            |rows| encoder.encode(rows),
+                        )
                     };
-
-                    let mut writer = BandWriter(&mut buf);
-                    let encoded = encode_rows_with_band(
-                        input, band_slice, &mut writer, p, start..end,
-                        interval, cancel, reason, band_icc, &|_, _, _| {},
-                    )
+                    let mut buf = std::mem::take(&mut encoder.writer_mut().0);
+                    let oversized = buf.capacity() > INITIAL_BAND_CAPACITY;
+                    let encoded = encoded
                     .and_then(|count| {
                         let scan = if band_idx == 0 {
                             fix_header(&mut buf, height, interval)?
@@ -260,6 +273,9 @@ fn encode(
                         Ok((count, scan)) => {
                             guard.done.insert(band_idx, FinishedBand { bytes: buf, scan, clipped: count });
                             done_cv_ref.notify_one();
+                            while oversized && guard.written_idx <= band_idx && !guard.stop {
+                                guard = work_cv_ref.wait(guard).unwrap();
+                            }
                         }
                         Err(e) => {
                             guard.err.get_or_insert(e);
@@ -305,13 +321,27 @@ fn encode(
                 let begin = if expected == 0 { 0 } else { finished.scan };
                 let end = finished.bytes.len() - if expected + 1 == total { 0 } else { 2 };
                 out.write_all(&finished.bytes[begin..end]).map_err(|e| io_error(e, "encode"))?;
+                // Surface initial write errors before the encoder finishes a
+                // very compressible image entirely inside the 1 MiB buffer.
+                if expected == 0 { out.flush().map_err(|e| io_error(e, "encode"))?; }
                 Ok(())
             })();
 
             {
                 let mut guard = state.lock().unwrap();
                 guard.written_idx = expected + 1;
-                guard.free_bufs.push(finished.bytes);
+                if finished.bytes.capacity() > INITIAL_BAND_CAPACITY {
+                    drop(finished.bytes);
+                    let mut small = Vec::new();
+                    if small.try_reserve_exact(INITIAL_BAND_CAPACITY).is_err() {
+                        guard.stop = true;
+                        work_cv.notify_all();
+                        return Err(err("MEMORY_BUDGET", "encode"));
+                    }
+                    guard.free_bufs.push(small);
+                } else {
+                    guard.free_bufs.push(finished.bytes);
+                }
                 if write_band.is_err() {
                     guard.stop = true;
                 }
@@ -372,21 +402,25 @@ mod tests {
 
     #[test]
     fn restart_bands_match_serial_output_and_original_decoded_pixels() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(WORKERS).build().unwrap();
         let cancel = AtomicBool::new(false);
         let path = std::env::temp_dir().join(format!("film-jpeg-bands-{}", std::process::id()));
-        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], raw: vec![0; MAX_PADDED_PIXELS * 12] }).collect();
+        let mut bands: Vec<_> = (0..WORKERS).map(|_| Band {
+            bytes: Vec::with_capacity(INITIAL_BAND_CAPACITY), raw: Vec::new(),
+        }).collect();
         for (w, h, quality, space) in [
             (513, 579, 95, "sRGB"), // wrap RST7, partial MCU and final worker group
             (1024, 256, 85, "Display P3"),
             (4097, 69, 100, "Adobe RGB (1998)"),
             (16_384, 17, 1, "sRGB"),
+            (8192, 265, 100, "sRGB"), // oversize buffers, wrap the 16-band window
         ] {
             let p = ExportParams {
                 width: w, height: h, quality: Some(quality), format: "JPEG".into(),
                 output_color_space: space.into(), sync_output: true, sdr_ceiling: None, budget: Budget::default(),
             };
             let icc = crate::output_color::OutputColorSpace::parse(space).unwrap().icc().unwrap();
+            for b in &mut bands { b.raw.resize(READ_ROWS * w as usize * 12, 0); }
             let mut seed = 7u32;
             let bytes: Vec<u8> = (0..w*h*3).flat_map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -419,16 +453,53 @@ mod tests {
     }
 
     #[test]
+    fn blocked_workers_exit_on_flush_error_or_callback_panic() {
+        struct BrokenFlush;
+        impl Write for BrokenFlush {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> { Ok(data.len()) }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let path = std::env::temp_dir().join(format!("film-jpeg-wakeup-{}", std::process::id()));
+        let p = ExportParams {
+            width: 512, height: 1153, quality: Some(95), format: "JPEG".into(),
+            output_color_space: "sRGB".into(), sync_output: false, sdr_ceiling: None, budget: Budget::default(),
+        };
+        File::create(&path).unwrap().set_len(u64::from(p.width * p.height) * 12).unwrap();
+        let input = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let icc = crate::output_color::OutputColorSpace::Srgb.icc().unwrap();
+        let scratch = || (0..2).map(|_| Band {
+            bytes: Vec::with_capacity(INITIAL_BAND_CAPACITY),
+            raw: vec![0; READ_ROWS * p.width as usize * 12],
+        }).collect::<Vec<_>>();
+        let failure = encode(&pool, &mut scratch(), &input, &mut BrokenFlush, &p, &cancel,
+            &icc, &|_, _, _| {}).unwrap_err();
+        assert_eq!(failure.code, "NO_SPACE");
+        #[cfg(panic = "unwind")]
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            encode(&pool, &mut scratch(), &input, &mut io::sink(), &p, &cancel, &icc,
+                &|_, _, _| panic!("progress callback"))
+        })).is_err());
+        // The shared pool is usable immediately after both early exits.
+        let result = encode(&pool, &mut scratch(), &input, &mut io::sink(), &p,
+            &cancel, &icc, &|_, _, _| {}).unwrap();
+        assert_eq!(result, 0);
+    }
+
+    #[test]
     fn all_parallel_layouts_fit_the_fixed_buffer_and_dri_limit() {
         for width in 512..=16_384 {
             let (rows, interval) = layout(width);
-            let raw = usize::from(rows) * usize::from(width) * 12;
-            for threads in 2..=WORKERS {
-                let (workers, window) = limits(threads, raw);
-                assert!((2..=threads).contains(&workers));
-                assert!(window >= workers);
-                assert!((threads + 2) * MIB + window * MAX_BAND_BYTES + workers * raw <= 32 * MIB);
-            }
+            let padded = usize::from(width).next_multiple_of(8);
+            let input = READ_ROWS * usize::from(width) * 12;
+            let planes = 8 * padded * 3;
+            // Band zero uses an extra single-row input scratch.
+            assert!(WORKERS * (input + planes) + usize::from(width) * 12
+                <= usize::from(width) * 1024);
             assert!(rows >= 8 && rows % 8 == 0);
             assert_eq!(interval, width.div_ceil(8) * (rows / 8));
             assert!(usize::from(interval) * 64 <= MAX_PADDED_PIXELS);

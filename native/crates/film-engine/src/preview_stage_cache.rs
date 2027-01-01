@@ -12,7 +12,7 @@ pub struct Entry<T> {
     pub film_log: Option<FilmLog>,
     pub corrected_density: Option<FilmLog>,
 }
-pub struct FilmLog { pub key: String, pub values: Vec<f32> }
+pub struct FilmLog { pub key: String, pub values: std::sync::Arc<Vec<f32>> }
 impl FilmLog {
     fn bytes(&self) -> u64 { self.values.capacity() as u64 * 4 }
     fn valid(&self, length: usize) -> bool {
@@ -66,7 +66,7 @@ impl<T> StageCache<T> {
         (samples as u64).checked_mul(20).and_then(|bytes|bytes.checked_add(KEY_ALLOWANCE))
             .is_some_and(|bytes|self.enabled() && bytes<=self.budget)
     }
-    /// Like FilmLog, copy into ACTIVE prepaid storage before releasing the lock.
+    /// An active reader carries its own separately prepaid reservation.
     pub fn copy_corrected_density(&mut self, key: &str, input: &[f32]) -> Option<FilmLog> {
         let entry = self.entry.as_mut()?;
         let matches = entry.input.len() == input.len()
@@ -91,10 +91,9 @@ impl<T> StageCache<T> {
         }
         Some(entry)
     }
-    /// Copy under the passive mutex into the separately prepaid ACTIVE 12 B/px
-    /// candidate. No Arc/borrow escapes the owner. GPU work then releases this
-    /// mutex, so pressure and cancellation never wait for a full suffix render.
-    /// configure(0) can immediately prove that all passive storage is gone.
+    /// Share the immutable pixels with the active job. Its prepaid candidate
+    /// budget covers the Arc if the passive owner is retired during rendering.
+    /// Re-publication still requires the original epoch and capacity check.
     pub fn copy_film_log(&mut self, key: &str, input: &[f32]) -> Option<FilmLog> {
         let entry = self.entry.as_mut()?;
         let matches = entry.input.len() == input.len()
@@ -181,7 +180,7 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
     use super::*;
     fn entry() -> Entry<()> { Entry { key: "final-a".into(), input: vec![0.1, 0.2, 0.3],
         linear_srgb: vec![0.1, 0.2, 0.3], metadata: (), corrected_density: None,
-        film_log: Some(FilmLog { key: "prefix-a".into(), values: vec![-1., 0., 1.] }) } }
+        film_log: Some(FilmLog { key: "prefix-a".into(), values: vec![-1., 0., 1.].into() }) } }
     #[test] fn downstream_miss_keeps_prefix_and_upstream_miss_destroys_it() {
         let mut cache=StageCache::default();cache.configure(128*1024);
         assert!(cache.publish(cache.epoch(),entry()));
@@ -193,7 +192,8 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
     #[test] fn active_copy_survives_passive_retirement_without_lease_or_publication() {
         let mut cache=StageCache::default();cache.configure(128*1024);let epoch=cache.epoch();
         assert!(cache.publish(epoch,entry()));let log=cache.copy_film_log("prefix-a", &[0.1,0.2,0.3]).unwrap();
-        cache.configure(0);assert_eq!(cache.bytes(),0);assert_eq!(log.values,[-1.,0.,1.]);
+        assert!(std::sync::Arc::ptr_eq(&log.values, &cache.entry.as_ref().unwrap().film_log.as_ref().unwrap().values));
+        cache.configure(0);assert_eq!(cache.bytes(),0);assert_eq!(log.values.as_slice(),[-1.,0.,1.]);
         assert!(!cache.publish(epoch,entry()));
     }
     #[test] fn exact_capacity_admission_and_nonfinite_prefix_rejection() {
@@ -203,7 +203,7 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
         brightness_only.configure(KEY_ALLOWANCE+48);assert!(brightness_only.film_log_fits(3));
         let mut cache=StageCache::default();cache.configure(value.bytes()-1);
         assert!(!cache.publish(cache.epoch(),value));
-        cache.configure(128*1024);let mut value=entry();value.film_log.as_mut().unwrap().values[0]=f32::NAN;
+        cache.configure(128*1024);let mut value=entry();std::sync::Arc::make_mut(&mut value.film_log.as_mut().unwrap().values)[0]=f32::NAN;
         assert!(!cache.publish(cache.epoch(),value));
     }
 }
@@ -212,8 +212,8 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
     use super::*;
     fn entry() -> Entry<()> {
         Entry {key:"final".into(),input:vec![0.1,0.2,0.3],linear_srgb:vec![0.1,0.2,0.3],metadata:(),
-            film_log:Some(FilmLog{key:"log".into(),values:vec![-1.,0.,1.]}),
-            corrected_density:Some(FilmLog{key:"density".into(),values:vec![0.3,0.4,0.5]})}
+            film_log:Some(FilmLog{key:"log".into(),values:vec![-1.,0.,1.].into()}),
+            corrected_density:Some(FilmLog{key:"density".into(),values:vec![0.3,0.4,0.5].into()})}
     }
     #[test] fn second_slot_admission_preserves_first_slot_and_accounts_capacity() {
         let mut cache=StageCache::default();cache.configure(KEY_ALLOWANCE+48);
@@ -223,7 +223,7 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
         assert!(!cache.publish(cache.epoch(),entry()));
         cache.configure(KEY_ALLOWANCE+60);assert!(cache.corrected_density_fits(3));
         assert!(cache.publish(cache.epoch(),entry()));
-        let mut excessive=entry();excessive.corrected_density.as_mut().unwrap().values.reserve_exact(100);
+        let mut excessive=entry();std::sync::Arc::make_mut(&mut excessive.corrected_density.as_mut().unwrap().values).reserve_exact(100);
         assert!(excessive.bytes()>KEY_ALLOWANCE+60);assert!(!cache.publish(cache.epoch(),excessive));
     }
     #[test] fn downstream_hit_upstream_miss_and_source_bits_are_exact() {
@@ -244,7 +244,7 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
             let epoch=c.epoch();assert!(c.publish(epoch,entry()));
             (epoch,c.copy_film_log("log",&[0.1,0.2,0.3]).unwrap(),c.copy_corrected_density("density",&[0.1,0.2,0.3]).unwrap())};
         let other=cache.clone();std::thread::spawn(move||other.lock().unwrap().configure(0)).join().unwrap();
-        assert_eq!(log.values,[-1.,0.,1.]);assert_eq!(density.values,[0.3,0.4,0.5]);
+        assert_eq!(log.values.as_slice(),[-1.,0.,1.]);assert_eq!(density.values.as_slice(),[0.3,0.4,0.5]);
         let mut c=cache.lock().unwrap();assert_eq!(c.bytes(),0);
         let mut late=entry();late.film_log=Some(log);late.corrected_density=Some(density);
         c.configure(128*1024);assert!(!c.publish(epoch,late));assert_eq!(c.bytes(),0);
@@ -252,9 +252,9 @@ pub fn finish(linear_srgb: &[f64], brightness_ev: f64) -> Option<Vec<f32>> {
     }
     #[test] fn invalid_density_never_publishes() {
         let mut c=StageCache::default();c.configure(128*1024);
-        let mut invalid=entry();invalid.corrected_density.as_mut().unwrap().values[0]=f32::INFINITY;
+        let mut invalid=entry();std::sync::Arc::make_mut(&mut invalid.corrected_density.as_mut().unwrap().values)[0]=f32::INFINITY;
         assert!(!c.publish(c.epoch(),invalid));
-        let mut invalid=entry();invalid.corrected_density.as_mut().unwrap().values.pop();
+        let mut invalid=entry();std::sync::Arc::make_mut(&mut invalid.corrected_density.as_mut().unwrap().values).pop();
         assert!(!c.publish(c.epoch(),invalid));
     }
 }

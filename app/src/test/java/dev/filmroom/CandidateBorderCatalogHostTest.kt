@@ -22,6 +22,9 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk=[35],application=Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class CandidateBorderCatalogHostTest {
+    private val archived = ArchivedToolbarBorders()
+    @org.junit.After fun releaseArchivedFrames() = archived.close()
+
     @Test fun isolatedCandidateCoversExactlyCurrentFilmProfilesWithUserToggleOff(){
         assertTrue(BorderCatalog.PROTOTYPE_ENABLED) // Explicit candidate authorization, NOT production.
         assertFalse(EditorState().filmBorder)
@@ -48,7 +51,7 @@ class CandidateBorderCatalogHostTest {
             val spec=definition.spec
             assertEquals(StraightAlphaBorderLoader.Encoding.LOSSLESS_WEBP,spec.encoding)
             assertEquals("Current presentation uses explicit pure white",0xffffff,spec.holeMatteSrgb)
-            val bytes=app.assets.open(definition.assetPath).use{it.readBytes()}
+            val bytes=archivalBorderFixture(definition.assetPath).use{it.readBytes()}
             assertEquals(spec.encodedBytes,bytes.size)
             assertEquals(spec.sha256,MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt()and 255)})
             StraightAlphaBorderLoader.validateEncoding(bytes,spec.encoding)
@@ -67,7 +70,10 @@ class CandidateBorderCatalogHostTest {
         assertEquals(uniqueRows.values.sumOf{it.getLong("bytes")},transcode.getLong("bundled_runtime_webp_bytes"))
         assertEquals(24,uniqueRows.size);assertEquals(45,transcode.getInt("definition_count"));assertEquals(6,transcode.getInt("legacy_additional_artifact_count"))
         assertEquals(18,transcode.getInt("current_asset_count"));assertEquals(27,transcode.getInt("legacy_asset_count"));assertEquals(24,transcode.getInt("bundled_asset_count"))
-        val filenames=app.assets.list("fixed135")!!.toSet()
+        val filenames = checkNotNull(archivalBorderSource("fixed135").list()).toSet()
+        val packaged = checkNotNull(app.assets.list("fixed135")).toSet()
+        assertEquals("The APK retains the manifests and notices and excludes the retired atlas pixels",
+            filenames.filterNot { it.endsWith(".webp") || it.endsWith(".png") }.toSet(), packaged)
         // The old45 positive/legacy contracts above remain immutable. Direct route adds28
         // versioned contracts sharing14 additional byte-pinned payloads.
         val direct=manifest.getJSONArray("direct_assets")
@@ -78,7 +84,7 @@ class CandidateBorderCatalogHostTest {
             val recorded=(0 until direct.length()).map{direct.getJSONObject(it)}.single{it.getString("asset_version")==spec.version}
             assertEquals(definition.assetPath,recorded.getString("asset_path"))
             assertEquals(spec.sha256,recorded.getString("sha256"));assertEquals(spec.encodedBytes,recorded.getInt("bytes"))
-            val bytes=app.assets.open(definition.assetPath).use{it.readBytes()}
+            val bytes=archivalBorderFixture(definition.assetPath).use{it.readBytes()}
             assertEquals(spec.encodedBytes,bytes.size)
             assertEquals(spec.sha256,MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt()and 255)})
             StraightAlphaBorderLoader.validateEncoding(bytes,spec.encoding)
@@ -104,7 +110,7 @@ class CandidateBorderCatalogHostTest {
         val records=listOf("assets","legacy_assets").flatMap{key->val rows=manifest.getJSONArray(key);(0 until rows.length()).map{rows.getJSONObject(it)}}
         for(definition in all){
             val spec=definition.spec;val record=records.single{it.getString("asset_version")==spec.version}
-            val bytes=app.assets.open(definition.assetPath).use{it.readBytes()}
+            val bytes=archivalBorderFixture(definition.assetPath).use{it.readBytes()}
             assertEquals(spec.encodedBytes,bytes.size);assertEquals(spec.sha256,MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt()and 255)})
             assertEquals(spec.sha256,record.getString("sha256"));assertEquals(definition.assetPath,record.getString("asset_path"))
         }
@@ -135,25 +141,25 @@ class CandidateBorderCatalogHostTest {
         val definitions=CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions
         assertEquals(45,definitions.size)
         try{for(definition in definitions){
-            BorderCatalog.clearCache()
+            archived.clearCache()
             val spec=definition.spec;val pinned=BorderSnapshot.fixed135(spec.stock,spec.version,1440,960)
             val heap=Runtime.getRuntime().let{it.maxMemory()-it.totalMemory()+it.freeMemory()}
             println("Actual atlas admission ${spec.stock}/${spec.version}: Java headroom=$heap; production32MiB+16MiB guard unchanged")
             runBlocking{withContext(Dispatchers.IO){
-                val raster=BorderCatalog.resolve(pinned);assertEquals(spec.version,raster.version);raster.validate(pinned)
+                val raster=archived.resolve(pinned);assertEquals(spec.version,raster.version);raster.validate(pinned)
                 val rgb=FloatArray(3)
                 raster.sample(pinned,pinned.frameOriginX+2.375*pinned.pixelsPerMm,pinned.frameOriginY+3.407*pinned.pixelsPerMm,rgb)
                 val expected=floatArrayOf(((spec.holeMatteSrgb ushr 16)and 255)/255f,((spec.holeMatteSrgb ushr 8)and 255)/255f,(spec.holeMatteSrgb and 255)/255f)
                 assertArrayEquals("Pinned contract hole matte ${spec.version}",expected,rgb,0.00001f)
                 if(spec.stock=="kodak_portra_800")for(alias in listOf("kodak_portra_800","kodak_portra_800_push1","kodak_portra_800_push2")){
-                    val aliased=pinned.copy(stock=alias);val resolved=BorderCatalog.resolve(aliased)
+                    val aliased=pinned.copy(stock=alias);val resolved=archived.resolve(aliased)
                     assertEquals(alias,resolved.stock);assertEquals(spec.version,resolved.version);resolved.validate(aliased)
                     resolved.sample(aliased,aliased.frameOriginX+2.375*aliased.pixelsPerMm,aliased.frameOriginY+3.407*aliased.pixelsPerMm,rgb)
                     assertArrayEquals("Base/push aliases preserve versioned matte",expected,rgb,0.00001f)
                 }
             }}
-            BorderCatalog.clearCache()
-        }}finally{BorderCatalog.clearCache();BorderCatalog.initialize(app.assets)}
+            archived.clearCache()
+        }}finally{archived.clearCache();BorderCatalog.initialize(app.assets)}
     }
     @Test fun optInAll18CurrentAndTwentySevenLegacyPngsMatchRuntimeInEveryRgbaChannel(){
         assumeTrue(System.getenv("FILMROOM_BORDER_CORPUS")=="1")
@@ -173,7 +179,7 @@ class CandidateBorderCatalogHostTest {
             val png=pngs.getValue(row.getString("sha256"))
             val source=spec.copy(sha256=row.getString("sha256"),encodedBytes=png.length().toInt(),encoding=StraightAlphaBorderLoader.Encoding.PNG)
             val original=StraightAlphaBorderLoader.decodeStraight(source,{png.inputStream()})
-            val runtime=StraightAlphaBorderLoader.decodeStraight(spec,{app.assets.open(definition.assetPath)})
+            val runtime=StraightAlphaBorderLoader.decodeStraight(spec,{archivalBorderFixture(definition.assetPath)})
             assertArrayEquals("Every RGBA channel: ${spec.stock}/${spec.version}",original,runtime)
         }
     }

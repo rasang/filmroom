@@ -31,7 +31,7 @@ fn spool_error(e:std::io::Error)->crate::error::CodecError {match e.kind(){std::
 pub(crate) fn decode(output:&Path,mut c:CameraRaw,mut a:Admission,cancel:&AtomicBool)->Result<(Probe,Admission)>{
  cancelled(cancel)?;let mut h=c.he.take().ok_or_else(||err("INVALID_INPUT","decode"))?;let d=&c.development;
  if matches!(h.kind,NikonStream::He(v) if !matches!(v,13|14))||h.identity!=Identity::read(&h.file)?{return Err(err("INVALID_INPUT","decode"));}
- let out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;
+ let out=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;
  let mut guard=OutputGuard(output,false);
  let rc=unsafe{libc::posix_fallocate(out.as_raw_fd(),0,c.probe().output_bytes as libc::off_t)};
  if rc!=0{return Err(io_error(std::io::Error::from_raw_os_error(rc),"spool"));}
@@ -53,7 +53,7 @@ pub(crate) fn decode(output:&Path,mut c:CameraRaw,mut a:Admission,cancel:&Atomic
  } // whole input mapping and C++ scratch released before any float development.
  let black=h.black;let white=h.white;drop(h);
  develop_spool(raw,d,output,&out,&mut a,black,white,cancel)?;
- cancelled(cancel)?;out.sync_all().map_err(|e|io_error(e,"spool"))?;cancelled(cancel)?;guard.1=true;Ok((c.probe(),a))
+ cancelled(cancel)?;out.sync_data().map_err(|e|io_error(e,"spool"))?;cancelled(cancel)?;guard.1=true;Ok((c.probe(),a))
 }
 
 // Both ordinary NEF rows and HE reach this exact development path. The sink

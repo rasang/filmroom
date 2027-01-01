@@ -8,7 +8,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -31,14 +30,13 @@ class InteractiveOverlayContractHostTest {
         }finally{layer.recycle()}
     }
     @Test fun aestheticWhiteMatteIsVersionPinnedAndLegacyRemainsBlackAndWhite(){
-        val app=RuntimeEnvironment.getApplication()
         for(stock in listOf("kodak_ektar_100","kodak_gold_200")){
             val current=CandidateBorderDefinitions.definitions.single{it.spec.stock==stock}
             val legacy=CandidateBorderDefinitions.legacyDefinitions.filter{it.spec.stock==stock}
             assertEquals(setOf(0,0xffffff),legacy.map{it.spec.holeMatteSrgb}.toSet())
             assertEquals(0xffffff,current.spec.holeMatteSrgb)
             for(d in listOf(current)+legacy){
-                val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+                val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
                 val s=BorderSnapshot.fixed135(stock,d.spec.version,1440,960)
                 val rgb=FloatArray(3)
                 // KS perforation center in the physical top rail; not the transparent photo window.

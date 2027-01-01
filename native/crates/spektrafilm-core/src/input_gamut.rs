@@ -155,12 +155,8 @@ impl InputGamutCompress {
         let build = grid.is_none();
         let mut coords = grid.unwrap_or_else(|| Arc::new(vec![[0.0; 2]; size * size]));
         let mut data = vec![0.0f64; size * size * ch];
-        // Picker and export jobs already run under their own worker limit.
-        let bands = if rayon::current_thread_index().is_some() {
-            spektrafilm_gpu::PreviewBands::default()
-        } else {
-            spektrafilm_gpu::PreviewBands::for_pixels(size.saturating_mul(size).saturating_mul(65))
-        };
+        // This fixed pool is independent of the Rayon export coordinator.
+        let bands = spektrafilm_gpu::PreviewBands::for_pixels(size.saturating_mul(size).saturating_mul(65));
         let rows = if bands.stripes() > 1 { 8 } else { 1 };
         let wave = rows * bands.stripes().max(1);
         for start in (0..size).step_by(wave) {

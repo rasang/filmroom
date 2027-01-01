@@ -31,7 +31,7 @@ struct Params {
     pixel_offset: u32,
     tile_width: u32,
     full_width: u32,
-    _pad3: u32,
+    linear: u32,
     // Per (channel*3+sublayer): (dmax, od_particle, particles, dmin).
     sl_params: array<vec4<f32>, 9>,
     // Precomputed splitmix32(seed_ch + sl*10 + base_seed) packed into 3x vec4<u32> (indices 0..9).
@@ -44,12 +44,21 @@ struct Params {
 // Per curve point & sublayer, xyz = channel: `layers[point*3+sl][ch]`.
 @group(0) @binding(2) var<storage, read> layers: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> density_cmy: array<f32>;
+@group(0) @binding(4) var<storage, read> packed_density: array<f32>;
+
+fn read_density(i: u32) -> f32 {
+    if (params.linear & 2u) != 0u { return packed_density[i]; }
+    return density_cmy[i];
+}
 
 // Packed 3-channel workgroup cache (3072 + 9216 = 12288 bytes < 16 KiB)
 // for standard <=256-point profiles. Eliminates 24+ global binary-search reads
 // and 18 layer loads per pixel.
-var<workgroup> sh_axis: array<f32, 768>;
-var<workgroup> sh_layers: array<f32, 2304>;
+// A verified equal-channel profile uses a single 4 KiB table. Equal
+// curves remain reusable even when the incoming pixel itself is colored.
+const CACHE_CHANNELS: u32 = 3u;
+var<workgroup> sh_axis: array<f32, 256u * CACHE_CHANNELS>;
+var<workgroup> sh_layers: array<f32, 768u * CACHE_CHANNELS>;
 
 // PCG XSH-RR style 32-bit hash. Cheap to evaluate, well-distributed.
 fn pcg(state: u32) -> u32 {
@@ -217,14 +226,14 @@ struct LayerInterval {
 
 fn read_axis(pt: u32, ch: u32, use_shared: bool) -> f32 {
     if use_shared {
-        return sh_axis[ch * 256u + pt];
+        return sh_axis[select(ch, 0u, CACHE_CHANNELS == 1u) * 256u + pt];
     }
     return axis[pt][ch];
 }
 
 fn read_layer(pt: u32, ch: u32, sl: u32, use_shared: bool) -> f32 {
     if use_shared {
-        return sh_layers[ch * 768u + pt * 3u + sl];
+        return sh_layers[select(ch, 0u, CACHE_CHANNELS == 1u) * 768u + pt * 3u + sl];
     }
     return layers[pt * 3u + sl][ch];
 }
@@ -301,35 +310,46 @@ fn grain_channel(d_in: f32, ch: u32, pix_hash: u32, use_shared: bool) -> f32 {
     return sum - params.density_min[ch];
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(16, 16)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
 ) {
     let use_shared = params.n_points <= 256u;
     if use_shared {
-        if lid.x < params.n_points {
-            let a = axis[lid.x];
-            sh_axis[lid.x] = a.x;
-            sh_axis[256u + lid.x] = a.y;
-            sh_axis[512u + lid.x] = a.z;
-            let src = lid.x * 3u;
+        if lid < params.n_points {
+            let a = axis[lid];
+            sh_axis[lid] = a.x;
+            let src = lid * 3u;
             let l0 = layers[src];
             let l1 = layers[src + 1u];
             let l2 = layers[src + 2u];
             sh_layers[src] = l0.x;
             sh_layers[src + 1u] = l1.x;
             sh_layers[src + 2u] = l2.x;
-            sh_layers[768u + src] = l0.y;
-            sh_layers[768u + src + 1u] = l1.y;
-            sh_layers[768u + src + 2u] = l2.y;
-            sh_layers[1536u + src] = l0.z;
-            sh_layers[1536u + src + 1u] = l1.z;
-            sh_layers[1536u + src + 2u] = l2.z;
+            if CACHE_CHANNELS == 3u {
+                sh_axis[256u + lid] = a.y;
+                sh_axis[512u + lid] = a.z;
+                sh_layers[768u + src] = l0.y;
+                sh_layers[768u + src + 1u] = l1.y;
+                sh_layers[768u + src + 2u] = l2.y;
+                sh_layers[1536u + src] = l0.z;
+                sh_layers[1536u + src + 1u] = l1.z;
+                sh_layers[1536u + src + 2u] = l2.z;
+            }
         }
         workgroupBarrier();
     }
-    let idx = gid.x;
+    var x = gid.x;
+    var y = gid.y;
+    // The legal one-row panorama can exceed a 2D workgroup count.
+    if (params.linear & 1u) != 0u {
+        let flat = gid.x * 16u + gid.y;
+        x = flat % params.tile_width;
+        y = flat / params.tile_width;
+    }
+    if x >= params.tile_width { return; }
+    let idx = y * params.tile_width + x;
     if idx >= params.n_pixels {
         return;
     }
@@ -337,11 +357,11 @@ fn main(
     // Seed from the GLOBAL pixel index (band-local idx + band offset) so
     // banded exports reproduce the whole-frame noise field exactly;
     // buffer addressing above stays band-local.
-    let seed_idx = params.pixel_offset + (idx / params.tile_width) * params.full_width + idx % params.tile_width;
+    let seed_idx = params.pixel_offset + y * params.full_width + x;
     let pix_hash = splitmix32(seed_idx);
-    let d0 = density_cmy[base];
-    let d1 = density_cmy[base + 1u];
-    let d2 = density_cmy[base + 2u];
+    let d0 = read_density(base);
+    let d1 = read_density(base + 1u);
+    let d2 = read_density(base + 2u);
     if params.monochrome == 2u && d0 == d1 && d1 == d2 {
         let out0 = grain_channel(d0, 0u, pix_hash, use_shared);
         density_cmy[base] = out0;

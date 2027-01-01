@@ -135,6 +135,19 @@ class EncodedExportQueueHostTest {
             assertTrue(f.source.linearFile!!.exists())
         }
     }
+    @Test fun optionalStagingAlwaysObservesACompletedGalleryCommit()=runBlocking {
+        for(format in listOf(ExportFormat.JPEG,ExportFormat.TIFF16)) {
+            val f=setup()
+            val committed=java.util.concurrent.atomic.AtomicBoolean()
+            var observed=false
+            f.repository.exportLinear(f.source.linearFile!!,2,2,format,photoMetadata=f.source.photoMetadata,
+                onCommitted={committed.set(true)},onEncodedPayload={file->
+                    observed=committed.get() && file.isFile &&
+                        f.provider.rows.values.single().getAsInteger(MediaStore.MediaColumns.IS_PENDING)==0
+                })
+            assertTrue(observed)
+        }
+    }
     @Test fun newMetadataNeverRetainsOldGpsEvenWhenReusingAnEncodedPixelPayload()=runBlocking {
         val f=setup();var bare:ByteArray?=null
         f.repository.exportLinear(f.source.linearFile!!,2,2,ExportFormat.JPEG,photoMetadata=f.source.photoMetadata,exportMillis=1000,onEncodedPayload={bare=it.readBytes()})
@@ -390,6 +403,38 @@ class EncodedExportQueueHostTest {
         f.queue.runPending {}
         assertTrue(checked)
         assertEquals(ExportJobState.COMPLETED, f.queue.store.get(job.id)?.state)
+    }
+
+    @Test fun pngDoesNotWaitForColdDigestBeforePublishingAndStillInstallsAnExactHit()=runBlocking {
+        val digestStarted=CompletableDeferred<Unit>()
+        val published=java.util.concurrent.CountDownLatch(1)
+        val timedOut=java.util.concurrent.atomic.AtomicBoolean()
+        val f=setup {
+            if(digestStarted.complete(Unit) && !published.await(20,java.util.concurrent.TimeUnit.SECONDS))timedOut.set(true)
+            0L
+        }
+        f.provider.onPublished={published.countDown()}
+        f.processor.onPlan={withTimeout(5000){digestStarted.await()}}
+        fun enqueue() {
+            val job=ExportJob(ExportJobStore.newId(),System.currentTimeMillis(),EditorState(),896,896,
+                ExportFormat.PNG,95,inputKind="LINEAR",requestGeneration=ExportQueue.currentGeneration(),
+                photoMetadata=f.source.photoMetadata.toJson())
+            val dir=f.queue.store.directory(job.id)
+            check(dir.mkdirs())
+            val input=File(dir,"input.rgb")
+            RandomAccessFile(input,"rw").use{it.setLength(896L*896*12)}
+            assertNotNull("Requires a high-resolution source stamp",SourceVersion.capture(input))
+            f.queue.store.update(job)
+        }
+        enqueue()
+        f.queue.runPending{}
+        assertSettled(f,1)
+        assertFalse("MediaStore publication was blocked by a deferred cache digest",timedOut.get())
+        assertTrue(digestStarted.isCompleted)
+        enqueue()
+        f.queue.runPending{}
+        assertSettled(f,2)
+        assertEquals(1,f.processor.renders)
     }
 
     @Test fun largeColdSnapshotPlansOnceAndWaitsForTheCompleteDigest()=runBlocking {

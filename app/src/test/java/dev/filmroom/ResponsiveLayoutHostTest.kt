@@ -5,6 +5,8 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.ui.FilmStockCard
+import dev.filmroom.ui.FilmStockScrollView
 import dev.filmroom.ui.WrappingActionLayout
 import org.junit.Assert.*
 import org.junit.Test
@@ -60,8 +62,26 @@ class ResponsiveLayoutHostTest {
             val labels=setOf("导入","导出","导入照片","胶片说明")
             val buttons=all.filterIsInstance<Button>().filter{it.text.toString() in labels || it.text.contains("Portra") || it.text.contains("Gold") || it.text.contains("Fujicolor")}
             assertTrue(buttons.size>=7)
+            // The compact strip gives every stock the tallest measured card height
+            // so filtering does not move the photo. Check the actual content fit.
+            val cards = buttons.filterIsInstance<FilmStockCard>()
+            assertTrue(cards.isNotEmpty())
+            val strip = (cards.first().parent as View).parent as FilmStockScrollView
+            val sharedHeight = strip.heightReferenceCards.maxOf { card ->
+                card.measure(View.MeasureSpec.makeMeasureSpec(strip.pickerCardWidth, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                card.measuredHeight
+            }
+            assertTrue(sharedHeight >= 48)
             for(button in buttons) {
-                assertEquals("Fixed height clips enlarged text: ${button.text}",ViewGroup.LayoutParams.WRAP_CONTENT,button.layoutParams.height)
+                if (button is FilmStockCard) {
+                    assertEquals(button.text.toString(), sharedHeight, button.layoutParams.height)
+                    assertTrue(button.height >= button.measuredHeight)
+                    assertTrue(button.height >= button.compoundPaddingTop + button.layout.height + button.compoundPaddingBottom)
+                    for (line in 0 until button.lineCount) assertEquals(0, button.layout.getEllipsisCount(line))
+                } else {
+                    assertEquals("Fixed height clips enlarged text: ${button.text}",ViewGroup.LayoutParams.WRAP_CONTENT,button.layoutParams.height)
+                }
                 assertNull("No ellipsis: ${button.text}",button.ellipsize)
             }
             for(label in listOf("撤销","重做","对比原片","照片信息"))assertTrue(all.any{it.contentDescription?.toString()==label})

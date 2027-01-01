@@ -32,6 +32,9 @@ import java.nio.file.Files
 @Config(sdk=[35],application=Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class WhiteHoleMatteHostTest {
+    private val archived = ArchivedToolbarBorders()
+    @org.junit.After fun releaseArchivedFrames() = archived.close()
+
     private val current get()=CandidateBorderDefinitions.definitions
     private val all get()=current+CandidateBorderDefinitions.legacyDefinitions
 
@@ -113,14 +116,14 @@ class WhiteHoleMatteHostTest {
                 assertTrue(restored.parameters.negativeWhiteHoles);assertTrue(retried.parameters.negativeWhiteHoles)
                 runBlocking{withContext(Dispatchers.IO){
                     for(pinned in listOf(restored.border!!,retried.border!!)){
-                        val raster=BorderCatalog.resolve(pinned);val rgb=FloatArray(3)
+                        val raster=archived.resolve(pinned);val rgb=FloatArray(3)
                         raster.sample(pinned,pinned.frameOriginX+2.375*pinned.pixelsPerMm,pinned.frameOriginY+3.407*pinned.pixelsPerMm,rgb)
                         assertArrayEquals("Missing preference defaults ON but old frozen job stays black",floatArrayOf(0f,0f,0f),rgb,0f)
                     }
                 }}
             }
             if(d.spec.holeMatteSrgb==0)assertNotEquals(d.spec.version,BorderCatalog.snapshot(d.spec.stock,w,h).assetVersion)
-        }}finally{root.deleteRecursively();BorderCatalog.clearCache()}
+        }}finally{root.deleteRecursively();archived.clearCache()}
     }
 
     @Test fun legacyInvalidReversalRouteIsRepairedWithoutRebindingItsFrozenMatte(){
@@ -150,14 +153,13 @@ class WhiteHoleMatteHostTest {
             assertEquals("direct",currentReloaded.parameters.outputRoute);assertEquals(currentBorder,currentReloaded.border)
             BorderCatalog.verifySnapshot(currentReloaded.border!!)
             assertEquals(definition.spec.holeMatteSrgb,all.single{it.spec.version==loaded.border!!.assetVersion}.spec.holeMatteSrgb)
-        }finally{root.deleteRecursively();BorderCatalog.clearCache()}
+        }finally{root.deleteRecursively();archived.clearCache()}
     }
 
     @Test fun optInActualEveryStockAndHistoricalBlackHolesMatchFastAndSettledInBothOrientations(){
         assumeTrue("Actual atlas decode belongs in a fresh small rendering JVM",System.getenv("FILMROOM_BORDER_CORPUS")=="1")
-        val app=RuntimeEnvironment.getApplication()
         for(d in current+CandidateBorderDefinitions.legacyDefinitions.filter{it.spec.holeMatteSrgb==0}){
-            val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+            val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
             for((w,h)in listOf(144 to 96,96 to 144)){
                 val s=BorderSnapshot.fixed135(d.spec.stock,d.spec.version,w,h)
                 val photo=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff557799.toInt())}
@@ -189,7 +191,7 @@ class WhiteHoleMatteHostTest {
         val oldBlack=CandidateBorderDefinitions.legacyDefinitions.single{it.spec.stock=="kodak_ektar_100" && it.spec.holeMatteSrgb==0}
         val codecs=PhotoCodecs(app.cacheDir,memorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)},exportJobsRoot=jobs)
         try{for(d in listOf(currentEktar,oldBlack)){
-            val raster=StraightAlphaBorderLoader.load(d.spec,{app.assets.open(d.assetPath)})
+            val raster=StraightAlphaBorderLoader.load(d.spec,{archivalBorderFixture(d.assetPath)})
             for((w,h)in listOf(384 to 256,256 to 384)){
                 val s=BorderCatalog.snapshot(d.spec.stock,w,h,w,h,dev.filmroom.model.CompositionTransform(),d.spec.holeMatteSrgb!=0)
                 assertEquals(d.spec.version,s.assetVersion)

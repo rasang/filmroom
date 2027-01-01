@@ -99,6 +99,23 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let x1 = min((x + 1u) * d, params.width + params.phase_x) - params.phase_x;
     let y1 = min((y + 1u) * d, params.height + params.phase_y) - params.phase_y;
     let scale = 1.0 / f32((x1 - x0) * (y1 - y0));
+    if params.channel == 3u {
+        // Use one row walk with three independent sums. Float addition
+        // retains its row-major order for each channel.
+        var rgb = vec3<f32>(0.0);
+        for (var row = y0; row < y1; row++) {
+            var k = (row * params.width + x0) * 3u;
+            for (var col = x0; col < x1; col++) {
+                rgb += vec3<f32>(src[k], src[k + 1u], src[k + 2u]);
+                k += 3u;
+            }
+        }
+        let base = params.input_offset + (y * params.small_width + x) * 3u;
+        dst[base] = rgb.x * scale;
+        dst[base + 1u] = rgb.y * scale;
+        dst[base + 2u] = rgb.z * scale;
+        return;
+    }
     for (var c = first_channel; c < last_channel; c++) {
         var sum = 0.0;
         for (var row = y0; row < y1; row++) {

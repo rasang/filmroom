@@ -1,16 +1,23 @@
 //! Scoped per-pass reuse for export and tiled preview. No queue, map, or
 //! driver allocation is performed under a TLS borrow.
-use super::CensusDeviceExt;
+use super::{CensusDeviceExt, CensusQueueExt};
 use std::{cell::RefCell, collections::HashMap, marker::PhantomData, rc::Rc};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device, util::BufferInitDescriptor};
 
 pub(super) struct Pass {
     device: Device,
+    identity: std::sync::Arc<()>,
     params: [HashMap<Vec<u8>, Buffer>; 2],
     uniforms: HashMap<(&'static str, u8), VaryingUniform>,
     uniform_runs: HashMap<&'static str, u8>,
     active_uniforms: bool,
     bindings: BindGroupCache,
+    // Immutable device tables may be shared, but each role retains at most
+    // one generation in this pass. At most two upload primaries rotate.
+    tables: HashMap<&'static str, Buffer>,
+    fields: [Option<ResidentField>; 2],
+    uncached_fields: [bool; 2],
+    uploads: std::collections::VecDeque<Buffer>,
     bytes: usize,
     // Slots A, B, and up to three temporary buffers are already charged
     // for one expanded tile. Preview recycles optical scratch after its fence.
@@ -24,49 +31,154 @@ pub(super) struct Pass {
 
 thread_local! {
     static ACTIVE: RefCell<Option<Pass>> = const { RefCell::new(None) };
+    static BETWEEN_PHASES: RefCell<Option<Transfer>> = const { RefCell::new(None) };
 }
 
-pub(super) struct Scope(Option<Pass>, PhantomData<Rc<()>>);
-impl Drop for Scope {
+// A transfer exists only around one caller-owned region/export loop.
+// Nested work cannot acquire the active pass. Drop restores the caller's
+// context on early return, cancellation and unwind.
+struct Transfer {
+    device: Device,
+    original: bool,
+    borrowed: bool,
+    previous: Option<Pass>,
+    identity: Rc<()>,
+}
+struct TransferGuard(Option<Transfer>);
+impl Drop for TransferGuard {
     fn drop(&mut self) {
-        let retired = ACTIVE.with(|slot| slot.replace(self.0.take()));
+        let retired = BETWEEN_PHASES.with(|slot| slot.replace(self.0.take()));
         drop(retired);
     }
 }
 
+fn enter_transfer(device: &Device, original: bool, previous: Option<Pass>) -> TransferGuard {
+    let transfer = Transfer { device: device.clone(), original, borrowed: false, previous, identity: Rc::new(()) };
+    TransferGuard(BETWEEN_PHASES.with(|slot| slot.replace(Some(transfer))))
+}
+
+pub(super) fn export_phases(device: &Device) -> impl Drop + use<> {
+    enter_transfer(device, false, None)
+}
+
+pub(super) fn between_phases<T>(
+    device: &Device, original: bool, previous: Option<Pass>, run: impl FnOnce() -> T,
+) -> (T, Option<Pass>) {
+    let _restore = enter_transfer(device, original, previous);
+    let result = run();
+    let next = BETWEEN_PHASES.with(|slot| slot.borrow_mut().as_mut()?.previous.take());
+    (result, next)
+}
+
+pub(super) struct Scope(Option<Pass>, Option<Rc<()>>, PhantomData<Rc<()>>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let retired = ACTIVE.with(|slot| slot.replace(self.0.take()));
+        if let Some(id) = self.1.take() {
+            let reusable = retired.filter(|p| p.transferable()).map(|mut pass| {
+                // Small image fields belong only to this phase's working
+                // set. No pixels or referring groups survive a handoff.
+                if pass.fields.iter().any(Option::is_some) {
+                    pass.fields = Default::default();
+                    drop(pass.reset_bindings());
+                }
+                pass.uncached_fields = [false; 2];
+                pass
+            });
+            let _ = BETWEEN_PHASES.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let transfer = slot.as_mut().filter(|v| Rc::ptr_eq(&id, &v.identity))?;
+                transfer.borrowed = false;
+                transfer.previous = reusable;
+                Some(())
+            });
+        }
+    }
+}
+
 pub(super) fn begin(device: &Device, plane_bytes: u64) -> Scope {
-    begin_inner(device, plane_bytes, false, false)
+    begin_inner(device, plane_bytes, false, false, false)
+}
+
+pub(super) fn begin_export(device: &Device, plane_bytes: u64) -> Scope {
+    begin_inner(device, plane_bytes, false, false, true)
 }
 
 pub(super) fn constants(device: &Device) -> Scope {
-    begin_inner(device, 0, true, true)
+    begin_inner(device, 0, true, true, false)
 }
 
 pub(super) fn physical(device: &Device) -> Scope {
-    begin_inner(device, 0, false, true)
+    begin_inner(device, 0, false, true, true)
 }
 
-fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident_axis: bool) -> Scope {
-    let pass = Pass {
+fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident_axis: bool, transfer: bool) -> Scope {
+    let handoff = if transfer {
+        BETWEEN_PHASES.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let owner = slot.as_mut().filter(|v| &v.device == device && !v.borrowed)?;
+            // An export's optical pass has its own memory plan. Do not
+            // keep both that plan and a tile pass resident simultaneously.
+            let participate = owner.original || !resident_axis;
+            owner.borrowed = participate;
+            Some((participate.then(|| owner.identity.clone()), owner.previous.take()))
+        })
+    } else { None };
+    let (id, previous) = handoff.unwrap_or_default();
+    let pass = previous.and_then(|old| {
+        id.as_ref()?;
+        old.retarget(device, plane_bytes, resident_axis)
+    }).unwrap_or_else(|| Pass {
         device: device.clone(),
+        identity: Default::default(),
         params: Default::default(),
         uniforms: Default::default(),
         uniform_runs: Default::default(),
         active_uniforms: false,
         bindings: Default::default(),
+        tables: Default::default(),
+        fields: Default::default(),
+        uncached_fields: [false; 2],
+        uploads: Default::default(),
         bytes: 0,
         surfaces: Default::default(),
         plane_bytes,
         constants_only,
         resident_axis,
-    };
-    Scope(ACTIVE.with(|slot| slot.replace(Some(pass))), PhantomData)
+    });
+    Scope(ACTIVE.with(|slot| slot.replace(Some(pass))), id, PhantomData)
 }
 
 // Only the completed storage may travel between serial original-region calls.
 // The guard and any enclosing TLS owner stay on the invoking thread. Never
 // move a mapped input, in-flight work, or a larger allocation into a new plan.
 impl Pass {
+    fn transferable(&self) -> bool {
+        !self.constants_only && !self.active_uniforms && self.uploads.is_empty()
+            && !self.uniforms.values().any(|u| u.busy) && !self.has_unretired_handles()
+    }
+
+    // Keep only completed A/B and the first two spatial planes, all
+    // compatible with the receiving budget. The physical prefix applies
+    // its own precise capacity test before every dispatch.
+    pub(super) fn retarget(mut self, device: &Device, limit: u64, physical: bool) -> Option<Self> {
+        if !self.transferable() || self.device != *device || (!physical && limit == 0) { return None; }
+        self.identity = Default::default();
+        self.plane_bytes = limit;
+        self.resident_axis = physical;
+        let mut budget = if physical { 28 << 20 } else { u64::MAX };
+        for (i, slot) in self.surfaces.iter_mut().enumerate() {
+            let Some(buffer) = slot else { continue; };
+            if i >= 6 || i == Slot::Temp2 as usize || (!physical && buffer.size() > limit)
+                || buffer.size() > budget {
+                *slot = None;
+            } else { budget -= buffer.size(); }
+        }
+        self.tables.clear();
+        drop(self.reset_bindings());
+        Some(self)
+    }
+
     fn fits(&self, device: &Device, limit: u64) -> bool {
         !self.constants_only && !self.resident_axis && self.device == *device && self.plane_bytes <= limit && limit > 0
             && self.surfaces.iter().flatten().all(|b| b.size() <= limit)
@@ -78,7 +190,8 @@ impl Pass {
     // Do not park that buffer through a cached descriptor after cancellation.
     fn has_unretired_handles(&self) -> bool {
         self.bindings.ids.len() > self.surfaces.iter().flatten().count()
-            + self.params[0].len() + self.params[1].len() + self.uniforms.len()
+            + self.params[0].len() + self.params[1].len() + self.uniforms.len() + self.tables.len() + self.uploads.len()
+            + self.fields.iter().flatten().count()
     }
 
     // A cancelled acquire can strand cached handles outside every slot.
@@ -89,6 +202,8 @@ impl Pass {
         for buffer in self.params.iter().flat_map(|m| m.values())
             .chain(self.uniforms.values().map(|u| &u.buffer))
             .chain(self.surfaces.iter().flatten())
+            .chain(self.tables.values()).chain(self.uploads.iter())
+            .chain(self.fields.iter().flatten().map(|v| &v.buffer))
         {
             self.bindings.track(buffer);
         }
@@ -122,6 +237,10 @@ fn with_pass<T>(device: &Device, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
     })
 }
 
+pub(super) fn identity(device: &Device) -> Option<std::sync::Arc<()>> {
+    with_pass(device, |pass| pass.identity.clone())
+}
+
 pub(super) fn is_sized(device: &Device) -> bool {
     with_pass(device, |pass| pass.plane_bytes != 0).unwrap_or(false)
 }
@@ -130,21 +249,21 @@ pub(super) fn preview_constants_active(device: &Device) -> bool {
     with_pass(device, |pass| pass.resident_axis).unwrap_or(false)
 }
 
-// wgpu handles implement Eq and Hash by resource identity. Intern only
-// buffers which the pass already owns. A one-shot upload, per-call scratch,
-// or device-global LUT must never become pinned by the descriptor cache.
-// Non-whole bindings and non-sequential indices use the normal device path.
+// A Buffer is an owned wgpu identity, never an address. An ID cannot be
+// reused while a descriptor keyed by that ID exists. Whole-buffer bindings
+// are the hot case and require no heap allocation for their key.
 #[derive(Default)]
 struct BindGroupCache {
-    ids: HashMap<Buffer, u32>,
-    next_id: u32,
+    ids: HashMap<Buffer, u64>,
+    next_id: u64,
     groups: HashMap<BindingKey, wgpu::BindGroup>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
 struct BindingKey {
     layout: wgpu::BindGroupLayout,
-    buffers: [u32; 8],
+    buffers: [u64; 9],
+    views: Vec<(u8, u64, Option<wgpu::BufferSize>)>,
 }
 
 impl BindGroupCache {
@@ -156,20 +275,21 @@ impl BindGroupCache {
     }
 
     fn key(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> Option<BindingKey> {
-        let mut buffers = [0; 8];
+        let mut buffers = [0; 9];
+        let mut views = Vec::new();
         if desc.entries.is_empty() || desc.entries.len() > buffers.len() { return None; }
         for (i, entry) in desc.entries.iter().enumerate() {
             let wgpu::BindingResource::Buffer(b) = &entry.resource else { return None; };
-            if entry.binding != i as u32 || b.offset != 0 || b.size.is_some() { return None; }
+            if entry.binding != i as u32 { return None; }
             buffers[i] = *self.ids.get(b.buffer)?;
+            if b.offset != 0 || b.size.is_some() { views.push((i as u8, b.offset, b.size)); }
         }
-        Some(BindingKey { layout: desc.layout.clone(), buffers })
+        Some(BindingKey { layout: desc.layout.clone(), buffers, views })
     }
 }
 
-fn forget(device: &Device, buffer: &Buffer) {
-    // Release the driver handles after the TLS borrow ends. Slot replacement
-    // is uncommon; evict only descriptors which reference the old allocation.
+pub(super) fn forget(device: &Device, buffer: &Buffer) {
+    // Release driver handles outside the TLS borrow.
     let stale = with_pass(device, |pass| {
         let cache = &mut pass.bindings;
         let id = cache.ids.remove(buffer)?;
@@ -184,17 +304,124 @@ fn forget(device: &Device, buffer: &Buffer) {
     drop(stale);
 }
 
+struct ResidentField {
+    crop: [u32; 4],
+    bytes: Vec<u8>,
+    buffer: Buffer,
+}
+
+/// A retained full-frame scattering field already reserves host, device
+/// and staging bytes. Use the staging allowance for an immutable snapshot
+/// on direct-map devices. Only compare the exact footprint sampled by this
+/// tile. An edit outside it will be detected before its first affected tile.
+/// No pointer identity, device-global cache, or disk window is involved.
+pub(super) fn resident_field(
+    device: &Device, enlarger: bool, field: &crate::DiffusionScatteredGpu<'_>,
+    [x, y, w, h]: [u32; 4],
+) -> Option<Buffer> {
+    if !BETWEEN_PHASES.with(|slot| slot.borrow().as_ref()
+        .is_some_and(|v| v.device == *device && !v.original && v.borrowed))
+        || !device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) { return None; }
+    let role = usize::from(enlarger);
+    let bytes: &[u8] = bytemuck::cast_slice(field.field);
+    let len = u64::try_from(bytes.len()).ok()?;
+    let full = field.crop == [0, 0, field.small_w, field.small_h];
+    let admitted = full && len != 0 && len <= 16 << 20
+        && len <= u64::from(device.limits().max_storage_buffer_binding_size)
+        && len <= device.limits().max_buffer_size;
+    let old = with_pass(device, |pass| {
+        if pass.resident_axis || pass.constants_only || pass.uncached_fields[role] { return None; }
+        Some(pass.fields[role].take())
+    })??;
+    if let Some(value) = old {
+        let same = admitted && value.crop == field.crop && value.bytes.len() == bytes.len()
+            && (y..y+h).all(|row| {
+                let start = (row as usize * field.small_w as usize + x as usize) * 12;
+                let end = start + w as usize * 12;
+                bytes[start..end] == value.bytes[start..end]
+            });
+        if same {
+            let buffer = value.buffer.clone();
+            with_pass(device, |pass| pass.fields[role] = Some(value));
+            return Some(buffer);
+        }
+        forget(device, &value.buffer);
+        with_pass(device, |pass| pass.uncached_fields[role] = true);
+        return None;
+    }
+    if !admitted { return None; }
+    let mut snapshot = Vec::new();
+    snapshot.try_reserve_exact(bytes.len()).ok()?;
+    if snapshot.capacity() > bytes.len() { return None; }
+    snapshot.extend_from_slice(bytes);
+    let buffer = device.census_create_buffer(&BufferDescriptor {
+        label: Some("resident_scattered_field"), size: len,
+        usage: BufferUsages::STORAGE | BufferUsages::MAP_WRITE, mapped_at_creation: true,
+    });
+    buffer.slice(..).get_mapped_range_mut().copy_from_slice(bytes);
+    buffer.unmap();
+    with_pass(device, |pass| {
+        pass.bindings.track(&buffer);
+        pass.fields[role] = Some(ResidentField { crop: field.crop, bytes: snapshot, buffer: buffer.clone() });
+    });
+    Some(buffer)
+}
+
+pub(super) fn track_table(device: &Device, role: &'static str, buffer: &Buffer) {
+    let old = with_pass(device, |pass| {
+        if pass.constants_only || pass.tables.get(role) == Some(buffer) { return None; }
+        pass.bindings.track(buffer);
+        pass.tables.insert(role, buffer.clone())
+    }).flatten();
+    if let Some(old) = old { forget(device, &old); }
+}
+
+pub(super) fn track_upload(device: &Device, buffer: &Buffer) {
+    let old = with_pass(device, |pass| {
+        if pass.constants_only || pass.resident_axis { return None; }
+        if let Some(i) = pass.uploads.iter().position(|b| b == buffer) {
+            let _ = pass.uploads.remove(i);
+        }
+        pass.bindings.track(buffer);
+        pass.uploads.push_back(buffer.clone());
+        (pass.uploads.len() > 2).then(|| pass.uploads.pop_front()).flatten()
+    }).flatten();
+    if let Some(old) = old { forget(device, &old); }
+}
+
+pub(super) fn release_uploads(device: &Device) {
+    let uploads = with_pass(device, |pass| std::mem::take(&mut pass.uploads));
+    for old in uploads.into_iter().flatten() { forget(device, &old); }
+}
+
+// All attempts, unkeyable descriptors, and hits. Include cold misses and
+// unsupported views in the denominator when reporting a hit rate.
+thread_local! {
+    static COUNTS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+pub(super) fn binding_counts() -> [u64; 3] { COUNTS.with(std::cell::Cell::get) }
+
 pub(super) fn bind_group(device: &Device, desc: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
     let cached = with_pass(device, |pass| {
         let cache = &pass.bindings;
         let key = cache.key(desc)?;
         Some((cache.groups.get(&key).cloned(), key))
-    }).flatten();
-    let Some((hit, key)) = cached else { return device.create_bind_group(desc); };
+    });
+    if let Some(keyed) = &cached {
+        COUNTS.with(|cell| {
+            let mut v = cell.get();
+            v[0] += 1;
+            if let Some((hit, _)) = keyed { v[2] += u64::from(hit.is_some()); }
+            else { v[1] += 1; }
+            cell.set(v);
+        });
+    }
+    let Some((hit, key)) = cached.flatten() else { return device.create_bind_group(desc); };
     if let Some(group) = hit { return group; }
     let group = device.create_bind_group(desc);
     with_pass(device, |pass| {
-        if pass.bindings.groups.len() < 128 {
+        if pass.bindings.groups.len() < 256 {
             pass.bindings.groups.insert(key, group.clone());
         }
     });
@@ -245,7 +472,7 @@ pub(super) fn varying_uniform(device: &Device, queue: &wgpu::Queue, role: &'stat
     if data.is_empty() || data.len() > 1024 || data.len() % 4 != 0 { return None; }
     let (key, old) = with_pass(device, |pass| {
         if !pass.active_uniforms { return None; }
-        let index = if matches!(role, "preview_axis_params" | "optical_resampling_params") {
+        let index = if matches!(role, "preview_axis_params" | "optical_resampling_params" | "diff_mix_params") {
             let cursor = pass.uniform_runs.entry(role).or_default();
             if *cursor >= 64 { return None; }
             *cursor += 1;
@@ -264,7 +491,7 @@ pub(super) fn varying_uniform(device: &Device, queue: &wgpu::Queue, role: &'stat
             .then_some((key, None))
     })??;
     if let Some((buffer, changed)) = old {
-        if changed { queue.write_buffer(&buffer, 0, data); }
+        if changed { queue.census_write_buffer(&buffer, 0, data); }
         return Some(buffer);
     }
     let buffer = device.census_create_buffer_init(&BufferInitDescriptor {
@@ -329,7 +556,7 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
         return device.census_create_buffer(desc);
     };
     if let Some(buffer) = old {
-        if buffer.usage() == desc.usage && buffer.size() >= desc.size {
+        if buffer.usage().contains(desc.usage) && buffer.size() >= desc.size {
             return buffer;
         }
         forget(device, &buffer);
@@ -405,6 +632,59 @@ mod tests {
     use super::super::WgpuBackend;
 
     #[test]
+    fn phase_transfer_keeps_only_compatible_retired_planes() {
+        let Some(gpu) = WgpuBackend::new() else { return; };
+        let device = &gpu.device;
+        let _owner = export_phases(device);
+        let make = |slot, size| acquire(device, slot, &BufferDescriptor {
+            label: Some("phase_test"),
+            size,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let original = {
+            let _first = begin_export(device, 128);
+            let value = make(Slot::Temp0, 64);
+            retire(device, Slot::Temp0, &value);
+            value
+        };
+        {
+            let _suffix = begin_export(device, 256);
+            let second = make(Slot::Temp0, 128);
+            assert_eq!(original, second);
+            retire(device, Slot::Temp0, &second);
+        }
+        {
+            let _small = begin_export(device, 64);
+            let third = make(Slot::Temp0, 64);
+            assert_ne!(original, third);
+            assert_eq!(third.size(), 64);
+        }
+    }
+
+    #[test]
+    fn resident_field_requires_budgeted_scope_and_exact_sampled_bytes() {
+        let Some(gpu) = WgpuBackend::new() else { return; };
+        if !gpu.mappable_primary_buffers() { return; }
+        let device = &gpu.device;
+        let mut values = [0.0; 5*3*3];
+        let lookup = |data: &[f32], crop, enlarger| resident_field(device, enlarger,
+            &crate::DiffusionScatteredGpu { field: data, small_w:5, small_h:3, d:4, p_s:0.2,
+                band_y0:0, band_x0:0, crop:[0,0,5,3] }, crop);
+        let top = [0,0,2,2];
+        assert!(lookup(&values, top, false).is_none());
+        let _owner = export_phases(device);
+        let _scope = begin_export(device, 1024);
+        let first = lookup(&values, top, false).unwrap();
+        assert_ne!(lookup(&values, top, true).unwrap(), first);
+        values[44] = -0.;
+        assert_eq!(lookup(&values, top, false).unwrap(), first);
+        assert!(lookup(&values, [3,1,2,2], false).is_none());
+        assert!(lookup(&values, top, false).is_none());
+        assert!(lookup(&values, top, true).is_some());
+    }
+
+    #[test]
     fn independent_backend_devices_cannot_resume_each_others_surfaces() {
         let Some(first) = WgpuBackend::new() else { return; };
         let Some(second) = WgpuBackend::new() else { return; };
@@ -445,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_groups_require_live_handles_and_reject_partial_views() {
+    fn scoped_groups_key_live_handles_by_exact_view() {
         let Some(gpu) = WgpuBackend::new() else {
             assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
             return;
@@ -468,12 +748,18 @@ mod tests {
                 }, count: None,
             }],
         });
-        let make = |buf: &Buffer, size| bind_group(device, &wgpu::BindGroupDescriptor {
+        let make_view = |buf: &Buffer, offset, size| bind_group(device, &wgpu::BindGroupDescriptor {
             label: None, layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(
-                wgpu::BufferBinding {buffer: buf, offset: 0, size}) }],
+                wgpu::BufferBinding {buffer: buf, offset, size}) }],
         });
+        let make = |buf: &Buffer, size| make_view(buf, 0, size);
         let group = make(&first, None);
+        let partial = wgpu::BufferSize::new(48);
+        assert_eq!(make(&first, partial), make(&first, partial));
+        assert_ne!(make(&first, partial), make_view(&first, 256, partial));
+        assert_eq!(make_view(&first, 256, partial), make_view(&first, 256, partial));
+        assert_ne!(make(&first, partial), make(&first, wgpu::BufferSize::new(64)));
         assert_eq!(group, make(&first, None));
         assert_ne!(group, make(&first, wgpu::BufferSize::new(48)));
         let foreign = device.create_buffer(&desc);

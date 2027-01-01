@@ -469,7 +469,7 @@ pub struct Engine {
     /// and re-parsing them on every preview frame is pure I/O overhead. Keyed by
     /// stock name; the bundled catalog is small and bounded.
     profile_cache:Mutex<HashMap<String,Arc<Profile>>>,
-    cache_revision:Mutex<Option<String>>,
+    cache_revision:Mutex<Option<CacheRevision>>,
     /// Session pipeline cache. `Pipeline::new_with_spectral` rebuilds the spectral
     /// tc LUT and per-stock calibration on every call, which is the dominant
     /// per-frame CPU cost when scrubbing. The built pipeline is a pure function of
@@ -584,7 +584,7 @@ pub fn set_refined_cache_budget(id:i64,bytes:u64)->Result<()> {
 pub fn destroy(id:i64) {
     if let Ok(mut registry)=engines().lock() {if let Some(engine)=registry.remove(&id) {engine.destroyed.store(true,Ordering::Release);engine.cancel_generation.fetch_add(1,Ordering::AcqRel);engine.prepared_spectral_cache.clear();if let Ok(mut cache)=engine.preview_stage_cache.lock(){cache.configure(0);}if let Ok(mut cache)=engine.refined_cache.lock(){cache.configure(0);}}}
 }
-pub const PREPARED_ASSET_BUDGET_BYTES:u64=8*1024*1024;
+pub const PREPARED_ASSET_BUDGET_BYTES:u64=20*1024*1024;
 /// Must be called outside native render work: acquiring the same non-reentrant
 /// render_lock recursively would deadlock. All production users of cached_pipeline
 /// are bounded by the four JNI preview entrypoints' render_lock guard. RenderOutput
@@ -699,11 +699,63 @@ pub(crate) fn encoded_reuse_probe(use_gpu:bool)->Option<serde_json::Value> {
 /// A submitted command alone is not success: only validated completed output is active.
 #[cfg(feature = "adreno-gpu")]
 pub(crate) fn resident_diagnostics(gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,batches:u64,stage:&'static str)->crate::adreno::GpuDiagnostics {
-    crate::adreno::GpuDiagnostics {requested:true,active:batches>0,available:gpu.is_healthy(),adapter:gpu.adapter_name().to_owned(),backend:"wgpu",accelerated_stage:stage,gpu_batches:batches,cpu_fallbacks:0,reason:if stage=="tiled-chain"{"approximate_tiled_chain"}else if stage=="banded-chain"{"approximate_banded_chain"}else{"approximate_resident_chain"}.into(),startup_self_test_passed:false,numeric_guard_passed:true}
+    crate::adreno::GpuDiagnostics {requested:true,active:batches>0,available:gpu.is_healthy(),adapter:gpu.adapter_name().to_owned(),backend:"wgpu",accelerated_stage:stage,gpu_batches:batches,bind_groups:None,cpu_fallbacks:0,reason:if stage=="tiled-chain"{"approximate_tiled_chain"}else if stage=="banded-chain"{"approximate_banded_chain"}else{"approximate_resident_chain"}.into(),startup_self_test_passed:false,numeric_guard_passed:true}
 }
+// The installer writes an immutable marker and replaces it by rename. The
+// marker identity is only a read-through key for this engine, never the
+// content identity used by the image or checkpoint caches.
+#[derive(Clone, Copy, PartialEq)]
+struct MarkerStamp([u64; 7]);
+
+impl MarkerStamp {
+    fn read(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.ino() != 0 {
+                return Some(Self([meta.dev(), meta.ino(), meta.len(),
+                    meta.mtime() as u64, meta.mtime_nsec() as u64,
+                    meta.ctime() as u64, meta.ctime_nsec() as u64]));
+            }
+        }
+        let _ = meta;
+        None
+    }
+}
+
+struct CacheRevision {
+    selected: String,
+    marker: Option<MarkerStamp>,
+    manifest: Arc<str>,
+}
+
+fn installed_marker(path: &Path, cached: Option<&CacheRevision>) -> Result<(Option<MarkerStamp>, Arc<str>)> {
+    use std::{fs, io::Read};
+    const LIMIT: u64 = 1024 * 1024;
+    let unavailable = || EngineError::new("MISSING_DATA", "Bundled data manifest unavailable");
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= LIMIT => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, "".into())),
+        _ => return Err(unavailable()),
+    };
+    let stamp = MarkerStamp::read(&meta);
+    if let Some(previous) = cached.filter(|p| stamp.is_some() && p.marker == stamp) {
+        return Ok((stamp, previous.manifest.clone()));
+    }
+    let file = fs::File::open(path).map_err(|_| unavailable())?;
+    let mut manifest = String::new();
+    (&file).take(LIMIT + 1).read_to_string(&mut manifest).map_err(|_| unavailable())?;
+    if manifest.len() as u64 > LIMIT
+        || MarkerStamp::read(&file.metadata().map_err(|_| unavailable())?) != stamp
+        || MarkerStamp::read(&fs::symlink_metadata(path).map_err(|_| unavailable())?) != stamp {
+        return Err(unavailable());
+    }
+    Ok((stamp, manifest.into()))
+}
+
 /// Metadata revisions are cheap to verify and prevent reusing cached scientific
 /// assets after an installer has replaced the data snapshot on this handle.
-fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<String> {
+fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<Arc<str>> {
     // `none` is a synthetic omitted medium, not an installed profile file.
     // Keep role/selection identity so toggling either medium invalidates caches,
     // while still requiring all real profiles and shared scientific assets.
@@ -720,29 +772,16 @@ fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<String> {
         let changed=meta.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok()).map(|v|v.as_nanos());
         use std::fmt::Write;write!(&mut revision,"{name}:{}:{changed:?};",meta.len()).map_err(|_|EngineError::new("INTERNAL_ERROR","Cache revision unavailable"))?;
     }
-    // Installer commits this content-hash manifest last. It covers scientific
-    // assets beyond the two selected profiles and the main spectral LUT. Keep
-    // exact bytes, not only size/mtime, so same-size version changes invalidate.
-    let installed = match std::fs::File::open(engine.data_dir.join(".prepared-v2")) {
-        Ok(file)=>{
-            use std::io::Read;
-            let mut manifest=String::new();file.take(1024*1024+1).read_to_string(&mut manifest)
-                .map_err(|_|EngineError::new("MISSING_DATA","Bundled data manifest unreadable"))?;
-            if manifest.len()>1024*1024{return Err(EngineError::new("MISSING_DATA","Bundled data manifest too large"));}
-            revision.push_str("manifest:");revision.push_str(&manifest);
-            manifest
-        }
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>String::new(), // host scientific fixtures
-        Err(_)=>return Err(EngineError::new("MISSING_DATA","Bundled data manifest unavailable")),
-    };
-    let mut prior=engine.cache_revision.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Cache revision unavailable"))?;
-    if prior.as_ref()!=Some(&revision) {
+    let mut prior = engine.cache_revision.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Cache revision unavailable"))?;
+    let (marker, installed) = installed_marker(&engine.data_dir.join(".prepared-v2"), prior.as_ref())?;
+    if !prior.as_ref().is_some_and(|p| p.selected == revision &&
+        (Arc::ptr_eq(&p.manifest, &installed) || p.manifest == installed)) {
         engine.preview_stage_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Preview cache unavailable"))?.invalidate();
         engine.refined_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Refined cache unavailable"))?.invalidate();
         engine.profile_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Profile cache unavailable"))?.clear();
         *engine.pipeline_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Pipeline cache unavailable"))?=None;
-        *prior=Some(revision);
     }
+    *prior = Some(CacheRevision { selected: revision, marker, manifest: installed.clone() });
     Ok(installed)
 }
 /// Load a stock profile, serving repeats from the per-engine session cache so a
@@ -863,7 +902,6 @@ pub(crate) fn render_picker(
         rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .thread_name(|i| format!("film-picker-{i}"))
-            .start_handler(|_| crate::export_execution::lower_export_thread_priority())
             .build().ok()
     }).as_ref().ok_or_else(|| EngineError::new("UNAVAILABLE", "Picker workers unavailable"))?;
     pool.install(|| render(engine, generation, input, width, height, params))
@@ -979,9 +1017,9 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                             ||check_cancellation(engine,generation).is_ok())?;
                         if spektrafilm_gpu::finite_f32(&taps.film_log)
                             && spektrafilm_gpu::finite_f32(&taps.corrected_density) {
-                            film_log_candidate=Some(FilmLog{key:film_log_key.as_ref()?.clone(),values:taps.film_log});
+                            film_log_candidate=Some(FilmLog{key:film_log_key.as_ref()?.clone(),values:taps.film_log.into()});
                             #[cfg(test)] film_log_candidate_test_checkpoint();
-                            density_candidate=Some(FilmLog{key:density_key.as_ref()?.clone(),values:taps.corrected_density});
+                            density_candidate=Some(FilmLog{key:density_key.as_ref()?.clone(),values:taps.corrected_density.into()});
                             #[cfg(test)] density_candidate_test_checkpoint();
                         }
                         // One pass has no independent prefix or suffix timer.
@@ -993,7 +1031,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                         if let Some(log)=pipe.tap_gpu_film_log_preview_controlled(image.get_or_init(widen),gpu,||check_cancellation(engine,generation).is_ok()) {
                             let values:Vec<f32>=log.data.iter().map(|v|*v as f32).collect();
                             if spektrafilm_gpu::finite_f32(&values) {
-                                film_log_candidate=Some(FilmLog{key:film_log_key.as_ref().unwrap().clone(),values});
+                                film_log_candidate=Some(FilmLog{key:film_log_key.as_ref().unwrap().clone(),values:values.into()});
                             }
                         }
                         film_log_prefix_ms=at.elapsed().as_secs_f64()*1000.;
@@ -1006,7 +1044,7 @@ pub fn render(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,pa
                                 if let Some(density)=pipe.tap_gpu_corrected_density_preview_controlled(&log.values,width,height,gpu,||check_cancellation(engine,generation).is_ok()) {
                                     let values:Vec<f32>=density.data.iter().map(|v|*v as f32).collect();
                                     if spektrafilm_gpu::finite_f32(&values) {
-                                        density_candidate=Some(FilmLog{key:density_key.as_ref().unwrap().clone(),values});
+                                        density_candidate=Some(FilmLog{key:density_key.as_ref().unwrap().clone(),values:values.into()});
                                         #[cfg(test)] density_candidate_test_checkpoint();
                                     }
                                 }
@@ -1370,7 +1408,7 @@ pub fn export(engine:&Engine,generation:u64,input:&str,output:&str,width:i32,hei
             runtime.camera.preview_metered_ev=frame.resolve_export_meter(&meter,params,||execution.checkpoint(||check_cancellation(engine,generation).is_err()))?;
         }
         let allow_committed = params.allow_committed_output_path && checkpoint.is_some();
-        let run=||crate::streamed::export_file_checkpointed_managed(&execution,&engine.data_dir,&params.film_stock,&params.paper_stock,runtime,&input,&output,&scratch,checkpoint.as_deref(),allow_committed,width as u32,height as u32,params.memory_budget_mi_b,params.brightness_ev,params.use_gpu,||execution.checkpoint(||check_cancellation(engine,generation).is_err()),|event|progress_update_export(engine,event));
+        let run=||crate::streamed::export_file_checkpointed_managed(&execution,&engine.prepared_spectral_cache,&engine.data_dir,&params.film_stock,&params.paper_stock,runtime,&input,&output,&scratch,checkpoint.as_deref(),allow_committed,width as u32,height as u32,params.memory_budget_mi_b,params.brightness_ev,params.use_gpu,||execution.checkpoint(||check_cancellation(engine,generation).is_err()),|event|progress_update_export(engine,event));
         #[cfg(feature="adreno-gpu")]
         {crate::export_reuse::with_disk_reserve(params.export_reuse_reserve_bytes,run)}
         #[cfg(not(feature="adreno-gpu"))]
@@ -1999,6 +2037,29 @@ mod encoded_reuse_probe_tests {
     impl Drop for Owner {fn drop(&mut self){destroy(self.0);}}
     fn input(w:u32,h:u32)->Vec<f32>{(0..w*h*3).map(|i|0.005+((i*31+7)%257)as f32/800.).collect()}
     fn assert_pixels(a:&[f32],b:&[f32]){assert_eq!(a.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),b.iter().map(|v|v.to_bits()).collect::<Vec<_>>());assert_eq!(linear_srgb_to_rgba8(a),linear_srgb_to_rgba8(b));}
+    #[test]
+    fn installed_marker_recognizes_same_length_atomic_replacement() {
+        let dir = std::env::temp_dir().join(format!("marker-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join(".prepared-v2");
+        std::fs::write(&path, "assets-v2:a").unwrap();
+        let (marker, manifest) = installed_marker(&path, None).unwrap();
+        let prior = CacheRevision { selected: String::new(), marker, manifest };
+        let (_, hit) = installed_marker(&path, Some(&prior)).unwrap();
+        if marker.is_some() { assert!(Arc::ptr_eq(&hit, &prior.manifest)); }
+        let temp = dir.join("next");
+        std::fs::write(&temp, "assets-v2:b").unwrap();
+        std::fs::rename(temp, &path).unwrap();
+        let (_, updated) = installed_marker(&path, Some(&prior)).unwrap();
+        assert_eq!(&*updated, "assets-v2:b");
+        std::fs::File::create(&path).unwrap().set_len(1024 * 1024 + 1).unwrap();
+        assert!(installed_marker(&path, Some(&prior)).is_err());
+    }
     #[test] fn omitted_profiles_survive_mobile_cache_revision_and_render() {
         let owner=Owner::new();let e=get(owner.0).unwrap();
         assert!(!e.data_dir.join("profiles/none.json").exists());

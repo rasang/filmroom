@@ -18,7 +18,7 @@ Generated DNG fixtures and their generation script are newly authored synthetic 
 
 ## Output encoders
 
-- `jpeg-encoder = 0.7.1`, Volker Ströbel: `(MIT OR Apache-2.0) AND IJG`. Complete license texts and published source are included. **This software is based in part on the work of the Independent JPEG Group.** Encoder uses baseline interleaved 4:4:4 rows; progressive/optimized-Huffman alternatives are deliberately disabled to avoid full-frame DCT storage.
+- `jpeg-encoder = 0.7.1`, Volker Ströbel: `(MIT OR Apache-2.0) AND IJG`. Complete license texts and locally modified source are included. **This software is based in part on the work of the Independent JPEG Group.** Filmroom uses baseline interleaved 4:4:4 rows with reusable restart interval encoding, sparse AC coding and ARM64 SIMD. The build uses the checked-in vendor source and checksums.
 - `tiff = 0.11.3`, The image-rs Developers: MIT. Source/license included; uncompressed RGB16 strips only in this adapter.
 - `moxcms = 0.8.1`, source/license included: generates the standard sRGB ICC profile directly using `ColorProfile::new_srgb().encode()`. No external ICC files or personal metadata are used.
 

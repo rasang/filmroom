@@ -759,4 +759,67 @@ fn profile_corrections_false_disables_embedded_dng_lens_opcodes_but_keeps_tone_c
     }
 }
 
-
+#[test]
+fn disjoint_bayer_gains_and_phase_lut_match_sequential_sdk_rounding() {
+    // Odd dimensions exercise distinct gain-map origins and partial tiles.
+    let (w, h) = (1059u32, 1041u32);
+    let mut image = fs::read(fixture("RGGB.dng")).unwrap();
+    let offset = image.len() as u32;
+    for i in 0..w * h {
+        image.extend_from_slice(&((i.wrapping_mul(1209) % 4168) as u16).to_le_bytes());
+    }
+    for (tag, n) in [(256, w), (257, h), (273, offset), (278, h), (279, w * h * 2)] {
+        image = scale::replace(image, tag, 4, 1, n.to_le_bytes().to_vec());
+    }
+    let gain = |y: u32, x: u32, values: [f32; 6]| {
+        let mut data: Vec<u8> = [y, x, h, w, 0, 1, 2, 2, 2, 3]
+            .into_iter().flat_map(u32::to_be_bytes).collect();
+        data.extend([1., 0.5, 0., 0.].into_iter().flat_map(f64::to_be_bytes));
+        data.extend(1u32.to_be_bytes());
+        data.extend(values.into_iter().flat_map(f32::to_be_bytes));
+        opcode_record(9, 0x01030000, 0, &data)
+    };
+    let mut records: Vec<_> = (0..4).map(|p| {
+        gain(p / 2, p % 2, [0.7123 + p as f32 / 21., 1.123, 1.2231, 1.371, 1.2222, 1.731])
+    }).collect();
+    let render = |input: Vec<u8>, ops: &[Vec<u8>]| {
+        let op2 = opcode_list(ops);
+        let bytes = scale::replace(input, 51009, 7, op2.len() as u32, op2);
+        let path = temp("phase-map.dng");
+        let out = temp("phase-map.rgb");
+        fs::write(&path, bytes).unwrap();
+        let _ = fs::remove_file(&out);
+        decode(&path, &out, &Budget::default(), &AtomicBool::new(false)).unwrap();
+        let rgb = fs::read(&out).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_file(out).unwrap();
+        rgb
+    };
+    let fast = render(image.clone(), &records);
+    assert_eq!(fast.len(), (w * h * 12) as usize);
+    // Surround the run by distinct opcodes that cannot commute with the
+    // gains. Both the order and the intermediate quantization must survive.
+    let mixed = |ops: &[Vec<u8>]| {
+        let curve = |coeff: [f64; 3]| {
+            let mut data: Vec<u8> = [0, 0, h, w, 0, 1, 1, 1, 2]
+                .into_iter().flat_map(u32::to_be_bytes).collect();
+            data.extend(coeff.into_iter().flat_map(f64::to_be_bytes));
+            opcode_record(8, 0x01030000, 0, &data)
+        };
+        let mut all = vec![curve([0.03, 0.76, 0.11])];
+        all.extend_from_slice(ops);
+        all.push(curve([0.02, 0.89, 0.01]));
+        all
+    };
+    let ordered = render(image.clone(), &mixed(&records));
+    assert!(fast != ordered);
+    // An overlapping fifth map forces separate SDK Apply calls. Zero spatial
+    // black deltas also select the SDK linearizer without changing pixels.
+    records.push(gain(0, 0, [1.; 6]));
+    let deltas = scale::rational(&vec![(0, 1); h as usize]);
+    let reference_image = scale::replace(image, 50716, 10, h, deltas);
+    let reference = render(reference_image.clone(), &records);
+    assert!(fast == reference, "Bayer phase or interpolation drift");
+    let reference = render(reference_image, &mixed(&records));
+    assert!(ordered == reference, "mixed OpcodeList2 changed gain order or rounding");
+}

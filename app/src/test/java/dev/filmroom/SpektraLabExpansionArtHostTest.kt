@@ -26,6 +26,9 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk=[35])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class SpektraLabExpansionArtHostTest {
+    private val archived = ArchivedToolbarBorders()
+    @org.junit.After fun releaseArchivedFrames() = archived.close()
+
     private val app get() = RuntimeEnvironment.getApplication()
     private fun sha(data:ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).joinToString(""){"%02x".format(it)}
 
@@ -138,7 +141,7 @@ class SpektraLabExpansionArtHostTest {
                     assertEquals(if(white || reversal) 0xffffff else 0,frame.appearance!!.holeMatteSrgb)
                     assertNotNull(Reviewed135ImprintGeometry.layout(frame))
                     BorderCatalog.verifySnapshot(frame)
-                    val raster=worker.submit<dev.filmroom.border.BorderRaster>{BorderCatalog.resolve(frame)}.get()
+                    val raster=worker.submit<dev.filmroom.border.BorderRaster>{archived.resolve(frame)}.get()
                     assertEquals(id,raster.stock)
                     raster.validate(frame)
                     val centerX=frame.frameOriginX+19.0*frame.pixelsPerMm
@@ -179,7 +182,7 @@ class SpektraLabExpansionArtHostTest {
         assertTrue(runCatching { BorderCatalog.snapshot("fujifilm_velvia_50",360,240,360,240,
             CompositionTransform(),true,"print") }.isFailure)
         for(d in SpektraLab135Definitions.definitions.distinctBy{it.assetPath}) {
-            val data=app.assets.open(d.assetPath).use{it.readBytes()}
+            val data=archivalBorderFixture(d.assetPath).use{it.readBytes()}
             assertEquals(d.spec.sha256,sha(data))
             assertEquals(d.spec.encodedBytes,data.size)
             StraightAlphaBorderLoader.validateEncoding(data,d.spec.encoding)
@@ -207,7 +210,7 @@ class SpektraLabExpansionArtHostTest {
         assertTrue(runCatching { BorderCatalog.verifySnapshot(frame.copy(appearance=null)) }.isFailure)
         val worker = Executors.newSingleThreadExecutor()
         try {
-            val raster=worker.submit<dev.filmroom.border.BorderRaster>{BorderCatalog.resolve(frame)}.get()
+            val raster=worker.submit<dev.filmroom.border.BorderRaster>{archived.resolve(frame)}.get()
             fun px(x:Double)=frame.frameOriginX+x*frame.pixelsPerMm
             fun py(y:Double)=frame.frameOriginY+y*frame.pixelsPerMm
             assertEquals(1.0,raster.holeCoverage(frame,px(180.0),py(454.0)),1e-9)
@@ -245,8 +248,8 @@ class SpektraLabExpansionArtHostTest {
                 assertEquals(0xffffff,withoutPreference.appearance!!.holeMatteSrgb)
                 // The preference is part of frozen metadata, never a change of pixel geometry or asset selection.
                 assertEquals(withPreference,withoutPreference.copy(appearance=withPreference.appearance))
-                val raster=pool.submit<dev.filmroom.border.BorderRaster>{BorderCatalog.resolve(withPreference)}.get()
-                val otherRaster=pool.submit<dev.filmroom.border.BorderRaster>{BorderCatalog.resolve(withoutPreference)}.get()
+                val raster=pool.submit<dev.filmroom.border.BorderRaster>{archived.resolve(withPreference)}.get()
+                val otherRaster=pool.submit<dev.filmroom.border.BorderRaster>{archived.resolve(withoutPreference)}.get()
                 val width=withPreference.outputWidth
                 val height=withPreference.outputHeight
                 val withPreview=android.graphics.Bitmap.createBitmap(width,height,android.graphics.Bitmap.Config.ARGB_8888)
@@ -294,7 +297,7 @@ class SpektraLabExpansionArtHostTest {
                 assertEquals(if(portrait)18.67/24.92 else 24.92/18.67,s.composition.targetAspect!!,1e-12)
                 val frozen=dev.filmroom.border.BorderSnapshot.fromJson(s.json())
                 assertEquals(s,frozen)
-                val r=pool.submit<dev.filmroom.border.BorderRaster>{BorderCatalog.resolve(frozen)}.get()
+                val r=pool.submit<dev.filmroom.border.BorderRaster>{archived.resolve(frozen)}.get()
                 for(mmX in listOf(3.407,31.568)) for(mmY in listOf(2.37,7.11,11.85,16.59)) {
                     val x=s.frameOriginX + (if(portrait)1138 - mmY*60 else mmX*60)*scale
                     val y=s.frameOriginY + (if(portrait)mmX*60 else mmY*60)*scale
@@ -324,7 +327,7 @@ class SpektraLabExpansionArtHostTest {
                 assertEquals(format,s.mediumFormat)
                 assertEquals(portrait,s.mediumPortrait)
                 assertEquals(410.0,s.stripCenterMm!!,1e-10)
-                val r=pool.submit<dev.filmroom.border.BorderRaster>{BorderCatalog.resolve(s)}.get()
+                val r=pool.submit<dev.filmroom.border.BorderRaster>{archived.resolve(s)}.get()
                 assertEquals(s.assetVersion,r.version)
                 assertTrue(s.assetVersion.startsWith("mf120-v12-velvia50-"))
                 r.validate(dev.filmroom.border.BorderSnapshot.fromJson(s.json()))

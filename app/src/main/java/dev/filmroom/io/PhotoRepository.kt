@@ -39,6 +39,9 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -612,6 +615,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         val scratchDir=dev.filmroom.codec.CodecExportScope.workDirectory(input)
         val encoded=File(scratchDir,"codec-output-${UUID.randomUUID()}.${format.extension}")
         var gainMap:File?=null
+        var preserved:File?=null
         try{
             val gainRange=if(cameraHdr!=null || hdrSource!=null) {
                 val prefix=if(cameraHdr!=null)"codec-output-" else "hdr-gain-"
@@ -636,38 +640,34 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             // This is the only cache boundary: complete encoder output, before any capture/GPS/time EXIF.
             currentCoroutineContext().ensureActive()
             val payloadValid = dev.filmroom.export.EncodedPayloadProof.valid(report,encoded,width,height,format,outputColorSpace)
-            var payloadStaged = false
-            if(gainMap!=null && payloadValid) {
-                onEncodedPayload(encoded)
-                payloadStaged = true
-            }
-            currentCoroutineContext().ensureActive()
-            // Insert EXIF before the JPEG/R index fixes the byte offsets of both images.
+            var cacheInput=encoded.takeIf {payloadValid && gainMap==null}
+            // The fallback injector replaces the path atomically. Keep an
+            // immutable link to the bare encoder output, never a metadata-
+            // bearing image. If linking is unavailable just skip caching.
             val layout=if(gainMap==null)
                 prepareMetadataStream(encoded,format,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,beforeFallbackMutate={
-                    if (payloadValid && !payloadStaged) {
-                        onEncodedPayload(encoded)
-                        payloadStaged = true
+                    cacheInput=null
+                    if(payloadValid && encoded.length() in 1L..dev.filmroom.export.EncodedPayloadCache.MAX_BYTES) {
+                        val link=File(scratchDir,"codec-output-${UUID.randomUUID()}.${format.extension}")
+                        try {
+                            java.nio.file.Files.createLink(link.toPath(),encoded.toPath())
+                            preserved=link
+                            cacheInput=link
+                        } catch(_:Exception) { /* optional */ }
                     }
                 },issue=metadataIssue)
             else {
                 applyMetadata(encoded,ExportFormat.JPEG,photoMetadata,width,height,outputColorSpace,exportMillis,onMetadataWarning,metadataIssue)
                 null
             }
-            val result = exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic){out,job->
+            return@run exportEncoded(width,height,format,dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_8f8660561ea5),committed,onCleanupUncertain,onPrepared,exportMillis,photoMetadata.mediaStoreCaptureTimeMillis(),gpsMetadata=photoMetadata,onGpsDiagnostic=gpsDiagnostic,
+                afterCommit=cacheInput?.let{source -> suspend {onEncodedPayload(source)}}){out,job->
                 val gain=gainMap
                 if(gain!=null)UltraHdrJpeg.write(encoded,gain,checkNotNull(gainRange),out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
                 else checkNotNull(layout).writeTo(out,{job.ensureActive()}){d,t->onWork("copy",d,t,false)}
                 true
             }
-            // Fast path leaves `encoded` untouched (streamPlan); stage after gallery commit so USER_COMMIT is immediate.
-            if(gainMap==null && payloadValid && !payloadStaged && currentCoroutineContext().isActive) {
-                try { onEncodedPayload(encoded) }
-                catch (c: CancellationException) { throw c }
-                catch (_: Throwable) {}
-            }
-            return@run result
-        }finally{encoded.delete();gainMap?.delete()}
+        }finally{encoded.delete();preserved?.delete();gainMap?.delete()}
     }
 
     private suspend fun encodeCameraGain(
@@ -794,7 +794,9 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                             file.buffered().use { output ->
                                 val bytes=ByteArray(256*1024);var written=0L;onProgress(0,expected)
                                 while(true){job.ensureActive();val n=input.read(bytes);if(n<0)break;output.write(bytes,0,n);written+=n;onProgress(written,expected)}
-                                output.flush();file.fd.sync()
+                                output.flush()
+                                // An export job can resume from this input after process death.
+                                file.channel.force(false)
                             }
                         }
                     }
@@ -926,6 +928,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         captureTimeMillis: Long? = null,
         gpsMetadata: PhotoMetadata? = null,
         onGpsDiagnostic: (GpsDiagnosticInfo) -> Unit = {},
+        afterCommit: (suspend () -> Unit)? = null,
         writeEncoded: (OutputStream, CoroutineContext) -> Boolean,
     ): ExportResult = withContext(Dispatchers.IO) {
         val job = currentCoroutineContext()
@@ -955,18 +958,20 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             uri = resolver.insert(if(format==ExportFormat.TIFF16) MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
                 ?: throw IOException("MediaStore did not create an output")
             activePending.add(uri.toString())
-            // Synchronous journal write before encoding: stop if it cannot be made durable.
-            if (!rememberPending(uri.toString())) throw IOException("Could not record pending export")
-            resolver.openOutputStream(uri, "w")?.use { raw ->
-                // MediaStore can return an unbuffered descriptor. Coalesce small
-                // metadata and PNG writes, keeping cancellation on every call.
-                // Flush before pending-row commit.
-                val output = CancellationOutputStream(raw,job)
-                val encoded = writeEncoded(output, job)
-                job.ensureActive()
-                if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")
-                output.flush()
-            } ?: throw IOException("MediaStore did not open output")
+            // Overlap durable registration with the MediaStore binder open.
+            // No image byte is written until the journal is durable. Scope
+            // completion also orders failed opens before journal cleanup.
+            coroutineScope {
+                val registered=async(Dispatchers.IO) { rememberPending(uri.toString()) }
+                resolver.openOutputStream(uri, "w")?.use { raw ->
+                    if (!registered.await()) throw IOException("Could not record pending export")
+                    val output = CancellationOutputStream(raw,job)
+                    val encoded = writeEncoded(output, job)
+                    job.ensureActive()
+                    if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")
+                    output.flush()
+                } ?: throw IOException("MediaStore did not open output")
+            }
             job.ensureActive()
             result = ExportResult(uri, filename, width, height, format.mimeType)
             // Persist the task→row link before publishing: process death cannot duplicate a saved image.
@@ -977,6 +982,15 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             committed = true
             // A UI callback failure must not relabel an already saved photo as an IO failure.
             runCatching { onCommitted(checkNotNull(result)) }
+            // Start optional staging only after USER_COMMIT and overlap the
+            // provider read-back. Structured completion keeps the source alive.
+            if(afterCommit!=null)launch(Dispatchers.IO) {
+                try {afterCommit()}
+                catch(c:CancellationException){throw c}
+                catch(_:Exception){}
+                catch(_:LinkageError){}
+                catch(_:OutOfMemoryError){}
+            }
             // Commit first, then forget. If forgetting fails, startup sees finalized
             // and preserves the saved photo. No rollback after the commit point.
             forgetPending(uri.toString())

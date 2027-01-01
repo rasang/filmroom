@@ -224,7 +224,7 @@ impl FujiRaw {
         drop(self.source);
         if cancel.load(Ordering::Relaxed){return Err(err("CANCELLED","decode"));}
         let d=&self.camera.development;
-        let out=OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;
+        let out=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;
         let mut guard=OutputGuard(output,false);
         let rc=unsafe{libc::posix_fallocate(out.as_raw_fd(),0,probe.output_bytes as libc::off_t)};
         if rc!=0{return Err(io_error(std::io::Error::from_raw_os_error(rc),"spool"));}
@@ -257,7 +257,7 @@ impl FujiRaw {
         pool.install(||sink.finish(d,&out,cancel))?;
         if cancel.load(Ordering::Relaxed){return Err(err("CANCELLED","spool"));}
         if self.identity!=crate::nikon_he::Identity::read(&self.file)?{return Err(invalid());}
-        out.sync_all().map_err(|e|io_error(e,"spool"))?;guard.1=true;Ok((probe,admission))
+        out.sync_data().map_err(|e|io_error(e,"spool"))?;guard.1=true;Ok((probe,admission))
     }
 }
 fn unpack_row(p:&Plan,encoded:&[u8],row:&mut [u16])->Result<()> {

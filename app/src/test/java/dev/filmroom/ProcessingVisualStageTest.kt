@@ -3,6 +3,7 @@ package dev.filmroom
 import dev.filmroom.diagnostics.NativePhase
 import dev.filmroom.ui.ProcessingVisualStage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProcessingVisualStageTest {
@@ -71,11 +72,19 @@ class ProcessingVisualStageTest {
             "grain_blur" to ProcessingVisualStage.GRAIN,
             "printing_scanning" to ProcessingVisualStage.PRINTING,
             "scan_sharpen" to ProcessingVisualStage.PRINTING,
+            // A GPU phase name alone cannot place the chain on visual steps 3–6.
+            // GpuExportPresentation projects those only from the measured work counter.
+            "gpu_full_chain" to ProcessingVisualStage.PROCESSING,
+            "gpu_banded_chain" to ProcessingVisualStage.PROCESSING,
+            "gpu_tiled_chain" to ProcessingVisualStage.PROCESSING,
+            "gpu_diffusion_prepass" to ProcessingVisualStage.PROCESSING,
             "complete" to ProcessingVisualStage.PROCESSING,
         )
         assertEquals(expected.keys, NativePhase.entries.map { it.id }.toSet())
         NativePhase.entries.forEach { phase ->
             val stage = requireNotNull(expected[phase.id]) { "Missing visual coverage for ${phase.id}" }
+            assertTrue(phase.id, phase.chinese.isNotBlank())
+            assertEquals(phase.id, stage, ProcessingVisualStage.fromNativePhase(phase))
             assertEquals(phase.id, stage, ProcessingVisualStage.fromMessage("本机处理 · ${phase.chinese} · 可取消"))
         }
     }

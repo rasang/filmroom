@@ -59,5 +59,8 @@ internal class PreparedAssetsOwner(
     }
     fun retire()=synchronized(lock){retireLocked()}
     override fun close()=synchronized(lock){closed=true;retireLocked()}
-    companion object { const val BYTES=8L*1024*1024 }
+    companion object {
+        const val CALIBRATION_BYTES=8L*1024*1024
+        const val BYTES=CALIBRATION_BYTES + 12L*1024*1024 // decoded spectral upsampling table
+    }
 }

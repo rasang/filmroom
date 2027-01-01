@@ -12,6 +12,11 @@ class EncodedSourceHashTest {
         try {block(File(dir,"input").apply{writeBytes(ByteArray(12){it.toByte()})})}
         finally {dir.deleteRecursively()}
     }
+    @Test fun admittedLargeLinearSourcesHaveAScaledButBoundedDeadline() {
+        assertEquals(1_000_000_000L,EncodedSourceHash.budgetNanos(12))
+        assertEquals(5_000_000_000L,EncodedSourceHash.budgetNanos(6144L*8192*12))
+        assertEquals(14_000_000_000L,EncodedSourceHash.budgetNanos(1_800_000_000L))
+    }
     @Test fun largeLinearAdmissionUsesExactExistingImageBounds() {
         for(kind in listOf("LINEAR","LINEAR_SOURCE","RAW")) {
             assertEquals(600_000_000L,EncodedSourceHash.sourceLimit(kind,10000,5000,600_000_000L))

@@ -74,10 +74,15 @@ class DetailSourceFactory(
         sourceDirectory.listFiles()?.filter { it.name.matches(Regex("grid-[a-f0-9-]{36}")) && it.isDirectory && it.canonicalFile==it.absoluteFile }?.forEach { dir ->
             val marker=File(dir,".owned-detail-source-v1");val lease=File(dir,".lease")
             if(marker.isFile && marker.canonicalFile==marker.absoluteFile && marker.length()==18L && marker.readText()=="filmroom-detail-v1" && lease.isFile && lease.canonicalFile==lease.absoluteFile){
-                RandomAccessFile(lease,"rw").use { f ->
-                    val lock=try{f.channel.tryLock()}catch(_:OverlappingFileLockException){null}
-                    lock?.use { deleteOwnedTree(dir) }
-                }
+                // Never open a second descriptor for our own lock. Closing it
+                // could release a POSIX process lock protecting the live grid.
+                if(dir in liveGrids)return@forEach
+                try {
+                    java.nio.channels.FileChannel.open(lease.toPath(),java.nio.file.StandardOpenOption.WRITE,NOFOLLOW_LINKS).use { channel ->
+                        val lock=try{channel.tryLock()}catch(_:OverlappingFileLockException){null}
+                        lock?.use { deleteOwnedTree(dir) }
+                    }
+                } catch(_:java.nio.file.NoSuchFileException) { /* owner already retired */ }
             }
         }
     }
@@ -208,6 +213,7 @@ class DetailSourceFactory(
             try {
                 val lease=RandomAccessFile(File(dir,".lease"),"rw").also{acquiredLease=it}
                 val lock=lease.channel.lock().also{acquiredLock=it}
+                liveGrids.add(dir)
                 writeOwnershipMarker(File(dir,".owned-detail-source-v1"))
                 val size=if(originalGrid)PhotoLimits.Dimensions(source.originalWidth,source.originalHeight) else source.outputSize(maxEdge)
                 timing?.source(source.linearFile!=null,size.width,size.height)
@@ -251,14 +257,28 @@ class DetailSourceFactory(
                 job.ensureActive()
                 check(source.previewSourceRevision()==snapshotRevision){"Source changed during detail preparation"}
                 val result=DetailSource(size.width,size.height,revision,mapping,"sources/${dir.name}/grid.f32le") {
-                    synchronized(lease){if(lease.channel.isOpen){try{beforeGridDeleteForTest(dir);deleteOwnedTree(dir)}finally{try{lock.release()}finally{lease.close()}}}}
+                    synchronized(lease){
+                        if(lease.channel.isOpen) try {
+                            beforeGridDeleteForTest(dir)
+                            deleteOwnedTree(dir)
+                        } finally {
+                            liveGrids.remove(dir)
+                            try{lock.release()}finally{lease.close()}
+                        }
+                    }
                 }
                 owned=result;transferred=true;result
-            } finally {if(!transferred){try{deleteOwnedTree(dir)}finally{try{acquiredLock?.release()}finally{acquiredLease?.close()}}}}
+            } finally {
+                if(!transferred)try { deleteOwnedTree(dir) } finally {
+                    liveGrids.remove(dir)
+                    try{acquiredLock?.release()}finally{acquiredLease?.close()}
+                }
+            }
         }
     } } catch(t:Throwable){withContext(NonCancellable+Dispatchers.IO){owned?.close()};throw t}
     }
     companion object {
+        private val liveGrids=java.util.concurrent.ConcurrentHashMap.newKeySet<File>()
         /** Never traverse a link even inside a marked owned directory. */
         private fun deleteOwnedTree(dir:File) {
             java.nio.file.Files.walkFileTree(dir.toPath(),object:java.nio.file.SimpleFileVisitor<java.nio.file.Path>(){

@@ -115,7 +115,7 @@ class CompositionToolbarActivityHostTest {
             val root=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             root.measure(View.MeasureSpec.makeMeasureSpec(400,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.EXACTLY));root.layout(0,0,400,800)
             BorderCatalog.initialize(app.assets){vm.borderMemorySnapshot()}
-            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
+            installArchivedToolbarPreview(vm);vm.detailPreviewEdge={96}
             val original=Bitmap.createBitmap(96,72,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff527682.toInt())}
             val initial=original.copy(Bitmap.Config.ARGB_8888,false);val params=EditorState()
             state.value=EditorUiState(photo=PhotoSource(File(app.cacheDir,"toolbar-source"),"fixture.jpg","image/jpeg",640,480,0),original=original,rendered=initial,parameters=params,renderedParameters=params)
@@ -204,7 +204,7 @@ class CompositionToolbarActivityHostTest {
             await{(operation.get(vm) as? Job)?.isCompleted==true}
             vm.borderMemorySnapshot={NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
             vm.localDetailEnabled=false;(field(a,"photo") as PhotoView).disableDetail()
-            vm.renderPreview={source,params,photo,_->toolbarPreview(source,params,photo)};vm.detailPreviewEdge={96}
+            installArchivedToolbarPreview(vm);vm.detailPreviewEdge={96}
             val source=Bitmap.createBitmap(96,72,Bitmap.Config.ARGB_8888).apply{
                 val canvas=Canvas(this);canvas.drawColor(Color.rgb(132,181,204))
                 val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{color=Color.rgb(242,202,115)};canvas.drawCircle(73f,16f,7f,paint)

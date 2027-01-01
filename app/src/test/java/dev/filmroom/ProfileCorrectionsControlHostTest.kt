@@ -129,13 +129,20 @@ class ProfileCorrectionsControlHostTest {
             assertTrue(disabledSelector.contentDescription.toString().contains("启用"))
             assertTrue(all(toolsView).filterIsInstance<TextView>().any { it.text.toString() == L10n.text(R.string.profile_corrections_raw_only) })
 
-            // Switch to RAW photo: tool strip rebuilds automatically, selector enables, hint disappears, tapping 关闭 commits false.
+            // A different source resets the selected adjustment. Reopen the rebuilt
+            // profile tool and check the RAW selector, hint and committed value.
             val rawPhoto = PhotoSource(
                 File(a.cacheDir, "raw-fixture.dng"), "fixture.dng", "image/x-adobe-dng", 640, 480, 2048,
                 linearFile = File(a.cacheDir, "raw-linear.rgb"), rawProfileCorrections = true
             )
             assertTrue(rawPhoto.isRawSource)
             flow.value = flow.value.copy(photo = rawPhoto)
+            layout(a)
+            val rawTools = all(toolsView.getChildAt(0)).filterIsInstance<Button>()
+            assertEquals(toolButtons.map { it.tag }, rawTools.map { it.tag })
+            assertEquals("filmExposure", rawTools.single { it.isSelected }.tag)
+            assertNotSame(toolButtons.last(), rawTools.last())
+            assertTrue(rawTools.last().performClick())
             layout(a)
 
             val enabledSelector = all(toolsView).filterIsInstance<SettledChoiceSelector>().single()

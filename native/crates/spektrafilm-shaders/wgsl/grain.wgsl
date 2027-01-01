@@ -46,10 +46,17 @@ struct Params {
     pixel_offset: u32,
     tile_width: u32,
     full_width: u32,
+    linear: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> density_cmy: array<f32>;
+@group(0) @binding(2) var<storage, read> packed_density: array<f32>;
+
+fn read_density(i: u32) -> f32 {
+    if (params.linear & 2u) != 0u { return packed_density[i]; }
+    return density_cmy[i];
+}
 
 // PCG XSH-RR style 32-bit hash. Cheap to evaluate, well-distributed.
 fn pcg(state: u32) -> u32 {
@@ -184,15 +191,24 @@ fn binomial_sample(state: ptr<function, u32>, n: u32, p: f32) -> u32 {
     return binomial_normal(state, n, p);
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+    var x = gid.x;
+    var y = gid.y;
+    // The legal one-row panorama can exceed a 2D workgroup count.
+    if (params.linear & 1u) != 0u {
+        let flat = gid.x * 16u + gid.y;
+        x = flat % params.tile_width;
+        y = flat / params.tile_width;
+    }
+    if x >= params.tile_width { return; }
+    let idx = y * params.tile_width + x;
     if idx >= params.n_pixels { return; }
     let base = idx * 3u;
     // Seed from the GLOBAL pixel index (band-local idx + band offset) so
     // banded exports reproduce the whole-frame noise field exactly;
     // buffer addressing above stays band-local.
-    let seed_idx = params.pixel_offset + (idx / params.tile_width) * params.full_width + idx % params.tile_width;
+    let seed_idx = params.pixel_offset + y * params.full_width + x;
 
     let n_sl_f = f32(params.n_sub_layers);
     let n_sl = i32(params.n_sub_layers);
@@ -206,7 +222,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let od_particle = dmax / npp;
 
         // CPU adds density_min before grain calc, subtracts after.
-        let d_in = density_cmy[base + ch] + dmin;
+        let d_in = read_density(base + ch) + dmin;
         let p_raw = d_in / dmax;
         let p = clamp(p_raw, 1e-6, 1.0 - 1e-6);
         let saturation = 1.0 - p * gu * (1.0 - 1e-6);

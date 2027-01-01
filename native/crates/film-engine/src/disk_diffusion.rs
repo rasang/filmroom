@@ -64,7 +64,7 @@ pub fn apply_plane(input:&Path,output:&Path,work_dir:&Path,width:u32,height:u32,
 // infer permission from MemAvailable or raise a low budget to a minimum.
 fn fft_pool()->Option<&'static rayon::ThreadPool> {
  static POOL:std::sync::OnceLock<Option<rayon::ThreadPool>>=std::sync::OnceLock::new();
- POOL.get_or_init(||rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(2*1024*1024).thread_name(|n|format!("film-fft-{n}")).start_handler(|_|crate::export_execution::lower_export_thread_priority()).build().ok()).as_ref()
+ POOL.get_or_init(||rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(2*1024*1024).thread_name(|n|format!("film-fft-{n}")).build().ok()).as_ref()
 }
 fn memory_fft_need(side:usize,width:usize,pixels:u64)->Option<u64>{
  // Two complex planes + retained source + planner/twiddles, at most two

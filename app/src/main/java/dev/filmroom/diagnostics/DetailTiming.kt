@@ -25,7 +25,7 @@ enum class DetailRetirementReason { SOURCE_CHANGED, SCIENCE_CHANGED, ELIGIBILITY
 enum class DetailNativeMetric(val id:String,val count:Boolean=false,val stage:Int?=null) {
     WORKER_QUEUE_MS("workerQueueMs"), ADMIT_MS("admitMs"), OUTPUT_MS("outputMs"),
     VALIDATION_MS("validationMs"), MAIN_HANDOFF_MS("mainHandoffMs"), PREFETCH_USED("prefetchUsed",true),
-    BUSY_RETRIES("busyRetries",true),
+    BUSY_RETRIES("busyRetries",true), EXPORT_WAIT_MS("exportWaitMs"),
     FILM_LOG_BLOCKS("filmLogBlocks",true), FILM_LOG_PIXELS("filmLogPixels",true),
     FILM_LOG_HIT_PIXELS("filmLogHitPixels",true), SCATTER_PIXELS("scatterPixels",true),
     BOX_PIXELS("boxPixels",true), REUSED_ROWS("reusedRows",true), MAXIMUM_HITS("maximumHits",true),
@@ -213,6 +213,7 @@ class DetailTiming(
         if(PhotoLimits.validSource(w,h)){width=w;height=h}
         val performance=result.optJSONObject("detailPerformance")
         nativeMetrics=DetailNativeMetric.entries.mapNotNull { metric ->
+            if(metric==DetailNativeMetric.EXPORT_WAIT_MS)return@mapNotNull nativeMetrics[metric]?.let{metric to it}
             val raw=if(metric.stage==null)performance?.opt(metric.id)
                 else performance?.optJSONArray(metric.id)?.takeIf{it.length()==8}?.opt(metric.stage)
             (raw as? Number)?.toDouble()?.takeIf(metric::accepts)?.let{metric to it}

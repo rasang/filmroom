@@ -15,6 +15,7 @@ internal class DetailOutputScheduler(provider:TileProvider,regionOutput:Boolean,
     val key get()=region?.key ?: cells?.key
     val cacheBytes get()=region?.cacheBytes ?: cells?.cacheBytes ?: 0L
     val viewportRevision get()=region?.viewportRevision ?: cells?.viewportRevision ?: 0L
+    val exportWaits get()=region?.exportWaits ?: 0L
     val runningCount get()=region?.runningCount ?: cells?.runningCount ?: 0
     val lastError get()=region?.lastError ?: cells?.lastError
     val lastFailure get()=region?.lastFailure ?: cells?.lastFailure

@@ -113,20 +113,34 @@ fn resample_mmap(
             unsafe { libc::madvise(ptr.add(aligned), end - aligned, mode); }
         }
     };
+    // Coalesce overlapping page-aligned row pairs. Prime chunk zero too:
+    // otherwise the first sparse rows are entirely demand faulted.
+    let prefetch = |first: usize| {
+        if dense || page == 0 { return; }
+        let mut range: Option<(usize, usize)> = None;
+        for y in first..(first + CHUNK_ROWS).min(th) {
+            let start = row_offset(y);
+            let end = (start + 2 * stride * 4).min(file_bytes);
+            let base = start / page * page;
+            if let Some((a, b)) = range {
+                if base <= b.div_ceil(page) * page {
+                    range = Some((a, b.max(end)));
+                    continue;
+                }
+                advise(a, b, libc::MADV_WILLNEED);
+            }
+            range = Some((base, end));
+        }
+        if let Some((a, b)) = range { advise(a, b, libc::MADV_WILLNEED); }
+    };
     for (chunk_idx, chunk) in dst.chunks_mut(CHUNK_ROWS * out_stride).enumerate() {
         if !active() {
             return Some(Err(io::ErrorKind::Interrupted.into()));
         }
         let y0 = chunk_idx * CHUNK_ROWS;
         let next = y0 + chunk.len() / out_stride;
-        if !dense {
-            // Prefetch only the two rows needed at each position. The last
-            // pair is clamped to the verified file length.
-            for y in next..(next + CHUNK_ROWS).min(th) {
-                let start = row_offset(y);
-                advise(start, (start + 2 * stride * 4).min(file_bytes), libc::MADV_WILLNEED);
-            }
-        }
+        if y0 == 0 { prefetch(0); }
+        prefetch(next);
         let nonfinite = AtomicBool::new(false);
         let rows_per = (next-y0).div_ceil(bands.stripes());
         let work = chunk.chunks_mut(rows_per*out_stride).enumerate().collect();

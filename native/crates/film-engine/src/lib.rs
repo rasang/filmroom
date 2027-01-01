@@ -6,6 +6,8 @@ pub mod mobile;
 mod preview_stage_cache;
 mod preview_experiment;
 mod jni_bridge;
+#[cfg(all(unix, feature = "adreno-gpu"))]
+mod encoded_source;
 #[cfg(feature="resource-audit")]
 mod resource_probe;
 
@@ -40,6 +42,8 @@ mod test_baseline_streamed16;
 
 #[cfg(feature="adreno-gpu")]
 mod gpu_export;
+#[cfg(all(feature = "adreno-gpu", unix, target_endian = "little", not(feature = "resource-audit")))]
+mod spool_map;
 #[cfg(feature="adreno-gpu")]
 mod wide_preview;
 #[cfg(feature="adreno-gpu")]

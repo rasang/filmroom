@@ -18,8 +18,28 @@ internal object VersionedEngineAssets {
     private val mutex=Mutex()
     @Volatile private var cached:Prepared?=null
     private data class Stamp(val path:String,val size:Long,val modified:Long)
+    private data class Installation(val app:Context,val apk:File,val length:Long,val modified:Long,
+        val files:File,val version:String)
+    // An APK update restarts this process. Only the trusted application boundary
+    // is memoized. The engine-data root and all descendants remain untrusted.
+    private var installation:Installation?=null // mutex
+    private fun installation(app:Context):Installation {
+        val apk=File(app.applicationInfo.sourceDir ?: "")
+        val length=apk.length()
+        val modified=apk.lastModified()
+        installation?.takeIf { it.app===app && it.apk==apk && it.length==length && it.modified==modified }?.let{return it}
+        val info=app.packageManager.getPackageInfo(app.packageName,0)
+        val version="assets-v2:${info.longVersionCode}:${info.lastUpdateTime}:$length:$modified"
+        return Installation(app,apk,length,modified,app.filesDir.canonicalFile,version).also{installation=it}
+    }
+    // Also compare inode and ctime. Replacing the marker and restoring its size
+    // and modification time must not authenticate a stale digest.
+    private fun markerVersion(root:File)=dev.filmroom.io.SourceVersion.capture(File(root,".prepared-v2"),atomicReplacementOnly=true)
     private data class Prepared(val key:String,val root:File,val files:List<Stamp>,val application:Context,val revision:String) {
         private val marker=files.last()
+        private val version=markerVersion(root)
+        fun revisionValid()=version!=null && previewReady()
+        private fun markerIntact()=if(version==null)valid(marker) else version==markerVersion(root)
         private val catalog=files.first { it.path=="profile_catalog.json" }
         private fun valid(stamp:Stamp):Boolean {
             val file=File(root, stamp.path)
@@ -28,8 +48,8 @@ internal object VersionedEngineAssets {
                 catch(_:java.io.IOException) { return false }
             return attrs.isRegularFile && attrs.size()==stamp.size && attrs.lastModifiedTime().toMillis()==stamp.modified
         }
-        fun unchanged()=root.isDirectory && files.all(::valid)
-        fun previewReady()=root.canonicalFile==root && valid(marker) && valid(catalog)
+        fun unchanged()=root.isDirectory && markerIntact() && files.all { it===marker || valid(it) }
+        fun previewReady()=root.canonicalFile==root && markerIntact() && valid(catalog)
     }
 
     /** The installer alone writes this process-private tree, committing the marker last.
@@ -40,7 +60,7 @@ internal object VersionedEngineAssets {
         return prepare(context)
     }
     fun verifiedRevision(marker:File):String?=cached?.takeIf {
-        File(it.root,".prepared-v2")==marker && it.previewReady()
+        File(it.root,".prepared-v2")==marker && it.revisionValid()
     }?.revision
     /** Optional work never installs files, waits for the installer, or hashes
      * the APK. The current process already verified this immutable snapshot. */
@@ -51,17 +71,13 @@ internal object VersionedEngineAssets {
     suspend fun prepare(context:Context):File=mutex.withLock {
         val job=currentCoroutineContext()
         val app=context.applicationContext
-        val info=app.packageManager.getPackageInfo(app.packageName,0)
-        val apk=File(app.applicationInfo.sourceDir ?: "")
-        val version="assets-v2:${info.longVersionCode}:${info.lastUpdateTime}:${apk.length()}:${apk.lastModified()}"
-        // Android may supply a trusted /data/user/0 alias. Resolve that Context
-        // boundary once, not an asset descendant: later identity hashes and
-        // native handles require the same canonical private tree.
-        val filesRoot=app.filesDir.canonicalFile
+        val snapshot=installation(app)
+        val version=snapshot.version
+        val filesRoot=snapshot.files
         val root=File(filesRoot,"engine-data")
         require(root.canonicalFile==root.absoluteFile) { "Invalid engine asset scope" }
         val key="${root.absolutePath}:$version"
-        cached?.takeIf{it.key==key && it.unchanged()}?.let{job.ensureActive();return@withLock it.root}
+        cached?.takeIf{it.application===app && it.key==key && it.unchanged()}?.let{job.ensureActive();return@withLock it.root}
         job.ensureActive()
         val files=mutableListOf<Stamp>()
         val manifest=StringBuilder(version).append('\n')
@@ -139,5 +155,5 @@ internal object VersionedEngineAssets {
         file.inputStream().use { input -> while(true){checkCurrent();val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)} }
         return digest.digest()
     }
-    internal suspend fun clearMemoryForTest()=mutex.withLock { cached=null }
+    internal suspend fun clearMemoryForTest()=mutex.withLock { cached=null;installation=null }
 }

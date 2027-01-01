@@ -68,8 +68,29 @@ class EmptyHomeInformationHostTest {
                 await{info(a).visibility==View.VISIBLE}
                 info(a).performClick();val dialog=ShadowAlertDialog.getLatestAlertDialog()
                 assertTrue(dialog.isShowing)
-                assertTrue(views(dialog.window!!.decorView).filterIsInstance<TextView>().any{it.text.contains(warning)})
+                val note = dialog.window!!.decorView.findViewWithTag<TextView>("photo-development-warning")
+                assertTrue(note.isShown)
+                assertEquals(warning, note.text.toString())
                 dialog.dismiss()
+            }
+            val retained = dev.filmroom.io.PhotoSource(File(a.cacheDir,"retained.heic"),"retained.heic","image/heif",32,24,100,
+                developmentMessages = listOf(dev.filmroom.i18n.UiMessage.of(R.string.text_99d3398d25b4)))
+            state.value = EditorUiState(photo = retained)
+            val notes = mutableSetOf<String>()
+            try {
+                for (tag in listOf("zh", "en")) {
+                    L10n.choose(a.applicationContext, tag)
+                    assertTrue(info(a).performClick())
+                    val dialog = ShadowAlertDialog.getLatestAlertDialog()
+                    val note = dialog.window!!.decorView.findViewWithTag<TextView>("photo-development-warning")
+                    assertTrue(note.isShown)
+                    assertEquals(L10n.text(R.string.text_99d3398d25b4), note.text.toString())
+                    notes += note.text.toString()
+                    dialog.dismiss()
+                }
+                assertEquals(2, notes.size)
+            } finally {
+                L10n.choose(a.applicationContext,"zh")
             }
             state.value=EditorUiState()
             await{info(a).visibility==View.GONE}
@@ -94,7 +115,16 @@ class EmptyHomeInformationHostTest {
             assertTrue(info(a).performClick())
             var dialog=ShadowAlertDialog.getLatestAlertDialog()
             assertTrue(dialog.isShowing)
-            assertTrue(views(dialog.window!!.decorView).filterIsInstance<TextView>().any{it.text.contains(source.name) && it.text.contains("32 × 24")})
+            fun assertPhotoFacts(dialog: AlertDialog) {
+                val root = dialog.window!!.decorView
+                val labels = views(root).filterIsInstance<TextView>()
+                assertTrue(labels.any { it.isShown && it.text.toString() == source.name })
+                val original = labels.single { it.text.toString() == a.getString(R.string.ed_original) }
+                assertTrue(views(original.parent as ViewGroup).filterIsInstance<TextView>()
+                    .any { it.isShown && it.text.toString() == "32 × 24" })
+                assertNull(root.findViewWithTag<View>("photo-development-warning"))
+            }
+            assertPhotoFacts(dialog)
             dialog.dismiss()
             val entered=CountDownLatch(1);val release=CountDownLatch(1)
             val blocked=Uri.parse("content://home-info/cancel")
@@ -107,7 +137,7 @@ class EmptyHomeInformationHostTest {
                 vm.cancel();release.countDown();await{operationDone(vm) && vm.state.value.busy==null}
                 assertSame(source,vm.state.value.photo)
                 await{info(a).visibility==View.VISIBLE};info(a).performClick()
-                dialog=ShadowAlertDialog.getLatestAlertDialog();assertTrue(dialog.isShowing);dialog.dismiss()
+                dialog=ShadowAlertDialog.getLatestAlertDialog();assertTrue(dialog.isShowing);assertPhotoFacts(dialog);dialog.dismiss()
             }finally{release.countDown();vm.cancel()}
         }
         // Clear the persisted session, then create a fresh Activity/VM: no stale information action.

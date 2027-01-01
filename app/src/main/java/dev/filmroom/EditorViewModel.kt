@@ -385,6 +385,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private fun releaseRemoved(removed: List<PhotoSource>) {
         if (removed.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
+            engine.forgetRefinedInputs(removed)
             // Wait for the pending session preference write before unlinking the previous
             // source. An interrupted removal may leave an orphan but never a broken restore.
             if (preferences.edit().commit()) {
@@ -457,7 +458,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     trialActive) return@launch
                 parkCurrent()
                 clearProcessedCache()
-                trimRefinedCache()
+                // Keep bounded whole-photo source leases across A → B → A.
+                engine.trimRefinedStagesForExport()
                 parameterDrag = null
                 compositionGestureActive = false
                 compositionBaseline = null

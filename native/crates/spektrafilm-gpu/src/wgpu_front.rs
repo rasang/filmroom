@@ -32,12 +32,26 @@ struct FrontHeadroomParams {
     _pad: f32,
 }
 
+// Each RGB lookup is a single aligned load. Mono tables remain compact:
+// four scalar lookups share a vec4, including a padded final word.
+pub(super) fn pack_tc_rgb(data: &[f64]) -> Vec<[f32; 4]> {
+    data.chunks_exact(3).map(|v| [v[0] as f32, v[1] as f32, v[2] as f32, 0.]).collect()
+}
+
 fn resolve_tc_lut(
     gpu: &WgpuBackend,
     tc_lut: &spektrafilm_math::spectral::TcLut,
+    _tables: Option<&crate::PreparedGpuTables>,
 ) -> (bool, AuditBuffer) {
     let key: &[u8] = bytemuck::cast_slice(&tc_lut.data);
-    if let Some((slot, buffer)) = gpu.tables.find_any(&["tc_lut_mono", "tc_lut"], key) {
+    let roles = &["tc_lut_mono", "tc_lut"];
+    let lookup = || gpu.tables.find_any(roles, key);
+    #[cfg(not(feature = "resource-audit"))]
+    let hit = _tables.filter(|t| t.tc_lut().is_some_and(|tc| std::ptr::eq(tc, tc_lut)))
+        .map_or_else(lookup, |t| gpu.tables.versioned(roles, key, t));
+    #[cfg(feature = "resource-audit")]
+    let hit = lookup();
+    if let Some((slot, buffer)) = hit {
         return (slot == "tc_lut_mono", buffer);
     }
     let is_mono = tc_lut.data.len() >= 3
@@ -48,11 +62,12 @@ fn resolve_tc_lut(
             .all(|c| c[0] == c[1] && c[1] == c[2]);
     let buffer = if is_mono {
         gpu.tables.upload("tc_lut_mono", key, || {
-            let values: Vec<f32> = tc_lut
+            let mut values: Vec<f32> = tc_lut
                 .data
                 .chunks_exact(3)
                 .map(|c| c[0] as f32)
                 .collect();
+            values.resize(values.len().next_multiple_of(4), 0.);
             gpu.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("tc_lut_mono"),
@@ -62,7 +77,7 @@ fn resolve_tc_lut(
         })
     } else {
         gpu.tables.upload("tc_lut", key, || {
-            let values: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
+            let values = pack_tc_rgb(&tc_lut.data);
             gpu.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("tc_lut"),
@@ -82,7 +97,7 @@ pub(super) struct FrontKernel {
 }
 
 impl FrontKernel {
-    pub(super) fn new(gpu: &WgpuBackend, front: &crate::FrontPass<'_>) -> Self {
+    pub(super) fn new(gpu: &WgpuBackend, front: &crate::FrontPass<'_>, tables: Option<&crate::PreparedGpuTables>) -> Self {
         let read = Storage { read_only: true };
         let write = Storage { read_only: false };
         let (shader, matrix, lut_size, mono, lut) = match front {
@@ -90,7 +105,7 @@ impl FrontKernel {
                 tc_lut,
                 rgb_to_adapted_xyz,
             } => {
-                let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut);
+                let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut, tables);
                 let shader = gpu.cached_pipeline(
                     include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
                     &[Uniform, read, read, write],
@@ -138,6 +153,7 @@ impl FrontKernel {
         gpu: &WgpuBackend,
         front: &crate::FrontPass<'_>,
         hp: &crate::HighlightBoostGpuParams,
+        tables: Option<&crate::PreparedGpuTables>,
     ) -> Option<Self> {
         if cfg!(feature = "resource-audit") || hp.headroom_ev == 0.0 {
             return None;
@@ -152,7 +168,7 @@ impl FrontKernel {
         };
         let read = Storage { read_only: true };
         let write = Storage { read_only: false };
-        let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut);
+        let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut, tables);
         let shader = gpu.cached_pipeline(
             include_str!("../../spektrafilm-shaders/wgsl/hanatos_headroom_fused.wgsl"),
             &[Uniform, read, read, write],
@@ -199,6 +215,7 @@ impl FrontKernel {
         gpu: &WgpuBackend,
         front: &crate::FrontPass<'_>,
         shader: CachedPipelineRef,
+        tables: Option<&crate::PreparedGpuTables>,
     ) -> Option<Self> {
         let crate::FrontPass::Hanatos2025 {
             tc_lut,
@@ -207,7 +224,7 @@ impl FrontKernel {
         else {
             return None;
         };
-        let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut);
+        let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut, tables);
         let columns = std::array::from_fn(|c| {
             [
                 rgb_to_adapted_xyz[0][c] as f32,
@@ -237,16 +254,17 @@ impl FrontKernel {
         input: &AuditBuffer,
         raw: &AuditBuffer,
     ) -> AuditBindGroup {
-        self.bind_with_pipeline(gpu, &self.shader, extent, input, raw)
+        self.bind_with_extras(gpu, extent, input, raw, None, None)
     }
 
-    fn bind_with_pipeline(
+    pub(super) fn bind_with_extras(
         &self,
         gpu: &WgpuBackend,
-        pipeline: &CachedPipelineRef,
         [width, height]: [u32; 2],
         input: &AuditBuffer,
         raw: &AuditBuffer,
+        area: Option<&AuditBuffer>,
+        field: Option<&AuditBuffer>,
     ) -> AuditBindGroup {
         let uniform = if let Some(hp) = self.headroom {
             gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
@@ -279,11 +297,21 @@ impl FrontKernel {
             gpu.device
                 .audit_create_bind_group(&AuditBindGroupDescriptor {
                     label: Some(label),
-                    layout: &pipeline.layout,
+                    layout: &self.shader.layout,
                     entries,
                 })
         };
-        if let Some(lut) = &self.lut {
+        if let (Some(lut), Some(params), Some(scattered)) = (&self.lut, area, field) {
+            group("bg_hanatos_field", &[
+                binding(0, &uniform), binding(1, input), binding(2, lut), binding(3, raw),
+                binding(4, params), binding(5, scattered),
+            ])
+        } else if let (Some(lut), Some(area)) = (&self.lut, area) {
+            group("bg_hanatos_area", &[
+                binding(0, &uniform), binding(1, input), binding(2, lut), binding(3, raw),
+                binding(4, area),
+            ])
+        } else if let Some(lut) = &self.lut {
             group(
                 "bg_hanatos",
                 &[
@@ -362,50 +390,49 @@ pub(super) mod boxes {
             let w = w as usize;
             let h = h as usize;
             let d = d as usize;
-            let rw_u = rw as usize;
-            let mut row_sums = vec![0.0f64; stride];
+            // Accumulate complete columns of cells. At most 12 KiB of
+            // mapped RGB and 12 KiB of f64 sums per worker (d >= 2).
+            // A contiguous read on UMA avoids repeatedly touching the
+            // driver's memory while adding and taking the maximum.
+            let cells = (1024 / d).max(1).min(rw as usize);
+            let mut sums = vec![0.0f64; cells * 3];
+            let stage = src.len() >= 256 * 1024 * 3;
+            let mut staged = if stage { vec![0.0f32; (cells*d).min(w)*3] } else { Vec::new() };
             let mut local_max = 0.0f32;
             let mut ok = true;
             for (j, line) in out.chunks_exact_mut(stride).enumerate() {
                 let y0 = (sy + j) * d;
                 let y1 = (y0 + d).min(h);
-                let dy = y1 - y0;
-                row_sums.fill(0.0);
-                for y in y0..y1 {
-                    let row = &src[y * w * 3..(y + 1) * w * 3];
-                    let mut x = 0usize;
-                    for i in 0..rw_u {
-                        let x1 = (x + d).min(w);
-                        let acc = &mut row_sums[i * 3..i * 3 + 3];
-                        let mut s0 = acc[0];
-                        let mut s1 = acc[1];
-                        let mut s2 = acc[2];
-                        for v in row[x * 3..x1 * 3].chunks_exact(3) {
-                            let r = v[0];
-                            let g = v[1];
-                            let b = v[2];
-                            s0 += f64::from(r);
-                            s1 += f64::from(g);
-                            s2 += f64::from(b);
-                            if r > local_max { local_max = r; }
-                            if g > local_max { local_max = g; }
-                            if b > local_max { local_max = b; }
+                for (block, dst) in line.chunks_mut(cells * 3).enumerate() {
+                    let x0 = block * cells * d;
+                    let x1 = (x0 + cells * d).min(w);
+                    let sums = &mut sums[..dst.len()];
+                    sums.fill(0.0);
+                    for y in y0..y1 {
+                        let row = &src[(y * w + x0) * 3..(y * w + x1) * 3];
+                        let row = if stage {
+                            staged[..row.len()].copy_from_slice(row);
+                            &staged[..row.len()]
+                        } else { row };
+                        for (acc, group) in sums.chunks_exact_mut(3).zip(row.chunks(d*3)) {
+                            let (mut r, mut g, mut b) = (acc[0], acc[1], acc[2]);
+                            for pixel in group.chunks_exact(3) {
+                                r += f64::from(pixel[0]);
+                                g += f64::from(pixel[1]);
+                                b += f64::from(pixel[2]);
+                                if pixel[0] > local_max { local_max = pixel[0]; }
+                                if pixel[1] > local_max { local_max = pixel[1]; }
+                                if pixel[2] > local_max { local_max = pixel[2]; }
+                            }
+                            acc.copy_from_slice(&[r, g, b]);
                         }
-                        acc[0] = s0;
-                        acc[1] = s1;
-                        acc[2] = s2;
-                        x = x1;
                     }
-                }
-                for i in 0..rw_u {
-                    let x0 = i * d;
-                    let x1 = (x0 + d).min(w);
-                    let count = ((x1 - x0) * dy) as f64;
-                    let base = i * 3;
-                    for k in 0..3 {
-                        let s = row_sums[base + k];
-                        ok &= s.is_finite();
-                        line[base + k] = spektrafilm_math::precision::from_f64(s / count);
+                    for (i, (pixel, acc)) in dst.chunks_exact_mut(3).zip(sums.chunks_exact(3)).enumerate() {
+                        let count = ((x1 - x0 - i*d).min(d) * (y1-y0)) as f64;
+                        for c in 0..3 {
+                            ok &= acc[c].is_finite();
+                            pixel[c] = spektrafilm_math::precision::from_f64(acc[c] / count);
+                        }
                     }
                 }
             }
@@ -424,9 +451,28 @@ pub(super) mod boxes {
         exact_boxes_inner(src, extent, d).map(|(img, _)| img)
     }
 
+    // Validate exactly the group counts used by each area kernel, before
+    // taking one-shot uploads or writing anything to the queue.
+    fn area_groups(size: [u32; 2], fused_mean: bool, limit: u32) -> Option<[u32; 2]> {
+        let edge = if fused_mean { 8 } else { 16 };
+        let groups = size.map(|n| n.div_ceil(edge));
+        groups.iter().all(|&g| (1..=limit).contains(&g)).then_some(groups)
+    }
+
+    #[test]
+    fn area_groups_bound_both_axes_at_the_actual_kernel_width() {
+        for size in [[524_288, 1], [1, 524_288]] {
+            assert_eq!(area_groups(size, true, 65_535), None);
+            assert_eq!(area_groups(size, false, 65_535), Some(size.map(|n| n.div_ceil(16))));
+            assert_eq!(area_groups(size, true, 65_536), Some(size.map(|n| n.div_ceil(8))));
+        }
+        assert_eq!(area_groups([524_280, 9], true, 65_535), Some([65_535, 2]));
+        assert_eq!(area_groups([0, 1], false, 65_535), None);
+    }
+
     #[test]
     fn preview_exact_boxes_match_row_major_f64_and_reject_nonfinite_tail() {
-        let (w,h)=(517u32,389u32);
+        let (w,h)=(1297u32,213u32);
         let mut src=(0..w*h*3).map(|i| match i%17 {
             0=>1.0e6, 1=>-1.0e6, _=>(i%91) as f32/73.-0.37,
         }).collect::<Vec<_>>();
@@ -449,15 +495,67 @@ pub(super) mod boxes {
         }
     }
 
+    #[test]
+    fn delayed_exact_boxes_use_the_preceding_map_and_drop_cleanly() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        if !gpu.mappable_primary_buffers() { return; }
+        let front = crate::FrontPass::Mallett2019 {
+            matrix: [[0.9,0.05,0.08],[0.7,0.77,0.3],[0.02,0.2,1.1]],
+        };
+        let mut ordinary = prepare(&gpu, &front, 5, Method::Exact).unwrap();
+        let mut delayed = prepare(&gpu, &front, 5, Method::Exact).unwrap();
+        assert!(delayed.supports_delayed_exact());
+        let mut expected: Option<ImageBuf> = None;
+        let check = |a: ImageBuf, b: ImageBuf| {
+            assert_eq!((a.width,a.height), (b.width,b.height));
+            assert_eq!(a.data.len(), b.data.len());
+            assert!(a.data.iter().zip(b.data).all(|(x,y)| x.to_bits() == y.to_bits()));
+        };
+        for [w, h] in [[601,435], [601,435], [601,435], [65,31], [7,3]] {
+            let data: Vec<_> = (0..w*h*3).map(|i| (i%71) as f32/41.-0.003).collect();
+            let reference = ordinary.run(&data, [w,h], &mut || true).unwrap();
+            let input = gpu.preupload_export_rows(&data, w as usize*3, w as usize, h as usize, 0).unwrap();
+            let received = delayed.queue_exact(&[], Some(&input), [w,h], &mut || true).unwrap();
+            match (received, expected.take()) {
+                (None, None) => (),
+                (Some(a), Some(b)) => check(a, b),
+                _ => panic!("out-of-order strip"),
+            }
+            expected = Some(reference);
+        }
+        check(delayed.finish_exact().unwrap(), expected.unwrap());
+        assert!(delayed.finish_exact().is_none());
+        assert!(delayed.queue_exact(&[1.; 3], None, [1, 1], &mut || true).unwrap().is_none());
+        assert!(delayed.queue_exact(&[1.; 3], None, [1, 1], &mut || false).is_none());
+        drop(delayed);
+        assert!(ordinary.run(&[1.; 3], [1, 1], &mut || true).is_some());
+        assert!(gpu.is_healthy() && !gpu.completion_uncertain());
+    }
+
     const FRONT_MAX_FUSED_PIXELS: u32 = 2048;
+
+    /// A completed private direct map. Dropping a cancelled pass discards
+    /// this strip without publishing a partial host reduction.
+    struct MappedStrip {
+        buffer: AuditBuffer,
+        extent: [u32; 2],
+        bytes: u64,
+    }
+
+    impl Drop for MappedStrip {
+        fn drop(&mut self) { self.buffer.unmap(); }
+    }
 
     pub(super) struct Pass<'a> {
         gpu: &'a WgpuBackend,
         exposure: crate::FrontPass<'a>,
         kernel: Option<FrontKernel>,
-        fused_max_kernel: Option<FrontKernel>,
+        reduction_kernel: Option<FrontKernel>,
         downsample: Option<CachedPipelineRef>,
-        fused_max: Option<CachedPipelineRef>,
+        fused_reduce: Option<CachedPipelineRef>,
         method: Method,
         factor: u32,
         boxes_needed: bool,
@@ -466,6 +564,7 @@ pub(super) mod boxes {
         // old and new surfaces. Never share a mapping between dispatches.
         input_scratch: Option<AuditBuffer>,
         scratch: Option<AuditBuffer>,
+        previous: Option<MappedStrip>,
     }
 
     impl Drop for Pass<'_> {
@@ -485,7 +584,12 @@ pub(super) mod boxes {
             return None;
         }
         let _guard = gpu.acquire_dispatch();
+        // Large boxes would serialize too many independent lookups in a
+        // single lane. Retain the separate front and downsample there.
+        let fuse_mean = matches!(method, Method::Mean) && factor <= 8
+            && matches!(front, crate::FrontPass::Hanatos2025 { .. });
         let source = match method {
+            Method::Mean if fuse_mean => None,
             Method::Exact => None,
             Method::Mean => Some(include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl")),
             Method::Maxima => Some(include_str!("../../spektrafilm-shaders/wgsl/front_maximum.wgsl")),
@@ -497,7 +601,12 @@ pub(super) mod boxes {
         };
         let downsample = source.map(|shader| gpu.cached_pipeline(shader,
             &[Uniform, Storage { read_only: true }, Storage { read_only: false }]));
-        let fused_max = (matches!(method, Method::Maximum | Method::MaxAndExact)
+        let fused_reduce = if fuse_mean {
+            let read = Storage { read_only: true };
+            Some(gpu.cached_entry("area_mean",
+                include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
+                &[Uniform, read, read, Storage { read_only: false }, Uniform]))
+        } else { (matches!(method, Method::Maximum | Method::MaxAndExact)
             && matches!(front, crate::FrontPass::Hanatos2025 { .. }))
         .then(|| {
             let read = Storage { read_only: true };
@@ -506,20 +615,21 @@ pub(super) mod boxes {
                 include_str!("../../spektrafilm-shaders/wgsl/front_max_fused.wgsl"),
                 &[Uniform, read, read, write],
             )
-        });
+        }) };
         Some(Box::new(Pass {
             gpu,
             exposure: front.clone(),
             kernel: None,
-            fused_max_kernel: None,
+            reduction_kernel: None,
             downsample,
-            fused_max,
+            fused_reduce,
             method,
             factor,
             boxes_needed: true,
             last_max: None,
             input_scratch: None,
             scratch: None,
+            previous: None,
         }))
     }
 
@@ -530,7 +640,7 @@ pub(super) mod boxes {
             extent: [u32; 2],
             checkpoint: &mut dyn FnMut() -> bool,
         ) -> Option<ImageBuf> {
-            self.reduce(data, None, extent, checkpoint)
+            self.reduce(data, None, extent, false, checkpoint)?
         }
 
         fn run_checked(
@@ -539,7 +649,22 @@ pub(super) mod boxes {
             extent: [u32; 2],
             checkpoint: &mut dyn FnMut() -> bool,
         ) -> Option<ImageBuf> {
-            self.reduce(input, Some(input), extent, checkpoint)
+            self.reduce(input, Some(input), extent, false, checkpoint)?
+        }
+
+        fn supports_delayed_exact(&self) -> bool {
+            matches!(self.method, Method::Exact | Method::Boosted(_))
+                && self.gpu.mappable_primary_buffers()
+        }
+
+        fn queue_exact(&mut self, data: &[f32], input: Option<&crate::ExportInput>,
+            extent: [u32; 2], checkpoint: &mut dyn FnMut() -> bool) -> Option<Option<ImageBuf>> {
+            if !self.supports_delayed_exact() { return None; }
+            self.reduce(input.map_or(data, |v| &**v), input, extent, true, checkpoint)
+        }
+
+        fn finish_exact(&mut self) -> Option<ImageBuf> {
+            self.fold_previous()
         }
 
         fn last_strip_maximum(&self) -> Option<f32> {
@@ -552,13 +677,34 @@ pub(super) mod boxes {
     }
 
     impl Pass<'_> {
+        fn fold_previous(&mut self) -> Option<ImageBuf> {
+            let previous = self.previous.take()?;
+            let start = Instant::now();
+            let (image, maximum) = {
+                let size = previous.bytes.next_multiple_of(wgpu::MAP_ALIGNMENT);
+                let mapped = previous.buffer.slice(..size).get_mapped_range();
+                let values: &[f32] = bytemuck::cast_slice(&mapped[..previous.bytes as usize]);
+                exact_boxes_inner(values, previous.extent, self.factor)?
+            };
+            self.scratch = Some(previous.buffer.clone());
+            drop(previous);
+            THREAD_TRANSFER_MS.with(|v| {
+                let [setup, upload, read] = v.get();
+                v.set([setup, upload, read + start.elapsed().as_secs_f64() * 1000.]);
+            });
+            self.last_max = Some(maximum);
+            Some(image)
+        }
+
         fn reduce(
             &mut self,
             data: &[f32],
             checked: Option<&crate::ExportInput>,
             [w, h]: [u32; 2],
+            delay: bool,
             checkpoint: &mut dyn FnMut() -> bool,
-        ) -> Option<ImageBuf> {
+        ) -> Option<Option<ImageBuf>> {
+            if !delay && self.previous.is_some() { return None; }
             let gpu = self.gpu;
             self.last_max = None;
             gpu.reset_thread_resident_progress();
@@ -574,11 +720,12 @@ pub(super) mod boxes {
                 point_dispatch_groups(n as u64, limit.max_compute_workgroups_per_dimension)?;
             let d = self.factor;
             let (rw, rh) = (w.div_ceil(d), h.div_ceil(d));
+            let use_mean = matches!(self.method, Method::Mean) && self.fused_reduce.is_some();
+            let [gx, gy] = area_groups([rw, rh], use_mean, limit.max_compute_workgroups_per_dimension)?;
             if n == 0 || n > 1024 * 1024
                 || mapped_bytes > gpu.max_storage_buffer_binding_size()
                 || mapped_bytes > limit.max_buffer_size
-                || rw.max(rh).div_ceil(16) > limit.max_compute_workgroups_per_dimension
-                || data.len() != n as usize * 3
+                || checked.map_or(data.len(), crate::ExportInput::len) != n as usize * 3
                 || !checked.map_or_else(|| crate::finite_f32(data), |v| {
                     std::ptr::eq(&**v, data) && v.all_finite()
                 })
@@ -611,6 +758,7 @@ pub(super) mod boxes {
                     *device == gpu.device && buffer.size() >= bytes
                         && buffer.usage().contains(if mapped { common } else { Usage::COPY_SRC })
                 });
+            if prepared.is_none() && data.len() != n as usize * 3 { return None; }
             let prepared_primary = mapped && prepared.is_some();
             let a = if prepared_primary {
                 prepared.take()?.1
@@ -653,9 +801,11 @@ pub(super) mod boxes {
             let fused_blocks = n.div_ceil(FRONT_MAX_FUSED_PIXELS);
             let use_fused_max = !effective_cpu_fold
                 && matches!(self.method, Method::Maximum | Method::MaxAndExact)
-                && self.fused_max.is_some()
+                && self.fused_reduce.is_some()
                 && fused_blocks <= limit.max_compute_workgroups_per_dimension;
-            let b_size = if use_fused_max {
+            let b_size = if use_mean {
+                align_map(u64::from(rw * rh) * 12)
+            } else if use_fused_max {
                 align_map(u64::from(fused_blocks) * 4)
             } else if mapped {
                 mapped_bytes
@@ -684,28 +834,38 @@ pub(super) mod boxes {
             if let Some((_, staging)) = &prepared {
                 encoder.copy_buffer_to_buffer(staging, 0, &a, 0, bytes);
             }
-            let (front, reduced, output_in_b) = if use_fused_max {
-                let fused = self.fused_max.as_ref()?;
-                let kernel = self.fused_max_kernel.get_or_insert_with(|| {
-                    FrontKernel::new_hanatos_for_pipeline(gpu, &self.exposure, fused.clone())
-                        .expect("fused_max requires Hanatos2025 front")
+            let (front, reduced, output_in_b) = if use_fused_max || use_mean {
+                let fused = self.fused_reduce.as_ref()?;
+                let kernel = self.reduction_kernel.get_or_insert_with(|| {
+                    FrontKernel::new_hanatos_for_pipeline(gpu, &self.exposure, fused.clone(), None)
+                        .expect("fused reduction requires Hanatos2025 front")
                 });
-                let front = kernel.bind(gpu, [w, h], &a, &b);
-                {
+                let area = use_mean.then(|| gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                    label: Some("front_area"), usage: Usage::UNIFORM,
+                    contents: bytemuck::cast_slice(&[rw, rh, d, 0]),
+                }));
+                let front = kernel.bind_with_extras(gpu, [w, h], &a, &b, area.as_ref(), None);
+                let reduced = {
                     let mut pass = encoder.begin_compute_pass(&Default::default());
                     pass.set_pipeline(&fused.pipeline);
                     pass.set_bind_group(0, &front, &[]);
-                    pass.dispatch_workgroups(fused_blocks, 1, 1);
-                }
-                (front, u64::from(fused_blocks) * 4, true)
+                    if use_mean {
+                        pass.dispatch_workgroups(gx, gy, 1);
+                        u64::from(rw * rh) * 12
+                    } else {
+                        pass.dispatch_workgroups(fused_blocks, 1, 1);
+                        u64::from(fused_blocks) * 4
+                    }
+                };
+                (front, reduced, true)
             } else {
                 let kernel = self.kernel.get_or_insert_with(|| {
                     if let Method::Boosted(hp) = self.method {
-                        if let Some(fused) = FrontKernel::new_with_headroom(gpu, &self.exposure, &hp) {
+                        if let Some(fused) = FrontKernel::new_with_headroom(gpu, &self.exposure, &hp, None) {
                             return fused;
                         }
                     }
-                    FrontKernel::new(gpu, &self.exposure)
+                    FrontKernel::new(gpu, &self.exposure, None)
                 });
                 let front = kernel.bind(gpu, [w, h], &a, &b);
                 {
@@ -746,7 +906,7 @@ pub(super) mod boxes {
                         pass.dispatch_workgroups(blocks, 1, 1);
                         u64::from(blocks) * 4
                     } else {
-                        pass.dispatch_workgroups(rw.div_ceil(16), rh.div_ceil(16), 1);
+                        pass.dispatch_workgroups(gx, gy, 1);
                         u64::from(rw * rh) * 12
                     }
                 };
@@ -775,11 +935,9 @@ pub(super) mod boxes {
             slice.map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-            gpu.await_maps(&rx, 1);
-            submission.complete();
-            attempt.completed = true;
             drop(front);
             if prepared_primary {
+                self.input_scratch = None;
                 gpu.retire_preupload_buffer(a, &_guard);
             } else {
                 self.input_scratch = Some(a);
@@ -787,6 +945,15 @@ pub(super) mod boxes {
             if let Some((_, staging_in)) = prepared.take() {
                 gpu.retire_preupload_buffer(staging_in, &_guard);
             }
+            // The new kernel is running. Fold the completed map of N-1
+            // before waiting for N, with no backend mutex held. The
+            // current submission is always drained, even if the fold fails.
+            drop(_guard);
+            let previous = delay && self.previous.is_some();
+            let folded = if previous { self.fold_previous() } else { None };
+            gpu.await_maps(&rx, 1);
+            submission.complete();
+            attempt.completed = true;
             let ms = attempt.start.elapsed().as_secs_f64() * 1000.;
             WgpuBackend::record_batch(ResidentStage::Front, ms);
             THREAD_RESIDENT_PROGRESS.with(|v| {
@@ -797,6 +964,15 @@ pub(super) mod boxes {
                     chain_gpu_wait_ms: ms,
                 }))
             });
+            if delay {
+                debug_assert!(mapped && effective_cpu_fold && staging.is_none());
+                self.previous = Some(MappedStrip { buffer: b, extent: [w, h], bytes });
+                THREAD_TRANSFER_MS.with(|v| {
+                    let [setup, upload, read] = v.get();
+                    v.set([setup + setup_ms, upload + upload_ms, read]);
+                });
+                return (!previous || folded.is_some()).then_some(folded);
+            }
             let copy = Instant::now();
             let mut folded_max = None;
             let result = {
@@ -808,7 +984,6 @@ pub(super) mod boxes {
                     // callback can see them until after unmap and join.
                     // Leave the device free during the longer CPU fold.
                     drop(submission);
-                    drop(_guard);
                     exact_boxes_inner(pixels, [w, h], d).map(|(img, mx)| {
                         folded_max = Some(mx);
                         img
@@ -836,7 +1011,7 @@ pub(super) mod boxes {
                     read + copy.elapsed().as_secs_f64() * 1000.,
                 ]);
             });
-            result
+            result.map(Some)
         }
     }
 }

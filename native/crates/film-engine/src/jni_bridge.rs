@@ -774,3 +774,20 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeExportSou
 #[cfg(feature = "adreno-gpu")]
 #[path = "input_stripe.rs"]
 mod input_stripe;
+
+/// Cache population is optional. Never publish a partial or stale digest.
+#[cfg(all(unix, feature = "adreno-gpu"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeEncodedSourceSha256(
+    mut env: JNIEnv<'_>, _this: JObject<'_>, path: JString<'_>, bytes: jlong, active: JObject<'_>,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let path = string(&mut env, &path).ok()?;
+        let digest = crate::encoded_source::digest(std::path::Path::new(&path),
+            bytes.try_into().ok()?, || {
+                env.call_method(&active, "getAsBoolean", "()Z", &[])
+                    .and_then(|v| v.z()).unwrap_or(false)
+            })?;
+        Some(env.new_string(digest).ok()?.into_raw())
+    })).ok().flatten().unwrap_or(std::ptr::null_mut())
+}

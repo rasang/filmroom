@@ -91,18 +91,6 @@ internal class PickerExposure(ev: Double) {
     }
 }
 
-/** Both picker cubes bake the stock's default DIR response. Saturation changes
- * the inhibitor matrix during development, so even zero does not mean greyscale.
- * Keep the roll artwork until the real render when that response differs. */
-private fun EditorState.supportsPickerDirDraft(): Boolean {
-    if (!hasFilm) return true
-    // The cubes suppress spatial diffusion. Only the default approximation and
-    // explicitly disabled diffusion can use them.
-    if (dirSameLayer != 1f || (dirDiffusionUm != 20f && dirDiffusionUm != 0f)) return false
-    if (isMonochromeFilm) return dirAmount == 1f
-    return dirInterLayer == 1f && saturation.toDouble() * dirAmount.toDouble() == 1.0
-}
-
 /** A cheap viewport pass, the editor's own frame and a single idle worker.
  * Updates are serialized on Main; newer main frames always outrank both small renders. */
 internal class FilmPickerPreviews(private val assets: AssetManager, private val photo: FilmPickerPhoto) {
@@ -114,7 +102,6 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
     private var rendering: String? = null
     private var wanted = emptyList<FilmStockCard>()
     private var visible = 0
-    private val nativeOnly = mutableSetOf<String>()
     private val failed = mutableSetOf<String>()
     private var refining: Job? = null
     private val background = Executors.newSingleThreadExecutor { task ->
@@ -135,7 +122,7 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
             val stale = mutableSetOf<String>()
             fun needsDraft(card: FilmStockCard) =
                 (card.thumbnail == null || card.stockId in stale) &&
-                    card.stockId !in failed && card.stockId !in nativeOnly &&
+                    card.stockId !in failed &&
                     photo.selected(card.stockId) == null
             for (signal in changes) {
                 while (isActive) {
@@ -168,7 +155,6 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
                             if (selected != null) photo.tile(selected, EDGE, cropped = photo.currentFrameCropped)
                             else {
                                 val candidate = photo.candidate(id)
-                                if (!candidate.supportsPickerDirDraft()) return@withContext null
                                 val source = worker ?: prepare().also { worker = it }
                                 ensureActive()
                                 source.make(candidate)
@@ -189,15 +175,9 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
                             }
                         }
                         when {
-                            image == null -> {
-                                // Unsupported combinations must not keep winning the draft queue.
-                                nativeOnly.add(id)
-                                if (card in wanted && card.thumbnail == null) card.waitingForNative = true
-                            }
                             selected != null && selected === photo.selected(id) -> {
                                 mainTile = image
                                 if (card in wanted) {
-                                    card.waitingForNative = false
                                     card.thumbnail = image
                                 }
                             }
@@ -230,7 +210,7 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
         val metered = if (p.autoExposure) photo.refiner?.meter(p.metering)?.ev else 0.0
         PickerExposure(p.filmExposure + (metered ?: 0.0)).applyTo(pixels)
         val print = if (p.printExposureEv != 0f) printColors(assets) else null
-        return Worker(pixels, colors(assets), PickerExposure(p.brightness.toDouble()), print, metered == null)
+        return Worker(pixels, colors(assets), PickerExposure(p.brightness.toDouble()), print, metered == null, assets)
     }
 
     fun frameChanged() {
@@ -251,7 +231,6 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
         val saved = if (selected) null else cache?.get(card.stockId)
         card.thumbnail = if (selected) mainTile else saved?.image
         card.hasRefinedThumbnail = saved?.refined == true
-        card.waitingForNative = card.thumbnail == null && card.stockId in nativeOnly
         bind(card)
     }
 
@@ -259,7 +238,6 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
         cache?.put(card.stockId, tile)
         if (card in wanted) {
             if (failed.remove(card.stockId)) card.retry = null
-            card.waitingForNative = false
             card.thumbnail = tile.image
             card.hasRefinedThumbnail = tile.refined
         }
@@ -332,7 +310,7 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
         card.retry = {
             failed.remove(card.stockId)
             card.retry = null
-            if (card.stockId in nativeOnly) refineVisible() else changes.trySend(Unit)
+            changes.trySend(Unit)
             Unit
         }
     }
@@ -340,7 +318,7 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
     fun show(cards: List<FilmStockCard>, visibleCount: Int) {
         if (wanted == cards && visible == visibleCount) return
         pause()
-        for (card in wanted) if (card !in cards) { card.thumbnail = null; card.retry = null; card.waitingForNative = false }
+        for (card in wanted) if (card !in cards) { card.thumbnail = null; card.retry = null }
         wanted = cards
         visible = visibleCount
         for (card in cards) if (card.thumbnail == null) restore(card)
@@ -352,7 +330,7 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
         scope.cancel()
         changes.close()
         background.close()
-        for (card in wanted) { card.thumbnail = null; card.retry = null; card.waitingForNative = false }
+        for (card in wanted) { card.thumbnail = null; card.retry = null }
         wanted = emptyList()
         visible = 0
         mainTile = null
@@ -366,24 +344,42 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
 
     private class Worker(
         val original: IntArray, val colors: FilmPickerColors, val brightness: PickerExposure,
-        val print: FilmPickerPrint?, val waitingForMeter: Boolean,
+        val print: FilmPickerPrint?, val waitingForMeter: Boolean, private val assets: AssetManager,
     ) {
-        private val cube = if (print != null) IntArray(FilmPickerPrint.SIZE) else null
+        private val cube = IntArray(FilmPickerPrint.SIZE)
         private val points = FilmPickerColors.prepare(original)
         private val buffer = IntArray(original.size)
-        fun make(candidate: EditorState): Bitmap? {
+        private val workspace by lazy { FilmPickerDir.Workspace() }
+
+        fun make(candidate: EditorState): Bitmap {
             val id = candidate.filmStock
-            when {
-                candidate.printExposureEv != 0f && candidate.hasPaper &&
-                    (candidate.outputRoute == "print" || !candidate.hasFilm) -> {
-                    if (print == null || cube == null || !print.build(candidate, cube)) return null
-                    colors.render(cube, points, buffer)
+            val printed = candidate.hasPaper && (candidate.outputRoute == "print" || !candidate.hasFilm)
+            val wantsExposure = candidate.printExposureEv != 0f && printed
+            val calibrated = wantsExposure && print?.build(candidate, cube) == true
+            if (!calibrated && !candidate.hasFilm) {
+                original.copyInto(buffer)
+            } else {
+                if (FilmPickerDir.manualScan(candidate)) {
+                    scanColors(assets).scan(candidate, cube, workspace)
+                } else {
+                    if (!calibrated) colors.copyStock(id, cube)
+                    if (FilmPickerDir.needed(candidate)) {
+                        colors.applyDir(candidate, dirColors(assets), cube, workspace)
+                    }
                 }
-                id == "none" -> original.copyInto(buffer)
-                // A negative scanned directly, or read without paper, is not its default print.
-                print != null && id in print.ids -> return null
-                else -> colors.render(id, points, buffer)
+                // A non-default paper has no calibrated FRP2 pair. Retain
+                // the selected stock and approximate its paper exposure;
+                // silver paper must never flash a full-colour draft.
+                if (printed && candidate.isMonochromePrint && !candidate.isMonochromeFilm) {
+                    for (i in cube.indices) {
+                        val rgb = cube[i]
+                        val y = (54*(rgb ushr 16 and 255) + 183*(rgb ushr 8 and 255) + 19*(rgb and 255) + 128) ushr 8
+                        cube[i] = y * 0x010101
+                    }
+                }
+                colors.render(cube, points, buffer)
             }
+            if (wantsExposure && !calibrated) PickerExposure(-candidate.printExposureEv.toDouble()).applyTo(buffer)
             brightness.applyTo(buffer)
             return Bitmap.createBitmap(buffer, EDGE, EDGE, Bitmap.Config.ARGB_8888)
         }
@@ -409,6 +405,14 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
                 // The ordinary picker still has its bounded, cancellable native pass.
             }
         }
+
+        private var dirBank: FilmPickerDir? = null
+        @Synchronized private fun dirColors(assets: AssetManager): FilmPickerDir =
+            dirBank ?: FilmPickerDir.read(assets.open("picker-dir.lut")).also { dirBank = it }
+
+        private var scanBank: FilmPickerDir? = null
+        @Synchronized private fun scanColors(assets: AssetManager): FilmPickerDir =
+            scanBank ?: FilmPickerDir.read(assets.open("picker-scan.lut"), scan = true).also { scanBank = it }
 
         private var bank: FilmPickerColors? = null
         @Synchronized private fun colors(assets: AssetManager): FilmPickerColors =

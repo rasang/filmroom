@@ -37,7 +37,6 @@ class LosslessWebpBorderAssessmentHostTest {
         val source=File(System.getenv("FILMROOM_BORDER_CORPUS_ROOT") ?: "/workspace/scratch/b88978eaec71/filmroom-sample-deliverables/typography-v0114-r2/qa-corpus")
         val manifest=JSONObject(File(source,"manifest.json").readText());val stocks=manifest.getJSONArray("stocks")
         assertEquals(18,stocks.length());assertEquals(20,CandidateBorderDefinitions.profiles.size)
-        val app=androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
         for(i in 0 until stocks.length()){
             val item=stocks.getJSONObject(i);val stock=item.getString("physical_stock")
             val definition=CandidateBorderDefinitions.definitions.single{it.spec.stock==stock}
@@ -45,7 +44,7 @@ class LosslessWebpBorderAssessmentHostTest {
             val webpSpec=definition.spec
             val pngSpec=webpSpec.copy(sha256=item.getString("sha256"),encodedBytes=png.length().toInt(),encoding=StraightAlphaBorderLoader.Encoding.PNG)
             val pngPixels=StraightAlphaBorderLoader.decodeStraight(pngSpec,{png.inputStream()})
-            val webpPixels=StraightAlphaBorderLoader.decodeStraight(webpSpec,{app.assets.open(definition.assetPath)})
+            val webpPixels=StraightAlphaBorderLoader.decodeStraight(webpSpec,{archivalBorderFixture(definition.assetPath)})
             assertArrayEquals("Whole straight ARGB including zero-alpha RGB: $stock",pngPixels,webpPixels)
             val a=StraightAlphaFixed135Raster(stock,pngSpec.version,1520,1400,pngPixels,pngSpec.featherTotalAt3072,pngSpec.holeMatteSrgb)
             val b=StraightAlphaFixed135Raster(stock,webpSpec.version,1520,1400,webpPixels,webpSpec.featherTotalAt3072,webpSpec.holeMatteSrgb)

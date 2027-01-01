@@ -143,12 +143,14 @@ class FilmPickerPreviewHostTest {
         val grid = FilmPickerPreviews(app.assets,photo)
         try {
             grid.show(cards, 2)
-            waitFor { cards[1].thumbnail != null }
-            assertNull(cards[0].thumbnail)
-            assertTrue(cards[0].waitingForNative)
+            waitFor { cards.all { it.thumbnail != null } }
+            val silver = cards[0].thumbnail!!.getPixel(96,96)
+            assertEquals(silver and 255, silver ushr 8 and 255)
+            assertEquals(silver and 255, silver ushr 16 and 255)
+            assertNotEquals(silver, cards[1].thumbnail!!.getPixel(96,96))
+            assertFalse(cards[0].hasRefinedThumbnail)
             grid.refineVisible()
-            waitFor { cards[0].thumbnail != null }
-            assertFalse(cards[0].waitingForNative)
+            waitFor { cards[0].hasRefinedThumbnail }
             assertEquals(0xff999999.toInt(),cards[0].thumbnail!!.getPixel(96,96))
         } finally { grid.close() }
     }
@@ -178,16 +180,19 @@ class FilmPickerPreviewHostTest {
         val color = FilmStockCard(app, gold)
         val grid = open(p, listOf(selected, color))
         val exact: Bitmap
+        val draft: Int
         try {
-            waitFor { selected.thumbnail != null && color.waitingForNative }
-            assertNull(color.thumbnail)
+            waitFor { selected.thumbnail != null && color.thumbnail != null }
+            assertFalse(color.hasRefinedThumbnail)
+            draft = color.thumbnail!!.getPixel(60,60)
+            assertNotEquals(main.getPixel(0,0), draft)
+            assertNotEquals(original.getPixel(0,0), draft)
             assertTrue(calls.isEmpty())
             assertEquals(main.getPixel(0, 0), selected.thumbnail!!.getPixel(60, 60))
             grid.refineVisible()
             waitFor { color.hasRefinedThumbnail }
             exact = color.thumbnail!!
             assertEquals(result, exact.getPixel(60, 60))
-            assertFalse(color.waitingForNative)
             assertEquals(p.selectFilm(gold, "kodak_portra_endura", "print", "kodak_portra_endura"), calls.single())
         } finally { grid.close() }
 
@@ -203,32 +208,39 @@ class FilmPickerPreviewHostTest {
         val changed = FilmStockCard(app, gold)
         val different = open(p.copy(saturation = .7f), listOf(changed))
         try {
-            waitFor { changed.waitingForNative }
-            assertNull(changed.thumbnail)
+            waitFor { changed.thumbnail != null }
+            assertFalse(changed.hasRefinedThumbnail)
+            assertNotSame(exact,changed.thumbnail)
+            assertNotEquals(draft, changed.thumbnail!!.getPixel(60,60))
         } finally { different.close() }
     }
 
     @Test fun bothCubesRespectEffectiveDirWhileSilverAndOmittedFilmIgnoreColorSaturation() {
-        fun checkDraft(p: EditorState, id: String, available: Boolean) {
+        fun checkDraft(p: EditorState, id: String): Int {
             val card = FilmStockCard(app, id)
             val grid = FilmPickerPreviews(app.assets, snapshot(p))
             try {
                 grid.show(listOf(card), 1)
-                waitFor { card.thumbnail != null || card.waitingForNative }
-                assertEquals(id, available, card.thumbnail != null)
-                assertEquals(id, !available, card.waitingForNative)
+                waitFor { card.thumbnail != null }
+                assertFalse(card.hasRefinedThumbnail)
+                return card.thumbnail!!.getPixel(60,60)
             } finally { grid.close() }
         }
         val reduced = editor.copy(saturation = .52f)
-        checkDraft(reduced.copy(printExposureEv = .5f), gold, false)
-        checkDraft(reduced, slide, false)
-        checkDraft(reduced.copy(dirInterLayer = 0f), bw, true)
-        checkDraft(reduced.copy(dirAmount = 0f), "none", true)
-        checkDraft(editor.copy(saturation = .5f, dirAmount = 2f), gold, true)
-        checkDraft(editor.copy(dirAmount = .5f), gold, false)
-        checkDraft(editor.copy(dirSameLayer = .5f), bw, false)
-        checkDraft(editor.copy(dirInterLayer = .5f), slide, false)
-        checkDraft(editor.copy(dirDiffusionUm = 50f), gold, false)
+        val printed = editor.copy(printExposureEv = .5f)
+        assertNotEquals(checkDraft(printed, gold), checkDraft(reduced.copy(printExposureEv = .5f), gold))
+        assertNotEquals(checkDraft(editor, slide), checkDraft(reduced, slide))
+        assertEquals(checkDraft(editor, bw), checkDraft(reduced.copy(dirInterLayer = 0f), bw))
+        assertEquals(checkDraft(editor, "none"), checkDraft(reduced.copy(dirAmount = 0f), "none"))
+        assertEquals(checkDraft(editor, gold), checkDraft(editor.copy(saturation = .5f, dirAmount = 2f), gold))
+        assertNotEquals(checkDraft(editor, gold), checkDraft(editor.copy(dirAmount = .5f), gold))
+        checkDraft(editor.copy(dirSameLayer = .5f), bw)
+        checkDraft(editor.copy(dirInterLayer = .5f), slide)
+        checkDraft(editor.copy(dirDiffusionUm = 50f), gold)
+        val direct=editor.selectOutputRoute("direct")
+        assertNotEquals(checkDraft(editor,gold),checkDraft(direct,gold))
+        assertNotEquals(checkDraft(direct,gold),checkDraft(direct.copy(paperStock="none"),gold))
+        assertEquals(checkDraft(editor,slide),checkDraft(direct,slide))
     }
 
     @Test fun aLateMainFrameWinsAndOnlyReplacesTheSelectedCard() {

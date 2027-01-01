@@ -64,9 +64,7 @@ pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), Np
             // float16, little-endian
             let mut raw = vec![0u8; total_elements * 2];
             reader.read_exact(&mut raw)?;
-            raw.chunks_exact(2)
-                .map(|chunk| f16::from_le_bytes([chunk[0], chunk[1]]).to_f32())
-                .collect()
+            decode_half(&raw, &mut || true)?
         }
         "<f4" => {
             // float32, little-endian
@@ -173,10 +171,7 @@ pub fn load_npy_f32_bounded_controlled<R: Read>(mut reader: R, max_elements: usi
                 if !checkpoint() { return Err(NpyError::Parse("preparation cancelled".into())); }
                 reader.read_exact(bytes)?;
             }
-            raw.chunks_exact(2).enumerate().map(|(i, chunk)| {
-                    if i % 4096 == 0 && !checkpoint() { return Err(NpyError::Parse("preparation cancelled".into())); }
-                    Ok(f16::from_le_bytes([chunk[0], chunk[1]]).to_f32())
-                }).collect::<Result<Vec<_>, NpyError>>()?
+            decode_half(&raw, checkpoint)?
         }
         "<f4" => {
             // float32, little-endian
@@ -282,4 +277,43 @@ mod bounded_prewarm_tests {
     #[test] fn bounded_loader_honors_cancel_before_read(){
         assert!(load_npy_f32_bounded_controlled(fixture("(4, 4, 3)").as_slice(),48,&mut||false).is_err());
     }
+}
+
+
+/// Parallel conversion only. Each element uses the identical half conversion
+/// (including subnormals/NaNs); checkpoints stay on the owner thread.
+fn decode_half(raw: &[u8], checkpoint: &mut dyn FnMut() -> bool) -> Result<Vec<f32>, NpyError> {
+    use rayon::prelude::*;
+    const BAND: usize = 4096;
+    let mut result = vec![0.0; raw.len() / 2];
+    for (i, wave) in result.chunks_mut(16 * BAND).enumerate() {
+        for _ in wave.chunks(BAND) {
+            if !checkpoint() { return Err(NpyError::Parse("preparation cancelled".into())); }
+        }
+        let bytes = &raw[i * 32 * BAND..];
+        let convert = |(j, dst): (usize, &mut [f32])| {
+            let src = &bytes[j * 2 * BAND..];
+            for (out, b) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                *out = f16::from_le_bytes([b[0], b[1]]).to_f32();
+            }
+        };
+        if wave.len() >= 4 * BAND {
+            wave.par_chunks_mut(BAND).enumerate().for_each(convert);
+        } else {
+            wave.chunks_mut(BAND).enumerate().for_each(convert);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn all_half_patterns_and_a_partial_wave_keep_their_bits() {
+    let raw: Vec<_> = (0..=u16::MAX).chain(1..4711).flat_map(u16::to_le_bytes).collect();
+    let result = decode_half(&raw, &mut || true).unwrap();
+    for (dst, src) in result.iter().zip(raw.chunks_exact(2)) {
+        assert_eq!(dst.to_bits(), f16::from_le_bytes([src[0], src[1]]).to_f32().to_bits());
+    }
+    let mut n = 0;
+    assert!(decode_half(&raw, &mut || { n += 1; n < 17 }).is_err());
 }

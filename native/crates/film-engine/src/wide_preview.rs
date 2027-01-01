@@ -341,12 +341,16 @@ pub(crate) struct Cache {
     boxes: Blocks,
     limit: usize,
     ordinary: Option<Ordinary>,
+    #[cfg(not(feature = "resource-audit"))]
+    packed: Vec<f32>,
 }
 
 impl Cache {
     pub(crate) fn new(budget:u32,fields:u64)->Self {
         Self { work:Work::default(), schedule:None, initial:None, rows:Rows::default(),
             log:Blocks::default(), boxes:Blocks::default(), limit:cache_bytes(budget,fields) as usize,
+            #[cfg(not(feature = "resource-audit"))]
+            packed: Vec::new(),
             ordinary:(budget>0).then(||ordinary_budget(budget,fields)) }
     }
 
@@ -363,21 +367,9 @@ impl Cache {
         self.log=Blocks::default();
         self.boxes=Blocks::default();
         self.rows=Rows::default();
+        #[cfg(not(feature = "resource-audit"))]
+        { self.packed = Vec::new(); }
         self.work=Work::default();
-    }
-
-    /// True when every FilmLog block needed for `rect` is already cached in `self.log`,
-    /// guaranteeing `region()` will not issue any GPU prefix work or open a prefix pool.
-    #[cfg(feature = "precision-f64")]
-    pub(crate) fn covers(&self, full:[u32;2], [x,y,w,h]:[u32;4]) -> bool {
-        let Some(schedule) = self.schedule else { return false; };
-        if w == 0 || h == 0 || x.checked_add(w).is_none_or(|e| e > full[0])
-            || y.checked_add(h).is_none_or(|e| e > full[1])
-        {
-            return false;
-        }
-        let dest = Area { x, y, w, h };
-        schedule.log.cells(dest, full).all(|cell| self.log.items.iter().any(|(r, _)| *r == cell))
     }
 
     // This cache is private to a single source stamp, pipeline and optical
@@ -451,7 +443,10 @@ impl Cache {
         let _pool=ordinary.map(|v|v.side)
             .or_else(|| (hd_ordinary && v18).then_some(side))
             .map(|s|gpu.export_tile_scope(u64::from(s).pow(2)));
-        let pinned=(!physical && v18).then(||pipe.pinned_export_pipeline(full[0],full[1])).flatten();
+        // Original detail already owns a pitch-pinned FrozenPipeline for
+        // the whole session. A standalone HD pass pins just this invocation.
+        let pinned=(frozen.is_none() && !physical && v18)
+            .then(||pipe.pinned_export_pipeline(full[0],full[1])).flatten();
         let session=match (pinned.as_ref(), frozen) {
             (Some(p), _) => p.export_session(),
             (None, Some(owner)) => owner.export_session(),
@@ -461,7 +456,9 @@ impl Cache {
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
             v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None,
             #[cfg(not(feature = "resource-audit"))]
-            packed_scratch:Vec::new()};
+            packed_scratch:std::mem::take(&mut self.packed),
+            #[cfg(not(feature = "resource-audit"))]
+            packed_limit:schedule.log_bytes.saturating_sub(self.log.bytes).min(12 << 20)};
         if self.initial.is_none() && self.ordinary.is_none() && geometry && transport
             && crate::preview_experiment::unified() && crate::preview_experiment::hd()
         {
@@ -503,7 +500,21 @@ impl Cache {
             copy_rgb(&pixels,cell,&mut out,dest);
             pass.work.film_log_blocks+=1;
             pass.work.film_log_pixels+=cell.len() as u64;
-            if schedule.log_bytes!=0 {self.log.put(cell,pixels,schedule.log_bytes);}
+            if schedule.log_bytes!=0 {
+                // A completed photographic block always wins over idle
+                // workspace. Neither can borrow the other's budget twice.
+                #[cfg(not(feature = "resource-audit"))]
+                if self.log.bytes + pixels.capacity()*4 + pass.packed_scratch.capacity()*4 > schedule.log_bytes {
+                    pass.packed_scratch = Vec::new();
+                }
+                self.log.put(cell,pixels,schedule.log_bytes);
+                #[cfg(not(feature = "resource-audit"))]
+                { pass.packed_limit=schedule.log_bytes.saturating_sub(self.log.bytes).min(12 << 20); }
+            }
+        }
+        #[cfg(not(feature = "resource-audit"))]
+        if pass.packed_scratch.capacity()*4 <= pass.packed_limit {
+            self.packed = pass.packed_scratch;
         }
         if rolling {
             *continuation=if roll_raw {
@@ -569,6 +580,8 @@ struct Pass<'a> {
     previous:PreviousSource,
     #[cfg(not(feature = "resource-audit"))]
     packed_scratch:Vec<f32>,
+    #[cfg(not(feature = "resource-audit"))]
+    packed_limit:usize,
 }
 
 impl Pass<'_> {
@@ -611,9 +624,10 @@ impl Pass<'_> {
     fn scatter(&mut self,cell:Area,boxes:bool)->Option<Vec<f32>> {
         #[cfg(not(feature = "resource-audit"))]
         {
-            // Physical and scatter calls are serialized. Keep the bounded
-            // GPU slot pool, but retire CPU packing before input allocation.
-            self.packed_scratch = Vec::new();
+            // Reuse the packing arena only in unused log-cache bytes.
+            if self.packed_scratch.capacity()*4 > self.packed_limit {
+                self.packed_scratch = Vec::new();
+            }
         }
         let r=cell.expand(self.scatter_halo,self.full);
         let input=self.input(r)?;
@@ -879,7 +893,7 @@ impl Pass<'_> {
         // the full ceil(3*sigma) FIR plus box and interpolation neighbours.
         let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
         #[cfg(not(feature = "resource-audit"))]
-        {
+        if self.packed_scratch.capacity()*4 > self.packed_limit {
             self.packed_scratch = Vec::new();
         }
         let raw=scatter_next(source,prior.take(),|missing|self.scatter(missing,false))?;
@@ -1061,7 +1075,7 @@ impl Pass<'_> {
             };
             packed_inputs = fresh;
         } else {
-            packed_inputs.clear();
+            // Every logical span is overwritten; only padding is retained.
             packed_inputs.resize(total_in_floats, 0.0);
         }
         let bands = spektrafilm_gpu::PreviewBands::for_pixels(source.len());

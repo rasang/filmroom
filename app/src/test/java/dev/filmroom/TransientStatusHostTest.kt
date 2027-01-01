@@ -12,6 +12,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowToast
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowChoreographer
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29],qualifiers="w360dp-h780dp-mdpi")
@@ -110,7 +112,13 @@ class TransientStatusHostTest {
             call(c.get(),"showStatus",EditorUiState());assertFalse(dialog.isShowing)
         }
     }
-    @Test fun largeTextToolsExpandExplicitlyAndChangingToolResetsScroll(){
+    @Test(timeout = 120_000) fun largeTextToolsExpandExplicitlyAndChangingToolResetsScroll(){
+        // Advance virtual frames explicitly. Draining every animation callback on an
+        // automatic clock can loop forever while the editor keeps scheduling frames.
+        val paused = ShadowChoreographer.isPaused()
+        val delay = ShadowChoreographer.getFrameDelay()
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
         org.robolectric.RuntimeEnvironment.setFontScale(2f)
         try{Robolectric.buildActivity(MainActivity::class.java).setup().use{c->
             val root=c.get().window.decorView
@@ -132,14 +140,19 @@ class TransientStatusHostTest {
             assertTrue(sheet.any{it.contentDescription?.toString()=="对比度说明"})
             assertTrue(sheet.filterIsInstance<android.widget.SeekBar>().single().contentDescription.toString().startsWith("对比度，"))
             dialog.dismiss()
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(400))
+            assertFalse(dialog.isShowing)
             val reopen=all(root).filterIsInstance<android.widget.Button>().single{it.text.toString()=="调整对比度"}
             assertTrue(reopen.isShown)
             reopen.performClick()
             val reopened=ShadowAlertDialog.getLatestAlertDialog()
             assertTrue(all(reopened.window!!.decorView).filterIsInstance<android.widget.SeekBar>().single().contentDescription.toString().startsWith("对比度，"))
             reopened.dismiss()
-        }}finally{org.robolectric.RuntimeEnvironment.setFontScale(1f)}
+        }}finally{
+            org.robolectric.RuntimeEnvironment.setFontScale(1f)
+            ShadowChoreographer.setFrameDelay(delay)
+            ShadowChoreographer.setPaused(paused)
+        }
     }
 
     @Test fun undoAndRetryReportNewFailuresEvenWhenTheirTextIsIdentical(){

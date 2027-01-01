@@ -2,7 +2,6 @@ package dev.filmroom
 
 import android.app.Application
 import android.graphics.*
-import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.border.*
 import dev.filmroom.model.CompositionTransform
 import org.junit.Assert.*
@@ -28,7 +27,6 @@ class InteractiveBorderDragBenchmarkHostTest {
     }
     @Test fun compareExactPerMoveWithCachedFrameAndCanvasAt1536(){
         assumeTrue(System.getenv("FILMROOM_BORDER_DRAG_BENCHMARK")=="1")
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val report=File(checkNotNull(System.getenv("FILMROOM_BORDER_DRAG_BENCHMARK_REPORT")))
         report.parentFile?.mkdirs()
         report.writeText("case,phase,iterations,elapsedNs,knownOutputBitmapAllocations,rasterSamples,sourceWidth,sourceHeight,outputWidth,outputHeight,checksum\n")
@@ -43,7 +41,7 @@ class InteractiveBorderDragBenchmarkHostTest {
         val actual=CandidateBorderDefinitions.definitions.single{it.spec.stock=="kodak_portra_400"}
         try {
             for((name,unwrapped) in listOf("authored-pattern" to authored,"compiled-portra400-lossless-webp" to
-                StraightAlphaBorderLoader.load(actual.spec,{app.assets.open(actual.assetPath)}))){
+                StraightAlphaBorderLoader.load(actual.spec,{archivalBorderFixture(actual.assetPath)}))){
                 val raster=Counted(unwrapped)
                 val base=BorderSnapshot.fixed135(raster.stock,raster.version,source.width,source.height,featherTotalAt3072=raster.featherTotalAt3072)
                 fun crop(i:Int)=CompositionTransform(.52+i*.001,.48-i*.001,1.3+i*.002).clamped(source.width,source.height)

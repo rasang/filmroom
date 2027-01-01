@@ -94,6 +94,21 @@ class EncodedPayloadCacheTest {
         cache.acquire(key)!!.use{it.copyTo(File(root,"png-job")){};assertArrayEquals(bytes,File(root,"png-job").readBytes())}
         stream.close();assertNotNull(cache.acquire(key)?.also{it.close()})
     }
+    @Test fun coldPngCannotBeReplayedUntilTheDigestIsBoundAndCommitted()=fixture {root,cache,input->
+        val stream=cache.beginStream(null,"png-receipt"){_,write->write();true}!!
+        stream.write(input.readBytes())
+        assertNull(stream.finish{})
+        assertNull(cache.acquire(key))
+        val ticket=checkNotNull(stream.finish(key){})
+        assertNull(cache.acquire(key))
+        ticket.commit{}
+        cache.acquire(key)!!.use{it.copyTo(File(root,"png-copy")){}}
+        assertArrayEquals(input.readBytes(),File(root,"png-copy").readBytes())
+        val second=cache.beginStream(key,"png-receipt"){_,write->write();true}!!
+        second.write(input.readBytes())
+        assertNull(second.finish(EncodedPayloadCache.Key("other")){})
+        second.close()
+    }
     @Test fun streamingCapacityAndDeniedAdmissionDropSideOutputWithoutThrowing()=fixture {root,cache,_->
         val stream=cache.beginStream(key,"receipt"){_,write->write();true}!!
         val chunk=ByteArray(64*1024)
@@ -121,4 +136,122 @@ class EncodedPayloadCacheTest {
         assertNull(stream.finish{});assertFalse(part.exists());assertNull(cache.acquire(key))
     }
 
+
+    @Test fun retiredOwnersCannotReadPublishOrDeleteFromSameNameReplacement() {
+        for(action in listOf("trim","begin","stage","stream-close","stream-write","stream-finish",
+                "ticket-close","ticket-commit","acquire","lease-copy","lease-close"))fixture { root,cache,input ->
+            val folder=File(root,"encoded-payload-v1")
+            val retired=File(root,"retired")
+            val stream=if(action.startsWith("stream"))cache.beginStream(key,"stream"){_,write->write();true}!!.also {
+                it.write(input.readBytes())
+            } else null
+            val ticket=if(action.startsWith("ticket"))cache.stage(key,input,"ticket",0,{Long.MAX_VALUE}){}!! else null
+            if(action=="acquire" || action.startsWith("lease"))publish(cache,input)
+            val lease=if(action.startsWith("lease"))cache.acquire(key)!! else null
+            assertTrue(folder.renameTo(retired));assertTrue(folder.mkdir())
+            // Same-length bytes, even a matching hash, must not confer ownership.
+            val foreign=input.copyTo(File(folder,"payload"))
+            val part=input.copyTo(File(folder,"payload.part"))
+            val copy=File(root,"job-copy")
+            when(action) {
+                "trim"->cache.trimForReserve(100){0}
+                "begin"->assertNull(cache.beginStream(key,"new"){_,write->write();true})
+                "stage"->assertNull(cache.stage(key,input,"new",0,{Long.MAX_VALUE}){})
+                "stream-close"->stream!!.close()
+                "stream-write"->stream!!.write(8)
+                "stream-finish"->assertNull(stream!!.finish{})
+                "ticket-close"->ticket!!.close()
+                "ticket-commit"->ticket!!.commit{}
+                "acquire"->assertNull(cache.acquire(key))
+                "lease-copy"->assertThrows(Exception::class.java){lease!!.copyTo(copy){}}
+                "lease-close"->lease!!.close()
+            }
+            assertFalse(copy.exists())
+            assertFalse(action,cache.enabled)
+            assertFalse(EncodedPayloadCache.get(root).enabled)
+            assertArrayEquals(action,input.readBytes(),foreign.readBytes())
+            assertArrayEquals(action,input.readBytes(),part.readBytes())
+            assertEquals(setOf("payload","payload.part"),folder.list()!!.toSet())
+            // Restore the authentic tree. The invalidated handle may never
+            // regain ownership or delete a fresh generation.
+            val preserved=File(root,"foreign")
+            assertTrue(folder.renameTo(preserved));assertTrue(retired.renameTo(folder))
+            val fresh=EncodedPayloadCache.get(root)
+            assertNotSame(cache,fresh);assertTrue(fresh.enabled)
+            publish(fresh,input)
+            stream?.close();ticket?.close();lease?.close()
+            cache.trimForReserve(1){0}
+            fresh.acquire(key)!!.use{it.copyTo(copy){}}
+            assertArrayEquals(input.readBytes(),copy.readBytes())
+        }
+    }
+
+    @Test fun replacementOfIndividualOwnershipFilesStopsEveryStaleWriter() {
+        for(name in listOf("owner-v1","lock","payload.part","marker-content"))fixture { root,cache,input ->
+            val folder=File(root,"encoded-payload-v1")
+            val stream=cache.beginStream(key,"stream"){_,write->write();true}!!
+            stream.write(input.readBytes())
+            val target=File(folder,if(name=="marker-content")"owner-v1" else name)
+            if(name=="marker-content") {
+                target.writeBytes(target.readBytes().also{it[0]=(it[0].toInt() xor 1).toByte()})
+            } else {
+                val moved=File(root,"old-file")
+                assertTrue(target.renameTo(moved))
+                moved.copyTo(target)
+            }
+            stream.write(1)
+            assertFalse(name,stream.canFinish())
+            assertNull(stream.finish{})
+            stream.close()
+            assertFalse(name,cache.enabled)
+            assertArrayEquals(name,input.readBytes(),File(folder,"payload.part").readBytes())
+        }
+    }
+
+    @Test fun deletingThenRecreatingSameLengthArtifactsCannotReusePinnedInodes() {
+        for(operation in listOf("commit","discard","trim","lease"))fixture { root,cache,input ->
+            val folder=File(root,"encoded-payload-v1")
+            val staged=operation=="commit" || operation=="discard"
+            val ticket=if(staged)cache.stage(key,input,"receipt",0,{Long.MAX_VALUE}){}!! else null
+            if(!staged)publish(cache,input)
+            val lease=if(operation=="lease")cache.acquire(key)!! else null
+            val file=File(folder,if(staged)"payload.part" else "payload")
+            val stamp=file.lastModified()
+            val replacement=ByteArray(input.length().toInt()){0x35}
+            assertTrue(file.delete())
+            file.writeBytes(replacement)
+            assertTrue(file.setLastModified(stamp))
+            when(operation) {
+                "commit"->ticket!!.commit{}
+                "discard"->ticket!!.close()
+                "trim"->cache.trimForReserve(100){0}
+                "lease"->{
+                    assertThrows(Exception::class.java){lease!!.copyTo(File(root,"job-copy")){}}
+                    lease!!.close()
+                }
+            }
+            assertFalse(operation,cache.enabled)
+            assertNull(cache.acquire(key))
+            assertArrayEquals(operation,replacement,file.readBytes())
+        }
+    }
+
+    @Test fun checkActiveCannotRedirectCommitOrItsCancellationCleanup() {
+        for(cancel in listOf(false,true))fixture { root,cache,input ->
+            val folder=File(root,"encoded-payload-v1")
+            val ticket=cache.stage(key,input,"ticket",0,{Long.MAX_VALUE}){}!!
+            val part=File(folder,"payload.part")
+            fun replace() {
+                assertTrue(folder.renameTo(File(root,"retired")))
+                assertTrue(folder.mkdir())
+                input.copyTo(part)
+                if(cancel)throw CancellationException()
+            }
+            if(cancel)assertThrows(CancellationException::class.java){ticket.commit{replace()}}
+            else ticket.commit{replace()}
+            assertNull(cache.acquire(key))
+            assertArrayEquals(input.readBytes(),part.readBytes())
+            assertFalse(File(folder,"payload").exists())
+        }
+    }
 }

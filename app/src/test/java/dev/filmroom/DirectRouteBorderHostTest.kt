@@ -27,6 +27,9 @@ import java.security.MessageDigest
 @Config(sdk=[29],application=Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DirectRouteBorderHostTest {
+    private val archived = ArchivedToolbarBorders()
+    @org.junit.After fun releaseArchivedFrames() = archived.close()
+
     private fun initialize():Application=ApplicationProvider.getApplicationContext<Application>().also {app->
         BorderCatalog.initialize(app.assets){NativeMemorySnapshot(4L*1024*1024*1024,128L*1024*1024,false)}
     }
@@ -80,7 +83,7 @@ class DirectRouteBorderHostTest {
         val definitions=CandidateBorderDefinitions.definitions+CandidateBorderDefinitions.legacyDefinitions+DirectBorderDefinitions.definitions
         assertEquals(73,definitions.size);assertEquals(38,definitions.map{it.assetPath}.distinct().size)
         for(d in definitions.distinctBy{it.assetPath}){
-            val bytes=app.assets.open(d.assetPath).use{it.readBytes()}
+            val bytes=archivalBorderFixture(d.assetPath).use{it.readBytes()}
             assertEquals(d.spec.encodedBytes,bytes.size)
             assertEquals(d.spec.sha256,MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it)})
         }
@@ -97,7 +100,7 @@ class DirectRouteBorderHostTest {
                     val rt=Runtime.getRuntime();val used=rt.totalMemory()-rt.freeMemory()
                     println("ATLAS_HEAP index=$decodeIndex stock=${d.spec.stock} version=${d.spec.version} width=$w height=$h max=${rt.maxMemory()} used=$used headroom=${rt.maxMemory()-used}")
                 }
-                val raster=BorderCatalog.resolve(s)
+                val raster=archived.resolve(s)
                 val photo=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888).apply{eraseColor(0xff557799.toInt())}
                 val fast=InteractiveBorderPreview.create(s,raster);val settled=BorderPreview.compose(photo,s,raster)
                 try{
@@ -110,7 +113,7 @@ class DirectRouteBorderHostTest {
                     assertEquals(0,fast.getPixel(fast.width/2,fast.height/2))
                     assertEquals(photo.getPixel(w/2,h/2),settled.getPixel(settled.width/2,settled.height/2))
                 }finally{photo.recycle();fast.recycle();settled.recycle()}
-                BorderCatalog.clearCache()
+                archived.clearCache()
             }
             System.getenv("FILMROOM_BORDER_QA_DIR")?.let{RuntimeBorderVisualQa.render(java.io.File(it))}
             Unit

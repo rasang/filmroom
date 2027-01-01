@@ -195,6 +195,22 @@ fn read_window(source: &File, full_width: usize, full_height: usize, rect: Rect,
 fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, full_height: usize, rect: Rect,
                       prior: Option<SourceWindow>, cancel: &CancellationToken, original: bool)
     -> Result<Vec<f32>, DetailError> {
+    fill_checked_window(source, mapped, full_width, full_height, rect, prior, cancel, original)
+        .map(spektrafilm_gpu::ExportInput::into_pixels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_checked_window(source: &File, mapped: Option<&[f32]>, full_width: usize, full_height: usize, rect: Rect,
+    prior: Option<SourceWindow>, cancel: &CancellationToken, original: bool)
+    -> Result<spektrafilm_gpu::ExportInput, DetailError> {
+    use spektrafilm_gpu::ExportInput;
+    let checked = |input: ExportInput| {
+        check_completion(cancel)?;
+        if !input.all_finite() {
+            return Err(DetailError::Processing("GPU source is nonfinite".into()));
+        }
+        Ok(input)
+    };
     check_completion(cancel)?;
     if !rect.valid(full_width, full_height) {
         return Err(DetailError::InvalidGeometry("GPU source rectangle".into()));
@@ -226,9 +242,6 @@ fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, 
             let start = (position / 4) as usize;
             let src_slice = &m[start..start + dst.len()];
             dst.copy_from_slice(src_slice);
-            if !spektrafilm_gpu::finite_f32(dst) {
-                return Err(DetailError::Processing("GPU source is nonfinite".into()));
-            }
             return Ok(());
         }
         let bytes=bytemuck::cast_slice_mut(dst);
@@ -239,9 +252,6 @@ fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, 
         if cfg!(target_endian="big") {
             for sample in dst.iter_mut() {*sample=f32::from_bits(sample.to_bits().swap_bytes());}
         }
-        if !spektrafilm_gpu::finite_f32(dst) {
-            return Err(DetailError::Processing("GPU source is nonfinite".into()));
-        }
         Ok(())
     };
     #[cfg(not(unix))]
@@ -249,12 +259,11 @@ fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, 
     if rect.w==full_width && previous.is_none() {
         // Full-width camera strips are contiguous. Bound each read and its
         // finite check to 512 KiB before another opportunity for cancellation.
-        let mut offset=(rect.y*full_width*12) as u64;
-        for chunk in values.chunks_mut(128*1024) {
-            read(offset,chunk)?;
-            offset+=std::mem::size_of_val(chunk) as u64;
-        }
-        return Ok(values);
+        let offset=(rect.y*full_width*12) as u64;
+        let n = std::num::NonZeroUsize::new(128 * 1024).unwrap();
+        return checked(ExportInput::try_fill_rows(values, n, |i, chunk| {
+            read(offset + (i * n.get() * 4) as u64, chunk)
+        })?);
     }
     let (mut left,mut right,mut top,mut bottom)=(rect.x,rect.x,rect.y,rect.y);
     if let Some(old)=previous {
@@ -281,42 +290,29 @@ fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, 
     values.truncate(len);
     // Move overlap first. Only independent new rows go to the existing
     // preview workers. Positional reads share no cursor or mutable source.
-    let fill = |start:usize, rows:&mut [f32]| -> Result<(), DetailError> {
-        for (i,row) in rows.chunks_exact_mut(rect.w*3).enumerate() {
-            let y=start+i;
-            let pos=((y*full_width+rect.x)*12) as u64;
-            if left>=right || y<top || y>=bottom {
-                read(pos,row)?;
-            } else {
-                // Horizontal moves normally leave just one gap. A larger cell
-                // straddling both sides of the previous one can have two.
-                if rect.x<left {read(pos,&mut row[..(left-rect.x)*3])?;}
-                if right<rect.x+rect.w {
-                    let x=right-rect.x;
-                    read(pos+(x*12) as u64,&mut row[x*3..])?;
-                }
+    let stride = std::num::NonZeroUsize::new(rect.w * 3)
+        .ok_or_else(||DetailError::InvalidGeometry("empty GPU row".into()))?;
+    let fill = |i: usize, row: &mut [f32]| -> Result<(), DetailError> {
+        let y=rect.y+i;
+        let pos=((y*full_width+rect.x)*12) as u64;
+        if left>=right || y<top || y>=bottom {
+            read(pos,row)?;
+        } else {
+            if rect.x<left {read(pos,&mut row[..(left-rect.x)*3])?;}
+            if right<rect.x+rect.w {
+                let x=right-rect.x;
+                read(pos+(x*12) as u64,&mut row[x*3..])?;
             }
         }
         Ok(())
     };
     #[cfg(unix)]
     if original && rect.w*rect.h>=512*1024 {
-        let n=rect.h/3;
-        let (a,rest)=values.split_at_mut(n*rect.w*3);
-        let (b,c)=rest.split_at_mut(n*rect.w*3);
-        let mut status=[Ok(()),Ok(()),Ok(())];
-        let [x,y,z]=&mut status;
-        spektrafilm_gpu::PreviewBands::for_pixels(rect.w*rect.h).run(
-            [(rect.y,a,x),(rect.y+n,b,y),(rect.y+2*n,c,z)],
-            |(start,rows,slot)|*slot=fill(start,rows));
-        check_completion(cancel)?;
-        for result in status {result?;}
-        return Ok(values);
+        return checked(ExportInput::try_fill_preview_rows(values, stride, fill)?);
     }
     #[cfg(not(unix))]
-    let mut fill={let _=original;fill};
-    fill(rect.y,&mut values)?;
-    Ok(values)
+    let _ = original;
+    checked(ExportInput::try_fill_rows(values, stride, fill)?)
 }
 
 /// Output and both persistent cache capacities stay outside the existing
@@ -678,8 +674,7 @@ impl GpuDetail {
                 if maximum_scan && camera_scan {strips::Scans::MaximumThenCamera}
                 else {strips::Scans::Once}
             } else {strips::Scans::Disabled};
-            let (result,bytes)=strips::with_reader(scans,&source,size,limit,cancel,
-                |v|backend.preupload_export(v),
+            let (result,bytes)=strips::with_gpu_reader(scans,&source,size,limit,cancel,backend,
                 |provider|{
                     let capture=|small|if let Some(owner)=&lease {owner.capture_front(small);};
                     let check=||check_completion(cancel).is_ok();
@@ -851,7 +846,8 @@ impl GpuDetail {
     #[allow(clippy::too_many_arguments)]
     fn render_split_prefix(&self,pipe:&FrozenPipeline,outer:Rect,phase:TilePhase,
                            cancel:&CancellationToken,performance:&mut DetailPerformance,
-                           window:&mut Option<RetainedInput>,available:usize)->Result<Vec<f32>,DetailError> {
+                           window:&mut Option<RetainedInput>,available:usize,
+                           scratch:&mut Option<spektrafilm_gpu::wgpu_backend::OriginalScratch>)->Result<Vec<f32>,DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
         let within_axes=outer.w<=self.expanded_width && outer.h<=self.expanded_height;
@@ -871,7 +867,8 @@ impl GpuDetail {
             _=>None,
         };
         let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut continuation,&mut |[x,y,w,h],prior|{
+            self.backend.with_original_prefix(scratch, self.expanded_pixel_limit, ||
+                log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut continuation,&mut |[x,y,w,h],prior|{
                 let started=Instant::now();
                 let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
                 let reuse=prior.map(|([x,y,w,h],values)| SourceWindow {
@@ -881,7 +878,7 @@ impl GpuDetail {
                     phase==TilePhase::Fill && crate::preview_experiment::unified());
                 read_ms+=started.elapsed().as_secs_f64()*1000.;
                 data.map_err(|e|error=Some(e)).ok()
-            },&mut ||check_completion(cancel).is_ok())
+            },&mut ||check_completion(cancel).is_ok()))
         }));
         check_completion(cancel)?;
         if let Some(e)=error {return Err(e);}
@@ -913,7 +910,7 @@ impl GpuDetail {
     }
     #[allow(clippy::too_many_arguments)]
     fn render_split_suffix(&self,session:&spektrafilm_core::pipeline::ExportSession<'_>,
-                           core:Rect,outer:Rect,phase:TilePhase,input:&[f32],
+                           core:Rect,outer:Rect,phase:TilePhase,input:&spektrafilm_gpu::ExportInput,
                            cancel:&CancellationToken,performance:&mut DetailPerformance)->Result<Vec<f32>,DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
@@ -924,13 +921,10 @@ impl GpuDetail {
         let mut values=Vec::with_capacity(core.w*core.h*3);
         let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             values.resize(core.w*core.h*3,0.);
-            let mut tile=if phase==TilePhase::Proof {
-                PreviewOutput::for_original_proof(input,full,rect(outer),rect(core),&mut values)?
-            } else if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
-                PreviewOutput::for_original_patch(input,full,rect(outer),rect(core),&mut values)?
-            } else {
-                PreviewOutput::for_region(input,full,rect(outer),rect(core),&mut values)?
-            };
+            let proof = phase == TilePhase::Proof;
+            let patch = !proof && outer.w*outer.h > crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize;
+            let mut tile = PreviewOutput::for_checked_region(
+                input, full, rect(outer), rect(core), &mut values, proof, patch)?;
             if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
             session.preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
                 ||check_completion(cancel).is_ok())?;
@@ -967,16 +961,13 @@ impl GpuDetail {
         let full=[self.width as u32,self.height as u32];
         let input=if let Some(state)=&self.split {
             let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
-            // Never keep suffix GPU scratch alive across a prefix phase that issues GPU work.
-            if !log.covers(full, rect(outer)) {
-                *scratch=None;
-            }
             let mut error=None;
             let mut continuation=match window.take() {
                 Some(RetainedInput::Split(v))=>Some(v),
                 _=>None,
             };
             let input=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.backend.with_original_prefix(scratch, self.expanded_pixel_limit, ||
                 log.region(self.print_front.as_deref().unwrap_or(pipe),self.backend,&self.fields,full,rect(outer),&mut continuation,&mut |[x,y,w,h],prior|{
                     let started=Instant::now();
                     let cell=Rect{x:x as usize,y:y as usize,w:w as usize,h:h as usize};
@@ -989,7 +980,7 @@ impl GpuDetail {
                         phase==TilePhase::Fill && crate::preview_experiment::unified());
                     read_ms+=started.elapsed().as_secs_f64()*1000.;
                     data.map_err(|e|error=Some(e)).ok()
-                },&mut ||check_completion(cancel).is_ok())
+                },&mut ||check_completion(cancel).is_ok()))
             }));
             check_completion(cancel)?;
             if let Some(e)=error {return Err(e);}
@@ -1005,7 +996,7 @@ impl GpuDetail {
                     *performance.scatter_pixels.get_or_insert(0)+=log.work.scatter_pixels;
                     *performance.box_pixels.get_or_insert(0)+=log.work.box_pixels;
                     *performance.reused_rows.get_or_insert(0)+=log.work.reused_rows;
-                    v
+                    spektrafilm_gpu::ExportInput::from(v)
                 },
                 _=>{ self.failed.store(true,Ordering::Release); return Err(DetailError::GpuExecutionFailed); }
             }
@@ -1016,8 +1007,8 @@ impl GpuDetail {
                     Some(RetainedInput::Source(v))=>Some(v),
                     _=>None,
                 };
-                fill_window_mapped(&self.source,self.mapped_slice(),self.width,self.height,outer,prior,cancel,true)?
-            } else {fill_window_mapped(&self.source,self.mapped_slice(),self.width,self.height,outer,None,cancel,false)?};
+                fill_checked_window(&self.source,self.mapped_slice(),self.width,self.height,outer,prior,cancel,true)?
+            } else {fill_checked_window(&self.source,self.mapped_slice(),self.width,self.height,outer,None,cancel,false)?};
             read_ms=chain_started.elapsed().as_secs_f64()*1000.;
             data
         };
@@ -1031,13 +1022,10 @@ impl GpuDetail {
                 // Same preview schedule and finite checks as a whole frame. Both
                 // slices are compact: outer source and core+gutter destination.
                 values.resize(core.w*core.h*3,0.);
-                let mut tile=if phase==TilePhase::Proof {
-                    PreviewOutput::for_original_proof(&input,full,rect(outer),rect(core),&mut values)?
-                } else if outer.w*outer.h>crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize {
-                    PreviewOutput::for_original_patch(&input,full,rect(outer),rect(core),&mut values)?
-                } else {
-                    PreviewOutput::for_region(&input,full,rect(outer),rect(core),&mut values)?
-                };
+                let proof = phase == TilePhase::Proof;
+                let patch = !proof && outer.w*outer.h > crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize;
+                let mut tile = PreviewOutput::for_checked_region(
+                    &input, full, rect(outer), rect(core), &mut values, proof, patch)?;
                 if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
                 if self.split.is_some() {
                     // No prefix and suffix buffer pools alive together.
@@ -1101,7 +1089,7 @@ impl GpuDetail {
         // Keep at most one successfully validated expanded input, never more
         // than half the stage cache. Small budgets preserve output tiles only.
         if self.original_grid && self.split.is_none() && self.halo>0 && input.capacity()*4<=self.cache_limit/2 {
-            *window=Some(RetainedInput::Source(SourceWindow{rect:outer,values:input}));
+            *window=Some(RetainedInput::Source(SourceWindow{rect:outer,values:input.into_pixels()}));
         }
         Ok((values,can_expand))
     }
@@ -1194,8 +1182,6 @@ impl GpuDetail {
                 let mut idx=0;
                 while idx<missing.len() {
                     check_completion(cancel)?;
-                    // Never keep suffix GPU scratch alive across a prefix phase.
-                    cache.scratch=None;
                     let chunk_budget=self.cache_limit.saturating_sub(cache.bytes).min(16*1024*1024);
                     let mut chunk_cells=Vec::new();
                     let mut chunk_bytes=0usize;
@@ -1226,14 +1212,15 @@ impl GpuDetail {
                                 .saturating_sub(queued)
                                 .saturating_sub(need)
                         };
-                        let input=self.render_split_prefix(pipe,outer,TilePhase::Fill,cancel,&mut performance,&mut chunk_window,avail)?;
+                        let input=self.render_split_prefix(pipe,outer,TilePhase::Fill,cancel,&mut performance,&mut chunk_window,avail,&mut cache.scratch)?;
                         prepared.push((cell,payload,outer,input));
                     }
                     drop(chunk_window);
-                    let suffix_scope=self.backend.original_tile_scope(prepared.len(),pixels,None);
+                    let suffix_scope=self.backend.original_tile_scope(prepared.len(),pixels,cache.scratch.take());
                     for (cell,payload,outer,input) in prepared {
                         check_completion(cancel)?;
                         *performance.tile_cache_misses.as_mut().unwrap()+=1;
+                        let input=spektrafilm_gpu::ExportInput::from(input);
                         let values=self.render_split_suffix(&session,payload,outer,TilePhase::Fill,&input,cancel,&mut performance)?;
                         drop(input);
                         let started=Instant::now();
@@ -1242,9 +1229,7 @@ impl GpuDetail {
                         check_completion(cancel)?;
                         self.insert(&mut cache,cell,values);
                     }
-                    if idx>=missing.len() {
-                        cache.scratch=self.backend.finish_original_tiles(suffix_scope,pixels);
-                    }
+                    cache.scratch=self.backend.finish_original_tiles(suffix_scope,pixels);
                 }
             } else {
                 for &cell in &missing {

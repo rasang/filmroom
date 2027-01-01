@@ -625,7 +625,11 @@ class ExportPreviewLoadingHostTest {
                 val wallStart=System.currentTimeMillis();a.previewWallClock={wallStart+testScheduler.currentTime}
                 until("queue initialized"){queue(a)!=null};runCurrent()
                 val running=job(stage=1);val dir=fixture(queue(a)!!,running);dirs+=dir
-                a.thumbnailDecoder={file->solid(when(file.name){"negative-preview.png"->Color.GREEN;"final-preview.jpg"->Color.BLUE;else->Color.BLACK})}
+                val expiredNegatives=AtomicInteger()
+                a.thumbnailDecoder={file->
+                    if(file.name=="negative-preview.png")expiredNegatives.incrementAndGet()
+                    solid(when(file.name){"negative-preview.png"->Color.GREEN;"final-preview.jpg"->Color.BLUE;else->Color.BLACK})
+                }
                 render(a,listOf(running));layout(a);val view=image(a,running.id)
                 until("foreground contour"){current(view)!=null}
                 advanceTimeBy(500);runCurrent();controller.pause();controller.stop()
@@ -636,8 +640,74 @@ class ExportPreviewLoadingHostTest {
                 controller.start();controller.resume();layout(a)
                 until("return skips elapsed negative and positive dwell"){current(view)?.getPixel(10,10)==Color.BLUE}
                 assertSaved(a,done);assertEquals(2,view.transitionCount)
+                assertEquals("Never decode an expired negative on resume",0,expiredNegatives.get())
             }
         } finally {runCurrent();dirs.forEach{it.deleteRecursively()};Dispatchers.resetMain()}
+    }
+
+    @Test fun completionOnResumeKeepsOnlyUnexpiredNegativeDwell()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        var dir:File?=null
+        try {
+            Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
+                val a=controller.get();a.previewClock={testScheduler.currentTime};a.previewWallClock={1000L+testScheduler.currentTime}
+                until("queue initialized"){queue(a)!=null};runCurrent()
+                val running=job(stage=1)
+                val work=fixture(queue(a)!!,running);dir=work
+                assertTrue(File(work,"negative-preview.png").setLastModified(1000L))
+                a.thumbnailDecoder={file->solid(when(file.name){"negative-preview.png"->Color.GREEN;"final-preview.jpg"->Color.BLUE;else->Color.BLACK})}
+                render(a,listOf(running));layout(a)
+                val view=image(a,running.id);until("contour"){current(view)!=null}
+                advanceTimeBy(100);runCurrent();controller.pause();controller.stop()
+                File(work,"final-preview.jpg").apply { writeText("positive");assertTrue(setLastModified(1100L)) }
+                val done=running.copy(state=ExportJobState.COMPLETED,progress=ExportDisplayProgress(8,1,1),mediaUri="content://saved/recent")
+                queue(a)!!.store.update(done)
+                advanceTimeBy(650);runCurrent();controller.start();controller.resume();layout(a)
+                until("remaining negative"){current(view)?.getPixel(10,10)==Color.GREEN}
+                assertEquals(2,view.transitionCount);assertPresenting(a,done)
+                advanceTimeBy(249);runCurrent();assertEquals(Color.GREEN,current(view)!!.getPixel(10,10))
+                advanceTimeBy(1);runCurrent();until("positive"){current(view)?.getPixel(10,10)==Color.BLUE}
+                assertEquals(3,view.transitionCount);assertPresenting(a,done)
+                advanceTimeBy(500);runCurrent();assertSaved(a,done)
+            }
+        } finally {runCurrent();dir?.deleteRecursively();Dispatchers.resetMain()}
+    }
+
+    @Test fun negativeInFlightBeforeStopCannotOverwriteBackgroundCompletion()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val gate=CompletableDeferred<Unit>();val entered=CompletableDeferred<Unit>()
+        val late=java.util.concurrent.atomic.AtomicReference<Bitmap>()
+        var dir:File?=null
+        try {
+            Robolectric.buildActivity(ExportQueueActivity::class.java).setup().use { controller ->
+                val a=controller.get();a.previewClock={testScheduler.currentTime}
+                val start=System.currentTimeMillis();a.previewWallClock={start+testScheduler.currentTime}
+                until("queue initialized"){queue(a)!=null};runCurrent()
+                val running=job(stage=5)
+                val work=fixture(queue(a)!!,running);dir=work
+                a.thumbnailDecoder={file->when(file.name){
+                    "negative-preview.png" -> {
+                        entered.complete(Unit);withContext(NonCancellable){gate.await()}
+                        solid(Color.GREEN).also {late.set(it)}
+                    }
+                    "final-preview.jpg" -> solid(Color.BLUE)
+                    else -> solid(Color.BLACK)
+                }}
+                render(a,listOf(running));layout(a)
+                val view=image(a,running.id);until("contour"){current(view)!=null}
+                advanceTimeBy(500);runCurrent();until("negative decoder entered"){entered.isCompleted}
+                controller.pause();controller.stop()
+                File(work,"final-preview.jpg").writeText("positive")
+                val done=running.copy(state=ExportJobState.COMPLETED,progress=ExportDisplayProgress(8,1,1),mediaUri="content://saved/result")
+                queue(a)!!.store.update(done)
+                advanceTimeBy(10000);runCurrent();controller.start();controller.resume();layout(a)
+                until("completed image before old decode returns"){current(view)?.getPixel(10,10)==Color.BLUE}
+                gate.complete(Unit)
+                until("stale negative released"){late.get()?.isRecycled==true}
+                assertEquals(Color.BLUE,current(view)!!.getPixel(10,10));assertEquals(2,view.transitionCount)
+                assertSaved(a,done)
+            }
+        } finally {gate.complete(Unit);runCurrent();dir?.deleteRecursively();Dispatchers.resetMain()}
     }
 
     @Test fun repeatedGpuUpdatesAndIndependentCardsDoNotRestartNegativeDwell()=runTest {

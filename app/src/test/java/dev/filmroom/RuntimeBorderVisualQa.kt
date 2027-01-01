@@ -1,9 +1,7 @@
 package dev.filmroom
 
-import android.app.Application
 import android.graphics.*
 import androidx.exifinterface.media.ExifInterface
-import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.border.*
 import dev.filmroom.io.*
 import dev.filmroom.model.CompositionTransform
@@ -34,7 +32,6 @@ internal object RuntimeBorderVisualQa {
         val sources=linkedMapOf<String,Bitmap>().apply{for(o in listOf("landscape","portrait"))if(o in orientations)put(o,prepareSource(upright,o=="portrait"))}
         val route=System.getenv("FILMROOM_BORDER_QA_ROUTE")
         val white=System.getenv("FILMROOM_BORDER_QA_NEGATIVE_WHITE")!="0"
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val work=File(out,".qa-work-${UUID.randomUUID()}").apply{mkdir()}
         val records=JSONArray()
         try{
@@ -43,7 +40,7 @@ internal object RuntimeBorderVisualQa {
             require(requested==null || requested.all{stock->CandidateBorderDefinitions.definitions.any{it.spec.stock==stock}}){"Unknown QA stock filter"}
             val definitions=CandidateBorderDefinitions.definitions.filter{requested==null || it.spec.stock in requested}.map{if(route!=null && FrameAppearanceContext.forProfile(it.spec.stock,route,white).material==FrameAppearanceContext.Material.NEGATIVE_TRANSMISSION)DirectBorderDefinitions.selectedDefinition(it.spec.stock,FrameAppearanceContext.forProfile(it.spec.stock,route,white)) else CandidateBorderDefinitions.selectedDefinition(it.spec.stock,white)}
             for(definition in definitions){
-                val raster=StraightAlphaBorderLoader.load(definition.spec,{app.assets.open(definition.assetPath)})
+                val raster=StraightAlphaBorderLoader.load(definition.spec,{archivalBorderFixture(definition.assetPath)})
                 for((orientation,source) in sources){
                     val input=File(work,"source.rgb");writeLinear(input,source)
                     val variants=if(definition.spec.stock in representative)listOf("center" to CompositionTransform(),"panzoom" to CompositionTransform(.58,.56,1.25))else listOf("center" to CompositionTransform())

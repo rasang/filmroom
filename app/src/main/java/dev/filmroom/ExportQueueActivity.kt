@@ -219,7 +219,19 @@ class ExportQueueActivity : ComponentActivity() {
         background=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.argb(35,255,255,255)),surface(if(primary)ink else Color.TRANSPARENT,8),null)
         setOnClickListener{action()}
     }
-    override fun onResume(){lastOpenedUri=null;foregroundSince=previewWallClock();super.onResume();if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate();if(::scroll.isInitialized)scroll.post{updateVisibleImages()}}
+    override fun onResume() {
+        lastOpenedUri=null
+        foregroundSince=previewWallClock()
+        super.onResume()
+        if(renderedLanguage!=dev.filmroom.i18n.L10n.language(this))recreate()
+        // The first layout can precede the restarted jobs collector. Reconcile
+        // completed attempts once here before old RUNNING cards request a
+        // negative that expired while this Activity was stopped.
+        if(cards.isNotEmpty())queue?.jobs?.value?.forEach { job ->
+            if(job.state==ExportJobState.COMPLETED)cards[job.id]?.resumeCompleted(job)
+        }
+        if(::scroll.isInitialized)scroll.post{updateVisibleImages()}
+    }
     override fun onPause(){finishCompletionAnimations();cards.values.forEach{it.pauseVisuals()};super.onPause()}
     override fun onTrimMemory(level:Int){super.onTrimMemory(level);if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){effectEntry?.close();effectEntry=null;ExportContourCache.clear()}}
     override fun onCreate(savedInstanceState:Bundle?) {
@@ -1154,6 +1166,14 @@ class ExportQueueActivity : ComponentActivity() {
             val full=dev.filmroom.i18n.L10n.text(if(expanded)R.string.text_0ae7312510f4 else R.string.text_979a332955c8)
             detail.text=if(expanded)HistoryText.COLLAPSE.text(this@ExportQueueActivity) else full
             detail.tooltipText=full
+        }
+        fun resumeCompleted(job:ExportJob) {
+            val old=latest ?: return
+            if(old.state!=ExportJobState.RUNNING || old.createdAt!=job.createdAt)return
+            // Retire in-flight work before using the normal timeline, including
+            // any genuine remaining negative or positive dwell.
+            pauseVisuals()
+            bind(job)
         }
         fun bind(job:ExportJob) {
             val previous=latest

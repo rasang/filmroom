@@ -530,6 +530,7 @@ struct PreparedGlareStatic {
 }
 
 struct ResidentStaticParams {
+    tables: std::sync::OnceLock<spektrafilm_gpu::PreparedGpuTables>,
     pix_um_bits: u32,
     film_log_exp: Vec<f64>,
     film_curves_norm: Vec<[f64; 3]>,
@@ -598,6 +599,25 @@ impl<'p> ExportSession<'p> {
         -> Option<spektrafilm_gpu::ExportRgb> {
         self.pipe.export_rgb_endpoint(data, width,height,tile,core,backend,fields,start,stop,
             false,&self.color,Some(&self.resident),capture,checkpoint)
+    }
+
+    /// Encode and submit now. The export coordinator owns the one-tile
+    /// delay, row ordering and cancellation drain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pending<'a>(
+        &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext,
+        core: TileCore, backend: &'a dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        start: spektrafilm_gpu::ChainStart, stop: spektrafilm_gpu::ChainStop,
+        capture: Option<&spektrafilm_gpu::FilmDensityCapture>, checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<spektrafilm_gpu::ExportSubmission<'a>> {
+        self.pipe.with_export_endpoint(data, width, height, tile, core, backend, fields, start, stop,
+            false, &self.color, Some(&self.resident), capture.is_some(), checkpoint, |params, check| {
+                let rect = [core.x, core.y, core.width, core.height];
+                match capture {
+                    Some(tap) => backend.try_export_pending_capture(params, rect, data, tap, check),
+                    None => backend.try_export_pending(params, rect, data, check),
+                }
+            })
     }
 
     /// Read only the scanner core. Preserve the f64 gamut pass for wide
@@ -1043,6 +1063,7 @@ impl Pipeline {
             Some(value) => value,
             None => Arc::new(crate::prepared_spectral::PreparedSpectral::build(
                 &film, &params, data_dir, key.as_ref().map(|(_, key)| key.clone()),
+                key.as_ref().map(|(cache, _)| (*cache, epoch)),
             )?),
         };
         let build_ns = build_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -2131,7 +2152,7 @@ impl Pipeline {
                 self.validate_gpu_tile_range(data, w, h, tile, fields, stop, start)?,
             spektrafilm_gpu::ChainImage::Preview(input) =>
                 self.validate_gpu_tile_shape(input.sample_count(), image.width(), image.height(), tile, fields, stop, start, Some(input))?,
-            spektrafilm_gpu::ChainImage::F64(_) => return None,
+            spektrafilm_gpu::ChainImage::F64(_) | spektrafilm_gpu::ChainImage::Uploaded(..) => return None,
         }
         let pitch = self.full_image_pitch(tile.full_width, tile.full_height);
         let owned;
@@ -2473,13 +2494,35 @@ impl Pipeline {
         mut capture: Option<&mut spektrafilm_gpu::FilmDensityCapture>,
         checkpoint: &mut dyn FnMut() -> bool,
     ) -> Option<spektrafilm_gpu::ExportRgb> {
-        use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
         if let Some(tap) = capture.as_deref_mut() { tap.result = None; }
+        let out = self.with_export_endpoint(data, width, height, tile, core, backend, fields, start, stop,
+            cpu, color, resident_cache, capture.is_some(), checkpoint, |p, check|
+                backend.try_export_rgb(p, [core.x,core.y,core.width,core.height], data,
+                    capture.as_deref_mut(), check));
+        let result = out.filter(|v| checkpoint() && v.width == core.width && v.height == core.height
+            && v.data.len() == core.width as usize * core.height as usize * 3);
+        if result.is_none() {
+            if let Some(tap) = capture { tap.result = None; }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_export_endpoint<R>(
+        &self, data: &spektrafilm_gpu::ExportInput, width: u32, height: u32, tile: TileContext, core: TileCore,
+        backend: &dyn ComputeBackend, fields: Option<&DiffusionScatteredFields>,
+        start: spektrafilm_gpu::ChainStart, stop: spektrafilm_gpu::ChainStop, cpu: bool,
+        color: &crate::color_reference::ColorReference,
+        resident_cache: Option<&std::sync::OnceLock<ResidentStaticParams>>,
+        capture: bool, checkpoint: &mut dyn FnMut() -> bool,
+        run: impl FnOnce(&spektrafilm_gpu::FilmChainParams<'_>, &mut dyn FnMut() -> bool) -> Option<R>,
+    ) -> Option<R> {
+        use spektrafilm_gpu::{ChainImage, ChainStart, ChainStop};
         backend.reset_thread_resident_progress();
         if !checkpoint() || !core.fits(width, height) { return None; }
         match (start,stop) {
             (ChainStart::Rgb,ChainStop::ScatteredRaw) |
-            (ChainStart::Rgb | ChainStart::PostHalationRaw,ChainStop::FilmLog) if capture.is_none() && !cpu => {},
+            (ChainStart::Rgb | ChainStart::PostHalationRaw,ChainStop::FilmLog) if !capture && !cpu => {},
             (ChainStart::FilmLog | ChainStart::Rgb,ChainStop::Full)
                 if (if cpu {self.can_defer_gpu_gamut()} else {self.can_finish_export_on_device()
                     && backend.resident_chain_applies_post_scan()})
@@ -2491,18 +2534,12 @@ impl Pipeline {
         let band = BandContext { full_width: tile.full_width,
             pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None };
         if !checkpoint() { return None; }
-        let out = self.with_resident_params_cached(
-            ChainImage::F32(data,width,height), color, cpu || stop != ChainStop::Full,
-            Some(band), stop, start, fields, resident_cache, checkpoint,
-            |p, check| backend.try_export_rgb(p, [core.x,core.y,core.width,core.height], data,
-                capture.as_deref_mut(), check),
-        );
-        let result = out.filter(|v| checkpoint() && v.width == core.width && v.height == core.height
-            && v.data.len() == core.width as usize * core.height as usize * 3);
-        if result.is_none() {
-            if let Some(tap) = capture { tap.result = None; }
-        }
-        result
+        let image = match data.cpu_data() {
+            Some(pixels) => ChainImage::F32(pixels, width, height),
+            None => ChainImage::Uploaded(data, width, height),
+        };
+        self.with_resident_params_cached(image, color, cpu || stop != ChainStop::Full,
+            Some(band), stop, start, fields, resident_cache, checkpoint, run)
     }
 
     /// Opt in only for ordinary linear sRGB exports. Retain the CPU f64 path
@@ -2942,7 +2979,7 @@ impl Pipeline {
             || (h % factor != 0 && tile.y.checked_add(h)? != tile.full_height) { return None; }
         let out = if let Some(front) = prepared {
             // The input is validated exactly once by the prepared backend.
-            self.validate_gpu_tile_shape(data.len(),w,h,tile,Some(fields),ChainStop::Front,ChainStart::Rgb,None)?;
+            self.validate_gpu_tile_shape(checked.map_or(data.len(), |i| i.len()),w,h,tile,Some(fields),ChainStop::Front,ChainStart::Rgb,None)?;
             match checked {
                 Some(input) => front.run_checked(input, extent, checkpoint)?,
                 None => front.run(data, extent, checkpoint)?,
@@ -3274,6 +3311,29 @@ impl Pipeline {
             let (tap_width, tap_height) = if stop == spektrafilm_gpu::ChainStop::Front {
                 (front_width, front_height)
             } else { (core_width, core_height) };
+            // The export plan reserves 16 B/pixel for donor grain. When
+            // absent, one preceding completed direct map fits that slot
+            // (12 B/pixel, at most 12 MiB). Keep the exact front geometry.
+            let delayed = export_front && self.donor_grain.is_none() && exact
+                && u64::from(tap_width) * u64::from(tap_height) <= 1024 * 1024
+                && prepared.as_ref().is_some_and(|pass| pass.supports_delayed_exact());
+            let mut waiting = None;
+            let store_boxes = |target: &mut ImageBuf, d: u32, [x, y, w, h]: [u32; 4], tap: ImageBuf| {
+                if [tap.width, tap.height] != [w.div_ceil(d), h.div_ceil(d)]
+                    || tap.data.len() != tap.width as usize * tap.height as usize * 3
+                    || (x + w).div_ceil(d) > target.width || (y + h).div_ceil(d) > target.height
+                    || !tap.data.iter().all(|v| v.is_finite()) { return None; }
+                let stride = target.width as usize * 3;
+                let offset = (y / d) as usize * stride + (x / d) as usize * 3;
+                for (j, row) in tap.data.chunks_exact(tap.width as usize * 3).enumerate() {
+                    let start = offset + j * stride;
+                    // Preserve the accumulator's signed-zero convention.
+                    for (dst, src) in target.data[start..start+row.len()].iter_mut().zip(row) {
+                        *dst += *src;
+                    }
+                }
+                Some(())
+            };
             let mut y = 0;
             while y < height {
                 let y1 = y + tap_height.min(height - y);
@@ -3293,24 +3353,34 @@ impl Pipeline {
                             && (!exact || whole_strip([front_width, front_height]))
                             && let Some(read) = strips.as_mut() {
                             checked = Some(read([tx,ty,tw,th], std::mem::take(&mut recycled))?);
-                            (checked.as_deref()?, checked.as_ref())
+                            (checked.as_ref()?.cpu_data().unwrap_or_default(), checked.as_ref())
                         } else {
                             checked = None;
                             packed = read_rect(tx, ty, tw, th)?;
                             (packed.as_slice(), None)
                         };
-                        let tap=self.camera_box_tap(data,[tw,th],tile,backend,d,preview,&mut prepared,upload,fields,&mut checkpoint)?;
+                        let rect = [tx, ty, tw, th];
+                        let (ready, tap) = if delayed {
+                            if tx % d != 0 || ty % d != 0
+                                || (tw % d != 0 && x1 != width) || (th % d != 0 && y1 != height) { return None; }
+                            self.validate_gpu_tile_shape(upload.map_or(data.len(), |v| v.len()),
+                                tw, th, tile, Some(fields), spektrafilm_gpu::ChainStop::Front,
+                                spektrafilm_gpu::ChainStart::Rgb, None)?;
+                            let result = prepared.as_mut()?.queue_exact(data, upload, [tw, th], &mut checkpoint)?;
+                            (waiting.replace(rect), result)
+                        } else {
+                            let tap = self.camera_box_tap(data, [tw, th], tile, backend, d, preview,
+                                &mut prepared, upload, fields, &mut checkpoint)?;
+                            (Some(rect), Some(tap))
+                        };
                         if let Some(input) = checked { recycled = input.into_pixels(); }
-                        let target = small.as_mut()?;
-                        if x1.div_ceil(d)>target.width || y1.div_ceil(d)>target.height { return None; }
-                        let stride = target.width as usize * 3;
-                        let offset = (ty/d) as usize * stride + (tx/d) as usize * 3;
-                        for (j, row) in tap.data.chunks_exact(tap.width as usize * 3).enumerate() {
-                            let start = offset + j * stride;
-                            // Preserve the accumulator's signed-zero convention.
-                            for (dst, src) in target.data[start..start+row.len()].iter_mut().zip(row) {
-                                *dst += *src;
-                            }
+                        if !checkpoint() { return None; }
+                        if let Some(ready) = ready {
+                            store_boxes(small.as_mut()?, d, ready, tap?)?;
+                        } else {
+                            if tap.is_some() { return None; }
+                            x = x1;
+                            continue;
                         }
                     } else {
                         let data = read_rect(tx, ty, tw, th)?;
@@ -3322,6 +3392,13 @@ impl Pipeline {
                     x = x1;
                 }
                 y = y1;
+            }
+            if let Some(rect) = waiting {
+                if !checkpoint() { return None; }
+                let result = prepared.as_mut()?.finish_exact()?;
+                store_boxes(small.as_mut()?, reduced?, rect, result)?;
+                completed += 1;
+                progress(completed, total);
             }
             // Release all full-resolution scratch before the first Gaussian.
             drop(prepared);
@@ -4117,6 +4194,7 @@ impl Pipeline {
             .then(|| grid(stages::scanning::scanner_lut_bounds(scan_profile, &self.params)));
 
         ResidentStaticParams {
+            tables: Default::default(),
             pix_um_bits: pix_um.to_bits(),
             film_log_exp,
             film_curves_norm,
@@ -4433,7 +4511,22 @@ impl Pipeline {
             .scan_grid
             .filter(|_| chain_stop == spektrafilm_gpu::ChainStop::Full);
 
+        // Only repeated, immutable sessions merit a private generation. A
+        // one-shot preview keeps the existing borrowed, byte-checked route.
+        let mut gamut = self.output_gamut.gpu_params();
+        let prepared_tables = resident_cache.map(|_| st.tables.get_or_init(||
+            spektrafilm_gpu::PreparedGpuTables::new(self.spectral.tc_lut.as_ref(),
+                gamut.as_ref().map(|g| g.cmax))));
+        let front = match (prepared_tables, front) {
+            (Some(tables), spektrafilm_gpu::FrontPass::Hanatos2025 { rgb_to_adapted_xyz, .. }) =>
+                spektrafilm_gpu::FrontPass::Hanatos2025 { tc_lut: tables.tc_lut()?, rgb_to_adapted_xyz },
+            (_, other) => other,
+        };
+        if let (Some(tables), Some(g)) = (prepared_tables, gamut.as_mut()) {
+            g.cmax = tables.cmax()?;
+        }
         let mut params = spektrafilm_gpu::FilmChainParams {
+            prepared_tables,
             print_grid,
             scan_grid,
             neutral_media: st.neutral_media,
@@ -4469,7 +4562,7 @@ impl Pipeline {
             dir_couplers,
             grain,
             glare,
-            gamut: self.output_gamut.gpu_params(),
+            gamut,
             unsharp,
             camera_lens_blur_px,
             scanner_lens_blur_px,
@@ -4695,7 +4788,7 @@ mod resident_contract_tests {
                 spektrafilm_gpu::FrontPass::Mallett2019{matrix}=>*matrix,
             });
             Some(match p.image {
-                ChainImage::Preview(_) => return None,
+                ChainImage::Preview(_) | ChainImage::Uploaded(..) => return None,
                 ChainImage::F64(i)=>i.clone(),
                 ChainImage::F32(data,w,h)=>ImageBuf::from_data(w,h,data.iter().map(|v|from_f64(*v as f64)).collect()),
             })

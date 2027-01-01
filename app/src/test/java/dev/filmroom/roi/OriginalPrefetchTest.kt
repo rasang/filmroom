@@ -26,14 +26,16 @@ class OriginalPrefetchTest {
     private val fake=ProgressiveTilesTest.Fake()
     private fun advance(ms:Long)=shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
 
-    @Test fun patchOnlyPairsStaySerialAndRetiringBothPostsNeverPublishesStalePixels() {
+    @Test fun visibleChainDrainsWithoutMainAndRetiringEveryPostNeverPublishesStalePixels() {
         val tight=grid.copy(patchOnly=true)
         val s=RegionScheduler(fake,12*bytes,worker,tight)
         val view=PixelRect(256,256,448,448)
         s.update(key,view)
         assertEquals(1,worker.tasks.size)
         worker.runWithoutPublication()
-        assertEquals(2,fake.calls.size)
+        assertEquals(9,fake.calls.size)
+        assertEquals(9,fake.calls.distinct().size)
+        assertTrue(fake.calls.sumOf { it.outputBytes(key) } <= s.byteBudget)
         assertTrue(fake.calls.first().covers(PixelRect(352,352,353,353)))
         assertEquals(0,s.drawableCount)
         val fresh=key.copy(parametersRevision="replacement")
@@ -46,6 +48,29 @@ class OriginalPrefetchTest {
         assertEquals(fresh,s.drawableTiles().single().key)
         assertTrue(s.ready)
         s.close()
+    }
+
+    @Test fun workerReportsOnlyDispatchWaitNotPredecessors() {
+        var now=0L
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val provider=object:TileProvider by fake {
+            override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,7L,now={now},record=records::add)
+            override fun renderTimed(key:RenderKey,rect:PixelRect,cancelled:()->Boolean,timing:DetailTiming?):TileResult {
+                timing!!.mark(DetailTimingPoint.WORKER_STARTED)
+                now+=50L
+                return fake.render(key,rect,cancelled).copy(diagnosticTiming=timing)
+            }
+        }
+        val s=RegionScheduler(provider,12*bytes,worker,grid.copy(patchOnly=true))
+        try {
+            s.update(key,PixelRect(256,256,448,448))
+            now=7L
+            worker.next()
+            assertTrue(s.ready)
+            s.onTileDrawn()
+            assertEquals(457L,now)
+            assertEquals(7.0,records.single().nativeMetrics.getValue(DetailNativeMetric.WORKER_QUEUE_MS),0.0)
+        } finally { s.close() }
     }
 
     @Test fun invalidOrUncertainFirstPatchNeverStartsItsFollower() {
@@ -66,6 +91,36 @@ class OriginalPrefetchTest {
             else assertEquals(DetailFailure.InvalidResult,detailFailure(s.lastFailure))
             s.close()
         }
+    }
+
+    @Test fun visibleBusyTileWaitsForLongExportWithoutExhaustingRetries()=kotlinx.coroutines.runBlocking {
+        var attempts=0
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val provider=object:TileProvider {
+            override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,9L,record=records::add)
+            override fun render(k:RenderKey,rect:PixelRect,cancelled:()->Boolean):TileResult {
+                attempts++
+                if(dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked)throw DetailUnavailable("WORKER_BUSY")
+                return fake.render(k,rect,cancelled)
+            }
+        }
+        val s=RegionScheduler(provider,12*bytes,worker,grid.copy(patchOnly=true))
+        try {
+            dev.filmroom.engine.ExportWorkAdmissions.withQueueActivity {
+                s.update(key,cell)
+                worker.drain()
+                advance(5000)
+                worker.drain()
+                assertEquals(1,attempts)
+                assertNull(s.lastFailure)
+            }
+            advance(10)
+            worker.drain()
+            assertTrue(s.ready)
+            assertEquals(2,attempts)
+            s.onTileDrawn()
+            assertTrue(records.single().nativeMetrics.getValue(DetailNativeMetric.EXPORT_WAIT_MS)>=5000.0)
+        } finally {s.close()}
     }
 
     @Test fun busyIsBoundedAndKeepsAlreadyDisplayedPixels() {

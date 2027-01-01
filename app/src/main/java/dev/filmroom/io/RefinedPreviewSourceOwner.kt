@@ -40,8 +40,8 @@ internal class RefinedPreviewSourceOwner(
         override fun close(){synchronized(this){if(!closed){closed=true;release()}}}
     }
     private var serial=0L
-    // At most the three zoom levels for one photograph. A separate passive
-    // lease lets pressure remove a single tier while the other tiers stay hot.
+    // Three entries total. Ordinary frames survive batch navigation; zoom
+    // tiers are local to the active photo. Every input pays its own lease.
     private val entries=ArrayList<Entry>(3)
     private val limit=138L*1024*1024
     private var epoch=0L
@@ -77,7 +77,7 @@ internal class RefinedPreviewSourceOwner(
         currentCoroutineContext().ensureActive()
         synchronized(lock) {
             val size=photo.outputSize(maxEdge)
-            if(closed || entries.any{it.photo!==photo || it.revision!=revision} ||
+            if(closed || entries.any{it.photo===photo && it.revision!=revision} ||
                 matching(photo,maxEdge,revision)!=null ||
                 !canKeep(size.width.toLong()*size.height*12+64L*1024)) return@withLock
         }
@@ -90,7 +90,10 @@ internal class RefinedPreviewSourceOwner(
         val revision=photo.previewSourceRevision()
         synchronized(lock){
             check(!closed){"Refined preview source owner closed"}
-            entries.filter { it.photo!==photo || it.revision!=revision }.forEach(::retireLocked)
+            entries.filter {
+                if(it.photo===photo)it.revision!=revision
+                else it.maxEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE
+            }.forEach(::retireLocked)
             matching(photo,maxEdge,revision)?.let{
                 entries.remove(it)
                 entries.add(it)
@@ -133,6 +136,12 @@ internal class RefinedPreviewSourceOwner(
                 return borrow(entry)
             }
         } finally {if(!handedOff)input?.dispose()}
+    }
+    /** Removed batch entries no longer compete for space. Cancel publication
+     * from a decode already in flight, without recycling its live borrower. */
+    fun forget(removed:List<PhotoSource>)=synchronized(lock) {
+        epoch++
+        entries.filter { entry -> removed.any { it===entry.photo } }.forEach(::retireLocked)
     }
     fun retire(){synchronized(lock){retireAllLocked()}}
     override fun close(){synchronized(lock){closed=true;retireAllLocked()}}

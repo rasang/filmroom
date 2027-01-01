@@ -49,14 +49,14 @@ class PreparedCalibrationDiagnosticsTest {
     }
     @Test fun exactLimitsAcceptedButOutOfRangeTypedValuesNotPersisted() {
         val fields=mapOf("preparedFrontHits" to "1800000000","preparedCalibrationBuildNanoseconds" to "604800000000000",
-            "preparedCacheLiveBytes" to "8388608","preparedPipelinePrepareMs" to "604800000")
+            "preparedCacheLiveBytes" to "20971520","preparedPipelinePrepareMs" to "604800000")
         val restored=SafeInfo.parse(fields)
         assertEquals(fields,restored.fields())
         val invalid=SafeInfo(preparedFrontHits=-1,preparedCalibrationBuildNanoseconds=604_800_000_000_001L,
-            preparedCacheLiveBytes=8L*1024*1024+1,preparedPipelinePrepareMs=-1)
+            preparedCacheLiveBytes=20L*1024*1024+1,preparedPipelinePrepareMs=-1)
         assertTrue(invalid.fields().isEmpty())
         assertNull(SafeInfo.parse(mapOf("preparedCalibrationHits" to "-1")).preparedCalibrationHits)
-        assertNull(SafeInfo.parse(mapOf("preparedCacheLiveBytes" to "8388609")).preparedCacheLiveBytes)
+        assertNull(SafeInfo.parse(mapOf("preparedCacheLiveBytes" to "20971521")).preparedCacheLiveBytes)
     }
     @Test fun unavailableOrMissingLedgerDoesNotReportObservedBytes() {
         for(available in listOf<Any?>(false,null,"true")) {

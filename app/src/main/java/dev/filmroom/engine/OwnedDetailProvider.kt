@@ -138,6 +138,10 @@ class OwnedDetailProvider internal constructor(
     private var power:android.os.PowerManager?=null
     constructor(context:Context):this(context.applicationContext.dataDir.absoluteFile,null,{NativeWorkReservations.snapshot(context.applicationContext)}) {
         power=context.applicationContext.getSystemService(android.os.PowerManager::class.java)
+        // One best-effort sweep per editor, outside the first visible open.
+        // Live source leases are acquired before the ownership marker appears.
+        val factory=sources
+        CoroutineScope(Dispatchers.IO).launch { runCatching { factory.cleanupOrphans() } }
     }
     internal fun prefetchAllowed():Boolean=runCatching {
         val manager=power ?: return@runCatching false
@@ -174,6 +178,10 @@ class OwnedDetailProvider internal constructor(
                 initialRegion.y.toLong()+initialRegion.height>photo.originalHeight)throw DetailUnavailable("UNSUPPORTED")
             val sample=initialRegion.withGutter(photo.originalWidth,photo.originalHeight)
             if(!originalSampleFits(sample.width,sample.height))throw DetailUnavailable("BUDGET_EXCEEDED")
+            // The controller waits before starting the watchdog. A new export
+            // racing that handoff must go through the bounded busy retry path.
+            if(timing.kind==DetailAttemptKind.OPEN && ExportWorkAdmissions.prewarmBlocked)
+                throw DetailUnavailable("WORKER_BUSY")
             val snapshot=memory()
             if(!OriginalPatchBudget.eligible(snapshot)) {
                 timing.admission(NativeWorkReservations.originalPatchBudget(snapshot))
@@ -192,7 +200,6 @@ class OwnedDetailProvider internal constructor(
             }
             patchOnly
         } else false
-        sources.cleanupOrphans()
         val dataRoot=File(root,"files/engine-data")
         if(!dataRoot.isDirectory)throw DetailUnavailable("DATA_NOT_READY") // ordinary engine owns installing immutable bundled data
         val job=currentCoroutineContext()
@@ -320,6 +327,26 @@ class OwnedDetailProvider internal constructor(
     }
 }
 
+/** Reuse a recent healthy OS sample only inside a serial session whose
+ * working set is prepaid. Every tile still rechecks live reservation totals.
+ * Rejections and low-memory devices always get a fresh binder reading. */
+internal class PatchMemorySample(
+    private val readMemory:()->NativeMemorySnapshot,
+    private val clock:()->Long={android.os.SystemClock.elapsedRealtime()},
+) {
+    private var stamp=0L
+    private var last:NativeMemorySnapshot?=null
+    fun read():NativeMemorySnapshot {
+        val now=clock()
+        last?.takeIf{now-stamp in 0L until 125L}?.let{return it}
+        val snapshot=readMemory()
+        last=snapshot.takeIf{!it.lowMemory && !it.lowRamDevice &&
+            it.availableBytes-it.thresholdBytes>=2L*1024*NativeMemoryPolicy.MIB}
+        stamp=now
+        return snapshot
+    }
+}
+
 class OwnedDetailSession internal constructor(
     private val api:DetailNativeApi,private val id:Long,val key:DetailKey,
     private val requestedGpu:Boolean,private val reservation:RetainedNativeWork,
@@ -351,6 +378,7 @@ class OwnedDetailSession internal constructor(
     suspend fun awaitRetired(){retirementComplete.await()}
     private var destroyed=false
     private var identity:Map<String,Any>?=null
+    private val patchMemory=PatchMemorySample(memory)
     private fun releaseIfDone(){if(closed && destroyed && workers==0 && !released){released=true;CoroutineScope(Dispatchers.IO).launch{
         try{outputPool.close();runCatching{source.close()}}finally{try{runCatching{reservation.close()}}finally{retirementComplete.complete(Unit)}}
     }}}
@@ -507,7 +535,11 @@ class OwnedDetailSession internal constructor(
             region?.watch { CoroutineScope(Dispatchers.Default).launch { runCatching{api.nativeCancel(id,op)} } }
             return withContext(if(region!=null)kotlin.coroutines.EmptyCoroutineContext else Dispatchers.IO) {
                 diagnostic?.mark(DetailTimingPoint.RESERVATION_REQUESTED)
-                reservation.run({if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport");synchronized(lock){if(closed)throw CancellationException("Detail retired")};memory()}) {
+                reservation.run({
+                    if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")
+                    synchronized(lock){if(closed)throw CancellationException("Detail retired")}
+                    if(patchOnly && region!=null)patchMemory.read() else memory()
+                }) {
                     diagnostic?.mark(DetailTimingPoint.RESERVATION_ACQUIRED)
                     caller.ensureActive()
                     if(cancelled?.invoke()==true)throw CancellationException("Obsolete viewport")

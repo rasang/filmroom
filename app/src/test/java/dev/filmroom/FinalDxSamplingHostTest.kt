@@ -3,7 +3,6 @@ package dev.filmroom
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.border.*
 import dev.filmroom.codec.NativeCodecBridge
 import dev.filmroom.codec.PhotoCodecs
@@ -40,7 +39,7 @@ class FinalDxSamplingHostTest {
     private fun spec(stock:JSONObject,webp:Boolean):Pair<StraightAlphaBorderLoader.Spec,()->java.io.InputStream>{
         val name=stock.getString("physical_stock")
         val definition=if(direct)DirectBorderDefinitions.selectedDefinition(name,FrameAppearanceContext.forProfile(name,"direct",white))else CandidateBorderDefinitions.definitions.single{it.spec.stock==name}
-        if(webp)return definition.spec to {ApplicationProvider.getApplicationContext<Application>().assets.open(definition.assetPath)}
+        if(webp)return definition.spec to {archivalBorderFixture(definition.assetPath)}
         val file=File(corpus,"$name.png")
         return definition.spec.copy(sha256=stock.getString("asset_sha256"),encodedBytes=file.length().toInt(),encoding=StraightAlphaBorderLoader.Encoding.PNG) to {file.inputStream()}
     }

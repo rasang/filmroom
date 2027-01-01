@@ -687,16 +687,45 @@ class DirectOriginalHostTest {
             assertNull(exit,f.view.visibleGestureAtMs())
         }
     }
+    @Test fun visibleOpenWaitsBeforePlanningAndKeepsItsFirstDrawBudgetAfterLongExport()=runBlocking {
+        for(exit in listOf("keep","close","background","different")) Fixture().use { f ->
+            f.view.restoreViewerState(floatArrayOf(4f,.5f,.5f))
+            val failures=mutableListOf<DetailFailure>()
+            val c=EditorDetailController(f.fake,f.view.viewport,{},originalFailed={failures+=it})
+            try {
+                dev.filmroom.engine.ExportWorkAdmissions.withQueueActivity {
+                    c.bind(f.source,f.params,true,originalGrid=true,directOriginal=true)
+                    advance(8000)
+                    assertEquals(0,f.fake.openCalls)
+                    assertTrue(failures.isEmpty())
+                    when(exit) {
+                        "close" -> c.close()
+                        "background" -> c.foreground(false)
+                        "different" -> c.bind(null,f.params,false,originalGrid=true,directOriginal=true)
+                    }
+                }
+                advance(600)
+                assertEquals(if(exit=="keep")1 else 0,f.fake.openCalls)
+                assertTrue(failures.isEmpty())
+                if(exit=="keep")assertNotNull(c.key)
+            } finally { if(exit!="close")c.close() }
+        }
+    }
+
     @Test fun visibleDemandWaitsForQueueTailAndRetirementCancelsRetry() = runBlocking {
         for (retire in listOf(false,true)) Fixture().use { f ->
             f.view.restoreViewerState(floatArrayOf(4f,.5f,.5f))
             val failures=mutableListOf<DetailFailure>()
             val c=EditorDetailController(f.fake,f.view.viewport,{},originalFailed={failures+=it},awaitIdle={true})
             try {
+                f.fake.openFailure=DetailUnavailable("WORKER_BUSY")
+                c.bind(f.source,f.params,true,originalGrid=true,directOriginal=true)
+                // Race an export into the 24 ms backoff after the first busy
+                // opener. The normal preflight wait has already completed.
+                advance(50)
+                assertEquals(1,f.fake.openCalls)
                 dev.filmroom.engine.ExportWorkAdmissions.withQueueActivity {
-                    f.fake.openFailure=DetailUnavailable("WORKER_BUSY")
-                    c.bind(f.source,f.params,true,originalGrid=true,directOriginal=true)
-                    advance(1200)
+                    advance(5000)
                     assertEquals(1,f.fake.openCalls)
                     assertTrue(failures.isEmpty())
                     f.fake.openFailure=null

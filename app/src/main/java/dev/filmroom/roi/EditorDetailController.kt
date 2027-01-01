@@ -169,6 +169,7 @@ class EditorDetailController(
     private var firstDraw=false
     private var proofCompletedAt:Long?=null
     private var deadline:Job?=null
+    private var openingWait:Job?=null
     private var suspended=false
     private var suspensionExpiry:Job?=null
     private var busyRetry:Job?=null
@@ -249,6 +250,34 @@ class EditorDetailController(
         foreground=value
         if(!value)latestMoving=false
         if (!value) retire(reason=DetailRetirementReason.BACKGROUND) else demand(false)
+    }
+    private fun armFirstDrawDeadline() {
+        if(direct && !latestMoving && !standby && !suspended && !comparing && !firstDraw &&
+            openingWait?.isActive!=true && deadline==null && failedGeneration!=generation) {
+            val request=generation
+            deadline=scope.launch {
+                var waits=scheduler?.exportWaits ?: 0L
+                while(true) {
+                    delay(firstDrawTimeoutMillis)
+                    val count=scheduler?.exportWaits ?: 0L
+                    if(count==waits)break
+                    // Only an actual visible patch blocked by an export earns
+                    // this wait. Its existing busy retry cap still applies.
+                    waits=count
+                    ExportWorkAdmissions.awaitQueueRelease()
+                }
+                // Never stack grace with the extension for a still-running
+                // proof. Retirement always cancels this generation's deadline.
+                if(openingStarted && openingBuild?.inNativeBuild==true)
+                    delay(2*firstDrawTimeoutMillis)
+                else delay(firstDrawGraceMs(openingBuild?.completedAt ?: proofCompletedAt,
+                    SystemClock.uptimeMillis(),firstDrawTimeoutMillis))
+                if(request==generation && direct && !firstDraw && !suspended && !latestMoving) {
+                    fallbackReason=DetailFailure.RenderFailed
+                    retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)
+                }
+            }
+        }
     }
     fun demand(moving: Boolean) {
         if(latestMoving && !moving)lastGestureEnd=SystemClock.uptimeMillis()
@@ -352,22 +381,7 @@ class EditorDetailController(
             if(!openingStarted){openingTiming?.retiring(DetailRetirementReason.COMPARING);opening?.cancel();opening=null;openingTiming=null}
             changed();return
         }
-        if(direct && !moving && !hidden && !firstDraw && deadline==null && failedGeneration!=generation) {
-            val request=generation
-            deadline=scope.launch {
-                delay(firstDrawTimeoutMillis)
-                // Never stack grace with the extension for a still-running
-                // proof. Retirement always cancels this generation's deadline.
-                if(openingStarted && openingBuild?.inNativeBuild==true)
-                    delay(2*firstDrawTimeoutMillis)
-                else delay(firstDrawGraceMs(openingBuild?.completedAt ?: proofCompletedAt,
-                    SystemClock.uptimeMillis(),firstDrawTimeoutMillis))
-                if(request==generation && direct && !firstDraw && !suspended && !latestMoving) {
-                    fallbackReason=DetailFailure.RenderFailed
-                    retire(resetFailure=false,reason=DetailRetirementReason.PROVIDER_ERROR)
-                }
-            }
-        }
+        if(!hidden)armFirstDrawDeadline()
         scheduler?.let { active ->
             // A same-key rebind isn't a gesture. Avoid cancelling the stationary
             // prefetch timer. On motion pause before updating a changed rectangle.
@@ -421,6 +435,20 @@ class EditorDetailController(
                 timing.mark(DetailTimingPoint.SETTLE_END)
                 if(forceLegacy || originalGrid)awaitRetirement()
                 ensureActive()
+                if(originalGrid && !hidden && ExportWorkAdmissions.prewarmBlocked) {
+                    // Do not start an expensive planner or spend the 2.5 s
+                    // watchdog waiting for a much longer gallery publication.
+                    // Motion, retirement or a new photo cancels this same job.
+                    deadline?.cancel();deadline=null
+                    val waiting=currentCoroutineContext()[Job]
+                    openingWait=waiting
+                    try { timing.awaitExportForDetail() }
+                    finally { if(openingWait===waiting)openingWait=null }
+                    ensureActive()
+                    if(request!=generation || disposed || !foreground || !allowed || latestMoving ||
+                        comparing || suspended || effectiveZoom()<ORIGINAL_MIN_ZOOM)return@launch
+                }
+                if(originalGrid && !hidden)armFirstDrawDeadline()
                 if(hidden) {
                     if(!retryIdle() || !provider.prefetchAllowed())return@launch
                     if(pinchWarm) {
@@ -631,7 +659,7 @@ class EditorDetailController(
         val retiringOpen=opening
         retiringOpen?.cancel()
         if(retiringOpen!=null && !retiringOpen.isCompleted)retirementJobs+=retiringOpen
-        opening=null;openingStarted=false;openingBuild=null
+        opening=null;openingStarted=false;openingBuild=null;openingWait=null
         scheduler?.close(); scheduler=null
         session?.let(::closeOffMain); session=null
         if(resetFailure) {failedGeneration=-1;fallbackReason=null} else failedGeneration=generation

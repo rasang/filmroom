@@ -20,7 +20,7 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> rgb_in: array<f32>;        // [H*W*3]
-@group(0) @binding(2) var<storage, read> tc_lut: array<f32>;        // [size*size*3] or [size*size]
+@group(0) @binding(2) var<storage, read> tc_lut: array<vec4<f32>>; // RGB0, or four consecutive mono values
 @group(0) @binding(3) var<storage, read_write> raw_out: array<f32>; // [H*W*3]
 
 fn mitchell_inner(u: f32) -> f32 {
@@ -33,32 +33,36 @@ fn mitchell_outer(u: f32) -> f32 {
 
 fn sample_row_rgb(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> vec3<f32> {
     let r = y * params.lut_size;
-    let i0 = (r + x0) * 3u;
-    let i1 = (r + x1) * 3u;
-    let i2 = (r + x2) * 3u;
-    let i3 = (r + x3) * 3u;
-    return wx.x * vec3<f32>(tc_lut[i0], tc_lut[i0 + 1u], tc_lut[i0 + 2u])
-         + wx.y * vec3<f32>(tc_lut[i1], tc_lut[i1 + 1u], tc_lut[i1 + 2u])
-         + wx.z * vec3<f32>(tc_lut[i2], tc_lut[i2 + 1u], tc_lut[i2 + 2u])
-         + wx.w * vec3<f32>(tc_lut[i3], tc_lut[i3 + 1u], tc_lut[i3 + 2u]);
+    let i0 = r + x0;
+    let i1 = r + x1;
+    let i2 = r + x2;
+    let i3 = r + x3;
+    return wx.x * tc_lut[i0].xyz
+         + wx.y * tc_lut[i1].xyz
+         + wx.z * tc_lut[i2].xyz
+         + wx.w * tc_lut[i3].xyz;
+}
+
+fn mono_at(i: u32) -> f32 {
+    return tc_lut[i >> 2u][i & 3u];
 }
 
 fn sample_row_mono(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> f32 {
     let r = y * params.lut_size;
-    return wx.x * tc_lut[r + x0]
-         + wx.y * tc_lut[r + x1]
-         + wx.z * tc_lut[r + x2]
-         + wx.w * tc_lut[r + x3];
+    return wx.x * mono_at(r + x0)
+         + wx.y * mono_at(r + x1)
+         + wx.z * mono_at(r + x2)
+         + wx.w * mono_at(r + x3);
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let size_i = i32(params.lut_size);
     if size_i < 2 {
         if params.mono != 0u {
-            let v = tc_lut[0];
+            let v = tc_lut[0].x;
             return vec3<f32>(v, v, v);
         }
-        return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]);
+        return tc_lut[0].xyz;
     }
     let max_xy = f32(size_i - 1);
     let xf = select(0.0, min(lut_x, max_xy), lut_x > 0.0);
@@ -109,8 +113,30 @@ fn apply_boost(xv: f32, raw_x0: f32, max_raw: f32, a: f32, boost_scale: f32) -> 
     return xv + boost_scale * (exp(a * dx) - a * dx - 1.0);
 }
 
+// raw_x0, a, boost_scale and the frame maximum are constant over
+// the dispatch. A negative threshold denotes a disabled boost.
+var<workgroup> constants: vec4<f32>;
+
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    if lane == 0u {
+        let m = params.original_max;
+        constants = vec4<f32>(-1.0, 0.0, 0.0, m);
+        if params.boost_ev != 0.0 && m > 0.0 {
+            let x0 = clamp(0.184 * exp2(params.protect_ev), 0.0, m);
+            if x0 != m {
+                let a = pow(28.0, 1.0 - params.boost_range);
+                let span = 1.0 - x0 / m;
+                let denom = exp(a * span) - a * span - 1.0;
+                if denom > 0.0 {
+                    let k = (exp2(params.boost_ev) - 1.0) / denom;
+                    let scale = k * m;
+                    constants = vec4<f32>(x0, a, scale, apply_boost(m, x0, m, a, scale));
+                }
+            }
+        }
+    }
+    workgroupBarrier();
     let pixel_idx = gid.x;
     let total_pixels = params.width * params.height;
     if pixel_idx >= total_pixels {
@@ -139,33 +165,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var rgb = vec3<f32>(lookup.x * b, lookup.y * b, lookup.z * b);
     let original_max = params.original_max;
-    var frame_max = original_max;
-    if params.boost_ev != 0.0 {
-        if original_max == 0.0 {
-            rgb = vec3<f32>(0.0);
-            frame_max = 0.0;
-        } else {
-            let raw_x0 = clamp(0.184 * exp2(params.protect_ev), 0.0, original_max);
-            if raw_x0 != original_max {
-                let a = pow(28.0, 1.0 - params.boost_range);
-                let span = 1.0 - raw_x0 / original_max;
-                let denom = exp(a * span) - a * span - 1.0;
-                if denom > 0.0 {
-                    let k = (exp2(params.boost_ev) - 1.0) / denom;
-                    let boost_scale = k * original_max;
-                    rgb = vec3<f32>(
-                        apply_boost(rgb.x, raw_x0, original_max, a, boost_scale),
-                        apply_boost(rgb.y, raw_x0, original_max, a, boost_scale),
-                        apply_boost(rgb.z, raw_x0, original_max, a, boost_scale),
-                    );
-                    frame_max = apply_boost(original_max, raw_x0, original_max, a, boost_scale);
-                }
-            }
-        }
+    let frame_max = constants.w;
+    if params.boost_ev != 0.0 && original_max == 0.0 {
+        rgb = vec3<f32>(0.0);
+    } else if constants.x >= 0.0 {
+        rgb = vec3<f32>(
+            apply_boost(rgb.x, constants.x, original_max, constants.y, constants.z),
+            apply_boost(rgb.y, constants.x, original_max, constants.y, constants.z),
+            apply_boost(rgb.z, constants.x, original_max, constants.y, constants.z),
+        );
     }
     let pixel_max = max(rgb.x, max(rgb.y, rgb.z));
     var gain = 1.0;
-    if pixel_max > 0.0 && frame_max > 0.0 {
+    // smoothstep(-1, ...) is exactly zero one stop below the maximum or darker.
+    if frame_max > 0.0 && pixel_max > 0.5 * frame_max {
         let relative_gate = smoothstep(-1.0, -0.25, log2(pixel_max / frame_max));
         let absolute_gate = smoothstep(params.headroom_from_ev, params.headroom_to_ev, log2(pixel_max / 0.184));
         gain = exp2(params.headroom_ev * relative_gate * absolute_gate);

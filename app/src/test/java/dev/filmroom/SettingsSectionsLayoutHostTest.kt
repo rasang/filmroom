@@ -78,7 +78,15 @@ class SettingsSectionsLayoutHostTest {
                 assertTrue("Fine rules separate preference rows and log detail",dividers.size>=2)
                 dividers.forEach{assertEquals(1,it.height);assertTrue(it.width>0)}
                 val preferenceRows=all(root).filter{it.tag=="settings-preference-row"}.map{it as ViewGroup}
-                assertEquals(2,preferenceRows.size)
+                // The swipe preference is offered only in the one-pane phone layout.
+                val expectedTitles = buildList {
+                    add(a.getString(R.string.text_2413c386102e))
+                    add(a.getString(R.string.text_7daa923cc7e5))
+                    if (w < 600 && w <= h) add(a.getString(R.string.bp_swipe))
+                }
+                assertEquals(expectedTitles, preferenceRows.map { row ->
+                    row.findViewWithTag<TextView>("settings-preference-title").text.toString()
+                })
                 preferenceRows.forEachIndexed{index,row->
                     val labels=row.getChildAt(0);val toggle=row.getChildAt(row.childCount-1) as Switch
                     if(index==0){
@@ -195,6 +203,7 @@ class SettingsSectionsLayoutHostTest {
     @Test fun preferenceClicksAndExpandedNotesSurviveRecreationWithoutChangingOtherSettings(){
         val app=RuntimeEnvironment.getApplication();L10n.choose(app,"zh")
         val prefs=EditorPreferences(app);val reset=prefs.resetOnImport;val restore=prefs.restoreLastPhoto
+        val swipe = app.batchSwipeEnabled
         try{Robolectric.buildActivity(SettingsActivity::class.java).setup().use{c->
             fun root()=c.get().findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
             val rows=all(root()).filter{it.tag=="settings-preference-row"}.map{it as ViewGroup}
@@ -222,7 +231,10 @@ class SettingsSectionsLayoutHostTest {
             val restored=ShadowAlertDialog.getLatestAlertDialog()
             assertNotSame(logDialog,restored);assertTrue(restored.isShowing)
             assertEquals(View.VISIBLE,all(requireNotNull(restored.window).decorView).single{it.tag=="settings-log-notes"}.visibility)
-            assertEquals(listOf(!reset,!restore),all(root()).filterIsInstance<Switch>().map{it.isChecked})
+            val switches = all(root()).filterIsInstance<Switch>()
+            assertEquals(listOf(!reset, !restore, swipe), switches.map { it.isChecked })
+            assertEquals(c.get().getString(R.string.bp_swipe), switches.last().contentDescription)
+            assertEquals(swipe, app.batchSwipeEnabled)
         }}finally{prefs.resetOnImport=reset;prefs.restoreLastPhoto=restore}
     }
 

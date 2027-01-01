@@ -41,20 +41,25 @@ fn corner(i: u32) -> mat4x3<f32> {
     let v = nodes[i];
     return transpose(mat3x4<f32>(v.r, v.g, v.b));
 }
-fn cubic(a: vec3<f32>, b: vec3<f32>, ma: vec3<f32>, mb: vec3<f32>, t: f32) -> vec3<f32> {
+// Share the x and y Hermite coefficients across both z planes.
+// Preserve every coefficient and the four products in their original order.
+fn hermite(t: f32) -> vec4<f32> {
     let s = t * t;
     let u = s * t;
-    return (2.0*u - 3.0*s + 1.0)*a + (u - 2.0*s + t)*ma + (3.0*s - 2.0*u)*b + (u - s)*mb;
+    return vec4<f32>(2.0*u - 3.0*s + 1.0, u - 2.0*s + t, 3.0*s - 2.0*u, u - s);
+}
+fn cubic(a: vec3<f32>, b: vec3<f32>, ma: vec3<f32>, mb: vec3<f32>, w: vec4<f32>) -> vec3<f32> {
+    return w.x*a + w.y*ma + w.z*b + w.w*mb;
 }
 struct Plane { v: vec3<f32>, dz: vec3<f32>, lo: vec3<f32>, hi: vec3<f32> }
-fn plane(i: u32, x: f32, y: f32) -> Plane {
+fn plane(i: u32, x: f32, y: f32, wx: vec4<f32>, wy: vec4<f32>) -> Plane {
     let a = corner(i);
     let b = corner(i + p.n * p.n);
     let c = corner(i + p.n);
     let d = corner(i + p.n * p.n + p.n);
-    let ab = cubic(a[0], b[0], a[1], b[1], x);
-    let cd = cubic(c[0], d[0], c[1], d[1], x);
-    let value = cubic(ab, cd, mix(a[2], b[2], x), mix(c[2], d[2], x), y);
+    let ab = cubic(a[0], b[0], a[1], b[1], wx);
+    let cd = cubic(c[0], d[0], c[1], d[1], wx);
+    let value = cubic(ab, cd, mix(a[2], b[2], x), mix(c[2], d[2], x), wy);
     let dz = mix(mix(a[3], b[3], x), mix(c[3], d[3], x), y);
     return Plane(value, dz, min(min(a[0], b[0]), min(c[0], d[0])),
                  max(max(a[0], b[0]), max(c[0], d[0])));
@@ -64,9 +69,11 @@ fn interpolate(cmy: vec3<f32>) -> vec3<f32> {
     let cell = min(vec3<u32>(pos), vec3<u32>(p.n - 2u));
     let t = clamp(pos - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0));
     let i = (cell.x * p.n + cell.y) * p.n + cell.z;
-    let a = plane(i, t.x, t.y);
-    let b = plane(i + 1u, t.x, t.y);
-    return clamp(cubic(a.v, b.v, a.dz, b.dz, t.z), min(a.lo,b.lo), max(a.hi,b.hi));
+    let wx = hermite(t.x);
+    let wy = hermite(t.y);
+    let a = plane(i, t.x, t.y, wx, wy);
+    let b = plane(i + 1u, t.x, t.y, wx, wy);
+    return clamp(cubic(a.v, b.v, a.dz, b.dz, hermite(t.z)), min(a.lo,b.lo), max(a.hi,b.hi));
 }
 
 fn srgb_encode_scalar(x_in: f32) -> f32 {

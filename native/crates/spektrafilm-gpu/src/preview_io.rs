@@ -101,6 +101,7 @@ pub struct PreviewOutput<'a> {
     pub(crate) supports_original_patch: bool,
     pub(crate) original_proof: bool,
     pub(crate) scatter_boxes: bool,
+    core_only: bool,
 }
 
 fn contains([x, y, w, h]: [u32; 4], [l, t, cw, ch]: [u32; 4]) -> bool {
@@ -131,7 +132,7 @@ impl<'a> PreviewSource<'a> {
         if pixels.len() != self.data.len() || !contains([0, 0, width, height], rect)
             || !contains(rect, core) { return None; }
         Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false },
-            core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes: false })
+            core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes: false, core_only: false })
     }
 }
 
@@ -214,6 +215,26 @@ impl<'a> PreviewOutput<'a> {
 
     fn checked_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
         core: [u32; 4], pixels: &'a mut [f32], limit: u64, scatter_boxes: bool) -> Option<Self> {
+        let tile = Self::packed_region(data, full, rect, core, pixels, limit, scatter_boxes)?;
+        finite_source(data).then_some(tile)
+    }
+
+    /// A checked CPU window owns its proof. Device-only inputs cannot be
+    /// reinterpreted as a borrowed source. The private detail output owns
+    /// only its core. Exclude discarded halo from that result's readback.
+    pub fn for_checked_region(input: &'a crate::ExportInput, full: [u32; 2],
+        rect: [u32; 4], core: [u32; 4], pixels: &'a mut [f32], proof: bool, patch: bool) -> Option<Self> {
+        if !input.all_finite() || patch && (proof || core[2] > 514 || core[3] > 514 ||
+            rect[2] > u16::MAX as u32 || rect[3] > u16::MAX as u32) { return None; }
+        let limit = if patch { ORIGINAL_PATCH_PIXELS } else { 1024 * 1024 };
+        let mut tile = Self::packed_region(input.cpu_data()?, full, rect, core, pixels, limit, false)?;
+        tile.original_proof = proof;
+        tile.core_only = !proof && !cfg!(feature = "resource-audit");
+        Some(tile)
+    }
+
+    fn packed_region(data: &'a [f32], full: [u32; 2], rect: [u32; 4],
+        core: [u32; 4], pixels: &'a mut [f32], limit: u64, scatter_boxes: bool) -> Option<Self> {
         let area = |r: [u32; 4]| u64::from(r[2]) * u64::from(r[3]);
         let out = if scatter_boxes {
             u64::from(core[2].div_ceil(4)) * u64::from(core[3].div_ceil(4))
@@ -221,10 +242,10 @@ impl<'a> PreviewOutput<'a> {
         if full[0].checked_mul(full[1])? == 0 || !contains([0, 0, full[0], full[1]], rect)
             || !contains(rect, core) || area(rect) > limit
             || data.len() != area(rect) as usize * 3 || pixels.len() != out as usize * 3
-            || !finite_source(data) { return None; }
+            { return None; }
         let source = PreviewSource { data, size: full, camera_field: None, print_field: None };
         Some(Self { input: PreviewInput { source, rect, local: true },
-            core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes })
+            core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes, core_only: false })
     }
 
     pub fn set_camera_field(&mut self, field: PreviewCameraField<'a>) {
@@ -299,6 +320,23 @@ impl<'a> PreviewOutput<'a> {
             else { (core_x, core_y, self.input.size()[0] as usize * 3) };
         let offset = (core_x - left) * 3;
         let count = cw * 3;
+        if self.core_only {
+            let first = (core_y - top) * w * 3;
+            let source = &mapped[first..first + ch * w * 3];
+            let bands = PreviewBands::for_pixels(cw * ch);
+            let mut valid = vec![false; bands.stripes().min(ch)];
+            let rows = ch.div_ceil(valid.len());
+            let jobs = source.chunks(rows * w * 3).zip(self.pixels.chunks_mut(rows * count))
+                .zip(valid.iter_mut()).collect();
+            bands.run_many(jobs, |((src, dst), ok)| {
+                for (row, out) in src.chunks_exact(w * 3).zip(dst.chunks_exact_mut(count)) {
+                    out.copy_from_slice(&row[offset..offset + count]);
+                }
+                *ok = crate::finite_f32(dst);
+            });
+            let chunks = ch.div_ceil(rows);
+            return valid[..chunks].iter().all(|&ok| ok);
+        }
         let (before, rest) = mapped.split_at((core_y - top) * w * 3);
         let (body, after) = rest.split_at(ch * w * 3);
         // Split only whole rows. The outer workers also validate the top
@@ -533,6 +571,29 @@ mod tests {
         tile.set_camera_field(checked);
         assert!(tile.input().checked_field(&field));
         assert!(!tile.input().checked_field(&field[3..]));
+    }
+
+    #[test]
+    fn checked_detail_region_carries_validation_and_only_returns_complete_core() {
+        let full = [6000, 4000];
+        let rect = [5000, 1750, 5, 4];
+        let core = [5001, 1751, 3, 2];
+        let input = crate::ExportInput::from(vec![1.0; 60]);
+        let mut output = [0.; 18];
+        let mut pixels = [2.; 60];
+        pixels[0] = f32::NAN;
+        let bad = crate::ExportInput::from(pixels.to_vec());
+        assert!(PreviewOutput::for_checked_region(&bad, full, rect, core, &mut output, false, true).is_none());
+        assert!(PreviewOutput::for_checked_region(&input, full, rect, core, &mut output, true, true).is_none());
+        let mut tile = PreviewOutput::for_checked_region(&input, full, rect, core, &mut output, true, false).unwrap();
+        assert!(!tile.read_mapped(&pixels));
+        let mut tile = PreviewOutput::for_checked_region(&input, full, rect, core, &mut output, false, false).unwrap();
+        assert_eq!(tile.read_mapped(&pixels), !cfg!(feature = "resource-audit"));
+        pixels[20] = f32::INFINITY;
+        assert!(!tile.read_mapped(&pixels));
+        pixels.fill(-0.);
+        assert!(tile.read_mapped(&pixels));
+        assert!(output.iter().all(|v| v.to_bits() == (-0f32).to_bits()));
     }
 
     #[test]

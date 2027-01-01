@@ -69,7 +69,7 @@ pub(super) fn apply_source_vignette(
         return Err(err("INVALID_INPUT", "lens_vignetting"));
     }
     let reference = d.lens_reference;
-    for (row, values) in pixels.data.chunks_exact_mut(pixels.width).enumerate() {
+    let apply = |(row, values): (usize, &mut [[f32; 3]])| -> Result<()> {
         if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
         let sy = y as f64 + row as f64 - reference.y as f64;
         for (column, pixel) in values.iter_mut().enumerate() {
@@ -99,8 +99,14 @@ pub(super) fn apply_source_vignette(
                 if !value.is_finite() { return Err(err("INVALID_COLOR_METADATA", "develop")); }
             }
         }
+        Ok(())
+    };
+    if pixels.data.len() >= 16_384 && rayon::current_thread_index().is_some() {
+        use rayon::prelude::*;
+        pixels.data.par_chunks_exact_mut(pixels.width).enumerate().try_for_each(apply)
+    } else {
+        pixels.data.chunks_exact_mut(pixels.width).enumerate().try_for_each(apply)
     }
-    Ok(())
 }
 
 pub(crate) fn source_position(

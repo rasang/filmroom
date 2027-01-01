@@ -259,7 +259,9 @@ internal class HeicImport(
                                 for(color in colors)LinearRgb.putOverWhite(row,color)
                                 buffered.write(row.array())
                             }
-                            job.ensureActive(); buffered.flush(); output.fd.sync()
+                            job.ensureActive(); buffered.flush()
+                            // Session restore can reopen this linear source by file and length.
+                            output.channel.force(false)
                         }
                     }
                 }

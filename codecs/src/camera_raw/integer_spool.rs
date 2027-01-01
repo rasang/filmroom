@@ -14,8 +14,8 @@ pub(super) fn develop(
     white: [f32; 4],
 ) -> Result<(Probe, Admission)> {
     let out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+        .read(true).write(true)
+        .create_new(true).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(output)
         .map_err(|e| io_error(e, "spool"))?;
@@ -70,7 +70,7 @@ pub(super) fn develop(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "spool"));
     }
-    out.sync_all().map_err(|e| io_error(e, "spool"))?;
+    out.sync_data().map_err(|e| io_error(e, "spool"))?;
     guard.1 = true;
     Ok((camera.probe(), admission))
 }
