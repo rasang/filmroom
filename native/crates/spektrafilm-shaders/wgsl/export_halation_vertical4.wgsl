@@ -51,9 +51,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var w0 = src[idx]; idx += stride;
         var w1 = src[idx]; idx += stride;
         var w2 = src[idx]; idx += stride;
-        for (var k = 0u; k < taps; k++) {
-            let w3 = src[idx];
-            idx += stride;
+        var k = 0u;
+        let taps4 = taps & 0xfffffffcu;
+        for (; k < taps4; k += 4u) {
+            let wt0 = weights[k];
+            let wt1 = weights[k + 1u];
+            let wt2 = weights[k + 2u];
+            let wt3 = weights[k + 3u];
+            let w3 = src[idx]; idx += stride;
+            sum0 += wt0 * w0; sum1 += wt0 * w1; sum2 += wt0 * w2; sum3 += wt0 * w3;
+            w0 = src[idx]; idx += stride;
+            sum0 += wt1 * w1; sum1 += wt1 * w2; sum2 += wt1 * w3; sum3 += wt1 * w0;
+            w1 = src[idx]; idx += stride;
+            sum0 += wt2 * w2; sum1 += wt2 * w3; sum2 += wt2 * w0; sum3 += wt2 * w1;
+            w2 = src[idx]; idx += stride;
+            sum0 += wt3 * w3; sum1 += wt3 * w0; sum2 += wt3 * w1; sum3 += wt3 * w2;
+        }
+        for (; k < taps; k++) {
+            let w3 = src[idx]; idx += stride;
             let wk = weights[k];
             sum0 += wk * w0;
             sum1 += wk * w1;

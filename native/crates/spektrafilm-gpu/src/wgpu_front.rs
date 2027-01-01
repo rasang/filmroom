@@ -14,9 +14,70 @@ struct FrontParams {
     columns: [[f32; 4]; 3],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrontHeadroomParams {
+    width: u32,
+    height: u32,
+    lut_size: u32,
+    mono: u32,
+    columns: [[f32; 4]; 3],
+    boost_ev: f32,
+    boost_range: f32,
+    protect_ev: f32,
+    headroom_ev: f32,
+    headroom_from_ev: f32,
+    headroom_to_ev: f32,
+    original_max: f32,
+    _pad: f32,
+}
+
+fn resolve_tc_lut(
+    gpu: &WgpuBackend,
+    tc_lut: &spektrafilm_math::spectral::TcLut,
+) -> (bool, AuditBuffer) {
+    let key: &[u8] = bytemuck::cast_slice(&tc_lut.data);
+    if let Some((slot, buffer)) = gpu.tables.find_any(&["tc_lut_mono", "tc_lut"], key) {
+        return (slot == "tc_lut_mono", buffer);
+    }
+    let is_mono = tc_lut.data.len() >= 3
+        && tc_lut.data.len() % 3 == 0
+        && tc_lut
+            .data
+            .chunks_exact(3)
+            .all(|c| c[0] == c[1] && c[1] == c[2]);
+    let buffer = if is_mono {
+        gpu.tables.upload("tc_lut_mono", key, || {
+            let values: Vec<f32> = tc_lut
+                .data
+                .chunks_exact(3)
+                .map(|c| c[0] as f32)
+                .collect();
+            gpu.device
+                .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tc_lut_mono"),
+                    contents: bytemuck::cast_slice(&values),
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+        })
+    } else {
+        gpu.tables.upload("tc_lut", key, || {
+            let values: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
+            gpu.device
+                .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tc_lut"),
+                    contents: bytemuck::cast_slice(&values),
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+        })
+    };
+    (is_mono, buffer)
+}
+
 pub(super) struct FrontKernel {
     pub(super) shader: CachedPipelineRef,
     params: FrontParams,
+    headroom: Option<FrontHeadroomParams>,
     lut: Option<AuditBuffer>,
 }
 
@@ -29,41 +90,7 @@ impl FrontKernel {
                 tc_lut,
                 rgb_to_adapted_xyz,
             } => {
-                let is_mono = tc_lut.data.len() >= 3
-                    && tc_lut.data.len() % 3 == 0
-                    && tc_lut
-                        .data
-                        .chunks_exact(3)
-                        .all(|c| c[0] == c[1] && c[1] == c[2]);
-                let buffer = if is_mono {
-                    gpu.tables
-                        .upload("tc_lut_mono", bytemuck::cast_slice(&tc_lut.data), || {
-                            let values: Vec<f32> = tc_lut
-                                .data
-                                .chunks_exact(3)
-                                .map(|c| c[0] as f32)
-                                .collect();
-                            gpu.device.census_create_buffer_init(
-                                &wgpu::util::BufferInitDescriptor {
-                                    label: Some("tc_lut_mono"),
-                                    contents: bytemuck::cast_slice(&values),
-                                    usage: wgpu::BufferUsages::STORAGE,
-                                },
-                            )
-                        })
-                } else {
-                    gpu.tables
-                        .upload("tc_lut", bytemuck::cast_slice(&tc_lut.data), || {
-                            let values: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
-                            gpu.device.census_create_buffer_init(
-                                &wgpu::util::BufferInitDescriptor {
-                                    label: Some("tc_lut"),
-                                    contents: bytemuck::cast_slice(&values),
-                                    usage: wgpu::BufferUsages::STORAGE,
-                                },
-                            )
-                        })
-                };
+                let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut);
                 let shader = gpu.cached_pipeline(
                     include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
                     &[Uniform, read, read, write],
@@ -102,26 +129,146 @@ impl FrontKernel {
         Self {
             shader,
             params,
+            headroom: None,
             lut,
         }
+    }
+
+    pub(super) fn new_with_headroom(
+        gpu: &WgpuBackend,
+        front: &crate::FrontPass<'_>,
+        hp: &crate::HighlightBoostGpuParams,
+    ) -> Option<Self> {
+        if cfg!(feature = "resource-audit") || hp.headroom_ev == 0.0 {
+            return None;
+        }
+        let original_max = hp.max_raw_override.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let crate::FrontPass::Hanatos2025 {
+            tc_lut,
+            rgb_to_adapted_xyz,
+        } = front
+        else {
+            return None;
+        };
+        let read = Storage { read_only: true };
+        let write = Storage { read_only: false };
+        let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut);
+        let shader = gpu.cached_pipeline(
+            include_str!("../../spektrafilm-shaders/wgsl/hanatos_headroom_fused.wgsl"),
+            &[Uniform, read, read, write],
+        );
+        let columns = std::array::from_fn(|c| {
+            [
+                rgb_to_adapted_xyz[0][c] as f32,
+                rgb_to_adapted_xyz[1][c] as f32,
+                rgb_to_adapted_xyz[2][c] as f32,
+                0.,
+            ]
+        });
+        let lut_size = tc_lut.size as u32;
+        let mono = u32::from(is_mono);
+        Some(Self {
+            shader,
+            params: FrontParams {
+                width: 0,
+                height: 0,
+                lut_size,
+                _pad: mono,
+                columns,
+            },
+            headroom: Some(FrontHeadroomParams {
+                width: 0,
+                height: 0,
+                lut_size,
+                mono,
+                columns,
+                boost_ev: hp.boost_ev,
+                boost_range: hp.boost_range,
+                protect_ev: hp.protect_ev,
+                headroom_ev: hp.headroom_ev,
+                headroom_from_ev: hp.headroom_from_ev,
+                headroom_to_ev: hp.headroom_to_ev,
+                original_max,
+                _pad: 0.0,
+            }),
+            lut: Some(buffer),
+        })
+    }
+
+    pub(super) fn new_hanatos_for_pipeline(
+        gpu: &WgpuBackend,
+        front: &crate::FrontPass<'_>,
+        shader: CachedPipelineRef,
+    ) -> Option<Self> {
+        let crate::FrontPass::Hanatos2025 {
+            tc_lut,
+            rgb_to_adapted_xyz,
+        } = front
+        else {
+            return None;
+        };
+        let (is_mono, buffer) = resolve_tc_lut(gpu, tc_lut);
+        let columns = std::array::from_fn(|c| {
+            [
+                rgb_to_adapted_xyz[0][c] as f32,
+                rgb_to_adapted_xyz[1][c] as f32,
+                rgb_to_adapted_xyz[2][c] as f32,
+                0.,
+            ]
+        });
+        Some(Self {
+            shader,
+            params: FrontParams {
+                width: 0,
+                height: 0,
+                lut_size: tc_lut.size as u32,
+                _pad: u32::from(is_mono),
+                columns,
+            },
+            headroom: None,
+            lut: Some(buffer),
+        })
     }
 
     pub(super) fn bind(
         &self,
         gpu: &WgpuBackend,
+        extent: [u32; 2],
+        input: &AuditBuffer,
+        raw: &AuditBuffer,
+    ) -> AuditBindGroup {
+        self.bind_with_pipeline(gpu, &self.shader, extent, input, raw)
+    }
+
+    fn bind_with_pipeline(
+        &self,
+        gpu: &WgpuBackend,
+        pipeline: &CachedPipelineRef,
         [width, height]: [u32; 2],
         input: &AuditBuffer,
         raw: &AuditBuffer,
     ) -> AuditBindGroup {
-        let uniform = gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
-            label: Some("front_params"),
-            contents: bytemuck::bytes_of(&FrontParams {
-                width,
-                height,
-                ..self.params
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform = if let Some(hp) = self.headroom {
+            gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                label: Some("front_headroom_params"),
+                contents: bytemuck::bytes_of(&FrontHeadroomParams {
+                    width,
+                    height,
+                    ..hp
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        } else {
+            gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                label: Some("front_params"),
+                contents: bytemuck::bytes_of(&FrontParams {
+                    width,
+                    height,
+                    ..self.params
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
         fn binding(index: u32, buffer: &AuditBuffer) -> AuditBindGroupEntry<'_> {
             AuditBindGroupEntry {
                 binding: index,
@@ -132,7 +279,7 @@ impl FrontKernel {
             gpu.device
                 .audit_create_bind_group(&AuditBindGroupDescriptor {
                     label: Some(label),
-                    layout: &self.shader.layout,
+                    layout: &pipeline.layout,
                     entries,
                 })
         };
@@ -302,11 +449,15 @@ pub(super) mod boxes {
         }
     }
 
+    const FRONT_MAX_FUSED_PIXELS: u32 = 2048;
+
     pub(super) struct Pass<'a> {
         gpu: &'a WgpuBackend,
         exposure: crate::FrontPass<'a>,
         kernel: Option<FrontKernel>,
+        fused_max_kernel: Option<FrontKernel>,
         downsample: Option<CachedPipelineRef>,
+        fused_max: Option<CachedPipelineRef>,
         method: Method,
         factor: u32,
         boxes_needed: bool,
@@ -346,11 +497,23 @@ pub(super) mod boxes {
         };
         let downsample = source.map(|shader| gpu.cached_pipeline(shader,
             &[Uniform, Storage { read_only: true }, Storage { read_only: false }]));
+        let fused_max = (matches!(method, Method::Maximum | Method::MaxAndExact)
+            && matches!(front, crate::FrontPass::Hanatos2025 { .. }))
+        .then(|| {
+            let read = Storage { read_only: true };
+            let write = Storage { read_only: false };
+            gpu.cached_pipeline(
+                include_str!("../../spektrafilm-shaders/wgsl/front_max_fused.wgsl"),
+                &[Uniform, read, read, write],
+            )
+        });
         Some(Box::new(Pass {
             gpu,
             exposure: front.clone(),
             kernel: None,
+            fused_max_kernel: None,
             downsample,
+            fused_max,
             method,
             factor,
             boxes_needed: true,
@@ -482,7 +645,23 @@ pub(super) mod boxes {
                 a
             };
             let upload_ms = upload.elapsed().as_secs_f64() * 1000.;
-            let b_size = if mapped { mapped_bytes } else { bytes };
+            let effective_cpu_fold = match self.method {
+                Method::Boosted(_) | Method::Exact => true,
+                Method::MaxAndExact => self.boxes_needed,
+                _ => false,
+            };
+            let fused_blocks = n.div_ceil(FRONT_MAX_FUSED_PIXELS);
+            let use_fused_max = !effective_cpu_fold
+                && matches!(self.method, Method::Maximum | Method::MaxAndExact)
+                && self.fused_max.is_some()
+                && fused_blocks <= limit.max_compute_workgroups_per_dimension;
+            let b_size = if use_fused_max {
+                align_map(u64::from(fused_blocks) * 4)
+            } else if mapped {
+                mapped_bytes
+            } else {
+                bytes
+            };
             let b = self
                 .scratch
                 .take()
@@ -501,65 +680,84 @@ pub(super) mod boxes {
                 });
             // First upload is delayed until a validated strip is going
             // to submit. No pending write can escape a cancelled read.
-            let kernel = self
-                .kernel
-                .get_or_insert_with(|| FrontKernel::new(gpu, &self.exposure));
-            let front = kernel.bind(gpu, [w, h], &a, &b);
             let mut encoder = gpu.device.audit_create_command_encoder(&Default::default());
             if let Some((_, staging)) = &prepared {
                 encoder.copy_buffer_to_buffer(staging, 0, &a, 0, bytes);
             }
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&kernel.shader.pipeline);
-                pass.set_bind_group(0, &front, &[]);
-                pass.dispatch_workgroups(groups, 1, 1);
-            }
-            let effective_cpu_fold = match self.method {
-                Method::Boosted(_) | Method::Exact => true,
-                Method::MaxAndExact => self.boxes_needed,
-                _ => false,
-            };
-            let reduced = if let Method::Boosted(hp) = self.method {
-                let state = build_highlight_boost_state(&gpu.device, &hp, n, &b, gpu);
-                state.encode_passes(&mut encoder);
-                bytes
-            } else if effective_cpu_fold {
-                bytes
-            } else {
-                let job = self.downsample.as_ref()?;
-                let params = gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
-                    label: Some("front_box"),
-                    usage: Usage::UNIFORM,
-                    contents: bytemuck::cast_slice(&[w, h, rw, rh, d, 0, 0, 0]),
+            let (front, reduced, output_in_b) = if use_fused_max {
+                let fused = self.fused_max.as_ref()?;
+                let kernel = self.fused_max_kernel.get_or_insert_with(|| {
+                    FrontKernel::new_hanatos_for_pipeline(gpu, &self.exposure, fused.clone())
+                        .expect("fused_max requires Hanatos2025 front")
                 });
-                let reduce = gpu.device.audit_create_bind_group(&AuditBindGroupDescriptor {
-                    label: Some("front_reduce"),
-                    layout: &job.layout,
-                    entries: &[
-                        AuditBindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                        AuditBindGroupEntry { binding: 1, resource: b.as_entire_binding() },
-                        AuditBindGroupEntry { binding: 2, resource: a.as_entire_binding() },
-                    ],
-                });
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&job.pipeline);
-                pass.set_bind_group(0, &reduce, &[]);
-                if matches!(self.method, Method::Maximum | Method::MaxAndExact) {
-                    let blocks = (n * 3).div_ceil(FRONT_MAXIMUM_SAMPLES);
-                    pass.dispatch_workgroups(blocks, 1, 1);
-                    u64::from(blocks) * 4
-                } else {
-                    pass.dispatch_workgroups(rw.div_ceil(16), rh.div_ceil(16), 1);
-                    u64::from(rw * rh) * 12
+                let front = kernel.bind(gpu, [w, h], &a, &b);
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&fused.pipeline);
+                    pass.set_bind_group(0, &front, &[]);
+                    pass.dispatch_workgroups(fused_blocks, 1, 1);
                 }
+                (front, u64::from(fused_blocks) * 4, true)
+            } else {
+                let kernel = self.kernel.get_or_insert_with(|| {
+                    if let Method::Boosted(hp) = self.method {
+                        if let Some(fused) = FrontKernel::new_with_headroom(gpu, &self.exposure, &hp) {
+                            return fused;
+                        }
+                    }
+                    FrontKernel::new(gpu, &self.exposure)
+                });
+                let front = kernel.bind(gpu, [w, h], &a, &b);
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&kernel.shader.pipeline);
+                    pass.set_bind_group(0, &front, &[]);
+                    pass.dispatch_workgroups(groups, 1, 1);
+                }
+                let reduced = if let Method::Boosted(hp) = self.method {
+                    if kernel.headroom.is_none() {
+                        let state = build_highlight_boost_state(&gpu.device, &hp, n, &b, gpu);
+                        state.encode_passes(&mut encoder);
+                    }
+                    bytes
+                } else if effective_cpu_fold {
+                    bytes
+                } else {
+                    let job = self.downsample.as_ref()?;
+                    let params = gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                        label: Some("front_box"),
+                        usage: Usage::UNIFORM,
+                        contents: bytemuck::cast_slice(&[w, h, rw, rh, d, 0, 0, 0]),
+                    });
+                    let reduce = gpu.device.audit_create_bind_group(&AuditBindGroupDescriptor {
+                        label: Some("front_reduce"),
+                        layout: &job.layout,
+                        entries: &[
+                            AuditBindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                            AuditBindGroupEntry { binding: 1, resource: b.as_entire_binding() },
+                            AuditBindGroupEntry { binding: 2, resource: a.as_entire_binding() },
+                        ],
+                    });
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&job.pipeline);
+                    pass.set_bind_group(0, &reduce, &[]);
+                    if matches!(self.method, Method::Maximum | Method::MaxAndExact) {
+                        let blocks = (n * 3).div_ceil(FRONT_MAXIMUM_SAMPLES);
+                        pass.dispatch_workgroups(blocks, 1, 1);
+                        u64::from(blocks) * 4
+                    } else {
+                        pass.dispatch_workgroups(rw.div_ceil(16), rh.div_ceil(16), 1);
+                        u64::from(rw * rh) * 12
+                    }
+                };
+                (front, reduced, effective_cpu_fold)
             };
             let reduced_map = align_map(reduced);
             let staging = (!mapped).then(|| {
                 plane("front_readback", reduced_map, Usage::MAP_READ | Usage::COPY_DST, false)
             });
             let target = staging.as_ref().unwrap_or(&b);
-            if effective_cpu_fold {
+            if output_in_b {
                 if staging.is_some() { encoder.copy_buffer_to_buffer(&b, 0, target, 0, reduced); }
             } else {
                 encoder.copy_buffer_to_buffer(&a, 0, target, 0, reduced);

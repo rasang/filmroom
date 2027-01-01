@@ -243,9 +243,10 @@ impl Tile {
 }
 
 
-/// Only the waits change. Leave the full-resolution, physical PSF,
-/// long FIR and reference schedules alone. All scratch retirement fences
-/// remain in place. In particular, never enable the export optical kernels.
+/// Only the waits change. Leave full-resolution, long FIR, reference, and
+/// physical PSF optical schedules alone (physical_rgb keeps `optics` and
+/// `optics_to_density` off while allowing bounded non-physical stages).
+/// All scratch retirement fences remain in place. Never enable export optical kernels.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub(super) struct Batches {
     pub camera_mix: bool,
@@ -267,16 +268,16 @@ impl Batches {
     pub fn for_tile(p: &crate::FilmChainParams<'_>, pixels: u32) -> Self {
         if cfg!(feature = "resource-audit") || !p.stage_batched || p.multiscale_origin.is_none()
             || pixels > 1024 * 1024 || p.camera_lens_blur_px.is_some()
-            || (p.start_at == crate::ChainStart::Rgb
-                && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_some()))
         {
             return Self::default();
         }
+        let physical_rgb = p.start_at == crate::ChainStart::Rgb
+            && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_some());
         // A precomputed field needs a single pointwise bilinear mix. Its
         // upload and GPU crop are both reserved during the main tile phase.
         let camera_mix = p.diffusion_scattered.is_some() && p.diffusion.is_none()
             && p.neutral_media.is_none();
-        let optics = p.halation.as_ref().is_some_and(|h| {
+        let optics = !physical_rgb && p.halation.as_ref().is_some_and(|h| {
             h.halation_n_bounces <= 4
                 && (0.0..=8.0).contains(&h.scatter_core_px)
                 && (0.0..=8.0).contains(&h.scatter_tail_px)

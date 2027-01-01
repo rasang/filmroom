@@ -54,7 +54,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var a = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
         var b = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
         var c = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
-        for (var k = 0u; k < kernel_size; k++) {
+        var k = 0u;
+        let taps4 = kernel_size & 0xfffffffcu;
+        for (; k < taps4; k += 4u) {
+            let w0 = kernel_buf[k];
+            let w1 = kernel_buf[k + 1u];
+            let w2 = kernel_buf[k + 2u];
+            let w3 = kernel_buf[k + 3u];
+            let d = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            s0 += w0 * a; s1 += w0 * b; s2 += w0 * c; s3 += w0 * d;
+            a = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            s0 += w1 * b; s1 += w1 * c; s2 += w1 * d; s3 += w1 * a;
+            b = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            s0 += w2 * c; s1 += w2 * d; s2 += w2 * a; s3 += w2 * b;
+            c = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+            s0 += w3 * d; s1 += w3 * a; s2 += w3 * b; s3 += w3 * c;
+        }
+        for (; k < kernel_size; k++) {
             let d = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]);
             src_idx += step;
             let w = kernel_buf[k];

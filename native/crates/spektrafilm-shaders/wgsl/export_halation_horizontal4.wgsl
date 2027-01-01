@@ -25,11 +25,34 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
     var sum = vec4<f32>(0.0);
     if x >= p.radius && x + 3u + p.radius < p.width {
         let base = src_row + x - p.radius;
-        var window = vec3<f32>(src[base], src[base + 1u], src[base + 2u]);
-        for (var k = 0u; k < taps; k++) {
-            let v = vec4<f32>(window, src[base + k + 3u]);
-            sum += weights[k] * v;
-            window = v.yzw;
+        var s0 = src[base];
+        var s1 = src[base + 1u];
+        var s2 = src[base + 2u];
+        var k = 0u;
+        let taps4 = taps & 0xfffffffcu;
+        for (; k < taps4; k += 4u) {
+            let s3 = src[base + k + 3u];
+            let s4 = src[base + k + 4u];
+            let s5 = src[base + k + 5u];
+            let s6 = src[base + k + 6u];
+            let w0 = weights[k];
+            let w1 = weights[k + 1u];
+            let w2 = weights[k + 2u];
+            let w3 = weights[k + 3u];
+            sum += w0 * vec4<f32>(s0, s1, s2, s3);
+            sum += w1 * vec4<f32>(s1, s2, s3, s4);
+            sum += w2 * vec4<f32>(s2, s3, s4, s5);
+            sum += w3 * vec4<f32>(s3, s4, s5, s6);
+            s0 = s4;
+            s1 = s5;
+            s2 = s6;
+        }
+        for (; k < taps; k++) {
+            let s3 = src[base + k + 3u];
+            sum += weights[k] * vec4<f32>(s0, s1, s2, s3);
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
         }
     } else {
         // Clamp every source coordinate, even when the kernel spans both
