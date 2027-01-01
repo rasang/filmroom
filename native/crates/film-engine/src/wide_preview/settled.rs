@@ -40,6 +40,7 @@ impl Layout {
         if (upper.capacity() + lower.capacity() + left.capacity()) * 4 > self.strips {
             return None;
         }
+        let mut raw = Vec::new();
         for y in (0..frame.h).step_by(self.step as usize) {
             let h = self.step.min(frame.h - y);
             // Save only what the next row will need, before overwriting
@@ -51,7 +52,14 @@ impl Layout {
             for x in (0..frame.w).step_by(self.step as usize) {
                 let cell = Area { x, y, w: self.step.min(frame.w - x), h };
                 let source = cell.expand(self.halo, self.full);
-                let mut raw = zeros(source.len() * 3)?;
+                let need = source.len() * 3;
+                if raw.capacity() < need {
+                    drop(std::mem::take(&mut raw));
+                    raw = zeros(need)?;
+                } else {
+                    raw.clear();
+                    raw.resize(need, 0.0);
+                }
                 copy_rgb(pixels, frame, &mut raw, source);
                 if y != 0 && self.halo != 0 {
                     let band = Area { x: 0, y: y-self.halo, w: frame.w, h: self.halo };
@@ -79,25 +87,65 @@ impl Layout {
 // The last row/column use their true populations, including 1x1 boxes.
 fn reduce_frame(src: &[f32], frame: Area, check: &mut dyn FnMut() -> bool) -> Option<Vec<f32>> {
     let grid = frame.quarter();
+    if !check() { return None; }
     let mut boxes = zeros(grid.len()*3)?;
-    for y in 0..grid.h {
-        if !check() { return None; }
-        let bottom = (y*4+4).min(frame.h);
-        for x in 0..grid.w {
-            let right = (x*4+4).min(frame.w);
-            let mut rgb = [0.0f32; 3];
-            for j in y*4..bottom {
-                let start = frame.index(x*4, j)*3;
-                for v in src[start..start+((right-x*4)*3) as usize].chunks_exact(3) {
-                    for c in 0..3 { rgb[c] += v[c]; }
+    let row_floats = grid.w as usize * 3;
+    let reduce_rows = |y0: u32, dst: &mut [f32]| -> bool {
+        let rows = (dst.len() / row_floats) as u32;
+        let mut ok = true;
+        for local_y in 0..rows {
+            let y = y0 + local_y;
+            let bottom = (y*4+4).min(frame.h);
+            let out_row = &mut dst[local_y as usize * row_floats..(local_y as usize + 1) * row_floats];
+            for x in 0..grid.w {
+                let right = (x*4+4).min(frame.w);
+                let mut rgb = [0.0f32; 3];
+                for j in y*4..bottom {
+                    let start = frame.index(x*4, j)*3;
+                    for v in src[start..start+((right-x*4)*3) as usize].chunks_exact(3) {
+                        for c in 0..3 { rgb[c] += v[c]; }
+                    }
+                }
+                let inv = 1.0 / ((bottom-y*4)*(right-x*4)) as f32;
+                let dst_i = x as usize * 3;
+                for c in 0..3 {
+                    let val = rgb[c] * inv;
+                    ok &= val.is_finite();
+                    out_row[dst_i+c] = val;
                 }
             }
-            let inv = 1.0 / ((bottom-y*4)*(right-x*4)) as f32;
-            let dst = grid.index(x,y)*3;
-            for c in 0..3 { boxes[dst+c] = rgb[c] * inv; }
+        }
+        ok
+    };
+    let bands = spektrafilm_gpu::PreviewBands::for_pixels(frame.len());
+    let stripes = bands.stripes();
+    if stripes > 1 && grid.h >= stripes as u32 * 2 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rows_per = (grid.h as usize).div_ceil(stripes);
+        let finite = AtomicBool::new(true);
+        let items: Vec<(u32, &mut [f32])> = boxes
+            .chunks_mut(rows_per * row_floats)
+            .enumerate()
+            .map(|(i, sl)| ((i * rows_per) as u32, sl))
+            .collect();
+        bands.run_many(items, |(y0, sl)| {
+            if !reduce_rows(y0, sl) {
+                finite.store(false, Ordering::Relaxed);
+            }
+        });
+        if !check() || !finite.load(Ordering::Relaxed) {
+            return None;
+        }
+        return Some(boxes);
+    }
+    for y in 0..grid.h {
+        if !check() { return None; }
+        let start = y as usize * row_floats;
+        if !reduce_rows(y, &mut boxes[start..start + row_floats]) {
+            return None;
         }
     }
-    spektrafilm_gpu::finite_f32(&boxes).then_some(boxes)
+    Some(boxes)
 }
 
 impl Pass<'_> {

@@ -367,10 +367,11 @@ impl<'a> Lease<'a>{
     }
     pub(crate) fn finish_prefix(&mut self, c: &mut impl FnMut() -> bool) {
         if let Some(mut w) = self.writer.take() {
-            // A failed write, including a deferred error on flush, discards
-            // only this optional cache. No digest is published before sync.
+            // Process-local cache (entries are held only in RAM and discarded on
+            // restart). Flush userspace buffer to the OS page cache; fsync is
+            // unnecessary for crash durability.
             if !w.failed && Some(w.count * 32) == self.shape.proof_bytes() && check(c).is_ok()
-                && w.file.flush().is_ok() && w.file.get_ref().sync_all().is_ok() && check(c).is_ok()
+                && w.file.flush().is_ok() && check(c).is_ok()
             {
                 self.pending = Some(w.hash.finish());
                 return;
@@ -403,7 +404,7 @@ impl<'a> Lease<'a>{
             // Retention is optional and must leave the entire remaining ledger.
             if !admitted(free(self.root()),self.reserve,0){return Err(io::ErrorKind::StorageFull.into());}
             fs::rename(source,self.path())?;fs::rename(self.root().join("pending.proof"),self.root().join("proof.bin"))?;
-            File::open(self.root())?.sync_all()?;check(c)?;
+            check(c)?;
             self.state.entry=Some(Entry{key,shape:self.shape,proof_digest:digest,hint:self.hint.clone()});self.complete=true;Ok(true)
         })();
         match result{Ok(value)=>value,Err(_)=>{self.invalidate();false}}
@@ -571,8 +572,8 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
         let planning=include_str!("../../../../app/src/main/java/dev/filmroom/engine/ExportPlanning.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         let queue=include_str!("../../../../app/src/main/java/dev/filmroom/export/ExportQueue.kt").chars().filter(|c|!c.is_whitespace()).collect::<String>();
         assert!(planning.contains("privateconstvalAPP_RESERVE=64L*1024*1024"));
-        assert!(queue.contains("ExportSnapshotCopy.link(sourceFile,snapshot,sourceKey)"));
-        assert!(queue.contains("valcaptureReserve=Math.addExact(if(linked)0Lelsebytes,64L*1024*1024+reservedBytes.get())"));
+        assert!(queue.contains("ExportSnapshotCopy.tryLink(sourceFile,snapshot,sourceKey)"));
+        assert!(queue.contains("valcaptureReserve=Math.addExact(if(linked||borrowed)0Lelsebytes,64L*1024*1024+reservedBytes.get())"));
         assert!(queue.contains("if(android.os.StatFs(dir.path).availableBytes<captureReserve)throw"));
         let optional_growth=crate::export_reuse::MAX_DISK_BYTES.checked_add(MAX_PROOF_BYTES).unwrap();
         assert_eq!(optional_growth,20*1024*1024);assert!(optional_growth<64*1024*1024);

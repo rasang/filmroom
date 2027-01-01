@@ -16,10 +16,10 @@ fn transfer(v: f32) -> f64 {
     s * 255.0
 }
 
-fn build_table() -> Box<[u8]> {
+fn build_tables() -> (Box<[u8]>, [f32; 255]) {
     let edge = |key: u32| f32::from_bits(key << SHIFT);
     let mut low = transfer(edge(FIRST));
-    (FIRST..END).map(|key| {
+    let table = (FIRST..END).map(|key| {
         let high = transfer(edge(key + 1));
         let code = (low + 0.5).floor();
         // Both branches are monotone separately. Include the next bucket's
@@ -28,34 +28,60 @@ fn build_table() -> Box<[u8]> {
         let inside = !crosses_knee && high >= low && low >= code - 0.499 && high <= code + 0.499;
         low = high;
         if inside { code as u8 } else { SLOW }
-    }).collect::<Vec<_>>().into_boxed_slice()
+    }).collect::<Vec<_>>().into_boxed_slice();
+    let thresholds = std::array::from_fn(|code| {
+        let target = (code + 1) as i32;
+        let s = (code as f64 + 0.5) / 255.0;
+        let approx = (if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }) as f32;
+        let mut bits = approx.to_bits();
+        while bits > 0 && ((transfer(f32::from_bits(bits - 1)) + 0.5) as i32) >= target {
+            bits -= 1;
+        }
+        while ((transfer(f32::from_bits(bits)) + 0.5) as i32) < target {
+            bits += 1;
+        }
+        f32::from_bits(bits)
+    });
+    (table, thresholds)
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PreviewEncoder(&'static [u8]);
+pub(crate) struct PreviewEncoder(&'static [u8], &'static [f32; 255]);
 
 impl PreviewEncoder {
     /// Resolve once per frame, before locking the Android output bitmap.
     /// Only the caller that actually built the table reports the cold cost.
     pub(crate) fn prepare() -> (Self, Option<u64>) {
-        static TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
+        static TABLES: OnceLock<(Box<[u8]>, [f32; 255])> = OnceLock::new();
         let mut build_us = None;
-        let table = TABLE.get_or_init(|| {
+        let (table, thresholds) = TABLES.get_or_init(|| {
             let start = Instant::now();
-            let table = build_table();
+            let built = build_tables();
             build_us = Some(start.elapsed().as_micros() as u64);
-            table
+            built
         });
-        (Self(table), build_us)
+        (Self(table, thresholds), build_us)
     }
 
     #[inline]
     fn byte(self, v: f32) -> u8 {
+        if !(v > 0.0) { return 0; }
+        if v >= 1.0 { return 255; }
         let index = (v.to_bits() >> SHIFT).wrapping_sub(FIRST) as usize;
         if let Some(&code) = self.0.get(index) {
             if code != SLOW { return code; }
         }
-        ((transfer(v) + 0.5) as i32).clamp(0, 255) as u8
+        let mut lo = 0usize;
+        let mut hi = 255usize;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if v >= self.1[mid] {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo as u8
     }
 
     pub(crate) fn write(self, pixels: &[f32], out: &mut [u8], stride: usize, width: usize, height: usize) {
@@ -69,16 +95,24 @@ impl PreviewEncoder {
         assert!(stride >= row_bytes && out.len().checked_sub(row_bytes).is_some_and(|n| n / stride >= height - 1));
         // Only split at row boundaries. Padding after the last row can be
         // absent, and any extra bytes after the last pixel remain untouched.
-        if height < 3 {
+        let stripes = bands.stripes().min(height);
+        if stripes <= 1 {
             self.encode(pixels, out, stride, width);
             return;
         }
-        let rows = height / 3;
-        let (a, rest) = pixels.split_at(rows * width * 3);
-        let (b, c) = rest.split_at(rows * width * 3);
-        let (x, rest) = out.split_at_mut(rows * stride);
-        let (y, z) = rest.split_at_mut(rows * stride);
-        bands.run([(a,x), (b,y), (c,z)], |(src,dst)| self.encode(src, dst, stride, width));
+        let rows_per = height / stripes;
+        let mut items = Vec::with_capacity(stripes);
+        let mut rem_src = pixels;
+        let mut rem_dst = out;
+        for _ in 0..stripes - 1 {
+            let (s_head, s_tail) = rem_src.split_at(rows_per * width * 3);
+            let (d_head, d_tail) = rem_dst.split_at_mut(rows_per * stride);
+            items.push((s_head, d_head));
+            rem_src = s_tail;
+            rem_dst = d_tail;
+        }
+        items.push((rem_src, rem_dst));
+        bands.run_many(items, |(src, dst)| self.encode(src, dst, stride, width));
     }
 
     fn encode(self, pixels: &[f32], out: &mut [u8], stride: usize, width: usize) {

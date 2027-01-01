@@ -491,6 +491,10 @@ pub fn create(data_dir: &str)->Result<i64> {
     for p in ["luts/spectral_upsampling/irradiance_xy_tc.npy","filters/neutral_print_filters.json","profiles/kodak_portra_400.json","profiles/kodak_portra_endura.json"] {
         if !path.join(p).is_file() {return Err(EngineError::new("MISSING_DATA",format!("Required bundled data missing: {p}")));}
     }
+    #[cfg(all(feature = "adreno-gpu", target_os = "android"))]
+    if let Some(parent) = path.parent() {
+        spektrafilm_gpu::wgpu_backend::set_pipeline_cache_dir(parent.join("vk-pipeline-cache"));
+    }
     let id=NEXT_HANDLE.fetch_add(1,Ordering::Relaxed);
     if id<=0 {return Err(EngineError::new("INTERNAL_ERROR","Handle space exhausted"));}
     let mut registry=engines().lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Handle registry unavailable"))?;
@@ -1134,46 +1138,95 @@ pub fn downsample_linearize_rgba8(src:&[u8],src_w:usize,src_h:usize,src_stride:u
     if src_w==dst_w && src_h==dst_h {
         static LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
         let lut = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb8_to_linear(i as f64 / 255.0)));
-        for (row, dst) in src.chunks(src_stride).zip(out.chunks_exact_mut(dst_w * 3)) {
-            for (rgba, rgb) in row[..src_w * 4].chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                rgb.copy_from_slice(&[lut[rgba[0] as usize], lut[rgba[1] as usize], lut[rgba[2] as usize]]);
+        let bands = Bands::for_pixels(dst_w * dst_h);
+        let stripes = bands.stripes().min(dst_h);
+        let linearize = |y0: usize, dst_chunk: &mut [f32]| {
+            let rows = dst_chunk.len() / (dst_w * 3);
+            for local_y in 0..rows {
+                let row_start = (y0 + local_y) * src_stride;
+                let row = &src[row_start..row_start + src_w * 4];
+                let dst = &mut dst_chunk[local_y * dst_w * 3..(local_y + 1) * dst_w * 3];
+                for (rgba, rgb) in row.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                    rgb.copy_from_slice(&[lut[rgba[0] as usize], lut[rgba[1] as usize], lut[rgba[2] as usize]]);
+                }
             }
+        };
+        if stripes > 1 {
+            let rows_per = dst_h.div_ceil(stripes);
+            let items: Vec<(usize, &mut [f32])> = out
+                .chunks_mut(rows_per * dst_w * 3)
+                .enumerate()
+                .map(|(i, sl)| (i * rows_per, sl))
+                .collect();
+            bands.run_many(items, |(y0, sl)| linearize(y0, sl));
+        } else {
+            linearize(0, &mut out);
         }
         return out;
     }
-    // Area (box) downsample: each destination pixel averages the source rectangle
-    // it covers, weighted by partial coverage at the edges.
-    for dy in 0..dst_h {
-        let sy0=dy as f64*src_h as f64/dst_h as f64;
-        let sy1=(dy+1) as f64*src_h as f64/dst_h as f64;
-        let iy0=sy0.floor() as usize;
-        let iy1=(sy1.ceil() as usize).min(src_h);
-        for dx in 0..dst_w {
-            let sx0=dx as f64*src_w as f64/dst_w as f64;
-            let sx1=(dx+1) as f64*src_w as f64/dst_w as f64;
-            let ix0=sx0.floor() as usize;
-            let ix1=(sx1.ceil() as usize).min(src_w);
-            let mut acc=[0f64;3];let mut wsum=0f64;
-            for iy in iy0..iy1 {
-                let wy=(sy1.min((iy+1) as f64)-sy0.max(iy as f64)).max(0.0);
-                if wy<=0.0 {continue;}
-                let row=&src[iy*src_stride..iy*src_stride+src_w*4];
-                for ix in ix0..ix1 {
-                    let wx=(sx1.min((ix+1) as f64)-sx0.max(ix as f64)).max(0.0);
-                    let w=wx*wy;
-                    if w<=0.0 {continue;}
-                    let p=&row[ix*4..ix*4+4];
-                    acc[0]+=w*p[0] as f64;acc[1]+=w*p[1] as f64;acc[2]+=w*p[2] as f64;
-                    wsum+=w;
+    // Area (box) downsample: precompute per-column horizontal spans & weights once,
+    // then run rows in parallel across Bands while preserving exact f64 summation.
+    let mut x_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(dst_w);
+    let mut x_weights: Vec<f64> = Vec::new();
+    for dx in 0..dst_w {
+        let sx0 = dx as f64 * src_w as f64 / dst_w as f64;
+        let sx1 = (dx + 1) as f64 * src_w as f64 / dst_w as f64;
+        let ix0 = sx0.floor() as usize;
+        let ix1 = (sx1.ceil() as usize).min(src_w);
+        let w_off = x_weights.len();
+        for ix in ix0..ix1 {
+            x_weights.push((sx1.min((ix + 1) as f64) - sx0.max(ix as f64)).max(0.0));
+        }
+        x_spans.push((ix0, ix1, w_off));
+    }
+    let process_rows = |y0: usize, dst_chunk: &mut [f32]| {
+        let rows = dst_chunk.len() / (dst_w * 3);
+        for local_y in 0..rows {
+            let dy = y0 + local_y;
+            let sy0 = dy as f64 * src_h as f64 / dst_h as f64;
+            let sy1 = (dy + 1) as f64 * src_h as f64 / dst_h as f64;
+            let iy0 = sy0.floor() as usize;
+            let iy1 = (sy1.ceil() as usize).min(src_h);
+            let out_row = &mut dst_chunk[local_y * dst_w * 3..(local_y + 1) * dst_w * 3];
+            for (dx, &(ix0, ix1, w_off)) in x_spans.iter().enumerate() {
+                let mut acc = [0f64; 3];
+                let mut wsum = 0f64;
+                for iy in iy0..iy1 {
+                    let wy = (sy1.min((iy + 1) as f64) - sy0.max(iy as f64)).max(0.0);
+                    if wy <= 0.0 { continue; }
+                    let row = &src[iy * src_stride..iy * src_stride + src_w * 4];
+                    let wxs = &x_weights[w_off..w_off + (ix1 - ix0)];
+                    for (ix, &wx) in (ix0..ix1).zip(wxs.iter()) {
+                        let w = wx * wy;
+                        if w <= 0.0 { continue; }
+                        let p = &row[ix * 4..ix * 4 + 4];
+                        acc[0] += w * p[0] as f64;
+                        acc[1] += w * p[1] as f64;
+                        acc[2] += w * p[2] as f64;
+                        wsum += w;
+                    }
+                }
+                let o = dx * 3;
+                if wsum > 0.0 {
+                    out_row[o] = srgb8_to_linear(acc[0] / wsum / 255.0);
+                    out_row[o + 1] = srgb8_to_linear(acc[1] / wsum / 255.0);
+                    out_row[o + 2] = srgb8_to_linear(acc[2] / wsum / 255.0);
                 }
             }
-            let o=(dy*dst_w+dx)*3;
-            if wsum>0.0 {
-                out[o]=srgb8_to_linear(acc[0]/wsum/255.0);
-                out[o+1]=srgb8_to_linear(acc[1]/wsum/255.0);
-                out[o+2]=srgb8_to_linear(acc[2]/wsum/255.0);
-            }
         }
+    };
+    let bands = Bands::for_pixels((src_w * src_h).max(dst_w * dst_h));
+    let stripes = bands.stripes().min(dst_h);
+    if stripes > 1 {
+        let rows_per = dst_h.div_ceil(stripes);
+        let items: Vec<(usize, &mut [f32])> = out
+            .chunks_mut(rows_per * dst_w * 3)
+            .enumerate()
+            .map(|(i, sl)| (i * rows_per, sl))
+            .collect();
+        bands.run_many(items, |(y0, sl)| process_rows(y0, sl));
+    } else {
+        process_rows(0, &mut out);
     }
     out
 }
@@ -1231,6 +1284,23 @@ pub fn private_spool_paths(engine:&Engine,input:&str,output:&str)->Result<(PathB
     Ok((input,output))
 }
 
+fn is_private_linear_source(engine:&Engine,path:&Path)->bool {
+    let Some(app)=engine.data_dir.parent().and_then(|p|p.parent()) else { return false; };
+    let cache_path=app.join("cache");
+    if !std::fs::symlink_metadata(&cache_path).is_ok_and(|m|m.is_dir()) { return false; }
+    let Ok(cache)=cache_path.canonicalize() else { return false; };
+    if cache.parent()!=Some(app) { return false; }
+    let sources_path=cache.join("photo-sources");
+    if !std::fs::symlink_metadata(&sources_path).is_ok_and(|m|m.is_dir()) { return false; }
+    let Ok(sources)=sources_path.canonicalize() else { return false; };
+    if sources.parent()!=Some(cache.as_path()) { return false; }
+    if path.parent()!=Some(sources.as_path()) || !std::fs::symlink_metadata(path).is_ok_and(|m|m.is_file()) { return false; }
+    let Some(name)=path.file_name().and_then(|s|s.to_str()) else { return false; };
+    let Some(rest)=name.strip_prefix("raw-source-").or_else(||name.strip_prefix("heic-source-")) else { return false; };
+    let Some(id)=rest.strip_suffix(".rgb") else { return false; };
+    id.len()==36 && id.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_hexdigit()})
+}
+
 /// Resolve the existing job parent, not the checkpoint itself: it does not exist
 /// on a new job. Android may supply an alias of the app root while nativeCreate
 /// and private_spool_paths have already canonicalized their paths.
@@ -1238,21 +1308,24 @@ fn private_checkpoint_path(engine:&Engine,input:&Path,output:&Path,requested:&st
     let invalid=||EngineError::new("INVALID_PATH","Checkpoint must belong to this immutable private queue job");
     let requested=Path::new(requested);
     if requested.as_os_str().len()>4096 || !requested.is_absolute() || requested.file_name().and_then(|n|n.to_str())!=Some("checkpoint") {return Err(invalid());}
-    let job=input.parent().ok_or_else(invalid)?;
     let jobs=engine.data_dir.parent().ok_or_else(invalid)?.join("export-jobs");
+    let job=requested.parent().ok_or_else(invalid)?.canonicalize().map_err(|_|invalid())?;
     let id=job.file_name().and_then(|s|s.to_str()).unwrap_or("");
     let valid_id=id.len()==36 && id.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_hexdigit()});
-    let requested_parent=requested.parent().ok_or_else(invalid)?.canonicalize().map_err(|_|invalid())?;
-    let expected_input=if let Some(frame)=pre_imaging {
+    if job.parent()!=Some(jobs.as_path()) || !valid_id || output.parent()!=Some(job.as_path()) {return Err(invalid());}
+    let input_ok=if let Some(frame)=pre_imaging {
         // The only additional queue input is the owned composite. Preserve the
-        // original same-job scene spool as a distinct, canonical regular file.
+        // original same-job or borrowed immutable scene spool as a distinct canonical regular file.
         if frame.version!=1 {return Err(invalid());}
         let meter=frame.metering_path.as_deref().filter(|p|Path::new(p).is_absolute()).ok_or_else(invalid)?;
         let meter=Path::new(meter).canonicalize().map_err(|_|invalid())?;
-        if meter!=job.join("input.rgb") || !meter.is_file() {return Err(invalid());}
-        "pre-imaging-input.rgb"
-    }else{"input.rgb"};
-    if job.parent()!=Some(jobs.as_path()) || !valid_id || output.parent()!=Some(job) || input.file_name().and_then(|n|n.to_str())!=Some(expected_input) || requested_parent!=job {return Err(invalid());}
+        let meter_ok=(meter==job.join("input.rgb") && meter.is_file()) || is_private_linear_source(engine,&meter);
+        if !meter_ok {return Err(invalid());}
+        input==job.join("pre-imaging-input.rgb")
+    } else {
+        input==job.join("input.rgb") || is_private_linear_source(engine,input)
+    };
+    if !input_ok {return Err(invalid());}
     let checkpoint=job.join("checkpoint");
     // Never follow a checkpoint symlink, even when it points back inside the job.
     match std::fs::symlink_metadata(&checkpoint) {
