@@ -186,10 +186,19 @@ internal class BatchQueueTile(
         }
     }
 
+    internal fun currentBitmap(): Bitmap? =
+        (image.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeUnless { it.isRecycled }
+
+    internal fun primeBitmap(bitmap: Bitmap?) {
+        if (bitmap != null && !bitmap.isRecycled) {
+            image.setImageBitmap(bitmap)
+        }
+    }
+
     fun release() {
         loading?.cancel()
         loading = null
-        if (requested != null) image.setImageDrawable(null)
+        if (requested != null || image.drawable != null) image.setImageDrawable(null)
         requested = null
     }
 }

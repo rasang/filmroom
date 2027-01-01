@@ -78,7 +78,7 @@ class BatchGalleryTransitionHostTest {
             Robolectric.buildActivity(ExportQueueActivity::class.java, intent).setup().use { controller ->
                 val activity = controller.get()
                 val root = activity.window.decorView
-                val tags = jobs.flatMap { listOf("batch-cover:${it.id}", "batch-tile:${it.id}") }
+                val tags = jobs.map { "batch-tile:${it.id}" }
                 fun tile(tag: String) = root.findViewWithTag<BatchQueueTile>(tag)
                 fun image(tile: BatchQueueTile) = tile.getChildAt(0) as ImageView
                 fun awaitPreviews() = awaitFrame {
@@ -90,6 +90,10 @@ class BatchGalleryTransitionHostTest {
                     }
                 }
                 awaitPreviews()
+                jobs.forEach { job ->
+                    assertFalse("expanded batch should not duplicate cover ${job.id}",
+                        tile("batch-cover:${job.id}")?.isShown == true)
+                }
                 val visible = tags.map { tag -> requireNotNull(tile(tag)) }
                 val drawn = visible.map { requireNotNull(image(it).drawable) }
                 assertTrue(requireNotNull(tile("batch-tile:${jobs.first().id}")).performClick())

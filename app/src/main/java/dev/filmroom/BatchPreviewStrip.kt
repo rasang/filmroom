@@ -139,12 +139,101 @@ internal class BatchPreviewStrip(
     }
     private var lastId = ""
     private var lastItems = emptyList<BatchPhoto>()
+    private val thumbViews = linkedMapOf<String, FrameLayout>()
+    private val leavingThumbs = linkedMapOf<String, ValueAnimator>()
     private var shown = false
     private var expanded = false
     private var management: Dialog? = null
     private var thumbnailPopup: BatchThumbnailPopup? = null
     private val managementSession by lazy { ViewModelProvider(host)[BatchManagementSession::class.java] }
     private var currentThumb: View? = null
+
+    private fun finishLeavingThumbs() {
+        val anims = leavingThumbs.values.toList()
+        leavingThumbs.clear()
+        for (anim in anims) anim.end()
+    }
+
+    private fun createThumbView(item: BatchPhoto): FrameLayout {
+        val key = item.id
+        return FrameLayout(host).apply {
+            contentDescription = item.source.name
+            tag = "batch-photo:" + item.id
+            val radius = 5
+            addView(host.bpThumb(item, radius), FrameLayout.LayoutParams(-1, -1))
+            // Paint selection over the crop without moving the photo or its edit dot.
+            foreground = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_selected),
+                    host.bpShape(Color.TRANSPARENT, radius, Colors.accent))
+                addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+            }
+            addView(View(host).apply { background = host.bpShape(Colors.accent, 4) },
+                FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.START).apply {
+                    leftMargin = dp(4); topMargin = dp(4)
+                })
+            setOnClickListener { haptic(); choose(key) }
+            setOnLongClickListener { showThumbnailMenu(it, key) }
+        }
+    }
+
+    private fun isStrictRemoval(previous: List<BatchPhoto>, current: List<BatchPhoto>): Boolean {
+        if (current.isEmpty() || current.size >= previous.size) return false
+        var pi = 0
+        for (item in current) {
+            while (pi < previous.size && previous[pi].id != item.id) pi++
+            if (pi >= previous.size) return false
+            pi++
+        }
+        return true
+    }
+
+    private fun animateThumbRemoval(id: String, view: FrameLayout) {
+        view.tag = "batch-photo-leaving:$id"
+        view.isEnabled = false
+        view.isClickable = false
+        view.isLongClickable = false
+        view.isSelected = false
+        view.setOnClickListener(null)
+        view.setOnLongClickListener(null)
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        if (!ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow || view.width <= 0) {
+            frames.removeView(view)
+            return
+        }
+        val lp = view.layoutParams as? LinearLayout.LayoutParams ?: run {
+            frames.removeView(view)
+            return
+        }
+        val startWidth = view.width
+        val startMargin = lp.marginEnd
+        view.pivotX = startWidth / 2f
+        view.pivotY = view.height / 2f
+        var removed = false
+        val anim = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = 220L
+            interpolator = ease
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                view.alpha = f
+                val s = 0.65f + 0.35f * f
+                view.scaleX = s
+                view.scaleY = s
+                lp.width = (startWidth * f).roundToInt()
+                lp.marginEnd = (startMargin * f).roundToInt()
+                view.layoutParams = lp
+            }
+            doOnEnd {
+                if (!removed) {
+                    removed = true
+                    leavingThumbs.remove(id)
+                    frames.removeView(view)
+                }
+            }
+        }
+        leavingThumbs.remove(id)?.end()
+        leavingThumbs[id] = anim
+        anim.start()
+    }
 
     init {
         strip.addView(add, LinearLayout.LayoutParams(dp(39), dp(46)).apply { marginEnd = dp(5) })
@@ -225,45 +314,45 @@ internal class BatchPreviewStrip(
         }
         val membership = items.size != lastItems.size || items.indices.any { items[it].id != lastItems[it].id }
         val focusChanged = id != lastId
-        val structureChanged = shown != many || membership
+        val wasShown = shown
+        val structureChanged = wasShown != many || membership
         if (structureChanged || focusChanged || !model.stripExpanded || !state.editable ||
             state.compositionEditing || state.exporting) thumbnailPopup?.dismiss()
         shown = many
+        val inPlaceRemoval = structureChanged && wasShown && many && expanded && model.stripExpanded &&
+            isStrictRemoval(lastItems, items) && items.all { it.id in thumbViews }
         if (structureChanged || changed) {
-            val removed = lastItems.size - items.size
+            val previousItems = lastItems
+            val removed = previousItems.size - items.size
             if (removed > 0 && items.isNotEmpty()) Toast.makeText(host,
                 host.getString(R.string.bp_removed, removed), Toast.LENGTH_SHORT).show()
             lastItems = items.toList()
             lastId = id
             if (membership) management?.dismiss()
             if (structureChanged) {
-                frames.removeAllViews()
-                currentThumb = null
-                if (many) items.forEach { item ->
-                    val key = item.id
-                    val thumb = FrameLayout(host).apply {
-                        contentDescription = item.source.name
-                        tag = "batch-photo:" + item.id
-                        val radius = 5
-                        addView(host.bpThumb(item, radius), FrameLayout.LayoutParams(-1, -1))
-                        // Paint selection over the crop without moving the photo or its edit dot.
-                        foreground = StateListDrawable().apply {
-                            addState(intArrayOf(android.R.attr.state_selected),
-                                host.bpShape(Color.TRANSPARENT, radius, Colors.accent))
-                            addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+                if (inPlaceRemoval) {
+                    val keptIds = items.mapTo(hashSetOf()) { it.id }
+                    val removedIds = previousItems.map { it.id }.filter { it !in keptIds }
+                    for (removedId in removedIds) {
+                        thumbViews.remove(removedId)?.let { view ->
+                            if (currentThumb === view) currentThumb = null
+                            animateThumbRemoval(removedId, view)
                         }
-                        addView(View(host).apply { background = host.bpShape(Colors.accent, 4) },
-                            FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.START).apply {
-                                leftMargin = dp(4); topMargin = dp(4)
-                            })
-                        setOnClickListener { haptic(); choose(key) }
-                        setOnLongClickListener { showThumbnailMenu(it, key) }
                     }
-                    frames.addView(thumb, LinearLayout.LayoutParams(thumbSize, thumbSize).apply { marginEnd = dp(6) })
+                } else {
+                    finishLeavingThumbs()
+                    frames.removeAllViews()
+                    thumbViews.clear()
+                    currentThumb = null
+                    if (many) items.forEach { item ->
+                        val thumb = createThumbView(item)
+                        thumbViews[item.id] = thumb
+                        frames.addView(thumb, LinearLayout.LayoutParams(thumbSize, thumbSize).apply { marginEnd = dp(6) })
+                    }
                 }
             }
-            if (many) items.forEachIndexed { i, item ->
-                val thumb = frames.getChildAt(i) as FrameLayout
+            if (many) items.forEach { item ->
+                val thumb = thumbViews[item.id] ?: return@forEach
                 val selected = item.id == id
                 if (selected) currentThumb = thumb
                 thumb.isSelected = selected
@@ -272,20 +361,23 @@ internal class BatchPreviewStrip(
             }
             frame.requestLayout()
         }
-        if (structureChanged || expanded != (many && model.stripExpanded)) {
-            expanded = many && model.stripExpanded
+        val targetExpanded = many && model.stripExpanded
+        if (!inPlaceRemoval && (structureChanged || expanded != targetExpanded)) {
+            expanded = targetExpanded
             replaceAnimation(null)
             resize(if (expanded) 1f else 0f)
+        } else {
+            expanded = targetExpanded
         }
         if (changed || structureChanged) buildFold()
-        if (focusChanged || structureChanged) center()
+        if (focusChanged || (structureChanged && !inPlaceRemoval)) center()
         val enabled = state.editable && !state.compositionEditing && !state.exporting
         fold.visibility = if (many && state.busy == null) View.VISIBLE else View.GONE
         for (v in listOf(add, manage, fold)) {
             v.isEnabled = enabled
             v.alpha = if (enabled) 1f else .38f
         }
-        for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = enabled && expanded
+        for (thumb in thumbViews.values) thumb.isEnabled = enabled && expanded
         if (management == null && managementSession.active && enabled) openManagement(restore = true)
     }
 
@@ -338,11 +430,12 @@ internal class BatchPreviewStrip(
 
     private fun expand(open: Boolean) {
         thumbnailPopup?.dismiss()
+        if (!open) finishLeavingThumbs()
         expanded = open
         model.stripExpanded = open
         buildFold()
         val end = if (open) 1f else 0f
-        for (i in 0 until frames.childCount) frames.getChildAt(i).isEnabled = open
+        for (thumb in thumbViews.values) thumb.isEnabled = open
         if (!ValueAnimator.areAnimatorsEnabled()) {
             replaceAnimation(null)
             resize(end)
@@ -416,6 +509,7 @@ internal class BatchPreviewStrip(
 
     fun close() {
         thumbnailPopup?.dismiss()
+        finishLeavingThumbs()
         replaceAnimation(null)
         management?.dismiss()
         management = null

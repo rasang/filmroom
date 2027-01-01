@@ -531,12 +531,35 @@ class ExportQueueActivity : ComponentActivity() {
         private val status = label("", 20f)
         private val meta = label("", 13f).apply { setTextColor(muted) }
         private val rail = BatchQueueRail(host)
-        private val grid = BatchQueueGrid(host).apply {
-            setPadding(dp(12), dp(13), dp(12), 0)
-            visibility = View.GONE
+        private val stack = FrameLayout(host).apply {
+            tag = "batch-cover-stack:$key"
+            clipChildren = false
+            clipToPadding = false
+        }
+        private val info = LinearLayout(host).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "batch-info:$key"
+            addView(title)
+            addView(status)
+            addView(meta)
+            addView(rail, LinearLayout.LayoutParams(-1,dp(4)).apply { topMargin = dp(8) })
+        }
+        private val body = LinearLayout(host).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            clipChildren = false
+            clipToPadding = false
         }
         private val covers = List(3) { tile(true) }
         private val tiles = linkedMapOf<String, BatchQueueTile>()
+        private val grid = BatchQueueGrid(host).apply {
+            setPadding(dp(12), dp(12), dp(12), 0)
+            clipChildren = false
+            clipToPadding = false
+            visibility = View.GONE
+        }
+        private var expandedLayout: Boolean? = null
+        private var pendingTogglePreDraw: android.view.ViewTreeObserver.OnPreDrawListener? = null
         private val more = button("") { toggle() }.apply { setTextColor(accent) }
         private val remove = button(HistoryText.DELETE.text(host)) { deleteRecords() }.apply {
             tag = "history-delete:$key"
@@ -553,33 +576,19 @@ class ExportQueueActivity : ComponentActivity() {
         }
 
         init {
-            val stack = FrameLayout(host)
             for (i in covers.indices.reversed()) {
                 stack.addView(covers[i], FrameLayout.LayoutParams(dp(82),dp(90)).apply {
                     leftMargin = dp(i * 5)
                     topMargin = dp(10 - i * 5)
                 })
             }
-            val info = LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14),0,0,0)
-                addView(title)
-                addView(status)
-                addView(meta)
-                addView(rail, LinearLayout.LayoutParams(-1,dp(4)).apply { topMargin = dp(8) })
-            }
-            val head = LinearLayout(host).apply {
-                val stacked = resources.configuration.fontScale >= 1.5f && resources.configuration.screenWidthDp < 600
-                orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-                setPadding(dp(12),dp(12),dp(16),0)
-                addView(stack, LinearLayout.LayoutParams(dp(92),dp(100)))
-                if (stacked) info.setPadding(0,dp(8),0,0)
-                addView(info, if (stacked) LinearLayout.LayoutParams(-1,-2) else LinearLayout.LayoutParams(0,-2,1f))
-                setOnClickListener { toggle() }
-                isFocusable = true
-            }
-            container.addView(head, LinearLayout.LayoutParams(-1,-2))
-            container.addView(grid, LinearLayout.LayoutParams(-1,-2))
+            stack.setOnClickListener { toggle() }
+            info.setOnClickListener { toggle() }
+            info.isFocusable = true
+            body.addView(stack, LinearLayout.LayoutParams(dp(92),dp(100)))
+            body.addView(grid, LinearLayout.LayoutParams(-1,-2))
+            body.addView(info, LinearLayout.LayoutParams(0,-2,1f))
+            container.addView(body, LinearLayout.LayoutParams(-1,-2))
             val actions = WrappingActionLayout(host,dp(4)).apply {
                 setPadding(dp(8),dp(6),dp(8),0)
                 for (b in listOf(resume,more,remove,cancel)) {
@@ -605,19 +614,154 @@ class ExportQueueActivity : ComponentActivity() {
             } catch (_: Exception) { toast(getString(R.string.toast_open)) }
         }
 
+        private fun rectInContainer(view: View): android.graphics.Rect? {
+            if (!view.isShown || view.width <= 0 || view.height <= 0) return null
+            val rect = android.graphics.Rect(0, 0, view.width, view.height)
+            return try {
+                container.offsetDescendantRectToMyCoords(view, rect)
+                rect
+            } catch (_: IllegalArgumentException) { null }
+        }
+
+        private fun clearPendingTogglePreDraw() {
+            pendingTogglePreDraw?.let { listener ->
+                if (container.viewTreeObserver.isAlive) {
+                    container.viewTreeObserver.removeOnPreDrawListener(listener)
+                }
+            }
+            pendingTogglePreDraw = null
+        }
+
+        private fun resetTransforms() {
+            clearPendingTogglePreDraw()
+            for (c in covers) {
+                c.animate().cancel()
+                c.translationX = 0f; c.translationY = 0f; c.scaleX = 1f; c.scaleY = 1f; c.alpha = 1f
+            }
+            for (t in tiles.values) {
+                t.animate().cancel()
+                t.translationX = 0f; t.translationY = 0f; t.scaleX = 1f; t.scaleY = 1f; t.alpha = 1f
+            }
+            grid.animate().cancel()
+            grid.alpha = 1f; grid.translationY = 0f
+        }
+
+        private fun applyExpansionLayout(open: Boolean) {
+            if (expandedLayout == open) return
+            expandedLayout = open
+            val stacked = resources.configuration.fontScale >= 1.5f && resources.configuration.screenWidthDp < 600
+            if (open) {
+                container.setPadding(0, 0, 0, dp(16))
+                body.orientation = LinearLayout.VERTICAL
+                body.setPadding(0, 0, 0, 0)
+                stack.visibility = View.GONE
+                grid.visibility = View.VISIBLE
+                info.setPadding(dp(16), dp(12), dp(16), 0)
+                info.layoutParams = LinearLayout.LayoutParams(-1, -2)
+            } else {
+                container.setPadding(0, 0, 0, dp(12))
+                body.orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+                body.setPadding(dp(12), dp(12), dp(16), 0)
+                stack.visibility = View.VISIBLE
+                grid.visibility = View.GONE
+                if (stacked) {
+                    info.setPadding(0, dp(8), 0, 0)
+                    info.layoutParams = LinearLayout.LayoutParams(-1, -2)
+                } else {
+                    info.setPadding(dp(14), 0, 0, 0)
+                    info.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                }
+            }
+        }
+
         private fun toggle() {
-            animateCardBounds(container,details=true)
+            resetTransforms()
             val opening = expandedIds.add(key)
             if (!opening) expandedIds.remove(key)
+            val animEnabled = android.animation.ValueAnimator.areAnimatorsEnabled() &&
+                container.isAttachedToWindow && container.width > 0
+            val sourceRects = if (animEnabled) {
+                if (opening) covers.map { rectInContainer(it) }
+                else List(3) { i -> grid.getChildAt(i)?.let { rectInContainer(it) } }
+            } else emptyList()
+            val coverBitmaps = if (opening) covers.map { it.currentBitmap() }
+                else List(3) { i -> (grid.getChildAt(i) as? BatchQueueTile)?.currentBitmap() }
+
+            animateCardBounds(container, details = true)
             bind(model)
-            grid.animate().cancel()
-            grid.alpha = 1f
-            grid.translationY = 0f
-            if (opening && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-                grid.alpha = .15f
-                grid.translationY = -dp(6).toFloat()
-                grid.animate().alpha(1f).translationY(0f).setDuration(180L)
-                    .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+
+            if (opening) {
+                for (i in 0 until minOf(3, grid.childCount)) {
+                    (grid.getChildAt(i) as? BatchQueueTile)?.primeBitmap(coverBitmaps.getOrNull(i))
+                }
+            } else {
+                for (i in covers.indices) {
+                    covers[i].primeBitmap(coverBitmaps.getOrNull(i))
+                }
+            }
+
+            if (animEnabled) {
+                val ease = android.view.animation.PathInterpolator(.2f, 0f, 0f, 1f)
+                val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        if (pendingTogglePreDraw === this) pendingTogglePreDraw = null
+                        if (container.viewTreeObserver.isAlive) {
+                            container.viewTreeObserver.removeOnPreDrawListener(this)
+                        }
+                        if ((key in expandedIds) != opening) return true
+                        if (opening) {
+                            for (i in 0 until grid.childCount) {
+                                val tile = grid.getChildAt(i)
+                                val src = sourceRects.getOrNull(i)
+                                val dst = rectInContainer(tile)
+                                if (src != null && dst != null && dst.width() > 0 && dst.height() > 0) {
+                                    tile.pivotX = 0f
+                                    tile.pivotY = 0f
+                                    tile.translationX = (src.left - dst.left).toFloat()
+                                    tile.translationY = (src.top - dst.top).toFloat()
+                                    tile.scaleX = src.width().toFloat() / dst.width().toFloat()
+                                    tile.scaleY = src.height().toFloat() / dst.height().toFloat()
+                                    tile.alpha = 1f
+                                    tile.animate()
+                                        .translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
+                                        .setDuration(260L).setInterpolator(ease).start()
+                                } else {
+                                    tile.pivotX = tile.width / 2f
+                                    tile.pivotY = tile.height / 2f
+                                    tile.alpha = 0f
+                                    tile.scaleX = 0.88f
+                                    tile.scaleY = 0.88f
+                                    tile.translationY = -dp(6).toFloat()
+                                    val delayMs = ((i - 3).coerceIn(0, 6) * 18L)
+                                    tile.animate()
+                                        .alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                                        .setStartDelay(delayMs).setDuration(220L).setInterpolator(ease).start()
+                                }
+                            }
+                        } else {
+                            for (i in covers.indices) {
+                                val cover = covers[i]
+                                if (cover.visibility != View.VISIBLE) continue
+                                val src = sourceRects.getOrNull(i) ?: continue
+                                val dst = rectInContainer(cover) ?: continue
+                                if (dst.width() <= 0 || dst.height() <= 0) continue
+                                cover.pivotX = 0f
+                                cover.pivotY = 0f
+                                cover.translationX = (src.left - dst.left).toFloat()
+                                cover.translationY = (src.top - dst.top).toFloat()
+                                cover.scaleX = src.width().toFloat() / dst.width().toFloat()
+                                cover.scaleY = src.height().toFloat() / dst.height().toFloat()
+                                cover.alpha = 1f
+                                cover.animate()
+                                    .translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
+                                    .setDuration(240L).setInterpolator(ease).start()
+                            }
+                        }
+                        return true
+                    }
+                }
+                pendingTogglePreDraw = listener
+                container.viewTreeObserver.addOnPreDrawListener(listener)
             }
         }
 
@@ -673,13 +817,9 @@ class ExportQueueActivity : ComponentActivity() {
             if (meta.text != details) meta.text = details
             rail.visibility = if (ongoing && !row.complete) View.VISIBLE else View.GONE
             rail.show(row.fraction)
-            for ((i,cover) in covers.withIndex()) {
-                val job = row.jobs.getOrNull(i)
-                cover.visibility = if (job == null) View.GONE else View.VISIBLE
-                if (job == null) cover.release() else cover.bind(job)
-            }
-            grid.visibility = if (open) View.VISIBLE else View.GONE
+            applyExpansionLayout(open)
             if (open) {
+                covers.forEach { it.release() }
                 val ids = row.jobs.mapTo(hashSetOf()) { it.id }
                 tiles.keys.filterNot { it in ids }.forEach { id ->
                     tiles.remove(id)?.let { it.release(); grid.removeView(it) }
@@ -692,10 +832,17 @@ class ExportQueueActivity : ComponentActivity() {
                     }
                     view.bind(job)
                 }
-            } else if (tiles.isNotEmpty()) {
-                tiles.values.forEach { it.release() }
-                tiles.clear()
-                grid.removeAllViews()
+            } else {
+                for ((i,cover) in covers.withIndex()) {
+                    val job = row.jobs.getOrNull(i)
+                    cover.visibility = if (job == null) View.GONE else View.VISIBLE
+                    if (job == null) cover.release() else cover.bind(job)
+                }
+                if (tiles.isNotEmpty()) {
+                    tiles.values.forEach { it.release() }
+                    tiles.clear()
+                    grid.removeAllViews()
+                }
             }
             val moreText = if (open) HistoryText.COLLAPSE.text(host) else getString(R.string.batch_queue_expand,row.jobs.size)
             if (more.text != moreText) {
@@ -716,8 +863,9 @@ class ExportQueueActivity : ComponentActivity() {
 
         fun tileOffset(jobId: String?): Int {
             val tile = jobId?.let { tiles[it] } ?: return 0
-            val lower = grid.top + tile.bottom
-            return if (lower <= scroll.height) 0 else grid.top + tile.top - dp(12)
+            val base = body.top + grid.top
+            val lower = base + tile.bottom
+            return if (lower <= scroll.height) 0 else (base + tile.top - dp(12)).coerceAtLeast(0)
         }
 
         fun updateReadStatus(jobs: List<ExportJob>) {
@@ -734,11 +882,12 @@ class ExportQueueActivity : ComponentActivity() {
         }
 
         fun updateVisibility() {
-            covers.forEach { it.updateVisibility() }
-            tiles.values.forEach { it.updateVisibility() }
+            if (stack.visibility == View.VISIBLE) covers.forEach { it.updateVisibility() }
+            if (grid.visibility == View.VISIBLE) tiles.values.forEach { it.updateVisibility() }
         }
 
         fun release() {
+            resetTransforms()
             covers.forEach { it.release() }
             tiles.values.forEach { it.release() }
         }

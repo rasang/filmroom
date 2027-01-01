@@ -377,8 +377,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private fun forgetEntries(ids: Set<String>): List<PhotoSource> {
         if (ids.isEmpty()) return emptyList()
         timeline.forget(ids)
-        stripExpanded = false
-        return ids.mapNotNull { entries.remove(it)?.source }
+        val removed = ids.mapNotNull { entries.remove(it)?.source }
+        if (entries.size <= 1) stripExpanded = false
+        return removed
     }
 
     private fun releaseRemoved(removed: List<PhotoSource>) {
@@ -535,14 +536,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         detailInvalidator?.invoke()
         val priorPhoto = mutable.value.photo
         val previousParameters = compositionBaseline ?: mutable.value.parameters
-        val multiImport = uris.size > 1
         val reset = EditorPreferences(getApplication()).resetOnImport
-        val drafts = if (multiImport || reset) BorderDrafts() else mutable.value.borderDrafts
-        val startingParameters = when {
-            multiImport -> EditorState()
-            reset -> processingPreset(previousParameters).selectFilmBorder(false)
-            else -> previousParameters
-        }
+        val drafts = if (reset) BorderDrafts() else mutable.value.borderDrafts
+        val startingParameters = if (reset) processingPreset(previousParameters).selectFilmBorder(false) else previousParameters
         val importParameters = startingParameters.forLiveSessionRestore().copy(
             imprint = startingParameters.imprint.forNewPhoto(), composition = CompositionTransform(), crop = CropSettings()
         )

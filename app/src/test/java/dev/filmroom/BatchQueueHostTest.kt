@@ -155,13 +155,25 @@ class BatchQueueHostTest {
             render(activity,listOf(old,done,current.copy(progress=ExportDisplayProgress(3,30,100)),waiting))
             assertSame(card,view("export-batch:$batchId"))
             assertSame(tile,view("batch-tile:${done.id}"))
+            val stack = view("batch-cover-stack:batch:$batchId")
+            val info = view("batch-info:batch:$batchId")
+            val grid = tile.parent as View
+            assertEquals("Cover stack must hide when expanded so first photos are not duplicated", View.GONE, stack.visibility)
+            assertEquals(View.VISIBLE, grid.visibility)
+            assertTrue("Grid must sit before info column when expanded",
+                (grid.parent as ViewGroup).indexOfChild(grid) < (info.parent as ViewGroup).indexOfChild(info))
+            assertEquals(android.widget.LinearLayout.VERTICAL, (grid.parent as android.widget.LinearLayout).orientation)
             val collapse = views(card).filterIsInstance<Button>().single {
                 it.text.toString() == dev.filmroom.ui.HistoryText.COLLAPSE.text(activity)
             }
             collapse.performClick()
             assertFalse(views(card).any { it.tag == "batch-tile:${done.id}" })
+            assertEquals(View.VISIBLE, stack.visibility)
+            assertEquals(View.GONE, grid.visibility)
             collapse.performClick()
             assertTrue(view("batch-tile:${done.id}").isEnabled)
+            assertEquals(View.GONE, stack.visibility)
+            assertEquals(View.VISIBLE, grid.visibility)
         }
     }
 }

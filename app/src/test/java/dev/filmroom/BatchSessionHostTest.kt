@@ -443,7 +443,7 @@ class BatchSessionHostTest {
     }
 
     @Test(timeout = 60000)
-    fun multiImportUsesAppDefaultParametersWithoutOverwritingPriorPhoto() = restartScenario {
+    fun multiImportFollowsResetOnImportPreferenceWithoutOverwritingPriorPhoto() = restartScenario {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val prefs = EditorPreferences(app)
         val previousReset = prefs.resetOnImport
@@ -488,7 +488,7 @@ class BatchSessionHostTest {
                     assertEquals(customized, vm.state.value.parameters)
                     assertEquals(frame, vm.state.value.disabledBorder)
 
-                    // 2. Multi-import two new photos: both must get clean app default EditorState() & BorderDrafts().
+                    // 2. Multi-import two new photos: respect resetOnImport just like single-photo import.
                     val batchUris = listOf(
                         pngUri("batch0", 97, 0xff309050.toInt()),
                         pngUri("batch1", 98, 0xff3050b0.toInt()),
@@ -500,25 +500,28 @@ class BatchSessionHostTest {
                     assertEquals(3, photos.size)
                     val imported = photos.filter { it.id != initialPhoto.id }
                     assertEquals(2, imported.size)
-                    val defaults = EditorState()
-                    for (photo in imported) {
-                        assertEquals("Multi-imported photo must start with app default parameters (reset=$reset)", defaults, photo.parameters)
+                    val expectedParams = if (reset) {
+                        customized.processingDefaults("kodak_2383", "print").selectFilmBorder(false)
+                    } else {
+                        customized
                     }
-                    assertEquals("Active multi-imported photo must use app defaults", defaults, vm.state.value.parameters)
-                    assertEquals("Active multi-imported photo must clear borderDrafts", dev.filmroom.model.BorderDrafts(), vm.state.value.borderDrafts)
-                    assertNull("Active multi-imported photo must not inherit disabled border draft", vm.state.value.disabledBorder)
+                    for (photo in imported) {
+                        assertEquals("Multi-imported photo must follow resetOnImport=$reset", expectedParams, photo.parameters)
+                    }
+                    assertEquals(expectedParams, vm.state.value.parameters)
+                    if (reset) {
+                        assertEquals(dev.filmroom.model.BorderDrafts(), vm.state.value.borderDrafts)
+                        assertNull(vm.state.value.disabledBorder)
+                    } else {
+                        assertEquals(frame, vm.state.value.disabledBorder)
+                    }
 
                     // 3. Previously edited photo must keep its custom parameters & border drafts intact when selected back.
                     val prior = photos.single { it.id == initialPhoto.id }
-                    assertEquals("Prior photo must retain its edited parameters", customized, prior.parameters)
+                    assertEquals(customized, prior.parameters)
                     select(vm, prior)
                     assertEquals(customized, vm.state.value.parameters)
                     assertEquals(frame, vm.state.value.disabledBorder)
-
-                    // 4. Switching to the second multi-imported photo still shows clean defaults.
-                    select(vm, imported[1])
-                    assertEquals(defaults, vm.state.value.parameters)
-                    assertEquals(dev.filmroom.model.BorderDrafts(), vm.state.value.borderDrafts)
                 }
                 app.getSharedPreferences("local-session", 0).edit().clear().commit()
             }
