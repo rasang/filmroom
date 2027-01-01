@@ -472,7 +472,7 @@ pub fn encode_with_progress(
         "TIFF16" => ("TIFF16", "image/tiff", 16),
         _ => return Err(err("UNSUPPORTED_FORMAT", "admission")),
     };
-    if p.sdr_ceiling.is_some_and(|v| format != "JPEG" || !v.is_finite() || v <= 0.0) {
+    if p.sdr_ceiling.is_some_and(|v| format != "JPEG" || !(v > 0.0 && v <= 1.0)) {
         return Err(err("INVALID_INPUT", "admission"));
     }
     if p.quality.is_some_and(|q| q == 0 || q > 100) {

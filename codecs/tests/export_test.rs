@@ -342,3 +342,25 @@ fn large_jpeg_cancel_and_invalid_late_row_leave_no_partial() {
     assert_eq!(fs::read(&i).unwrap(), bytes);
     fs::remove_file(i).unwrap();
 }
+
+#[test]
+fn sdr_ceiling_is_only_for_jpeg_and_in_the_unit_interval() {
+    let i = input("ceiling-input");
+    let o = temp("ceiling-output.jpg");
+    let cancel = AtomicBool::new(false);
+    for (format, value) in [
+        ("TIFF16", 0.5), ("JPEG", f32::NAN), ("JPEG", f32::INFINITY),
+        ("JPEG", -0.1), ("JPEG", 0.0), ("JPEG", f32::from_bits(1f32.to_bits() + 1)),
+    ] {
+        let mut p = params(format);
+        p.sdr_ceiling = Some(value);
+        let e = encode(&i, &o, &p, &cancel).unwrap_err();
+        assert_eq!((e.code, e.stage), ("INVALID_INPUT", "admission"));
+        assert!(!o.exists());
+    }
+    let mut p = params("JPEG");
+    p.sdr_ceiling = Some(1.0);
+    encode(&i, &o, &p, &cancel).unwrap();
+    fs::remove_file(o).unwrap();
+    fs::remove_file(i).unwrap();
+}
