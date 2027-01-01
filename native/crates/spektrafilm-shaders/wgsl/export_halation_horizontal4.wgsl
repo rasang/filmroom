@@ -1,7 +1,7 @@
 // Adjacent outputs share a rolling four-sample window. Each lane visits
 // the same scalar weights in order, without combining symmetric taps.
 // Supports both full-width and cropped aligned horizontal windows.
-// Interior lanes run a 4x-unrolled barrier-free loop with zero LDS cost
+// Interior lanes run a low-VGPR branchless rolling loop with zero LDS cost
 // so Adreno 830 maintains full wave occupancy and L1/UCHE weight broadcast.
 struct Params {
     width:u32, height:u32, radius:u32, horizontal:u32,
@@ -25,32 +25,11 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
     var sum = vec4<f32>(0.0);
     if x >= p.radius && x + 3u + p.radius < p.width {
         let base = src_row + x - p.radius;
-        var s0 = src[base];
-        var s1 = src[base + 1u];
-        var s2 = src[base + 2u];
-        var k = 0u;
-        while k + 4u <= taps {
-            let b = base + k + 3u;
-            let s3 = src[b];
-            let s4 = src[b + 1u];
-            let s5 = src[b + 2u];
-            let s6 = src[b + 3u];
-            sum += weights[k] * vec4<f32>(s0, s1, s2, s3);
-            sum += weights[k + 1u] * vec4<f32>(s1, s2, s3, s4);
-            sum += weights[k + 2u] * vec4<f32>(s2, s3, s4, s5);
-            sum += weights[k + 3u] * vec4<f32>(s3, s4, s5, s6);
-            s0 = s4;
-            s1 = s5;
-            s2 = s6;
-            k += 4u;
-        }
-        while k < taps {
-            let s3 = src[base + k + 3u];
-            sum += weights[k] * vec4<f32>(s0, s1, s2, s3);
-            s0 = s1;
-            s1 = s2;
-            s2 = s3;
-            k += 1u;
+        var window = vec3<f32>(src[base], src[base + 1u], src[base + 2u]);
+        for (var k = 0u; k < taps; k++) {
+            let v = vec4<f32>(window, src[base + k + 3u]);
+            sum += weights[k] * v;
+            window = v.yzw;
         }
     } else {
         // Clamp every source coordinate, even when the kernel spans both

@@ -18,13 +18,11 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let local = lid.x;
-    let base = wid.x * 2048u + local * 8u;
+    let start = wid.x * 2048u;
+    let end = min(start + 2048u, params.n_values);
     var m = -3.402823466e38;
-    for (var i = 0u; i < 8u; i++) {
-        let idx = base + i;
-        if idx < params.n_values {
-            m = max(m, input[idx]);
-        }
+    for (var idx = start + local; idx < end; idx += 256u) {
+        m = max(m, input[idx]);
     }
     partial[local] = m;
     workgroupBarrier();

@@ -68,12 +68,10 @@ fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
         return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]);
     }
     let max_xy = f32(size_i - 1);
-    let xf = clamp(lut_x, 0.0, max_xy);
-    let yf = clamp(lut_y, 0.0, max_xy);
-    var xi = i32(floor(xf));
-    var yi = i32(floor(yf));
-    if xi >= size_i - 1 { xi = size_i - 2; }
-    if yi >= size_i - 1 { yi = size_i - 2; }
+    let xf = select(0.0, min(lut_x, max_xy), lut_x > 0.0);
+    let yf = select(0.0, min(lut_y, max_xy), lut_y > 0.0);
+    let xi = clamp(i32(floor(xf)), 0, size_i - 2);
+    let yi = clamp(i32(floor(yf)), 0, size_i - 2);
     let fx = xf - f32(xi);
     let fy = yf - f32(yi);
 

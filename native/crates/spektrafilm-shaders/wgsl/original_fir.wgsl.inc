@@ -54,33 +54,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var a = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
         var b = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
         var c = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
-        var k = 0u;
-        while k + 4u <= kernel_size {
-            let d0 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
-            let w0 = kernel_buf[k];
-            s0 += w0 * a; s1 += w0 * b; s2 += w0 * c; s3 += w0 * d0;
-
-            let d1 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
-            let w1 = kernel_buf[k + 1u];
-            s0 += w1 * b; s1 += w1 * c; s2 += w1 * d0; s3 += w1 * d1;
-
-            let d2 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
-            let w2 = kernel_buf[k + 2u];
-            s0 += w2 * c; s1 += w2 * d0; s2 += w2 * d1; s3 += w2 * d2;
-
-            let d3 = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
-            let w3 = kernel_buf[k + 3u];
-            s0 += w3 * d0; s1 += w3 * d1; s2 += w3 * d2; s3 += w3 * d3;
-
-            a = d1; b = d2; c = d3;
-            k += 4u;
-        }
-        while k < kernel_size {
-            let d = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]); src_idx += step;
+        for (var k = 0u; k < kernel_size; k++) {
+            let d = vec3<f32>(input[src_idx], input[src_idx + 1u], input[src_idx + 2u]);
+            src_idx += step;
             let w = kernel_buf[k];
-            s0 += w * a; s1 += w * b; s2 += w * c; s3 += w * d;
-            a = b; b = c; c = d;
-            k += 1u;
+            s0 += w * a;
+            s1 += w * b;
+            s2 += w * c;
+            s3 += w * d;
+            a = b;
+            b = c;
+            c = d;
         }
     } else {
         let start = i32(index) - i32(params.radius);

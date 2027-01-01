@@ -651,6 +651,74 @@ fn sanitize_spectral_inputs(
     (cd, bd)
 }
 
+#[cfg(all(feature = "wgpu-backend", not(feature = "resource-audit")))]
+enum SmallF32Buf<const N: usize> {
+    Stack([f32; N], usize),
+    Heap(Vec<f32>),
+}
+
+#[cfg(all(feature = "wgpu-backend", not(feature = "resource-audit")))]
+impl<const N: usize> SmallF32Buf<N> {
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[cfg(all(feature = "wgpu-backend", not(feature = "resource-audit")))]
+fn sanitize_spectral_inputs_stack(
+    channel_density: &[[f64; 3]],
+    base_density: &[f64],
+    n_wl: usize,
+) -> (
+    SmallF32Buf<{ spektrafilm_math::spectral::CMF_X.len() * 3 }>,
+    SmallF32Buf<{ spektrafilm_math::spectral::CMF_X.len() }>,
+) {
+    const MAX_WL: usize = spektrafilm_math::spectral::CMF_X.len();
+    if n_wl <= MAX_WL {
+        let mut cd = [0.0f32; MAX_WL * 3];
+        let mut bd = [0.0f32; MAX_WL];
+        for wl in 0..n_wl {
+            let r = channel_density[wl][0];
+            let g = channel_density[wl][1];
+            let b = channel_density[wl][2];
+            let base = if wl < base_density.len() { base_density[wl] } else { f64::NAN };
+            let row_has_nan = r.is_nan() || g.is_nan() || b.is_nan() || base.is_nan();
+            cd[wl * 3] = if r.is_nan() { 0.0 } else { r as f32 };
+            cd[wl * 3 + 1] = if g.is_nan() { 0.0 } else { g as f32 };
+            cd[wl * 3 + 2] = if b.is_nan() { 0.0 } else { b as f32 };
+            bd[wl] = if row_has_nan { 1000.0 } else { base as f32 };
+        }
+        (SmallF32Buf::Stack(cd, n_wl * 3), SmallF32Buf::Stack(bd, n_wl))
+    } else {
+        let (cd, mut bd) = sanitize_spectral_inputs(channel_density, base_density, n_wl);
+        bd.resize(n_wl, 0.0);
+        (SmallF32Buf::Heap(cd), SmallF32Buf::Heap(bd))
+    }
+}
+
+#[cfg(all(feature = "wgpu-backend", not(feature = "resource-audit")))]
+fn copy_f64_to_f32_stack<'a, const N: usize>(src: &[f64], dst: &'a mut [f32; N]) -> &'a [f32] {
+    let len = src.len().min(N);
+    for i in 0..len {
+        dst[i] = src[i] as f32;
+    }
+    &dst[..len]
+}
+
+#[cfg(all(feature = "wgpu-backend", not(feature = "resource-audit")))]
+fn copy_f64x3_to_f32_stack<'a, const N: usize>(src: &[[f64; 3]], dst: &'a mut [f32; N]) -> &'a [f32] {
+    let rows = src.len().min(N / 3);
+    for (i, r) in src[..rows].iter().enumerate() {
+        dst[i * 3] = if r[0].is_nan() { 0.0 } else { r[0] as f32 };
+        dst[i * 3 + 1] = if r[1].is_nan() { 0.0 } else { r[1] as f32 };
+        dst[i * 3 + 2] = if r[2].is_nan() { 0.0 } else { r[2] as f32 };
+    }
+    &dst[..rows * 3]
+}
+
 #[cfg(all(feature = "wgpu-backend", feature = "precision-f64"))]
 #[inline]
 fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
@@ -673,6 +741,37 @@ fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
 }
 
 #[cfg(feature = "wgpu-backend")]
+static PIPELINE_CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Configure a writable directory for persistent Vulkan pipeline caches before
+/// the first `WgpuBackend` is constructed. Safe to call multiple times (first wins).
+#[cfg(feature = "wgpu-backend")]
+pub fn set_pipeline_cache_dir(dir: std::path::PathBuf) {
+    let _ = PIPELINE_CACHE_DIR.set(dir);
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn pipeline_cache_file(info: &wgpu::AdapterInfo) -> Option<std::path::PathBuf> {
+    let dir = PIPELINE_CACHE_DIR.get()?;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(b"spektrafilm-vk-cache-v1");
+    mix(&info.vendor.to_le_bytes());
+    mix(&info.device.to_le_bytes());
+    mix(info.name.as_bytes());
+    mix(info.driver.as_bytes());
+    mix(info.driver_info.as_bytes());
+    Some(dir.join(format!("vk-pipeline-cache-{hash:016x}.bin")))
+}
+
+#[cfg(feature = "wgpu-backend")]
 pub struct WgpuBackend {
     tables: spectral_tables::DeviceTables,
     #[cfg(feature = "resource-audit")]
@@ -681,6 +780,11 @@ pub struct WgpuBackend {
     audit_pending_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    vk_pipeline_cache: Option<wgpu::PipelineCache>,
+    vk_pipeline_cache_path: Option<std::path::PathBuf>,
+    vk_cache_flush_scheduled: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(not(feature = "resource-audit"))]
+    preupload_pool: std::sync::Mutex<Vec<wgpu::Buffer>>,
     /// Cache compiled compute pipelines keyed by shader source pointer.
     /// `&'static str` is fine because all our shader sources come from `include_str!`.
     pipeline_cache: std::sync::Mutex<std::collections::HashMap<usize, CachedPipeline>>,
@@ -786,11 +890,11 @@ impl WgpuBackend {
             // upload/readback. On unified-memory GPUs this skips the slow
             // Private↔Shared staging blits (~0.5 GB/s) that otherwise dominate the
             // per-frame cost. No-op (falls back to the blit path) if unsupported.
-            let opt_feats = if adapter_info.device_type == wgpu::DeviceType::IntegratedGpu {
-                wgpu::Features::MAPPABLE_PRIMARY_BUFFERS & adapter.features()
-            } else {
-                wgpu::Features::empty()
-            };
+            let available = adapter.features();
+            let mut opt_feats = wgpu::Features::PIPELINE_CACHE & available;
+            if adapter_info.device_type == wgpu::DeviceType::IntegratedGpu {
+                opt_feats |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS & available;
+            }
             bounded_init(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("spektrafilm"),
@@ -803,9 +907,37 @@ impl WgpuBackend {
             .ok()
         })?;
 
+        let (vk_pipeline_cache, vk_pipeline_cache_path) = if device
+            .features()
+            .contains(wgpu::Features::PIPELINE_CACHE)
+        {
+            let path = pipeline_cache_file(&adapter_info);
+            let initial = path.as_ref().and_then(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                if meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+                    return None;
+                }
+                std::fs::read(p).ok()
+            });
+            // SAFETY: `initial` is either `None` or bytes previously returned by
+            // `PipelineCache::get_data()` for this adapter fingerprint; `fallback: true`
+            // safely creates an empty cache if the driver rejects stale/corrupt data.
+            let cache = unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("spektrafilm_vk_cache"),
+                    data: initial.as_deref(),
+                    fallback: true,
+                })
+            };
+            (Some(cache), path)
+        } else {
+            (None, None)
+        };
+
         tracing::info!(
             adapter = adapter_info.name,
             backend = ?adapter_info.backend,
+            vk_pipeline_cache = vk_pipeline_cache.is_some(),
             "wgpu backend initialized"
         );
 
@@ -816,6 +948,11 @@ impl WgpuBackend {
             audit_pending_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             device,
             queue,
+            vk_pipeline_cache,
+            vk_pipeline_cache_path,
+            vk_cache_flush_scheduled: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            #[cfg(not(feature = "resource-audit"))]
+            preupload_pool: std::sync::Mutex::new(Vec::new()),
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tables: spectral_tables::DeviceTables::default(),
             adapter_name: adapter_info.name.clone(),
@@ -824,6 +961,95 @@ impl WgpuBackend {
             completion_uncertain: std::sync::atomic::AtomicBool::new(false),
             execution: std::sync::Mutex::new(()),
         })
+    }
+
+    fn create_compute_shader(&self, shader_source: &'static str) -> wgpu::ShaderModule {
+        let desc = wgpu::ShaderModuleDescriptor {
+            label: Some("compute_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
+        };
+        #[cfg(not(any(test, debug_assertions, feature = "resource-audit")))]
+        {
+            // SAFETY: All bundled WGSL modules are compile-time static sources
+            // validated by `point_shader_width_matches_dispatch_and_all_modules_validate`,
+            // with explicit pixel/extent guards and bounded loops.
+            unsafe {
+                self.device
+                    .create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked())
+            }
+        }
+        #[cfg(any(test, debug_assertions, feature = "resource-audit"))]
+        {
+            self.device.create_shader_module(desc)
+        }
+    }
+
+    fn schedule_pipeline_cache_flush(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const IDLE: u8 = 0;
+        const RUNNING: u8 = 1;
+        const DIRTY: u8 = 2;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let (Some(cache), Some(path)) = (self.vk_pipeline_cache.clone(), self.vk_pipeline_cache_path.clone()) else {
+            return;
+        };
+        loop {
+            match self.vk_cache_flush_scheduled.load(Ordering::Acquire) {
+                IDLE => {
+                    if self
+                        .vk_cache_flush_scheduled
+                        .compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                RUNNING => {
+                    if self
+                        .vk_cache_flush_scheduled
+                        .compare_exchange(RUNNING, DIRTY, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        let state = self.vk_cache_flush_scheduled.clone();
+        let spawned = std::thread::Builder::new()
+            .name("vk-cache-save".into())
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                state.store(RUNNING, Ordering::Release);
+                if let Some(bytes) = cache.get_data() {
+                    if !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+                        if std::fs::write(&tmp, &bytes).is_ok() {
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                }
+                if state
+                    .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            });
+        if spawned.is_err() {
+            self.vk_cache_flush_scheduled.store(IDLE, Ordering::Release);
+        }
     }
 
     /// Human-readable GPU adapter name (e.g. for mobile diagnostics).
@@ -846,7 +1072,16 @@ impl WgpuBackend {
 
     #[cfg(not(feature = "resource-audit"))]
     #[must_use]
-    pub fn export_tile_scope(&self, max_pixels: u64) -> impl Drop + use<> {
+    pub fn export_tile_scope(&self, max_pixels: u64) -> impl Drop + '_ {
+        struct ExportScopeGuard<'a> {
+            _scope: export_tiles::Scope,
+            gpu: &'a WgpuBackend,
+        }
+        impl Drop for ExportScopeGuard<'_> {
+            fn drop(&mut self) {
+                self.gpu.clear_preupload_pool();
+            }
+        }
         let align = wgpu::MAP_ALIGNMENT;
         let bytes = max_pixels
             .checked_mul(12)
@@ -854,7 +1089,10 @@ impl WgpuBackend {
             .map(|v| v & !(align - 1))
             .filter(|&v| v <= self.max_storage_buffer_binding_size() && v <= self.device.limits().max_buffer_size)
             .unwrap_or(0);
-        export_tiles::begin(&self.device, bytes)
+        ExportScopeGuard {
+            _scope: export_tiles::begin(&self.device, bytes),
+            gpu: self,
+        }
     }
 
     /// Physical preview kernels and uniforms only. No input, output, scratch
@@ -880,6 +1118,64 @@ impl WgpuBackend {
         export_tiles::discard_surfaces(&self.device);
     }
 
+    /// Release any idle pre-mapped preupload buffer back to the driver.
+    pub fn clear_preupload_pool(&self) {
+        #[cfg(not(feature = "resource-audit"))]
+        if let Ok(mut pool) = self.preupload_pool.lock() {
+            pool.clear();
+        }
+    }
+
+    /// Pre-map a completed `MAP_WRITE` preupload buffer on the export thread so
+    /// the background pre-reader can memcpy the next tile without touching the
+    /// queue, polling the device, or invoking `vkAllocateMemory`. Keeps at most
+    /// 1 idle buffer so peak GPU memory never exceeds the 2-buffer admission bound.
+    #[cfg(not(feature = "resource-audit"))]
+    pub(super) fn retire_preupload_buffer(
+        &self,
+        buffer: AuditBuffer,
+        _execution: &std::sync::MutexGuard<'_, ()>,
+    ) {
+        if !self.is_healthy() || !buffer.usage().contains(wgpu::BufferUsages::MAP_WRITE) {
+            return;
+        }
+        let has_room = self.preupload_pool.lock().is_ok_and(|p| p.is_empty());
+        if !has_room {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Write, move |r| {
+            let _ = tx.send(r);
+        });
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(50);
+        loop {
+            if !self.is_healthy() {
+                return;
+            }
+            self.device.poll(wgpu::Maintain::Poll);
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    if let Ok(mut pool) = self.preupload_pool.lock() {
+                        if pool.is_empty() {
+                            pool.push(buffer);
+                            return;
+                        }
+                    }
+                    buffer.unmap();
+                    return;
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
     /// Fill an independent mapped buffer while another tile is running.
     /// This does not touch the queue, encode commands, poll the device or
     /// borrow a resident buffer. Only the export thread submits GPU work.
@@ -892,16 +1188,24 @@ impl WgpuBackend {
             let mut input = values.into();
             if !input.all_finite() || input.ready.get_mut().is_some() { return input; }
             let n = input.len() as u64 * 4;
-            if n==0 || n>self.max_storage_buffer_binding_size() || !self.is_healthy() {
+            let map_size = n.next_multiple_of(wgpu::MAP_ALIGNMENT);
+            if n==0 || map_size>self.max_storage_buffer_binding_size()
+                || map_size>self.device.limits().max_buffer_size || !self.is_healthy() {
                 return input;
             }
             let t=std::time::Instant::now();
             let mut usage=Usage::MAP_WRITE | Usage::COPY_SRC;
             if self.mappable_primary_buffers() { usage |= Usage::STORAGE | Usage::COPY_DST; }
-            let buffer=self.device.census_create_buffer(&wgpu::BufferDescriptor {
-                label:Some("next_export_input"), size:n, usage, mapped_at_creation:true,
+            let recycled = self.preupload_pool.lock().ok().and_then(|mut pool| {
+                pool.pop().filter(|b| b.usage() == usage && b.size() >= map_size)
             });
-            buffer.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&input));
+            let buffer = recycled.unwrap_or_else(|| {
+                self.device.census_create_buffer(&wgpu::BufferDescriptor {
+                    label:Some("next_export_input"), size:map_size, usage, mapped_at_creation:true,
+                })
+            });
+            buffer.slice(..map_size).get_mapped_range_mut()[..n as usize]
+                .copy_from_slice(bytemuck::cast_slice(&input));
             buffer.unmap();
             input.ready.set(Some((self.device.clone(),buffer)));
             input.upload_ms=t.elapsed().as_secs_f64()*1000.;
@@ -1098,9 +1402,9 @@ impl WgpuBackend {
                     }
                     let sleep_start = std::time::Instant::now();
                     match metrics.poll_count {
-                        0..=2 => std::thread::yield_now(),
-                        3..=12 => std::thread::sleep(std::time::Duration::from_micros(50)),
-                        13..=40 => std::thread::sleep(std::time::Duration::from_micros(120)),
+                        0..=6 => std::thread::yield_now(),
+                        7..=20 => std::thread::sleep(std::time::Duration::from_micros(25)),
+                        21..=60 => std::thread::sleep(std::time::Duration::from_micros(100)),
                         _ => std::thread::sleep(std::time::Duration::from_micros(250)),
                     }
                     metrics.max_sleep_ms = metrics.max_sleep_ms.max(sleep_start.elapsed().as_secs_f64() * 1000.0);
@@ -1122,12 +1426,7 @@ impl WgpuBackend {
         let key = shader_source.as_ptr() as usize;
         let mut cache = self.pipeline_cache.lock().unwrap();
         if !cache.contains_key(&key) {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compute_shader"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
-                });
+            let shader = self.create_compute_shader(shader_source);
             let entries = layout_entries_fn();
             let bind_group_layout =
                 self.device
@@ -1150,7 +1449,7 @@ impl WgpuBackend {
                     module: &shader,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: self.vk_pipeline_cache.as_ref(),
                 });
             cache.insert(
                 key,
@@ -1159,6 +1458,7 @@ impl WgpuBackend {
                     pipeline,
                 },
             );
+            self.schedule_pipeline_cache_flush();
         }
         cache
     }
@@ -1627,8 +1927,23 @@ impl WgpuBackend {
         let [cell_x, cell_y, cell_w, cell_h] = block.cell;
         let cell_pixels = u64::from(cell_w).checked_mul(u64::from(cell_h))?;
         let raw_floats = cell_pixels.checked_mul(3)?;
-        if cell_pixels == 0
-            || block.scale.iter().any(|s| !s.is_finite() || *s <= -1.0)
+        if cell_pixels == 0 || block.scale.iter().any(|s| !s.is_finite() || *s <= -1.0) {
+            return None;
+        }
+        if let Some(planes) = block.raw_planes {
+            for [off, sw, cx, cy] in planes {
+                if cx.checked_add(cell_w)? > sw {
+                    return None;
+                }
+                let last_row = u64::from(cy.checked_add(cell_h - 1)?);
+                let end = u64::from(off)
+                    .checked_add(last_row.checked_mul(u64::from(sw))?)?
+                    .checked_add(u64::from(cx + cell_w))?;
+                if end > packed_inputs.len() as u64 {
+                    return None;
+                }
+            }
+        } else if block.raw_offset_f32 == u32::MAX
             || u64::from(block.raw_offset_f32).checked_add(raw_floats)? > packed_inputs.len() as u64
         {
             return None;
@@ -1672,6 +1987,7 @@ impl WgpuBackend {
             _pad0: u32,
             scale: [f32; 4],
             norm: [f32; 4],
+            raw_planes: [[u32; 4]; 3],
         }
 
         struct PreparedTerm {
@@ -1681,7 +1997,7 @@ impl WgpuBackend {
             in_bind_bytes: u64,
             out_offset_bytes: u64,
             out_bind_bytes: u64,
-            weights: Vec<f32>,
+            weights: std::sync::Arc<[f32]>,
         }
 
         let sample_bounds = |start: u32, len: u32, grid: u32, d: u32| -> Option<(u32, u32)> {
@@ -1836,7 +2152,7 @@ impl WgpuBackend {
         let blur_layout = [Uniform, read, read, rw];
 
         let in_buf = {
-            let usage = U::STORAGE | U::COPY_SRC | if mapped { U::MAP_WRITE } else { U::COPY_DST };
+            let usage = U::STORAGE | U::COPY_SRC | U::COPY_DST | if mapped { U::MAP_WRITE } else { U::empty() };
             let desc = wgpu::BufferDescriptor {
                 label: Some("preview_axis"),
                 size: in_map,
@@ -2120,17 +2436,22 @@ impl WgpuBackend {
             &[Uniform, read, read, read, rw],
         );
         let norm = block.scale.map(|s| 1.0 / (1.0 + s));
+        let (raw_offset, raw_planes) = match block.raw_planes {
+            Some(planes) => (u32::MAX, planes),
+            None => (block.raw_offset_f32, [[0u32; 4]; 3]),
+        };
         let combine_params = CombineParams {
             cell_x,
             cell_y,
             cell_w,
             cell_h,
-            raw_offset: block.raw_offset_f32,
+            raw_offset,
             n_terms: gpu_descs.len() as u32,
             normalize: u32::from(block.normalize),
             _pad0: 0,
             scale: [block.scale[0], block.scale[1], block.scale[2], 0.0],
             norm: [norm[0], norm[1], norm[2], 0.0],
+            raw_planes,
         };
         let cp_buf = self.device.original_constant(
             true,
@@ -2140,11 +2461,18 @@ impl WgpuBackend {
                 usage: U::UNIFORM,
             },
         );
-        let descs_buf = self.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("preview_physical_combine_descs"),
-            contents: bytemuck::cast_slice(&gpu_descs),
-            usage: U::STORAGE,
-        });
+        let descs_bytes: &[u8] = bytemuck::cast_slice(&gpu_descs);
+        let descs_buf = export_tiles::acquire(
+            &self.device,
+            TileSlot::Aux0,
+            &wgpu::BufferDescriptor {
+                label: Some("preview_physical_combine_descs"),
+                size: (descs_bytes.len() as u64).next_multiple_of(16),
+                usage: U::STORAGE | U::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+        self.queue.census_write_buffer(&descs_buf, 0, descs_bytes);
         let combine_bg = self.device.audit_create_bind_group(&AuditBindGroupDescriptor {
             label: Some("preview_physical_combine_bg"),
             layout: &combine_pipe.layout,
@@ -2196,6 +2524,7 @@ impl WgpuBackend {
             export_tiles::retire(&self.device, TileSlot::Output, &out_buf);
             export_tiles::retire(&self.device, TileSlot::Temp0, &final_buf);
             export_tiles::retire(&self.device, TileSlot::Temp1, &mid_buf);
+            export_tiles::retire(&self.device, TileSlot::Aux0, &descs_buf);
             if let Some(s) = staging.as_ref() {
                 export_tiles::retire(&self.device, TileSlot::Temp2, s);
             }
@@ -2503,7 +2832,7 @@ impl WgpuBackend {
         let upload_ms=upload.elapsed().as_secs_f64()*1000.;
         let b=export_tiles::acquire(&self.device, TileSlot::Output, &wgpu::BufferDescriptor {
             label:Some("export_psf_strip"), size:data_map,
-            usage:U::STORAGE|U::COPY_SRC|U::COPY_DST, mapped_at_creation:false,
+            usage:U::STORAGE|U::COPY_SRC|U::COPY_DST|if mapped {U::MAP_READ} else {U::empty()}, mapped_at_creation:false,
         });
         let readback=export_tiles::acquire(&self.device, TileSlot::Temp0, &wgpu::BufferDescriptor {
             label:Some("export_psf_readback"), size:read_map,
@@ -3223,7 +3552,7 @@ impl WgpuBackend {
         let large_original = original_region && p.image.pixel_count() > 1024 * 1024;
         if large_original && !supports_original_patch { return None; }
         let preview_readback = preview.is_some();
-        let pool = preview.as_ref().is_some_and(|t| t.pool);
+        let pool = preview.as_ref().is_some_and(|t| t.pool) || spatial_preview;
         let replay = preview.as_ref().is_some_and(|t| t.replay.is_some());
         // Only a fenced phase may transfer a scratch owner to the next stage.
         let phase_pool = pool && p.stage_batched;
@@ -3471,7 +3800,7 @@ impl WgpuBackend {
         #[cfg(not(feature="resource-audit"))]
         let mut prepared = upload.and_then(|input| {
             let (device,buf) = input.ready.take()?;
-            (device==self.device && buf.size()==img_bytes as u64).then_some(buf)
+            (device==self.device && buf.size()>=img_bytes as u64).then_some(buf)
         });
         #[cfg(feature="resource-audit")]
         let mut prepared:Option<AuditBuffer> = {let _=upload; None};
@@ -3808,13 +4137,26 @@ impl WgpuBackend {
 
         let film_bindings = if film_curve {
             // Filming density curves — already normalized by caller.
-            let film_log_exp_f32: Vec<f32> = film_log_exposure.iter().map(|&v| v as f32).collect();
-            let film_curves_f32: Vec<f32> = film_density_curves_normalized
-                .iter()
-                .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-                .collect();
-            let film_log_exp_buf = mk_storage("film_log_exp", bytemuck::cast_slice(&film_log_exp_f32));
-            let film_curves_buf = mk_storage("film_curves", bytemuck::cast_slice(&film_curves_f32));
+            // Key on the raw f64 bytes so cache hits skip f64→f32 Vec allocations.
+            let film_log_exp_buf = self.tables.upload(
+                "film_log_exp",
+                bytemuck::cast_slice(film_log_exposure),
+                || {
+                    let v: Vec<f32> = film_log_exposure.iter().map(|&x| x as f32).collect();
+                    upload_profile("film_log_exp", bytemuck::cast_slice(&v))
+                },
+            );
+            let film_curves_buf = self.tables.upload(
+                "film_curves",
+                bytemuck::cast_slice(film_density_curves_normalized),
+                || {
+                    let v: Vec<f32> = film_density_curves_normalized
+                        .iter()
+                        .flat_map(|r| r.iter().map(|&x| if x.is_nan() { 0.0 } else { x as f32 }))
+                        .collect();
+                    upload_profile("film_curves", bytemuck::cast_slice(&v))
+                },
+            );
 
             // density_curve_interp only uses width * height as its linear bound.
             let (film_width, film_height) = if span.count == n_pixels {
@@ -3855,14 +4197,25 @@ impl WgpuBackend {
         } else { None };
         let print_bindings = if print_curve {
             // Print density curves (RAW, no normalization for print path).
-            let print_log_exp_f32: Vec<f32> = print_log_exposure.iter().map(|&v| v as f32).collect();
-            let print_curves_f32: Vec<f32> = print_density_curves
-                .iter()
-                .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-                .collect();
-            let print_log_exp_buf =
-                mk_storage("print_log_exp", bytemuck::cast_slice(&print_log_exp_f32));
-            let print_curves_buf = mk_storage("print_curves", bytemuck::cast_slice(&print_curves_f32));
+            let print_log_exp_buf = self.tables.upload(
+                "print_log_exp",
+                bytemuck::cast_slice(print_log_exposure),
+                || {
+                    let v: Vec<f32> = print_log_exposure.iter().map(|&x| x as f32).collect();
+                    upload_profile("print_log_exp", bytemuck::cast_slice(&v))
+                },
+            );
+            let print_curves_buf = self.tables.upload(
+                "print_curves",
+                bytemuck::cast_slice(print_density_curves),
+                || {
+                    let v: Vec<f32> = print_density_curves
+                        .iter()
+                        .flat_map(|r| r.iter().map(|&x| if x.is_nan() { 0.0 } else { x as f32 }))
+                        .collect();
+                    upload_profile("print_curves", bytemuck::cast_slice(&v))
+                },
+            );
 
             let print_density_params = DensityParams {
                 width: cw,
@@ -3966,7 +4319,10 @@ impl WgpuBackend {
             && p.glare.is_none() && p.neutral_media.is_none()
             && p.scanner_lens_blur_px.is_none() && p.unsharp.is_none()
             && (p.scan_film || p.print_grid.is_some()) && p.scan_grid.is_some();
-        let export_temp_pool = upload.is_some() && p.stage_batched && fast_finish;
+        let export_scatter_mix = upload.is_some() && !cfg!(feature = "resource-audit")
+            && p.stage_batched && stop == crate::ChainStop::ScatteredRaw
+            && p.diffusion.is_none() && p.camera_lens_blur_px.is_none();
+        let export_temp_pool = upload.is_some() && p.stage_batched && (fast_finish || export_scatter_mix);
         let make_phase_halation_state = || if runs_front && past_front {
             p.halation.as_ref().map(|hp| {
                 build_halation_state(
@@ -4005,6 +4361,7 @@ impl WgpuBackend {
         let mut diffusion_state = if p.stage_batched { None } else { make_phase_diffusion_state() };
         // Banded-chain camera diffusion: precomputed whole-frame scattered
         // field, upsampled+mixed into buf_b at the same chain point.
+        let mix_pool = (pool || upload.is_some()) && p.stage_batched;
         let make_phase_cam_mix_state = || p.diffusion_scattered.as_ref().filter(|_| runs_front && past_front).map(|sc| {
             build_diffusion_mix_state(
                 &self.device,
@@ -4014,6 +4371,7 @@ impl WgpuBackend {
                 image.height,
                 &buf_b,
                 self,
+                mix_pool,
             )
         });
         let mut cam_mix_state = if p.stage_batched { None } else { make_phase_cam_mix_state() };
@@ -4059,6 +4417,39 @@ impl WgpuBackend {
             None
         };
 
+        let scanner_lens_blur_state = if past_print && !p.defer_gamut_to_cpu {
+            p.scanner_lens_blur_px.and_then(|sigma| {
+                (sigma > 0.0).then(|| {
+                    build_simple_blur_state(
+                        &self.device,
+                        sigma,
+                        image.width,
+                        image.height,
+                        &buf_b,
+                        &buf_a,
+                        "scanner_lens",
+                        self,
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
+        // Fuse final clamp + optional sRGB OETF directly into gamut_compress
+        // whenever no spatial pass (scanner lens blur / unsharp) follows gamut.
+        let fuse_gamut_post_scan = !cfg!(feature = "resource-audit")
+            && past_print
+            && !p.defer_gamut_to_cpu
+            && p.gamut.is_some()
+            && scanner_lens_blur_state.is_none()
+            && unsharp_state.is_none();
+        let gamut_post_scan_mode = if fuse_gamut_post_scan {
+            if p.output_cctf_encoding { 2u32 } else { 1u32 }
+        } else {
+            0u32
+        };
+
         // ── Output gamut compression state ───────────────────────────────
         // Single per-pixel dispatch in place on buf_b, after glare and
         // before unsharp (the CPU scanning order). The C_max table is
@@ -4068,7 +4459,7 @@ impl WgpuBackend {
         let gamut_state = if past_print && !p.defer_gamut_to_cpu {
             p.gamut
                 .as_ref()
-                .map(|gp| build_gamut_state(&self.device, gp, &buf_b, cw * ch, self))
+                .map(|gp| build_gamut_state(&self.device, gp, &buf_b, cw * ch, gamut_post_scan_mode, self))
         } else {
             None
         };
@@ -4090,25 +4481,6 @@ impl WgpuBackend {
                     &buf_b,
                     self,
                 )
-            })
-        } else {
-            None
-        };
-
-        let scanner_lens_blur_state = if past_print && !p.defer_gamut_to_cpu {
-            p.scanner_lens_blur_px.and_then(|sigma| {
-                (sigma > 0.0).then(|| {
-                    build_simple_blur_state(
-                        &self.device,
-                        sigma,
-                        image.width,
-                        image.height,
-                        &buf_b,
-                        &buf_a,
-                        "scanner_lens",
-                        self,
-                    )
-                })
             })
         } else {
             None
@@ -4158,6 +4530,16 @@ impl WgpuBackend {
                 capture.as_deref().is_none_or(|tap| tap.samples.iter().all(|s|
                     s.x >= x && s.x < x + w && s.y >= y && s.y < y + h)))
             .unwrap_or([0, 0, image.width, image.height]);
+        // When finish_dir covers the exact compact window, write packed [cw x ch]
+        // directly into buf_a and eliminate both PACK_DENSITY and the buf_b→buf_a copy.
+        let dir_packed = !cfg!(feature = "resource-audit")
+            && runs_density
+            && runs_finish
+            && p.dir_couplers.is_some()
+            && compact.is_some()
+            && quick_bytes == 0
+            && dir_window == [ox, oy, cw, ch]
+            && (ox != 0 || oy != 0 || cw != image.width);
         let make_phase_dir_state = || if runs_density {
             p.dir_couplers.as_ref().map(|dp| {
                 build_dir_state(
@@ -4171,6 +4553,7 @@ impl WgpuBackend {
                     self,
                     p.multiscale_origin, phase_pool || export_temp_pool,
                     original_batches,
+                    dir_packed,
                 )
             })
         } else {
@@ -4202,6 +4585,7 @@ impl WgpuBackend {
                 image.height,
                 &buf_b,
                 self,
+                mix_pool,
             )
         });
         let mut enl_mix_state = if p.stage_batched { None } else { make_phase_enl_mix_state() };
@@ -4217,8 +4601,8 @@ impl WgpuBackend {
         // Skipped on the export path (`defer_gamut_to_cpu`) — the chain returns
         // unclamped linear RGB and the caller runs the f64 CPU gamut compressor
         // + post-scan encode after readback. Also skipped by the pre-pass
-        // stop modes, which never reach the post-scan stage.
-        let post_scan_state = if p.defer_gamut_to_cpu || !past_print {
+        // stop modes, which never reach the post-scan stage, or when fused into gamut.
+        let post_scan_state = if p.defer_gamut_to_cpu || !past_print || fuse_gamut_post_scan {
             None
         } else {
             Some(build_post_scan_state(&self.device, cw * ch, p.output_cctf_encoding, &buf_b, self))
@@ -4227,8 +4611,11 @@ impl WgpuBackend {
         // Opt-in only, Full chains only. Caller reserves the explicit byte
         // bound without changing export geometry. Allocation/device failures
         // still follow the normal GPU failure path. No independent map exists.
+        let capture_pool = pool || upload.is_some();
         let density_capture = capture.as_deref().filter(|_| capture_bytes > 0)
-            .and_then(|request| DensityCaptureState::new(self, request, image.width, &buf_a));
+            .and_then(|request| DensityCaptureState::new(
+                self, request, image.width, dir_packed.then_some([ox, oy, cw]), &buf_a, capture_pool,
+            ));
 
         // Small preview retains the single-submission fast path. Large
         // whole or rectangular exports fence bounded batches without reading images back.
@@ -4262,6 +4649,7 @@ impl WgpuBackend {
         let spatial_mix = spatial_preview && !cfg!(feature = "resource-audit")
             && p.diffusion.is_none() && p.camera_lens_blur_px.is_none();
         let empty_camera = (preview_readback
+            || spatial_mix
             || (upload.is_some() && !cfg!(feature = "resource-audit")))
             && p.stage_batched && !fast_prefix
             && p.diffusion.is_none() && p.diffusion_scattered.is_none()
@@ -4270,7 +4658,8 @@ impl WgpuBackend {
         // density or DIR completes there can be no outstanding encoder work
         // for a disabled pass unless packing or capturing a negative.
         let strided = preview_in.is_some() && p.stage_batched && !cfg!(feature = "resource-audit");
-        let empty_dir = strided && runs_density && p.dir_couplers.is_none();
+        let empty_dir = (strided || (upload.is_some() && fast_finish && !cfg!(feature = "resource-audit")))
+            && runs_density && p.dir_couplers.is_none();
         let empty_grain = strided && runs_density && p.grain.is_none() && compact.is_none()
             && preview.as_ref().is_some_and(|tile| tile.scratch_only());
         let mut finish_batch = |encoder: &mut AuditCommandEncoder, stage: ResidentStage| -> bool {
@@ -4278,7 +4667,7 @@ impl WgpuBackend {
             // Front retires no owners. One bounded scatter mix can share
             // this submission. Keep its outer CameraOptics fence and
             // cancellation check before allocating halation scratch.
-            if (fast_prefix || preview_batches.camera_mix || spatial_mix) && stage == ResidentStage::Front { return true; }
+            if (fast_prefix || preview_batches.camera_mix || spatial_mix || export_scatter_mix) && stage == ResidentStage::Front { return true; }
             // A FilmLog-start tile has no front or halation owners to retire.
             // Submit density and DIR together, retaining the fence after DIR.
             // Rgb-start unsplit exports keep the FilmDensity fence so halation
@@ -4375,6 +4764,10 @@ impl WgpuBackend {
         // Retire whole owners, including their bind groups, never buffers alone.
         if p.stage_batched {
             drop(diffusion_state.take());
+            #[cfg(not(feature = "resource-audit"))]
+            if mix_pool && let Some(ms) = cam_mix_state.as_ref() {
+                export_tiles::retire(&self.device, TileSlot::Aux0, &ms._scattered_buf);
+            }
             drop(cam_mix_state.take());
             drop(camera_lens_blur_state.take());
             let at = std::time::Instant::now();
@@ -4394,12 +4787,12 @@ impl WgpuBackend {
             // No additional image owner or second tile enters the queue.
             // Only scatter runs at this endpoint. Bound rounded-up FIR taps
             // including stores and reserve the final map as its fence.
-            let scatter_to_map = spatial_mix && stop == crate::ChainStop::ScatteredRaw
+            let scatter_to_map = (spatial_mix || export_scatter_mix) && stop == crate::ChainStop::ScatteredRaw
                 && hs.scatter_blurs.iter().all(|job| job.resampling.is_none())
                 && hs.scatter_blurs.iter().map(|job| job._kernel_buf.size() / 4 + 1).sum::<u64>()
-                    .saturating_mul(u64::from(wg_xy.0) * u64::from(wg_xy.1) * 16 * 16 * 2) <= 64 * 1024 * 1024;
+                    .saturating_mul(u64::from(wg_xy.0) * u64::from(wg_xy.1) * 16 * 16 * 2) <= 128 * 1024 * 1024;
             let optics_to_density = scatter_to_map || preview_batches.optics_to_density ||
-                (original_batches && export_optics && hs.halation_blurs.len() <= 3 &&
+                ((original_batches || fast_prefix) && export_optics && hs.halation_blurs.len() <= 3 &&
                  bounded_original_optics(wg_xy, hs.scatter_blurs.iter().chain(&hs.halation_blurs)
                     .map(|job| (job._kernel_buf.size() / 4,
                         job.resampling.as_ref().map(|r| [r.width, r.height])))));
@@ -4442,6 +4835,12 @@ impl WgpuBackend {
             // FilmLog input is already logarithmic; preserve its exact f32 bits.
             encoder.copy_buffer_to_buffer(&buf_a, 0, &buf_b, 0, img_bytes as u64);
         }
+        let export_join_grain = fast_finish && !replay
+            && p.grain.as_ref().is_none_or(|g| {
+                g.microstructure.is_none() && (0.0..=1.5).contains(&g.grain_blur)
+                    && g.n_sub_layers <= 4 && g.sublayers.as_ref().is_none_or(|sl| sl.n_points <= 256)
+            });
+        let mut dir_joined_to_finish = false;
         if runs_density {
         if quick_bytes > 0 {
             // Preserve the exact f32 log plane before DIR changes buf_b.
@@ -4490,6 +4889,20 @@ impl WgpuBackend {
                     fences >>= 1;
                     !submit || finish_batch(enc, ResidentStage::Dir)
                 }) { return None; }
+            // On mappable FilmLog-start exports with bounded small DIR and A/B-only
+            // grain+tail, neither grain nor fused print/scan nor direct-map readback
+            // allocates any extra plane; keeping DIR planes alive to the final map
+            // adds 0 peak GPU memory and collapses each tile to 1 single submit.
+            if !cfg!(feature = "resource-audit")
+                && upload.is_some()
+                && p.stage_batched
+                && mappable
+                && export_join_grain
+                && p.start_at == crate::ChainStart::FilmLog
+                && ds.preview_fences() == 0
+            {
+                dir_joined_to_finish = true;
+            }
         }
         // Preserve the CPU stage-4 preview semantics: corrected density,
         // BEFORE grain and before print overwrites buf_a.
@@ -4498,22 +4911,24 @@ impl WgpuBackend {
             // The density tap is after DIR and strictly before grain.
             encoder.copy_buffer_to_buffer(&buf_a, 0, readback.as_ref()?, 2 * img_bytes as u64, img_bytes as u64);
         }
-        if !finish_batch(&mut encoder, ResidentStage::Dir) { return None; }
-        // Internal DIR fences precede its final vertical blur/subtract/density.
-        // The independent density_capture owner must survive through readback.
-        if p.stage_batched {
-            #[cfg(not(feature = "resource-audit"))]
-            if let Some(ds) = dir_state.as_ref().filter(|_| phase_pool || export_temp_pool) {
-                // All three planes have finished their last use, including the
-                // corrected-density gather. DIR always fences this batch.
-                export_tiles::retire(&self.device, TileSlot::Temp0, &ds._buf_correction);
-                export_tiles::retire(&self.device, TileSlot::Temp1, &ds._buf_gaussian);
-                export_tiles::retire(&self.device, TileSlot::Temp2, &ds._buf_mix);
+        if !dir_joined_to_finish {
+            if !finish_batch(&mut encoder, ResidentStage::Dir) { return None; }
+            // Internal DIR fences precede its final vertical blur/subtract/density.
+            // The independent density_capture owner must survive through readback.
+            if p.stage_batched {
+                #[cfg(not(feature = "resource-audit"))]
+                if let Some(ds) = dir_state.as_ref().filter(|_| phase_pool || export_temp_pool) {
+                    // All three planes have finished their last use, including the
+                    // corrected-density gather. DIR always fences this batch.
+                    export_tiles::retire(&self.device, TileSlot::Temp0, &ds._buf_correction);
+                    export_tiles::retire(&self.device, TileSlot::Temp1, &ds._buf_gaussian);
+                    export_tiles::retire(&self.device, TileSlot::Temp2, &ds._buf_mix);
+                }
+                drop(dir_state.take());
             }
-            drop(dir_state.take());
         }
         }
-        if compact.is_some() {
+        if compact.is_some() && !dir_packed && (ox != 0 || oy != 0 || cw != image.width) {
             // The tap has finished reading the full tile. Reuse the idle
             // ping-pong buffer, then restore the usual grain input in A.
             // These commands share the next submission and need no CPU fence.
@@ -4542,11 +4957,6 @@ impl WgpuBackend {
         // Only join the bounded A/B-only grain variant. The tap remains
         // before print/scan; the owner lives through the final map. Never
         // synthesize a grain fence when replaying an existing negative.
-        let export_join_grain = fast_finish && !replay
-            && p.grain.as_ref().is_none_or(|g| {
-                g.microstructure.is_none() && (0.0..=1.5).contains(&g.grain_blur)
-                    && g.n_sub_layers <= 4 && g.sublayers.as_ref().is_none_or(|sl| sl.n_points <= 256)
-            });
         let join_grain = (preview_batches.grain_to_tail || export_join_grain) && !replay;
         // Corrected-density input already resides in buf_a. No density or DIR
         // operation is repeated, and grain keeps the original f32 boundary.
@@ -4600,32 +5010,30 @@ impl WgpuBackend {
             if let (Some(print_grid), Some(scan_grid), Some((_, _, print_log_exp_buf, print_curves_buf))) =
                 (p.print_grid, p.scan_grid, print_bindings.as_ref())
             {
-                let (film_cd_f32, mut film_bd_f32) = sanitize_spectral_inputs(
+                let (film_cd_f32, film_bd_f32) = sanitize_spectral_inputs_stack(
                     film_channel_density,
                     film_base_density,
                     film_channel_density.len(),
                 );
-                film_bd_f32.resize(film_channel_density.len(), 0.0);
-                let print_illu_f32: Vec<f32> = print_illuminant.iter().map(|&v| v as f32).collect();
-                let print_sens_f32: Vec<f32> = print_sensitivity
-                    .iter()
-                    .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-                    .collect();
-                let (scan_cd_f32, mut scan_bd_f32) =
-                    sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
-                scan_bd_f32.resize(scan_cd_src.len(), 0.0);
-                let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
+                let mut print_illu_buf_arr = [0.0f32; spektrafilm_math::spectral::CMF_X.len()];
+                let print_illu_f32 = copy_f64_to_f32_stack(print_illuminant, &mut print_illu_buf_arr);
+                let mut print_sens_buf_arr = [0.0f32; spektrafilm_math::spectral::CMF_X.len() * 3];
+                let print_sens_f32 = copy_f64x3_to_f32_stack(print_sensitivity, &mut print_sens_buf_arr);
+                let (scan_cd_f32, scan_bd_f32) =
+                    sanitize_spectral_inputs_stack(scan_cd_src, scan_bd_src, scan_cd_src.len());
+                let mut view_illu_buf_arr = [0.0f32; spektrafilm_math::spectral::CMF_X.len()];
+                let view_illu_f32 = copy_f64_to_f32_stack(viewing_illuminant, &mut view_illu_buf_arr);
                 fused_print_and_scan = self.encode_fused_print_scan(
                     &mut encoder,
                     &mut pending_grids,
                     SpectralPass {
                         grid: print_grid,
-                        dyes: &film_cd_f32,
-                        base: &film_bd_f32,
-                        light: &print_illu_f32,
+                        dyes: film_cd_f32.as_slice(),
+                        base: film_bd_f32.as_slice(),
+                        light: print_illu_f32,
                         norm: print_norm_for_shader,
                         projection: Projection::Print {
-                            sensitivity: &print_sens_f32,
+                            sensitivity: print_sens_f32,
                             preflash: print_params.preflash,
                         },
                     },
@@ -4638,9 +5046,9 @@ impl WgpuBackend {
                     },
                     SpectralPass {
                         grid: scan_grid,
-                        dyes: &scan_cd_f32,
-                        base: &scan_bd_f32,
-                        light: &view_illu_f32,
+                        dyes: scan_cd_f32.as_slice(),
+                        base: scan_bd_f32.as_slice(),
+                        light: view_illu_f32,
                         norm: scan_params.normalization,
                         projection: Projection::Scan {
                             matrix: [scan_params.col0, scan_params.col1, scan_params.col2],
@@ -4924,6 +5332,10 @@ impl WgpuBackend {
         // existing outer boundary covering its final mix/log/density passes.
         if p.stage_batched {
             drop(enlarger_diffusion_state.take());
+            #[cfg(not(feature = "resource-audit"))]
+            if mix_pool && let Some(ms) = enl_mix_state.as_ref() {
+                export_tiles::retire(&self.device, TileSlot::Aux0, &ms._scattered_buf);
+            }
             drop(enl_mix_state.take());
         }
         // 6b. Glare (in place on buf_b).
@@ -5091,6 +5503,11 @@ impl WgpuBackend {
         // Publish only after the final GPU fence. A cancelled render cannot
         // leave uninitialized tables for a later preview or tile.
         self.tables.complete(pending_grids);
+        #[cfg(not(feature = "resource-audit"))]
+        if capture_pool && let Some(tap) = density_capture.as_ref() {
+            export_tiles::retire(&self.device, TileSlot::Aux1, &tap._offsets);
+            export_tiles::retire(&self.device, TileSlot::Aux2, &tap.gathered);
+        }
         drop(density_capture);
 
         // Release remaining effect owners before f64 conversion. Image bind
@@ -5109,8 +5526,12 @@ impl WgpuBackend {
                 export_tiles::retire(&self.device, TileSlot::Temp0, &hs.buf_c);
                 export_tiles::retire(&self.device, TileSlot::Temp1, &hs.buf_d);
             }
+            if let Some(ds) = dir_state.as_ref().filter(|_| phase_pool || export_temp_pool) {
+                export_tiles::retire(&self.device, TileSlot::Temp0, &ds._buf_correction);
+                export_tiles::retire(&self.device, TileSlot::Temp1, &ds._buf_gaussian);
+                export_tiles::retire(&self.device, TileSlot::Temp2, &ds._buf_mix);
+            }
         }
-        drop(buf_a);
         drop(buf_b);
         drop(readback);
         drop(halation_state);
@@ -5130,6 +5551,31 @@ impl WgpuBackend {
         drop(neutral_grain_state);
         drop(dir_state);
         drop(post_scan_state);
+        drop(front_state);
+        drop(bg_log10);
+        drop(film_bindings);
+        drop(print_bindings);
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            if was_prepared && mappable && !replay {
+                if let Some(guard) = execution.as_ref() {
+                    self.retire_preupload_buffer(buf_a, guard);
+                } else {
+                    drop(buf_a);
+                }
+            } else {
+                drop(buf_a);
+            }
+            if let Some(staging_in) = prepared.take() {
+                if let Some(guard) = execution.as_ref() {
+                    self.retire_preupload_buffer(staging_in, guard);
+                } else {
+                    drop(staging_in);
+                }
+            }
+        }
+        #[cfg(feature = "resource-audit")]
+        drop(buf_a);
 
         // On error the map and its pinned owners have already been released.
         if !valid { return None; }
@@ -5180,7 +5626,9 @@ impl WgpuBackend {
     ) -> CachedPipelineRef {
         let key = shader_source.as_ptr() as usize;
         let mut cache = self.pipeline_cache.lock().unwrap();
+        let mut compiled = false;
         let cached = cache.entry(key).or_insert_with(|| {
+            compiled = true;
             let entries: Vec<wgpu::BindGroupLayoutEntry> = binding_types
                 .iter()
                 .enumerate()
@@ -5195,12 +5643,7 @@ impl WgpuBackend {
                     count: None,
                 })
                 .collect();
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compute_shader"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
-                });
+            let shader = self.create_compute_shader(shader_source);
             let bind_group_layout =
                 self.device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5222,14 +5665,19 @@ impl WgpuBackend {
                     module: &shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: self.vk_pipeline_cache.as_ref(),
                 });
             CachedPipeline { bind_group_layout, pipeline }
         });
-        CachedPipelineRef {
+        let out = CachedPipelineRef {
             pipeline: cached.pipeline.clone(),
             layout: cached.bind_group_layout.clone(),
+        };
+        drop(cache);
+        if compiled {
+            self.schedule_pipeline_cache_flush();
         }
+        out
     }
 }
 
@@ -5857,6 +6305,12 @@ impl ComputeBackend for WgpuBackend {
         front::boxes::prepare(self, front, factor, front::boxes::Method::Boosted(boost))
     }
 
+    #[cfg(not(feature = "resource-audit"))]
+    fn prepare_front_max_and_exact_boxes<'a>(&'a self, front: &crate::FrontPass<'a>, factor: u32)
+        -> Option<Box<dyn crate::FrontBoxPass + 'a>> {
+        front::boxes::prepare(self, front, factor, front::boxes::Method::MaxAndExact)
+    }
+
     fn try_front_boxes(&self, p:&crate::FilmChainParams<'_>, d:u32,
                        checkpoint:&mut dyn FnMut()->bool) -> Option<ImageBuf> {
         if !self.is_healthy() || p.stop_after!=crate::ChainStop::Front
@@ -6051,25 +6505,60 @@ struct DensityCaptureState {
 #[cfg(feature = "wgpu-backend")]
 impl DensityCaptureState {
     fn new(backend: &WgpuBackend, request: &crate::FilmDensityCapture, width: u32,
-        density: &AuditBuffer) -> Option<Self> {
+        packed_origin: Option<[u32; 3]>, density: &AuditBuffer, pool: bool) -> Option<Self> {
         let count = u32::try_from(request.samples.len()).ok()?;
         let bytes = u64::from(count).checked_mul(12)?;
         let limits = backend.device.limits();
         if bytes > backend.max_storage_buffer_binding_size() || bytes > limits.max_buffer_size
             || count.div_ceil(64) > limits.max_compute_workgroups_per_dimension { return None; }
-        let offsets: Vec<u32> = request.samples.iter().map(|s| s.y * width + s.x).collect();
-        let offsets = backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("negative_sample_offsets"), contents: bytemuck::cast_slice(&offsets),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let offsets_vec: Vec<u32> = if let Some([ox, oy, cw]) = packed_origin {
+            request.samples.iter().map(|s| (s.y - oy) * cw + (s.x - ox)).collect()
+        } else {
+            request.samples.iter().map(|s| s.y * width + s.x).collect()
+        };
+        let offsets_bytes: &[u8] = bytemuck::cast_slice(&offsets_vec);
+        let offsets = {
+            #[cfg(not(feature = "resource-audit"))]
+            if pool {
+                let buf = export_tiles::acquire(&backend.device, TileSlot::Aux1, &wgpu::BufferDescriptor {
+                    label: Some("negative_sample_offsets"),
+                    size: (offsets_bytes.len() as u64).next_multiple_of(16),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                backend.queue.census_write_buffer(&buf, 0, offsets_bytes);
+                buf
+            } else {
+                backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("negative_sample_offsets"), contents: offsets_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+            }
+            #[cfg(feature = "resource-audit")]
+            {
+                let _ = pool;
+                backend.device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("negative_sample_offsets"), contents: offsets_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+            }
+        };
         let params = backend.device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label: Some("negative_sample_params"), contents: bytemuck::cast_slice(&[count, 0, 0, 0]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let gathered = backend.device.census_create_buffer(&wgpu::BufferDescriptor {
+        let gathered_desc = wgpu::BufferDescriptor {
             label: Some("negative_samples"), size: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
-        });
+        };
+        #[cfg(not(feature = "resource-audit"))]
+        let gathered = if pool {
+            export_tiles::acquire(&backend.device, TileSlot::Aux2, &gathered_desc)
+        } else {
+            backend.device.census_create_buffer(&gathered_desc)
+        };
+        #[cfg(feature = "resource-audit")]
+        let gathered = backend.device.census_create_buffer(&gathered_desc);
         let pipeline = backend.cached_pipeline(include_str!("../../spektrafilm-shaders/wgsl/film_density_gather.wgsl"), &[
             wgpu::BufferBindingType::Uniform,
             wgpu::BufferBindingType::Storage { read_only: true },
@@ -6106,16 +6595,37 @@ struct DispatchJob {
     bg: AuditBindGroup,
 }
 
-/// Same f64 construction and f32 rounding for resident and directional PSFs.
+/// Same f64 construction and f32 rounding for resident and directional PSFs,
+/// backed by a bounded 64-entry cache so tiled exports/previews avoid repeating
+/// exp() and Vec allocations for identical (sigma, radius) pairs.
 #[cfg(feature = "wgpu-backend")]
-fn physical_fir_kernel(sigma: f32, radius: u32) -> Vec<f32> {
-    let sigma = sigma.max(0.01) as f64;
+fn physical_fir_kernel(sigma: f32, radius: u32) -> std::sync::Arc<[f32]> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<((u32, u32), std::sync::Arc<[f32]>)>>> =
+        std::sync::OnceLock::new();
+    let clamped = sigma.max(0.01);
+    let key = (clamped.to_bits(), radius);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(64)));
+    if let Ok(entries) = cache.lock() {
+        if let Some((_, weights)) = entries.iter().find(|(k, _)| *k == key) {
+            return weights.clone();
+        }
+    }
+    let sigma_f64 = clamped as f64;
     let weights: Vec<f64> = (0..2 * radius + 1).map(|k| {
         let x = k as f64 - radius as f64;
-        (-x * x / (2.0 * sigma * sigma)).exp()
+        (-x * x / (2.0 * sigma_f64 * sigma_f64)).exp()
     }).collect();
     let sum: f64 = weights.iter().sum();
-    weights.into_iter().map(|v| (v / sum) as f32).collect()
+    let computed: std::sync::Arc<[f32]> = weights.into_iter().map(|v| (v / sum) as f32).collect();
+    if let Ok(mut entries) = cache.lock() {
+        if !entries.iter().any(|(k, _)| *k == key) {
+            if entries.len() >= 64 {
+                entries.remove(0);
+            }
+            entries.push((key, computed.clone()));
+        }
+    }
+    computed
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -7222,6 +7732,7 @@ fn build_diffusion_mix_state(
     band_h: u32,
     buf_b: &AuditBuffer,
     backend: &WgpuBackend,
+    pool: bool,
 ) -> DiffusionMixState {
     let grid_layout = &[
         wgpu::BufferBindingType::Uniform,
@@ -7252,7 +7763,7 @@ fn build_diffusion_mix_state(
     // a whole small field. Row slices avoid a second host crop allocation.
     let crop = crate::DiffusionScatteredGpu::required_crop(sc.small_w, sc.small_h,
         sc.d, sc.band_x0, sc.band_y0, band_w, band_h).expect("validated field footprint");
-    let params_buf = device.census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some("diff_mix_params"),
         contents: bytemuck::bytes_of(&MixParams {
             band_w,
@@ -7270,44 +7781,85 @@ fn build_diffusion_mix_state(
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let scattered_buf = if crop != sc.crop && !cfg!(feature="resource-audit") {
-        // A single contiguous staging region avoids a driver call for every
-        // row of a cropped diffusion field. No extra CPU image is retained.
-        let stride = crop[2] as usize * 12;
-        let target = device.census_create_buffer(&wgpu::BufferDescriptor {
-            label: Some("diff_mix_scattered"), size: stride as u64 * u64::from(crop[3]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        {
-            let mut mapped = target.slice(..).get_mapped_range_mut();
-            for (row, dst) in mapped.chunks_exact_mut(stride).enumerate() {
-                let first = (((crop[1]-sc.crop[1]) as usize + row) * sc.crop[2] as usize
-                    + (crop[0]-sc.crop[0]) as usize) * 3;
-                dst.copy_from_slice(bytemuck::cast_slice(&sc.field[first..first+stride/4]));
+    let scattered_bytes = u64::from(crop[2]) * u64::from(crop[3]) * 12;
+    #[cfg(feature = "resource-audit")]
+    let _ = pool;
+    let scattered_buf = {
+        #[cfg(not(feature = "resource-audit"))]
+        let pooled = if pool {
+            let target = export_tiles::acquire(device, TileSlot::Aux0, &wgpu::BufferDescriptor {
+                label: Some("diff_mix_scattered"),
+                size: scattered_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if crop == sc.crop {
+                queue.census_write_buffer(&target, 0, bytemuck::cast_slice(sc.field));
+            } else if let Some(size) = std::num::NonZeroU64::new(scattered_bytes)
+                && let Some(mut view) = queue.write_buffer_with(&target, 0, size)
+            {
+                let stride = crop[2] as usize * 12;
+                for (row, dst) in view.chunks_exact_mut(stride).enumerate() {
+                    let first = (((crop[1] - sc.crop[1]) as usize + row) * sc.crop[2] as usize
+                        + (crop[0] - sc.crop[0]) as usize) * 3;
+                    dst.copy_from_slice(bytemuck::cast_slice(&sc.field[first..first + stride / 4]));
+                }
+            } else {
+                for row in 0..crop[3] {
+                    let start = (((crop[1] - sc.crop[1] + row) as usize) * sc.crop[2] as usize
+                        + (crop[0] - sc.crop[0]) as usize) * 3;
+                    let len = crop[2] as usize * 3;
+                    queue.census_write_buffer(&target, u64::from(row) * u64::from(crop[2]) * 12,
+                        bytemuck::cast_slice(&sc.field[start..start + len]));
+                }
             }
-        }
-        target.unmap();
-        target
-    } else {
-        let scattered_buf = device.census_create_buffer(&wgpu::BufferDescriptor {
-            label: Some("diff_mix_scattered"),
-            size: u64::from(crop[2]) * u64::from(crop[3]) * 12,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        if crop == sc.crop {
-            queue.census_write_buffer(&scattered_buf, 0, bytemuck::cast_slice(sc.field));
+            Some(target)
         } else {
-            for row in 0..crop[3] {
-                let start = (((crop[1] - sc.crop[1] + row) as usize) * sc.crop[2] as usize
-                    + (crop[0] - sc.crop[0]) as usize) * 3;
-                let len = crop[2] as usize * 3;
-                queue.census_write_buffer(&scattered_buf, u64::from(row) * u64::from(crop[2]) * 12,
-                    bytemuck::cast_slice(&sc.field[start..start + len]));
+            None
+        };
+        #[cfg(feature = "resource-audit")]
+        let pooled: Option<AuditBuffer> = None;
+        if let Some(target) = pooled {
+            target
+        } else if crop != sc.crop && !cfg!(feature = "resource-audit") {
+            // A single contiguous staging region avoids a driver call for every
+            // row of a cropped diffusion field. No extra CPU image is retained.
+            let stride = crop[2] as usize * 12;
+            let target = device.census_create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diff_mix_scattered"), size: scattered_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+            {
+                let mut mapped = target.slice(..).get_mapped_range_mut();
+                for (row, dst) in mapped.chunks_exact_mut(stride).enumerate() {
+                    let first = (((crop[1] - sc.crop[1]) as usize + row) * sc.crop[2] as usize
+                        + (crop[0] - sc.crop[0]) as usize) * 3;
+                    dst.copy_from_slice(bytemuck::cast_slice(&sc.field[first..first + stride / 4]));
+                }
             }
+            target.unmap();
+            target
+        } else {
+            let scattered_buf = device.census_create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diff_mix_scattered"),
+                size: scattered_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if crop == sc.crop {
+                queue.census_write_buffer(&scattered_buf, 0, bytemuck::cast_slice(sc.field));
+            } else {
+                for row in 0..crop[3] {
+                    let start = (((crop[1] - sc.crop[1] + row) as usize) * sc.crop[2] as usize
+                        + (crop[0] - sc.crop[0]) as usize) * 3;
+                    let len = crop[2] as usize * 3;
+                    queue.census_write_buffer(&scattered_buf, u64::from(row) * u64::from(crop[2]) * 12,
+                        bytemuck::cast_slice(&sc.field[start..start + len]));
+                }
+            }
+            scattered_buf
         }
-        scattered_buf
     };
     let bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
         label: Some("diff_mix_bg"),
@@ -7998,6 +8550,7 @@ fn build_dir_state(
     origin: Option<[u32; 2]>,
     recycle: bool,
     original: bool,
+    packed: bool,
 ) -> DirState {
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
@@ -8128,17 +8681,7 @@ fn build_dir_state(
                 window, [width, height], origin.unwrap_or_default(), factor, radius,
             );
             let blur_src = if resampling.is_some() { out } else { src };
-            let kernel_size = (2 * radius + 1) as usize;
-            let sigma_f64 = sigma as f64;
-            let two_sigma_sq = 2.0 * sigma_f64 * sigma_f64;
-            let r_i32 = radius as i32;
-            let mut kernel = Vec::with_capacity(kernel_size);
-            for k in 0..kernel_size {
-                let x = (k as i32 - r_i32) as f64;
-                kernel.push((-x * x / two_sigma_sq).exp());
-            }
-            let sum: f64 = kernel.iter().sum();
-            let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
+            let kernel_f32 = physical_fir_kernel(sigma, radius);
 
             let kernel_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("dir_blur_kernel_{label}")),
@@ -8323,7 +8866,16 @@ fn build_dir_state(
     // Final correction = (1-w)·core + w·tail, written into buf_correction
     // (the matmul output is fully consumed by the blurs, so it is free).
     let retained = window[2] * window[3];
-    let region = [window[1]*width+window[0], window[2], retained, w.to_bits()];
+    let region = [
+        window[1] * width + window[0],
+        window[2],
+        retained,
+        w.to_bits(),
+        u32::from(packed),
+        0,
+        0,
+        0,
+    ];
     let region_uniform = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_retain"), contents: bytemuck::cast_slice(&region),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -8341,22 +8893,34 @@ fn build_dir_state(
             wgpu::BufferBindingType::Uniform,
         ],
     );
-    let log_exp_f32: Vec<f32> = dp.log_exposure.iter().map(|&v| v as f32).collect();
-    let curves_f32: Vec<f32> = dp
-        .density_curves_0
-        .iter()
-        .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-        .collect();
-    let log_exp_buf = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
-        label: Some("dir_density_log_exp"),
-        contents: bytemuck::cast_slice(&log_exp_f32),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let curves_buf = device.original_constant(original, &wgpu::util::BufferInitDescriptor {
-        label: Some("dir_density_curves_0"),
-        contents: bytemuck::cast_slice(&curves_f32),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
+    let log_exp_buf = backend.tables.upload(
+        "dir_density_log_exp",
+        bytemuck::cast_slice(dp.log_exposure),
+        || {
+            let log_exp_f32: Vec<f32> = dp.log_exposure.iter().map(|&v| v as f32).collect();
+            device.original_constant(original, &wgpu::util::BufferInitDescriptor {
+                label: Some("dir_density_log_exp"),
+                contents: bytemuck::cast_slice(&log_exp_f32),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        },
+    );
+    let curves_buf = backend.tables.upload(
+        "dir_density_curves_0",
+        bytemuck::cast_slice(dp.density_curves_0),
+        || {
+            let curves_f32: Vec<f32> = dp
+                .density_curves_0
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
+                .collect();
+            device.original_constant(original, &wgpu::util::BufferInitDescriptor {
+                label: Some("dir_density_curves_0"),
+                contents: bytemuck::cast_slice(&curves_f32),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        },
+    );
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct DensityParams {
@@ -9166,11 +9730,35 @@ struct GamutState {
 }
 
 #[cfg(feature = "wgpu-backend")]
+fn cam16ucs_neutral_jp(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    // Exact match to gamut_compress.wgsl constants for neutral rgb = (v, v, v).
+    let xyz = [0.9505_f32 * v * 100.0, 1.0_f32 * v * 100.0, 1.0890_f32 * v * 100.0];
+    let r = (0.401288 * xyz[0] + 0.650173 * xyz[1] - 0.051461 * xyz[2]) * 1.0228770275;
+    let g = (-0.250268 * xyz[0] + 1.204414 * xyz[1] + 0.045854 * xyz[2]) * 0.9852074783;
+    let b = (-0.002079 * xyz[0] + 0.048952 * xyz[1] + 0.953127 * xyz[2]) * 0.9285450587;
+    let padc = |c: f32| -> f32 {
+        let a = (0.6839903846_f32 * c.abs() / 100.0).powf(0.42);
+        c.signum() * 400.0 * a / (a + 27.13) + 0.1
+    };
+    let (pr, pg, pb) = (padc(r), padc(g), padc(b));
+    let a_resp = (2.0 * pr + pg + pb / 20.0 - 0.305) * 1.0003040046;
+    if a_resp <= 0.0 {
+        return 0.0;
+    }
+    let jj = 100.0 * (a_resp / 37.1690753022_f32).powf(0.69 * 1.9272135955);
+    (1.0 + 100.0 * 0.007) * jj / (1.0 + 0.007 * jj)
+}
+
+#[cfg(feature = "wgpu-backend")]
 fn build_gamut_state(
     device: &wgpu::Device,
     gp: &crate::GamutGpuParams<'_>,
     buf_b: &AuditBuffer,
     n_pixels: u32,
+    post_scan_mode: u32,
     backend: &WgpuBackend,
 ) -> GamutState {
     let pipe = backend.cached_pipeline(
@@ -9196,6 +9784,41 @@ fn build_gamut_state(
         Some([t, l, p]) => [t, l, p, 1.0],
         None => [0.0, 1.0, 1.0, 0.0],
     };
+    // Exact neutral fast-path ceiling: skips forward+inverse perceptual math for
+    // gray pixels (r == g == b in [0, neutral_l_cap]) ONLY when the full shader
+    // would take its exact early return (l_unchanged && d_in <= knee.x), guaranteeing
+    // 0-ULP parity across all stocks and knee settings.
+    let neutral_ok = gp.knee[1] >= gp.knee[0]
+        && ((gp.mode == 3 && gp.knee[0] >= 0.15)
+            || ((gp.mode == 1 || gp.mode == 2) && gp.knee[0] >= 0.05));
+    let neutral_l_cap = if neutral_ok {
+        let base_cap: f32 = if gp.mode == 3 { 0.92 } else { 0.98 };
+        match gp.lightness {
+            None => base_cap,
+            Some([t, _, _]) if t <= 0.0 => 0.0,
+            Some([t, _, _]) => {
+                let target_l = t * gp.l_white;
+                if gp.mode == 3 {
+                    let mut lo = 0.0_f32;
+                    let mut hi = base_cap;
+                    for _ in 0..24 {
+                        let mid = 0.5 * (lo + hi);
+                        if cam16ucs_neutral_jp(mid) <= target_l {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    (lo * 0.995).min(base_cap)
+                } else {
+                    let l_safe = (target_l * 0.995).clamp(0.0, 1.0);
+                    (l_safe * l_safe * l_safe).min(base_cap)
+                }
+            }
+        }
+    } else {
+        0.0
+    };
     let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
         label: Some("gamut_params"),
         contents: bytemuck::bytes_of(&GamutParams {
@@ -9203,9 +9826,9 @@ fn build_gamut_state(
             mode: gp.mode,
             n_l: gp.n_l,
             n_h: gp.n_h,
-            knee: [gp.knee[0], gp.knee[1], gp.knee[2], 0.0],
+            knee: [gp.knee[0], gp.knee[1], gp.knee[2], neutral_l_cap],
             lightness,
-            lspace: [gp.l_white, gp.l_min, gp.l_max, 0.0],
+            lspace: [gp.l_white, gp.l_min, gp.l_max, post_scan_mode as f32],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -9349,16 +9972,23 @@ impl NeutralGrainState {
 /// (free at this point — DIR's `density_curve_0` already overwrote
 /// buf_b's role).
 #[cfg(feature = "wgpu-backend")]
+#[inline]
+fn splitmix32_host(mut z: u32) -> u32 {
+    z = (z ^ (z >> 16)).wrapping_mul(0x85ebca6b);
+    z = (z ^ (z >> 13)).wrapping_mul(0xc2b2ae35);
+    z ^ (z >> 16)
+}
+
+#[cfg(feature = "wgpu-backend")]
 struct GrainState {
     microstructure: Option<GlareState>,
     grain_dispatch: DispatchJob,
     blur: Option<BlurJob>,
     blur_pipe_h: CachedPipelineRef,
     blur_pipe_v: CachedPipelineRef,
-    /// Keeps the sublayer curve/param storage buffers (axis, layers,
-    /// sl_params) alive for the exact CPU sublayer model; `None` for the
-    /// simple per-channel model.
-    _sublayer_bufs: Option<[AuditBuffer; 3]>,
+    /// Keeps the sublayer curve storage buffers (axis, layers) alive for the
+    /// exact CPU sublayer model; `None` for the simple per-channel model.
+    _sublayer_bufs: Option<[AuditBuffer; 2]>,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -9385,7 +10015,6 @@ fn build_grain_state(
                 wgpu::BufferBindingType::Uniform,
                 wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
                 wgpu::BufferBindingType::Storage { read_only: false },
             ],
         );
@@ -9408,6 +10037,8 @@ fn build_grain_state(
             tile_width: u32,
             full_width: u32,
             _pad3: u32,
+            sl_params: [[f32; 4]; 9],
+            seeds: [[u32; 4]; 3],
         }
         let uniform_mono = gp.monochrome
             && gp.density_min[0] == gp.density_min[1]
@@ -9418,6 +10049,14 @@ fn build_grain_state(
             && sl.sl_params[3..6] == sl.sl_params[6..9]
             && sl.axis.chunks_exact(4).all(|v| v[0] == v[1] && v[1] == v[2])
             && sl.layers.chunks_exact(4).all(|v| v[0] == v[1] && v[1] == v[2]);
+        let mut seeds = [[0u32; 4]; 3];
+        for ch in 0..3u32 {
+            let seed_ch = if gp.monochrome { 0u32 } else { ch };
+            for sub in 0..3u32 {
+                seeds[ch as usize][sub as usize] =
+                    splitmix32_host(seed_ch.wrapping_add(sub * 10).wrapping_add(gp.base_seed));
+            }
+        }
         let params = GrainLayersParams {
             n_pixels: n_pixels as u32,
             base_seed: gp.base_seed,
@@ -9438,26 +10077,29 @@ fn build_grain_state(
             tile_width: width,
             full_width: gp.full_width,
             _pad3: 0,
+            sl_params: sl.sl_params,
+            seeds,
         };
         let params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
             label: Some("grain_layers_params"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let axis_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
-            label: Some("grain_layers_axis"),
-            contents: bytemuck::cast_slice(&sl.axis),
-            usage: wgpu::BufferUsages::STORAGE,
+        let axis_bytes = bytemuck::cast_slice(&sl.axis);
+        let axis_buf = backend.tables.upload("grain_layers_axis", axis_bytes, || {
+            device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                label: Some("grain_layers_axis"),
+                contents: axis_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
         });
-        let layers_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
-            label: Some("grain_layers_layers"),
-            contents: bytemuck::cast_slice(&sl.layers),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let sl_params_buf = device.tile_constant(&wgpu::util::BufferInitDescriptor {
-            label: Some("grain_layers_sl_params"),
-            contents: bytemuck::cast_slice(&sl.sl_params[..]),
-            usage: wgpu::BufferUsages::STORAGE,
+        let layers_bytes = bytemuck::cast_slice(&sl.layers);
+        let layers_buf = backend.tables.upload("grain_layers_layers", layers_bytes, || {
+            device.tile_constant(&wgpu::util::BufferInitDescriptor {
+                label: Some("grain_layers_layers"),
+                contents: layers_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
         });
         let bg = device.audit_create_bind_group(&AuditBindGroupDescriptor {
             label: Some("grain_layers_bg"),
@@ -9477,10 +10119,6 @@ fn build_grain_state(
                 },
                 AuditBindGroupEntry {
                     binding: 3,
-                    resource: sl_params_buf.as_entire_binding(),
-                },
-                AuditBindGroupEntry {
-                    binding: 4,
                     resource: buf_a.as_entire_binding(),
                 },
             ],
@@ -9491,7 +10129,7 @@ fn build_grain_state(
                 pipeline: grain_pipe,
                 bg,
             },
-            Some([axis_buf, layers_buf, sl_params_buf]),
+            Some([axis_buf, layers_buf]),
         )
     } else {
         let grain_pipe = backend.cached_pipeline(
@@ -9916,7 +10554,7 @@ mod resident_dispatch_tests {
             assert!(gpu.try_preview_spatial_into(&p, &mut out, &mut || false).is_none());
             assert_eq!(gpu.thread_submits(), before);
             gpu.try_preview_spatial_into(&p, &mut out, &mut || true).unwrap();
-            assert_eq!(gpu.thread_submits(), before + 2);
+            assert_eq!(gpu.thread_submits(), before + 1);
             for sy in 0..rh {
                 for sx in 0..rw {
                     let mut sum = [0f32;3];
@@ -11958,7 +12596,7 @@ mod resident_dispatch_tests {
             let name=path.file_name().unwrap().to_str().unwrap();
             if name=="max_reduce.wgsl" {
                 assert!(source.contains("@workgroup_size(256)"));
-                assert!(source.contains("wid.x * 2048u + local * 8u"));
+                assert!(source.contains("wid.x * 2048u"));
                 reductions+=1;
             } else if name=="preview_front_max.wgsl" {
                 // One scalar result per workgroup. Each lane consumes

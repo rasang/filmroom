@@ -35,6 +35,24 @@ impl DeviceTables {
     }
 
     #[cfg(not(feature = "resource-audit"))]
+    fn find_parts(&self, slot: &'static str, parts: &[&[u8]]) -> Option<AuditBuffer> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let entries = self.entries.lock().unwrap();
+        let (saved, buffer) = entries.get(slot)?;
+        if saved.len() != total {
+            return None;
+        }
+        let mut offset = 0usize;
+        for part in parts {
+            if &saved[offset..offset + part.len()] != *part {
+                return None;
+            }
+            offset += part.len();
+        }
+        Some(buffer.clone())
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
     fn remember(&self, slot: &'static str, key: Vec<u8>, buffer: &AuditBuffer) {
         self.entries
             .lock()
@@ -44,6 +62,10 @@ impl DeviceTables {
 
     #[cfg(feature = "resource-audit")]
     fn find(&self, _: &'static str, _: &[u8]) -> Option<AuditBuffer> {
+        None
+    }
+    #[cfg(feature = "resource-audit")]
+    fn find_parts(&self, _: &'static str, _: &[&[u8]]) -> Option<AuditBuffer> {
         None
     }
     #[cfg(feature = "resource-audit")]
@@ -60,6 +82,7 @@ impl DeviceTables {
             "tc_lut" | "tc_lut_mono" => 1024 * 1024,
             "gamut_cmax" => 512 * 1024,
             "scan_mono1d" => 64 * 1024,
+            "film_curves" | "print_curves" | "dir_density_curves_0" | "grain_layers_layers" => 64 * 1024,
             _ => 32 * 1024,
         };
         if key.len() > limit {
@@ -70,6 +93,32 @@ impl DeviceTables {
         }
         let buffer = create();
         self.remember(slot, key.to_vec(), &buffer);
+        buffer
+    }
+
+    pub(super) fn upload_parts(
+        &self,
+        slot: &'static str,
+        parts: &[&[u8]],
+        create: impl FnOnce() -> AuditBuffer,
+    ) -> AuditBuffer {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let limit = match slot {
+            "scan_mono1d" => 64 * 1024,
+            _ => 32 * 1024,
+        };
+        if total > limit {
+            return create();
+        }
+        if let Some(buffer) = self.find_parts(slot, parts) {
+            return buffer;
+        }
+        let buffer = create();
+        let mut key = Vec::with_capacity(total);
+        for part in parts {
+            key.extend_from_slice(part);
+        }
+        self.remember(slot, key, &buffer);
         buffer
     }
 
@@ -264,14 +313,15 @@ impl WgpuBackend {
                 ("scan_pchip", "scan_bands")
             }
         };
-        let mut bands = Vec::with_capacity(wavelengths);
-        for i in 0..wavelengths {
+        let mut bands_arr = [[0.0f32; 8]; spektrafilm_math::spectral::CMF_X.len()];
+        let bands = &mut bands_arr[..wavelengths];
+        for (i, slot_band) in bands.iter_mut().enumerate() {
             let j = i * 3;
             let response = match projection {
                 Projection::Print { sensitivity: s, .. } => [s[j], s[j + 1], s[j + 2]],
                 Projection::Scan { .. } => [CMF_X[i], CMF_Y[i], CMF_Z[i]],
             };
-            bands.push([
+            *slot_band = [
                 dyes[j],
                 dyes[j + 1],
                 dyes[j + 2],
@@ -280,7 +330,7 @@ impl WgpuBackend {
                 response[1],
                 response[2],
                 light[i],
-            ]);
+            ];
         }
         if bands
             .iter()
@@ -290,8 +340,7 @@ impl WgpuBackend {
         {
             return None;
         }
-        let band_data: &[u8] = cast_slice(&bands);
-        let key = [bytes_of(&params), band_data].concat();
+        let band_data: &[u8] = cast_slice(bands);
         let packed = self.tables.upload(light_slot, band_data, || {
             self.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -302,7 +351,7 @@ impl WgpuBackend {
         });
         const LUT: &str = include_str!("../../spektrafilm-shaders/wgsl/spectral_lut.wgsl");
         const SLOPES: &str = include_str!("../../spektrafilm-shaders/wgsl/spectral_slopes.wgsl");
-        let table = if let Some(existing) = self.tables.find(slot, &key) {
+        let table = if let Some(existing) = self.tables.find_parts(slot, &[bytes_of(&params), band_data]) {
             existing
         } else {
             let storage = |label, size| {
@@ -336,11 +385,11 @@ impl WgpuBackend {
             #[cfg(not(feature = "resource-audit"))]
             pending.push(PendingGrid {
                 slot,
-                key,
+                key: [bytes_of(&params), band_data].concat(),
                 buffer: buffer.clone(),
             });
             #[cfg(feature = "resource-audit")]
-            let _ = (pending, slot, key);
+            let _ = (pending, slot);
             buffer
         };
         params.bake = 0;
@@ -589,10 +638,11 @@ impl WgpuBackend {
         if !(high > low) {
             return false;
         }
-        let mut bands = Vec::with_capacity(wavelengths);
-        for i in 0..wavelengths {
+        let mut bands_arr = [[0.0f32; 8]; spektrafilm_math::spectral::CMF_X.len()];
+        let bands = &mut bands_arr[..wavelengths];
+        for (i, slot_band) in bands.iter_mut().enumerate() {
             let j = i * 3;
-            bands.push([
+            *slot_band = [
                 dyes[j],
                 dyes[j + 1],
                 dyes[j + 2],
@@ -601,12 +651,12 @@ impl WgpuBackend {
                 CMF_Y[i],
                 CMF_Z[i],
                 light[i],
-            ]);
+            ];
         }
         if bands.iter().flatten().any(|x| !x.is_finite()) {
             return false;
         }
-        let band_data: &[u8] = cast_slice(&bands);
+        let band_data: &[u8] = cast_slice(bands);
         let packed = self.tables.upload("scan_bands", band_data, || {
             self.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -615,20 +665,16 @@ impl WgpuBackend {
                     usage: wgpu::BufferUsages::STORAGE,
                 })
         });
-        let key = [
-            &low.to_le_bytes()[..],
-            &high.to_le_bytes()[..],
-            &norm.to_le_bytes()[..],
-            band_data,
-        ]
-        .concat();
-        let knots_buf = self.tables.upload("scan_mono1d", &key, || {
+        let low_b = low.to_le_bytes();
+        let high_b = high.to_le_bytes();
+        let norm_b = norm.to_le_bytes();
+        let knots_buf = self.tables.upload_parts("scan_mono1d", &[&low_b, &high_b, &norm_b, band_data], || {
             let mut samples = [[0.0f64; 3]; N];
             let step = (high as f64 - low as f64) / (N - 1) as f64;
             for (idx, out) in samples.iter_mut().enumerate() {
                 let d_scalar = low as f64 + idx as f64 * step;
                 let mut sum = [0.0f64; 3];
-                for b in &bands {
+                for b in bands.iter() {
                     let d = d_scalar * (b[0] as f64 + b[1] as f64 + b[2] as f64) + b[3] as f64;
                     let lt = 10.0f64.powf(-d) * b[7] as f64;
                     sum[0] += lt * b[4] as f64;

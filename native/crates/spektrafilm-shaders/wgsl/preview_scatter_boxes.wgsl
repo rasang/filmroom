@@ -10,6 +10,13 @@ struct Params {
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
 
+fn pixel_nonfinite(x: u32, y: u32) -> bool {
+    let i = (y * p.in_w + x) * 3u;
+    let exponent = vec3<u32>(0x7f800000u);
+    let rgb = vec3<f32>(src[i], src[i + 1u], src[i + 2u]);
+    return any((bitcast<vec3<u32>>(rgb) & exponent) == exponent);
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= p.out_w || gid.y >= p.out_h { return; }
@@ -17,23 +24,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cy = p.top + 4u * gid.y;
     let right = min(cx + 4u, p.left + p.width);
     let bottom = min(cy + 4u, p.top + p.height);
-    let x0 = select(cx, 0u, gid.x == 0u);
-    let y0 = select(cy, 0u, gid.y == 0u);
-    let x1 = select(right, p.in_w, gid.x + 1u == p.out_w);
-    let y1 = select(bottom, p.in_h, gid.y + 1u == p.out_h);
-    let o = (gid.y * p.out_w + gid.x) * 3u;
+    let tid = gid.y * p.out_w + gid.x;
+    let n_threads = p.out_w * p.out_h;
+    let o = tid * 3u;
+    let exponent = vec3<u32>(0x7f800000u);
     var sum = vec3<f32>(0.0);
     var invalid = false;
-    for (var y = y0; y < y1; y++) {
-        for (var x = x0; x < x1; x++) {
+    for (var y = cy; y < bottom; y++) {
+        for (var x = cx; x < right; x++) {
             let i = (y * p.in_w + x) * 3u;
             let rgb = vec3<f32>(src[i], src[i + 1u], src[i + 2u]);
-            let exponent = vec3<u32>(0x7f800000u);
             invalid = invalid || any((bitcast<vec3<u32>>(rgb) & exponent) == exponent);
-            if x >= cx && x < right && y >= cy && y < bottom {
-                sum += rgb;
-            }
+            sum += rgb;
         }
+    }
+    // Validate every halo pixel in uniform, coalesced strided strips across all
+    // output threads (avoids 361x corner-thread divergence while checking 100% of halo).
+    let top_n = p.top * p.in_w;
+    for (var k = tid; k < top_n; k += n_threads) {
+        if pixel_nonfinite(k % p.in_w, k / p.in_w) { invalid = true; }
+    }
+    let bot_y = p.top + p.height;
+    let bot_n = (p.in_h - bot_y) * p.in_w;
+    for (var k = tid; k < bot_n; k += n_threads) {
+        if pixel_nonfinite(k % p.in_w, bot_y + k / p.in_w) { invalid = true; }
+    }
+    let left_n = p.height * p.left;
+    for (var k = tid; k < left_n; k += n_threads) {
+        if pixel_nonfinite(k % p.left, p.top + k / p.left) { invalid = true; }
+    }
+    let right_x = p.left + p.width;
+    let right_w = p.in_w - right_x;
+    let right_n = p.height * right_w;
+    for (var k = tid; k < right_n; k += n_threads) {
+        if pixel_nonfinite(right_x + k % right_w, p.top + k / right_w) { invalid = true; }
     }
     let count = (right - cx) * (bottom - cy);
     // WGSL division can vary by several ulps. Match the Rust renderer's

@@ -35,12 +35,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = (x_scaled - params.x_min / params.gamma) / (step / params.gamma);
 
         var result: f32;
-        if t <= 0.0 {
+        if n < 2u || !(t > 0.0) {
             result = density_table[c];
         } else if t >= f32(n - 1u) {
             result = density_table[(n - 1u) * 3u + c];
         } else {
-            let i = u32(t);
+            let i = min(u32(max(floor(t), 0.0)), n - 2u);
             let frac = t - f32(i);
             let y0 = density_table[i * 3u + c];
             let y1 = density_table[(i + 1u) * 3u + c];
