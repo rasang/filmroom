@@ -153,6 +153,84 @@ class FilmPickerPreviewHostTest {
         } finally { grid.close() }
     }
 
+    @Test fun reducedSaturationNeverFlashesTheDefaultStockBeforeRefinementOrOnReopen() {
+        val original = image(0xffcf4519.toInt())
+        val main = image(0xff70514d.toInt())
+        val result = 0xff594573.toInt()
+        val cache = FilmPickerCache()
+        val calls = CopyOnWriteArrayList<EditorState>()
+        val renderer = object : FilmPickerRefiner {
+            override fun meter(method: String) = null
+            override fun interrupt() = Unit
+            override suspend fun render(params: EditorState): Bitmap {
+                calls.add(params)
+                return image(result)
+            }
+        }
+        fun open(p: EditorState, cards: List<FilmStockCard>): FilmPickerPreviews {
+            val photo = FilmPickerPhoto(original, 48, 32, p, main, renderer, cache = cache) { id ->
+                p.selectFilm(id, "kodak_portra_endura", "print", "kodak_portra_endura")
+            }
+            return FilmPickerPreviews(app.assets, photo).also { it.show(cards, cards.size) }
+        }
+        val p = editor.copy(saturation = .52f, brightness = -.18f)
+        val selected = FilmStockCard(app, portra)
+        val color = FilmStockCard(app, gold)
+        val grid = open(p, listOf(selected, color))
+        val exact: Bitmap
+        try {
+            waitFor { selected.thumbnail != null && color.waitingForNative }
+            assertNull(color.thumbnail)
+            assertTrue(calls.isEmpty())
+            assertEquals(main.getPixel(0, 0), selected.thumbnail!!.getPixel(60, 60))
+            grid.refineVisible()
+            waitFor { color.hasRefinedThumbnail }
+            exact = color.thumbnail!!
+            assertEquals(result, exact.getPixel(60, 60))
+            assertFalse(color.waitingForNative)
+            assertEquals(p.selectFilm(gold, "kodak_portra_endura", "print", "kodak_portra_endura"), calls.single())
+        } finally { grid.close() }
+
+        val restored = FilmStockCard(app, gold)
+        val same = open(p, listOf(restored))
+        try {
+            waitFor { restored.hasRefinedThumbnail }
+            assertSame(exact, restored.thumbnail)
+            same.refineVisible()
+            assertEquals(1, calls.size)
+        } finally { same.close() }
+
+        val changed = FilmStockCard(app, gold)
+        val different = open(p.copy(saturation = .7f), listOf(changed))
+        try {
+            waitFor { changed.waitingForNative }
+            assertNull(changed.thumbnail)
+        } finally { different.close() }
+    }
+
+    @Test fun bothCubesRespectEffectiveDirWhileSilverAndOmittedFilmIgnoreColorSaturation() {
+        fun checkDraft(p: EditorState, id: String, available: Boolean) {
+            val card = FilmStockCard(app, id)
+            val grid = FilmPickerPreviews(app.assets, snapshot(p))
+            try {
+                grid.show(listOf(card), 1)
+                waitFor { card.thumbnail != null || card.waitingForNative }
+                assertEquals(id, available, card.thumbnail != null)
+                assertEquals(id, !available, card.waitingForNative)
+            } finally { grid.close() }
+        }
+        val reduced = editor.copy(saturation = .52f)
+        checkDraft(reduced.copy(printExposureEv = .5f), gold, false)
+        checkDraft(reduced, slide, false)
+        checkDraft(reduced.copy(dirInterLayer = 0f), bw, true)
+        checkDraft(reduced.copy(dirAmount = 0f), "none", true)
+        checkDraft(editor.copy(saturation = .5f, dirAmount = 2f), gold, true)
+        checkDraft(editor.copy(dirAmount = .5f), gold, false)
+        checkDraft(editor.copy(dirSameLayer = .5f), bw, false)
+        checkDraft(editor.copy(dirInterLayer = .5f), slide, false)
+        checkDraft(editor.copy(dirDiffusionUm = 50f), gold, false)
+    }
+
     @Test fun aLateMainFrameWinsAndOnlyReplacesTheSelectedCard() {
         val photo = snapshot()
         val cards = listOf(portra,gold).map { FilmStockCard(app,it) }

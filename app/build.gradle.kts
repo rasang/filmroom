@@ -205,6 +205,10 @@ val verifyPreviewContinuity by tasks.registering(Test::class) {
         "dev.filmroom.roi.OriginalRegionPlanTest",
         "dev.filmroom.roi.OriginalPrefetchTest",
         "dev.filmroom.roi.DirectOriginalHostTest",
+        "dev.filmroom.ui.ZoomFrameDrawingHostTest",
+        "dev.filmroom.ui.FilmPickerPreviewHostTest",
+        "dev.filmroom.ui.FilmPickerIdleRecoveryHostTest",
+        "dev.filmroom.PlainCropPipelineHostTest",
         "dev.filmroom.PreviewSchedulingHostTest",
         "dev.filmroom.PreviewTrialTest",
     ), classesPerFork = 3)

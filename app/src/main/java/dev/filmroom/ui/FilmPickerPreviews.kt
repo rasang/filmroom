@@ -91,6 +91,18 @@ internal class PickerExposure(ev: Double) {
     }
 }
 
+/** Both picker cubes bake the stock's default DIR response. Saturation changes
+ * the inhibitor matrix during development, so even zero does not mean greyscale.
+ * Keep the roll artwork until the real render when that response differs. */
+private fun EditorState.supportsPickerDirDraft(): Boolean {
+    if (!hasFilm) return true
+    // The cubes suppress spatial diffusion. Only the default approximation and
+    // explicitly disabled diffusion can use them.
+    if (dirSameLayer != 1f || (dirDiffusionUm != 20f && dirDiffusionUm != 0f)) return false
+    if (isMonochromeFilm) return dirAmount == 1f
+    return dirInterLayer == 1f && saturation.toDouble() * dirAmount.toDouble() == 1.0
+}
+
 /** A cheap viewport pass, the editor's own frame and a single idle worker.
  * Updates are serialized on Main; newer main frames always outrank both small renders. */
 internal class FilmPickerPreviews(private val assets: AssetManager, private val photo: FilmPickerPhoto) {
@@ -155,9 +167,11 @@ internal class FilmPickerPreviews(private val assets: AssetManager, private val 
                         val image = withContext(Dispatchers.Default) {
                             if (selected != null) photo.tile(selected, EDGE, cropped = photo.currentFrameCropped)
                             else {
+                                val candidate = photo.candidate(id)
+                                if (!candidate.supportsPickerDirDraft()) return@withContext null
                                 val source = worker ?: prepare().also { worker = it }
                                 ensureActive()
-                                source.make(photo.candidate(id))
+                                source.make(candidate)
                             }
                         }
                         ensureActive()
