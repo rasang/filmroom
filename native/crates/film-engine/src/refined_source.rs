@@ -34,7 +34,7 @@ fn read_rows(file: &mut File, offset: usize, rows: &mut [f32]) -> io::Result<()>
 // their union and carry the shared boundary row forward. Sparse grids keep
 // the original pair reads, avoiding extra bytes from the intervening rows.
 // Reserve the largest permitted x-coordinate table in the same scratch budget.
-const X_TABLE:usize=3072*std::mem::size_of::<(usize,usize,f32)>();
+const X_TABLE:usize=3072*std::mem::size_of::<(usize,usize,f32,f32)>();
 fn band_size(width:usize, height:usize, output:usize)->usize {
     if height>output*2 {return 1;}
     ((1024*1024-X_TABLE)/(width*12*2)).clamp(1,8)
@@ -47,11 +47,11 @@ fn resample_mmap(
     h: usize,
     tw: usize,
     th: usize,
-    xs: &[(usize, usize, f32)],
+    xs: &[(usize, usize, f32, f32)],
     dst: &mut [f32],
     active: &mut impl FnMut() -> bool,
 ) -> Option<io::Result<()>> {
-    use rayon::prelude::*;
+    use spektrafilm_gpu::PreviewBands;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -90,46 +90,63 @@ fn resample_mmap(
         }
     }
     let _guard = Guard(ptr, file_bytes);
-    unsafe {
-        let advice = if th.saturating_mul(2) >= h {
-            libc::MADV_SEQUENTIAL
-        } else {
-            libc::MADV_RANDOM
-        };
-        let _ = libc::madvise(ptr, file_bytes, advice);
+    // Restrict read-ahead to dense downsampling. Sparse grids still read
+    // adjacent row pairs, so MADV_RANDOM would serialize many small faults.
+    let dense = th * 4 >= h;
+    if dense {
+        unsafe { libc::madvise(ptr, file_bytes, libc::MADV_SEQUENTIAL); }
     }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = if page > 0 {page as usize} else {0};
+    let mut retired = 0;
     // SAFETY: pointer alignment and file_bytes == w*h*12 (multiple of 4) were verified above.
     let src = unsafe { std::slice::from_raw_parts(ptr as *const f32, file_bytes / 4) };
     let stride = w * 3;
     let out_stride = tw * 3;
     const CHUNK_ROWS: usize = 64;
-    let parallel = rayon::current_num_threads() > 1;
+    let bands = PreviewBands::for_pixels(tw * th);
+    let row_offset = |y| super::source_preview::coord(y, h, th).0 * stride * 4;
+    let advise = |start: usize, end: usize, mode| {
+        if start < end && end <= file_bytes && page > 0 {
+            // This read-only mapping remains live for the entire loop.
+            let aligned = start - start % page;
+            unsafe { libc::madvise(ptr.add(aligned), end - aligned, mode); }
+        }
+    };
     for (chunk_idx, chunk) in dst.chunks_mut(CHUNK_ROWS * out_stride).enumerate() {
         if !active() {
             return Some(Err(io::ErrorKind::Interrupted.into()));
         }
         let y0 = chunk_idx * CHUNK_ROWS;
+        let next = y0 + chunk.len() / out_stride;
+        if !dense {
+            // Prefetch only the two rows needed at each position. The last
+            // pair is clamped to the verified file length.
+            for y in next..(next + CHUNK_ROWS).min(th) {
+                let start = row_offset(y);
+                advise(start, (start + 2 * stride * 4).min(file_bytes), libc::MADV_WILLNEED);
+            }
+        }
         let nonfinite = AtomicBool::new(false);
-        let process_row = |(dy, row): (usize, &mut [f32])| {
-            let y = y0 + dy;
-            let (lo, hi, t) = super::source_preview::coord(y, h, th);
-            let a = &src[lo * stride..(lo + 1) * stride];
-            let b = &src[hi * stride..(hi + 1) * stride];
-            for (&(l, r, s), out) in xs.iter().zip(row.chunks_exact_mut(3)) {
-                for c in 0..3 {
-                    let p = a[l + c] * (1. - s) + a[r + c] * s;
-                    let q = b[l + c] * (1. - s) + b[r + c] * s;
-                    out[c] = p * (1. - t) + q * t;
-                }
+        let rows_per = (next-y0).div_ceil(bands.stripes());
+        let work = chunk.chunks_mut(rows_per*out_stride).enumerate().collect();
+        bands.run_many(work, |(index, strip)| {
+            for (dy,row) in strip.chunks_exact_mut(out_stride).enumerate() {
+                let y = y0 + index*rows_per + dy;
+                let (lo,hi,t) = super::source_preview::coord(y, h, th);
+                let a = &src[lo * stride..(lo+1)*stride];
+                let b = &src[hi * stride..(hi+1)*stride];
+                if !sample_row(a,b,xs,t,row) { nonfinite.store(true, Ordering::Relaxed); }
             }
-            if !spektrafilm_gpu::finite_f32(row) {
-                nonfinite.store(true, Ordering::Relaxed);
+        });
+        // All bands are joined. Retire whole consumed pages in bounded windows
+        // without dropping the shared boundary row from the next interval.
+        if next < th && page > 0 {
+            let offset = row_offset(next) / page * page;
+            if offset.saturating_sub(retired) >= 16*1024*1024 {
+                advise(retired, offset, libc::MADV_DONTNEED);
+                retired = offset;
             }
-        };
-        if parallel && chunk.len() >= out_stride * 4 {
-            chunk.par_chunks_exact_mut(out_stride).enumerate().for_each(process_row);
-        } else {
-            chunk.chunks_exact_mut(out_stride).enumerate().for_each(process_row);
         }
         if nonfinite.load(Ordering::Relaxed) {
             return Some(Err(invalid()));
@@ -139,6 +156,46 @@ fn resample_mmap(
         return Some(Err(io::ErrorKind::Interrupted.into()));
     }
     Some(Ok(()))
+}
+
+/// Both the mapped and read-at paths use the exact old interpolation order.
+/// Include the zero-weight neighbours: 0 * NaN must still reject the frame.
+#[inline]
+fn sample_row(a: &[f32], b: &[f32], xs: &[(usize,usize,f32,f32)], t:f32, row:&mut [f32]) -> bool {
+    let inv_t = 1. - t;
+    let mut finite = true;
+    for (&(l,r,inv_s,s), out) in xs.iter().zip(row.chunks_exact_mut(3)) {
+        #[cfg(all(target_arch="aarch64", target_feature="neon"))]
+        if l.max(r).saturating_add(4) <= a.len().min(b.len()) {
+            use core::arch::aarch64::*;
+            // SAFETY: both unaligned four-float loads fit in *each* source
+            // row. The extra lane never reaches output or validation. At
+            // the right edge the three-component scalar path remains exact.
+            let mut lanes = [0f32; 4];
+            unsafe {
+                let blend = |src: &[f32]| {
+                    let left = vld1q_f32(src.as_ptr().add(l));
+                    let right = vld1q_f32(src.as_ptr().add(r));
+                    vaddq_f32(vmulq_n_f32(left, inv_s), vmulq_n_f32(right, s))
+                };
+                let v = vaddq_f32(vmulq_n_f32(blend(a), inv_t), vmulq_n_f32(blend(b), t));
+                vst1q_f32(lanes.as_mut_ptr(), v);
+            }
+            out.copy_from_slice(&lanes[..3]);
+            finite &= lanes[0].is_finite() && lanes[1].is_finite() && lanes[2].is_finite();
+            continue;
+        }
+        let (al,ar) = (&a[l..l+3], &a[r..r+3]);
+        let (bl,br) = (&b[l..l+3], &b[r..r+3]);
+        for c in 0..3 {
+            let p = al[c]*inv_s + ar[c]*s;
+            let q = bl[c]*inv_s + br[c]*s;
+            let v = p*inv_t + q*t;
+            finite &= v.is_finite();
+            out[c] = v;
+        }
+    }
+    finite
 }
 
 pub(super) fn resample(
@@ -153,7 +210,7 @@ pub(super) fn resample(
     let stride=w*3;
     let xs: Vec<_>=(0..tw).map(|i| {
         let (a,b,t)=super::source_preview::coord(i,w,tw);
-        (3*a,3*b,t)
+        (3*a,3*b,1.-t,t)
     }).collect();
     #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
     if let Some(res) = resample_mmap(&file, w, h, tw, th, &xs, dst, &mut active) {
@@ -183,14 +240,7 @@ pub(super) fn resample(
         let b=&rows[bottom..bottom+stride];
         // Preserve LinearSpool.rows' f64 pixel centres, f32 operation order,
         // zero-weight neighbours, negative values and unclipped highlights.
-        for (&(l,r,s),out) in xs.iter().zip(row.chunks_exact_mut(3)) {
-            for c in 0..3 {
-                let p=a[l+c]*(1.-s)+a[r+c]*s;
-                let q=b[l+c]*(1.-s)+b[r+c]*s;
-                out[c]=p*(1.-t)+q*t;
-            }
-        }
-        if !spektrafilm_gpu::finite_f32(row) { return Err(invalid()); }
+        if !sample_row(a,b,&xs,t,row) { return Err(invalid()); }
     }
     if !active() { return Err(io::ErrorKind::Interrupted.into()); }
     Ok(())
@@ -227,7 +277,8 @@ mod tests {
     fn source_matches_clamped_linear_interpolation_bit_for_bit() {
         let path=std::env::temp_dir().join(format!("refined-{}-rows",std::process::id()));
         for (w,h,tw,th) in [(1,1,1,1),(1,19,1,8),(59,1,41,1),(11,13,11,13),(39,41,34,30),
-                            (61,63,31,32),(97,103,15,16),(53,57,1,1),(41,88,17,44),(57,89,24,44),(51,141,31,137),(153,150,123,104)] {
+                            (61,63,31,32),(97,103,15,16),(53,57,1,1),(41,88,17,44),(57,89,24,44),(51,141,31,137),(153,150,123,104),
+                            (512,512,256,64),(513,517,257,129),(1025,1027,301,259)] {
             let src:Vec<f32>=(0..w*h*3).map(|i|match i%7 {
                 0=>-0.0,1=>-0.38,2=>4.2,3=>f32::from_bits(1),_=> (i%99) as f32/88.0,
             }).collect();
@@ -248,6 +299,24 @@ mod tests {
                 }
             }}
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_source_rejects_invalid_neighbors_and_stops_between_strips() {
+        let path=std::env::temp_dir().join(format!("refined-{}-mapped",std::process::id()));
+        let mut src = vec![0.25f32; 513*513*3];
+        let mut dst = vec![0.; src.len()];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            src[3] = bad;
+            std::fs::write(&path,bytemuck::cast_slice(&src)).unwrap();
+            assert!(resample(&path,[513,513],[513,513],&mut dst,||true).is_err());
+        }
+        src[3] = 4.0;
+        std::fs::write(&path,bytemuck::cast_slice(&src)).unwrap();
+        let mut calls = 0;
+        let error=resample(&path,[513,513],[513,513],&mut dst,||{calls+=1; calls<2}).unwrap_err();
+        assert_eq!(error.kind(),std::io::ErrorKind::Interrupted);
         std::fs::remove_file(path).unwrap();
     }
 

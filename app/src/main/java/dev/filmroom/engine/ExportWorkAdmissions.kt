@@ -43,6 +43,16 @@ internal object ExportWorkAdmissions {
     val active=admission.active
     // Do not broaden active: it drives interactive scientific refinement policy.
     val prewarmBlocked:Boolean get()=active.value || queueActivity.active
+    // A visible zoom may be requested after the native lease ends but while
+    // publication still owns the queue. Registration before observation prevents
+    // losing the last release. The viewport coroutine owns cancellation.
+    suspend fun awaitQueueRelease() {
+        while (true) {
+            val ticket=NativeWorkReservations.idleChanges.ticket()
+            if (!prewarmBlocked) return
+            ticket.awaitChange()
+        }
+    }
     // An encoded cache hit may occupy the queue without any native lease.
     // Notify after the activity count / active flag actually clears.
     suspend fun <T> withQueueActivity(work:suspend ()->T):T =

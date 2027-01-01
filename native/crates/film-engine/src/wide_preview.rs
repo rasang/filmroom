@@ -142,6 +142,18 @@ impl Area {
         Self{x,y,w:self.end_x().div_ceil(4)-x,h:self.end_y().div_ceil(4)-y}
     }
 
+    /// Join adjacent full 4×4 box cells only outside the already decoded
+    /// center. Reuse the exact input extent charged by the selected plan.
+    fn joined_boxes(self, next:Self, full:[u32;2], source:Self, halo:u32, side:u32)->Option<Self> {
+        if self.end_x()!=next.x || self.y!=next.y || self.h!=next.h {return None;}
+        let joined = Self{x:self.x*4,y:self.y*4,
+            w:(next.end_x()*4).min(full[0])-self.x*4,
+            h:(self.end_y()*4).min(full[1])-self.y*4};
+        let expanded=joined.expand(halo,full);
+        (joined.clip(source).len()==0 && expanded.w<=side && expanded.h<=side
+            && expanded.len()<=1024*1024).then_some(joined)
+    }
+
     // Both inputs are absolute 4x-aligned apart from a real image edge.
     // Only trim a whole strip: the remainder must still be a single GPU
     // scatter job. Never trade a tiny overlap for multiple extra submissions.
@@ -371,16 +383,16 @@ impl Cache {
     // This cache is private to a single source stamp, pipeline and optical
     // field. It is never handed to a different session or a different grade.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn region(&mut self, pipe:&Pipeline, gpu:&WgpuBackend, fields:&CheckedPreviewFields<DiffusionScatteredFields>,
+    pub(crate) fn region(&mut self, pipe:&spektrafilm_core::pipeline::FrozenPipeline, gpu:&WgpuBackend, fields:&CheckedPreviewFields<DiffusionScatteredFields>,
         full:[u32;2], [x,y,w,h]:[u32;4], continuation:&mut Option<Continuation>, read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool) -> Option<Vec<f32>> {
         if w==0 || h==0 || x.checked_add(w)?>full[0] || y.checked_add(h)?>full[1]
             || u64::from(w)*u64::from(h)>crate::gpu_export::ZOOM_DISPATCH_PIXELS {return None;}
-        self.assemble(pipe,gpu,fields,fields.camera_field(),full,Area{x,y,w,h},continuation,read,check)
+        self.assemble(pipe,Some(pipe),gpu,fields,fields.camera_field(),full,Area{x,y,w,h},continuation,read,check)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn assemble(&mut self,pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScatteredFields,
+    fn assemble(&mut self,pipe:&Pipeline,frozen:Option<&spektrafilm_core::pipeline::FrozenPipeline>,gpu:&WgpuBackend,fields:&DiffusionScatteredFields,
         field_proof:Option<PreviewCameraField<'_>>,full:[u32;2],dest:Area,continuation:&mut Option<Continuation>,read:&mut dyn FnMut([u32;4],PreviousSource)->Option<Vec<f32>>,
         check:&mut dyn FnMut()->bool)->Option<Vec<f32>> {
         // An original session may already own its print field. Its log-only
@@ -440,7 +452,11 @@ impl Cache {
             .or_else(|| (hd_ordinary && v18).then_some(side))
             .map(|s|gpu.export_tile_scope(u64::from(s).pow(2)));
         let pinned=(!physical && v18).then(||pipe.pinned_export_pipeline(full[0],full[1])).flatten();
-        let session=pinned.as_ref().unwrap_or(pipe).export_session();
+        let session=match (pinned.as_ref(), frozen) {
+            (Some(p), _) => p.export_session(),
+            (None, Some(owner)) => owner.export_session(),
+            _ => pipe.export_session(),
+        };
         let mut pass=Pass{pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
             v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None,
@@ -510,7 +526,7 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
     let checked=if crate::preview_experiment::transport() {
         fields.camera.as_ref().filter(|cam|cam.disk.is_none()).and_then(|cam|PreviewCameraField::new(&cam.field))
     } else {None};
-    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut None,&mut |[x,y,w,h],prior|{
+    cache.assemble(pipe,None,gpu,fields,checked,full,frame,&mut None,&mut |[x,y,w,h],prior|{
         let r=Area{x,y,w,h};
         let need=r.len()*3;
         let mut pixels=if let Some((_,mut buf))=prior {
@@ -595,8 +611,9 @@ impl Pass<'_> {
     fn scatter(&mut self,cell:Area,boxes:bool)->Option<Vec<f32>> {
         #[cfg(not(feature = "resource-audit"))]
         {
+            // Physical and scatter calls are serialized. Keep the bounded
+            // GPU slot pool, but retire CPU packing before input allocation.
             self.packed_scratch = Vec::new();
-            self.gpu.release_physical_surfaces();
         }
         let r=cell.expand(self.scatter_halo,self.full);
         let input=self.input(r)?;
@@ -652,9 +669,27 @@ impl Pass<'_> {
         let missing=if pin {
             self.boxes.collect_misses(&mut cells,self.check,&mut copy)?
         } else {Vec::new()};
-        for b in missing.into_iter().chain(cells) {
+        let mut todo = missing.into_iter().chain(cells).peekable();
+        while let Some(b) = todo.next() {
             if !(self.check)() {return None;}
             if pin || self.boxes.get(b).is_none() {
+                if self.transport && self.geometry {
+                    if let Some(next) = todo.peek().copied() {
+                        if let Some(joined) = b.joined_boxes(next,self.full,source,self.scatter_halo,self.side) {
+                            let data = self.scatter(joined,true)?;
+                            todo.next();
+                            for cell in [b,next] {
+                                if !(self.check)() {return None;}
+                                let mut rgb = zeros(cell.len()*3)?;
+                                copy_rgb(&data,joined.quarter(),&mut rgb,cell);
+                                copy(cell,&rgb);
+                                self.work.box_pixels+=cell.len() as u64;
+                                self.boxes.put(cell,rgb,self.schedule.box_bytes);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let cell=Area { x:b.x*4, y:b.y*4, w:(b.w*4).min(self.full[0]-b.x*4),
                     h:(b.h*4).min(self.full[1]-b.y*4) };
                 // The center already has full-resolution ScatteredRaw. Reuse
@@ -1549,5 +1584,29 @@ mod tests {
         cache.clear();
         assert_eq!(cache.log.bytes+cache.boxes.bytes,0);
         assert!(cache.empty());
+    }
+}
+
+#[test]
+fn merged_box_strips_keep_edges_and_reject_excess_halo_or_center() {
+    let a=Area{x:0,y:4,w:37,h:101};
+    let b=Area{x:37,y:4,w:49,h:101};
+    let center=Area{x:0,y:430,w:300,h:50};
+    let full=[341,480];
+    let joined=a.joined_boxes(b,full,center,20,480).unwrap();
+    assert_eq!(joined,Area{x:0,y:16,w:341,h:404});
+    assert!(a.joined_boxes(b,full,center,20,439).is_none());
+    assert!(a.joined_boxes(b,full,Area{y:419,..center},20,480).is_none());
+    assert!(a.joined_boxes(Area{x:38,..b},full,center,20,480).is_none());
+    let q=joined.quarter();
+    let source:Vec<f32>=(0..q.len()*3).map(|i|i as f32).collect();
+    for cell in [a,b] {
+        let mut rgb=vec![0.;cell.len()*3];
+        copy_rgb(&source,q,&mut rgb,cell);
+        for y in cell.y..cell.end_y() {
+            for x in cell.x..cell.end_x() {
+                for c in 0..3 {assert_eq!(rgb[cell.index(x,y)*3+c],source[q.index(x,y)*3+c]);}
+            }
+        }
     }
 }

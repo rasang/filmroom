@@ -40,8 +40,8 @@ object LinearSpool {
         // Only an unavailable native entry can select the old reader. Never
         // publish, retry or cache a partial, invalid or cancelled native frame.
         // The bounded native reader can fill ordinary 256 metering and 512
-        // preview grids directly. Keep tiny grids (including picker) on JVM.
-        val native=if(maxEdge>=256 && size.width*size.height>=32*1024 && NativeFilmBridge.loadError==null) {
+        // preview grids directly. A large source benefits even for small picker grids.
+        val native=if((file.length()>=4L*1024*1024 || size.width*size.height>=32*1024) && NativeFilmBridge.loadError==null) {
             try {
                 NativeFilmBridge.nativeRefinedSource(file.absolutePath,width,height,size.width,size.height,data){job.isActive}
             } catch(_:UnsatisfiedLinkError) { null }
@@ -60,6 +60,13 @@ object LinearSpool {
         val size=PhotoLimits.fit(width,height,maxEdge)
         val bitmap=Bitmap.createBitmap(size.width,size.height,Bitmap.Config.ARGB_8888)
         try {
+            if(maxEdge<=2560 && NativeFilmBridge.loadError==null) {
+                val complete=try {
+                    NativeFilmBridge.nativeExportSourcePreview(file.absolutePath,width,height,bitmap,0,size.height)
+                } catch (_:UnsatisfiedLinkError) { false }
+                job.ensureActive()
+                if(complete)return bitmap
+            }
             val pixels=IntArray(size.width)
             rows(file,width,height,size.width,size.height,job){y,row->
                 for(x in pixels.indices)pixels[x]=0xff000000.toInt() or (LinearRgb.toSrgb8(row[x*3]) shl 16) or (LinearRgb.toSrgb8(row[x*3+1]) shl 8) or LinearRgb.toSrgb8(row[x*3+2])

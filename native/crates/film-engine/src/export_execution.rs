@@ -12,11 +12,16 @@ const EXPORT_WORKER_STACK_BYTES: usize = 1280 * 1024; // 1.25 MiB, 16 KiB page a
 pub const EXPORT_STACK_RESERVE_BYTES: u64 =
     MAX_EXPORT_WORKERS as u64 * EXPORT_WORKER_STACK_BYTES as u64;
 const WAIT: Duration = Duration::from_millis(5);
-/// Dedicated export workers retain normal priority on Android so EAS schedules
-/// export CPU/IO work across Prime/Performance cores rather than starving them
-/// on LITTLE cores; interactive foreground stays responsive via cooperative
-/// checkpoints and the two reserved CPU cores.
-pub(crate) fn lower_export_thread_priority() {}
+/// This callback runs only on dedicated export/FFT/picker workers. A
+/// modest nice offset favours foreground interaction without reclassifying
+/// the whole export as background I/O. CPU count alone gives no isolation.
+pub(crate) fn lower_export_thread_priority() {
+    #[cfg(target_os="android")]
+    unsafe {
+        unsafe extern "C" { fn setpriority(which:i32,who:u32,priority:i32)->i32; }
+        let _ = setpriority(0,0,4);
+    }
+}
 fn worker_cap(available: Option<usize>) -> usize {
     available.unwrap_or(1).saturating_sub(2).clamp(1, MAX_EXPORT_WORKERS)
 }

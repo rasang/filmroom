@@ -53,7 +53,7 @@ object PreImagingInput {
     private fun inputRow(s:BorderSnapshot,raster:BorderRaster,imprint:ImprintPlan?,map:BorderSampling,y:Int,first:FloatArray,second:FloatArray,fy:Double,row:FloatArray) {
         BorderCompositor.composeSampledRow(s,raster,OutputColorSpace.SRGB,y,map,first,second,fy,row)
         val white=matte(s)
-        for(x in 0 until s.outputWidth){
+        if(raster.mayHaveHoles(s,y))for(x in 0 until s.outputWidth){
             val h=hole(s,raster,x,y)
             if(h==0.0)continue
             // Remove the display matte before exposure: a white cut-out must not become
@@ -93,6 +93,7 @@ object PreImagingInput {
         val effective=imprint?.frameRaster(s,raster) ?: raster
         val map=BorderSampling(s)
         val output=ByteBuffer.allocateDirect(Math.toIntExact(s.outputBytes)).order(ByteOrder.nativeOrder())
+        val destination=output.asFloatBuffer()
         val floats=linear?.buffer()?.asFloatBuffer();val ints=bitmap?.let{IntArray(w)}
         FinalImageRows.walk(w,s.outputWidth,s.outputHeight,map,checkActive,read={y,row->
             if(floats!=null){floats.position(y*w*3);floats.get(row)}else{
@@ -100,10 +101,11 @@ object PreImagingInput {
                 for(x in 0 until w){val p=ints[x];row[x*3]=LinearRgb.srgb8ToLinear[(p ushr 16)and 255];row[x*3+1]=LinearRgb.srgb8ToLinear[(p ushr 8)and 255];row[x*3+2]=LinearRgb.srgb8ToLinear[p and 255]}
             }
             require(row.all{it.isFinite()})
-        },compose={y,a,b,fy,row->inputRow(s,effective,imprint,map,y,a,b,fy,row)},write={_,row->row.forEach(output::putFloat)})
+        },compose={y,a,b,fy,row->inputRow(s,effective,imprint,map,y,a,b,fy,row)},write={_,row->destination.put(row)})
         checkActive();output.rewind();return LinearPreview(s.outputWidth,s.outputHeight,output)
     }
     internal fun restoreHoleRow(s:BorderSnapshot,raster:BorderRaster,y:Int,row:FloatArray):Boolean {
+        if(!raster.mayHaveHoles(s,y))return false
         val matte=matte(s)
         var changed=false
         for(x in 0 until s.outputWidth){val h=hole(s,raster,x,y);if(h>0){changed=true;for(c in 0..2)row[x*3+c]=(row[x*3+c]*(1-h)+matte*h).toFloat()}}
@@ -115,7 +117,9 @@ object PreImagingInput {
         raster.validate(s);require(bitmap.width==s.outputWidth && bitmap.height==s.outputHeight && bitmap.isMutable)
         val ints=IntArray(s.outputWidth);val white=matte(s)
         repeat(s.outputHeight){y->
-            checkActive();bitmap.getPixels(ints,0,s.outputWidth,0,y,s.outputWidth,1)
+            checkActive()
+            if(!raster.mayHaveHoles(s,y))return@repeat
+            bitmap.getPixels(ints,0,s.outputWidth,0,y,s.outputWidth,1)
             var changed=false
             for(x in ints.indices){
                 // Most pixels belong to the photograph, not a hole. Sample coverage

@@ -549,8 +549,7 @@ class EditorDetailController(
             return
         }
         fallbackReason=failure
-        if(originalGrid && !standby && failure==DetailFailure.WorkerBusy && busyAttempts<2 &&
-            !dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked) {
+        if(originalGrid && !standby && failure==DetailFailure.WorkerBusy && busyAttempts<2) {
             // A contested worker does not imply memory pressure. Let release wake
             // us, but bound both the wait and the number of stale-signal retries.
             retire(reason=DetailRetirementReason.PROVIDER_ERROR)
@@ -558,6 +557,7 @@ class EditorDetailController(
             val backoff=24L shl busyAttempts++
             busyRetry=scope.launch {
                 delay(backoff)
+                dev.filmroom.engine.ExportWorkAdmissions.awaitQueueRelease()
                 awaitIdle(350L)
                 if(token!=generation || disposed)return@launch
                 busyRetry=null

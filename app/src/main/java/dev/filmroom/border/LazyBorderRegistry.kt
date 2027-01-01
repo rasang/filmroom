@@ -95,7 +95,8 @@ class LazyBorderRegistry(
         return if(physical.stock==snapshot.stock)physical else Alias(snapshot.stock,physical)
     }
     /** Profile alias changes identity only; no ARGB allocation or texture duplication. */
-    private class Alias(override val stock:String,private val physical:BorderRaster):BorderRaster by physical {
+    private class Alias(override val stock:String,private val physical:BorderRaster):BorderRaster by physical,HoleRowIndex {
+        override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=physical.mayHaveHoles(snapshot,row)
         override fun validate(snapshot:BorderSnapshot){require(snapshot.stock==stock);physical.validate(snapshot.copy(stock=physical.stock))}
         override fun sample(snapshot:BorderSnapshot,x:Double,y:Double,rgb:FloatArray)=physical.sample(snapshot,x,y,rgb)
     }

@@ -30,7 +30,7 @@ fn cancelled(cancel: &mut impl FnMut() -> bool) -> io::Result<()> {
 struct TempGuard(PathBuf);
 impl Drop for TempGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() { let _ = fs::remove_file(&self.0); }
     }
 }
 
@@ -393,7 +393,7 @@ pub(crate) fn mark_current_status(dir:&Path,status:&str,early:bool) -> io::Resul
     write_status(dir,&attempt,status,early)
 }
 
-fn publish_for_attempt(dir:&Path,attempt:&str,profile:&Profile,width:u32,height:u32,samples:&[[f32;3]],early:bool,cancel:&mut impl FnMut()->bool) -> io::Result<()> {
+fn stage_for_attempt(dir:&Path,attempt:&str,profile:&Profile,width:u32,height:u32,samples:&[[f32;3]],early:bool,cancel:&mut impl FnMut()->bool) -> io::Result<TempGuard> {
     let mut cancelled=||cancel() || !same_attempt(dir,attempt);
     let png=if early {render_early_negative(profile,width,height,samples,&mut cancelled)?}else{render_sampled_negative(profile,width,height,samples,&mut cancelled)?}
         .ok_or_else(||invalid("Negative unavailable for this film"))?;
@@ -403,15 +403,67 @@ fn publish_for_attempt(dir:&Path,attempt:&str,profile:&Profile,width:u32,height:
     let _guard=TempGuard(temp.clone());
     file.write_all(&png)?; drop(file);
     active_publish(&mut cancelled)?;
-    fs::rename(temp,dir.join(format!("{prefix}{attempt}.png")))?;
+    Ok(_guard)
+}
+fn commit_attempt(dir:&Path,attempt:&str,guard:TempGuard,early:bool,cancel:&mut impl FnMut()->bool) -> io::Result<()> {
+    let mut cancelled=||cancel() || !same_attempt(dir,attempt);
+    let prefix=if early {"negative-preview-early-"}else{"negative-preview-"};
     active_publish(&mut cancelled)?;
-    write_status(dir,attempt,"ready",early)
+    let target=dir.join(format!("{prefix}{attempt}.png"));
+    let status=dir.join(format!("{prefix}{attempt}.status"));
+    if target.is_file() && fs::read_to_string(&status).as_deref().ok()==Some("ready") {
+        return Ok(());
+    }
+    fs::rename(&guard.0,&target)?;
+    let mut published=TempGuard(target);
+    active_publish(&mut cancelled)?;
+    write_status(dir,attempt,"ready",early)?;
+    published.0.clear();
+    Ok(())
+}
+
+/// A staged thumbnail has no externally visible status until its output is frozen.
+pub(crate) struct PreparedNegative {
+    attempt:String,
+    staged:io::Result<TempGuard>,
+}
+pub(crate) fn prepare_sampled_negative(
+    dir:&Path, profile:&Profile, width:u32, height:u32, samples:&[[f32;3]],
+    cancel:&mut impl FnMut()->bool,
+) -> io::Result<PreparedNegative> {
+    let attempt=fs::read_to_string(dir.join("scan-preview-attempt"))?;
+    if !valid_attempt(&attempt) {return Err(invalid("Invalid preview attempt"));}
+    let staged=stage_for_attempt(dir,&attempt,profile,width,height,samples,false,cancel);
+    Ok(PreparedNegative{attempt,staged})
+}
+impl PreparedNegative {
+    pub(crate) fn commit(self, dir:&Path, cancel:&mut impl FnMut()->bool) -> io::Result<()> {
+        let Self{attempt,staged}=self;
+        if same_attempt(dir,&attempt)
+            && dir.join(format!("negative-preview-{attempt}.png")).is_file()
+            && fs::read_to_string(dir.join(format!("negative-preview-{attempt}.status"))).as_deref().ok()==Some("ready")
+        {
+            return active_publish(cancel);
+        }
+        write_attempt_status(dir,&attempt,"pending")?;
+        let result=staged.and_then(|guard|commit_attempt(dir,&attempt,guard,false,cancel));
+        if let Err(e)=&result {
+            if same_attempt(dir,&attempt) {
+                let _=write_attempt_status(dir,&attempt,if e.kind()==io::ErrorKind::Interrupted{"cancelled"}else{"failed"});
+            }
+        }
+        result
+    }
 }
 fn active_publish(cancel:&mut impl FnMut()->bool) -> io::Result<()> {
     if cancel() {Err(io::Error::new(io::ErrorKind::Interrupted,"Negative preview cancelled"))} else {Ok(())}
 }
 pub(crate) fn publish_early_negative_for_attempt(dir:&Path,attempt:&str,profile:&Profile,width:u32,height:u32,samples:&[[f32;3]],cancel:&mut impl FnMut()->bool) -> io::Result<()> {
     publish_for_attempt(dir,attempt,profile,width,height,samples,true,cancel)
+}
+fn publish_for_attempt(dir:&Path,attempt:&str,profile:&Profile,width:u32,height:u32,samples:&[[f32;3]],early:bool,cancel:&mut impl FnMut()->bool) -> io::Result<()> {
+    let guard=stage_for_attempt(dir,attempt,profile,width,height,samples,early,cancel)?;
+    commit_attempt(dir,attempt,guard,early,cancel)
 }
 
 /// Best-effort visual artifact, encoded synchronously under the caller's export
@@ -421,17 +473,8 @@ pub(crate) fn publish_sampled_negative(
     dir:&Path, profile:&Profile, width:u32, height:u32, samples:&[[f32;3]],
     cancel:&mut impl FnMut()->bool,
 ) -> io::Result<()> {
-    let attempt=fs::read_to_string(dir.join("scan-preview-attempt"))?;
-    if !valid_attempt(&attempt) {return Err(invalid("Invalid preview attempt"));}
     active_publish(cancel)?;
-    write_attempt_status(dir,&attempt,"pending")?;
-    let result=publish_for_attempt(dir,&attempt,profile,width,height,samples,false,cancel);
-    if let Err(e)=&result {
-        if same_attempt(dir,&attempt) {
-            let _=write_attempt_status(dir,&attempt,if e.kind()==io::ErrorKind::Interrupted{"cancelled"}else{"failed"});
-        }
-    }
-    result
+    prepare_sampled_negative(dir,profile,width,height,samples,cancel)?.commit(dir,cancel)
 }
 struct LightTable {
     dye: Vec<[f64; 3]>,
@@ -818,6 +861,32 @@ mod tests {
         assert_eq!(e.kind(),io::ErrorKind::Interrupted);
         assert_eq!(fs::read_to_string(f.dir.join(format!("negative-preview-{id}.status"))).unwrap(),"cancelled");
         assert!(!f.dir.join(format!("negative-preview-{id}.png")).exists());
+    }
+    #[test]
+    fn staged_publication_obeys_attempt_and_scope() {
+        let f=Fixture::new(1,1,|_,_|1.0);
+        let id="12345678-1234-1234-1234-123456789abc";
+        let current=f.dir.join("scan-preview-attempt");
+        fs::write(&current,id).unwrap();
+        let part=f.dir.join(format!("negative-preview-{id}.png.part"));
+        let target=f.dir.join(format!("negative-preview-{id}.png"));
+        let stage=||prepare_sampled_negative(&f.dir,&profile(),1,1,&[[1.;3];4],&mut||false).unwrap();
+        let prepared=stage();
+        assert!(part.is_file() && !target.exists());
+        drop(prepared);
+        assert!(!part.exists());
+        let interrupted=std::panic::catch_unwind(|| {
+            let mut checks=0;
+            let _=stage().commit(&f.dir,&mut ||{checks+=1;assert_ne!(checks,2);false});
+        });
+        assert!(interrupted.is_err() && !part.exists() && !target.exists());
+        let mut checks=0;
+        assert!(stage().commit(&f.dir,&mut ||{checks+=1;checks==2}).is_err());
+        assert!(!part.exists() && !target.exists());
+        let prepared=stage();
+        fs::write(&current,"87654321-1234-1234-1234-123456789abc").unwrap();
+        assert!(prepared.commit(&f.dir,&mut ||false).is_err());
+        assert!(!part.exists() && !target.exists());
     }
     #[test]
     fn encoding_workspace_fits_capture_reservation() {

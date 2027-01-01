@@ -306,7 +306,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         let stride=width as usize*3;
         if !defer_output && pixels.is_empty() {
             pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
-            if surfaces.linear.is_none() {pixels.resize(input.len(),0.);}
+            if surfaces.linear.is_none() {initialize_frame(&mut pixels, input.len());}
         }
         allocate_us=allocate.elapsed().as_micros() as u64;
         if let Some(linear)=&surfaces.linear {
@@ -366,7 +366,7 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
         if defer_output {
             let allocate=Instant::now();
             pixels.try_reserve_exact(input.len()).map_err(|_|error("MEMORY_BUDGET_TOO_SMALL"))?;
-            pixels.resize(input.len(),0.);
+            initialize_frame(&mut pixels, input.len());
             allocate_us+=allocate.elapsed().as_micros() as u64;
         }
         let tile_start=Instant::now();
@@ -380,7 +380,8 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
             Some(f)=>source.with_camera_field(&f.field).ok_or_else(||error("GPU_EXECUTION_FAILED"))?,
             None=>source,
         }};
-        let scope=gpu.preview_tile_scope(layout.count,ticket.negative_bytes,previous);
+        let scope=gpu.preview_tile_scope_sized(layout.count,ticket.negative_bytes,previous,
+            plan.expanded_width as usize * plan.expanded_rows as usize);
         if scope.replaying()!=replay {return Err(error("GPU_EXECUTION_FAILED"));}
         let session=pipe.export_session();
         for y in (0..height).step_by(plan.rows as usize) {for x in (0..width).step_by(plan.width as usize) {
@@ -965,4 +966,20 @@ fn render_frame(engine:&Engine,generation:u64,input:&[f32],width:u32,height:u32,
     #[test] #[ignore="Explicit higher-resolution dual diffusion GPU execution, run alone"]
     fn actual_zoom_2048_dual_diffusion_bounded_gpu(){actual_refined_frame(2048,1365,true);}
     #[test] fn low_budget_and_missing_shared_ae_fail_before_gpu(){let mut p=MobileParams::default();p.memory_budget_mi_b=128;assert_eq!(preflight(1536,1536,&p,0).unwrap_err().code,"MEMORY_BUDGET_TOO_SMALL");p.auto_exposure=true;assert_eq!(preflight(512,512,&p,0).unwrap_err().code,"INVALID_PARAMS");}
+}
+
+/// The caller has already reserved all storage against the preview budget.
+/// Entries joined by run_many are disjoint, including the short last stripe.
+#[cfg(feature="adreno-gpu")]
+fn initialize_frame(pixels: &mut Vec<f32>, len: usize) {
+    let bands = Bands::for_pixels(len / 3);
+    if len < 3 * 1024 * 1024 || bands.stripes() <= 1 || !pixels.is_empty() {
+        pixels.resize(len, 0.0);
+        return;
+    }
+    let spare = &mut pixels.spare_capacity_mut()[..len];
+    let stripes = spare.chunks_mut(len.div_ceil(bands.stripes())).collect();
+    bands.run_many(stripes, |stripe| stripe.fill(std::mem::MaybeUninit::new(0.0)));
+    // SAFETY: every entry in spare[..len] was initialized. A panic skips set_len.
+    unsafe { pixels.set_len(len) };
 }

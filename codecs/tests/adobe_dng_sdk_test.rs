@@ -40,14 +40,32 @@ fn final_rgb_uses_the_reserved_output_even_when_a_second_frame_cannot_fit() {
     let input = temp("mapped.dng");
     let output = temp("mapped.f32");
     let _ = fs::remove_file(&output);
-    for orientation in [1u16, 6, 8] {
+    // Exercise multiple whole slabs plus the tail under the dynamic
+    // scheduler, including both directions of the transposed strip path.
+    let mut reference = Vec::new();
+    for orientation in [1u16, 5, 6, 7, 8, 1] {
         let bytes = scale::replace(image.clone(), 274, 3, 1, orientation.to_le_bytes().to_vec());
         fs::write(&input, bytes).unwrap();
         let (p, a) = decode(&input, &output, &budget, &AtomicBool::new(false)).unwrap();
         assert_eq!(a.required_disk_bytes, budget.disk_budget_bytes);
         assert_eq!(p.output_bytes, fs::metadata(&output).unwrap().len());
-        assert!(fs::read(&output).unwrap().chunks_exact(4)
-            .any(|b| f32::from_le_bytes(b.try_into().unwrap()) > 0.0));
+        let rgb = fs::read(&output).unwrap();
+        if reference.is_empty() {
+            assert!(rgb.chunks_exact(4).any(|b| f32::from_le_bytes(b.try_into().unwrap()) > 0.0));
+            reference = rgb;
+        } else {
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let (ox, oy) = film_codecs::develop::mapped(
+                        x, y, w as usize, h as usize, orientation as u8,
+                    );
+                    let src = (y * w as usize + x) * 12;
+                    let dst = (oy * p.width as usize + ox) * 12;
+                    assert_eq!(&rgb[dst..dst+12], &reference[src..src+12],
+                        "orientation {orientation} at {x},{y}");
+                }
+            }
+        }
         fs::remove_file(&output).unwrap();
     }
     fs::remove_file(input).unwrap();

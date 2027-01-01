@@ -67,6 +67,28 @@ pub struct Admission {
     pub required_disk_bytes: u64,
     pub strip_rows: u32,
 }
+impl Admission {
+    /// The existing admission already covers two worker stacks. Give each
+    /// extra worker 1 MiB of stack plus 1 MiB of scratch, and report it.
+    /// Never reduce the admitted strip height just to add parallelism.
+    pub(crate) fn raw_pool(&mut self, stage: &'static str) -> Result<rayon::ThreadPool> {
+        self.raw_pool_charged(stage, 2 * MIB)
+    }
+
+    pub(crate) fn raw_pool_charged(&mut self, stage: &'static str, worker_bytes: u64) -> Result<rayon::ThreadPool> {
+        let worker_bytes = worker_bytes.max(2 * MIB);
+        let available = std::thread::available_parallelism().map_or(2, usize::from);
+        let extra = self.memory_budget_bytes.saturating_sub(self.estimated_peak_bytes) / worker_bytes;
+        let n = available.clamp(2, 6).min(2 + extra.min(4) as usize);
+        let build = |threads| rayon::ThreadPoolBuilder::new()
+            .num_threads(threads).stack_size(MIB as usize).build();
+        let pool = build(n).or_else(|e| if n > 2 { build(2) } else { Err(e) })
+            .map_err(|_| err("MEMORY_BUDGET", stage))?;
+        self.estimated_peak_bytes += (pool.current_num_threads() - 2) as u64 * worker_bytes;
+        Ok(pool)
+    }
+}
+
 pub fn admit(d: &Dng, b: &Budget) -> Result<Admission> {
     let memory = b
         .memory_budget_mi_b
@@ -401,6 +423,29 @@ pub(crate) fn emit(
     let crop = d.crop;
     let (ow, _) = d.oriented_dim();
     let get = |x: usize, y: usize| p.data[(y - tile_y) * d.active.w + (x - d.active.x)];
+    #[cfg(target_endian = "little")]
+    if matches!(d.orientation, 1 | 4) {
+        // The common orientation is already packed, little-endian RGB.
+        // Contiguous full-width rows can share one pwrite. Limit batches
+        // so a cancelled render never has to drain a whole frame first.
+        let batch = if d.orientation == 1 && crop.w == d.active.w { 16 } else { 1 };
+        for y in (first..last).step_by(batch) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(err("CANCELLED", "spool"));
+            }
+            let start = (y - tile_y) * d.active.w + (crop.x - d.active.x);
+            let count = (last - y).min(batch) * crop.w;
+            let pixels = &p.data[start..start + count];
+            // SAFETY: [f32; 3] has no padding and all elements are
+            // initialized. The immutable byte view cannot outlive pixels.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
+            };
+            let (_, oy) = mapped(0, y - crop.y, crop.w, crop.h, d.orientation);
+            write_at_all(out, bytes, (oy * ow * 12) as u64).map_err(|e| io_error(e, "spool"))?;
+        }
+        return Ok(());
+    }
     if d.orientation <= 4 {
         let mut row = Vec::with_capacity(crop.w * 12);
         for y in first..last {
@@ -482,7 +527,7 @@ fn decode_with_reserve(
     }
     let mut file = File::open(input).map_err(|e| io_error(e, "probe"))?;
     let d = Dng::read(&mut file)?;
-    let admission = admit(&d, b)?;
+    let mut admission = admit(&d, b)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "admission"));
     }
@@ -498,11 +543,7 @@ fn decode_with_reserve(
     };
     // Reserve real blocks, not just a sparse file. Errors occur before demosaic.
     reserve(&out, d.probe().output_bytes).map_err(|e| io_error(e, "spool"))?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .stack_size(1024 * 1024)
-        .build()
-        .map_err(|_| err("MEMORY_BUDGET", "develop"))?;
+    let pool = admission.raw_pool("develop")?;
     // JPEG XL output arrives in group order; full-strip CFA JPEG also needs
     // random access for overlapping demosaic halos. Decode exact samples to
     // anonymous disk, then use the existing bounded normalization/developer.
@@ -761,6 +802,28 @@ pub(crate) fn emit_region(
 mod rectangle_emit_tests {
     use super::*;
     #[test]
+    fn raw_workers_charge_only_the_admitted_headroom() {
+        for spare in [0, MIB, 2 * MIB, 16 * MIB] {
+            let mut a = Admission {
+                estimated_peak_bytes: 64 * MIB,
+                memory_budget_bytes: 64 * MIB + spare,
+                required_disk_bytes: 0,
+                strip_rows: 32,
+            };
+            let pool = a.raw_pool("develop").unwrap();
+            let n = pool.current_num_threads();
+            assert!((2..=6).contains(&n));
+            assert_eq!(a.estimated_peak_bytes, (64 + 2 * (n - 2) as u64) * MIB);
+            assert!(a.estimated_peak_bytes <= a.memory_budget_bytes);
+            drop(pool);
+            a.estimated_peak_bytes = 64 * MIB;
+            let fuji = a.raw_pool_charged("decode", 4 * MIB).unwrap();
+            assert_eq!(a.estimated_peak_bytes, (64 + 4 * (fuji.current_num_threads() - 2) as u64) * MIB);
+            assert!(a.estimated_peak_bytes <= a.memory_budget_bytes);
+        }
+    }
+
+    #[test]
     fn independent_tiles_match_global_crop_all_orientations() {
         for orientation in 1..=8 {
             let d = Development {
@@ -829,6 +892,34 @@ mod rectangle_emit_tests {
                     let at = (oy * ow + ox) * 12;
                     for (c, v) in pixel(x + d.crop.x, y + d.crop.y).into_iter().enumerate() {
                         assert_eq!(&got[at + c * 4..at + (c + 1) * 4], &v.to_le_bytes());
+                    }
+                }
+            }
+            for full in [false, true] {
+                let mut strip = d.clone();
+                if full { strip.crop = strip.active; }
+                let data = (0..13).flat_map(|y| (0..17).map(move |x| pixel(x, y))).collect();
+                let p = rawler::pixarray::Color2D::new_with(data, 17, 13);
+                let first = strip.crop.y;
+                let end = first + strip.crop.h;
+                let out = std::fs::File::create(&path).unwrap();
+                assert!(emit(&strip, &out, &p, 0, first, end, &AtomicBool::new(true)).is_err());
+                for (from, to) in [(first, first+4), (first+4, end)] {
+                    emit(&strip, &out, &p, 0, from, to, &AtomicBool::new(false)).unwrap();
+                }
+                drop(out);
+                let bytes = std::fs::read(&path).unwrap();
+                if !full { assert_eq!(bytes, got); }
+                let (width, height) = strip.oriented_dim();
+                assert_eq!(bytes.len(), width * height * 12);
+                for y in 0..strip.crop.h {
+                    for x in 0..strip.crop.w {
+                        let (ox, oy) = mapped(x, y, strip.crop.w, strip.crop.h, orientation);
+                        let at = (oy * width + ox) * 12;
+                        let values = pixel(strip.crop.x+x, strip.crop.y+y);
+                        for (i, v) in values.into_iter().enumerate() {
+                            assert_eq!(&bytes[at+i*4..at+(i+1)*4], &v.to_le_bytes());
+                        }
                     }
                 }
             }

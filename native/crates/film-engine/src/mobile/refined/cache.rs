@@ -101,18 +101,19 @@ fn input_digest(input:&[f32])->[u8;32] {
 
 // Process-local preview cache only. Bind every input byte, including signed
 // zeros, without relying on the lifetime of a Kotlin token or native pointer.
-// The three ordered partitions are identical even on the serial fallback.
+// The six ordered partitions are identical even on the serial fallback.
 #[cfg(feature="adreno-gpu")]
 fn image_identity(bytes:&[u8], bands:Bands)->[u8;32] {
     use sha2::{Digest,Sha256};
-    let size=bytes.len()/3;
-    let (a,rest)=bytes.split_at(size);
-    let (b,c)=rest.split_at(size);
-    let mut hashes=[[0u8;32];3];
-    let [x,y,z]=&mut hashes;
-    bands.run([(a,x),(b,y),(c,z)], |(src,dst)| *dst=Sha256::digest(src).into());
+    let mut hashes=[[0u8;32];6];
+    let n = hashes.len();
+    let parts = hashes.iter_mut().enumerate().map(|(i,dst)| {
+        let range = bytes.len()*i/n..bytes.len()*(i+1)/n;
+        (&bytes[range], dst)
+    }).collect();
+    bands.run_many(parts, |(src,dst)| *dst=Sha256::digest(src).into());
     let mut key=Sha256::new();
-    key.update(b"refined-image-strips-v1");
+    key.update(b"refined-image-strips-v2");
     key.update((bytes.len() as u64).to_le_bytes());
     key.update(hashes.as_flattened());
     key.finalize().into()

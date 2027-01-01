@@ -3,13 +3,12 @@
 use crate::output_color::OutputColorSpace;
 use std::sync::OnceLock;
 
-// The key is the exponent and top eleven mantissa bits of a positive f32.
-// Use 16 octaves [2^-16, 1), including more buckets near black. Both
+// The key is the exponent and top ten mantissa bits of a positive f32.
+// Use 24 octaves [2^-24, 1), including more buckets near black. Both
 // sRGB and Display P3 have the same transfer function (different ICCs).
-const SHIFT: u32 = 12;
-const FIRST: u32 = (127 - 16) << (23 - SHIFT);
+const SHIFT: u32 = 13;
+const FIRST: u32 = (127 - 24) << (23 - SHIFT);
 const END: u32 = 127 << (23 - SHIFT);
-const SLOW: u8 = 255;
 
 struct QuantizerTables {
     table: Box<[u8]>,
@@ -37,20 +36,16 @@ fn build_tables(space: OutputColorSpace) -> QuantizerTables {
         lo_start = lo;
     }
 
-    let encode = |key: u32| space.encode(f32::from_bits(key << SHIFT)) * 255.;
-    let mut low = encode(FIRST);
+    // Each hint is the code at the bucket floor. A boundary bucket
+    // typically takes just one extra comparison. Use the exact threshold
+    // for each step, including Adobe values in the bottom eight octaves.
+    let mut code = 0;
     let table = (FIRST..END)
         .map(|key| {
-            let high = encode(key + 1);
-            // Both monotone endpoints must round to the same code, with
-            // a guard for libm rounding and the sRGB shoulder. No interpolation.
-            let code = low.round();
-            let inside = low >= code - 0.499 && high <= code + 0.499 && high >= low && code < 255.0;
-            low = high;
-            if inside { code as u8 } else { SLOW }
+            while code < 255 && thresholds[code] <= key << SHIFT { code += 1; }
+            code as u8
         })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+        .collect();
     QuantizerTables { table, thresholds }
 }
 
@@ -84,34 +79,10 @@ impl Quantizer {
             return 255;
         }
         let bits = v.to_bits();
-        let key = (bits >> SHIFT).wrapping_sub(FIRST) as usize;
-        if let Some(&code) = self.table.get(key) {
-            if code != SLOW {
-                return code;
-            }
-        }
-        // Boundary bucket or sub-2^-16 positive value: 8-step binary search over exact
-        // IEEE-754 f32 thresholds — bit-exact with `space.encode(v)` with zero `powf` calls.
-        self.byte_exact(bits)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn byte_exact(self, bits: u32) -> u8 {
-        if bits < self.thresholds[0] {
-            return 0;
-        }
-        let mut lo = 0usize;
-        let mut hi = 255usize;
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if bits >= self.thresholds[mid] {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo as u8
+        let key = (bits >> SHIFT).saturating_sub(FIRST) as usize;
+        let mut code = self.table[key] as usize;
+        while code < 255 && bits >= self.thresholds[code] { code += 1; }
+        code as u8
     }
 }
 

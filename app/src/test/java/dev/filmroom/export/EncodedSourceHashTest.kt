@@ -58,6 +58,16 @@ class EncodedSourceHashTest {
         file.writeBytes(ByteArray(12){(it+1).toByte()})
         assertNotEquals(first,hasher.hash(file){})
     }
+    @Test fun attemptVersionCannotCertifyReplacedInodeOrFollowLinks()=fixture {file->
+        val original=SourceVersion.capture(file)
+        val replacement=File(file.parentFile,"replacement").apply { writeBytes(ByteArray(12)) }
+        replacement.setLastModified(file.lastModified())
+        Files.move(replacement.toPath(),file.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        if(original!=null)assertNotEquals(original,SourceVersion.capture(file))
+        val link=File(file.parentFile,"link")
+        Files.createSymbolicLink(link.toPath(),file.toPath())
+        assertNull(SourceVersion.capture(link))
+    }
     @Test fun deadlineDropsPartialDigestAndStaysExhausted()=fixture {file->
         var clock=0L
         val hasher=EncodedSourceHash("LINEAR",1,1,{clock})

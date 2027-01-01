@@ -1,5 +1,6 @@
 //! The JPEG quantizer's interval lookup, with the *preview* f64 transfer and rounding.
-//! A bucket never interpolates. Near a half-code or transfer break use the old formula.
+//! A bucket spans at most one transition. Its first value and the next exact
+//! f32 threshold suffice, including the bucket containing the sRGB knee.
 use std::{sync::OnceLock, time::Instant};
 use super::Bands;
 
@@ -7,7 +8,7 @@ const SHIFT: u32 = 12;
 const FIRST: u32 = (127 - 16) << (23 - SHIFT);
 const END: u32 = 127 << (23 - SHIFT);
 const KNEE: f64 = 0.0031308;
-const SLOW: u8 = 0; // True black is cheap on the linear branch, too.
+
 
 #[inline]
 fn transfer(v: f32) -> f64 {
@@ -16,20 +17,9 @@ fn transfer(v: f32) -> f64 {
     s * 255.0
 }
 
-fn build_tables() -> (Box<[u8]>, [f32; 255]) {
-    let edge = |key: u32| f32::from_bits(key << SHIFT);
-    let mut low = transfer(edge(FIRST));
-    let table = (FIRST..END).map(|key| {
-        let high = transfer(edge(key + 1));
-        let code = (low + 0.5).floor();
-        // Both branches are monotone separately. Include the next bucket's
-        // endpoint and a further 0.001 code guard for libm rounding differences.
-        let crosses_knee = edge(key) as f64 <= KNEE && edge(key + 1) as f64 > KNEE;
-        let inside = !crosses_knee && high >= low && low >= code - 0.499 && high <= code + 0.499;
-        low = high;
-        if inside { code as u8 } else { SLOW }
-    }).collect::<Vec<_>>().into_boxed_slice();
+fn build_tables() -> (Box<[u8]>, [f32; 256]) {
     let thresholds = std::array::from_fn(|code| {
+        if code == 255 { return f32::INFINITY; }
         let target = (code + 1) as i32;
         let s = (code as f64 + 0.5) / 255.0;
         let approx = (if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }) as f32;
@@ -42,17 +32,26 @@ fn build_tables() -> (Box<[u8]>, [f32; 255]) {
         }
         f32::from_bits(bits)
     });
+    // Build by walking the 255 transitions once instead of evaluating
+    // 32,768 powf calls. The sentinel at +inf also covers the white bucket.
+    let mut code = 0u8;
+    let table = (FIRST..END).map(|key| {
+        let low = f32::from_bits(key << SHIFT);
+        if low >= thresholds[code as usize] { code += 1; }
+        debug_assert!(low < thresholds[code as usize]);
+        code
+    }).collect::<Vec<_>>().into_boxed_slice();
     (table, thresholds)
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PreviewEncoder(&'static [u8], &'static [f32; 255]);
+pub(crate) struct PreviewEncoder(&'static [u8], &'static [f32; 256]);
 
 impl PreviewEncoder {
     /// Resolve once per frame, before locking the Android output bitmap.
     /// Only the caller that actually built the table reports the cold cost.
     pub(crate) fn prepare() -> (Self, Option<u64>) {
-        static TABLES: OnceLock<(Box<[u8]>, [f32; 255])> = OnceLock::new();
+        static TABLES: OnceLock<(Box<[u8]>, [f32; 256])> = OnceLock::new();
         let mut build_us = None;
         let (table, thresholds) = TABLES.get_or_init(|| {
             let start = Instant::now();
@@ -68,20 +67,8 @@ impl PreviewEncoder {
         if !(v > 0.0) { return 0; }
         if v >= 1.0 { return 255; }
         let index = (v.to_bits() >> SHIFT).wrapping_sub(FIRST) as usize;
-        if let Some(&code) = self.0.get(index) {
-            if code != SLOW { return code; }
-        }
-        let mut lo = 0usize;
-        let mut hi = 255usize;
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if v >= self.1[mid] {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo as u8
+        let Some(&base) = self.0.get(index) else { return 0; };
+        base + u8::from(v >= self.1[base as usize])
     }
 
     pub(crate) fn write(self, pixels: &[f32], out: &mut [u8], stride: usize, width: usize, height: usize) {
@@ -139,7 +126,13 @@ mod tests {
     fn preview_intervals_match_f64_at_edges_and_all_rounding_transitions() {
         let (encoder, _) = PreviewEncoder::prepare();
         assert_eq!(encoder.0.len(), 32768);
-        assert!(encoder.0.iter().filter(|&&v| v != SLOW).count() > 24000);
+        assert_eq!(encoder.1[255], f32::INFINITY);
+        for (i, &base) in encoder.0.iter().enumerate() {
+            let start = (FIRST + i as u32) << SHIFT;
+            let end = start + (1 << SHIFT) - 1;
+            assert_eq!(base, reference(f32::from_bits(start)));
+            assert!(reference(f32::from_bits(end)) <= base.saturating_add(1));
+        }
         assert!(PreviewEncoder::prepare().1.is_none());
         let check = |v: f32| assert_eq!(encoder.byte(v), reference(v), "sample {v:?}");
         for key in FIRST..=END {

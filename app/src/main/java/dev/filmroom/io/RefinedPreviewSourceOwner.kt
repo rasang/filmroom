@@ -40,10 +40,17 @@ internal class RefinedPreviewSourceOwner(
         override fun close(){synchronized(this){if(!closed){closed=true;release()}}}
     }
     private var serial=0L
-    private var current:Entry?=null
+    // At most the three zoom levels for one photograph. A separate passive
+    // lease lets pressure remove a single tier while the other tiers stay hot.
+    private val entries=ArrayList<Entry>(3)
+    private val limit=138L*1024*1024
+    private var epoch=0L
+    private fun matching(photo:PhotoSource,edge:Int,revision:String)=
+        entries.firstOrNull { it.photo===photo && it.maxEdge==edge && it.revision==revision }
+    private fun canKeep(bytes:Long)=entries.size<3 && entries.sumOf { it.input.bytes+64L*1024 }+bytes<=limit
     private var closed=false
     fun ready(photo:PhotoSource,maxEdge:Int,revision:String):Boolean=synchronized(lock){
-        current?.let{!closed && !it.retired && it.photo===photo && it.maxEdge==maxEdge && it.revision==revision}==true
+        !closed && matching(photo,maxEdge,revision)!=null
     }
     private fun disposeIfUnused(entry:Entry){
         if(entry.retired && entry.readers==0 && !entry.disposed){
@@ -52,15 +59,28 @@ internal class RefinedPreviewSourceOwner(
         }
     }
     private fun borrow(entry:Entry,prefetched:Boolean=false)=Borrow(entry.input,entry.token,prefetched){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
-    private fun retireLocked(){current?.let {current=null;it.retired=true;disposeIfUnused(it)}}
+    private fun retireLocked(entry:Entry) {
+        entries.remove(entry)
+        entry.retired=true
+        disposeIfUnused(entry)
+    }
+    private fun retireAllLocked() {
+        epoch++
+        entries.toList().forEach(::retireLocked)
+    }
     /** Retire exactly one decode. Its final borrower owns the pixels through JNI. */
-    fun retire(token:Long){synchronized(lock){if(current?.token==token)retireLocked()}}
+    fun retire(token:Long){synchronized(lock){entries.firstOrNull{it.token==token}?.let(::retireLocked)}}
     /** A speculative read can only populate an empty slot. It must not evict
      * another tier, bypass the usual source lease or trigger a platform decode. */
     suspend fun prefetchLinear(photo:PhotoSource,maxEdge:Int,revision:String)=mutex.withLock {
         require(maxEdge in 1..NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE)
         currentCoroutineContext().ensureActive()
-        synchronized(lock){if(closed || current!=null)return@withLock}
+        synchronized(lock) {
+            val size=photo.outputSize(maxEdge)
+            if(closed || entries.any{it.photo!==photo || it.revision!=revision} ||
+                matching(photo,maxEdge,revision)!=null ||
+                !canKeep(size.width.toLong()*size.height*12+64L*1024)) return@withLock
+        }
         if(photo.linearFile==null || photo.previewSourceRevision()!=revision)return@withLock
         decodeLocked(photo,maxEdge,revision,prefetch=true).close()
     }
@@ -70,15 +90,15 @@ internal class RefinedPreviewSourceOwner(
         val revision=photo.previewSourceRevision()
         synchronized(lock){
             check(!closed){"Refined preview source owner closed"}
-            current?.takeIf{it.photo===photo && it.revision==revision && it.maxEdge==maxEdge}?.let{
+            entries.filter { it.photo!==photo || it.revision!=revision }.forEach(::retireLocked)
+            matching(photo,maxEdge,revision)?.let{
+                entries.remove(it)
+                entries.add(it)
                 it.readers++
                 val hit=it.prefetched
                 it.prefetched=false
                 return@withLock borrow(it,hit)
             }
-            // A maximum-tier frame is transient and already charged by the
-            // caller's active frame plan. Do not evict its smaller warm input.
-            if(maxEdge<=2048 || current?.photo!==photo || current?.revision!=revision)retireLocked()
         }
         decodeLocked(photo,maxEdge,revision,prefetch=false)
     }
@@ -86,6 +106,7 @@ internal class RefinedPreviewSourceOwner(
         var input:RefinedPreviewInput?=null
         var handedOff=false
         try {
+            val started=synchronized(lock){epoch}
             val decoded=load(photo,maxEdge)
             input=decoded
             check(maxOf(decoded.width,decoded.height)<=maxEdge){"Refined input exceeds requested edge"}
@@ -98,16 +119,23 @@ internal class RefinedPreviewSourceOwner(
                 val bytes=Math.addExact(decoded.bytes,64L*1024)
                 // Optional cache admission must never force a smaller frame or
                 // erase the already-held active working-memory reservation.
-                val lease=if(maxEdge>2048 && current!=null)null else try{reserve(bytes){retire(entry.token)}}catch(_:NativeWorkUnavailable){null}
+                if(!prefetch && bytes<=limit) {
+                    while(!canKeep(bytes)) {
+                        val victim=entries.firstOrNull{it.readers==0} ?: break
+                        retireLocked(victim)
+                    }
+                }
+                val lease=if(started!=epoch || !canKeep(bytes))null
+                    else try{reserve(bytes){retire(entry.token)}}catch(_:NativeWorkUnavailable){null}
                 entry.lease=lease
-                if(lease==null)entry.retired=true else current=entry
+                if(lease==null)entry.retired=true else entries.add(entry)
                 handedOff=true
                 return borrow(entry)
             }
         } finally {if(!handedOff)input?.dispose()}
     }
-    fun retire(){synchronized(lock){retireLocked()}}
-    override fun close(){synchronized(lock){closed=true;retireLocked()}}
+    fun retire(){synchronized(lock){retireAllLocked()}}
+    override fun close(){synchronized(lock){closed=true;retireAllLocked()}}
 }
 
 /** Capture a decoded source across the cancellable IO-to-render dispatcher handoff. */

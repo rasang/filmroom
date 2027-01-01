@@ -338,7 +338,7 @@ pub struct DetailContext {
     identity: DetailIdentity,
     backend: DetailBackendInfo,
     plan: ResourcePlan,
-    pipe: Pipeline,
+    pipe: spektrafilm_core::pipeline::FrozenPipeline,
     prepared: Option<PreparedStreamedFinish>,
     planes: Option<global::PregrainPlanes>,
     #[cfg(feature = "adreno-gpu")]
@@ -753,7 +753,8 @@ impl DetailContext {
         });
         // The print diffusion prepass, center proof and every later region
         // must agree on the optical grid, including non-compact edge tiles.
-        let pipe = if config.original_grid { pipe.with_export_optics() } else { pipe };
+        let pipe = spektrafilm_core::pipeline::FrozenPipeline::new(
+            if config.original_grid { pipe.with_export_optics() } else { pipe });
         cancel.check()?;
         let _pipeline_prepare_ms=pipeline_started.elapsed().as_secs_f64()*1000.;
         #[allow(unused_mut)]

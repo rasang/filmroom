@@ -14,7 +14,7 @@ pub(super) struct DeviceTables {
     // Audit owners are scoped to one chain. In that validation build, exercise
     // the cold path on each call and never retain an owner across scopes.
     #[cfg(not(feature = "resource-audit"))]
-    entries: std::sync::Mutex<std::collections::HashMap<&'static str, (Vec<u8>, AuditBuffer)>>,
+    entries: std::sync::Mutex<std::collections::HashMap<&'static str, (std::sync::Arc<Vec<u8>>, AuditBuffer)>>,
 }
 
 impl DeviceTables {
@@ -28,17 +28,23 @@ impl DeviceTables {
     }
 
     #[cfg(not(feature = "resource-audit"))]
+    fn snapshot(&self, slot: &'static str) -> Option<(std::sync::Arc<Vec<u8>>, AuditBuffer)> {
+        // Never hold the table mutex during large comparisons. The handle
+        // and immutable key move together even if another render repopulates
+        // this slot. Borrowed profiles may be mutated between calls.
+        self.entries.lock().unwrap().get(slot).cloned()
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
     fn find(&self, slot: &'static str, key: &[u8]) -> Option<AuditBuffer> {
-        let entries = self.entries.lock().unwrap();
-        let (saved, buffer) = entries.get(slot)?;
-        (saved == key).then(|| buffer.clone())
+        let (saved, buffer) = self.snapshot(slot)?;
+        (saved.as_slice() == key).then_some(buffer)
     }
 
     #[cfg(not(feature = "resource-audit"))]
     fn find_parts(&self, slot: &'static str, parts: &[&[u8]]) -> Option<AuditBuffer> {
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        let entries = self.entries.lock().unwrap();
-        let (saved, buffer) = entries.get(slot)?;
+        let (saved, buffer) = self.snapshot(slot)?;
         if saved.len() != total {
             return None;
         }
@@ -49,15 +55,14 @@ impl DeviceTables {
             }
             offset += part.len();
         }
-        Some(buffer.clone())
+        Some(buffer)
     }
 
     #[cfg(not(feature = "resource-audit"))]
     fn remember(&self, slot: &'static str, key: Vec<u8>, buffer: &AuditBuffer) {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(slot, (key, buffer.clone()));
+        let next = (std::sync::Arc::new(key), buffer.clone());
+        let retired = self.entries.lock().unwrap().insert(slot, next);
+        drop(retired);
     }
 
     #[cfg(not(feature = "resource-audit"))]
@@ -66,13 +71,8 @@ impl DeviceTables {
         slots: &[&'static str],
         key: &[u8],
     ) -> Option<(&'static str, AuditBuffer)> {
-        let entries = self.entries.lock().unwrap();
         for &slot in slots {
-            if let Some((saved, buffer)) = entries.get(slot) {
-                if saved == key {
-                    return Some((slot, buffer.clone()));
-                }
-            }
+            if let Some(buffer) = self.find(slot, key) { return Some((slot, buffer)); }
         }
         None
     }

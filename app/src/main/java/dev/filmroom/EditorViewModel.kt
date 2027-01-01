@@ -85,6 +85,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     }
     val availableExportFormats get()=repository.availableExportFormats
     private val engine=FilmEngine(application)
+    internal fun createZoomEngine()=engine.zoomPeer()
     private val preferences=application.getSharedPreferences("local-session",0)
     private val sessionWriter=BatchSessionStore.Writer()
     private var reopeningGroup = false
@@ -147,13 +148,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         preparingAssets=viewModelScope.launch(Dispatchers.IO) {
             val app=getApplication<Application>()
             if(!dev.filmroom.engine.backgroundPreviewAllowed(app) ||
-                dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked ||
-                dev.filmroom.engine.VersionedEngineAssets.preparedForPrewarm()!=null)return@launch
+                dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked)return@launch
             try {
                 dev.filmroom.engine.NativeWorkReservations.retainWithHeadroom(
                     32L*1024*1024,dev.filmroom.engine.NativeWorkReservations.snapshot(app),
                     dev.filmroom.engine.NativeWorkReservations.quickAdmissionBytes()).use {
-                    dev.filmroom.engine.VersionedEngineAssets.prepare(app)
+                    engine.prepareHandleIfIdle(dev.filmroom.engine.VersionedEngineAssets.prepare(app))
                 }
             } catch(cancelled:CancellationException){throw cancelled}
             catch(_:Exception){ /* Normal rendering verifies again and reports a persistent failure. */ }
@@ -601,7 +601,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 renderJob?.cancelAndJoin()
                 ensureActive()
                 clearProcessedCache()
-                trimRefinedCache()
+                engine.trimRefinedStagesForExport()
                 parkCurrent()
                 generation++
                 compositionBaseline = null

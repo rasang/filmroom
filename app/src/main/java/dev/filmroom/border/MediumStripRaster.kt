@@ -6,7 +6,8 @@ import kotlin.math.floor
 internal class MediumStripRaster(
     private val definition:MediumStripDefinitions.Definition,
     private val pixels:IntArray,
-):BorderRaster {
+):BorderRaster,HoleRowIndex {
+    override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=false
     override val stock get()=definition.stock
     override val version get()=definition.version
     override val railRatio=2.5/56.0

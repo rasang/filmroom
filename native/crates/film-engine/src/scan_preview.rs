@@ -384,6 +384,14 @@ impl TileSampler {
         output: &Path,
         cancel: &mut impl FnMut() -> bool,
     ) -> io::Result<Option<PathBuf>> {
+        self.prepare(output, cancel)?.map(|p| p.commit(cancel)).transpose()
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        output: &Path,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> io::Result<Option<Prepared>> {
         active(cancel)?;
         let Some(target) = path(output) else {
             return Ok(None);
@@ -392,25 +400,39 @@ impl TileSampler {
             return Err(invalid());
         }
         let temp = target.with_extension("png.tmp");
-        struct Guard(PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
         match fs::remove_file(&temp) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let _guard = Guard(temp.clone());
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
-        write_png(&mut file, self.w, self.h, &self.pixels, cancel)?;
-        file.sync_all()?;
-        drop(file);
+        let file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+        let staged = Prepared { temp, target };
+        // The preview is a regenerable cache. Only the Stage 6 checkpoint
+        // needs durable sync. Surface buffered errors before allowing rename.
+        let mut out = io::BufWriter::new(file);
+        write_png(&mut out, self.w, self.h, &self.pixels, cancel)?;
+        out.flush()?;
+        drop(out);
         active(cancel)?;
-        fs::rename(&temp, &target)?;
-        Ok(Some(target))
+        Ok(Some(staged))
+    }
+}
+
+pub(crate) struct Prepared {
+    temp: PathBuf,
+    target: PathBuf,
+}
+
+impl Prepared {
+    pub(crate) fn commit(self, cancel: &mut impl FnMut() -> bool) -> io::Result<PathBuf> {
+        active(cancel)?;
+        fs::rename(&self.temp, &self.target)?;
+        Ok(self.target.clone())
+    }
+}
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp);
     }
 }
 const CRC32_TABLE: [u32; 256] = {
@@ -877,6 +899,15 @@ pub fn publish_restored_from(output: &Path, pixels_source: &Path, width: u32, he
              }
          }
          assert!(sampler.is_complete(), "incomplete for {width}x{height} tile={tile_w}x{tile_h}");
+         let target = path(&tiled_rgb).unwrap();
+         let tmp = target.with_extension("png.tmp");
+         let pending = sampler.prepare(&tiled_rgb, &mut || false).unwrap().unwrap();
+         assert!(tmp.is_file() && !target.exists());
+         drop(pending);
+         assert!(!tmp.exists() && !target.exists());
+         let pending = sampler.prepare(&tiled_rgb, &mut || false).unwrap().unwrap();
+         assert_eq!(pending.commit(&mut || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+         assert!(!tmp.exists() && !target.exists());
          sampler.publish(&tiled_rgb, &mut || false).unwrap();
          let expected_png = fs::read(path(&restored_rgb).unwrap()).unwrap();
          let actual_png = fs::read(path(&tiled_rgb).unwrap()).unwrap();

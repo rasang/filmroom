@@ -343,18 +343,29 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
         fun newId()=UUID.randomUUID().toString()
         private fun validId(id:String)=runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false)
         /** Collect validated borrowed linear spool basenames needed by non-terminal or resumable jobs. */
-        internal fun retainedBorrowedSpools(root:File):Set<String> {
+        internal fun retainedBorrowedSpools(root:File, pin:(File,String)->Unit = {_,_->}):Set<String> {
             val path=root.toPath()
             if(!java.nio.file.Files.isDirectory(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))return emptySet()
             val out=hashSetOf<String>()
             root.listFiles()?.forEach { dir ->
                 if(!validId(dir.name) || !java.nio.file.Files.isDirectory(dir.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return@forEach
                 val manifest=File(dir,"manifest.json")
-                if(!java.nio.file.Files.isRegularFile(manifest.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return@forEach
+                // Legacy AtomicFile may have moved the only valid manifest
+                // to .bak just before process death. Validate both names
+                // without following links, then let openRead restore it.
+                val backup=File(dir,"manifest.json.bak")
+                val names=listOf(manifest.toPath(),backup.toPath())
+                val noFollow=java.nio.file.LinkOption.NOFOLLOW_LINKS
+                if(names.any { !java.nio.file.Files.notExists(it,noFollow) &&
+                        !java.nio.file.Files.isRegularFile(it,noFollow) } ||
+                    names.none { java.nio.file.Files.isRegularFile(it,noFollow) })return@forEach
                 val job=runCatching { decode(AtomicFile(manifest).openRead().bufferedReader().use{it.readText()}) }.getOrNull() ?: return@forEach
                 val spool=job.borrowedSourceSpool ?: return@forEach
                 val retains=job.inputReady && ((job.state!=ExportJobState.COMPLETED && job.state!=ExportJobState.CANCELLED) || job.retainedBatchInput)
-                if(retains && BORROWABLE_LINEAR_SPOOL.matches(spool)) out.add(spool)
+                if(job.id==dir.name && retains && BORROWABLE_LINEAR_SPOOL.matches(spool)) {
+                    pin(dir,spool)
+                    out.add(spool)
+                }
             }
             return out
         }

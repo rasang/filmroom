@@ -555,12 +555,38 @@ struct ResidentStaticParams {
     scan_grid: Option<spektrafilm_gpu::SpectralGrid>,
 }
 
+/// The owned detail provider pins a complete recipe for its lifetime.
+/// Only immutable access is exposed: a different recipe or pitch must
+/// construct a new owner rather than reusing another image's static tables.
+pub struct FrozenPipeline {
+    pipeline: Pipeline,
+    color: std::sync::OnceLock<crate::color_reference::ColorReference>,
+    resident: std::sync::Arc<std::sync::OnceLock<ResidentStaticParams>>,
+}
+
+impl std::ops::Deref for FrozenPipeline {
+    type Target = Pipeline;
+    fn deref(&self) -> &Pipeline { &self.pipeline }
+}
+
+impl FrozenPipeline {
+    pub fn new(pipeline: Pipeline) -> Self {
+        Self { pipeline, color: Default::default(), resident: Default::default() }
+    }
+    pub fn export_session(&self) -> ExportSession<'_> {
+        let p = &self.pipeline;
+        let color = self.color.get_or_init(|| crate::color_reference::ColorReference::compute(
+            &p.film, &p.print, &p.params, &p.print_illuminant, p.print_exposure_factor));
+        ExportSession { pipe: p, color: *color, resident: self.resident.clone() }
+    }
+}
+
 /// Immutable, frame-scoped calibration. A session borrows the pinned
 /// pipeline, so it cannot outlive a change of stock, color or exposure.
 pub struct ExportSession<'p> {
     pipe: &'p Pipeline,
     color: crate::color_reference::ColorReference,
-    resident: std::sync::OnceLock<ResidentStaticParams>,
+    resident: std::sync::Arc<std::sync::OnceLock<ResidentStaticParams>>,
 }
 
 impl<'p> ExportSession<'p> {
@@ -2432,7 +2458,7 @@ impl Pipeline {
             pipe: self,
             color: crate::color_reference::ColorReference::compute(&self.film,
                 &self.print, &self.params, &self.print_illuminant, self.print_exposure_factor),
-            resident: std::sync::OnceLock::new(),
+            resident: Default::default(),
         }
     }
 

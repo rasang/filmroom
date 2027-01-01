@@ -55,7 +55,9 @@ fn render(d:&Development,rows:u32)->Vec<u8> {
  let mut spool=RawSpool::create_bayer(&scratch.0.join("sensor"),d.width as u32,d.height as u32).unwrap();
  let cancel=AtomicBool::new(false);
  spool.decode_rows(&Rows{width:d.width,height:d.height},&RawSource::new_from_slice(&[]),&cancel).unwrap();
- develop_spool(spool,d,&path,&out,&admission(rows),BLACK,WHITE,&cancel).unwrap();
+ let mut a=admission(rows);
+ develop_spool(spool,d,&path,&out,&mut a,BLACK,WHITE,&cancel).unwrap();
+ assert!(a.estimated_peak_bytes<=a.memory_budget_bytes);
  drop(out);let bytes=std::fs::read(&path).unwrap();
  assert_eq!(bytes.len(),d.crop.w*d.crop.h*12);
  assert!(bytes.chunks_exact(4).all(|v|f32::from_le_bytes(v.try_into().unwrap()).is_finite()));

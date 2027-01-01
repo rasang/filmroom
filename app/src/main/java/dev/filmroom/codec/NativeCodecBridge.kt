@@ -40,6 +40,7 @@ object NativeCodecBridge:CodecNativeApi {
     external override fun nativeDecode(handle: Long, input: String, output: String, budget: String): String
     external override fun nativeEncode(handle: Long, input: String, output: String, parameters: String): String
     external override fun nativeEncodeWithProgress(handle:Long,input:String,output:String,parameters:String,progress:CodecEncodeProgress):String
+    external fun nativePngRows(input:ByteArray,width:Int,rows:Int,cuts:FloatArray,first:ByteArray,output:ByteArray):Boolean
     external override fun nativeCancel(handle: Long)
     external override fun nativeDestroy(handle: Long)
 }
@@ -75,10 +76,14 @@ class PhotoCodecs(private val root: File, private val api:CodecNativeApi=NativeC
             api.nativeProbe(handle,input.canonicalPath,request.toString())
         }
     }
-    suspend fun encode(input: File, output: File, width: Int, height: Int, format: String, quality: Int, outputColorSpace:String="sRGB",syncOutput:Boolean=true,onProgress:CodecEncodeProgress?=null): JSONObject {
+    suspend fun encode(input: File, output: File, width: Int, height: Int, format: String, quality: Int, outputColorSpace:String="sRGB",syncOutput:Boolean=true,sdrCeiling:Float?=null,onProgress:CodecEncodeProgress?=null): JSONObject {
         val scope=withContext(Dispatchers.IO){CodecExportScope.select(root,exportJobsRoot,input,output)}
         val request=budget().put("width",width).put("height",height).put("format",format).put("quality",quality).put("outputColorSpace",outputColorSpace).apply {
             if(!syncOutput) put("syncOutput",false)
+            if(sdrCeiling!=null) {
+                require(format=="JPEG" && sdrCeiling>0f && sdrCeiling<=1f)
+                put("sdrCeiling",sdrCeiling.toDouble())
+            }
         }
         val reservedBytes=request.getLong("memoryBudgetMiB")*NativeMemoryPolicy.MIB
         return execute(heavyBytes=reservedBytes,operationRoot=scope,failureReason=PhotoException.Reason.EXPORT) { handle ->

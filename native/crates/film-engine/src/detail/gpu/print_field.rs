@@ -54,7 +54,7 @@ pub(crate) fn camera_window(f:&DiffusionScatteredFields,full:[u32;2],[x,y,w,h]:[
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
-    pipe:&Pipeline, front:&Pipeline, gpu:&WgpuBackend, full:[u32;2],
+    pipe:&Pipeline, front:&super::FrozenPipeline, gpu:&WgpuBackend, full:[u32;2],
     pre:TilePlan, tile:TilePlan, halo:u32, staged:bool, budget:u32, main:u64,
     mut read:impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,
     mut check:impl FnMut()->bool,

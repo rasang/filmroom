@@ -288,6 +288,7 @@ impl AdditionalRaw {
             if decoder.bounded_bayer_plan(&self.source)?.as_ref() != Some(&self.plan) {
                 return Err("RAW layout changed".into());
             }
+            let mut bytes = Vec::with_capacity(d.width * 2);
             decoder.bounded_bayer_segments(
                 &self.source,
                 &mut |x, y, row| {
@@ -305,7 +306,8 @@ impl AdditionalRaw {
                     {
                         return Err("Invalid sensor coverage".into());
                     }
-                    let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    bytes.clear();
+                    bytes.extend(row.iter().flat_map(|v| v.to_le_bytes()));
                     if let Err(e) = mosaic.write(((y * d.width + x) * 2) as u64, &bytes) {
                         io_failure = Some(sony_arw6::codec_error(e, cancel));
                         return Err("Sensor spool I/O failed".into());

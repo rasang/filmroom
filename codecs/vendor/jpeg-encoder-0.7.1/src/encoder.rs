@@ -254,6 +254,8 @@ pub struct Encoder<W: JfifWrite> {
     optimize_huffman_table: bool,
 
     app_segments: Vec<(u8, Vec<u8>)>,
+    // Filmroom restart bands after the first share the full-frame header.
+    entropy_only: bool,
 }
 
 impl<W: JfifWrite> Encoder<W> {
@@ -298,6 +300,7 @@ impl<W: JfifWrite> Encoder<W> {
             restart_interval: None,
             optimize_huffman_table: false,
             app_segments: Vec::new(),
+            entropy_only: false,
         }
     }
 
@@ -549,6 +552,21 @@ impl<W: JfifWrite> Encoder<W> {
         Ok(())
     }
 
+    /// Encode a continuation interval of a baseline interleaved stream.
+    /// Emits the same entropy bytes and EOI as encode_image. The caller writes
+    /// the matching full-image header and restart markers, and drops EOI on
+    /// nonfinal intervals. Only used for independently reset 4:4:4 bands.
+    #[doc(hidden)]
+    pub fn encode_restart_band<I: ImageBuffer>(mut self, image: I) -> Result<(), EncodingError> {
+        self.entropy_only = self.restart_interval.is_some()
+            && self.progressive_scans.is_none()
+            && !self.optimize_huffman_table
+            && self.sampling_factor == SamplingFactor::F_1_1
+            && self.app_segments.is_empty()
+            && image.get_jpeg_color_type() == JpegColorType::Ycbcr;
+        self.encode_image(image)
+    }
+
     /// Encode an image
     pub fn encode_image<I: ImageBuffer>(self, image: I) -> Result<(), EncodingError> {
         #[cfg(all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")))]
@@ -585,24 +603,26 @@ impl<W: JfifWrite> Encoder<W> {
         let jpeg_color_type = image.get_jpeg_color_type();
         self.init_components(jpeg_color_type);
 
-        self.writer.write_marker(Marker::SOI)?;
+        if !self.entropy_only {
+            self.writer.write_marker(Marker::SOI)?;
 
-        self.writer.write_header(&self.density)?;
+            self.writer.write_header(&self.density)?;
 
-        if jpeg_color_type == JpegColorType::Cmyk {
-            //Set ColorTransform info to "Unknown"
-            let app_14 = b"Adobe\0\0\0\0\0\0\0";
-            self.writer
-                .write_segment(Marker::APP(14), app_14.as_ref())?;
-        } else if jpeg_color_type == JpegColorType::Ycck {
-            //Set ColorTransform info to YCCK
-            let app_14 = b"Adobe\0\0\0\0\0\0\x02";
-            self.writer
-                .write_segment(Marker::APP(14), app_14.as_ref())?;
-        }
+            if jpeg_color_type == JpegColorType::Cmyk {
+                //Set ColorTransform info to "Unknown"
+                let app_14 = b"Adobe\0\0\0\0\0\0\0";
+                self.writer
+                    .write_segment(Marker::APP(14), app_14.as_ref())?;
+            } else if jpeg_color_type == JpegColorType::Ycck {
+                //Set ColorTransform info to YCCK
+                let app_14 = b"Adobe\0\0\0\0\0\0\x02";
+                self.writer
+                    .write_segment(Marker::APP(14), app_14.as_ref())?;
+            }
 
-        for (nr, data) in &self.app_segments {
-            self.writer.write_segment(Marker::APP(*nr), data)?;
+            for (nr, data) in &self.app_segments {
+                self.writer.write_segment(Marker::APP(*nr), data)?;
+            }
         }
 
         if let Some(scans) = self.progressive_scans {
@@ -753,9 +773,11 @@ impl<W: JfifWrite> Encoder<W> {
         image: I,
         q_tables: &[QuantizationTable; 2],
     ) -> Result<(), EncodingError> {
-        self.write_frame_header(&image, q_tables)?;
-        self.writer
-            .write_scan_header(&self.components.iter().collect::<Vec<_>>(), None)?;
+        if !self.entropy_only {
+            self.write_frame_header(&image, q_tables)?;
+            self.writer
+                .write_scan_header(&self.components.iter().collect::<Vec<_>>(), None)?;
+        }
 
         let (max_h_sampling, max_v_sampling) = self.get_max_sampling_size();
 
@@ -1295,6 +1317,18 @@ fn get_block(
 ) -> AlignedBlock {
     let mut block = [0i16; 64];
 
+    // Filmroom 4:4:4 path. Expose a fixed contiguous 8-byte load and
+    // widening subtract to the vectorizer; preserve unusual sampling paths.
+    if col_stride == 1 && row_stride == 1 {
+        for (y, dst) in block.chunks_exact_mut(8).enumerate() {
+            let start = (start_y + y) * width + start_x;
+            for (v, &sample) in dst.iter_mut().zip(&data[start..start + 8]) {
+                *v = i16::from(sample) - 128;
+            }
+        }
+        return AlignedBlock::new(block);
+    }
+
     for y in 0..8 {
         for x in 0..8 {
             let ix = start_x + (x * col_stride);
@@ -1364,9 +1398,14 @@ pub(crate) trait Operations {
 
     #[inline(always)]
     fn quantize_block(block: &AlignedBlock, q_block: &mut AlignedBlock, table: &QuantizationTable) {
+        // Quantize contiguous lanes before permuting. This keeps signed
+        // corrections and shifts identical to the scalar implementation.
+        let mut quantized = [0i16; 64];
         for i in 0..64 {
-            let z = ZIGZAG[i] as usize & 0x3f;
-            q_block.data[i] = table.quantize(block.data[z], z);
+            quantized[i] = table.quantize(block.data[i], i);
+        }
+        for i in 0..64 {
+            q_block.data[i] = quantized[ZIGZAG[i] as usize & 0x3f];
         }
     }
 }

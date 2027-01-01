@@ -77,11 +77,8 @@ impl OpticalResampling {
                 mix.map_or(0, |(_, first, _)| if first { 1 } else { 2 }),
                 mix.map_or(1.0, |(_, _, weight)| weight).to_bits(), input_offset, 0,
             ];
-            let uniform = backend.device.original_constant(run.alignment.is_some(), &wgpu::util::BufferInitDescriptor {
-                label: Some("optical_resampling_params"),
-                contents: bytemuck::cast_slice(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let uniform = backend.device.tile_uniform(
+                &backend.queue, "optical_resampling_params", bytemuck::cast_slice(&params));
             let bg = backend.device.audit_create_bind_group(&AuditBindGroupDescriptor {
                 label: Some("optical_resampling"),
                 layout: &pipeline.layout,

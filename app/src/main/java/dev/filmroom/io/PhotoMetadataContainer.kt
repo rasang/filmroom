@@ -25,6 +25,11 @@ object PhotoMetadataContainer {
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { temp.delete() }
     }
+    /** Returns zero only when it is safe to fall back to stream writes. */
+    internal interface TransferSink {
+        fun transfer(input:java.nio.channels.FileChannel,offset:Long,count:Long):Long
+    }
+
     /** Validated job-private source. Only bounded metadata and header bytes are
      * held. The pending MediaStore item remains the only destination until commit. */
     internal class StreamPlan(
@@ -41,8 +46,20 @@ object PhotoMetadataContainer {
                 input.channel.position(offset)
                 progress(0,total)
                 out.write(prefix)
-                val buffer=ByteArray(64*1024)
                 var remaining=length-offset
+                if(out is TransferSink && remaining>=256*1024L) {
+                    while(remaining>0) {
+                        checkActive()
+                        val block=minOf(remaining,2L*1024*1024)
+                        val written=out.transfer(input.channel,length-remaining,block)
+                        if(written==0L)break
+                        check(written in 1..block)
+                        remaining-=written
+                        if(remaining!=0L)progress(total-suffix.size-remaining,total)
+                    }
+                    input.channel.position(length-remaining)
+                }
+                val buffer=ByteArray(minOf(remaining,256L*1024).toInt())
                 while(remaining>0) {
                     checkActive()
                     val count=input.read(buffer,0,minOf(remaining,buffer.size.toLong()).toInt())

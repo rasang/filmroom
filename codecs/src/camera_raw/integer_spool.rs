@@ -31,11 +31,8 @@ pub(super) fn develop(
     if rc != 0 {
         return Err(io_error(std::io::Error::from_raw_os_error(rc), "spool"));
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .stack_size(1024 * 1024)
-        .build()
-        .map_err(|_| err("MEMORY_BUDGET", "develop"))?;
+    let mut admission = admission.clone();
+    let pool = admission.raw_pool("develop")?;
     let sink = crate::develop::CameraRgbSink::new(d, output)?;
     let region = sink.region(d);
     let mut first = region.y;
@@ -75,5 +72,5 @@ pub(super) fn develop(
     }
     out.sync_all().map_err(|e| io_error(e, "spool"))?;
     guard.1 = true;
-    Ok((camera.probe(), admission.clone()))
+    Ok((camera.probe(), admission))
 }

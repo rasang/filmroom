@@ -44,3 +44,24 @@ internal class EncodedSourceHash(
         }
     }
 }
+
+/** Only within one live export attempt. ctime also changes when a writer
+ * restores mtime. Never use a stat as a persistent or cross-job identity. */
+internal data class SourceVersion private constructor(
+    val device:Long,val inode:Long,val bytes:Long,
+    val modified:java.nio.file.attribute.FileTime,
+    val changed:java.nio.file.attribute.FileTime
+) {
+    companion object {
+        fun capture(file:File):SourceVersion? = try {
+            val a=java.nio.file.Files.readAttributes(file.toPath(),"unix:dev,ino,size,lastModifiedTime,ctime,isRegularFile",
+                java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            val ctime=a["ctime"] as java.nio.file.attribute.FileTime
+            // Some Android providers only offer seconds or milliseconds.
+            // Preserve full content revalidation on coarse/unknown filesystems.
+            if(a["isRegularFile"]!=true || ctime.toInstant().nano%1_000_000==0)null
+            else SourceVersion(a["dev"] as Long,a["ino"] as Long,a["size"] as Long,
+                a["lastModifiedTime"] as java.nio.file.attribute.FileTime,ctime)
+        } catch(_:Exception) { null }
+    }
+}

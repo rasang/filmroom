@@ -51,6 +51,7 @@ class EncodedExportQueueHostTest {
     private class Api:CodecNativeApi {
         override val available=true
         var calls=0;var legacy=false;var invalid=false
+        var ceiling:Float?=null
         override fun nativeCreate(root:String)=1L
         override fun nativeCancel(handle:Long){}
         override fun nativeDestroy(handle:Long){}
@@ -58,6 +59,7 @@ class EncodedExportQueueHostTest {
         override fun nativeDecode(handle:Long,input:String,output:String,budget:String)="{}"
         override fun nativeEncode(handle:Long,input:String,output:String,parameters:String):String {
             calls++;val p=JSONObject(parameters);val format=p.getString("format")
+            ceiling=if(p.has("sdrCeiling"))p.getDouble("sdrCeiling").toFloat() else null
             val bytes=if(format=="JPEG")jpeg()else tiff()
             File(output).writeBytes(bytes)
             if(legacy)return "{\"ok\":true}"
@@ -90,6 +92,17 @@ class EncodedExportQueueHostTest {
         return f.queue.store.get(item.id)!!.also{assertEquals(it.message,ExportJobState.COMPLETED,it.state)}
     }
     private fun bytes(f:Fixture,job:ExportJob)=File(f.app.cacheDir,"provider-${android.net.Uri.parse(job.mediaUri).lastPathSegment}.bin").readBytes().also{assertTrue("Published ${job.format} row must retain encoded bytes after thumbnail read",it.isNotEmpty())}
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun untouchedNegativeEvHdrSendsExactlyOneNativeCeiling()=runBlocking {
+        val f=setup()
+        run(f,ExportFormat.ULTRA_HDR,EditorState(brightness=-1f,outputGamut=false))
+        assertEquals(.5f,checkNotNull(f.api.ceiling),0f)
+        assertEquals(1,f.processor.hdrRenders)
+        assertEquals(0,f.processor.renders)
+        run(f,ExportFormat.ULTRA_HDR,EditorState(brightness=0f,outputGamut=false))
+        assertNull(f.api.ceiling)
+    }
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun hdrRoundTripsThroughTheQueueAsItsOwnJpegFormat()=runBlocking {
@@ -303,6 +316,44 @@ class EncodedExportQueueHostTest {
             run(f,format);assertEquals(2,f.processor.renders);assertSettled(f,3)
         }
     }
+    @Test fun restoredJobsPinOneSpoolAcrossEditorRemovalCancelAndRetry()=runBlocking {
+        val f=setup()
+        val sourceDir=File(f.app.cacheDir,"photo-sources").apply { mkdirs() }
+        val spool=File(sourceDir,"raw-source-${java.util.UUID.randomUUID()}.rgb").apply { writeBytes(ByteArray(48)) }
+        val record=RawDevelopmentCache.recordFile(spool).apply { writeText("policy") }
+        val jobs=List(2) {
+            ExportJob(ExportJobStore.newId(),System.currentTimeMillis(),EditorState(),2,2,
+                ExportFormat.JPEG,95,state=ExportJobState.PAUSED,borrowedSourceSpool=spool.name,
+                photoMetadata=f.source.photoMetadata.toJson()).also { job ->
+                f.queue.store.directory(job.id).mkdirs()
+                f.queue.store.update(job)
+            }
+        }
+        val root=f.queue.store.root
+        // Recover each job independently. Failure to restore the backup
+        // would let the first completed job delete the second job's input.
+        val legacy=f.queue.store.directory(jobs.last().id)
+        val manifest=File(legacy,"manifest.json")
+        assertTrue(manifest.renameTo(File(legacy,"manifest.json.bak")))
+        assertEquals(setOf(spool.name),ExportJobStore.retainedBorrowedSpools(root) { dir,name ->
+            RawDevelopmentCache.retainForExport(dir,File(sourceDir,name))
+        })
+        assertTrue(manifest.isFile)
+        // A restored editor source has no readers of its own. Reopening the queue
+        // is idempotent and must not release another job's persistent pin.
+        val source=PhotoSource(f.source.localFile,"private","image/dng",2,2,6,linearFile=spool)
+        source.discardVariantSpoolWhenUnused()
+        assertTrue(spool.exists())
+        val queue=ExportQueue(f.app,f.processor,repository=f.repository)
+        queue.cancel(jobs[0].id)
+        assertTrue(spool.exists())
+        queue.retry(jobs[1].id)
+        queue.runPending {}
+        assertEquals(ExportJobState.COMPLETED, queue.store.get(jobs[1].id)?.state)
+        assertFalse(spool.exists())
+        assertFalse(record.exists())
+    }
+
     @Test fun retryReleasesAbandonedGpuOutputBeforeStorageAdmission() = runBlocking {
         val f = setup()
         val job = f.queue.enqueue(f.source, EditorState(), ExportFormat.JPEG, null, 95)
@@ -349,13 +400,23 @@ class EncodedExportQueueHostTest {
     }
     private suspend fun exerciseColdPlan(seedDifferentRecipe:Boolean) {
         val digestStarted = CompletableDeferred<Unit>()
-        val f = setup { digestStarted.complete(Unit); 0L }
+        val rendered=java.util.concurrent.CountDownLatch(1)
+        val digestTimedOut=java.util.concurrent.atomic.AtomicBoolean()
+        var reliableStamp=false
+        val f = setup {
+            digestStarted.complete(Unit)
+            if(reliableStamp && !rendered.await(5,java.util.concurrent.TimeUnit.SECONDS))digestTimedOut.set(true)
+            0L
+        }
+        var digestOverlapped=false
+        f.processor.afterRender={ digestOverlapped=digestStarted.isCompleted; rendered.countDown() }
         val job = ExportJob(ExportJobStore.newId(), System.currentTimeMillis(), EditorState(), 2, 2,
             ExportFormat.JPEG, 95, inputKind = "LINEAR_SOURCE", sourceWidth = 1024, sourceHeight = 1024,
             maxEdge = 2, requestGeneration = ExportQueue.currentGeneration(), photoMetadata = f.source.photoMetadata.toJson())
         val dir = f.queue.store.directory(job.id)
         check(dir.mkdirs())
         RandomAccessFile(File(dir, "source.rgb"), "rw").use { it.setLength(1024L * 1024 * 12) }
+        reliableStamp=SourceVersion.capture(File(dir,"source.rgb"))!=null
         File(dir, "input.rgb").writeBytes(ByteArray(48))
         f.queue.store.update(job)
         if(seedDifferentRecipe) {
@@ -374,6 +435,7 @@ class EncodedExportQueueHostTest {
         f.queue.runPending {}
         val result = checkNotNull(f.queue.store.get(job.id))
         assertEquals(result.message, ExportJobState.COMPLETED, result.state)
+        assertTrue(digestOverlapped && !digestTimedOut.get())
         assertEquals(1, plans)
         assertEquals(0, lookups)
         assertEquals(1, f.processor.renders)

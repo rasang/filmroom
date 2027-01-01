@@ -51,7 +51,7 @@ impl SpectralAssetRevision {
     pub fn read(data_dir: &Path, method: &str) -> Option<Self> {
         let source = SpectralSource::parse(method)?;
         let root = data_dir.canonicalize().ok()?;
-        let Some(relative) = source.relative_path() else {
+        let Some(_) = source.relative_path() else {
             return Some(Self { root, source, installer_version: String::new(), sha256: String::new(), length: 0, modified: None });
         };
         // Cap the read itself, not just metadata: a concurrent replacement cannot
@@ -59,6 +59,16 @@ impl SpectralAssetRevision {
         use std::io::Read;
         let mut manifest = String::new();
         std::fs::File::open(root.join(".prepared-v2")).ok()?.take(MANIFEST_LIMIT + 1).read_to_string(&mut manifest).ok()?;
+        Self::from_manifest(&root, method, &manifest)
+    }
+    /// Parse the same bounded installer snapshot used to invalidate the
+    /// preview caches. Publication still independently checks still_current.
+    pub fn from_manifest(data_dir: &Path, method: &str, manifest: &str) -> Option<Self> {
+        let source = SpectralSource::parse(method)?;
+        let root = data_dir.canonicalize().ok()?;
+        let Some(relative) = source.relative_path() else {
+            return Some(Self { root, source, installer_version: String::new(), sha256: String::new(), length: 0, modified: None });
+        };
         if manifest.len() as u64 > MANIFEST_LIMIT { return None; }
         let mut lines = manifest.lines();
         let installer_version = lines.next()?.to_owned();

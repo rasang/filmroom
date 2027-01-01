@@ -136,7 +136,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
     private val borrowedInputs=java.util.concurrent.ConcurrentHashMap<String,BorrowedInput>()
     private val pendingTrashJobs=java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
-    init {val app=context.applicationContext;BorderCatalog.initialize(app.assets){NativeWorkReservations.snapshot(app)};jobs.value.filter{it.terminal}.forEach{cleanup(it.id)};sweepCleanupTrashAsync()}
+    init {
+        val app=context.applicationContext
+        BorderCatalog.initialize(app.assets){NativeWorkReservations.snapshot(app)}
+        jobs.value.filter { it.inputReady && (!it.terminal || it.retainedAfterStop) }.forEach { job ->
+            resolveBorrowedLinear(job)?.let { RawDevelopmentCache.retainForExport(store.directory(job.id),it) }
+        }
+        jobs.value.filter{it.terminal}.forEach{cleanup(it.id)}
+        sweepCleanupTrashAsync()
+    }
+    private fun releaseBorrowed(id:String) {
+        try { borrowedInputs.remove(id)?.lease?.close() }
+        finally { RawDevelopmentCache.releaseExport(store.directory(id)) }
+    }
     private fun isBorrowableLinearSpool(file:File):Boolean = runCatching {
         val path=file.toPath()
         if(Files.isSymbolicLink(path) || !file.isFile)return@runCatching false
@@ -307,8 +319,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         kind!="ENCODED" && source.linearFile!=null && isBorrowableLinearSpool(sourceFile)) {
                         val lease=runCatching { source.retainDetailSource() }.getOrNull()
                         if (lease!=null) {
-                            if (ExportSnapshotCopy.fileKey(sourceFile)==sourceKey && sourceFile.length()==bytes) {
+                            if (sourceKey!=null && ExportSnapshotCopy.fileKey(sourceFile)==sourceKey && sourceFile.length()==bytes) {
                                 borrowedInputs[id]=BorrowedInput(sourceFile,lease)
+                                RawDevelopmentCache.retainForExport(dir,sourceFile)
                                 effectiveSnapshot=sourceFile
                                 borrowedSpoolName=sourceFile.name
                                 borrowed=true
@@ -387,7 +400,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
             } catch(t:Throwable) {
                 if(!durable)withContext(NonCancellable) {
-                    borrowedInputs.remove(id)?.lease?.close()
+                    releaseBorrowed(id)
                     synchronized(timings){timings.remove(id)}
                     timing.stopped(if(t is CancellationException)Outcome.CANCELLED else Outcome.FAILED)
                     if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else if(stop?.get()==true)old.copy(state=ExportJobState.CANCELLED,message=null,messageUi=null) else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
@@ -407,7 +420,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         store.beginHistory(targets.filter{it.id!=activeId && !captures.containsKey(it.id)},deletePhotos)
     }}}
     suspend fun removeHistoryRecord(op:ExportHistoryOperation,snapshot:ExportHistorySnapshot):Boolean=withContext(Dispatchers.IO){storageLock.withLock{synchronized(activeLock){
-        if(snapshot.id==activeId || captures.containsKey(snapshot.id))false else store.removeHistoryRecord(op,snapshot).also{if(it){borrowedInputs.remove(snapshot.id)?.lease?.close();ExportPresentationStore.clear(context,snapshot.id)}}
+        if(snapshot.id==activeId || captures.containsKey(snapshot.id))false else store.removeHistoryRecord(op,snapshot).also{if(it){releaseBorrowed(snapshot.id);ExportPresentationStore.clear(context,snapshot.id)}}
     }}}
     suspend fun restoreHistoryReservation(op:ExportHistoryOperation):Boolean=withContext(Dispatchers.IO){storageLock.withLock{synchronized(activeLock){
         if(op.remaining.any{it.id==activeId || captures.containsKey(it.id)})false else store.restoreHistoryReservation(op)
@@ -541,6 +554,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
         var reusedPayload:File?=null
         var reusedBackend:dev.filmroom.diagnostics.GpuBackend?=null
         var cacheTicket:EncodedPayloadCache.Ticket?=null
+        var coldDigest:Deferred<String?>?=null
+        var historyPreview:Deferred<Boolean>?=null
+        suspend fun drainReaders()=withContext(NonCancellable) {
+            coldDigest?.cancelAndJoin()
+            historyPreview?.cancelAndJoin()
+        }
         var pngCacheStream:EncodedPayloadCache.StreamCandidate?=null
         var pngCompletion:EncodedReuseIdentity?=null
         val previewContext=currentCoroutineContext()
@@ -603,7 +622,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }else null
                 val generatedHdr=ultraHdr && cameraGain==null
                 val separateHdrRender=generatedHdr && initial.parameters.outputGamut && initial.parameters.outputColorSpace=="sRGB"
-                val needsSdrSource=generatedHdr && !separateHdrRender && (hasPresentation || initial.parameters.brightness<0f)
+                // Clip before any presentation transform. Only an untouched
+                // single-render scan can share this exact input between the
+                // gain map reader and the JPEG encoder.
+                val sdrCeiling=if(generatedHdr && !separateHdrRender && !hasPresentation && initial.parameters.brightness<0f)
+                    UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()) else null
+                val needsSdrSource=generatedHdr && !separateHdrRender && hasPresentation
                 val gainDimensions=if(ultraHdr)cameraGain?.dimensions(initial.outputWidth,initial.outputHeight)
                     ?: UltraHdrJpeg.gainMapDimensions(initial.outputWidth,initial.outputHeight) else null
                 val sourceHasher=EncodedSourceHash(initial.inputKind,
@@ -611,31 +635,41 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     if(initial.inputKind=="LINEAR")initial.height else initial.sourceHeight,sourceHashNanoTime)
                 val presentation = if (encodedCache.enabled && initial.liveEffect == null && EncodedExportIdentity.supported(initial))
                     optionalCache { EncodedExportIdentity.presentation(initial, captureMetadata) } else null
-                // On a cold cache, plan while reading the large immutable source. Finish the
-                // digest before rendering and recheck the bytes before publishing a cache entry.
+                // A cold recipe cannot hit. Hash concurrently with planning,
+                // decoding and rendering, joining only at the cache writer.
                 fun validatedDigest(job:kotlin.coroutines.CoroutineContext):String? {
                     val start=timing.mark()
                     return try { sourceHasher.hash(sourceSnapshot){job.ensureActive()} }
                     finally { timing.elapsed(ExportStageTime.SOURCE_HASH,start) }
                 }
-                val (sourceDigest, coldPlan) = if (presentation != null && sourceSnapshot.length() >= 8L * 1024 * 1024 &&
-                    !encodedCache.mayMatch(presentation)) coroutineScope {
-                    val digest = async(Dispatchers.IO) {
-                        val worker = currentCoroutineContext()
+                val cold=presentation!=null && sourceSnapshot.length()>=8L*1024*1024 && !encodedCache.mayMatch(presentation)
+                val version=if(cold)SourceVersion.capture(sourceSnapshot) else null
+                val initialKey=if(cold)ExportSnapshotCopy.fileKey(sourceSnapshot) else null
+                val initialTime=if(cold)sourceSnapshot.lastModified() else 0L
+                // Only a trustworthy change stamp can prove that the bytes
+                // hashed in parallel are the bytes actually rendered. On
+                // coarse providers take the first digest *before* rendering.
+                val eagerDigest=if(version!=null) {
+                    coldDigest=CoroutineScope(cacheJob).async(Dispatchers.IO) {
+                        val worker=currentCoroutineContext()
                         optionalCache { validatedDigest(worker) }
                     }
-                    val plan = timing.measure(ExportStageTime.PLAN) { processing.plan(initial.width, initial.height, initial.parameters) }
-                    digest.await() to plan
-                } else {
-                    optionalCache { if (presentation != null) validatedDigest(cacheJob) else null } to null
+                    null
+                } else optionalCache { if(presentation!=null)validatedDigest(cacheJob) else null }
+                val lookupDigest=if(cold)null else eagerDigest
+                fun stillMatches(digest:String):Boolean {
+                    cacheJob.ensureActive()
+                    if(version!=null)return version==SourceVersion.capture(sourceSnapshot)
+                    if(cold && (initialTime!=sourceSnapshot.lastModified() || initialKey!=ExportSnapshotCopy.fileKey(sourceSnapshot)))return false
+                    return sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()}==digest
                 }
-                val lookupIdentity=if(sourceDigest!=null && coldPlan==null)optionalCache {
+                val lookupIdentity=if(lookupDigest!=null)optionalCache {
                     timing.measure(ExportStageTime.LOOKUP) {
                         processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)
                     }
                 }else null
                 if(lookupIdentity!=null)optionalCache {
-                    val key=checkNotNull(presentation).bind(checkNotNull(sourceDigest),lookupIdentity)
+                    val key=checkNotNull(presentation).bind(checkNotNull(lookupDigest),lookupIdentity)
                     storageLock.withLock {
                         encodedCache.acquire(key)?.use { lease ->
                             // Destination, transactional metadata replacement, and MediaStore copy.
@@ -659,7 +693,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
                 var freshlyPreparedInput=false
                 if(reusedPayload==null) {
-                val plan=coldPlan ?: timing.measure(ExportStageTime.PLAN) {
+                val plan=timing.measure(ExportStageTime.PLAN) {
                     if(preImaging==null)processing.plan(initial.width,initial.height,initial.parameters)
                     else processing.planPreImaging(preImaging.outputWidth,preImaging.outputHeight,initial.parameters,PreImagingInput.nativeJson(preImaging,input))
                 }
@@ -743,6 +777,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     else processing.renderPreImaging(nativeInput,pre.outputWidth,pre.outputHeight,initial.parameters,dir,diskReserve(),PreImagingInput.nativeJson(pre,input),onNativeProgress)
                 }
                 if(separateHdrRender)companionInput=nativeInput
+                }
+                // Use spare capacity during ordinary encoding. The worker owns
+                // both readers until commit or cancellation and never queues
+                // behind (or evicts) a foreground native operation.
+                if(!needsPreRenderPreview && !ultraHdr && !hasPresentation) {
+                    historyPreview=CoroutineScope(cacheJob).async(Dispatchers.IO) {
+                        optionalCache {
+                            val started=timing.mark()
+                            RawSourcePreviewStore.tryComplete(dir,initial,sourceSnapshot,linearSnapshot,NativeWorkReservations.snapshot(context)).also {
+                                if(it)timing.elapsed(ExportStageTime.REMAINING_PREVIEW,started)
+                            }
+                        }==true
+                    }
                 }
                 val hasComposition=reusedPayload==null && hasPresentation
                 val tailSteps=buildList {
@@ -845,17 +892,18 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         }
                     }
                 } ?: baseSource
-                if (initial.liveEffect == null && initial.parameters.outputColorSpace == "sRGB") {
+                if (initial.liveEffect == null && sdrCeiling==null && initial.parameters.outputColorSpace == "sRGB") {
                     finalLinearPreviewSource = encodingInput
                 }
                 if(hasComposition){
                     timing.elapsed(ExportStageTime.COMPOSE,composeStarted)
                     tailWork?.finish("compose")
                 }
+                val sourceDigest=if(initial.format==ExportFormat.PNG)coldDigest?.await() ?: eagerDigest else lookupDigest
                 if(!initial.parameters.preImagingBorder && initial.format==ExportFormat.PNG && sourceDigest!=null && (initial.inputKind=="LINEAR" || freshlyPreparedInput))optionalCache {
                     val completion=processing.completedEncodedReuseIdentity() ?: return@optionalCache null
                     if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)!=completion.identity)return@optionalCache null
-                    if(sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()}!=sourceDigest)return@optionalCache null
+                    if(!stillMatches(sourceDigest))return@optionalCache null
                     val key=checkNotNull(presentation).bind(sourceDigest,completion.identity)
                     storageLock.withLock {
                         pngCacheStream=encodedCache.beginStream(key,completion.receipt){bytes,write->
@@ -900,8 +948,10 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         ?: finalCrop?.let(CropCompositor::map) else null,
                     hdrReferenceWhite=UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()),
                     hdrRestoreAboveReferenceWhiteOnly=separateHdrRender,
+                    sdrCeiling=sdrCeiling,
                     hdrPhotoMask=hdrPhotoMask,
                     onEncodedPayload={encoded->
+                        val sourceDigest=coldDigest?.await() ?: eagerDigest
                         // Old prepared spools/checkpoint resumes are not certified as a new
                         // decoding of source.image. Direct LINEAR is itself content-hashed.
                         // Reject an impossible payload before a second, potentially
@@ -913,7 +963,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                             // Never publish a token for a different memory-budget request or a device
                             // which became quarantined during presentation/encoding.
                             if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)!=completion.identity)return@optionalCache null
-                            if(sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()}!=sourceDigest)return@optionalCache null
+                            if(!stillMatches(sourceDigest))return@optionalCache null
                             val key=checkNotNull(presentation).bind(sourceDigest,completion.identity)
                             storageLock.withLock {
                                 cacheTicket=encodedCache.stage(key,encoded,completion.receipt,diskReserve(),{android.os.StatFs(dir.path).availableBytes}){cacheJob.ensureActive()}
@@ -928,20 +978,23 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         // A complete Kotlin PNG encode proves exact RGB length and finite pixels.
                         // Revalidate source + runtime after encoding before installing the tee.
                         if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)==pngCompletion!!.identity &&
-                            sourceHasher.hash(sourceSnapshot){cacheJob.ensureActive()}==sourceDigest)
+                            stillMatches(sourceDigest))
                             cacheTicket=pngCacheStream?.finish{cacheJob.ensureActive()}
                     }
                     cacheTicket?.commit{cacheJob.ensureActive()}
                 }
                 }
             }
-            // Populate deferred large still source preview after gallery commit (USER_COMMIT)
-            // and before publishing COMPLETED or deleting the durable snapshot.
-            populateDeferredSourcePreview(dir, initial, timing)
+            coldDigest?.cancelAndJoin()
             // Publication has returned a durable success. Claim completion under the same
             // lock as cancel before thumbnail/cleanup can observe a CANCELLED record and
             // delete its retained source and clean still. Cosmetic tail work is not cancellable.
             withContext(NonCancellable+Dispatchers.IO) {
+                // A terminal job may lose its snapshot during startup cleanup.
+                // Finish the retained source before publishing that state.
+                val history=historyPreview
+                history?.join()
+                if(history==null || history.isCancelled || !history.await())populateDeferredSourcePreview(dir, initial, timing)
                 synchronized(activeLock) { update{it.copy(state=ExportJobState.COMPLETED)} }
                 outcome=Outcome.SUCCESS
                 timing.completed()
@@ -959,6 +1012,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             }
         } catch(c:CancellationException) {
             outcome=Outcome.CANCELLED
+            drainReaders()
             negativeDiagnostics?.cancel()
             ScanPreviewStore.clear(dir);ExportPresentationStore.clear(context,id)
             withContext(NonCancellable+Dispatchers.IO) {
@@ -986,6 +1040,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         })}}
         catch(t:OutOfMemoryError){negativeDiagnostics?.jobTerminal();ScanPreviewStore.clear(dir);ExportPresentationStore.clear(context,id);update{it.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_84d1e185592a),messageUi=UiMessage.of(R.string.text_84d1e185592a))}}
         finally {
+            drainReaders()
             trace?.let{Diagnostics.end(it,outcome,diagnosticContext.enrich(timing.finish(outcome==Outcome.SUCCESS)))}
             negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){deleteAttemptScratch(dir, output);framedOutput?.let(::trashOrDelete);sdrSource?.let(::trashOrDelete);deleteAttemptScratch(dir, extendedOutput);hdrFramedOutput?.let(::trashOrDelete);preImagingInput?.let(::trashOrDelete);reusedPayload?.let(::trashOrDelete);cacheTicket?.close();pngCacheStream?.close()}}
     }
@@ -1096,7 +1151,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             }
         }
         if (retained == null) {
-            borrowedInputs.remove(id)?.lease?.close()
+            releaseBorrowed(id)
         }
         val dir=store.directory(id)
         val scanFile=if(current?.state==ExportJobState.COMPLETED)ScanPreviewStore.select(dir)?.name else null

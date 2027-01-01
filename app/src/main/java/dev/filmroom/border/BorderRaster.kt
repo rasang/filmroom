@@ -213,3 +213,39 @@ internal object BorderColor {
         }
     }
 }
+
+
+/** Opt in separately from BorderRaster so a custom mask that delegates
+ * sampling cannot accidentally inherit the wrapped artwork's empty rows. */
+interface HoleRowIndex {
+    fun mayContainHoles(snapshot:BorderSnapshot,row:Int):Boolean
+}
+
+internal fun BorderRaster.mayHaveHoles(snapshot:BorderSnapshot,row:Int)=
+    (this as? HoleRowIndex)?.mayContainHoles(snapshot,row) ?: true
+
+/** Conservative 1-D projections of the authored no-emulsion mask. Both
+ * axes are needed because a portrait frame rotates the atlas. Include all
+ * minification taps plus a bilinear guard, even beyond a clamped edge. */
+internal class AtlasHoleRows(width:Int,height:Int,pixels:IntArray,
+                            private val density:Double,isHole:(Int,Int)->Boolean):HoleRowIndex {
+    private val rows=BooleanArray(height)
+    private val columns=BooleanArray(width)
+    init {
+        for(y in 0 until height)for(x in 0 until width) {
+            if(pixels[y*width+x] ushr 24!=255 && isHole(x,y)) {
+                rows[y]=true
+                columns[x]=true
+            }
+        }
+    }
+    override fun mayContainHoles(snapshot:BorderSnapshot,row:Int):Boolean {
+        val flags=if(snapshot.portrait)columns else rows
+        val center=(row+.5-snapshot.frameOriginY)/snapshot.pixelsPerMm*density
+        val guard=2.0+density/snapshot.pixelsPerMm*.5
+        val lo=kotlin.math.floor(center-guard).toInt().coerceIn(flags.indices)
+        val hi=kotlin.math.ceil(center+guard).toInt().coerceIn(flags.indices)
+        for(index in lo..hi)if(flags[index])return true
+        return false
+    }
+}

@@ -11,13 +11,13 @@ internal class Reviewed135BorderRaster(
     override val stock:String,override val version:String,
     private val width:Int,private val height:Int,pixels:IntArray,
     override val featherTotalAt3072:Double,private val holeMatteSrgb:Int,
-):BorderRaster {
+):BorderRaster,HoleRowIndex {
     // The authored rounded aperture has a three-texel feather guard. Holes are
     // outside it. Alpha in this box means photo coverage; all other alpha is matte.
     private fun imageWindow(x:Double,y:Double)=x>=37.0 && x<=1483.0 && y>=217.0 && y<=1183.0
     private val data=pixels.copyOf()
     private val linear=DoubleArray(256){i->val v=i/255.0;if(v<=.04045)v/12.92 else ((v+.055)/1.055).pow(2.4)}
-    override val residentBytes=data.size*4L+2048
+    override val residentBytes=data.size*4L+2048+width+height
     override val supportsFixed135=true
     override val railRatio=5.5/24.0
     override val endRatio=1.0/24.0
@@ -27,6 +27,8 @@ internal class Reviewed135BorderRaster(
         require(data.size.toLong()==width.toLong()*height && residentBytes<=BorderCompositor.MAX_ATLAS_BYTES)
         require(holeMatteSrgb in 0..0xffffff)
     }
+    private val holeRows=AtlasHoleRows(width,height,data,40.0) {x,y-> !imageWindow(x+.5,y+.5) }
+    override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=holeRows.mayContainHoles(snapshot,row)
     override fun validate(snapshot:BorderSnapshot){require(snapshot.geometryVersion in 2..3);super.validate(snapshot)}
     private inline fun taps(s:BorderSnapshot,x:Double,y:Double,accept:(Int,Int,Double)->Unit) {
         val localX=(x-s.frameOriginX)/s.pixelsPerMm*40;val localY=(y-s.frameOriginY)/s.pixelsPerMm*40

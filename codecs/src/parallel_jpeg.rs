@@ -6,12 +6,21 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 
-const WORKERS: usize = 6;
+const WORKERS: usize = 8;
+const MIB: usize = 1024 * 1024;
 const MAX_PADDED_PIXELS: usize = 131_072;
-// 2 MiB easily holds any worst-case Q=100 band of <=131,072 pixels + ICC header
-// while keeping 6 * (1 MiB stack + 2 MiB band + 1.5 MiB raw) = 27 MiB <= 32 MiB
-// even for landscape 8192px-wide 50MP photos.
-const MAX_BAND_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BAND_BYTES: usize = 2 * MIB;
+
+// The first dimension of admission (width * 1024) covers MCU planes. In
+// addition, reserve all worker stacks, 1 MiB for the output writer and 1 MiB
+// for tables, metadata and bookkeeping. Limit both the workers AND the number
+// of encoded bands in flight, instead of doubling the latter unconditionally.
+fn limits(threads: usize, raw_bytes: usize) -> (usize, usize) {
+    let available = (32 - threads - 2) * MIB;
+    let workers = threads.min(available / (MAX_BAND_BYTES + raw_bytes));
+    let window = (available - workers * raw_bytes) / MAX_BAND_BYTES;
+    (workers, window.min(2 * workers))
+}
 const INITIAL_BAND_CAPACITY: usize = 256 * 1024;
 
 pub(super) fn shared_pool() -> Option<(&'static rayon::ThreadPool, usize)> {
@@ -99,19 +108,18 @@ pub(super) fn try_encode(
     let (pool, count) = shared_pool()?;
     let (rows, _) = layout(p.width as u16);
     let band_raw_bytes = usize::from(rows) * p.width as usize * 12;
-    // Reserve before touching the destination. Account for worker stacks (1 MiB each),
-    // up to 2x output bands per worker (MAX_BAND_BYTES each), 1 MiB BufWriter, and
-    // reusable band-read buffers strictly within the 32 MiB budget.
-    let use_band_raw = 1024 * 1024 + count * (1024 * 1024 + 2 * MAX_BAND_BYTES + band_raw_bytes) <= 32 * 1024 * 1024;
+    // Read full restart intervals in one pread each. Unlike mapping the
+    // whole file this keeps resident pages bounded and turns truncated input
+    // into an ordinary recoverable read error instead of SIGBUS.
+    let (count, _) = limits(count, band_raw_bytes);
+    if count < 2 { return None; }
     let mut bands = Vec::with_capacity(count);
     for _ in 0..count {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(INITIAL_BAND_CAPACITY).ok()?;
         let mut raw = Vec::new();
-        if use_band_raw {
-            raw.try_reserve_exact(band_raw_bytes).ok()?;
-            raw.resize(band_raw_bytes, 0);
-        }
+        raw.try_reserve_exact(band_raw_bytes).ok()?;
+        raw.resize(band_raw_bytes, 0);
         bands.push(Band { bytes, raw });
     }
     let mut buffered = BufWriter::with_capacity(1024 * 1024, out);
@@ -148,7 +156,7 @@ fn encode(
     let row_bytes = p.width as usize * 12;
     let total = usize::from(height.div_ceil(rows));
     let workers = bands.len().min(total).max(1);
-    let window = (workers * 2).min(total.max(1));
+    let window = limits(pool.current_num_threads().min(WORKERS), usize::from(rows) * row_bytes).1.min(total).max(workers);
 
     // Pre-populate recycled band output buffers (up to 2x workers in flight).
     let mut free_bufs = Vec::with_capacity(window);
@@ -212,8 +220,8 @@ fn encode(
                     let band_len = usize::from(end - start) * row_bytes;
                     buf.clear();
                     let reason = Rc::new(RefCell::new(None));
-                    // Only band 0 emits the header + ICC profile; later bands discard
-                    // everything before SOS, so skipping ICC avoids 500+ redundant copies.
+                    // Only band 0 emits the header and ICC profile. Later bands
+                    // emit entropy and an EOI for the final stitching step.
                     let band_icc = if band_idx == 0 { Some(icc) } else { None };
                     let band_slice = if raw_buf.len() >= band_len {
                         let offset = u64::from(start) * row_bytes as u64;
@@ -237,7 +245,13 @@ fn encode(
                         interval, cancel, reason, band_icc, &|_, _, _| {},
                     )
                     .and_then(|count| {
-                        let scan = fix_header(&mut buf, height, interval)?;
+                        let scan = if band_idx == 0 {
+                            fix_header(&mut buf, height, interval)?
+                        } else if buf.ends_with(&[0xff, 0xd9]) {
+                            0
+                        } else {
+                            return Err(err("ENCODE_FAILED", "encode"));
+                        };
                         Ok((count, scan))
                     });
 
@@ -326,11 +340,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jpeg_r_ceiling_matches_preclipped_source_and_rejects_invalid_input() {
+        let path = std::env::temp_dir().join(format!("film-jpeg-ceiling-{}", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        let mut p: ExportParams = serde_json::from_str(
+            r#"{"width":517,"height":137,"quality":91,"format":"JPEG","sdrCeiling":0.75,
+                "memoryBudgetMiB":128,"diskBudgetBytes":30000000}"#
+        ).unwrap();
+        let icc = crate::output_color::OutputColorSpace::Srgb.icc().unwrap();
+        let mut samples: Vec<f32> = (0..p.width*p.height*3)
+            .map(|i| (i % 997) as f32 / 256.0 - 0.25).collect();
+        let run = |samples: &[f32], p: &ExportParams| {
+            let raw: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            std::fs::write(&path, raw).unwrap();
+            let mut encoded = vec![];
+            let count = encode_rows(&File::open(&path).unwrap(), &mut encoded, p, 0..p.height as u16, 0,
+                &cancel, Rc::new(RefCell::new(None)), &icc, &|_,_,_| {})?;
+            Ok::<_, CodecError>((encoded, count))
+        };
+        let fused = run(&samples, &p).unwrap();
+        samples[0] = f32::INFINITY;
+        assert!(run(&samples, &p).is_err());
+        samples[0] = -0.25;
+        for v in &mut samples { *v = v.min(0.75); }
+        p.sdr_ceiling = None;
+        let reference = run(&samples, &p).unwrap();
+        assert_eq!(fused.1, reference.1);
+        assert!(fused.0 == reference.0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn restart_bands_match_serial_output_and_original_decoded_pixels() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let cancel = AtomicBool::new(false);
         let path = std::env::temp_dir().join(format!("film-jpeg-bands-{}", std::process::id()));
-        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], raw: vec![] }).collect();
+        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], raw: vec![0; MAX_PADDED_PIXELS * 12] }).collect();
         for (w, h, quality, space) in [
             (513, 579, 95, "sRGB"), // wrap RST7, partial MCU and final worker group
             (1024, 256, 85, "Display P3"),
@@ -339,7 +384,7 @@ mod tests {
         ] {
             let p = ExportParams {
                 width: w, height: h, quality: Some(quality), format: "JPEG".into(),
-                output_color_space: space.into(), sync_output: true, budget: Budget::default(),
+                output_color_space: space.into(), sync_output: true, sdr_ceiling: None, budget: Budget::default(),
             };
             let icc = crate::output_color::OutputColorSpace::parse(space).unwrap().icc().unwrap();
             let mut seed = 7u32;
@@ -377,6 +422,13 @@ mod tests {
     fn all_parallel_layouts_fit_the_fixed_buffer_and_dri_limit() {
         for width in 512..=16_384 {
             let (rows, interval) = layout(width);
+            let raw = usize::from(rows) * usize::from(width) * 12;
+            for threads in 2..=WORKERS {
+                let (workers, window) = limits(threads, raw);
+                assert!((2..=threads).contains(&workers));
+                assert!(window >= workers);
+                assert!((threads + 2) * MIB + window * MAX_BAND_BYTES + workers * raw <= 32 * MIB);
+            }
             assert!(rows >= 8 && rows % 8 == 0);
             assert_eq!(interval, width.div_ceil(8) * (rows / 8));
             assert!(usize::from(interval) * 64 <= MAX_PADDED_PIXELS);

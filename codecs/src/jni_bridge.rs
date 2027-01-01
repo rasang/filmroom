@@ -452,3 +452,48 @@ mod technical_failure_tests {
         std::fs::remove_dir(root).unwrap();
     }
 }
+
+/// One bounded PNG batch. Copy Java arrays on the calling thread only.
+/// Return false before publishing partial rows so Kotlin can fall back.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_codec_NativeCodecBridge_nativePngRows(
+    env: JNIEnv,
+    _: JClass,
+    input: jni::objects::JByteArray,
+    width: i32,
+    rows: i32,
+    cuts: jni::objects::JFloatArray,
+    first: jni::objects::JByteArray,
+    output: jni::objects::JByteArray,
+) -> jni::sys::jboolean {
+    use crate::export::png_rows::{BUCKETS, convert, lengths};
+    let run = || -> Option<bool> {
+        let (w, h) = (width as usize, rows as usize);
+        let (n, m) = lengths(w, h)?;
+        if env.get_array_length(&input).ok()? < n as i32
+            || env.get_array_length(&output).ok()? < m as i32
+            || env.get_array_length(&cuts).ok()? != 257
+            || env.get_array_length(&first).ok()? != BUCKETS as i32
+        {
+            return None;
+        }
+        let mut thresholds = [0f32; 257];
+        let mut hints = [0i8; BUCKETS];
+        env.get_float_array_region(&cuts, 0, &mut thresholds).ok()?;
+        env.get_byte_array_region(&first, 0, &mut hints).ok()?;
+        let mut src = Vec::new();
+        let mut dst = Vec::new();
+        src.try_reserve_exact(n).ok()?;
+        dst.try_reserve_exact(m).ok()?;
+        src.resize(n, 0i8);
+        dst.resize(m, 0i8);
+        env.get_byte_array_region(&input, 0, &mut src).ok()?;
+        if !convert(&src, w, h, &thresholds, &hints, &mut dst) {
+            return None;
+        }
+        env.set_byte_array_region(&output, 0, &dst).ok()?;
+        Some(true)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .ok().flatten().unwrap_or(false) as jni::sys::jboolean
+}

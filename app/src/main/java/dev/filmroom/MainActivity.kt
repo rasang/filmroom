@@ -558,7 +558,7 @@ class MainActivity:ComponentActivity() {
         }
         frame.addView(detailLoading,FrameLayout.LayoutParams(dp(24),dp(24),Gravity.TOP or Gravity.END).apply{rightMargin=dp(12);topMargin=dp(12)})
         photo.onDetailStatusChanged={status->updateDetailStatus(status)}
-        val zoomEngine=dev.filmroom.engine.FilmEngine(applicationContext)
+        val zoomEngine=model.createZoomEngine()
         zoomFrames=dev.filmroom.roi.ZoomFrameController(object:dev.filmroom.roi.ZoomFrameProvider {
             override suspend fun prepareSource(photo:dev.filmroom.io.PhotoSource,revision:String) {
                 zoomEngine.prepareZoomSource(photo,revision)
@@ -568,7 +568,7 @@ class MainActivity:ComponentActivity() {
             override suspend fun render(photo:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int,automatic:Boolean)=
                 zoomEngine.renderZoom(baseBitmap,photo,parameters,edge,automatic)
             override fun cancel()=zoomEngine.cancel()
-            override fun trimCaches()=zoomEngine.trimRefinedCache()
+            override fun trimCaches()=zoomEngine.trimRefinedStagesForExport()
             override suspend fun retireForOriginalDetail()=zoomEngine.retireRefinedCaches()
             override suspend fun awaitDetailRetirement()=photo.awaitDetailRetirement()
             override fun close()=zoomEngine.close()

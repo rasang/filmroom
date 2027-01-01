@@ -56,6 +56,21 @@ private fun deviceCodecs(context:Context):PhotoCodecs {
     },rawBatchPreference={dev.filmroom.model.RawBatchPreferences(app).mode})
 }
 
+/** Only tiny linear grids may outlive a parked photo. Keys contain a process-local
+ * generation, never the PhotoSource or the editor. Three 512² RGB grids use at most 9 MiB. */
+internal object ParkedPreviewGrids {
+    private val grids=LinkedHashMap<String,Pair<Int,LinearPreview>>()
+    @Synchronized fun put(key:String, value:Pair<Int,LinearPreview>) {
+        if(value.first !in 1..512 || value.second.buffer().capacity()>512*512*12)return
+        grids.remove(key)
+        grids[key]=value
+        if(grids.size>3)grids.remove(grids.keys.first())
+    }
+    @Synchronized fun take(key:String,edge:Int)=grids[key]?.takeIf { it.first==edge }?.also { grids.remove(key) }
+    @Synchronized fun forget(key:String) { grids.remove(key) }
+    @Synchronized fun clear() { grids.clear() }
+}
+
 /** An app-private copy: selection permissions are not needed for later decoding. */
 class PhotoSource internal constructor(
     internal val localFile: File,
@@ -94,6 +109,7 @@ class PhotoSource internal constructor(
     @Volatile internal var originalGridCache=DetailGridCache(original=true)
         private set
     private fun releaseDetailCaches(){
+        ParkedPreviewGrids.forget(previewSnapshotGeneration)
         try{detailGridCache.close()}finally{try{originalGridCache.close()}finally{originalReuse.close()}}
     }
     internal val previewMetering=dev.filmroom.engine.PreviewMeteringCache<dev.filmroom.engine.PreviewMeteringResult>()
@@ -125,9 +141,9 @@ class PhotoSource internal constructor(
         require(maxEdge in 1..dev.filmroom.engine.NativeMemoryPolicy.DETAIL_PREVIEW_EDGE)
         return previewMutex.withLock {
             currentCoroutineContext().ensureActive()
-            (cachedLinearPreview?.takeIf { it.first==maxEdge } ?: previousLinearPreview?.takeIf { it.first==maxEdge })?.second ?: withContext(Dispatchers.IO) {
+            (cachedLinearPreview?.takeIf { it.first==maxEdge } ?: previousLinearPreview?.takeIf { it.first==maxEdge })?.second ?: (ParkedPreviewGrids.take(previewSnapshotGeneration,maxEdge)?.second ?: withContext(Dispatchers.IO) {
                 LinearSpool.linearPreview(raw,originalWidth,originalHeight,maxEdge,currentCoroutineContext())
-            }.also {
+            }).also {
                 currentCoroutineContext().ensureActive()
                 synchronized(previewCacheLock){if(!previewCacheReleased){previousLinearPreview=cachedLinearPreview;cachedLinearPreview=maxEdge to it}}
             }
@@ -137,6 +153,7 @@ class PhotoSource internal constructor(
     // a tile keep their leases; do not unlink the input or retain N preview grids.
     internal fun parkPreview() {
         synchronized(previewCacheLock) {
+            (cachedLinearPreview?.takeIf{it.first<=512} ?: previousLinearPreview)?.let { ParkedPreviewGrids.put(previewSnapshotGeneration,it) }
             cachedLinearPreview = null
             previousLinearPreview = null
         }
@@ -580,10 +597,11 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }finally{if(!completed)target.delete()}
     }
 
-    internal suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrReferenceWhite:Float=1f,hdrRestoreAboveReferenceWhiteOnly:Boolean=false,hdrPhotoMask:BooleanArray?=null,cameraHdr:CameraHdrJpeg.Gain?=null,cameraHdrPresentation:dev.filmroom.border.FinalImageSampling?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
+    internal suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrReferenceWhite:Float=1f,sdrCeiling:Float?=null,hdrRestoreAboveReferenceWhiteOnly:Boolean=false,hdrPhotoMask:BooleanArray?=null,cameraHdr:CameraHdrJpeg.Gain?=null,cameraHdrPresentation:dev.filmroom.border.FinalImageSampling?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
         val colorSpace=OutputColorSpace.parse(outputColorSpace)
         require((format==ExportFormat.ULTRA_HDR)==(hdrSource!=null || cameraHdr!=null))
         require(hdrSource==null || cameraHdr==null)
+        require(sdrCeiling==null || file==hdrSource)
         val committed:(ExportResult)->Unit={result->trace.committed();onCommitted(result)}
         trace.mark(Stage.ENCODE_START)
         val gpsDiagnostic:(GpsDiagnosticInfo)->Unit={info->Diagnostics.event(trace.id,Stage.ENCODE_PROGRESS,SafeInfo(gps=info))}
@@ -604,7 +622,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 } else withContext(Dispatchers.IO) {
                     val job=currentCoroutineContext()
                     UltraHdrJpeg.encodeGainMap(input,privateFile(checkNotNull(hdrSource)),width,height,colorSpace,target,{job.ensureActive()},
-                        hdrReferenceWhite,hdrRestoreAboveReferenceWhiteOnly,hdrPhotoMask){
+                        hdrReferenceWhite,hdrRestoreAboveReferenceWhiteOnly,hdrPhotoMask,sdrCeiling){
                         onWork("gain",it.toLong(),height.toLong(),false)
                     }
                 }
@@ -612,7 +630,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             if(gainRange!=null)onWork("gain",1,1,true)
             trace.mark(Stage.NATIVE_ENTER)
             // Preserve lexical input for symlink rejection; native receives canonical paths after scoped validation.
-            val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,syncOutput=false,onProgress=dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
+            val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,syncOutput=false,sdrCeiling=sdrCeiling,onProgress=dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
             onWork("encode",1,1,true)
             trace.mark(Stage.NATIVE_EXIT)
             // This is the only cache boundary: complete encoder output, before any capture/GPS/time EXIF.
@@ -943,7 +961,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 // MediaStore can return an unbuffered descriptor. Coalesce small
                 // metadata and PNG writes, keeping cancellation on every call.
                 // Flush before pending-row commit.
-                val output = CancellationOutputStream(raw.buffered(256 * 1024), job)
+                val output = CancellationOutputStream(raw,job)
                 val encoded = writeEncoded(output, job)
                 job.ensureActive()
                 if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")
@@ -1109,9 +1127,28 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }
     }.getOrNull()
 
-    private class CancellationOutputStream(output: OutputStream, private val job: CoroutineContext) : FilterOutputStream(output) {
+    internal class CancellationOutputStream(private val raw:OutputStream, private val job: CoroutineContext) :
+        FilterOutputStream(raw.buffered(256*1024)), PhotoMetadataContainer.TransferSink {
         var bytesWritten: Long = 0
             private set
+
+        override fun transfer(input:java.nio.channels.FileChannel,offset:Long,count:Long):Long {
+            job.ensureActive()
+            val channel=(raw as? java.io.FileOutputStream)?.channel ?: return 0L
+            // Some providers expose a pipe. Only transfer to a seekable
+            // descriptor and flush every pending metadata byte first.
+            flush()
+            val before=try {channel.position()}catch(_:IOException){return 0L}
+            val copied=try {input.transferTo(offset,count,channel)}catch(e:IOException) {
+                job.ensureActive()
+                // A partial failure cannot be replayed against MediaStore.
+                if(channel.position()!=before)throw e
+                return 0L
+            }
+            if(channel.position()!=before+copied)throw IOException("Inconsistent MediaStore write")
+            bytesWritten+=copied
+            return copied
+        }
 
         override fun write(value: Int) {
             job.ensureActive()

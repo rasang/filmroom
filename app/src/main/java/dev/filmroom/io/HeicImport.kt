@@ -256,15 +256,7 @@ internal class HeicImport(
                                 job.ensureActive()
                                 pixels.readRow(y, colors)
                                 row.clear()
-                                for (color in colors) {
-                                    val alpha = color ushr 24
-                                    for (channel in 2 downTo 0) {
-                                        val shift = channel * 8
-                                        // Explicit opaque-white policy, same as ordinary raster imports.
-                                        val value = (((color ushr shift) and 255) * alpha + 255 * (255 - alpha) + 127) / 255
-                                        row.putFloat(LinearRgb.srgb8ToLinear[value])
-                                    }
-                                }
+                                for(color in colors)LinearRgb.putOverWhite(row,color)
                                 buffered.write(row.array())
                             }
                             job.ensureActive(); buffered.flush(); output.fd.sync()

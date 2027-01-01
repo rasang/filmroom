@@ -17,6 +17,7 @@ open class FilmroomApplication:Application() {
     }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        dev.filmroom.io.ParkedPreviewGrids.clear()
         // UI_HIDDEN and memory pressure are best-effort boundaries, not shutdown
         // guarantees. The bounded timer also covers idle foreground diagnostics.
         processScope.launch { Diagnostics.flush() }
@@ -47,6 +48,11 @@ open class FilmroomApplication:Application() {
 internal fun Application.recoverPrivateWork(): PrivateWorkRecovery.Report {
     val session = getSharedPreferences("local-session", Context.MODE_PRIVATE).all
     val (sources, linearFiles) = BatchSessionStore.retained(session)
-    val exportBorrowed = dev.filmroom.export.ExportJobStore.retainedBorrowedSpools(java.io.File(filesDir, "export-jobs"))
+    val sourceRoot = java.io.File(cacheDir, "photo-sources")
+    val exportBorrowed = dev.filmroom.export.ExportJobStore.retainedBorrowedSpools(java.io.File(filesDir, "export-jobs")) { job, name ->
+        if (!java.nio.file.Files.isSymbolicLink(sourceRoot.toPath())) {
+            dev.filmroom.io.RawDevelopmentCache.retainForExport(job, java.io.File(sourceRoot,name), orphan = name !in linearFiles)
+        }
+    }
     return PrivateWorkRecovery.recover(cacheDir, filesDir, sources, linearFiles + exportBorrowed)
 }

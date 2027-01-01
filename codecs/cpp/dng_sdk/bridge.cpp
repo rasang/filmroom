@@ -381,12 +381,37 @@ void FilmBaselineRGBtoRGB(const real32 *sPtrR, const real32 *sPtrG, const real32
 		(real32) matrix[2][0], (real32) matrix[2][1], (real32) matrix[2][2]);
 }
 
+#if defined(__aarch64__)
+// Four independent SDK UnsafeInterpolate calls. Gather adjacent pairs to
+// avoid eight scattered loads. The SDK allocates the endpoint + 1 sentinel.
+// No reciprocal approximation or multiply-add contraction is permitted.
+inline float32x4_t FilmLookup4(const dng_1d_table &table, float32x4_t pinned) {
+	const float32x4_t y = vmulq_n_f32(pinned, (real32) table.Count());
+	const int32x4_t indices = vcvtq_s32_f32(y);
+	const float32x4_t f = vsubq_f32(y, vcvtq_f32_s32(indices));
+	const real32 *data = table.Table();
+	const float32x4x2_t pair = vuzpq_f32(
+		vcombine_f32(vld1_f32(data + vgetq_lane_s32(indices, 0)), vld1_f32(data + vgetq_lane_s32(indices, 1))),
+		vcombine_f32(vld1_f32(data + vgetq_lane_s32(indices, 2)), vld1_f32(data + vgetq_lane_s32(indices, 3))));
+	return vaddq_f32(vmulq_f32(pair.val[0], vsubq_f32(vdupq_n_f32(1.0f), f)), vmulq_f32(pair.val[1], f));
+}
+#endif
+
 void FilmBaseline1DTable(const real32 *sPtr, real32 *dPtr, uint32 count, const dng_1d_table &table) {
 	if (!table.Table() || table.Count() == 0) {
 		RefBaseline1DTable(sPtr, dPtr, count, table);
 		return;
 	}
-	for (uint32 col = 0; col < count; col++) {
+	uint32 col = 0;
+#if defined(__aarch64__)
+	if (sPtr == dPtr || !RangesOverlap(sPtr, dPtr, (size_t) count * sizeof(real32))) {
+		for (; count - col >= 4; col += 4) {
+			const auto x = NeonPin01Exact(vld1q_f32(sPtr + col), vdupq_n_f32(0), vdupq_n_f32(1));
+			vst1q_f32(dPtr + col, FilmLookup4(table, x));
+		}
+	}
+#endif
+	for (; col < count; col++) {
 		// Pin_real32 clamps every float (including NaN -> 1.0f, ±Inf -> 0/1) into [0, 1],
 		// eliminating the per-pixel throwing range check inside dng_1d_table::Interpolate.
 		dPtr[col] = table.UnsafeInterpolate(Pin_real32(sPtr[col]));
@@ -400,7 +425,39 @@ void FilmBaselineRGBTone(const real32 *sPtrR, const real32 *sPtrG, const real32 
 		RefBaselineRGBTone(sPtrR, sPtrG, sPtrB, dPtrR, dPtrG, dPtrB, count, table);
 		return;
 	}
-	for (uint32 col = 0; col < count; col++) {
+	uint32 col = 0;
+#if defined(__aarch64__)
+	const size_t bytes = (size_t) count * sizeof(real32);
+	const bool inPlace = sPtrR == dPtrR && sPtrG == dPtrG && sPtrB == dPtrB &&
+		!RangesOverlap(dPtrR, dPtrG, bytes) && !RangesOverlap(dPtrR, dPtrB, bytes) &&
+		!RangesOverlap(dPtrG, dPtrB, bytes);
+	if (inPlace || Disjoint3To3(sPtrR, sPtrG, sPtrB, dPtrR, dPtrG, dPtrB, count)) {
+		const auto zero = vdupq_n_f32(0), one = vdupq_n_f32(1);
+		for (; count - col >= 4; col += 4) {
+			const auto r = NeonPin01Exact(vld1q_f32(sPtrR + col), zero, one);
+			const auto g = NeonPin01Exact(vld1q_f32(sPtrG + col), zero, one);
+			const auto b = NeonPin01Exact(vld1q_f32(sPtrB + col), zero, one);
+			const auto rHi = vandq_u32(vcgeq_f32(r, g), vcgeq_f32(r, b));
+			const auto gHi = vbicq_u32(vcgeq_f32(g, b), rHi);
+			const auto bLo = vandq_u32(vcleq_f32(b, g), vcleq_f32(b, r));
+			const auto gLo = vbicq_u32(vcleq_f32(g, r), bLo);
+			const auto rLo = vmvnq_u32(vorrq_u32(bLo, gLo));
+			const auto hi = vbslq_f32(rHi, r, vbslq_f32(gHi, g, b));
+			const auto lo = vbslq_f32(bLo, b, vbslq_f32(gLo, g, r));
+			const auto mid = vbslq_f32(vorrq_u32(rHi, rLo), vbslq_f32(vorrq_u32(gHi, gLo), b, g), r);
+			const auto hiT = FilmLookup4(table, hi), loT = FilmLookup4(table, lo);
+			const auto denom = vsubq_f32(hi, lo);
+			const auto positive = vcgtq_f32(denom, zero);
+			const auto numer = vmulq_f32(vsubq_f32(hiT, loT), vsubq_f32(mid, lo));
+			const auto midT = vbslq_f32(positive,
+				vaddq_f32(loT, vdivq_f32(numer, vbslq_f32(positive, denom, one))), loT);
+			vst1q_f32(dPtrR + col, vbslq_f32(rHi, hiT, vbslq_f32(rLo, loT, midT)));
+			vst1q_f32(dPtrG + col, vbslq_f32(gHi, hiT, vbslq_f32(gLo, loT, midT)));
+			vst1q_f32(dPtrB + col, vbslq_f32(vorrq_u32(rHi, gHi), vbslq_f32(bLo, loT, midT), hiT));
+		}
+	}
+#endif
+	for (; col < count; col++) {
 		const real32 r = Pin_real32(sPtrR[col]);
 		const real32 g = Pin_real32(sPtrG[col]);
 		const real32 b = Pin_real32(sPtrB[col]);
@@ -434,7 +491,6 @@ void FilmCopyAreaR32_16(const real32 *sPtr, uint16 *dPtr, uint32 rows, uint32 co
 						int32 dRowStep, int32 dColStep, int32 dPlaneStep, uint32 pixelRange) {
 	if (rows == 0 || cols == 0 || planes == 0) return;
 	const real32 scale = (real32) pixelRange;
-	if (planes == 3 && sColStep == 1 && dColStep == 3 && dPlaneStep == 1) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
 		const float32x4_t vZero = vdupq_n_f32(0.0f);
 		const float32x4_t vOne = vdupq_n_f32(1.0f);
@@ -447,6 +503,7 @@ void FilmCopyAreaR32_16(const real32 *sPtr, uint16 *dPtr, uint32 rows, uint32 co
 			return vmovn_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(cl, vScale), vHalf)));
 		};
 #endif
+	if (planes == 3 && sColStep == 1 && dColStep == 3 && dPlaneStep == 1) {
 		for (uint32 row = 0; row < rows; row++) {
 			const real32 *sR = sPtr;
 			const real32 *sG = sR + sPlaneStep;
@@ -475,7 +532,13 @@ void FilmCopyAreaR32_16(const real32 *sPtr, uint16 *dPtr, uint32 rows, uint32 co
 	}
 	if (planes == 1 && sColStep == 1 && dColStep == 1) {
 		for (uint32 row = 0; row < rows; row++) {
-			for (uint32 col = 0; col < cols; col++) {
+			uint32 col = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+			for (; cols - col >= 8; col += 8) {
+				vst1q_u16(dPtr + col, vcombine_u16(pinToU16(vld1q_f32(sPtr + col)), pinToU16(vld1q_f32(sPtr + col + 4))));
+			}
+#endif
+			for (; col < cols; col++) {
 				dPtr[col] = (uint16) (Pin_Overrange(sPtr[col]) * scale + 0.5f);
 			}
 			sPtr += sRowStep;
@@ -487,6 +550,19 @@ void FilmCopyAreaR32_16(const real32 *sPtr, uint16 *dPtr, uint32 rows, uint32 co
 					  sRowStep, sColStep, sPlaneStep,
 					  dRowStep, dColStep, dPlaneStep, pixelRange);
 }
+
+// The SDK invokes its gain-map callback once per row. Cache coordinates
+// only, never pointers or sample values. Bounded per worker even when
+// successive images have unrelated sizes, profiles and gain-map geometry.
+struct GainColumns {
+	struct Entry { int32 lo, hi; real32 fraction; };
+	static constexpr uint32 kCapacity = 2048;
+	Entry entries[kCapacity];
+	uint32 count;
+	int32 start, origin, limit;
+	real32 width, mapOrigin, spacing;
+};
+thread_local GainColumns gGainColumns{};
 
 template <bool HasGamma, bool SupportOverrange>
 void FilmBaselineProfileGainTableMapImpl(const real32 *rSrcPtr, const real32 *gSrcPtr, const real32 *bSrcPtr,
@@ -526,14 +602,32 @@ void FilmBaselineProfileGainTableMapImpl(const real32 *rSrcPtr, const real32 *gS
 	const real32 *row0 = base + (size_t) y0 * rowStep;
 	const real32 *row1 = base + (size_t) y1 * rowStep;
 
-	real32 x = left + 0.5f;
-	for (uint32 col = 0; col < cols; col++) {
+	auto column = [&](real32 x) {
 		const real32 u_image = (x - imageArea.l) / imgW;
 		const real32 x_map = Pin_real32(0.0f, (u_image - mapOriginH32) / mapSpacingH32, xLimitHi);
 		const int32 x0 = Pin_int32(0, (int32) x_map, xPixelLimit);
 		const int32 x1 = Min_int32(x0 + 1, xPixelLimit);
-		const real32 xf = x_map - (real32) x0;
-
+		return GainColumns::Entry{x0, x1, x_map - (real32) x0};
+	};
+	auto &cache = gGainColumns;
+	const bool useCache = cols <= GainColumns::kCapacity;
+	if (useCache && (cache.count != cols || cache.start != left || cache.origin != imageArea.l ||
+		cache.limit != xPixelLimit || cache.width != imgW ||
+		std::memcmp(&cache.mapOrigin, &mapOriginH32, sizeof(real32)) != 0 ||
+		std::memcmp(&cache.spacing, &mapSpacingH32, sizeof(real32)) != 0)) {
+		real32 x = left + 0.5f;
+		for (uint32 i = 0; i < cols; i++, x += 1.0f) cache.entries[i] = column(x);
+		cache.count = cols;
+		cache.start = left;
+		cache.origin = imageArea.l;
+		cache.limit = xPixelLimit;
+		cache.width = imgW;
+		cache.mapOrigin = mapOriginH32;
+		cache.spacing = mapSpacingH32;
+	}
+	real32 x = left + 0.5f;
+	for (uint32 col = 0; col < cols; col++) {
+		const auto [x0, x1, xf] = useCache ? cache.entries[col] : column(x);
 		real32 r = rSrcPtr[col];
 		real32 g = gSrcPtr[col];
 		real32 b = bSrcPtr[col];
@@ -618,6 +712,34 @@ void FilmBaselineProfileGainTableMap(const real32 *rSrcPtr, const real32 *gSrcPt
 				rSrcPtr, gSrcPtr, bSrcPtr, rDstPtr, gDstPtr, bDstPtr,
 				cols, top, left, imageArea, exposureWeightGain, gainTableMap);
 		}
+	}
+}
+
+// For a finite hue within one turn of the nominal sector range the
+// remainder is exact (Sterbenz for [6, 12)). Preserve the sector-6 case
+// when a tiny negative hue rounds up to 6. Fall back for larger offsets.
+inline void FilmHsvToRgb(real32 h, real32 s, real32 v, real32 &r, real32 &g, real32 &b) {
+	if (!(s > 0.0f)) {
+		r = g = b = v;
+		return;
+	}
+	if (!(h > -6.0f && h < 12.0f)) {
+		DNG_HSVtoRGB(h, s, v, r, g, b);
+		return;
+	}
+	if (h < 0.0f) h += 6.0f;
+	else if (h >= 6.0f) h -= 6.0f;
+	const int32 sector = (int32) h;
+	const real32 fraction = h - (real32) sector;
+	const real32 low = v * (1.0f - s);
+	const real32 middle = v * (1.0f - s * ((sector & 1) ? fraction : (1.0f - fraction)));
+	switch (sector) {
+		case 1: r = middle; g = v; b = low; break;
+		case 2: r = low; g = v; b = middle; break;
+		case 3: r = low; g = middle; b = v; break;
+		case 4: r = middle; g = low; b = v; break;
+		case 5: r = v; g = low; b = middle; break;
+		default: r = v; g = middle; b = low; break;
 	}
 }
 
@@ -734,7 +856,7 @@ void FilmBaselineHueSatMapImpl(const real32 *sPtrR, const real32 *sPtrG, const r
 		} else {
 			v = vEncoded;
 		}
-		DNG_HSVtoRGB(h, s, v, r, g, b);
+		FilmHsvToRgb(h, s, v, r, g, b);
 		if constexpr (SupportOverrange && !Is25D) {
 			r = DecodeOverrange(r);
 			g = DecodeOverrange(g);
@@ -2167,6 +2289,38 @@ private:
 			const int32 bw = std::min<int32>(kBlock, area.r - c0);
 			for (int32 r0 = area.t; r0 < area.b; r0 += kBlock) {
 				const int32 bh = std::min<int32>(kBlock, area.b - r0);
+#if defined(__aarch64__)
+				// Common planar 16x16 block: transpose 4x4 lanes per
+				// channel straight into the interleaved destination. Reverse
+				// the source rows before the transpose for mirrored output.
+				if (srcColStep == 1 && bw == kBlock && bh == kBlock) {
+					for (int32 dr = 0; dr < bh; dr += 4) {
+						const int32 inRow = r0 + dr + (fFlipH ? 3 : 0);
+						const int32 outCol = fFlipH ? (int32) fOutW - r0 - dr - 4 : r0 + dr;
+						const real32 *src[4];
+						for (int32 i = 0; i < 4; i++)
+							src[i] = buffer.ConstPixel_real32(inRow + (fFlipH ? -i : i), c0, 0);
+						for (int32 dc = 0; dc < bw; dc += 4) {
+							float32x4x3_t rgb[4];
+							for (int32 ch = 0; ch < 3; ch++) {
+								const int32 offset = dc + ch * srcPlaneStep;
+								const auto a = vtrnq_f32(vld1q_f32(src[0] + offset), vld1q_f32(src[1] + offset));
+								const auto b = vtrnq_f32(vld1q_f32(src[2] + offset), vld1q_f32(src[3] + offset));
+								for (int32 i = 0; i < 2; i++) {
+									rgb[i].val[ch] = vcombine_f32(vget_low_f32(a.val[i]), vget_low_f32(b.val[i]));
+									rgb[i + 2].val[ch] = vcombine_f32(vget_high_f32(a.val[i]), vget_high_f32(b.val[i]));
+								}
+							}
+							for (int32 i = 0; i < 4; i++) {
+								const int32 c = c0 + dc + i;
+								const int32 lr = fFlipV ? slot.stripEnd - 1 - c : c - slot.stripStart;
+								vst3q_f32(slot.slab.data() + ((size_t) lr * fOutW + outCol) * 3, rgb[i]);
+							}
+						}
+					}
+					continue;
+				}
+#endif
 				if (srcColStep == 1) {
 					for (int32 dr = 0; dr < bh; dr++) {
 						const real32 *sr = buffer.ConstPixel_real32(r0 + dr, c0, 0);
@@ -2550,31 +2704,30 @@ private:
 		uint64_t generation = 0;
 	};
 
-	static void ExecuteDirectBand(uint32 tid, dng_area_task &task, const dng_rect &band,
-								  const dng_point &tileSize, dng_abort_sniffer *sniffer,
-								  DirectPwriteImage &direct, uint32 slabLines) {
-		if (!direct.FlipD()) {
-			for (int32 r = band.t; r < band.b; r += (int32) slabLines) {
-				const int32 rEnd = std::min<int32>(band.b, r + (int32) slabLines);
-				DirectPwriteImage::StripGuard strip(direct, tid, r, rEnd);
-				for (int32 c = band.l; c < band.r; c += tileSize.h) {
-					const int32 cEnd = std::min<int32>(band.r, c + tileSize.h);
-					dng_abort_sniffer::SniffForAbort(sniffer);
-					task.Process(tid, dng_rect(r, c, rEnd, cEnd), sniffer);
-				}
-				strip.Flush();
+	// Render strips own disjoint output ranges and each worker owns its
+	// scratch slot. Claiming work lazily avoids a slow core holding up the
+	// whole image. Ordinary SDK area tasks keep their original partitioning.
+	std::atomic<uint32> fNextStrip{0};
+	void ExecuteDirectStrips(uint32 tid, dng_area_task &task, const dng_rect &area,
+							const dng_point &tileSize, dng_abort_sniffer *sniffer,
+							DirectPwriteImage &direct, uint32 slabLines) {
+		const bool flip = direct.FlipD();
+		const int32 first = flip ? area.l : area.t;
+		const int32 end = flip ? area.r : area.b;
+		const int32 step = flip ? tileSize.v : tileSize.h;
+		const int32 across = flip ? area.b : area.r;
+		while (true) {
+			const uint32 offset = fNextStrip.fetch_add(slabLines, std::memory_order_relaxed);
+			if (offset >= (uint32) (end - first)) break;
+			const int32 start = first + (int32) offset;
+			const int32 stop = std::min(end, start + (int32) slabLines);
+			DirectPwriteImage::StripGuard strip(direct, tid, start, stop);
+			for (int32 i = flip ? area.t : area.l; i < across; i += step) {
+				const int32 j = std::min(across, i + step);
+				dng_abort_sniffer::SniffForAbort(sniffer);
+				task.Process(tid, flip ? dng_rect(i, start, j, stop) : dng_rect(start, i, stop, j), sniffer);
 			}
-		} else {
-			for (int32 c = band.l; c < band.r; c += (int32) slabLines) {
-				const int32 cEnd = std::min<int32>(band.r, c + (int32) slabLines);
-				DirectPwriteImage::StripGuard strip(direct, tid, c, cEnd);
-				for (int32 r = band.t; r < band.b; r += tileSize.v) {
-					const int32 rEnd = std::min<int32>(band.b, r + tileSize.v);
-					dng_abort_sniffer::SniffForAbort(sniffer);
-					task.Process(tid, dng_rect(r, c, rEnd, cEnd), sniffer);
-				}
-				strip.Flush();
-			}
+			strip.Flush();
 		}
 	}
 
@@ -2603,11 +2756,12 @@ private:
 		}
 
 		direct.PrepareThreads(threads);
+		fNextStrip.store(0, std::memory_order_relaxed);
 		if (threads <= 1) {
 			task.Start(1, area, tileSize, &Allocator(), Sniffer());
 			TaskFinishGuard finishGuard(task, 1);
 			FastRenderProfileGuard profileGuard(fDirectNegative);
-			ExecuteDirectBand(0, task, area, tileSize, Sniffer(), direct, slab);
+			ExecuteDirectStrips(0, task, area, tileSize, Sniffer(), direct, slab);
 			profileGuard.Clear();
 			finishGuard.Finish();
 			return;
@@ -2615,20 +2769,7 @@ private:
 
 		EnsurePool(threads - 1);
 		std::vector<std::exception_ptr> errors(threads);
-		std::vector<dng_rect> bands(threads);
-		for (uint32 i = 0; i < threads; i++) {
-			dng_rect band = area;
-			const int32 s0 = (int32) ((uint64_t) totalStrips * i / threads) * (int32) slab;
-			const int32 s1 = (int32) ((uint64_t) totalStrips * (i + 1) / threads) * (int32) slab;
-			if (!flipD) {
-				band.t = area.t + s0;
-				band.b = std::min<int32>(area.b, area.t + s1);
-			} else {
-				band.l = area.l + s0;
-				band.r = std::min<int32>(area.r, area.l + s1);
-			}
-			bands[i] = band;
-		}
+		std::vector<dng_rect> bands(threads, area);
 
 		task.Start(threads, area, tileSize, &Allocator(), Sniffer());
 		TaskFinishGuard finishGuard(task, threads);
@@ -2649,7 +2790,7 @@ private:
 		fPoolCv.notify_all();
 
 		try {
-			ExecuteDirectBand(0, task, bands[0], tileSize, Sniffer(), direct, slab);
+			ExecuteDirectStrips(0, task, bands[0], tileSize, Sniffer(), direct, slab);
 		} catch (...) {
 			errors[0] = std::current_exception();
 		}
@@ -2703,7 +2844,7 @@ private:
 					if (run) {
 						try {
 							if (directImg) {
-								ExecuteDirectBand(workerIdx, *task, band, tileSize, sniffer, *directImg, slabLines);
+								ExecuteDirectStrips(workerIdx, *task, band, tileSize, sniffer, *directImg, slabLines);
 							} else {
 								task->ProcessOnThread(workerIdx, band, tileSize, sniffer, nullptr);
 							}

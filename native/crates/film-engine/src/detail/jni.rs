@@ -204,7 +204,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeCapabil
     reply(env, "capabilities", |_| {
         let profiles:Vec<Value>=crate::profile_catalog::FILMS.iter().map(|film|json!({"filmStock":film,"printSupported":!crate::profile_catalog::is_reversal(film),"directSupported":crate::profile_catalog::is_reversal(film),"originalGridDirectSupported":cfg!(feature="adreno-gpu"),"reason":"SUPPORTED_ROUTE_FINITE_GRAIN_ONLY"})).collect();
         Ok(
-            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"gutter":1,"maxDimension":1536,"originalFocusAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalReuseAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
+            json!({"ok":true,"code":"OK","outputValid":false,"actualBackend":"unresolved","gpuRequestPolicy":"residentDetailOrExplicitCpuFallback","precision":"backend-specific","quality":"backend-specific","gpuAlgorithm":"owned-detail-v2-resident-f32-psf6-cap64-fir256-grain-rms-v1-pchip-v1","cpuAlgorithm":"owned-detail-v1-f64-fixed256-gutter1","coreEdge":256,"visibleRegion":true,"outputRgba8":true,"outputRgba8Abi":1,"outputRegionBitmapAbi":u8::from(cfg!(target_os="android")),"gutter":1,"maxDimension":1536,"originalFocusAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalReuseAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalGridAbi":if cfg!(feature="adreno-gpu"){1}else{0},"originalPatchAbi":if cfg!(feature="adreno-gpu"){1}else{0},"profiles":profiles,"unsupported":["negativeDirectRoute","scannerBlur","scannerSharpen","scannerGlare"],"cpuOnlyUnsupported":["nonlocalGrain","sequentialGrainRng"],"sourceScope":"cache/detail-preview/sources","dataScope":"files/engine-data","requiresSharedReservation":true}),
         )
     })
 }
@@ -508,6 +508,28 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeRegionR
     height: jint,
     buffer: JByteBuffer<'_>,
 ) -> jstring {
+    render_region_rgba(env,session,operation,x,y,width,height,RegionTarget::Buffer(buffer))
+}
+
+enum RegionTarget<'a> {
+    Buffer(JByteBuffer<'a>),
+    #[cfg(target_os="android")]
+    Bitmap(JObject<'a>),
+}
+
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeRegionBitmap(
+    env: JNIEnv<'_>, _: JObject<'_>, session: jlong, operation: jlong,
+    x: jint, y: jint, width: jint, height: jint, bitmap: JObject<'_>,
+) -> jstring {
+    render_region_rgba(env,session,operation,x,y,width,height,RegionTarget::Bitmap(bitmap))
+}
+
+fn render_region_rgba(
+    env: JNIEnv<'_>, session: jlong, operation: jlong,
+    x: jint, y: jint, width: jint, height: jint, target: RegionTarget<'_>,
+) -> jstring {
     reply(env, "region", |env| {
         let session = id(session)?;
         let operation = id(operation)?;
@@ -527,7 +549,15 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeRegionR
                 .checked_mul(sample.h)
                 .and_then(|v| v.checked_mul(4))
                 .ok_or("INVALID_REQUEST")?;
-            let ptr = output(env, &buffer, bytes)?;
+            let ptr = match &target {
+                RegionTarget::Buffer(buffer) => Some(output(env, buffer, bytes)?),
+                #[cfg(target_os="android")]
+                RegionTarget::Bitmap(bitmap) => {
+                    crate::jni_bridge::detail_bitmap(env, bitmap, sample.w, sample.h, None)
+                        .map_err(|_| "INVALID_BUFFER")?;
+                    None
+                }
+            };
             Ok::<_, &'static str>((ptr, floats, bytes))
         })();
         let (ptr, floats, bytes) = match validated {
@@ -542,15 +572,20 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeDetailBridge_nativeRegionR
             .map_err(|e|e.code())?;
         result.check_publish().map_err(|e| e.code())?;
         // Preserve the legacy Kotlin contract: non-finite output invalidates the region.
-        if rgb.iter().any(|v| !v.is_finite()) {
-            return Err("INVALID_RESULT");
+        if !spektrafilm_gpu::finite_f32(&rgb) { return Err("INVALID_RESULT"); }
+        let (w, h) = (result.sample_rect.w, result.sample_rect.h);
+        match &target {
+            RegionTarget::Buffer(_) => {
+                // The JNI local reference pins this unpublished direct buffer.
+                let out = unsafe { std::slice::from_raw_parts_mut(ptr.ok_or("INVALID_BUFFER")?, bytes) };
+                crate::mobile::linear_srgb_to_rgba8_into(&rgb, out, w * 4, w, h);
+            }
+            #[cfg(target_os="android")]
+            RegionTarget::Bitmap(bitmap) => {
+                crate::jni_bridge::detail_bitmap(env, bitmap, w, h, Some(&rgb))
+                    .map_err(|_| "INVALID_BUFFER")?;
+            }
         }
-        // The JNI local ref pins this exclusive, unpublished direct buffer.
-        // Conversion never escapes this synchronous call. The final publish
-        // check still discards a cancelled write before Kotlin can draw it.
-        let out = unsafe { std::slice::from_raw_parts_mut(ptr, bytes) };
-        let width = result.sample_rect.w;
-        crate::mobile::linear_srgb_to_rgba8_into(&rgb, out, width * 4, width, result.sample_rect.h);
         result.check_publish().map_err(|e| e.code())?;
         Ok(
             json!({"ok":true,"code":"OK","outputValid":true,"outputFormat":"srgb-rgba8","bytesWritten":bytes,"coreRect":result.core_rect,"sampleRect":result.sample_rect,"identity":result.identity,"backend":result.backend,"quality":result.backend.quality(),"detailPerformance":result.performance}),

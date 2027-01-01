@@ -29,6 +29,28 @@ internal open class FinalImageSampling(
             x0[x]=floor(value).toInt();fraction[x]=value-x0[x]
         }
     }
+    // A pixel-aligned crop has one contiguous span on every source row.
+    // Detect exact map coordinates only, after the existing snap rule.
+    private val alignedStart=if(!rotated && x0.isNotEmpty() && x0.indices.all {
+        fraction[it]==0.0 && x0[it]==x0[0]+it
+    })x0[0]*3 else -1
+
+    fun copyCropRow(first:FloatArray,second:FloatArray,fy:Double,out:FloatArray) {
+        require(out.size==x0.size*3)
+        rotatedRow?.let {it.copyInto(out);return}
+        if(alignedStart>=0) {
+            if(fy==0.0)first.copyInto(out,0,alignedStart,alignedStart+out.size)
+            else {
+                val top=1-fy
+                for(c in out.indices) {
+                    val index=alignedStart+c
+                    out[c]=(first[index]*top+second[index]*fy).toFloat()
+                }
+            }
+            return
+        }
+        for(x in x0.indices)for(c in 0..2)out[x*3+c]=sample(first,second,fy,x,c).toFloat()
+    }
     data class Row(val first:Int,val second:Int,val fraction:Double)
     fun row(y:Int):Row {
         val value=snap(((crop.top+repeat(y+.5-apertureTop,repeatY,apertureHeight)/apertureHeight*crop.height)*sourceHeight-.5).coerceIn(0.0,sourceHeight-1.0))

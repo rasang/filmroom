@@ -7,6 +7,10 @@ use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device, util::BufferInitDescr
 pub(super) struct Pass {
     device: Device,
     params: [HashMap<Vec<u8>, Buffer>; 2],
+    uniforms: HashMap<(&'static str, u8), VaryingUniform>,
+    uniform_runs: HashMap<&'static str, u8>,
+    active_uniforms: bool,
+    bindings: BindGroupCache,
     bytes: usize,
     // Slots A, B, and up to three temporary buffers are already charged
     // for one expanded tile. Preview recycles optical scratch after its fence.
@@ -46,6 +50,10 @@ fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident
     let pass = Pass {
         device: device.clone(),
         params: Default::default(),
+        uniforms: Default::default(),
+        uniform_runs: Default::default(),
+        active_uniforms: false,
+        bindings: Default::default(),
         bytes: 0,
         surfaces: Default::default(),
         plane_bytes,
@@ -60,8 +68,31 @@ fn begin_inner(device: &Device, plane_bytes: u64, constants_only: bool, resident
 // move a mapped input, in-flight work, or a larger allocation into a new plan.
 impl Pass {
     fn fits(&self, device: &Device, limit: u64) -> bool {
-        !self.constants_only && !self.resident_axis && self.device == *device && self.plane_bytes == 0 && limit > 0
+        !self.constants_only && !self.resident_axis && self.device == *device && self.plane_bytes <= limit && limit > 0
             && self.surfaces.iter().flatten().all(|b| b.size() <= limit)
+            && !self.active_uniforms && !self.uniforms.values().any(|u| u.busy)
+            && !self.has_unretired_handles()
+    }
+
+    // A cancelled chain can leave a borrowed surface out of its slot.
+    // Do not park that buffer through a cached descriptor after cancellation.
+    fn has_unretired_handles(&self) -> bool {
+        self.bindings.ids.len() > self.surfaces.iter().flatten().count()
+            + self.params[0].len() + self.params[1].len() + self.uniforms.len()
+    }
+
+    // A cancelled acquire can strand cached handles outside every slot.
+    // Re-index *all* surviving owners after resetting descriptors. Otherwise
+    // the next cancellation could be hidden by an unindexed constant.
+    fn reset_bindings(&mut self) -> BindGroupCache {
+        let old = std::mem::take(&mut self.bindings);
+        for buffer in self.params.iter().flat_map(|m| m.values())
+            .chain(self.uniforms.values().map(|u| &u.buffer))
+            .chain(self.surfaces.iter().flatten())
+        {
+            self.bindings.track(buffer);
+        }
+        old
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -70,8 +101,9 @@ impl Pass {
 }
 
 impl Scope {
-    pub(super) fn resume(&mut self, device: &Device, limit: u64, previous: Pass) {
+    pub(super) fn resume(&mut self, device: &Device, limit: u64, mut previous: Pass) {
         if previous.fits(device, limit) {
+            previous.plane_bytes = limit;
             let empty = ACTIVE.with(|slot| slot.replace(Some(previous)));
             drop(empty);
         }
@@ -90,8 +122,162 @@ fn with_pass<T>(device: &Device, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
     })
 }
 
+pub(super) fn is_sized(device: &Device) -> bool {
+    with_pass(device, |pass| pass.plane_bytes != 0).unwrap_or(false)
+}
+
 pub(super) fn preview_constants_active(device: &Device) -> bool {
     with_pass(device, |pass| pass.resident_axis).unwrap_or(false)
+}
+
+// wgpu handles implement Eq and Hash by resource identity. Intern only
+// buffers which the pass already owns. A one-shot upload, per-call scratch,
+// or device-global LUT must never become pinned by the descriptor cache.
+// Non-whole bindings and non-sequential indices use the normal device path.
+#[derive(Default)]
+struct BindGroupCache {
+    ids: HashMap<Buffer, u32>,
+    next_id: u32,
+    groups: HashMap<BindingKey, wgpu::BindGroup>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct BindingKey {
+    layout: wgpu::BindGroupLayout,
+    buffers: [u32; 8],
+}
+
+impl BindGroupCache {
+    fn track(&mut self, buffer: &Buffer) {
+        if self.ids.contains_key(buffer) { return; }
+        let Some(id) = self.next_id.checked_add(1) else { return; };
+        self.next_id = id;
+        self.ids.insert(buffer.clone(), id);
+    }
+
+    fn key(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> Option<BindingKey> {
+        let mut buffers = [0; 8];
+        if desc.entries.is_empty() || desc.entries.len() > buffers.len() { return None; }
+        for (i, entry) in desc.entries.iter().enumerate() {
+            let wgpu::BindingResource::Buffer(b) = &entry.resource else { return None; };
+            if entry.binding != i as u32 || b.offset != 0 || b.size.is_some() { return None; }
+            buffers[i] = *self.ids.get(b.buffer)?;
+        }
+        Some(BindingKey { layout: desc.layout.clone(), buffers })
+    }
+}
+
+fn forget(device: &Device, buffer: &Buffer) {
+    // Release the driver handles after the TLS borrow ends. Slot replacement
+    // is uncommon; evict only descriptors which reference the old allocation.
+    let stale = with_pass(device, |pass| {
+        let cache = &mut pass.bindings;
+        let id = cache.ids.remove(buffer)?;
+        let mut stale = Vec::new();
+        cache.groups.retain(|k, group| {
+            if !k.buffers.contains(&id) { return true; }
+            stale.push(group.clone());
+            false
+        });
+        Some(stale)
+    });
+    drop(stale);
+}
+
+pub(super) fn bind_group(device: &Device, desc: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
+    let cached = with_pass(device, |pass| {
+        let cache = &pass.bindings;
+        let key = cache.key(desc)?;
+        Some((cache.groups.get(&key).cloned(), key))
+    }).flatten();
+    let Some((hit, key)) = cached else { return device.create_bind_group(desc); };
+    if let Some(group) = hit { return group; }
+    let group = device.create_bind_group(desc);
+    with_pass(device, |pass| {
+        if pass.bindings.groups.len() < 128 {
+            pass.bindings.groups.insert(key, group.clone());
+        }
+    });
+    group
+}
+
+struct VaryingUniform {
+    buffer: Buffer,
+    uploaded: Vec<u8>,
+    busy: bool,
+}
+
+/// An unlocked checkpoint can reenter the backend. Only the outermost
+/// encoder in a pass may release uniforms for reuse. A cancelled encoder
+/// leaves busy entries unavailable until a subsequent completed map.
+pub(super) struct UniformRun<'a>(Option<&'a Device>);
+
+pub(super) fn begin_uniforms(device: &Device) -> UniformRun<'_> {
+    let owner = with_pass(device, |pass| {
+        !pass.constants_only && !std::mem::replace(&mut pass.active_uniforms, true)
+    }).unwrap_or(false);
+    UniformRun(owner.then_some(device))
+}
+
+impl UniformRun<'_> {
+    pub(super) fn complete(self) {
+        if let Some(device) = self.0 {
+            with_pass(device, |pass| {
+                for entry in pass.uniforms.values_mut() { entry.busy = false; }
+                pass.uniform_runs.clear();
+            });
+        }
+    }
+}
+
+impl Drop for UniformRun<'_> {
+    fn drop(&mut self) {
+        if let Some(device) = self.0 {
+            with_pass(device, |pass| pass.active_uniforms = false);
+        }
+    }
+}
+
+/// A parameter buffer is single-use until the final map proves completion.
+/// Axis and resampling jobs each receive a distinct slot in dispatch order.
+/// Keep unusual long chains on the existing immutable fallback.
+pub(super) fn varying_uniform(device: &Device, queue: &wgpu::Queue, role: &'static str, data: &[u8]) -> Option<Buffer> {
+    if data.is_empty() || data.len() > 1024 || data.len() % 4 != 0 { return None; }
+    let (key, old) = with_pass(device, |pass| {
+        if !pass.active_uniforms { return None; }
+        let index = if matches!(role, "preview_axis_params" | "optical_resampling_params") {
+            let cursor = pass.uniform_runs.entry(role).or_default();
+            if *cursor >= 64 { return None; }
+            *cursor += 1;
+            *cursor - 1
+        } else { 0 };
+        let key = (role, index);
+        if let Some(entry) = pass.uniforms.get_mut(&key) {
+            if entry.busy || entry.buffer.size() != data.len() as u64 { return None; }
+            let changed = entry.uploaded != data;
+            if changed { entry.uploaded.copy_from_slice(data); }
+            entry.busy = true;
+            return Some((key, Some((entry.buffer.clone(), changed))));
+        }
+        (pass.bytes + data.len() <= 512 * 1024 - 4
+            && pass.uniforms.len() + pass.params[0].len() + pass.params[1].len() < 512)
+            .then_some((key, None))
+    })??;
+    if let Some((buffer, changed)) = old {
+        if changed { queue.write_buffer(&buffer, 0, data); }
+        return Some(buffer);
+    }
+    let buffer = device.census_create_buffer_init(&BufferInitDescriptor {
+        label: Some(role), contents: data, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    });
+    with_pass(device, |pass| {
+        pass.bytes += data.len();
+        pass.bindings.track(&buffer);
+        pass.uniforms.insert(key, VaryingUniform {
+            buffer: buffer.clone(), uploaded: data.to_vec(), busy: true,
+        });
+    });
+    Some(buffer)
 }
 
 // Callers label only immutable kernels, curves and uniforms. Compare every byte,
@@ -114,7 +300,7 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     let (hit, room) = with_pass(device, |pass| {
         (pass.params[kind].get(key).cloned(),
          pass.bytes + key.len() <= 512 * 1024 - 4 &&
-         pass.params[0].len() + pass.params[1].len() < 512)
+         pass.uniforms.len() + pass.params[0].len() + pass.params[1].len() < 512)
     })?;
     if hit.is_some() || !room {
         return hit;
@@ -122,6 +308,7 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     let b = device.census_create_buffer_init(desc);
     with_pass(device, |pass| {
         pass.bytes += key.len();
+        pass.bindings.track(&b);
         pass.params[kind].insert(key.to_vec(), b.clone());
     });
     Some(b)
@@ -145,6 +332,7 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
         if buffer.usage() == desc.usage && buffer.size() >= desc.size {
             return buffer;
         }
+        forget(device, &buffer);
         drop(buffer);
     }
     let mut next = desc.clone();
@@ -157,9 +345,12 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
 pub(super) fn retire(device: &Device, slot: Slot, buffer: &Buffer) {
     let old = with_pass(device, |pass| {
         if pass.constants_only { return None; }
+        pass.bindings.track(buffer);
         pass.surfaces[slot as usize].replace(buffer.clone())
-    });
-    drop(old);
+    }).flatten();
+    if let Some(old) = old.filter(|old| old != buffer) {
+        forget(device, &old);
+    }
 }
 
 /// A small edge tile may use the unbatched path, with separate live effect
@@ -168,20 +359,156 @@ pub(super) fn discard_temps(device: &Device) {
     let retired = with_pass(device, |pass| {
         [Slot::Temp0, Slot::Temp1, Slot::Temp2].map(|slot| pass.surfaces[slot as usize].take())
     });
-    drop(retired);
+    for buffer in retired.into_iter().flatten().flatten() {
+        forget(device, &buffer);
+    }
+}
+
+/// Physical tiles have variable extents. Charge excess capacity of each
+/// retained slot against *this* block's remaining admission, before acquiring
+/// any of its buffers. Scatter and axis fallback keep only matching planes.
+pub(super) fn trim_physical(device: &Device, needed: [u64; 9], mut spare: u64) {
+    let retired = with_pass(device, |pass| {
+        if !pass.resident_axis || pass.constants_only { return None; }
+        let orphaned = pass.has_unretired_handles().then(|| pass.reset_bindings());
+        let buffers: [Option<Buffer>; 9] = std::array::from_fn(|i| {
+            let slot = &mut pass.surfaces[i];
+            let excess = slot.as_ref()?.size().saturating_sub(needed[i]);
+            if needed[i] == 0 || excess > spare {
+                return slot.take();
+            }
+            spare -= excess;
+            None
+        });
+        Some((buffers, orphaned))
+    }).flatten();
+    if let Some((buffers, _)) = retired {
+        for buffer in buffers.into_iter().flatten() { forget(device, &buffer); }
+    }
 }
 
 /// Release all parked scratch planes in the current scope while preserving
 /// immutable cached constants (kernels and uniforms).
 pub(super) fn discard_surfaces(device: &Device) {
-    let retired = with_pass(device, |pass| std::mem::take(&mut pass.surfaces));
-    drop(retired);
+    let retired = with_pass(device, |pass| {
+        let bindings = pass.has_unretired_handles().then(|| pass.reset_bindings());
+        (std::mem::take(&mut pass.surfaces), bindings)
+    }).map(|(buffers, _)| buffers);
+    for buffer in retired.into_iter().flatten().flatten() {
+        forget(device, &buffer);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::WgpuBackend;
+
+    #[test]
+    fn independent_backend_devices_cannot_resume_each_others_surfaces() {
+        let Some(first) = WgpuBackend::new() else { return; };
+        let Some(second) = WgpuBackend::new() else { return; };
+        let mut scope = begin(&first.device, 128);
+        assert!(with_pass(&second.device, |_| ()).is_none());
+        let parked = scope.park(&first.device, 128).unwrap();
+        assert!(!parked.fits(&second.device, 128));
+    }
+
+    #[test]
+    fn physical_overcapacity_is_charged_once_and_orphans_are_dropped() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let _scope = physical(device);
+        let desc = BufferDescriptor {
+            label: None, size: 128, usage: BufferUsages::STORAGE, mapped_at_creation: false,
+        };
+        for slot in [Slot::Input, Slot::Output, Slot::Temp0] {
+            retire(device, slot, &acquire(device, slot, &desc));
+        }
+        trim_physical(device, [64, 64, 0, 0, 0, 0, 0, 0, 0], 64);
+        assert_eq!(with_pass(device, |p| (p.bytes(), p.bindings.ids.len())), Some((128, 1)));
+        drop(acquire(device, Slot::Input, &desc)); // cancelled before retirement
+        discard_surfaces(device);
+        assert_eq!(with_pass(device, |p| (p.bytes(), p.bindings.ids.len())), Some((0, 0)));
+        let uniform = BufferInitDescriptor { label: Some("constant"), contents: &[0; 16], usage: BufferUsages::UNIFORM };
+        let _constant = constant(device, &uniform).unwrap();
+        for _ in 0..2 {
+            retire(device, Slot::Input, &acquire(device, Slot::Input, &desc));
+            drop(acquire(device, Slot::Input, &desc));
+            assert_eq!(with_pass(device, |p| p.has_unretired_handles()), Some(true));
+            discard_surfaces(device);
+            assert_eq!(with_pass(device, |p| (p.bytes(), p.bindings.ids.len())), Some((16, 1)));
+        }
+    }
+
+    #[test]
+    fn scoped_groups_require_live_handles_and_reject_partial_views() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let _scope = gpu.preview_tile_scope_sized(2, 0, None, 512);
+        let desc = BufferDescriptor {
+            label: None, size: 48, usage: BufferUsages::STORAGE, mapped_at_creation: false,
+        };
+        let first = acquire(device, Slot::Temp0, &desc);
+        assert_eq!(first.size(), 512 * 12);
+        retire(device, Slot::Temp0, &first);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {read_only: true},
+                    has_dynamic_offset: false, min_binding_size: None,
+                }, count: None,
+            }],
+        });
+        let make = |buf: &Buffer, size| bind_group(device, &wgpu::BindGroupDescriptor {
+            label: None, layout: &layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(
+                wgpu::BufferBinding {buffer: buf, offset: 0, size}) }],
+        });
+        let group = make(&first, None);
+        assert_eq!(group, make(&first, None));
+        assert_ne!(group, make(&first, wgpu::BufferSize::new(48)));
+        let foreign = device.create_buffer(&desc);
+        assert_ne!(make(&foreign, None), make(&foreign, None));
+        assert_eq!(acquire(device, Slot::Temp0, &desc), first);
+        retire(device, Slot::Temp0, &first);
+        discard_temps(device);
+        assert_ne!(make(&first, None), group);
+        assert_eq!(with_pass(device, |p| (p.bindings.ids.len(), p.bindings.groups.len())), Some((0,0)));
+    }
+
+    #[test]
+    fn mutable_uniform_is_not_reused_before_completion() {
+        let Some(gpu) = WgpuBackend::new() else {
+            assert_ne!(std::env::var("FILMROOM_REQUIRE_GPU_SMOKE").as_deref(), Ok("1"));
+            return;
+        };
+        let device = &gpu.device;
+        let _scope = begin(device, 0);
+        let write = |v| varying_uniform(device, &gpu.queue, "varying", &[v; 16]);
+        let run = begin_uniforms(device);
+        let first = write(1).unwrap();
+        let axis = |v| varying_uniform(device, &gpu.queue, "preview_axis_params", &[v; 48]).unwrap();
+        let horizontal = axis(1);
+        let vertical = axis(2);
+        assert_ne!(horizontal, vertical);
+        begin_uniforms(device).complete(); // nested callback cannot release outer uniforms
+        assert!(write(2).is_none());
+        run.complete();
+        let _next = begin_uniforms(device);
+        assert_eq!(write(3), Some(first));
+        assert_eq!(axis(4), horizontal);
+        assert_eq!(axis(5), vertical);
+        assert_eq!(with_pass(device, |p| p.bytes()), Some(112));
+    }
 
     #[test]
     fn preview_completion_slot_and_planes_never_park_in_constants_only_scope() {

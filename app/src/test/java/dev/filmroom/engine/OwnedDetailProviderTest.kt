@@ -19,6 +19,30 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 class OwnedDetailProviderTest {
+    @Test fun regionCancellationIsOneShotEvenWhenRetiredBeforeJni() {
+        for(early in listOf(true,false)) {
+            val signal=RegionCancellation()
+            var calls=0
+            if(early)signal.set(true)
+            signal.watch { calls++ }
+            signal.set(true)
+            signal.set(true)
+            signal.done()
+            check(signal() && calls==1)
+        }
+        val released=RegionCancellation()
+        released.watch { error("cancelled released operation") }
+        released.done()
+        released.set(true)
+    }
+    @Test fun requireExactRgbaAndBitmapAbi() {
+        val caps=org.json.JSONObject().put("outputRegionBitmapAbi",1)
+        check(!DetailNativeContract.bitmapAvailable(caps))
+        caps.put("outputRgba8",true).put("outputRgba8Abi",1)
+        check(DetailNativeContract.bitmapAvailable(caps))
+        check(!DetailNativeContract.bitmapAvailable(caps.put("outputRegionBitmapAbi","1")))
+    }
+
     private val memory={NativeMemorySnapshot(8L*1024*1024*1024,0,false)}
     private val key=DetailKey("source","mapping","data","{}",300,260)
     private open class Fake(val key:DetailKey):DetailNativeApi {

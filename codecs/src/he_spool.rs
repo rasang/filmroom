@@ -32,7 +32,22 @@ impl RawSpool {
   if r.abi_version!=1||r.status!=status||r.width!=self.width||r.height!=self.height{return Err(io::Error::new(io::ErrorKind::InvalidData,"ABI result"));}
   if status!=0||self.next!=self.height||r.rows_written!=self.height{return Err(io::Error::new(if status==3{io::ErrorKind::Interrupted}else if status==1{io::ErrorKind::Unsupported}else if status==5{io::ErrorKind::OutOfMemory}else if status==2{io::ErrorKind::InvalidData}else{io::ErrorKind::Other},format!("HE status {status}")));}
   if cancel.load(Ordering::Relaxed){return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled"));}
-  self.file.sync_all()?;if cancel.load(Ordering::Relaxed){return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled"));}self.buffer=Vec::new();self.state=State::Complete;Ok(())
+  // This descriptor was unlinked before decoding. Reads below use the
+  // same file and see completed writes without a persistence barrier.
+  self.buffer=Vec::new();self.state=State::Complete;Ok(())
+ }
+ // Reuse the same 64-row buffer as the HE callback. Flush a final
+ // short batch before the decode result can enter State::Complete.
+ fn buffer_row(&mut self, row:usize, pixels:&[u16])->io::Result<()> {
+    let stride=pixels.len()*2;
+    let offset=(row%64)*stride;
+    for (dst,v) in self.buffer[offset..offset+stride].chunks_exact_mut(2).zip(pixels) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+    if offset+stride==self.buffer.len() || row+1==self.height as usize {
+        self.file.write_all(&self.buffer[..offset+stride])?;
+    }
+    Ok(())
  }
  pub fn decode_rows(&mut self,decoder:&dyn rawler::decoders::Decoder,source:&rawler::rawsource::RawSource,cancel:&AtomicBool)->io::Result<()> {
   if self.state!=State::Created {return Err(io::Error::new(io::ErrorKind::InvalidInput,"spool state"));}
@@ -41,8 +56,10 @@ impl RawSpool {
     if row!=self.next as usize || pixels.len()!=self.width as usize || self.next>=self.height {
       return Err(rawler::RawlerError::DecoderFailed("row contract".into()));
     }
-    for (i,v) in pixels.iter().enumerate(){self.buffer[2*i..2*i+2].copy_from_slice(&v.to_le_bytes());}
-    if let Err(e)=self.file.write_all(&self.buffer[..pixels.len()*2]) {self.error=Some(e);return Err(rawler::RawlerError::DecoderFailed("row sink".into()));}
+    if let Err(e)=self.buffer_row(row,pixels) {
+        self.error=Some(e);
+        return Err(rawler::RawlerError::DecoderFailed("row sink".into()));
+    }
     self.next+=1;Ok(())
   },&||cancel.load(Ordering::Relaxed))));
   self.state=State::Failed;
@@ -50,7 +67,6 @@ impl RawSpool {
   if cancel.load(Ordering::Relaxed){return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled"));}
   if matches!(&result,Ok(Err(rawler::RawlerError::RowAllocationFailed))) {return Err(io::Error::new(io::ErrorKind::OutOfMemory,"row allocation"));}
   if !matches!(result,Ok(Ok(()))) || self.next!=self.height {return Err(io::Error::new(io::ErrorKind::InvalidData,"NEF row decode"));}
-  self.file.sync_all()?;
   if cancel.load(Ordering::Relaxed){return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled"));}
   self.buffer=Vec::new();self.state=State::Complete;Ok(())
  }
@@ -74,4 +90,24 @@ extern "C" fn sink(p:*mut c_void,data:*const u16,first:u32,rows:u32,w:u32)->i32 
   for(i,v)in pixels.iter().enumerate(){s.buffer[2*i..2*i+2].copy_from_slice(&v.to_le_bytes());}
   s.file.write_all(&s.buffer[..pixels.len()*2])?;s.next+=rows;Ok(())}));
  match result{Ok(Ok(()))=>0,Ok(Err(e))=>{unsafe{(*(p as *mut RawSpool)).error=Some(e)};1},Err(_)=>{unsafe{(*(p as *mut RawSpool)).error=Some(io::Error::new(io::ErrorKind::Other,"sink panic"))};1}}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_bayer_batches_flush_the_partial_tail() {
+        let path = std::env::temp_dir().join(format!("film-bayer-rows-{}", std::process::id()));
+        let mut raw = RawSpool::create_bayer(&path, 10, 130).unwrap();
+        assert!(!path.exists());
+        for row in 0..130 {
+            raw.buffer_row(row, &std::array::from_fn::<_, 10, _>(|x| (row * 10 + x) as u16)).unwrap();
+        }
+        let mut bytes = vec![0; 130 * 10 * 2];
+        raw.file.read_exact_at(&mut bytes, 0).unwrap();
+        for (i, pair) in bytes.chunks_exact(2).enumerate() {
+            assert_eq!(u16::from_le_bytes(pair.try_into().unwrap()), i as u16);
+        }
+    }
 }
