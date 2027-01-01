@@ -92,7 +92,7 @@ impl WgpuBackend {
     /// session teardown. Slots are reused for storage only, never for pixels.
     pub fn original_tile_scope(&self, count: usize, pixels: usize, previous: Option<OriginalScratch>)
         -> PreviewTileScope {
-        let mut scope = self.preview_tile_scope(count, 0, None);
+        let mut scope = self.preview_tile_scope_sized(count, 0, None, pixels);
         #[cfg(not(feature = "resource-audit"))]
         if let Some(old) = previous.filter(|_| self.is_healthy() && !self.completion_uncertain()) {
             scope._scratch.resume(&self.device, original_plane_limit(pixels), old.pool);
@@ -125,9 +125,18 @@ impl WgpuBackend {
     /// replay are optional; no portable snapshot exists across GPU devices.
     pub fn preview_tile_scope(&self, count: usize, bytes: u64,
         previous: Option<PreviewNegative>) -> PreviewTileScope {
+        self.preview_tile_scope_sized(count, bytes, previous, 0)
+    }
+
+    /// `max_expanded_pixels` must come from the same admitted plan as the
+    /// tiles, including their halos. A zero hint preserves demand sizing.
+    pub fn preview_tile_scope_sized(&self, count: usize, bytes: u64,
+        previous: Option<PreviewNegative>, max_expanded_pixels: usize) -> PreviewTileScope {
+        #[cfg(feature = "resource-audit")]
+        let _ = max_expanded_pixels;
         let mut guard = PreviewTileScope {
             #[cfg(not(feature = "resource-audit"))]
-            _scratch: super::export_tiles::begin(&self.device, 0),
+            _scratch: super::export_tiles::begin(&self.device, original_plane_limit(max_expanded_pixels)),
             _worker: PhantomData,
             replaying: false,
             active: false,
