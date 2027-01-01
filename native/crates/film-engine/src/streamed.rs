@@ -19,7 +19,7 @@ pub struct StageMetrics {pub stage:&'static str,pub elapsed_ms:f64}
 pub struct GpuTileMetrics {pub core_width:u32,pub core_height:u32,pub expanded_width:u32,pub expanded_height:u32}
 #[derive(Debug,Serialize)]
 #[serde(rename_all="camelCase")]
-pub struct StreamedMetrics {pub export_execution:Option<crate::export_execution::ExportExecutionMetrics>,pub metered_ev:Option<f32>,pub gpu:crate::adreno::GpuDiagnostics,pub width:u32,pub height:u32,pub pixel_count:u64,pub memory_budget_mi_b:u32,pub elapsed_ms:f64,pub setup_ms:f64,pub estimated_scratch_bytes:u64,pub peak_logical_scratch_bytes:u64,pub spatial_peak_explicit_buffer_bytes:u64,pub spatial_bytes_read:u64,pub spatial_bytes_written:u64,pub spatial_pass_count:u64,pub pointwise_chunk_rows:u32,pub gpu_tiles:Option<GpuTileMetrics>,pub lut_storage_bytes:usize,pub stages:Vec<StageMetrics>,pub algorithm:&'static str,pub grain_mode:&'static str,pub memory_policy:&'static str}
+pub struct StreamedMetrics {pub export_execution:Option<crate::export_execution::ExportExecutionMetrics>,pub metered_ev:Option<f32>,pub gpu:crate::adreno::GpuDiagnostics,pub width:u32,pub height:u32,pub pixel_count:u64,pub memory_budget_mi_b:u32,pub elapsed_ms:f64,pub setup_ms:f64,pub estimated_scratch_bytes:u64,pub peak_logical_scratch_bytes:u64,pub spatial_peak_explicit_buffer_bytes:u64,pub spatial_bytes_read:u64,pub spatial_bytes_written:u64,pub spatial_pass_count:u64,pub pointwise_chunk_rows:u32,pub gpu_tiles:Option<GpuTileMetrics>,pub lut_storage_bytes:usize,pub stages:Vec<StageMetrics>,pub algorithm:&'static str,pub grain_mode:&'static str,pub memory_policy:&'static str,#[serde(skip)] pub committed_output_path:Option<PathBuf>}
 
 fn error(code:&'static str,message:impl Into<String>)->EngineError {EngineError::new(code,message)}
 fn checkpoint_error(e:std::io::Error)->EngineError {if e.kind()==std::io::ErrorKind::InvalidData{error("CHECKPOINT_INVALID","Saved export checkpoint is corrupt or does not match this job")}else{io(e)}}
@@ -232,14 +232,18 @@ pub fn export_file_with_progress(data_dir:&Path,film_stock:&str,paper_stock:&str
 }
 #[allow(clippy::too_many_arguments)]
 pub fn export_file_checkpointed(data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
- export_file_checkpointed_impl(None,data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
+ export_file_checkpointed_impl(None,data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,false,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
 }
 
-pub(crate) fn export_file_checkpointed_managed(execution:&crate::export_execution::ExportPermit,data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
- export_file_checkpointed_impl(Some(execution),data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_file_checkpointed_managed(execution:&crate::export_execution::ExportPermit,data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
+ export_file_checkpointed_impl(Some(execution),data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,allow_committed_output,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
 }
 
-fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::ExportPermit>,data_dir:&Path,film_stock:&str,paper_stock:&str,mut params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,mut cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
+#[allow(clippy::too_many_arguments)]
+fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::ExportPermit>,data_dir:&Path,film_stock:&str,paper_stock:&str,mut params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,mut cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
+ #[cfg(not(feature="adreno-gpu"))]
+ let _ = allow_committed_output;
  crate::mobile::gpu_completion_guard()?;
  let mut progress=Reporter::new(progress);
  let start=Instant::now();if !cfg!(feature="precision-f64"){return Err(error("UNSUPPORTED_PRECISION","Streamed physical export requires f64 internal precision"));}
@@ -276,7 +280,7 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
  if use_gpu {
    if checkpoint_dir.is_some_and(|root|root.join("manifest.json").exists()) {resident_fallback=Some("cpu_checkpoint_resume");}
    else {
-     let (attempt,failure)=spektrafilm_gpu::wgpu_backend::observe_resident_attempt(||crate::gpu_export::export(&params,film_stock,paper_stock,&film,&paper,data_dir,input_path,output_path,checkpoint_dir,width,height,memory_budget_mib,brightness_ev,&mut cancelled,&mut progress,&mut early_preview));
+     let (attempt,failure)=spektrafilm_gpu::wgpu_backend::observe_resident_attempt(||crate::gpu_export::export(&params,film_stock,paper_stock,&film,&paper,data_dir,input_path,output_path,checkpoint_dir,allow_committed_output,width,height,memory_budget_mib,brightness_ev,&mut cancelled,&mut progress,&mut early_preview));
      if !matches!(&attempt,Ok(Ok(_))) {if let Some(ref preview)=early_preview {preview.cancel.store(true,std::sync::atomic::Ordering::Release);}}
      if let Some(failure)=failure {progress.gpu_failure(failure.stage.as_str(),failure.elapsed_ms);progress.gpu_failure_detail(failure.detail.kind.as_str(),failure.detail.submit_ms,failure.detail.poll_ms,failure.detail.map_wait_ms);if let Some(wait)=failure.wait{progress.gpu_map_snapshot(wait);}}
      crate::mobile::gpu_completion_guard()?;
@@ -454,7 +458,7 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
    checkpoints.as_ref().unwrap().restore(&[output_path.to_path_buf()],&mut cancelled).map_err(checkpoint_error)?;progress.end_work();
    if let Err(e)=crate::scan_preview::publish_restored(output_path,width,height,&pipe.params.io.output_color_space,&mut cancelled){if e.kind()==std::io::ErrorKind::Interrupted{return Err(io(e));}}
  }
- scratch.observe()?;let mut gpu=backend.diagnostics();if let Some(reason)=resident_fallback {gpu.requested=use_gpu;gpu.reason=reason.into();gpu.cpu_fallbacks+=1;}let metrics=StreamedMetrics{export_execution:None,metered_ev,gpu,width,height,pixel_count:n,memory_budget_mi_b:memory_budget_mib,elapsed_ms:start.elapsed().as_secs_f64()*1000.,setup_ms,estimated_scratch_bytes:estimated_scratch_with_diffusion(width,height,pipe.params.camera.diffusion_filter.active||print_diffusion)?,peak_logical_scratch_bytes:scratch.peak,spatial_peak_explicit_buffer_bytes:scratch.spatial_buffer,spatial_bytes_read:scratch.read,spatial_bytes_written:scratch.written,spatial_pass_count:scratch.passes,pointwise_chunk_rows:rows,gpu_tiles:None,lut_storage_bytes:prepared.lut_storage_bytes(),stages,algorithm:"Full-image FIR/IIR and optional exact disk FFT overlap-save; spatial IO counters cover FIR/IIR only",grain_mode:"Absolute-coordinate Poisson-binomial with global dye-cloud/final blur",memory_policy:"Bounded row chunks plus16MiB spatial buffers; budget is admission estimate, not OS guarantee"};
+ scratch.observe()?;let mut gpu=backend.diagnostics();if let Some(reason)=resident_fallback {gpu.requested=use_gpu;gpu.reason=reason.into();gpu.cpu_fallbacks+=1;}let metrics=StreamedMetrics{export_execution:None,metered_ev,gpu,width,height,pixel_count:n,memory_budget_mi_b:memory_budget_mib,elapsed_ms:start.elapsed().as_secs_f64()*1000.,setup_ms,estimated_scratch_bytes:estimated_scratch_with_diffusion(width,height,pipe.params.camera.diffusion_filter.active||print_diffusion)?,peak_logical_scratch_bytes:scratch.peak,spatial_peak_explicit_buffer_bytes:scratch.spatial_buffer,spatial_bytes_read:scratch.read,spatial_bytes_written:scratch.written,spatial_pass_count:scratch.passes,pointwise_chunk_rows:rows,gpu_tiles:None,lut_storage_bytes:prepared.lut_storage_bytes(),stages,algorithm:"Full-image FIR/IIR and optional exact disk FFT overlap-save; spatial IO counters cover FIR/IIR only",grain_mode:"Absolute-coordinate Poisson-binomial with global dye-cloud/final blur",memory_policy:"Bounded row chunks plus16MiB spatial buffers; budget is admission estimate, not OS guarantee",committed_output_path:None};
  fs::remove_dir_all(&scratch.dir).map_err(io)?;drop(scratch);output_guard.keep=true;progress.pass("complete",n,n);progress.finish_stage();Ok(metrics)
 }
 

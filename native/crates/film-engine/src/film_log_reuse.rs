@@ -186,6 +186,68 @@ impl RowProof<'_> {
             *self.bytes_written += 32;
         }
     }
+
+    pub(crate) fn can_batch_tile(&self, x: u32, y: u32, tile_width: u32, tile_height: u32, bytes_len: usize) -> bool {
+        if self.writer.failed
+            || tile_width == 0
+            || tile_height == 0
+            || x >= self.shape.width
+            || y >= self.shape.height
+            || x % self.shape.core_width != 0
+            || y % self.shape.core_rows != 0
+            || tile_width != self.shape.core_width.min(self.shape.width - x)
+            || tile_height != self.shape.core_rows.min(self.shape.height - y)
+            || bytes_len != tile_width as usize * tile_height as usize * 12
+        {
+            return false;
+        }
+        self.shape.index(x, y) == self.writer.count
+    }
+
+    pub(crate) fn commit_tile_digests(&mut self, x: u32, y: u32, tile_height: u32, digests: &[[u8; 32]]) {
+        let w = &mut self.writer;
+        if w.failed {
+            return;
+        }
+        if tile_height == 0
+            || x >= self.shape.width
+            || y >= self.shape.height
+            || x % self.shape.core_width != 0
+            || y % self.shape.core_rows != 0
+            || tile_height != self.shape.core_rows.min(self.shape.height - y)
+            || self.shape.index(x, y) != w.count
+            || digests.len() != tile_height as usize
+        {
+            w.failed = true;
+            return;
+        }
+        for d in digests {
+            if w.file.write_all(d).is_err() {
+                w.failed = true;
+                return;
+            }
+            w.hash.update(d);
+            w.count += 1;
+            *self.bytes_written += 32;
+        }
+    }
+}
+
+pub(crate) fn hash_tile_rows_parallel(tile_width: u32, tile_bytes: &[u8]) -> Vec<[u8; 32]> {
+    use rayon::prelude::*;
+    let row_bytes = tile_width as usize * 12;
+    let n_rows = tile_bytes.len() / row_bytes;
+    let mut digests = vec![[0u8; 32]; n_rows];
+    if n_rows >= 8 && row_bytes >= 1024 && rayon::current_num_threads() > 1 {
+        digests.par_iter_mut().enumerate().for_each(|(r, out)| {
+            *out = digest(&tile_bytes[r * row_bytes..(r + 1) * row_bytes]);
+        });
+    } else {
+        for (r, out) in digests.iter_mut().enumerate() {
+            *out = digest(&tile_bytes[r * row_bytes..(r + 1) * row_bytes]);
+        }
+    }
+    digests
 }
 
 pub(crate) fn hash_rows_parallel(width: u32, core_width: u32, rows_bytes: &[u8]) -> Vec<[u8; 32]> {

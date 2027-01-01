@@ -22,8 +22,84 @@ pub(crate) fn admitted(cache: usize, empty: bool, pixels: u64) -> bool {
         && pixels * 24 + MIB as u64 <= cache as u64
 }
 
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+struct MappedStripSource {
+    ptr: *const u8,
+    len: usize,
+    released_bytes: std::sync::atomic::AtomicUsize,
+}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Send for MappedStripSource {}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Sync for MappedStripSource {}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+impl MappedStripSource {
+    fn try_map(source: &File, expected: u64) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let meta = source.metadata().ok()?;
+        if !meta.is_file() || expected == 0 || expected > isize::MAX as u64 || meta.len() != expected {
+            return None;
+        }
+        let len = usize::try_from(expected).ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                source.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+        }
+        Some(Self {
+            ptr: ptr as *const u8,
+            len,
+            released_bytes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn release_before(&self, byte_offset: u64) {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = if page > 0 { page as usize } else { 4096 };
+        let end = usize::try_from(byte_offset).unwrap_or(self.len).min(self.len) & !(page - 1);
+        let prev = self.released_bytes.load(Ordering::Relaxed);
+        if end > prev {
+            unsafe {
+                let _ = libc::madvise(
+                    self.ptr.add(prev) as *mut libc::c_void,
+                    end - prev,
+                    libc::MADV_DONTNEED,
+                );
+            }
+            self.released_bytes.store(end, Ordering::Relaxed);
+        }
+    }
+}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+impl Drop for MappedStripSource {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
 fn load(
     source: &File,
+    mapped_bytes: Option<&[u8]>,
     full: [u32; 2],
     limit: u64,
     [x, y, w, h]: [u32; 4],
@@ -32,13 +108,17 @@ fn load(
 ) -> Result<ExportInput, DetailError> {
     check()?;
     let pixels = u64::from(w) * u64::from(h);
+    let expected_bytes = u64::from(w)
+        .checked_mul(u64::from(full[1]))
+        .and_then(|v| v.checked_mul(12))
+        .ok_or_else(|| DetailError::InvalidGeometry("Original camera strip".into()))?;
     if x != 0
         || w != full[0]
         || y.checked_add(h).is_none_or(|v| v > full[1])
         || pixels == 0
         || pixels > limit
         || limit > MAX_PIXELS
-        || source.metadata()?.len() != u64::from(w) * u64::from(full[1]) * 12
+        || mapped_bytes.map_or_else(|| source.metadata().map(|m| m.len()), |s| Ok(s.len() as u64))? != expected_bytes
     {
         return Err(DetailError::InvalidGeometry("Original camera strip".into()));
     }
@@ -59,6 +139,18 @@ fn load(
         check()?;
         let offset = start + (i * CHUNK * 4) as u64;
         let bytes = bytemuck::cast_slice_mut(dst);
+        if let Some(src_bytes) = mapped_bytes {
+            let begin = usize::try_from(offset)
+                .map_err(|_| DetailError::InvalidGeometry("Original camera strip".into()))?;
+            let end = begin
+                .checked_add(bytes.len())
+                .ok_or_else(|| DetailError::InvalidGeometry("Original camera strip".into()))?;
+            if end > src_bytes.len() {
+                return Err(DetailError::InvalidGeometry("Original camera strip".into()));
+            }
+            bytes.copy_from_slice(&src_bytes[begin..end]);
+            return Ok::<_, DetailError>(());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -112,15 +204,37 @@ pub(crate) fn with_reader<T>(
         }
         Ok(())
     };
+    #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+    let mapped = u64::from(full[0])
+        .checked_mul(u64::from(full[1]))
+        .and_then(|v| v.checked_mul(12))
+        .and_then(|bytes| MappedStripSource::try_map(source, bytes));
+    #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+    let mapped_ref = mapped.as_ref();
+    #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+    let mapped_bytes = mapped_ref.map(MappedStripSource::as_slice);
+    #[cfg(not(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little")))]
+    let mapped_bytes: Option<&[u8]> = None;
     std::thread::scope(|scope| {
-        let (request, jobs) = sync_channel(1);
+        let (request, jobs) = sync_channel::<([u32; 4], Vec<f32>, bool)>(1);
         let (send, receive) = sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("original-front".into())
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, move || {
-                for (rect, storage) in jobs {
-                    let result = load(source, full, limit, rect, storage, check).map(&upload);
+                for (rect, storage, release_pages) in jobs {
+                    let result = load(source, mapped_bytes, full, limit, rect, storage, check).map(&upload);
+                    #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+                    if release_pages && result.is_ok() {
+                        if let Some(m) = mapped_ref {
+                            let end_byte = u64::from(rect[1].saturating_add(rect[3]))
+                                .saturating_mul(u64::from(full[0]))
+                                .saturating_mul(12);
+                            m.release_before(end_byte);
+                        }
+                    }
+                    #[cfg(not(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little")))]
+                    let _ = release_pages;
                     let failed = result.is_err();
                     if send.send((rect, result)).is_err() || failed {
                         break;
@@ -156,10 +270,11 @@ pub(crate) fn with_reader<T>(
             if rect[1] != expected_y || expected_y >= full[1] {
                 return Err(DetailError::InvalidGeometry("Camera strip order".into()));
             }
+            let release_pages = !restart;
             if expected_y == 0 {
                 first = Some(rect);
                 request
-                    .send((rect, Vec::new()))
+                    .send((rect, Vec::new(), release_pages))
                     .map_err(|_| DetailError::GpuExecutionFailed)?;
             }
             let (actual, loaded) = receive
@@ -177,7 +292,7 @@ pub(crate) fn with_reader<T>(
             if y < full[1] {
                 let next = [0, y, w, h.min(full[1] - y)];
                 request
-                    .send((next, storage))
+                    .send((next, storage, release_pages))
                     .map_err(|_| DetailError::GpuExecutionFailed)?;
             }
             Ok(input)

@@ -102,10 +102,10 @@ impl Identity {
         }, input_ms))
     }
 }
-fn hash_tree(
+fn collect_tree(
     root: &Path,
     dir: &Path,
-    hash: &mut Sha256,
+    out: &mut Vec<(String, PathBuf)>,
     c: &mut impl FnMut() -> bool,
 ) -> io::Result<()> {
     let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
@@ -114,25 +114,57 @@ fn hash_tree(
         cancelled(c)?;
         let kind = e.file_type()?;
         if kind.is_dir() {
-            hash_tree(root, &e.path(), hash, c)?;
+            collect_tree(root, &e.path(), out, c)?;
         } else if kind.is_file() {
             // VersionedEngineAssets rewrites the installer stamp on each APK
             // update. Hash the installed data itself, independent of that stamp.
             if dir == root && e.file_name() == ".prepared-v2" {
                 continue;
             }
-            let name = e
-                .path()
+            let path = e.path();
+            let name = path
                 .strip_prefix(root)
                 .map_err(|_| invalid())?
                 .to_string_lossy()
                 .into_owned();
-            hash.update(&(name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(hash_file(&e.path(), c)?.as_bytes());
+            out.push((name, path));
         } else {
             return Err(invalid());
         }
+    }
+    Ok(())
+}
+fn hash_tree(
+    root: &Path,
+    dir: &Path,
+    hash: &mut Sha256,
+    c: &mut impl FnMut() -> bool,
+) -> io::Result<()> {
+    let mut files = Vec::new();
+    collect_tree(root, dir, &mut files, c)?;
+    if files.len() >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        for batch in files.chunks(32) {
+            cancelled(c)?;
+            let digests: Vec<io::Result<String>> = batch
+                .par_iter()
+                .map(|(_, path)| hash_file(path, &mut || false))
+                .collect();
+            cancelled(c)?;
+            for ((name, _), digest) in batch.iter().zip(digests) {
+                let digest = digest?;
+                hash.update(&(name.len() as u64).to_le_bytes());
+                hash.update(name.as_bytes());
+                hash.update(digest.as_bytes());
+            }
+        }
+        return Ok(());
+    }
+    for (name, path) in &files {
+        cancelled(c)?;
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(hash_file(path, c)?.as_bytes());
     }
     Ok(())
 }
@@ -159,6 +191,7 @@ pub(crate) struct RollingOutput {
     src: PathBuf,
     reader: File,
     copy: Option<File>,
+    move_on_commit: bool,
     digest: Sha256,
     buf: Vec<u8>,
     done: u64,
@@ -177,13 +210,19 @@ impl Drop for RollingOutput {
 
 #[cfg(feature="adreno-gpu")]
 impl RollingOutput {
-    fn open(root: &Path, src: &Path, total: u64, allow_link: bool) -> io::Result<Self> {
+    fn open(root: &Path, src: &Path, total: u64, allow_link: bool, allow_move: bool) -> io::Result<Self> {
         let reader=File::open(src)?;
         let staging=root.join("staging-output.tmp");
         let buf=vec![0; IO_BUFFER];
-        let copy=if allow_link && fs::hard_link(src,&staging).is_ok() {None}
-            else {Some(OpenOptions::new().create_new(true).write(true).open(&staging)?)};
-        Ok(Self { staging, src:src.to_path_buf(), reader, copy, digest:Sha256::new(),
+        let (staging, copy, move_on_commit) = if allow_link && fs::hard_link(src, &staging).is_ok() {
+            (staging, None, false)
+        } else if allow_move {
+            (PathBuf::new(), None, true)
+        } else {
+            let f = OpenOptions::new().create_new(true).write(true).open(&staging)?;
+            (staging, Some(f), false)
+        };
+        Ok(Self { staging, src:src.to_path_buf(), reader, copy, move_on_commit, digest:Sha256::new(),
             buf, done:0, total, worker_ms:0. })
     }
 
@@ -202,7 +241,6 @@ impl RollingOutput {
     }
 
     pub(crate) fn pending(&self, ready: u64) -> bool { self.done != ready }
-    pub(crate) fn done_bytes(&self) -> u64 { self.done }
 
     /// Bound the amount of non-interruptible work to at most one small
     /// chunk group per dispatch, irrespective of the full image size.
@@ -214,8 +252,14 @@ impl RollingOutput {
         Ok(())
     }
 
+    fn finish_digest(mut self, src: &Path, check: &mut dyn FnMut() -> bool) -> io::Result<String> {
+        if self.src != src || !self.move_on_commit { return Err(invalid()); }
+        self.advance(self.total, check)?;
+        Ok(std::mem::replace(&mut self.digest, Sha256::new()).finish())
+    }
+
     fn finish(mut self, src:&Path, dst:&Path, check:&mut dyn FnMut()->bool)->io::Result<String> {
-        if self.src!=src {return Err(invalid());}
+        if self.src!=src || self.move_on_commit {return Err(invalid());}
         self.advance(self.total, check)?;
         if let Some(f)=self.copy.take(){f.sync_all()?;}
         regular(&self.staging, self.total)?;
@@ -337,13 +381,15 @@ impl Checkpoints {
     pub fn metered_ev(&self) -> Option<f32> {
         self.manifest.as_ref().and_then(|m| m.metered_ev)
     }
-    fn remove_obsolete(&self) -> io::Result<()> {
+    fn remove_obsolete(&self) -> io::Result<bool> {
         // Only our fixed namespace; never walk arbitrary paths from the manifest.
+        let mut removed = false;
         for stage in 2..=6 {
             if stage != self.stage() {
                 let p = self.root.join(format!("stage-{stage}"));
                 if p.exists() {
                     fs::remove_dir_all(p)?;
+                    removed = true;
                 }
             }
         }
@@ -355,9 +401,10 @@ impl Checkpoints {
                 } else {
                     fs::remove_file(p)?;
                 }
+                removed = true;
             }
         }
-        Ok(())
+        Ok(removed)
     }
     pub fn restore(
         &self,
@@ -395,6 +442,16 @@ impl Checkpoints {
         }
         Ok(())
     }
+    /// Verified Stage-6 plane path for read-only consumers that opt into reading
+    /// the committed checkpoint directly without duplicating 600+ MiB.
+    #[cfg(feature = "adreno-gpu")]
+    pub(crate) fn stage6_plane_path(&self) -> Option<PathBuf> {
+        let manifest = self.manifest.as_ref()?;
+        if self.commit_failed || manifest.stage != 6 || manifest.planes.len() != 1 {
+            return None;
+        }
+        Some(self.root.join("stage-6/0.bin"))
+    }
     pub fn commit(
         &mut self,
         stage: u8,
@@ -407,42 +464,63 @@ impl Checkpoints {
         })
     }
     #[cfg(feature="adreno-gpu")]
-    pub(crate) fn prepare_output(&self, src:&Path) -> Option<RollingOutput> {
+    pub(crate) fn prepare_output(&self, src:&Path, allow_move: bool) -> Option<RollingOutput> {
         let total=u64::from(self.identity.width)*u64::from(self.identity.height)*12;
-        RollingOutput::open(&self.root,src,total,true).ok()
+        RollingOutput::open(&self.root,src,total,true,allow_move).ok()
     }
     /// The only writer has finished. A scoped worker may sync the original
     /// descriptor while we verify the immutable file. Both operations must
-    /// succeed before commit_using can publish a manifest. On a filesystem
-    /// without hard links we retain the synced-copy path.
+    /// succeed before commit_using can publish a manifest. When `allow_move` is
+    /// set and hard links are denied (e.g. Android SELinux), atomically rename
+    /// the synced source into the checkpoint instead of duplicating 600+ MiB.
     #[cfg(feature = "adreno-gpu")]
     pub(crate) fn commit_frozen_output(
         &mut self, src: &Path, ev: Option<f32>, c: &mut impl FnMut() -> bool,
-        writer: Option<&File>,
-    ) -> io::Result<(&'static str, f64, f64)> {
+        writer: Option<&File>, allow_move: bool,
+    ) -> io::Result<(&'static str, f64, f64, Option<PathBuf>)> {
         let mut rolling=self.rolling.take();
         let mut mode = "in_result_hash";
         let mut digest_ms = 0.;
         let mut sync_ms = 0.;
+        let mut moved = false;
+        let expected_total = u64::from(self.identity.width) * u64::from(self.identity.height) * 12;
         self.commit_using(6, &[src.to_owned()], ev, c, |src, dst, mut check| {
             cancelled(check)?;
+            let rolling_move = rolling.as_ref().is_some_and(|s| s.move_on_commit);
+            if rolling_move && !allow_move {
+                return Err(invalid());
+            }
+            let staged = rolling.is_some();
+            let linked = !staged && fs::hard_link(src, dst).is_ok();
+            let will_move = rolling_move || (!staged && !linked && allow_move);
             let mut sync = || {
+                let at = std::time::Instant::now();
                 if let Some(f) = writer {
-                    let at = std::time::Instant::now();
                     f.sync_all()?;
+                    sync_ms = at.elapsed().as_secs_f64()*1000.;
+                } else if will_move {
+                    #[cfg(unix)]
+                    File::open(src)?.sync_all()?;
+                    #[cfg(not(unix))]
+                    OpenOptions::new().write(true).open(src)?.sync_all()?;
                     sync_ms = at.elapsed().as_secs_f64()*1000.;
                 }
                 Ok::<(), io::Error>(())
             };
-            let staged=rolling.is_some();
-            let linked = !staged && fs::hard_link(src, dst).is_ok();
-            let mut verify = || {
+            let mut verify = || -> io::Result<String> {
                 let at = std::time::Instant::now();
                 let digest = if let Some(stage)=rolling.take() {
-                    mode=if stage.copy.is_some() {"in_copy_tail"} else {"in_hash_tail"};
-                    stage.finish(src,dst,check)?
+                    if stage.move_on_commit {
+                        mode = "in_hash_tail";
+                        stage.finish_digest(src, check)?
+                    } else {
+                        mode=if stage.copy.is_some() {"in_copy_tail"} else {"in_hash_tail"};
+                        stage.finish(src,dst,check)?
+                    }
                 } else if linked {
                     hash_file(dst, &mut check)?
+                } else if will_move {
+                    hash_file(src, &mut check)?
                 } else {
                     mode = "in_result_copy";
                     copy_synced(src, dst, check)?
@@ -450,7 +528,8 @@ impl Checkpoints {
                 digest_ms = at.elapsed().as_secs_f64()*1000.;
                 Ok(digest)
             };
-            if writer.is_some() && (linked || staged) && rayon::current_thread_index().is_some()
+            let digest = if (writer.is_some() || will_move) && (linked || staged || will_move)
+                && rayon::current_thread_index().is_some()
                 && rayon::current_num_threads() > 1 {
                 let mut completed = Ok(());
                 let digest = rayon::in_place_scope(|scope| {
@@ -458,13 +537,34 @@ impl Checkpoints {
                     verify()
                 });
                 completed?;
-                digest
+                digest?
             } else {
                 sync()?;
-                verify()
+                verify()?
+            };
+            if will_move {
+                regular(src, expected_total)?;
+                cancelled(check)?;
+                match fs::rename(src, dst) {
+                    Ok(()) => {
+                        moved = true;
+                    }
+                    Err(e) if is_cross_device(&e) => {
+                        // Cross-filesystem mounts cannot rename; fall back to a
+                        // verified copy and leave `src` intact (`moved = false`).
+                        mode = "in_result_copy";
+                        let copied = copy_synced(src, dst, check)?;
+                        if copied != digest {
+                            return Err(invalid());
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+            Ok(digest)
         })?;
-        Ok((mode, digest_ms, sync_ms))
+        let committed_path = if moved { self.stage6_plane_path() } else { None };
+        Ok((mode, digest_ms, sync_ms, committed_path))
     }
     fn commit_using(
         &mut self,
@@ -539,11 +639,24 @@ impl Checkpoints {
         #[cfg(test)]
         test_commit_fault("manifest_swapped", &self.root)?;
         self.manifest = Some(manifest);
-        self.remove_obsolete()?;
-        sync_dir(&self.root)?;
+        if self.remove_obsolete()? {
+            sync_dir(&self.root)?;
+        }
         self.commit_failed = false;
         Ok(())
     }
+}
+#[cfg(feature="adreno-gpu")]
+fn is_cross_device(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        return e.raw_os_error() == Some(libc::EXDEV);
+    }
+    #[cfg(not(unix))]
+    false
 }
 fn copy_synced(
     src: &Path,
@@ -574,6 +687,65 @@ fn copy_into_synced(
 }
 pub fn hash_file(path: &Path, c: &mut impl FnMut() -> bool) -> io::Result<String> {
     let mut input = File::open(path)?;
+    #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit")))]
+    if let Ok(meta) = input.metadata() {
+        let len = meta.len();
+        if meta.is_file() && len >= IO_BUFFER as u64 && len <= isize::MAX as u64 {
+            use std::os::fd::AsRawFd;
+            let map_len = len as usize;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    input.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED && !ptr.is_null() {
+                struct MapGuard(*mut libc::c_void, usize);
+                impl Drop for MapGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            let _ = libc::madvise(self.0, self.1, libc::MADV_DONTNEED);
+                            let _ = libc::munmap(self.0, self.1);
+                        }
+                    }
+                }
+                let _guard = MapGuard(ptr, map_len);
+                unsafe {
+                    let _ = libc::madvise(ptr, map_len, libc::MADV_SEQUENTIAL);
+                }
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                let page = if page > 0 { page as usize } else { 4096 };
+                const DONTNEED_WINDOW: usize = 16 * 1024 * 1024;
+                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, map_len) };
+                let mut h = Sha256::new();
+                let mut cursor = 0usize;
+                let mut released = 0usize;
+                for chunk in slice.chunks(IO_BUFFER) {
+                    cancelled(c)?;
+                    h.update(chunk);
+                    cursor += chunk.len();
+                    if cursor - released >= DONTNEED_WINDOW {
+                        let end = cursor & !(page - 1);
+                        if end > released {
+                            unsafe {
+                                let _ = libc::madvise(
+                                    (ptr as *const u8).add(released) as *mut libc::c_void,
+                                    end - released,
+                                    libc::MADV_DONTNEED,
+                                );
+                            }
+                            released = end;
+                        }
+                    }
+                }
+                return Ok(h.finish());
+            }
+        }
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0; IO_BUFFER];
     loop {
@@ -641,7 +813,7 @@ mod tests {
         let bytes: Vec<_> = (0..total).map(|i| ((i * 17) % 251) as u8).collect();
         writer.write_all(&bytes[..half]).unwrap();
         let mut cp = Checkpoints::open(&dir, identity.clone(), &mut || false).unwrap();
-        let start = || RollingOutput::open(&dir, &src, total as u64, false).unwrap();
+        let start = || RollingOutput::open(&dir, &src, total as u64, false, false).unwrap();
         let mut prefix = start();
         assert!(!prefix.pending(0));
         prefix.step(half as u64, BUFFER as u64).unwrap();
@@ -658,7 +830,7 @@ mod tests {
         let err = cp.commit_frozen_output(&src, None, &mut || {
             calls += 1;
             calls == 2
-        }, Some(&writer)).unwrap_err();
+        }, Some(&writer), false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!temp.exists());
         assert!(!dir.join("manifest.json").exists());
@@ -670,9 +842,10 @@ mod tests {
         let mut retry = start();
         retry.step(half as u64, half as u64).unwrap();
         cp.rolling = Some(retry);
-        let (mode, _, _) = cp.commit_frozen_output(&src, Some(0.25),
-            &mut || false, Some(&writer)).unwrap();
+        let (mode, _, _, moved_path) = cp.commit_frozen_output(&src, Some(0.25),
+            &mut || false, Some(&writer), false).unwrap();
         assert_eq!(mode, "in_copy_tail");
+        assert!(moved_path.is_none());
         assert!(!temp.exists());
         drop(writer);
         fs::remove_file(src).unwrap();
@@ -681,6 +854,48 @@ mod tests {
         let restored = root.join("restored.rgb");
         cp.restore(std::slice::from_ref(&restored), &mut || false).unwrap();
         assert_eq!(fs::read(restored).unwrap(), bytes);
+    }
+
+    #[cfg(feature="adreno-gpu")]
+    #[test]
+    fn rolling_move_commits_without_copy_and_verifies_stage6() {
+        let root = std::env::temp_dir().join(format!("rolling-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let identity = Identity {
+            version: VERSION.into(), width: 256, height: 128,
+            configuration: "move".into(), source: "rgb".into(), profiles: "profiles".into(),
+        };
+        let dir = root.join("cp");
+        let src = root.join("final.rgb");
+        let mut writer = File::create(&src).unwrap();
+        let total = 256 * 128 * 12;
+        let half = total / 2;
+        let bytes: Vec<_> = (0..total).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        writer.write_all(&bytes[..half]).unwrap();
+        let mut cp = Checkpoints::open(&dir, identity.clone(), &mut || false).unwrap();
+        // allow_link=false simulates Android SELinux denying hard_link; allow_move=true enables hash-only + rename.
+        let mut rolling = RollingOutput::open(&dir, &src, total as u64, false, true).unwrap();
+        assert!(!dir.join("staging-output.tmp").exists());
+        rolling.step(half as u64, half as u64).unwrap();
+        assert!(!dir.join("staging-output.tmp").exists());
+        cp.rolling = Some(rolling);
+        writer.write_all(&bytes[half..]).unwrap();
+        let (mode, _, _, moved_path) = cp.commit_frozen_output(&src, Some(0.5), &mut || false, Some(&writer), true).unwrap();
+        assert_eq!(mode, "in_hash_tail");
+        let committed = moved_path.expect("move_on_commit returns stage-6 plane path");
+        assert_eq!(committed, dir.join("stage-6/0.bin"));
+        assert!(!src.exists());
+        assert_eq!(fs::read(&committed).unwrap(), bytes);
+        drop(writer);
+        let reopened = Checkpoints::open(&dir, identity, &mut || false).unwrap();
+        assert_eq!(reopened.stage(), 6);
+        assert_eq!(reopened.stage6_plane_path(), Some(committed));
     }
 
     #[cfg(feature="adreno-gpu")]
@@ -703,11 +918,11 @@ mod tests {
         pool.install(||{
             let mut cancelled=initial;
             let mut calls=0;
-            let e=cancelled.commit_frozen_output(&src,None,&mut ||{calls+=1;calls==2},Some(&writer)).unwrap_err();
+            let e=cancelled.commit_frozen_output(&src,None,&mut ||{calls+=1;calls==2},Some(&writer),false).unwrap_err();
             assert_eq!(e.kind(),io::ErrorKind::Interrupted);
             assert!(!dir.join("manifest.json").exists());
             let mut retry=Checkpoints::open(&dir,identity.clone(),&mut ||false).unwrap();
-            retry.commit_frozen_output(&src,Some(1.),&mut ||false,Some(&writer)).unwrap();
+            retry.commit_frozen_output(&src,Some(1.),&mut ||false,Some(&writer),false).unwrap();
         });
         drop(writer);
         fs::remove_file(&src).unwrap();

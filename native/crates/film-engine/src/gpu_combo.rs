@@ -59,8 +59,8 @@ pub(super) fn split_reservation(
         .then_some(reserve)
 }
 
-/// Only rebalance output-producing tiles, never the FilmLog spool layout,
-/// global reductions, or a cached artifact's read/validation rectangles.
+/// Only rebalance output-producing tiles and uncached non-spatial FilmLog
+/// prefixes, never global reductions or a cached artifact's read/validation rectangles.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn balance(
     width: u32,

@@ -504,11 +504,18 @@ fn write_png(writer: &mut impl Write, w: u32, h: u32, pixels: &[u8], cancel: &mu
 /// extreme images reduce the thumbnail edge to respect the fixed read budget.
 pub fn publish_restored(output: &Path, width: u32, height: u32, space: &str,
     cancel: &mut impl FnMut() -> bool) -> io::Result<Option<PathBuf>> {
+    publish_restored_from(output, output, width, height, space, cancel)
+}
+
+/// Sample complete, already brightness-adjusted GPU/stage-6 checkpoint output
+/// from `pixels_source` while publishing `scan-source-<id>.png` derived from `output`.
+pub fn publish_restored_from(output: &Path, pixels_source: &Path, width: u32, height: u32, space: &str,
+    cancel: &mut impl FnMut() -> bool) -> io::Result<Option<PathBuf>> {
     active(cancel)?;
     if path(output).is_none() { return Ok(None); }
     let edge = restored_edge(width, height)?;
     let mut sampler = Sampler::edge(width, height, edge, space, 1.)?;
-    let mut file = File::open(output)?;
+    let mut file = File::open(pixels_source)?;
     if file.metadata()?.len() != width as u64 * height as u64 * 12 { return Err(invalid()); }
     let mut row = zeroed(width as usize * 12, 0u8)?;
     let mut previous_row = None;
