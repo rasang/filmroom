@@ -15,6 +15,20 @@ import org.junit.Test
 /** Marker pixels deliberately replace Android decoding. These tests prove orchestration,
  * float placement and cleanup, not codec correctness, platform memory or color conversion. */
 class HeicGridSpoolTest {
+    @Test fun opaqueAndTranslucentImportsKeepTheSameWhiteMatteAndTransfer() {
+        val buffer=ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        for(alpha in 0..255)for(channel in 0..255) {
+            val value=(alpha shl 24) or (channel shl 16) or ((255-channel) shl 8) or 127
+            buffer.clear()
+            LinearRgb.putOverWhite(buffer,value)
+            buffer.flip()
+            for(c in intArrayOf(channel,255-channel,127)) {
+                val expected=(c*alpha+255*(255-alpha)+127)/255
+                assertEquals(LinearRgb.srgb8ToLinear[expected].toRawBits(),buffer.int)
+            }
+        }
+    }
+
     private val plentiful = { NativeMemorySnapshot(8L * 1024 * 1024 * 1024, 128L * 1024 * 1024, false) }
 
     private class Backend : HeicBackend {

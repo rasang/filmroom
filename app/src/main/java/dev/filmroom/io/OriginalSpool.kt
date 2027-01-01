@@ -146,15 +146,7 @@ internal object OriginalSpool {
                                     val rawX = mapping.rawX(x, outputY) - region.left
                                     val rawY = mapping.rawY(x, outputY) - region.top
                                     val argb = pixels[rawY * bitmap.width + rawX]
-                                    val alpha = argb ushr 24
-                                    val inverse = 255 - alpha
-                                    // Same opaque-white policy as preview, before sRGB inverse transfer.
-                                    val red = (((argb ushr 16) and 255) * alpha + 255 * inverse + 127) / 255
-                                    val green = (((argb ushr 8) and 255) * alpha + 255 * inverse + 127) / 255
-                                    val blue = ((argb and 255) * alpha + 255 * inverse + 127) / 255
-                                    rowFloats.putFloat(LinearRgb.srgb8ToLinear[red])
-                                    rowFloats.putFloat(LinearRgb.srgb8ToLinear[green])
-                                    rowFloats.putFloat(LinearRgb.srgb8ToLinear[blue])
+                                    LinearRgb.putOverWhite(rowFloats,argb)
                                 }
                                 output.write(rowBytes)
                                 onProgress?.invoke(outputY + 1, mapping.height)

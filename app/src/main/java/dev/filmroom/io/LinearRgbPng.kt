@@ -21,6 +21,25 @@ object LinearRgb {
         (if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)).toFloat()
     }
 
+    /** getPixels supplies unpremultiplied sRGB. Composite over opaque
+     * white before linearizing, with the same nearest-integer tie rule. */
+    internal fun putOverWhite(out:ByteBuffer,argb:Int) {
+        val alpha=argb ushr 24
+        val red=(argb ushr 16) and 255
+        val green=(argb ushr 8) and 255
+        val blue=argb and 255
+        if(alpha==255) {
+            out.putFloat(srgb8ToLinear[red])
+            out.putFloat(srgb8ToLinear[green])
+            out.putFloat(srgb8ToLinear[blue])
+        } else {
+            val white=255*(255-alpha)+127
+            out.putFloat(srgb8ToLinear[(red*alpha+white)/255])
+            out.putFloat(srgb8ToLinear[(green*alpha+white)/255])
+            out.putFloat(srgb8ToLinear[(blue*alpha+white)/255])
+        }
+    }
+
     fun toSrgb8(value: Float): Int {
         if (!value.isFinite()) throw IOException("Non-finite native RGB output")
         return OutputColorSpace.SRGB.encode8(value)
