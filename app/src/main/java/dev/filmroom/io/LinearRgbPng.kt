@@ -35,7 +35,7 @@ object LinearRgb {
 /**
  * Standards-compliant non-interlaced RGB8 PNG: IHDR, sRGB or matching iCCP, one zlib stream split
  * over bounded IDAT chunks, IEND. Optional bounded EXIF is supplied by the export pipeline.
- * Working data: one float row (width*12), one RGB row (width*3+1), 4KiB transfer scratch, 64KiB IDAT.
+ * At most 1 MiB float rows plus matching RGB rows, 4KiB transfer scratch and a 64KiB IDAT.
  * Input is packed RGB float32 little-endian, already oriented, in the selected linear RGB primaries.
  */
 object LinearRgbPng {
@@ -88,27 +88,46 @@ object LinearRgbPng {
         }
         writeMetadata(target,exifMetadata,exportMillis)
         val chunks = IdatChunks(pixels, checkActive)
-        val deflater = Deflater(6, false)
+        // Large photographs are entropy-heavy. Preserve exact filter-0
+        // scanlines while spending less time on the zlib match search.
+        val large=width.toLong()*height>=1024*1024
+        val deflater = Deflater(if(large)Deflater.BEST_SPEED else 6, false)
         try {
             val compressed = DeflaterOutputStream(chunks, deflater, 64 * 1024)
-            val floats = ByteArray(width * 12)
-            val values = ByteBuffer.wrap(floats).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-            val chunk = FloatArray(minOf(1024, width * 3))
-            val transfer = colorSpace.transfer
-            val row = ByteArray(width * 3 + 1)
-            row[0] = 0 // PNG filter None; no previous/full image allocation.
-            repeat(height) { rowIndex ->
+            var native=large && width<=16384 && dev.filmroom.codec.NativeCodecBridge.available
+            val batch=if(native)minOf(32,1024*1024/(width*12)) else 1
+            val floats=ByteArray(width*12*batch)
+            val values=ByteBuffer.wrap(floats).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            val chunk=FloatArray(minOf(1024,width*3))
+            val transfer=colorSpace.transfer
+            val stride=width*3+1
+            val pixelsBlock=ByteArray(stride*batch)
+            for(start in 0 until height step batch) {
                 checkActive()
-                readFully(input, floats)
-                values.position(0)
-                var at = 1
-                while (at < row.size) {
-                    val count = minOf(chunk.size, row.size - at)
-                    values.get(chunk, 0, count)
-                    for (i in 0 until count) row[at++] = transfer.encode(chunk[i]).toByte()
+                val rows=minOf(batch,height-start)
+                readFully(input,floats,width*12*rows)
+                if(native)native=transfer.nativeRows(floats,width,rows,pixelsBlock)
+                // A missing JNI entry or non-finite input selects the scalar
+                // validator before any bytes from this block are emitted.
+                if(!native) {
+                    values.position(0)
+                    repeat(rows) { y ->
+                        checkActive()
+                        var at=y*stride
+                        pixelsBlock[at++]=0
+                        val end=(y+1)*stride
+                        while(at<end) {
+                            val count=minOf(chunk.size,end-at)
+                            values.get(chunk,0,count)
+                            for(i in 0 until count)pixelsBlock[at++]=transfer.encode(chunk[i]).toByte()
+                        }
+                    }
                 }
-                compressed.write(row)
-                onRowEncoded(rowIndex + 1)
+                repeat(rows) { y ->
+                    checkActive()
+                    compressed.write(pixelsBlock,y*stride,stride)
+                    onRowEncoded(start+y+1)
+                }
             }
             checkActive()
             if (input.read() != -1) throw IOException("Native RGB file contains trailing bytes")
@@ -187,10 +206,10 @@ object LinearRgbPng {
         }
     }
 
-    private fun readFully(input: InputStream, destination: ByteArray) {
+    private fun readFully(input: InputStream, destination: ByteArray, length:Int) {
         var offset = 0
-        while (offset < destination.size) {
-            val count = input.read(destination, offset, destination.size - offset)
+        while (offset < length) {
+            val count = input.read(destination, offset, length - offset)
             if (count < 0) throw EOFException("Native RGB file is incomplete")
             if (count == 0) {
                 val byte = input.read()

@@ -40,6 +40,7 @@ object NativeCodecBridge:CodecNativeApi {
     external override fun nativeDecode(handle: Long, input: String, output: String, budget: String): String
     external override fun nativeEncode(handle: Long, input: String, output: String, parameters: String): String
     external override fun nativeEncodeWithProgress(handle:Long,input:String,output:String,parameters:String,progress:CodecEncodeProgress):String
+    external fun nativePngRows(input:ByteArray,width:Int,rows:Int,cuts:FloatArray,first:ByteArray,output:ByteArray):Boolean
     external override fun nativeCancel(handle: Long)
     external override fun nativeDestroy(handle: Long)
 }

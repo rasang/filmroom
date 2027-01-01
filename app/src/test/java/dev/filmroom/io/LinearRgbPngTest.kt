@@ -14,6 +14,36 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LinearRgbPngTest {
+    @Test fun nativeRowsAgreeAtEveryRoundingBoundaryAndRejectNonFinite() {
+        org.junit.Assume.assumeTrue(System.getenv("FILMROOM_HOST_JNI_DIR")!=null)
+        for(space in OutputColorSpace.entries) {
+            val w=255
+            val rows=3
+            val source=ByteBuffer.allocate(w*rows*12).order(ByteOrder.LITTLE_ENDIAN)
+            val expected=ByteArray((w*3+1)*rows)
+            repeat(rows) { y ->
+                repeat(w) { x ->
+                    var lo=0
+                    var hi=1f.toRawBits()
+                    while(lo+1<hi) {
+                        val middle=(lo+hi) ushr 1
+                        if(space.scalar8(Float.fromBits(middle))<=x)lo=middle else hi=middle
+                    }
+                    for(c in 0..2) {
+                        val value=Float.fromBits(lo+c+y-1)
+                        source.putFloat(value)
+                        expected[y*(w*3+1)+1+x*3+c]=space.scalar8(value).toByte()
+                    }
+                }
+            }
+            val actual=ByteArray(expected.size)
+            assertTrue(space.transfer.nativeRows(source.array(),w,rows,actual))
+            assertArrayEquals(expected,actual)
+            source.putFloat(0,Float.NaN)
+            assertFalse(space.transfer.nativeRows(source.array(),w,rows,actual))
+        }
+    }
+
     @Test fun everySrgbCodeRoundTripsThroughFloatTransfer() {
         for (code in 0..255) assertEquals(code, LinearRgb.toSrgb8(LinearRgb.srgb8ToLinear[code]))
         assertEquals(0, LinearRgb.toSrgb8(-10f))

@@ -66,6 +66,12 @@ internal class LinearTransfer8(private val space: OutputColorSpace) {
         }
     }
 
+    // Let native use this runtime's exact scalar thresholds. No transfer
+    // function or pow implementation is duplicated in the codec.
+    fun nativeRows(input:ByteArray,width:Int,rows:Int,output:ByteArray):Boolean = try {
+        dev.filmroom.codec.NativeCodecBridge.nativePngRows(input,width,rows,cuts,first,output)
+    } catch(_:UnsatisfiedLinkError) { false }
+
     fun encode(value: Float): Int {
         if (!value.isFinite()) return space.scalar8(value)
         if (value < cuts[1]) return 0
