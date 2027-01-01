@@ -177,7 +177,9 @@ impl<'a> Lease<'a> {
             check(c)?;OWNER.validate(self.root())?;
             if !admitted(free_bytes(self.root()),self.reserve,0){return Err(io::ErrorKind::StorageFull.into());}
             fs::rename(self.root().join("pending.bin"),self.root().join("fields.bin"))?;
-            File::open(self.root())?.sync_all()?;check(c)?;
+            // Only this process can publish or use this digest-verified entry.
+            // No recovery manifest refers to it.
+            check(c)?;
             self.state.entry=Some(entry);Ok(())
         })();
         if result.is_err(){let _=retire(&mut self.state);false}else{true}
@@ -216,13 +218,22 @@ fn write_fields(path:&Path,fields:&DiffusionScatteredFields,c:&mut impl FnMut()-
         if let Some(field)=field {
             for v in [field.small_w,field.small_h,field.d,field.p_s.to_bits()] {file.write_all(&v.to_le_bytes())?;}
             file.write_all(&(field.field.len()as u64).to_le_bytes())?;
+            #[cfg(target_endian="big")]
             let mut buffer=Vec::with_capacity(BUFFER);
             for chunk in field.field.chunks(BUFFER/4) {
-                check(c)?;buffer.clear();for value in chunk {buffer.extend_from_slice(&value.to_le_bytes());}file.write_all(&buffer)?;
+                check(c)?;
+                #[cfg(target_endian="little")]
+                file.write_all(bytemuck::cast_slice(chunk))?;
+                #[cfg(target_endian="big")]
+                {
+                    buffer.clear();
+                    for value in chunk { buffer.extend_from_slice(&value.to_le_bytes()); }
+                    file.write_all(&buffer)?;
+                }
             }
         }
     }
-    check(c)?;file.inner.sync_all()?;check(c)?;Ok(file.hash.finish())
+    check(c)?;file.inner.flush()?;check(c)?;Ok(file.hash.finish())
 }
 fn read_fields(path:&Path,bytes:u64,max_working_bytes:u64,c:&mut impl FnMut()->bool)->io::Result<(DiffusionScatteredFields,String)> {
     if !(20..=MAX_DISK_BYTES).contains(&bytes){return Err(invalid());}

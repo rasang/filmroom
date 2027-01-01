@@ -136,7 +136,9 @@ impl Term {
 }
 
 const OUT_CHUNK_ROWS: usize = 32;
-const MAX_OVERLAP_BYTES: usize = 4 * 1024 * 1024;
+// At most one more term can be live. Cap unusually wide panoramas,
+// and never borrow from the GPU, checkpoint or output reservations.
+const MAX_OVERLAP_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Bands {
     width: u32,
@@ -213,7 +215,7 @@ impl Bands {
         } else if row_bytes > 0 {
             (term_slot / row_bytes).clamp(1, OUT_CHUNK_ROWS as u64) as usize
         } else { 1 };
-        let overlap_cap = budget.saturating_sub(peak_bytes).min(MAX_OVERLAP_BYTES as u64) as usize;
+        let overlap_cap = budget.saturating_sub(peak_bytes).min(term_slot).min(MAX_OVERLAP_BYTES) as usize;
         Some(Self {
             rows,
             far,

@@ -588,6 +588,17 @@ impl Checkpoints {
         self.remove_obsolete()?;
         let pending = self.root.join("pending");
         fs::create_dir(&pending)?;
+        // Remove only the generation created by this call. A failed
+        // cross-device copy can otherwise strand a full Stage 6 plane.
+        struct Pending<'a>(Option<&'a Path>);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0 {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let mut cleanup = Pending(Some(&pending));
         let expected = self.identity.width as u64
             * self.identity.height as u64
             * if stage == 6 { 12 } else { 8 };
@@ -624,6 +635,7 @@ impl Checkpoints {
         #[cfg(test)]
         test_commit_fault("generation_rename", &self.root)?;
         fs::rename(&pending, self.root.join(format!("stage-{stage}")))?;
+        cleanup.0 = None;
         sync_dir(&self.root)?;
         #[cfg(test)]
         test_commit_fault("generation_renamed", &self.root)?;
@@ -990,6 +1002,7 @@ mod tests {
             }
         });
         assert_eq!(result.unwrap_err().raw_os_error(), Some(28));
+        assert!(!dir.join("pending").exists(), "failed copy left a partial generation");
         assert_eq!(before, fs::read(dir.join("manifest.json")).unwrap());
         assert_eq!(
             Checkpoints::open(&dir, id, &mut || false).unwrap().stage(),

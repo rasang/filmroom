@@ -948,6 +948,12 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     let mut async_written = 0u64;
     let mut async_worker_ms = 0.0f64;
 
+    // Do not wait for a checksum at each GPU fence. The writer schedules one
+    // short-lived task per completed row band on the already budgeted pool.
+    // Only one digest may advance. Missed wakes are harmless: commit joins the
+    // scope first and always verifies the remaining suffix against the file.
+    let background = std::sync::Mutex::new(if use_async_writer { rolling.take() } else { None });
+    let has_background = background.lock().unwrap().is_some();
     let loop_res: Result<()> = rayon::in_place_scope(|writer_scope| {
         if let Some(q) = async_queue.as_ref() {
             let mut w_out = out_slot.take().unwrap();
@@ -956,7 +962,8 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             let out_dest = &mut async_out_return;
             let written_dest = &mut async_written;
             let ms_dest = &mut async_worker_ms;
-            writer_scope.spawn(move |_| {
+            let background = &background;
+            writer_scope.spawn(move |scope| {
                 use std::sync::atomic::Ordering;
                 struct WriterGuard<'a> {
                     q: &'a WriteQueue,
@@ -1007,6 +1014,28 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                             total_written += n;
                             if let Some(row_done) = completed_y {
                                 q.completed_rows.store(row_done, Ordering::Release);
+                                if has_background && row_done < height {
+                                    scope.spawn(move |_| {
+                                        let Ok(mut lane) = background.try_lock() else { return; };
+                                        let Some(stream) = lane.as_mut() else { return; };
+                                        loop {
+                                            let state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                                            if state.closed || state.aborted { return; }
+                                            drop(state);
+                                            let rows = q.completed_rows.load(Ordering::Acquire);
+                                            // The last band can overlap the final sync instead.
+                                            let ready = u64::from(rows) * u64::from(width) * 12;
+                                            if rows == height || !stream.pending(ready) { return; }
+                                            if let Err(error) = stream.step(ready, 4 * 1024 * 1024) {
+                                                let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                                                state.error.get_or_insert_with(|| io(error));
+                                                state.aborted = true;
+                                                q.cv.notify_all();
+                                                return;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             let mut s = q.state.lock().unwrap_or_else(|e| e.into_inner());
                             s.in_flight_bytes = s.in_flight_bytes.saturating_sub(tile_bytes);
@@ -1323,6 +1352,16 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         }
     }
     loop_res?;
+    if has_background {
+        rolling = background.into_inner().map_err(|_| err("ENGINE_PANIC"))?;
+        // A task that failed just after finish() drained the write queue
+        // must still veto publication.
+        if let Some(q) = async_queue.as_ref() {
+            if let Some(error) = q.state.lock().unwrap_or_else(|e|e.into_inner()).error.take() {
+                return Err(error);
+            }
+        }
+    }
     if previous_core.is_some() || prefetched.is_some() || written != u64::from(width)*u64::from(height)*12 {
         return Err(err("INVALID_OUTPUT_SHAPE"));
     }
@@ -2516,11 +2555,46 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     progress.begin_work("output");
     let at=Instant::now();
     let mut committed_output_path = None;
+    let sampler = scan_sampler.as_ref().filter(|s| s.is_complete());
+    let job = checkpoint_dir.and_then(Path::parent);
+    let captured = negative.and_then(|a| a.complete());
+    let mut staged_scan = None;
+    let mut staged_negative = None;
     if let Some(c)=checkpoints.as_mut() {
         if let Some(stream)=c.rolling.as_ref() {
             stages.push(StageMetrics{stage:"in_backup_worker",elapsed_ms:stream.worker_ms});
         }
-        let (method,digest_ms,sync_ms,committed)=c.commit_frozen_output(output,ev,cancelled,output_writer.as_ref(),allow_committed_output).map_err(io)?;
+        // Encode under the existing preview reservations. Only the calling
+        // thread may poll JNI cancellation or publish files. Scope join
+        // guarantees cleanup before any error/cancel escapes the export.
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let mut commit = || c.commit_frozen_output(output,ev,cancelled,output_writer.as_ref(),allow_committed_output);
+        let (method,digest_ms,sync_ms,committed) = if rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1 && (sampler.is_some() || captured.is_some())
+        {
+            rayon::in_place_scope(|scope| {
+                let scan = &mut staged_scan;
+                let negative = &mut staged_negative;
+                let profile = &pipe.film;
+                let samples = captured.as_ref();
+                let stop = &abort;
+                scope.spawn(move |_| {
+                    let mut stopped = || stop.load(std::sync::atomic::Ordering::Acquire);
+                    if let Some(s) = sampler {
+                        *scan = Some(s.prepare(output, &mut stopped));
+                    }
+                    if let (Some(dir), Some((w,h,rgb))) = (job, samples) {
+                        *negative = Some(crate::negative_preview::prepare_sampled_negative(
+                            dir, profile, *w, *h, rgb, &mut stopped));
+                    }
+                });
+                let result = commit();
+                if result.is_err() { abort.store(true, std::sync::atomic::Ordering::Release); }
+                result
+            })
+        } else {
+            commit()
+        }.map_err(io)?;
         committed_output_path = committed;
         stages.push(StageMetrics{stage:method,elapsed_ms:digest_ms});
         stages.push(StageMetrics{stage:"in_result_sync",elapsed_ms:sync_ms});
@@ -2531,9 +2605,11 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     // Prefer the in-memory TileSampler captured during finalized tile writes
     // (zero reads from the 600 MiB output file), falling back to disk readback
     // if extreme geometry exceeded the sampler's bounded scratch cap.
-    let preview_result = match scan_sampler.as_ref().filter(|s| s.is_complete()) {
-        Some(sampler) => sampler.publish(output, cancelled),
-        None => {
+    cancel(cancelled)?;
+    let preview_result = match (staged_scan, sampler) {
+        (Some(result), _) => result.and_then(|p| p.map(|s| s.commit(cancelled)).transpose()),
+        (None, Some(sampler)) => sampler.publish(output, cancelled),
+        (None, None) => {
             let pixels_source = committed_output_path.as_deref().unwrap_or(output);
             crate::scan_preview::publish_restored_from(output, pixels_source, width, height, &params.io.output_color_space, cancelled)
         }
@@ -2542,11 +2618,14 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     stages.push(StageMetrics{stage:"gpu_scan_preview",elapsed_ms:at.elapsed().as_secs_f64()*1000.});
     cancel(cancelled)?;progress.end_work();progress.finish_stage();
     if let Some(job_dir)=checkpoint_dir.and_then(Path::parent) {
-        if let Some((preview_width,preview_height,samples))=negative.and_then(|a|a.complete()) {
+        if let Some((preview_width,preview_height,samples))=captured {
             // Keep encoding inside the export permit and the capture reservation.
             // No detached worker can outlive this export's memory accounting.
             progress.begin_work("negative_preview");let at=Instant::now();
-            let preview=crate::negative_preview::publish_sampled_negative(job_dir,&pipe.film,preview_width,preview_height,&samples,cancelled);
+            let preview=match staged_negative {
+                Some(result) => result.and_then(|p| p.commit(job_dir,cancelled)),
+                None => crate::negative_preview::publish_sampled_negative(job_dir,&pipe.film,preview_width,preview_height,&samples,cancelled),
+            };
             progress.end_work();
             stages.push(StageMetrics{stage:"negative_preview",elapsed_ms:at.elapsed().as_secs_f64()*1000.});
             if let Err(e)=preview {if e.kind()==std::io::ErrorKind::Interrupted{return Err(io(e));}}
@@ -3213,6 +3292,23 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
    eprintln!("ADAPTIVE_PLAN {w}x{h} halo={halo} core={}x{} cost={chosen:?}",p.width,p.rows);
   }
  }
+ #[test]
+ fn aborted_and_failed_write_queues_never_report_completion() {
+    let q = WriteQueue::new();
+    {
+        let _guard = WriteQueueAbortGuard { queue: Some(&q) };
+        q.state.lock().unwrap().in_flight_bytes = 123;
+    }
+    assert!(q.finish().is_err());
+    assert_eq!(q.state.lock().unwrap().in_flight_bytes, 0);
+    let q = WriteQueue::new();
+    q.state.lock().unwrap().error = Some(err("ENGINE_PANIC"));
+    assert_eq!(q.finish().unwrap_err().code, "ENGINE_PANIC");
+    let q = WriteQueue::new();
+    q.finish().unwrap();
+    assert!(q.state.lock().unwrap().closed);
+ }
+
  #[cfg(unix)]
  #[test]
  #[ignore = "Serial GPU export with the Android worker pool, scratch files and a live FilmLog lease"]
@@ -3292,9 +3388,10 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             let parts = IO_STAGES[6..12].iter().map(|&name| ms(name)).sum::<f64>();
             assert!((ms("in_io_tail") - parts).abs() < 0.001);
         }
-        if mode == "cold" {
-            assert!(metrics.stages.iter().any(|s| s.stage == "in_log_sync"));
-        }
+        // FilmLog is scratch. The durable barrier belongs to the final
+        // checkpoint; all four routes must publish it and agree byte-for-byte.
+        assert!(metrics.stages.iter().any(|s| s.stage == "in_result_sync"));
+        assert!(job.join("checkpoint").join(GPU_CHECKPOINT_DIR).join("manifest.json").is_file());
         let bytes = fs::read(&output).unwrap();
         assert_eq!(bytes.len(), w as usize * h as usize * 12);
         if let Some(original) = &reference {
