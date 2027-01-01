@@ -324,6 +324,22 @@ fn write_preview_bitmap(
     Ok(())
 }
 
+/// Validate before acquiring the region and re-check before locking. The Java
+/// owner keeps this unpublished bitmap exclusive until the JNI call completes.
+#[cfg(target_os="android")]
+pub(crate) fn detail_bitmap(
+    env: &mut JNIEnv<'_>, bitmap: &JObject<'_>, w: usize, h: usize, rgb: Option<&[f32]>,
+) -> Result<()> {
+    let info = bitmap_info(env, bitmap, true)?;
+    if info.width as usize != w || info.height as usize != h {
+        return Err(EngineError::new("INVALID_BUFFER", "Detail bitmap dimensions mismatch"));
+    }
+    if let Some(pixels) = rgb {
+        write_preview_bitmap(env, bitmap, &info, pixels, None, &mut PreviewIo::default())?;
+    }
+    Ok(())
+}
+
 /// The two bitmap entry points share the same write/commit boundary. In
 /// particular, a borrowed RAW buffer must be released before writing dst.
 #[cfg(target_os="android")]
@@ -646,9 +662,10 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeMeasurePr
         let required=mobile::required_bytes(width,height)?;
         let ptr=buffer(&mut env,&input,required,false)?;
         let method=string(&mut env,&method)?;
-        let bytes=unsafe{std::slice::from_raw_parts(ptr,required)};
-        let pixels:Vec<f32>=bytes.chunks_exact(4).map(|v|f32::from_ne_bytes(v.try_into().unwrap())).collect();
-        let ev=mobile::measure_preview(&pixels,width as u32,height as u32,&method)?;
+        // buffer() checked native byte order, capacity and alignment. Java owns
+        // the immutable lease for this entire synchronous metering call.
+        let pixels=unsafe{std::slice::from_raw_parts(ptr.cast::<f32>(),required/4)};
+        let ev=mobile::measure_preview(pixels,width as u32,height as u32,&method)?;
         Ok(serde_json::json!({"ok":true,"algorithm":mobile::PREVIEW_METERING_ALGORITHM,"method":method,"ev":ev}).to_string())
     }));
     let json=match result {Ok(Ok(s))=>s,Ok(Err(e))=>mobile::error_json(e,"preview_metering","measure",started.elapsed().as_secs_f64()*1000.),Err(_)=>mobile::error_json(EngineError::new("ENGINE_PANIC","Meter failed safely"),"preview_metering","measure",0.)};
