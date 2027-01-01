@@ -10,6 +10,32 @@ import java.util.zip.DeflaterOutputStream
 import java.util.zip.InflaterInputStream
 
 class PhotoMetadataContainerTest {
+    @Test fun descriptorTransferPreservesHeadersTailAndFallbackBoundary() {
+        val bytes=ByteArray(3*1024*1024+117){(it*31).toByte()}
+        val prefix=byteArrayOf(8,9)
+        val suffix=byteArrayOf(7,6,5)
+        val expected=prefix+bytes.copyOfRange(93,bytes.size)+suffix
+        withFile(bytes) { file ->
+            val plan=PhotoMetadataContainer.StreamPlan(file,93,prefix,suffix)
+            withFile(byteArrayOf()) { output ->
+                val sink=PhotoRepository.CancellationOutputStream(output.outputStream(),kotlin.coroutines.EmptyCoroutineContext)
+                sink.use {plan.writeTo(it)}
+                assertEquals(expected.size.toLong(),sink.bytesWritten)
+                assertArrayEquals(expected,output.readBytes())
+            }
+            val partial=object:ByteArrayOutputStream(),PhotoMetadataContainer.TransferSink {
+                var calls=0
+                override fun transfer(input:java.nio.channels.FileChannel,offset:Long,count:Long):Long {
+                    if(++calls>1)return 0L
+                    return input.transferTo(offset,127,java.nio.channels.Channels.newChannel(this))
+                }
+            }
+            plan.writeTo(partial)
+            assertEquals(2,partial.calls)
+            assertArrayEquals(expected,partial.toByteArray())
+        }
+    }
+
     private fun le(n:Int)=ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN)
     private fun exif():ByteArray {
         // Root orientation 1 and Exif pointer; Exif date-time-original external ASCII.

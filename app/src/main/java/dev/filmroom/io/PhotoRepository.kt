@@ -961,7 +961,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 // MediaStore can return an unbuffered descriptor. Coalesce small
                 // metadata and PNG writes, keeping cancellation on every call.
                 // Flush before pending-row commit.
-                val output = CancellationOutputStream(raw.buffered(256 * 1024), job)
+                val output = CancellationOutputStream(raw,job)
                 val encoded = writeEncoded(output, job)
                 job.ensureActive()
                 if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")
@@ -1127,9 +1127,28 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }
     }.getOrNull()
 
-    private class CancellationOutputStream(output: OutputStream, private val job: CoroutineContext) : FilterOutputStream(output) {
+    internal class CancellationOutputStream(private val raw:OutputStream, private val job: CoroutineContext) :
+        FilterOutputStream(raw.buffered(256*1024)), PhotoMetadataContainer.TransferSink {
         var bytesWritten: Long = 0
             private set
+
+        override fun transfer(input:java.nio.channels.FileChannel,offset:Long,count:Long):Long {
+            job.ensureActive()
+            val channel=(raw as? java.io.FileOutputStream)?.channel ?: return 0L
+            // Some providers expose a pipe. Only transfer to a seekable
+            // descriptor and flush every pending metadata byte first.
+            flush()
+            val before=try {channel.position()}catch(_:IOException){return 0L}
+            val copied=try {input.transferTo(offset,count,channel)}catch(e:IOException) {
+                job.ensureActive()
+                // A partial failure cannot be replayed against MediaStore.
+                if(channel.position()!=before)throw e
+                return 0L
+            }
+            if(channel.position()!=before+copied)throw IOException("Inconsistent MediaStore write")
+            bytesWritten+=copied
+            return copied
+        }
 
         override fun write(value: Int) {
             job.ensureActive()
