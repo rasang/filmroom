@@ -4826,7 +4826,10 @@ impl WgpuBackend {
                 // are retained until a submit. When cancelling a joined stage,
                 // drain only those writes, never the abandoned computation.
                 #[cfg(not(feature = "resource-audit"))]
-                if skip_empty {
+                if skip_empty && ((stage == ResidentStage::Front && join_front)
+                    || (stage == ResidentStage::CameraOptics && (join_camera || completed_batches == 0))
+                    || (stage == ResidentStage::FilmDensity && join_density.get()))
+                {
                     let _execution = self.acquire_dispatch();
                     let mut drain = self.device.audit_create_command_encoder(&Default::default());
                     drain.clear_buffer(fence, 0, None);
