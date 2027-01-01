@@ -60,8 +60,33 @@ impl DeviceTables {
             .insert(slot, (key, buffer.clone()));
     }
 
+    #[cfg(not(feature = "resource-audit"))]
+    pub(super) fn find_any(
+        &self,
+        slots: &[&'static str],
+        key: &[u8],
+    ) -> Option<(&'static str, AuditBuffer)> {
+        let entries = self.entries.lock().unwrap();
+        for &slot in slots {
+            if let Some((saved, buffer)) = entries.get(slot) {
+                if saved == key {
+                    return Some((slot, buffer.clone()));
+                }
+            }
+        }
+        None
+    }
+
     #[cfg(feature = "resource-audit")]
     fn find(&self, _: &'static str, _: &[u8]) -> Option<AuditBuffer> {
+        None
+    }
+    #[cfg(feature = "resource-audit")]
+    pub(super) fn find_any(
+        &self,
+        _: &[&'static str],
+        _: &[u8],
+    ) -> Option<(&'static str, AuditBuffer)> {
         None
     }
     #[cfg(feature = "resource-audit")]

@@ -82,6 +82,8 @@ struct Coverage {
     cost: Cost,
 }
 
+pub(crate) const PHYSICAL_AXIS_TAP_LIMIT: u32 = 256_000_000;
+
 impl Term {
     fn coverage(self, y: u32, end: u32, pixels: u64) -> Option<Coverage> {
         let p = self.grid;
@@ -93,7 +95,7 @@ impl Term {
         let top = v0.saturating_sub(p.radius);
         let bottom = (v1 + p.radius).min(p.height);
         let filled = if y == 0 { 0 } else { (v0 + p.radius).min(p.height) };
-        let taps = 64_000_000 / (2 * p.radius + 1);
+        let taps = PHYSICAL_AXIS_TAP_LIMIT / (2 * p.radius + 1);
         let rows_per_call = (pixels as u32).min(taps) / p.width;
         let cols_per_call = (pixels as u32 / (bottom - top).max(1)).min(taps / (v1-v0).max(1));
         if rows_per_call == 0 || cols_per_call == 0 { return None; }
@@ -294,6 +296,76 @@ fn fast_log10_f32(x: f32) -> f32 {
     e * LOG10_2_HI + (e * LOG10_2_LO + z * poly)
 }
 
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+struct MappedBandInput {
+    ptr: *const u8,
+    len: usize,
+    released_bytes: usize,
+}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Send for MappedBandInput {}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Sync for MappedBandInput {}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+impl MappedBandInput {
+    fn try_map(file: &File, bytes: u64) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || bytes == 0 || bytes > isize::MAX as u64 || meta.len() != bytes {
+            return None;
+        }
+        let len = usize::try_from(bytes).ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+        }
+        Some(Self { ptr: ptr as *const u8, len, released_bytes: 0 })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn release_before(&mut self, byte_offset: u64) {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = if page > 0 { page as usize } else { 4096 };
+        let end = usize::try_from(byte_offset).unwrap_or(self.len).min(self.len) & !(page - 1);
+        if end > self.released_bytes {
+            unsafe {
+                let _ = libc::madvise(
+                    self.ptr.add(self.released_bytes) as *mut libc::c_void,
+                    end - self.released_bytes,
+                    libc::MADV_DONTNEED,
+                );
+            }
+            self.released_bytes = end;
+        }
+    }
+}
+#[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+impl Drop for MappedBandInput {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
 // Interleaved full-width RGB rows. Wrap only between complete rows.
 // The current payload remains live until all signed sums have been applied.
 struct Input {
@@ -310,8 +382,41 @@ fn zeros(len: usize) -> io::Result<Vec<f32>> {
     Ok(v)
 }
 
-fn read_rows(src: &mut File, values: &mut [f32], metrics: &mut PhysicalMetrics,
-             check: &mut impl FnMut()->bool) -> io::Result<()> {
+fn read_rows(src: &mut File, mapped: Option<&[u8]>, byte_offset: u64, values: &mut [f32],
+             metrics: &mut PhysicalMetrics, check: &mut impl FnMut()->bool) -> io::Result<()> {
+    if let Some(src_bytes) = mapped {
+        use rayon::prelude::*;
+        let total_bytes = values.len() * 4;
+        let begin = usize::try_from(byte_offset).map_err(|_| invalid("Physical input offset overflow"))?;
+        let end = begin.checked_add(total_bytes).ok_or_else(|| invalid("Physical input offset overflow"))?;
+        if end > src_bytes.len() {
+            return Err(invalid("Truncated physical input"));
+        }
+        cancelled(check)?;
+        let src_slice = &src_bytes[begin..end];
+        let all_finite = if values.len() >= 262_144 && rayon::current_num_threads() > 1 {
+            const CHUNK_F32: usize = 262_144; // 1 MiB
+            values
+                .par_chunks_mut(CHUNK_F32)
+                .enumerate()
+                .map(|(idx, dst)| {
+                    let off = idx * CHUNK_F32 * 4;
+                    let n = dst.len() * 4;
+                    bytemuck::cast_slice_mut::<f32, u8>(dst)
+                        .copy_from_slice(&src_slice[off..off + n]);
+                    spektrafilm_gpu::finite_f32(dst)
+                })
+                .reduce(|| true, |a, b| a & b)
+        } else {
+            bytemuck::cast_slice_mut::<f32, u8>(values).copy_from_slice(src_slice);
+            spektrafilm_gpu::finite_f32(values)
+        };
+        if !all_finite {
+            return Err(invalid("Nonfinite physical input"));
+        }
+        metrics.bytes_read += total_bytes as u64;
+        return Ok(());
+    }
     for chunk in values.chunks_mut(512*1024) {
         cancelled(check)?;
         src.read_exact(bytemuck::cast_slice_mut(chunk))?;
@@ -333,23 +438,26 @@ impl Input {
         &self.data[start..start+stride]
     }
 
-    fn read(&mut self, src:&mut File, end:u32, metrics:&mut PhysicalMetrics,
+    fn read(&mut self, src:&mut File, mapped: Option<&[u8]>, end:u32, metrics:&mut PhysicalMetrics,
             check:&mut impl FnMut()->bool) -> io::Result<()> {
         if end <= self.loaded { return Ok(()); }
         let len = u64::from(self.width)*12;
-        src.seek(SeekFrom::Start(u64::from(self.loaded)*len))?;
+        if mapped.is_none() {
+            src.seek(SeekFrom::Start(u64::from(self.loaded)*len))?;
+        }
         let stride = self.width as usize * 3;
         while self.loaded < end {
             let at = self.loaded % self.rows;
             let n = (end-self.loaded).min(self.rows-at);
-            read_rows(src,&mut self.data[at as usize*stride..(at+n) as usize*stride],metrics,check)?;
+            let byte_offset = u64::from(self.loaded) * len;
+            read_rows(src, mapped, byte_offset, &mut self.data[at as usize*stride..(at+n) as usize*stride], metrics, check)?;
             self.loaded += n;
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn reduce(&mut self, src:&mut File, raw:&Input, factor:u32, height:u32, end:u32,
+    fn reduce(&mut self, src:&mut File, mapped: Option<&[u8]>, raw:&Input, factor:u32, height:u32, end:u32,
               far:bool, metrics:&mut PhysicalMetrics, check:&mut impl FnMut()->bool) -> io::Result<()> {
         use rayon::prelude::*;
         if end <= self.loaded { return Ok(()); }
@@ -357,13 +465,16 @@ impl Input {
         let out_stride = self.width as usize * 3;
         let factor_usize = factor as usize;
         if far {
-            src.seek(SeekFrom::Start(u64::from(self.loaded*factor)*stride as u64*4))?;
+            if mapped.is_none() {
+                src.seek(SeekFrom::Start(u64::from(self.loaded*factor)*stride as u64*4))?;
+            }
             let mut extra = zeros(stride * factor_usize)?;
             while self.loaded < end {
                 cancelled(check)?;
                 let y = self.loaded * factor;
                 let n = (height-y).min(factor);
-                read_rows(src, &mut extra[..n as usize * stride], metrics, check)?;
+                let byte_offset = u64::from(y) * stride as u64 * 4;
+                read_rows(src, mapped, byte_offset, &mut extra[..n as usize * stride], metrics, check)?;
                 let start = (self.loaded % self.rows) as usize * out_stride;
                 let line = &mut self.data[start..start+out_stride];
                 let raw_w = raw.width;
@@ -435,6 +546,113 @@ impl Input {
         }
         Ok(())
     }
+}
+
+/// Fused single-pass d=2 + d=4 reduction over the synchronized range where both
+/// grids read the same 4-row raw strips, preserving bit-exact row-major f32 sums.
+fn reduce_d2_d4_fused(
+    raw: &Input,
+    d2: &mut Input,
+    d4: &mut Input,
+    height: u32,
+    until2: u32,
+    until4: u32,
+    check: &mut impl FnMut() -> bool,
+) -> io::Result<()> {
+    use rayon::prelude::*;
+    let raw_w = raw.width;
+    let out2_stride = d2.width as usize * 3;
+    let out4_stride = d4.width as usize * 3;
+    while d4.loaded < until4 && d2.loaded == d4.loaded.saturating_mul(2) && d2.loaded + 2 <= until2 {
+        cancelled(check)?;
+        let at4 = d4.loaded % d4.rows;
+        let at2 = d2.loaded % d2.rows;
+        let max4_from_until2 = (until2 - d2.loaded) / 2;
+        let max4_from_d2_wrap = (d2.rows - at2) / 2;
+        let batch4 = (until4 - d4.loaded)
+            .min(d4.rows - at4)
+            .min(max4_from_until2)
+            .min(max4_from_d2_wrap);
+        if batch4 == 0 {
+            break;
+        }
+        let start4 = d4.loaded;
+        let slice4 = &mut d4.data[at4 as usize * out4_stride..(at4 + batch4) as usize * out4_stride];
+        let slice2 = &mut d2.data[at2 as usize * out2_stride..(at2 + batch4 * 2) as usize * out2_stride];
+        let work = |(di, (line4, pair2)): (usize, (&mut [f32], &mut [f32]))| {
+            let row4 = start4 + di as u32;
+            let y4 = row4 * 4;
+            let n4 = (height - y4).min(4);
+            let (line2_a, line2_b) = pair2.split_at_mut(out2_stride);
+            line4.fill(0.0);
+            line2_a.fill(0.0);
+            let has_b = y4 + 2 < height;
+            if has_b {
+                line2_b.fill(0.0);
+            }
+            for offset in 0..n4 {
+                let input = raw.row(y4 + offset);
+                // Bit-exact d=4 accumulation over raw row
+                for (pixel, block) in line4.chunks_exact_mut(3).zip(input.chunks(4 * 3)) {
+                    for rgb in block.chunks_exact(3) {
+                        pixel[0] += rgb[0];
+                        pixel[1] += rgb[1];
+                        pixel[2] += rgb[2];
+                    }
+                }
+                // Bit-exact d=2 accumulation over the same hot raw row
+                let dst2 = if offset < 2 { &mut *line2_a } else { &mut *line2_b };
+                for (pixel, block) in dst2.chunks_exact_mut(3).zip(input.chunks(2 * 3)) {
+                    for rgb in block.chunks_exact(3) {
+                        pixel[0] += rgb[0];
+                        pixel[1] += rgb[1];
+                        pixel[2] += rgb[2];
+                    }
+                }
+            }
+            for (x, pixel) in line4.chunks_exact_mut(3).enumerate() {
+                let cols = (raw_w - x as u32 * 4).min(4);
+                let k = 1.0 / (n4 * cols) as f32;
+                pixel[0] *= k;
+                pixel[1] *= k;
+                pixel[2] *= k;
+            }
+            let n2_a = (height - y4).min(2);
+            for (x, pixel) in line2_a.chunks_exact_mut(3).enumerate() {
+                let cols = (raw_w - x as u32 * 2).min(2);
+                let k = 1.0 / (n2_a * cols) as f32;
+                pixel[0] *= k;
+                pixel[1] *= k;
+                pixel[2] *= k;
+            }
+            if has_b {
+                let n2_b = (height - (y4 + 2)).min(2);
+                for (x, pixel) in line2_b.chunks_exact_mut(3).enumerate() {
+                    let cols = (raw_w - x as u32 * 2).min(2);
+                    let k = 1.0 / (n2_b * cols) as f32;
+                    pixel[0] *= k;
+                    pixel[1] *= k;
+                    pixel[2] *= k;
+                }
+            }
+        };
+        if batch4 >= 4 && d4.width >= 256 {
+            slice4
+                .par_chunks_exact_mut(out4_stride)
+                .zip(slice2.par_chunks_exact_mut(out2_stride * 2))
+                .enumerate()
+                .for_each(work);
+        } else {
+            slice4
+                .chunks_exact_mut(out4_stride)
+                .zip(slice2.chunks_exact_mut(out2_stride * 2))
+                .enumerate()
+                .for_each(work);
+        }
+        d4.loaded += batch4;
+        d2.loaded += batch4 * 2;
+    }
+    Ok(())
 }
 
 struct History {
@@ -722,6 +940,8 @@ impl Bands {
             return Err(invalid("Invalid physical input or scale"));
         }
         cancelled(check)?;
+        #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+        let mut mapped_input = MappedBandInput::try_map(&src, bytes);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {
             use std::os::unix::io::AsRawFd;
@@ -759,6 +979,10 @@ impl Bands {
         let overlap_budget_bytes = term_slot_bytes.saturating_add(self.overlap_cap as u64);
         let norm = scale.map(|s| 1. / (1. + s));
         let width_usize = self.width as usize;
+        // Hoisted scratch buffer shared exclusively between term evaluation and
+        // band output packing (strictly <= term_slot_bytes), avoiding ~20x
+        // multi-MiB mmap/zero-fault churn across bands.
+        let mut shared_scratch: Vec<f32> = Vec::new();
         for y in (0..self.height).step_by(self.rows as usize) {
             let end = (y + self.rows).min(self.height);
             let band = &mut sums[..(end-y) as usize*stride];
@@ -767,15 +991,35 @@ impl Bands {
             } else {
                 band.fill(0.);
             }
+            #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+            let mapped_slice = mapped_input.as_ref().map(MappedBandInput::as_slice);
+            #[cfg(not(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little")))]
+            let mapped_slice: Option<&[u8]> = None;
             let raw_until = (end + self.raw_ahead()).min(self.height);
-            grids[0].read(&mut src, raw_until, &mut metrics, check)?;
+            grids[0].read(&mut src, mapped_slice, raw_until, &mut metrics, check)?;
 
             let (raw, smaller) = grids.split_at_mut(1);
+            if !self.far && self.ahead[1] != 0 && self.ahead[2] != 0 {
+                let until2 = (end.div_ceil(2) + self.ahead[1]).min(self.height.div_ceil(2));
+                let until4 = (end.div_ceil(4) + self.ahead[2]).min(self.height.div_ceil(4));
+                let (d2_slice, d4_slice) = smaller.split_at_mut(1);
+                let sync4 = d4_slice[0].loaded.max(d2_slice[0].loaded.div_ceil(2));
+                let sync2 = sync4.saturating_mul(2);
+                if sync4 < until4 && sync2.saturating_add(2) <= until2 {
+                    if d2_slice[0].loaded < sync2 {
+                        d2_slice[0].reduce(&mut src, mapped_slice, &raw[0], 2, self.height, sync2, false, &mut metrics, check)?;
+                    }
+                    if d4_slice[0].loaded < sync4 {
+                        d4_slice[0].reduce(&mut src, mapped_slice, &raw[0], 4, self.height, sync4, false, &mut metrics, check)?;
+                    }
+                    reduce_d2_d4_fused(&raw[0], &mut d2_slice[0], &mut d4_slice[0], self.height, until2, until4, check)?;
+                }
+            }
             for (i,d) in [(1,2), (2,4)] {
                 if self.ahead[i] == 0 { continue; }
                 let until = (end.div_ceil(d)+self.ahead[i]).min(self.height.div_ceil(d));
-                smaller[i-1].reduce(&mut src,&raw[0],d,self.height,until,
-                    self.far && d==4,&mut metrics,check)?;
+                smaller[i-1].reduce(&mut src, mapped_slice, &raw[0], d, self.height, until,
+                    self.far && d==4, &mut metrics, check)?;
             }
             // Each term walks a contiguous channel, retaining signed order.
             // Interleave RGB just once, when the finished rows are written.
@@ -784,7 +1028,7 @@ impl Bands {
             let (band_g, band_b) = rest.split_at_mut(area);
             let band_ch: [&mut [f32]; 3] = [band_r, band_g, band_b];
             let mut pending: Option<(Term, Vec<f32>, usize)> = None;
-            let mut spare_term: Vec<f32> = Vec::new();
+            let mut spare_term: Vec<f32> = std::mem::take(&mut shared_scratch);
             for (term_idx, (state, &term)) in states.iter_mut().zip(&self.terms).enumerate() {
                 let i = term.grid.factor.trailing_zeros() as usize;
                 let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
@@ -860,15 +1104,21 @@ impl Bands {
                     }
                 }
             }
-            drop(spare_term);
+            if (spare_term.capacity() as u64).saturating_mul(4) <= term_slot_bytes {
+                shared_scratch = spare_term;
+            }
             if let Some((prev_term, prev_filtered, prev_i)) = pending.take() {
                 let started = std::time::Instant::now();
                 accumulate(prev_term, &prev_filtered, y, self.width, band_ch[prev_term.channel as usize], &columns[prev_i], check)?;
                 metrics.accumulation += started.elapsed();
+                let prev_bytes = (prev_filtered.capacity() as u64).saturating_mul(4);
+                if prev_bytes <= term_slot_bytes && prev_filtered.capacity() > shared_scratch.capacity() {
+                    shared_scratch = prev_filtered;
+                }
             }
             // Keep a small, sequential output buffer without a full second RGB
-            // copy. Allocated strictly after term/pending buffers are dropped so
-            // one or two chunk buffers reuse term_slot_bytes without increasing peak RAM.
+            // copy. Reuses shared_scratch (<= term_slot_bytes) strictly after
+            // term/pending buffers are dropped so peak RAM is unchanged.
             let grid0 = &grids[0];
             let pack_chunk = |first: u32, chunk: &mut [f32]| -> bool {
                 let n_chunk = chunk.len() / stride;
@@ -939,9 +1189,16 @@ impl Bands {
             let use_double = self.double_buf_output
                 && rayon::current_num_threads() > 1
                 && (end - y) as usize > self.out_chunk_rows;
+            let chunk_floats = stride * self.out_chunk_rows;
+            let need_floats = if use_double { chunk_floats * 2 } else { chunk_floats };
+            if shared_scratch.capacity() < need_floats {
+                drop(std::mem::take(&mut shared_scratch));
+                shared_scratch = zeros(need_floats)?;
+            } else if shared_scratch.len() < need_floats {
+                shared_scratch.resize(need_floats, 0.);
+            }
             if use_double {
-                let mut cur_buf = zeros(stride * self.out_chunk_rows)?;
-                let mut prev_buf = zeros(stride * self.out_chunk_rows)?;
+                let (mut cur_buf, mut prev_buf) = shared_scratch[..chunk_floats * 2].split_at_mut(chunk_floats);
                 let mut prev_ready: Option<(u32, usize)> = None;
                 for first in (y..end).step_by(self.out_chunk_rows) {
                     cancelled(check)?;
@@ -998,7 +1255,7 @@ impl Bands {
                     metrics.bytes_written += write_chunk(&mut dst, &mut proof, p_first, p_rows, prev_bytes)?;
                 }
             } else {
-                let mut output_rows = zeros(stride * self.out_chunk_rows)?;
+                let output_rows = &mut shared_scratch[..chunk_floats];
                 for first in (y..end).step_by(self.out_chunk_rows) {
                     cancelled(check)?;
                     let n_chunk = (end - first).min(self.out_chunk_rows as u32) as usize;
@@ -1009,6 +1266,15 @@ impl Bands {
                     let raw_bytes: &[u8] = bytemuck::cast_slice(chunk);
                     metrics.bytes_written += write_chunk(&mut dst, &mut proof, first, n_chunk, raw_bytes)?;
                 }
+            }
+            #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
+            if let Some(m) = mapped_input.as_mut() {
+                let safe_row = if self.far {
+                    grids[0].loaded.min(grids[2].loaded.saturating_mul(4))
+                } else {
+                    grids[0].loaded
+                };
+                m.release_before(u64::from(safe_row) * u64::from(self.width) * 12);
             }
         }
         cancelled(check)?;
@@ -1104,7 +1370,7 @@ mod tests {
                 assert!(v.len() as u64<=plan.pixels);
                 let (w,h)=(t.width,t.height);
                 if let Some([head,tail]) = t.pair {
-                    assert!((h-head+t.kept)*w<=8*((64_000_000/(2*t.radius+1)) & !3));
+                    assert!((h-head+t.kept)*w<=8*((PHYSICAL_AXIS_TAP_LIMIT/(2*t.radius+1)) & !3));
                     assert!(tail<=h-head);
                     let mut horizontal=v[..(w*head) as usize].to_vec();
                     horizontal.extend(probe(&v[(w*head) as usize..],w,h-head,t.sigma,
@@ -1147,7 +1413,7 @@ mod tests {
                 for &t in &p.terms {
                     let a=t.coverage(0,p.rows,p.pixels).unwrap();
                     let n=u64::from(t.grid.width)*u64::from(a.rows_per_call);
-                    assert!(n<=p.pixels && n*u64::from(2*t.grid.radius+1)<=64_000_000);
+                    assert!(n<=p.pixels && n*u64::from(2*t.grid.radius+1)<=u64::from(PHYSICAL_AXIS_TAP_LIMIT));
                 }
                 if mm == 35. {
                     assert!(!p.far);

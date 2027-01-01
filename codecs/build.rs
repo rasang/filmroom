@@ -68,7 +68,7 @@ fn build_dng_sdk(out:&std::path::Path,cxx:&str,ar:&str,target:&str,jxl:&std::pat
  let plat=if android{"-DqAndroid=1"}else{"-DqLinux=1"};
  let env=if android{"-DANDROID_ENV=1"}else{"-DUNIX_ENV=1"};
  let resource=xt.join(if android{"XMPCore/resource/android"}else{"XMPCore/resource/linux"});
- let common:Vec<String>=["-O3","-fPIC","-fexceptions","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-w"].iter().map(|s|s.to_string()).collect();
+ let common:Vec<String>=["-O3","-ffp-contract=off","-fPIC","-fexceptions","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-w"].iter().map(|s|s.to_string()).collect();
  let xmp_defs:Vec<String>=[env,"-DXMP_StaticBuild=1","-DHAVE_EXPAT_CONFIG_H=1","-DXML_STATIC=1","-DENABLE_CPP_DOM_MODEL=0","-DAdobePrivate=0","-DXMP_64=1","-DBUILDING_XMPCORE_LIB=1","-DBUILDING_XMPCORE_AS_STATIC=1","-DXMP_COMPONENT_INT_NAMESPACE=AdobeXMPCore_Int"].iter().map(|s|s.to_string()).collect();
  let inc=|p:&std::path::Path|format!("-I{}",p.display());
  let xmp_inc=vec![inc(&xt),inc(&xt.join("public/include")),inc(&expat),inc(&expat.parent().unwrap()),inc(&xt.join("third-party/zuid/interfaces")),inc(&xt.join("build")),inc(&resource),inc(&shim)];

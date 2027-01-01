@@ -1029,6 +1029,8 @@ impl Pass<'_> {
             packed_inputs.clear();
             packed_inputs.resize(total_in_floats, 0.0);
         }
+        let bands = spektrafilm_gpu::PreviewBands::for_pixels(source.len());
+        let stripes = bands.stripes();
         for plane in planes.into_iter().flatten() {
             if !(self.check)() {
                 return None;
@@ -1037,20 +1039,61 @@ impl Pass<'_> {
             if plane.d == 4 {
                 self.box_strip(plane.area, plane.c, slice, raw, source)?;
             } else if plane.d == 1 {
-                for y in plane.area.y..plane.area.end_y() {
-                    let src = source.index(plane.area.x, y) * 3;
-                    let out = plane.area.index(plane.area.x, y);
-                    for (p, rgb) in slice[out..out + plane.area.w as usize]
-                        .iter_mut()
-                        .zip(raw[src..].chunks_exact(3))
-                    {
-                        *p = 0.0 + rgb[plane.c];
+                let area = plane.area;
+                let c = plane.c;
+                let row_w = area.w as usize;
+                if stripes > 1 && area.h >= stripes as u32 * 2 && area.len() >= 65_536 {
+                    let rows_per = (area.h as usize).div_ceil(stripes);
+                    let items: Vec<(u32, &mut [f32])> = slice
+                        .chunks_mut(rows_per * row_w)
+                        .enumerate()
+                        .map(|(i, sl)| (area.y + (i * rows_per) as u32, sl))
+                        .collect();
+                    bands.run_many(items, |(y0, sl)| {
+                        for (dy, dst_row) in sl.chunks_exact_mut(row_w).enumerate() {
+                            let src = source.index(area.x, y0 + dy as u32) * 3;
+                            for (p, rgb) in dst_row.iter_mut().zip(raw[src..].chunks_exact(3)) {
+                                *p = 0.0 + rgb[c];
+                            }
+                        }
+                    });
+                } else {
+                    for y in area.y..area.end_y() {
+                        let src = source.index(area.x, y) * 3;
+                        let out = area.index(area.x, y);
+                        for (p, rgb) in slice[out..out + row_w]
+                            .iter_mut()
+                            .zip(raw[src..].chunks_exact(3))
+                        {
+                            *p = 0.0 + rgb[c];
+                        }
                     }
                 }
             } else {
-                for yy in plane.area.y..plane.area.end_y() {
-                    for xx in plane.area.x..plane.area.end_x() {
-                        slice[plane.area.index(xx, yy)] = reduce(raw, source, xx, yy, plane.d, plane.c);
+                let area = plane.area;
+                let d = plane.d;
+                let c = plane.c;
+                let row_w = area.w as usize;
+                if stripes > 1 && area.h >= stripes as u32 * 2 && area.len() >= 16_384 {
+                    let rows_per = (area.h as usize).div_ceil(stripes);
+                    let items: Vec<(u32, &mut [f32])> = slice
+                        .chunks_mut(rows_per * row_w)
+                        .enumerate()
+                        .map(|(i, sl)| (area.y + (i * rows_per) as u32, sl))
+                        .collect();
+                    bands.run_many(items, |(y0, sl)| {
+                        for (dy, dst_row) in sl.chunks_exact_mut(row_w).enumerate() {
+                            let yy = y0 + dy as u32;
+                            for (dx, p) in dst_row.iter_mut().enumerate() {
+                                *p = reduce(raw, source, area.x + dx as u32, yy, d, c);
+                            }
+                        }
+                    });
+                } else {
+                    for yy in area.y..area.end_y() {
+                        for xx in area.x..area.end_x() {
+                            slice[area.index(xx, yy)] = reduce(raw, source, xx, yy, d, c);
+                        }
                     }
                 }
             }

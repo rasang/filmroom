@@ -96,20 +96,45 @@ struct LensfunHooks {
     warp_row: Option<unsafe extern "C" fn(*const c_void, u32, u32, u32, *mut f64) -> i32>,
 }
 
+#[repr(C)]
+struct FilmDngHandle {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
     fn film_dng_sdk_probe(path: *const c_char, apply_profile_corrections: u32, out: *mut Info) -> i32;
-    fn film_dng_sdk_decode(
+    fn film_dng_sdk_open(
         path: *const c_char,
+        heap_budget: u64,
+        cancel: *const u8,
+        threads: u32,
+        apply_profile_corrections: u32,
+        out: *mut Info,
+        handle_out: *mut *mut FilmDngHandle,
+    ) -> i32;
+    fn film_dng_sdk_decode_opened(
+        handle: *mut FilmDngHandle,
         out_fd: i32,
         scratch_dir: *const c_char,
         heap_budget: u64,
         disk_budget: u64,
         cancel: *const u8,
-        threads: u32,
-        apply_profile_corrections: u32,
         lensfun: *const LensfunHooks,
         out: *mut Info,
     ) -> i32;
+    fn film_dng_sdk_close(handle: *mut FilmDngHandle);
+}
+
+struct OpenedDng(*mut FilmDngHandle);
+
+impl Drop for OpenedDng {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle was allocated by `film_dng_sdk_open` and is freed once.
+            unsafe { film_dng_sdk_close(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 fn status(code: i32, stage: &'static str) -> Result<()> {
@@ -136,14 +161,7 @@ fn blank() -> Info {
     unsafe { std::mem::zeroed() }
 }
 
-fn read_info(input: &Path, apply_profile_corrections: bool) -> Result<Info> {
-    let path = c_path(input)?;
-    let mut info = blank();
-    // SAFETY: valid NUL-terminated path and a writable Info; no exceptions escape.
-    status(
-        unsafe { film_dng_sdk_probe(path.as_ptr(), u32::from(apply_profile_corrections), &mut info) },
-        "probe",
-    )?;
+fn validate_info(info: &Info) -> Result<()> {
     if !(1..=8).contains(&info.orientation)
         || info.active_w == 0
         || info.active_h == 0
@@ -157,7 +175,50 @@ fn read_info(input: &Path, apply_profile_corrections: bool) -> Result<Info> {
         return Err(err("INVALID_INPUT", "probe"));
     }
     crate::validate_dimensions(info.width, info.height)?;
+    Ok(())
+}
+
+fn read_info(input: &Path, apply_profile_corrections: bool) -> Result<Info> {
+    let path = c_path(input)?;
+    let mut info = blank();
+    // SAFETY: valid NUL-terminated path and a writable Info; no exceptions escape.
+    status(
+        unsafe { film_dng_sdk_probe(path.as_ptr(), u32::from(apply_profile_corrections), &mut info) },
+        "probe",
+    )?;
+    validate_info(&info)?;
     Ok(info)
+}
+
+fn open_for_decode(
+    input: &Path,
+    heap_budget: u64,
+    cancel: &AtomicBool,
+    threads: u32,
+    apply_profile_corrections: bool,
+) -> Result<(Info, OpenedDng)> {
+    let path = c_path(input)?;
+    let mut info = blank();
+    let mut raw_handle: *mut FilmDngHandle = std::ptr::null_mut();
+    // SAFETY: valid path, cancel flag, and output pointers; no exceptions escape.
+    let rc = unsafe {
+        film_dng_sdk_open(
+            path.as_ptr(),
+            heap_budget,
+            cancel.as_ptr() as *const u8,
+            threads,
+            u32::from(apply_profile_corrections),
+            &mut info,
+            &mut raw_handle,
+        )
+    };
+    let handle = OpenedDng(raw_handle);
+    status(rc, "probe")?;
+    if handle.0.is_null() {
+        return Err(err("DECODE_FAILED", "probe"));
+    }
+    validate_info(&info)?;
+    Ok((info, handle))
 }
 
 fn variant(info: &Info) -> &'static str {
@@ -622,7 +683,12 @@ pub fn decode(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "probe"));
     }
-    let info = read_info(input, b.profile_corrections)?;
+    let parse_heap = b
+        .memory_budget_mi_b
+        .saturating_mul(MIB)
+        .saturating_sub(BASE)
+        .max(BASE);
+    let (info, handle) = open_for_decode(input, parse_heap, cancel, worker_threads(), b.profile_corrections)?;
     let bytes = input_len(input)?;
     let lensfun = b.profile_corrections.then(|| qualify_lensfun(input, &info, bytes)).flatten();
     let lensfun_warp = lensfun.as_ref().is_some_and(|p| p.has_warp);
@@ -636,9 +702,7 @@ pub fn decode(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let out: File = OpenOptions::new()
-        // FilmHost renders into a writable shared mapping. mmap requires
-        // O_RDWR even if the SDK only writes the destination pixels.
-        .read(true)
+        // DirectPwriteImage streams contiguous oriented strips via pwrite64.
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -650,7 +714,6 @@ pub fn decode(
     if rc != 0 {
         return Err(io_error(std::io::Error::from_raw_os_error(rc), "spool"));
     }
-    let path = c_path(input)?;
     let dir = c_path(scratch)?;
     let mut result = blank();
     let heap = admission.memory_budget_bytes - BASE;
@@ -670,18 +733,16 @@ pub fn decode(
     });
     let hooks_ptr = lf_hooks.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
 
-    // SAFETY: all pointers are valid for the call; `lf_context`, `lf_hooks`, and
-    // the cancel flag outlive it, and AtomicBool has the same layout as u8.
+    // SAFETY: `handle` is live and non-null; `lf_context`, `lf_hooks`, and the
+    // cancel flag outlive the call, and AtomicBool has the same layout as u8.
     let code = unsafe {
-        film_dng_sdk_decode(
-            path.as_ptr(),
+        film_dng_sdk_decode_opened(
+            handle.0,
             out.as_raw_fd(),
             dir.as_ptr(),
             heap,
             disk,
             cancel.as_ptr() as *const u8,
-            worker_threads(),
-            u32::from(b.profile_corrections),
             hooks_ptr,
             &mut result,
         )
