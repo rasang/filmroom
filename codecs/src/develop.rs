@@ -72,14 +72,19 @@ impl Admission {
     /// extra worker 1 MiB of stack plus 1 MiB of scratch, and report it.
     /// Never reduce the admitted strip height just to add parallelism.
     pub(crate) fn raw_pool(&mut self, stage: &'static str) -> Result<rayon::ThreadPool> {
+        self.raw_pool_charged(stage, 2 * MIB)
+    }
+
+    pub(crate) fn raw_pool_charged(&mut self, stage: &'static str, worker_bytes: u64) -> Result<rayon::ThreadPool> {
+        let worker_bytes = worker_bytes.max(2 * MIB);
         let available = std::thread::available_parallelism().map_or(2, usize::from);
-        let extra = self.memory_budget_bytes.saturating_sub(self.estimated_peak_bytes) / (2 * MIB);
+        let extra = self.memory_budget_bytes.saturating_sub(self.estimated_peak_bytes) / worker_bytes;
         let n = available.clamp(2, 6).min(2 + extra.min(4) as usize);
         let build = |threads| rayon::ThreadPoolBuilder::new()
             .num_threads(threads).stack_size(MIB as usize).build();
         let pool = build(n).or_else(|e| if n > 2 { build(2) } else { Err(e) })
             .map_err(|_| err("MEMORY_BUDGET", stage))?;
-        self.estimated_peak_bytes += (pool.current_num_threads() - 2) as u64 * 2 * MIB;
+        self.estimated_peak_bytes += (pool.current_num_threads() - 2) as u64 * worker_bytes;
         Ok(pool)
     }
 }
@@ -809,6 +814,11 @@ mod rectangle_emit_tests {
             let n = pool.current_num_threads();
             assert!((2..=6).contains(&n));
             assert_eq!(a.estimated_peak_bytes, (64 + 2 * (n - 2) as u64) * MIB);
+            assert!(a.estimated_peak_bytes <= a.memory_budget_bytes);
+            drop(pool);
+            a.estimated_peak_bytes = 64 * MIB;
+            let fuji = a.raw_pool_charged("decode", 4 * MIB).unwrap();
+            assert_eq!(a.estimated_peak_bytes, (64 + 4 * (fuji.current_num_threads() - 2) as u64) * MIB);
             assert!(a.estimated_peak_bytes <= a.memory_budget_bytes);
         }
     }
