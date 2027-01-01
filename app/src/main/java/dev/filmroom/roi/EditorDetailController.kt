@@ -549,7 +549,8 @@ class EditorDetailController(
             return
         }
         fallbackReason=failure
-        if(originalGrid && !standby && failure==DetailFailure.WorkerBusy && busyAttempts<2) {
+        if(originalGrid && !standby && failure==DetailFailure.WorkerBusy && busyAttempts<2 &&
+            !dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked) {
             // A contested worker does not imply memory pressure. Let release wake
             // us, but bound both the wait and the number of stale-signal retries.
             retire(reason=DetailRetirementReason.PROVIDER_ERROR)

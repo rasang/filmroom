@@ -25,6 +25,7 @@ fn params(format: &str) -> ExportParams {
         format: format.into(),
         quality: Some(95),
         output_color_space: "sRGB".into(),
+        sync_output: true,
         budget: Budget::default(),
     }
 }

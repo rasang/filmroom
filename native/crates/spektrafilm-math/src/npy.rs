@@ -70,11 +70,24 @@ pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), Np
         }
         "<f4" => {
             // float32, little-endian
-            let mut raw = vec![0u8; total_elements * 4];
-            reader.read_exact(&mut raw)?;
-            raw.chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect()
+            #[cfg(target_endian = "little")]
+            {
+                let mut data = vec![0.0f32; total_elements];
+                // SAFETY: f32 has no invalid bit patterns and target is little-endian.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, total_elements * 4)
+                };
+                reader.read_exact(bytes)?;
+                data
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut raw = vec![0u8; total_elements * 4];
+                reader.read_exact(&mut raw)?;
+                raw.chunks_exact(4)
+                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .collect()
+            }
         }
         "<f8" => {
             // float64, little-endian

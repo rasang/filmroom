@@ -31,6 +31,7 @@ fn main() {
             format: a[4].clone(),
             quality: Some(95),
             output_color_space: a.get(7).cloned().unwrap_or_else(|| "sRGB".into()),
+            sync_output: true,
             budget: Budget::default(),
         };
         film_codecs::export::encode(

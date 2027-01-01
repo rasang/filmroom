@@ -267,7 +267,8 @@ impl Batches {
     pub fn for_tile(p: &crate::FilmChainParams<'_>, pixels: u32) -> Self {
         if cfg!(feature = "resource-audit") || !p.stage_batched || p.multiscale_origin.is_none()
             || pixels > 1024 * 1024 || p.camera_lens_blur_px.is_some()
-            || p.halation.as_ref().is_some_and(|h| h.back_reflection.is_some())
+            || (p.start_at == crate::ChainStart::Rgb
+                && p.halation.as_ref().is_some_and(|h| h.back_reflection.is_some()))
         {
             return Self::default();
         }

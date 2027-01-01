@@ -3048,28 +3048,68 @@ impl Pipeline {
             + enl_plan.as_ref().map_or(0, |p| tiles(core_width, core_height) + p.sigmas.len() as u64);
         let mut completed = 0u64;
         progress(0, total);
+        let mut precomputed_cam_small: Option<ImageBuf> = None;
         let highlight_max_raw = if known_max.is_some() { known_max } else if highlight {
             let mut params = self.params.clone();
             params.film_render.halation.boost_ev = 0.0;
             params.film_render.halation.headroom_ev = 0.0;
             let unboosted = self.clone().with_params(params);
+            let hal = &self.params.film_render.halation;
+            let boost_thresh = if hal.boost_ev == 0.0 {
+                f32::INFINITY
+            } else {
+                0.9999f32 * 0.184f32 * (hal.protect_ev as f32).exp2()
+            };
+            let headroom_thresh = if !hal.headroom_active() {
+                f32::INFINITY
+            } else {
+                0.9999f32 * 0.184f32 * (hal.headroom_from_ev as f32).exp2()
+            };
+            let highlight_noop_limit = boost_thresh.min(headroom_thresh);
             // This is a reduction of the exact same full-grid exposure,
             // including clipped boundary pixels. Keep the original route
             // for small/interactive previews and omitted media.
             let mut scalar_max = false;
-            let mut maxima = if (preview || export_front) && width.max(height)>1536
+            let mut dual_boxes = false;
+            let mut dual_d = 0u32;
+            let mut maxima = if (preview || export_front) && width.max(height)>=1024
                 && u64::from(width.min(front_width))*u64::from(height.min(front_height))<=1024*1024
                 && !self.params.gpu_render_mode.is_reference()
                 && !self.film.is_omitted() && !self.print.is_omitted() {
                 let color=crate::color_reference::ColorReference::compute(&unboosted.film,&unboosted.print,
                     &unboosted.params,&unboosted.print_illuminant,unboosted.print_exposure_factor);
                 let front=unboosted.resident_front(None,&color,None,spektrafilm_gpu::ChainStart::Rgb)?;
-                let pass = if optimized { backend.prepare_front_maximum(&front) } else { None };
-                scalar_max = pass.is_some();
-                pass.or_else(|| backend.prepare_front_maxima(&front))
+                let dual = if optimized && highlight_noop_limit > 0.0 && exact_grid.is_some()
+                    && let Some(plan) = cam_plan.as_ref()
+                {
+                    let n = (plan.small_w as usize).checked_mul(plan.small_h as usize).and_then(|v| v.checked_mul(3));
+                    let buf = n.and_then(|len| {
+                        let mut pixels = Vec::new();
+                        pixels.try_reserve_exact(len).ok()?;
+                        if pixels.capacity() > len { return None; }
+                        pixels.resize(len, 0.);
+                        Some(ImageBuf::from_data(plan.small_w, plan.small_h, pixels))
+                    });
+                    if let Some(small_buf) = buf {
+                        if let Some(pass) = backend.prepare_front_max_and_exact_boxes(&front, plan.d) {
+                            precomputed_cam_small = Some(small_buf);
+                            dual_boxes = true;
+                            dual_d = plan.d;
+                            Some(pass)
+                        } else { None }
+                    } else { None }
+                } else { None };
+                if let Some(pass) = dual {
+                    Some(pass)
+                } else {
+                    let pass = if optimized { backend.prepare_front_maximum(&front) } else { None };
+                    scalar_max = pass.is_some();
+                    pass.or_else(|| backend.prepare_front_maxima(&front))
+                }
             } else {None};
+            let [pass1_w, pass1_h] = if dual_boxes { exact_grid? } else { [front_width, front_height] };
             let streamed = max_strip.filter(|_| maxima.is_some());
-            let strip_height = streamed.map_or(front_height, |grid| grid[1]);
+            let strip_height = streamed.map_or(pass1_h, |grid| grid[1]);
             let mut recycled = Vec::new();
             let mut maximum = 0.0f32;
             let mut y = 0;
@@ -3078,8 +3118,9 @@ impl Pipeline {
                 let mut x = 0;
                 while x < width {
                     if !checkpoint() { return None; }
-                    let w = front_width.min(width - x);
+                    let w = pass1_w.min(width - x);
                     let tap = if let Some(pass) = maxima.as_mut() {
+                        let collecting_boxes = dual_boxes && precomputed_cam_small.is_some();
                         let result = if streamed.is_some() {
                             let read = strips.as_mut()?;
                             let checked = read([x,y,w,h], std::mem::take(&mut recycled))?;
@@ -3090,7 +3131,35 @@ impl Pipeline {
                             let data = read_rect(x,y,w,h)?;
                             pass.run(&data, [w,h], &mut checkpoint)?
                         };
-                        let expected = if scalar_max { [1, 1] } else { [w.div_ceil(8), h.div_ceil(8)] };
+                        if collecting_boxes {
+                            let strip_max = pass.last_strip_maximum()?;
+                            if !strip_max.is_finite() || strip_max < 0. { return None; }
+                            let expected = [w.div_ceil(dual_d), h.div_ceil(dual_d)];
+                            if [result.width, result.height] != expected
+                                || result.data.len() != result.width as usize * result.height as usize * 3
+                                || !checkpoint() { return None; }
+                            maximum = maximum.max(strip_max);
+                            if maximum >= highlight_noop_limit {
+                                precomputed_cam_small = None;
+                                pass.set_boxes_needed(false);
+                            } else if let Some(target) = precomputed_cam_small.as_mut() {
+                                if (x + w).div_ceil(dual_d) > target.width || (y + h).div_ceil(dual_d) > target.height {
+                                    return None;
+                                }
+                                let stride = target.width as usize * 3;
+                                let offset = (y / dual_d) as usize * stride + (x / dual_d) as usize * 3;
+                                for (j, row) in result.data.chunks_exact(result.width as usize * 3).enumerate() {
+                                    let start = offset + j * stride;
+                                    for (dst, src) in target.data[start..start + row.len()].iter_mut().zip(row) {
+                                        *dst += *src;
+                                    }
+                                }
+                            }
+                            completed += 1; progress(completed, total);
+                            x += w;
+                            continue;
+                        }
+                        let expected = if scalar_max || dual_boxes { [1, 1] } else { [w.div_ceil(8), h.div_ceil(8)] };
                         if [result.width, result.height] != expected
                             || result.data.len()!=result.width as usize*result.height as usize*3
                             || result.data.iter().any(|v| !v.is_finite() || *v < 0.) || !checkpoint() {return None;}
@@ -3109,11 +3178,35 @@ impl Pipeline {
             }
             drop(recycled);
             drop(maxima);
+            if hal.boost_ev != 0.0 && maximum == 0.0 {
+                precomputed_cam_small = None;
+            }
             Some(maximum)
         } else { None };
         let mut run = |stop: spektrafilm_gpu::ChainStop, plan: &spektrafilm_gpu::DiffusionGpuPlan,
                        fields: &DiffusionScatteredFields| -> Option<DiffusionScattered> {
             let front_tap = stop == spektrafilm_gpu::ChainStop::Front;
+            if front_tap && let Some(small) = precomputed_cam_small.take() {
+                completed = completed.saturating_add(tiles(front_width, front_height));
+                progress(completed, total);
+                let progress = || { completed += 1; progress(completed, total); };
+                let field = if preview && enl_plan.is_none() {
+                    self.preview_camera_grid(width, height).blur(
+                        backend, &small, plan, &mut checkpoint, progress)?
+                } else if preview {
+                    spektrafilm_model::diffusion::blur_preview_field_controlled_progress(
+                        backend, &small, plan, &mut checkpoint, progress)?
+                } else {
+                    spektrafilm_model::diffusion::blur_scattered_field_controlled_progress(
+                        backend, &small, plan, &mut checkpoint, progress)?
+                };
+                if !checkpoint() { return None; }
+                capture(small);
+                return Some(DiffusionScattered {
+                    disk: None, small_w: plan.small_w, small_h: plan.small_h, d: plan.d,
+                    p_s: plan.p_s, field, crop: None,
+                });
+            }
             let exact = front_tap && exact_grid.is_some();
             let factor = boxes.filter(|_| front_tap).or_else(|| exact.then_some(plan.d));
             let mut prepared = if let Some(d) = factor.filter(|_| (preview || export_front)

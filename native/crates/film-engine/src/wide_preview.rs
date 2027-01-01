@@ -354,6 +354,20 @@ impl Cache {
         self.work=Work::default();
     }
 
+    /// True when every FilmLog block needed for `rect` is already cached in `self.log`,
+    /// guaranteeing `region()` will not issue any GPU prefix work or open a prefix pool.
+    #[cfg(feature = "precision-f64")]
+    pub(crate) fn covers(&self, full:[u32;2], [x,y,w,h]:[u32;4]) -> bool {
+        let Some(schedule) = self.schedule else { return false; };
+        if w == 0 || h == 0 || x.checked_add(w).is_none_or(|e| e > full[0])
+            || y.checked_add(h).is_none_or(|e| e > full[1])
+        {
+            return false;
+        }
+        let dest = Area { x, y, w, h };
+        schedule.log.cells(dest, full).all(|cell| self.log.items.iter().any(|(r, _)| *r == cell))
+    }
+
     // This cache is private to a single source stamp, pipeline and optical
     // field. It is never handed to a different session or a different grade.
     #[allow(clippy::too_many_arguments)]
@@ -391,7 +405,8 @@ impl Cache {
                 scatter_halo=halo;
             }
         }
-        let v18=self.ordinary.is_some() && crate::preview_experiment::v18();
+        let hd_ordinary = self.initial.is_none() && self.ordinary.is_none() && !physical;
+        let v18=(self.ordinary.is_some() || hd_ordinary) && crate::preview_experiment::v18();
         let ordinary=self.ordinary.filter(|_|v18 && !physical);
         let geometry=crate::preview_experiment::geometry() && physical;
         let (raw_halo,widest)=if geometry {
@@ -416,16 +431,21 @@ impl Cache {
         self.work=Work::default();
         let transport=crate::preview_experiment::transport();
         // Pool scalar strip buffers + immutable constants within this physical prefix.
-        // Scatter does not touch TileSlot (pool=false, upload=None), and the scope drops
+        // Scatter and physical blocks run serially inside this scope and drop together
         // before any following suffix endpoint.
         #[cfg(not(feature="resource-audit"))]
         let _constants=(physical && transport).then(||gpu.export_physical_scope());
         #[cfg(not(feature="resource-audit"))]
-        let _pool=ordinary.map(|v|gpu.export_tile_scope(u64::from(v.side).pow(2)));
-        let session=pipe.export_session();
+        let _pool=ordinary.map(|v|v.side)
+            .or_else(|| (hd_ordinary && v18).then_some(side))
+            .map(|s|gpu.export_tile_scope(u64::from(s).pow(2)));
+        let pinned=(!physical && v18).then(||pipe.pinned_export_pipeline(full[0],full[1])).flatten();
+        let session=pinned.as_ref().unwrap_or(pipe).export_session();
         let mut pass=Pass{pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
-            v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None};
+            v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None,
+            #[cfg(not(feature = "resource-audit"))]
+            packed_scratch:Vec::new()};
         if self.initial.is_none() && self.ordinary.is_none() && geometry && transport
             && crate::preview_experiment::unified() && crate::preview_experiment::hd()
         {
@@ -490,9 +510,21 @@ pub(crate) fn film_log(pipe:&Pipeline,gpu:&WgpuBackend,fields:&DiffusionScattere
     let checked=if crate::preview_experiment::transport() {
         fields.camera.as_ref().filter(|cam|cam.disk.is_none()).and_then(|cam|PreviewCameraField::new(&cam.field))
     } else {None};
-    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut None,&mut |[x,y,w,h],_|{
+    cache.assemble(pipe,gpu,fields,checked,full,frame,&mut None,&mut |[x,y,w,h],prior|{
         let r=Area{x,y,w,h};
-        let mut pixels=zeros(r.len()*3)?;
+        let need=r.len()*3;
+        let mut pixels=if let Some((_,mut buf))=prior {
+            if buf.capacity()>=need {
+                buf.clear();
+                buf.resize(need,0.0);
+                buf
+            } else {
+                drop(buf);
+                zeros(need)?
+            }
+        } else {
+            zeros(need)?
+        };
         copy_rgb(input,frame,&mut pixels,r);
         Some(pixels)
     },check)
@@ -519,6 +551,8 @@ struct Pass<'a> {
     side:u32,
     full_boxes:Option<Vec<f32>>,
     previous:PreviousSource,
+    #[cfg(not(feature = "resource-audit"))]
+    packed_scratch:Vec<f32>,
 }
 
 impl Pass<'_> {
@@ -545,8 +579,9 @@ impl Pass<'_> {
             let fields=window.as_ref().unwrap_or(self.fields);
             #[cfg(not(feature="precision-f64"))]
             let fields=self.fields;
-            let log=self.pipe.export_rgb_tile(&input,r.w,r.h,r.tile(self.full),crop,
-                self.gpu,Some(fields),spektrafilm_gpu::ChainStart::Rgb,None,self.check)?;
+            let log=self.session.render(&input,r.w,r.h,r.tile(self.full),crop,
+                self.gpu,Some(fields),spektrafilm_gpu::ChainStart::Rgb,
+                spektrafilm_gpu::ChainStop::FilmLog,None,self.check)?;
             if crate::preview_experiment::unified() {self.previous=Some((r.rect(),input.into_pixels()));}
             return Some(log.data);
         }
@@ -558,12 +593,15 @@ impl Pass<'_> {
     /// ScatteredRaw already includes global metering, headroom, diffusion,
     /// lens and scatter. The directional PSF must start here, not from RGB.
     fn scatter(&mut self,cell:Area,boxes:bool)->Option<Vec<f32>> {
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            self.packed_scratch = Vec::new();
+            self.gpu.release_physical_surfaces();
+        }
         let r=cell.expand(self.scatter_halo,self.full);
         let input=self.input(r)?;
         self.work.scatter_pixels+=r.len() as u64;
         if self.transport {
-            #[cfg(not(feature = "resource-audit"))]
-            self.gpu.release_physical_surfaces();
             let n=if boxes {cell.w.div_ceil(4) as usize*cell.h.div_ceil(4) as usize} else {cell.len()};
             let mut data=zeros(n*3)?;
             let mut tile=if boxes {
@@ -805,6 +843,10 @@ impl Pass<'_> {
         // Below the quarter-resolution threshold sigma < 24. This covers
         // the full ceil(3*sigma) FIR plus box and interpolation neighbours.
         let source=cell.expand(self.raw_halo,self.full).aligned(self.full,4);
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            self.packed_scratch = Vec::new();
+        }
         let raw=scatter_next(source,prior.take(),|missing|self.scatter(missing,false))?;
         let log=self.finish_raw(cell,source,&raw)?;
         if rolling {*prior=Some((source,raw));}
@@ -826,18 +868,26 @@ impl Pass<'_> {
         }
         let align_f32 = self.gpu.storage_offset_align_f32() as usize;
         struct PlanEntry {
-            area: Area,
             target: Area,
             size: [u32; 2],
             d: u32,
             c: usize,
             k: usize,
+            radius: u32,
             reduced: f32,
             weight: f32,
+            plane_slot: usize,
+        }
+        #[derive(Clone, Copy)]
+        struct InputPlane {
+            d: u32,
+            c: usize,
+            area: Area,
+            max_radius: u32,
             in_offset_f32: usize,
         }
         let mut entries = Vec::with_capacity(12);
-        let mut in_cursor: usize = 0;
+        let mut planes: [Option<InputPlane>; 9] = [None; 9];
         let mut out_cursor: usize = 0;
         let mut max_mid_floats: usize = 0;
 
@@ -845,9 +895,12 @@ impl Pass<'_> {
             for c in 0..3 {
                 let sigma = component.sigma_px[c];
                 let d = spektrafilm_gpu::optical_blur_factor(sigma);
-                if !matches!(d, 1 | 2 | 4) {
-                    return Some(None);
-                }
+                let d_idx = match d {
+                    1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    _ => return Some(None),
+                };
                 let reduced = sigma / d as f32;
                 let Some(radius) = spektrafilm_gpu::back_reflection_fir_radius(reduced) else {
                     return None;
@@ -881,29 +934,80 @@ impl Pass<'_> {
                         return None;
                     }
                 }
-                let in_offset_f32 = in_cursor;
-                in_cursor = in_cursor.checked_add(area.len().next_multiple_of(align_f32))?;
+                let plane_slot = d_idx * 3 + c;
+                match &mut planes[plane_slot] {
+                    Some(existing) => {
+                        if radius > existing.max_radius {
+                            existing.area = area;
+                            existing.max_radius = radius;
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(InputPlane {
+                            d,
+                            c,
+                            area,
+                            max_radius: radius,
+                            in_offset_f32: 0,
+                        });
+                    }
+                }
                 out_cursor = out_cursor.checked_add(target.len().next_multiple_of(align_f32))?;
-                max_mid_floats = max_mid_floats.max(mid.len());
                 entries.push(PlanEntry {
-                    area,
                     target,
                     size,
                     d,
                     c,
                     k,
+                    radius,
                     reduced,
                     weight: component.weight[c],
-                    in_offset_f32,
+                    plane_slot,
                 });
             }
         }
 
-        let raw_offset_f32 = in_cursor;
+        // Verify all terms fit against their shared (d, c) union plane.
+        for e in &entries {
+            let union = planes[e.plane_slot]?.area;
+            let mid_len = (e.target.w as usize).checked_mul(union.h as usize)?;
+            if mid_len > 1024 * 1024 {
+                return Some(None);
+            }
+            if !WgpuBackend::preview_resident_pair_fits(
+                [union.w, union.h],
+                [e.target.w, e.target.h],
+                e.radius,
+            ) {
+                return Some(None);
+            }
+            max_mid_floats = max_mid_floats.max(mid_len);
+        }
+
+        let mut in_cursor: usize = 0;
+        for slot in &mut planes {
+            if let Some(p) = slot.as_mut() {
+                p.in_offset_f32 = in_cursor;
+                in_cursor = in_cursor.checked_add(p.area.len().next_multiple_of(align_f32))?;
+            }
+        }
+
         let raw_floats = cell.len().checked_mul(3)?;
-        let total_in_floats = raw_offset_f32
-            .checked_add(raw_floats)?
-            .next_multiple_of(align_f32);
+        let raw_planes = if let (Some(p0), Some(p1), Some(p2)) = (planes[0], planes[1], planes[2]) {
+            Some([
+                [u32::try_from(p0.in_offset_f32).ok()?, p0.area.w, cell.x - p0.area.x, cell.y - p0.area.y],
+                [u32::try_from(p1.in_offset_f32).ok()?, p1.area.w, cell.x - p1.area.x, cell.y - p1.area.y],
+                [u32::try_from(p2.in_offset_f32).ok()?, p2.area.w, cell.x - p2.area.x, cell.y - p2.area.y],
+            ])
+        } else {
+            None
+        };
+        let (raw_offset_f32, total_in_floats) = if raw_planes.is_some() {
+            (0usize, in_cursor.next_multiple_of(align_f32))
+        } else {
+            let off = in_cursor;
+            (off, off.checked_add(raw_floats)?.next_multiple_of(align_f32))
+        };
         // Conservative byte envelope check matching WgpuBackend::preview_physical_block.
         let est_bytes = (total_in_floats as u64)
             .checked_add(out_cursor as u64)?
@@ -914,41 +1018,60 @@ impl Pass<'_> {
             return Some(None);
         }
 
-        let Some(mut packed_inputs) = zeros(total_in_floats) else {
-            return Some(None);
-        };
-        let mut gpu_terms = Vec::with_capacity(entries.len());
-        for e in &entries {
+        let mut packed_inputs = std::mem::take(&mut self.packed_scratch);
+        if packed_inputs.capacity() < total_in_floats {
+            drop(std::mem::take(&mut packed_inputs));
+            let Some(fresh) = zeros(total_in_floats) else {
+                return Some(None);
+            };
+            packed_inputs = fresh;
+        } else {
+            packed_inputs.clear();
+            packed_inputs.resize(total_in_floats, 0.0);
+        }
+        for plane in planes.into_iter().flatten() {
             if !(self.check)() {
                 return None;
             }
-            let slice = &mut packed_inputs[e.in_offset_f32..e.in_offset_f32 + e.area.len()];
-            if e.d == 4 {
-                self.box_strip(e.area, e.c, slice, raw, source)?;
-            } else if e.d == 1 {
-                for y in e.area.y..e.area.end_y() {
-                    let src = source.index(e.area.x, y) * 3;
-                    let out = e.area.index(e.area.x, y);
-                    for (p, rgb) in slice[out..out + e.area.w as usize]
+            let slice = &mut packed_inputs[plane.in_offset_f32..plane.in_offset_f32 + plane.area.len()];
+            if plane.d == 4 {
+                self.box_strip(plane.area, plane.c, slice, raw, source)?;
+            } else if plane.d == 1 {
+                for y in plane.area.y..plane.area.end_y() {
+                    let src = source.index(plane.area.x, y) * 3;
+                    let out = plane.area.index(plane.area.x, y);
+                    for (p, rgb) in slice[out..out + plane.area.w as usize]
                         .iter_mut()
                         .zip(raw[src..].chunks_exact(3))
                     {
-                        *p = 0.0 + rgb[e.c];
+                        *p = 0.0 + rgb[plane.c];
                     }
                 }
             } else {
-                for yy in e.area.y..e.area.end_y() {
-                    for xx in e.area.x..e.area.end_x() {
-                        slice[e.area.index(xx, yy)] = reduce(raw, source, xx, yy, e.d, e.c);
+                for yy in plane.area.y..plane.area.end_y() {
+                    for xx in plane.area.x..plane.area.end_x() {
+                        slice[plane.area.index(xx, yy)] = reduce(raw, source, xx, yy, plane.d, plane.c);
                     }
                 }
             }
+        }
+        if !(self.check)() {
+            return None;
+        }
+        if raw_planes.is_none() {
+            let raw_dst = &mut packed_inputs[raw_offset_f32..raw_offset_f32 + raw_floats];
+            copy_rgb(raw, source, raw_dst, cell);
+        }
+
+        let mut gpu_terms = Vec::with_capacity(entries.len());
+        for e in &entries {
+            let p = planes[e.plane_slot]?;
             gpu_terms.push(spektrafilm_gpu::PreviewPhysicalTerm {
-                in_offset_f32: u32::try_from(e.in_offset_f32).ok()?,
-                extent: [e.area.w, e.area.h],
+                in_offset_f32: u32::try_from(p.in_offset_f32).ok()?,
+                extent: [p.area.w, p.area.h],
                 crop: [
-                    e.target.x - e.area.x,
-                    e.target.y - e.area.y,
+                    e.target.x - p.area.x,
+                    e.target.y - p.area.y,
                     e.target.w,
                     e.target.h,
                 ],
@@ -961,25 +1084,20 @@ impl Pass<'_> {
                 weight: e.weight,
             });
         }
-        if !(self.check)() {
-            return None;
-        }
-        let raw_dst = &mut packed_inputs[raw_offset_f32..raw_offset_f32 + raw_floats];
-        copy_rgb(raw, source, raw_dst, cell);
 
         let block = spektrafilm_gpu::PreviewPhysicalBlock {
             cell: cell.rect(),
             raw_offset_f32: u32::try_from(raw_offset_f32).ok()?,
+            raw_planes,
             scale,
             normalize,
         };
-        match self.gpu.preview_physical_block(&packed_inputs, &gpu_terms, block, self.check) {
+        let result = self.gpu.preview_physical_block(&packed_inputs, &gpu_terms, block, self.check);
+        self.packed_scratch = packed_inputs;
+        match result {
             Some(log) => Some(Some(log)),
             None if !(self.check)() || !self.gpu.is_healthy() => None,
-            None => {
-                self.gpu.release_physical_surfaces();
-                Some(None)
-            }
+            None => Some(None),
         }
     }
 
@@ -988,6 +1106,11 @@ impl Pass<'_> {
         #[cfg(not(feature = "resource-audit"))]
         if let Some(log) = self.finish_raw_batched(cell, source, raw, &components, scale, normalize)? {
             return Some(log);
+        }
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            self.packed_scratch = Vec::new();
+            self.gpu.release_physical_surfaces();
         }
         let mut sums=zeros(cell.len()*3)?;
         let mut filters=[None,None];
@@ -1009,8 +1132,6 @@ impl Pass<'_> {
             }
         }
         if self.transport {
-            #[cfg(not(feature = "resource-audit"))]
-            self.gpu.release_physical_surfaces();
             let mut data=zeros(sums.len())?;
             let mut tile=PreviewOutput::for_region(&sums,self.full,cell.rect(),cell.rect(),&mut data)?;
             self.session.preview_spatial_into(&mut tile,self.gpu,None,true,&mut *self.check)?;

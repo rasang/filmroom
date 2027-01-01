@@ -672,7 +672,7 @@ impl GpuDetail {
             let optimized=crate::preview_experiment::fields() && (highlight || exact_large) && print.is_none();
             let camera_scan=exact_large || camera.as_ref().is_some_and(|p|(2..=32).contains(&p.d));
             let maximum_scan=optimized && highlight && incoming.maximum.is_none()
-                && config.width.max(config.height)>1536
+                && config.width.max(config.height)>=1024
                 && config.params.film_stock!="none" && config.params.paper_stock!="none";
             let scans=if config.original_patch_only && prepass.width==config.width && prepass.rows<config.height
                 && (!highlight || optimized) && print.is_none() && (camera_scan || maximum_scan)
@@ -771,11 +771,12 @@ impl GpuDetail {
         let pixels=expanded_width*expanded_height;
         let scope=(config.original_grid && ctx.split.is_none()).then(||backend.original_tile_scope(1,pixels,None));
         let mut window=None;
+        let mut split_scratch=None;
         let mut proof_work=DetailPerformance::default();
         let restored_bytes=incoming.tiles.values().map(|v|v.values.capacity()*4).sum();
         let room=ctx.cache_limit.saturating_sub(restored_bytes);
         let proof_session=pipe.export_session();
-        let (values,can_expand)=match ctx.render_one(pipe,&proof_session,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,room) {
+        let (values,can_expand)=match ctx.render_one(pipe,&proof_session,core,TilePhase::Proof,cancel,&mut proof_work,&mut window,&mut split_scratch,room) {
             Ok(v)=>v,
             Err(DetailError::Cancelled)=>return Err(BuildFailure::Fatal(DetailError::Cancelled)),
             Err(DetailError::GpuCompletionUncertain)=>return Err(BuildFailure::Fatal(DetailError::GpuCompletionUncertain)),
@@ -804,7 +805,7 @@ impl GpuDetail {
          cache.bytes=cache.tiles.values().map(|v|v.values.capacity()*4).sum();
          let room=ctx.cache_limit.saturating_sub(cache.bytes);
          cache.input=window.filter(|w|w.bytes()+values.capacity()*4<=room);
-         cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels));
+         cache.scratch=scope.and_then(|s|backend.finish_original_tiles(s,pixels)).or(split_scratch);
          ctx.insert(&mut cache,proof,values);}
         ctx.performance.film_log_blocks=proof_work.film_log_blocks;
         ctx.performance.film_log_pixels=proof_work.film_log_pixels;
@@ -953,7 +954,9 @@ impl GpuDetail {
     fn render_one(&self,pipe:&Pipeline,session:&spektrafilm_core::pipeline::ExportSession<'_>,
                   core:Rect,phase:TilePhase,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
-                  window:&mut Option<RetainedInput>,available:usize)->Result<(Vec<f32>,bool),DetailError> {
+                  window:&mut Option<RetainedInput>,
+                  scratch:&mut Option<spektrafilm_gpu::wgpu_backend::OriginalScratch>,
+                  available:usize)->Result<(Vec<f32>,bool),DetailError> {
         check_completion(cancel)?;
         if self.failed.load(Ordering::Acquire) {return Err(DetailError::GpuExecutionFailed);}
         let outer=core.expand(self.halo,self.width,self.height);
@@ -968,6 +971,10 @@ impl GpuDetail {
         let full=[self.width as u32,self.height as u32];
         let input=if let Some(state)=&self.split {
             let mut log=state.try_lock().map_err(|_|DetailError::GpuExecutionFailed)?;
+            // Never keep suffix GPU scratch alive across a prefix phase that issues GPU work.
+            if !log.covers(full, rect(outer)) {
+                *scratch=None;
+            }
             let mut error=None;
             let mut continuation=match window.take() {
                 Some(RetainedInput::Split(v))=>Some(v),
@@ -1022,6 +1029,7 @@ impl GpuDetail {
         let mut values=Vec::with_capacity(core.w*core.h*3);
         let mut resident=None;
         let mut can_expand=false;
+        let mut suffix_scratch=scratch.take();
         let attempt=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.original_grid {
                 // Same preview schedule and finite checks as a whole frame. Both
@@ -1037,9 +1045,10 @@ impl GpuDetail {
                 if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
                 if self.split.is_some() {
                     // No prefix and suffix buffer pools alive together.
-                    let _scope=self.backend.original_tile_scope(1,outer.w*outer.h,None);
+                    let scope=self.backend.original_tile_scope(1,self.expanded_pixel_limit,suffix_scratch.take());
                     session.preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
                         ||check_completion(cancel).is_ok())?;
+                    suffix_scratch=self.backend.finish_original_tiles(scope,self.expanded_pixel_limit);
                 } else {
                     if let Some(field)=self.fields.camera_field() {tile.set_camera_field(field);}
                     session.preview_into(&mut tile,self.backend,Some(&self.fields),
@@ -1067,6 +1076,7 @@ impl GpuDetail {
             self.failed.store(true,Ordering::Release);
             return Err(DetailError::GpuExecutionFailed);
         }
+        *scratch=suffix_scratch;
         *performance.chain_ms.get_or_insert(0.)+=(chain_started.elapsed().as_secs_f64()*1000.-read_ms).max(0.);
         self.completed_submits.fetch_add(submits,Ordering::AcqRel);
         let copy_started=Instant::now();
@@ -1224,7 +1234,7 @@ impl GpuDetail {
                         prepared.push((cell,payload,outer,input));
                     }
                     drop(chunk_window);
-                    let _suffix_scope=self.backend.original_tile_scope(prepared.len(),pixels,None);
+                    let suffix_scope=self.backend.original_tile_scope(prepared.len(),pixels,None);
                     for (cell,payload,outer,input) in prepared {
                         check_completion(cancel)?;
                         *performance.tile_cache_misses.as_mut().unwrap()+=1;
@@ -1236,6 +1246,9 @@ impl GpuDetail {
                         check_completion(cancel)?;
                         self.insert(&mut cache,cell,values);
                     }
+                    if idx>=missing.len() {
+                        cache.scratch=self.backend.finish_original_tiles(suffix_scope,pixels);
+                    }
                 }
             } else {
                 for &cell in &missing {
@@ -1244,7 +1257,7 @@ impl GpuDetail {
                     *performance.tile_cache_misses.as_mut().unwrap()+=1;
                     let mut window=cache.input.take();
                     let available=self.cache_limit.saturating_sub(cache.bytes);
-                    let (values,_)=self.render_one(pipe,&session,payload,TilePhase::Fill,cancel,&mut performance,&mut window,available)?;
+                    let (values,_)=self.render_one(pipe,&session,payload,TilePhase::Fill,cancel,&mut performance,&mut window,&mut cache.scratch,available)?;
                     let started=Instant::now();
                     copy_core(&values,payload,cell,demand,sample,output,cancel)?;
                     *performance.result_copy_ms.as_mut().unwrap()+=started.elapsed().as_secs_f64()*1000.;

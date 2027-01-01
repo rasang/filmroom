@@ -15,6 +15,7 @@ use spektrafilm_math::spectral::{self, N_WAVELENGTHS, TcLut};
 #[allow(unused_imports)]
 use blas_src as _;
 
+#[allow(dead_code)]
 fn dgemm_no_transpose(a: &[f64], b: &[f64], c: &mut [f64], m: usize, n: usize, k: usize, checkpoint: &mut dyn FnMut() -> bool) -> Result<(), String> {
     assert_eq!(a.len(), m * k, "dgemm_no_transpose: a.len() != m*k");
     assert_eq!(b.len(), k * n, "dgemm_no_transpose: b.len() != k*n");
@@ -308,33 +309,65 @@ pub fn compute_tc_lut_with_window_controlled(
         }
     }
 
-    // Compute raw LUT via BLAS dgemm to match Python's
-    // `opt_einsum.contract('ijl,lm->ijm', spectra, sens*window)`.
-    // numpy/opt_einsum routes this through GEMM with pairwise
-    // accumulation, so a hand-rolled left-to-right loop is off by
-    // 1-2 ULP per cell. Going through dgemm matches bit-for-bit.
     let size = spectra_lut.size;
     let channels = 3;
     let n_pix = size * size;
-    let mut spec_f64 = vec![0.0f64; n_pix * n_wl];
-    for i in 0..n_pix {
-        if i % 64 == 0 && !checkpoint() { return Err("Spectral preparation cancelled".into()); }
-        let src =
-            &spectra_lut.data[i * spectra_lut.n_wavelengths..i * spectra_lut.n_wavelengths + n_wl];
-        let dst = &mut spec_f64[i * n_wl..(i + 1) * n_wl];
-        for (d, s) in dst.iter_mut().zip(src.iter()) {
-            *d = *s as f64;
-        }
-    }
     // Build sens*window as (n_wl × 3) row-major.
-    let mut sw_flat = vec![0.0f64; n_wl * 3];
+    let mut sw = vec![[0.0f64; 3]; n_wl];
     for wl in 0..n_wl {
-        for c in 0..3 {
-            sw_flat[wl * 3 + c] = sensitivity[wl][c] * window_normalized[wl][c];
-        }
+        sw[wl] = [
+            sensitivity[wl][0] * window_normalized[wl][0],
+            sensitivity[wl][1] * window_normalized[wl][1],
+            sensitivity[wl][2] * window_normalized[wl][2],
+        ];
     }
     let mut data = vec![0.0f64; n_pix * channels];
-    dgemm_no_transpose(&spec_f64, &sw_flat, &mut data, n_pix, channels, n_wl, checkpoint)?;
+    let stride = spectra_lut.n_wavelengths;
+    let src_all = &spectra_lut.data;
+    let contract_chunk = |start_pix: usize, dst: &mut [f64]| {
+        let count = dst.len() / channels;
+        for local in 0..count {
+            let src = &src_all[(start_pix + local) * stride..(start_pix + local) * stride + n_wl];
+            let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+            for (s, w) in src.iter().zip(&sw) {
+                let sf = *s as f64;
+                s0 += sf * w[0];
+                s1 += sf * w[1];
+                s2 += sf * w[2];
+            }
+            let base = local * channels;
+            dst[base] = s0;
+            dst[base + 1] = s1;
+            dst[base + 2] = s2;
+        }
+    };
+    let bands = spektrafilm_gpu::PreviewBands::for_pixels(n_pix.saturating_mul(n_wl));
+    let stripes = bands.stripes();
+    if stripes > 1 && n_pix >= 64 * stripes {
+        let wave_pix = 64 * stripes;
+        for (wave_idx, wave_dst) in data.chunks_mut(wave_pix * channels).enumerate() {
+            let wave_start = wave_idx * wave_pix;
+            let blocks = (wave_dst.len() / channels).div_ceil(64);
+            for _ in 0..blocks {
+                if !checkpoint() {
+                    return Err("Spectral preparation cancelled".into());
+                }
+            }
+            let items: Vec<(usize, &mut [f64])> = wave_dst
+                .chunks_mut(64 * channels)
+                .enumerate()
+                .map(|(i, sl)| (wave_start + i * 64, sl))
+                .collect();
+            bands.run_many(items, |(start, sl)| contract_chunk(start, sl));
+        }
+    } else {
+        for (block_idx, dst) in data.chunks_mut(64 * channels).enumerate() {
+            if !checkpoint() {
+                return Err("Spectral preparation cancelled".into());
+            }
+            contract_chunk(block_idx * 64, dst);
+        }
+    }
 
     Ok(TcLut {
         size,

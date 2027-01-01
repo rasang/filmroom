@@ -197,10 +197,10 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
         val unreserve=reserve(estimate,memory,onPressure,minimumSpareBytes,EvictionOrder.ORIGINAL_CACHE)
         return Lease { release(unreserve) }
     }
-    /** Return the locked part of release so a retained worker can return both
-     * its slot and its bytes atomically, then wake listeners outside the lock. */
-    private fun reserve(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?,minimumSpareBytes:Long=0L,
-        order:EvictionOrder=EvictionOrder.OTHER):()->Unit=synchronized(lock) {
+    /** Return the locked part of release and optional passive id so a retained worker
+     * can return both its slot and its bytes atomically, and avoid self-eviction. */
+    private fun reserveWithId(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?,minimumSpareBytes:Long=0L,
+        order:EvictionOrder=EvictionOrder.OTHER):Pair<Long,()->Unit> = synchronized(lock) {
         require(estimate in 1..NativeWorkReservations.MAX_ESTIMATE_BYTES)
         require(minimumSpareBytes>=0L)
         val capacity=capacity(memory)
@@ -208,11 +208,13 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
             minimumSpareBytes>capacity-estimate-reserved)throw NativeWorkUnavailable()
         reserved+=estimate
         val id=++passiveSerial;if(onPressure!=null)passive[id]=Passive(estimate,order,onPressure)
-        return@synchronized { reserved-=estimate;passive.remove(id);evicting.remove(id);check(reserved>=0) }
+        id to { reserved-=estimate;passive.remove(id);evicting.remove(id);check(reserved>=0) }
     }
+    private fun reserve(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?,minimumSpareBytes:Long=0L,
+        order:EvictionOrder=EvictionOrder.OTHER):()->Unit = reserveWithId(estimate,memory,onPressure,minimumSpareBytes,order).second
     /** Detail-only ownership. Normal export/codec admission and eviction stay unchanged. */
     fun retainForWork(estimate:Long,memory:NativeMemorySnapshot,onPressure:(()->Unit)?=null):RetainedNativeWork {
-        val unreserve=reserve(Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES),memory,onPressure)
+        val (selfId,unreserve)=reserveWithId(Math.addExact(estimate,NativeWorkReservations.SAFETY_BYTES),memory,onPressure)
         return object:RetainedNativeWork {
             private var closed=false
             private var workers=0
@@ -230,15 +232,48 @@ internal class NativeWorkLimiter(private val idleAllowed:()->Boolean = {true}) {
                     currentCoroutineContext().ensureActive()
                     val ticket=capacityChanges.ticket()
                     val snapshot=memory()
-                    acquired=synchronized(lock){
+                    var evictCallbacks:List<Pair<Long,()->Unit>> = emptyList()
+                    var waitOnly=false
+                    synchronized(lock){
                         if(closed)throw kotlinx.coroutines.CancellationException("Retained owner closed")
                         val capacity=capacity(snapshot)
                         // Do not add a second 16 MiB or evict our own passive owner.
                         // OS available memory is still conservative; never add RSS back.
-                        if(snapshot.lowMemory || reserved>capacity)throw NativeWorkUnavailable()
-                        if(count>=2 || workers!=0)false else {count++;workers++;true}
+                        if(snapshot.lowMemory)throw NativeWorkUnavailable()
+                        if(reserved>capacity) {
+                            val candidates=passive.filterKeys { it != selfId && it !in evicting }.entries.sortedBy { it.value.order }
+                            val tier=candidates.firstOrNull()?.value?.order
+                            var needed=reserved-capacity-evicting.sumOf{ passive[it]?.bytes ?: 0L }
+                            val callbacks=mutableListOf<Pair<Long,()->Unit>>()
+                            for((id,owner) in candidates) {
+                                if(owner.order!=tier || needed<=0L)break
+                                needed-=owner.bytes
+                                callbacks+=id to owner.release
+                                evicting+=id
+                            }
+                            if(callbacks.isNotEmpty()) {
+                                evictCallbacks=callbacks
+                            } else if(evicting.isNotEmpty()) {
+                                waitOnly=true
+                            } else {
+                                throw NativeWorkUnavailable()
+                            }
+                        } else if(count>=2 || workers!=0) {
+                            waitOnly=true
+                        } else {
+                            count++;workers++;acquired=true
+                        }
                     }
-                    if(!acquired)ticket.await(100L)
+                    if(evictCallbacks.isNotEmpty()) {
+                        evictCallbacks.forEachIndexed { index,(_,retire) ->
+                            try { retire() } catch(t:Throwable) {
+                                release { for(i in index until evictCallbacks.size) evicting.remove(evictCallbacks[i].first) }
+                                throw t
+                            }
+                        }
+                    } else if(waitOnly) {
+                        ticket.await(100L)
+                    }
                 }
                 } finally {foregroundReady()}
                 try {currentCoroutineContext().ensureActive();work()}

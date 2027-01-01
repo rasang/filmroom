@@ -12,7 +12,7 @@ pub(super) struct Pass {
     // for one expanded tile. Preview recycles optical scratch after its fence.
     // Slot 5 holds the 4-byte completion map, charged to the uniform
     // allowance. It can only be retired unmapped after the final fence.
-    surfaces: [Option<Buffer>; 6],
+    surfaces: [Option<Buffer>; 9],
     plane_bytes: u64,
     constants_only: bool,
     resident_axis: bool,
@@ -98,7 +98,7 @@ pub(super) fn preview_constants_active(device: &Device) -> bool {
 // with distinct maps for usage flags. No image data belongs in these maps.
 pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Option<Buffer> {
     let key = desc.contents;
-    if key.is_empty() || key.len() > 4096 {
+    if key.is_empty() || key.len() > 16384 {
         return None;
     }
     let kind = if desc.usage == BufferUsages::UNIFORM {
@@ -113,8 +113,8 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
     };
     let (hit, room) = with_pass(device, |pass| {
         (pass.params[kind].get(key).cloned(),
-         pass.bytes + key.len() <= 192 * 1024 - 4 &&
-         pass.params[0].len() + pass.params[1].len() < 256)
+         pass.bytes + key.len() <= 512 * 1024 - 4 &&
+         pass.params[0].len() + pass.params[1].len() < 512)
     })?;
     if hit.is_some() || !room {
         return hit;
@@ -132,7 +132,7 @@ pub(super) fn constant(device: &Device, desc: &BufferInitDescriptor<'_>) -> Opti
 /// Bindings use explicit dimensions. Only complete, unmapped buffers are
 /// returned here. No previous contents are inputs for a subsequent tile.
 #[derive(Clone, Copy)]
-pub(super) enum Slot { Input, Output, Temp0, Temp1, Temp2, Completion }
+pub(super) enum Slot { Input, Output, Temp0, Temp1, Temp2, Completion, Aux0, Aux1, Aux2 }
 
 pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) -> Buffer {
     let reservation = with_pass(device, |pass| {
@@ -148,7 +148,9 @@ pub(super) fn acquire(device: &Device, slot: Slot, desc: &BufferDescriptor<'_>) 
         drop(buffer);
     }
     let mut next = desc.clone();
-    if !matches!(slot, Slot::Completion) { next.size = next.size.max(plane); }
+    if !matches!(slot, Slot::Completion | Slot::Aux0 | Slot::Aux1 | Slot::Aux2) {
+        next.size = next.size.max(plane);
+    }
     device.census_create_buffer(&next)
 }
 

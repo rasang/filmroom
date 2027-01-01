@@ -95,6 +95,27 @@ object PrivateWorkRecovery {
                     rawPolicyPattern.matches(name) || heicPrimaryPattern.matches(name))deleteKnown(file,sources)
             }
         }
+        val exportTrash=File(File(filesDir,"export-jobs"),".cleanup-trash")
+        val exportJobsDir=File(filesDir,"export-jobs")
+        if(Files.isDirectory(exportJobsDir.toPath(),NOFOLLOW_LINKS) &&
+            !Files.isSymbolicLink(exportTrash.toPath()) &&
+            Files.isDirectory(exportTrash.toPath(),NOFOLLOW_LINKS) &&
+            exportTrash.parentFile?.canonicalFile==exportJobsDir.canonicalFile) {
+            try {
+                Files.walkFileTree(exportTrash.toPath(),object:SimpleFileVisitor<Path>() {
+                    override fun visitFile(path:Path,attrs:BasicFileAttributes):FileVisitResult {
+                        try {Files.delete(path);removed++} catch(_:IOException){failed++}
+                        return FileVisitResult.CONTINUE
+                    }
+                    override fun visitFileFailed(path:Path,error:IOException):FileVisitResult {failed++;return FileVisitResult.CONTINUE}
+                    override fun postVisitDirectory(path:Path,error:IOException?):FileVisitResult {
+                        if(error!=null)failed++
+                        try {Files.delete(path);removed++} catch(_:IOException){failed++}
+                        return FileVisitResult.CONTINUE
+                    }
+                })
+            } catch(_:IOException) {failed++}
+        }
         val data=File(filesDir,"engine-data")
         if(Files.isDirectory(data.toPath(),NOFOLLOW_LINKS)) data.walkTopDown().maxDepth(4).onFail{_,_->failed++}.onEnter{Files.isDirectory(it.toPath(),NOFOLLOW_LINKS)&&it.canonicalFile.toPath().startsWith(data.canonicalFile.toPath())}.forEach {file->
             if(file.isFile&&file.name.matches(Regex("asset-[A-Za-z0-9]+\\.tmp")))deleteKnown(file,file.parentFile!!)

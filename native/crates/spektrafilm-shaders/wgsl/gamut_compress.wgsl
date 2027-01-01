@@ -281,6 +281,9 @@ fn compress_cam16ucs(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
+    if params.knee.w > 0.0 && rgb.x == rgb.y && rgb.y == rgb.z && rgb.x >= 0.0 && rgb.x <= params.knee.w {
+        return rgb;
+    }
     if params.mode == 3u {
         return compress_cam16ucs(rgb);
     }
@@ -321,6 +324,14 @@ fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
     return mv(XYZ2RGB_R0, XYZ2RGB_R1, XYZ2RGB_R2, xyz_new);
 }
 
+fn srgb_encode_channel(x_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    if x <= 0.0031308 {
+        return 12.92 * x;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel_idx = gid.x;
@@ -334,6 +345,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         out = compress_aces_rgc(rgb);
     } else {
         out = compress_perceptual(rgb);
+    }
+    let post_mode = params.lspace.w;
+    if post_mode >= 1.5 {
+        out = vec3<f32>(
+            srgb_encode_channel(out.x),
+            srgb_encode_channel(out.y),
+            srgb_encode_channel(out.z),
+        );
+    } else if post_mode >= 0.5 {
+        out = clamp(out, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     img[base] = out.x;
     img[base + 1u] = out.y;

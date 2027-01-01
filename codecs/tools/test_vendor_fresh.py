@@ -10,20 +10,26 @@ guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
 
 class VendorFreshTest(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)/'codecs';self.vendor=self.root/'vendor/rawler-0.7.2';self.vendor.mkdir(parents=True)
+        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)/'codecs'
+        self.vendor=self.root/'vendor/rawler-0.7.2';self.vendor.mkdir(parents=True)
         (self.vendor/'Cargo.toml').write_text('[package]\nname="rawler"\n');self.source=self.vendor/'source.rs';self.source.write_text('first')
+        self.jpeg=self.root/'vendor/jpeg-encoder-0.7.1';self.jpeg.mkdir(parents=True)
+        (self.jpeg/'Cargo.toml').write_text('[package]\nname="jpeg-encoder"\n');self.jpeg_src=self.jpeg/'neon.rs';self.jpeg_src.write_text('v1')
         self.target=Path(self.temp.name)/'cache'
     def tearDown(self):self.temp.cleanup()
     def test_changed_bytes_clean_release_once_then_stable_reuses(self):
         with patch.object(guard.subprocess,'run') as run:
             self.assertEqual(0,guard.ensure(self.root,self.target,'aarch64-linux-android','release'))
-            self.assertIn('--release',run.call_args.args[0]);self.assertIn('aarch64-linux-android',run.call_args.args[0]);self.assertEqual(1,run.call_count)
-            self.assertEqual(0,guard.ensure(self.root,self.target,'aarch64-linux-android','release'));self.assertEqual(1,run.call_count)
-            self.source.write_text('second');guard.ensure(self.root,self.target,'aarch64-linux-android','release');self.assertEqual(2,run.call_count)
+            self.assertIn('--release',run.call_args.args[0]);self.assertIn('aarch64-linux-android',run.call_args.args[0]);self.assertEqual(2,run.call_count)
+            self.assertEqual(0,guard.ensure(self.root,self.target,'aarch64-linux-android','release'));self.assertEqual(2,run.call_count)
+            self.source.write_text('second');guard.ensure(self.root,self.target,'aarch64-linux-android','release');self.assertEqual(3,run.call_count)
+            self.assertIn('rawler',run.call_args.args[0])
+            self.jpeg_src.write_text('v2');guard.ensure(self.root,self.target,'aarch64-linux-android','release');self.assertEqual(4,run.call_count)
+            self.assertIn('jpeg-encoder',run.call_args.args[0])
     def test_dev_and_targets_are_independent(self):
         with patch.object(guard.subprocess,'run') as run:
             guard.ensure(self.root,self.target,'host','dev');self.assertNotIn('--release',run.call_args.args[0]);self.assertNotIn('--target',run.call_args.args[0])
-            guard.ensure(self.root,self.target,'host','release');guard.ensure(self.root,self.target,'x86_64-linux-android','release');self.assertEqual(3,run.call_count)
+            guard.ensure(self.root,self.target,'host','release');guard.ensure(self.root,self.target,'x86_64-linux-android','release');self.assertEqual(6,run.call_count)
     def test_check_does_not_mutate_and_failed_clean_never_stamps(self):
         with patch.object(guard.subprocess,'run') as run:
             self.assertEqual(2,guard.ensure(self.root,self.target,'host','release',True));run.assert_not_called();self.assertFalse(self.target.exists())

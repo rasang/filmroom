@@ -101,6 +101,47 @@ impl ExportInput {
         Ok(Self::seal(pixels, finite))
     }
 
+    /// Parallel row fill + finite validation while rows stay L1-hot, using the
+    /// caller's active Rayon pool (never spawning new threads).
+    pub fn par_fill_rows(
+        mut pixels: Vec<f32>,
+        row_len: std::num::NonZeroUsize,
+        fill: impl Fn(usize, &mut [f32]) + Sync,
+    ) -> Self {
+        use rayon::prelude::*;
+        let stride = row_len.get();
+        let rows = pixels.len().div_ceil(stride);
+        let finite = if !cfg!(feature = "resource-audit")
+            && rows >= 32
+            && pixels.len() >= 256 * 1024
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1
+        {
+            const STRIP: usize = 32;
+            pixels
+                .par_chunks_mut(stride * STRIP)
+                .enumerate()
+                .map(|(strip_idx, strip)| {
+                    let base = strip_idx * STRIP;
+                    let mut ok = true;
+                    for (local_i, row) in strip.chunks_mut(stride).enumerate() {
+                        fill(base + local_i, row);
+                        ok &= finite_f32(row);
+                    }
+                    ok
+                })
+                .reduce(|| true, |a, b| a & b)
+        } else {
+            let mut ok = true;
+            for (i, row) in pixels.chunks_mut(stride).enumerate() {
+                fill(i, row);
+                ok &= finite_f32(row);
+            }
+            ok
+        };
+        Self::seal(pixels, finite)
+    }
+
     // All observers borrow immutable pixels. Recovering a writable Vec consumes
     // the owner (including any unconsumed GPU buffer and the validation bit).
     pub fn all_finite(&self) -> bool { self.finite }
@@ -186,6 +227,12 @@ pub trait FrontBoxPass {
         if !input.all_finite() { return None; }
         self.run(input, extent, checkpoint)
     }
+
+    /// Optional per-strip raw maximum produced alongside exact boxes on dual passes.
+    fn last_strip_maximum(&self) -> Option<f32> { None }
+
+    /// Switch a dual max+exact-boxes pass to max-only once highlights exceed threshold.
+    fn set_boxes_needed(&mut self, _needed: bool) {}
 }
 
 /// Compute backend abstraction. Each method corresponds to a GPU-friendly
@@ -381,6 +428,11 @@ pub trait ComputeBackend: Send + Sync {
     /// row-major f64 box mean. Requires complete cells (except frame edges).
     fn prepare_front_boosted_boxes<'a>(&'a self, _front: &FrontPass<'a>, _factor: u32,
         _boost: HighlightBoostGpuParams) -> Option<Box<dyn FrontBoxPass + 'a>> { None }
+
+    /// Combined front-maximum + unboosted exact row-major f64 box mean so
+    /// highlight-gated camera prepasses can skip Pass 2 when max stays below threshold.
+    fn prepare_front_max_and_exact_boxes<'a>(&'a self, _front: &FrontPass<'a>, _factor: u32)
+        -> Option<Box<dyn FrontBoxPass + 'a>> { None }
 
     fn try_front_boxes(
         &self, _params: &FilmChainParams<'_>, _factor: u32,
@@ -829,7 +881,11 @@ pub struct PreviewPhysicalBlock {
     /// Output FilmLog cell `[x, y, width, height]` in full-image coordinates.
     pub cell: [u32; 4],
     /// Offset in f32 elements of interleaved RGB `ScatteredRaw` for `cell` inside the packed input slice.
+    /// Ignored when `raw_planes` is `Some`.
     pub raw_offset_f32: u32,
+    /// Optional per-channel `[in_offset_f32, stride_w, crop_x, crop_y]` into `d == 1` planes
+    /// inside `packed_inputs`, eliminating the separate interleaved `raw` copy.
+    pub raw_planes: Option<[[u32; 4]; 3]>,
     /// Per-channel halation scale.
     pub scale: [f32; 3],
     /// Whether to apply `1 / (1 + scale[c])` renormalization before `log10`.

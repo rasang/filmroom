@@ -6,6 +6,10 @@ struct Params {
     boost_ev: f32,
     boost_range: f32,
     protect_ev: f32,
+    headroom_ev: f32,
+    headroom_from_ev: f32,
+    headroom_to_ev: f32,
+    _pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -19,21 +23,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let midgray = 0.184;
     let max_raw = max_raw_buf[0];
     if max_raw == 0.0 {
         data[idx] = 0.0;
         return;
     }
 
-    let raw_x0 = clamp(midgray * exp2(params.protect_ev), 0.0, max_raw);
+    let raw_x0 = clamp(0.184 * exp2(params.protect_ev), 0.0, max_raw);
     if raw_x0 == max_raw {
         return;
     }
 
+    let xv = data[idx];
+    if xv <= raw_x0 {
+        return;
+    }
+
     let a = pow(28.0, 1.0 - params.boost_range);
-    let x0 = raw_x0 / max_raw;
-    let span = 1.0 - x0;
+    let span = 1.0 - raw_x0 / max_raw;
     let denom = exp(a * span) - a * span - 1.0;
     if denom <= 0.0 {
         return;
@@ -41,9 +48,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let k = (exp2(params.boost_ev) - 1.0) / denom;
     let boost_scale = k * max_raw;
-    let xv = data[idx];
-    if xv > raw_x0 {
-        let dx = (xv - raw_x0) / max_raw;
-        data[idx] = xv + boost_scale * (exp(a * dx) - a * dx - 1.0);
-    }
+    let dx = (xv - raw_x0) / max_raw;
+    data[idx] = xv + boost_scale * (exp(a * dx) - a * dx - 1.0);
 }

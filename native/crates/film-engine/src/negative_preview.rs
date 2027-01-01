@@ -151,10 +151,12 @@ pub(crate) fn render_sampled_negative(
         return Err(invalid("Incomplete film density samples"));
     }
     let model = LightTable::new(profile)?;
-    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-    for row in samples.chunks_exact(w as usize * 4) {
-        cancelled(cancel)?;
-        for px in row.chunks_exact(4) {
+    let row_rgb = w as usize * 3;
+    let row_samples = w as usize * 4;
+    let mut rgb = vec![0u8; row_rgb * h as usize];
+    let parallel = h >= 8 && rayon::current_num_threads() > 1;
+    let render_row = |(dst, row): (&mut [u8], &[[f32; 3]])| -> io::Result<()> {
+        for (out_px, px) in dst.chunks_exact_mut(3).zip(row.chunks_exact(4)) {
             let mut xyz = [0.; 3];
             for density in px {
                 if density.iter().any(|v| !v.is_finite()) {
@@ -163,7 +165,27 @@ pub(crate) fn render_sampled_negative(
                 let light = model.xyz(density.map(f64::from))?;
                 for c in 0..3 { xyz[c] += light[c] * 0.25; }
             }
-            rgb.extend_from_slice(&encode_srgb(xyz)?);
+            out_px.copy_from_slice(&encode_srgb(xyz)?);
+        }
+        Ok(())
+    };
+    if parallel {
+        use rayon::prelude::*;
+        const STRIPE_ROWS: usize = 16;
+        for (dst_stripe, src_stripe) in rgb
+            .chunks_mut(row_rgb * STRIPE_ROWS)
+            .zip(samples.chunks(row_samples * STRIPE_ROWS))
+        {
+            cancelled(cancel)?;
+            dst_stripe
+                .par_chunks_exact_mut(row_rgb)
+                .zip(src_stripe.par_chunks_exact(row_samples))
+                .try_for_each(render_row)?;
+        }
+    } else {
+        for (dst, row) in rgb.chunks_exact_mut(row_rgb).zip(samples.chunks_exact(row_samples)) {
+            cancelled(cancel)?;
+            render_row((dst, row))?;
         }
     }
     cancelled(cancel)?;
@@ -179,12 +201,34 @@ pub(crate) fn render_early_negative(profile:&Profile,width:u32,height:u32,sample
         return Err(invalid("Invalid low-resolution density"));
     }
     let model=LightTable::new(profile)?;
-    let mut rgb=Vec::with_capacity(width as usize*height as usize*3);
-    for row in samples.chunks_exact(width as usize) {
-        cancelled(cancel)?;
-        for density in row {
+    let row_rgb = width as usize * 3;
+    let row_samples = width as usize;
+    let mut rgb = vec![0u8; row_rgb * height as usize];
+    let parallel = height >= 8 && rayon::current_num_threads() > 1;
+    let render_row = |(dst, row): (&mut [u8], &[[f32; 3]])| -> io::Result<()> {
+        for (out_px, density) in dst.chunks_exact_mut(3).zip(row.iter()) {
             if density.iter().any(|v|!v.is_finite()) {return Err(invalid("Nonfinite film density"));}
-            rgb.extend_from_slice(&encode_srgb(model.xyz(density.map(f64::from))?)?);
+            out_px.copy_from_slice(&encode_srgb(model.xyz(density.map(f64::from))?)?);
+        }
+        Ok(())
+    };
+    if parallel {
+        use rayon::prelude::*;
+        const STRIPE_ROWS: usize = 16;
+        for (dst_stripe, src_stripe) in rgb
+            .chunks_mut(row_rgb * STRIPE_ROWS)
+            .zip(samples.chunks(row_samples * STRIPE_ROWS))
+        {
+            cancelled(cancel)?;
+            dst_stripe
+                .par_chunks_exact_mut(row_rgb)
+                .zip(src_stripe.par_chunks_exact(row_samples))
+                .try_for_each(render_row)?;
+        }
+    } else {
+        for (dst, row) in rgb.chunks_exact_mut(row_rgb).zip(samples.chunks_exact(row_samples)) {
+            cancelled(cancel)?;
+            render_row((dst, row))?;
         }
     }
     cancelled(cancel)?;
@@ -428,8 +472,12 @@ impl LightTable {
             {
                 continue;
             }
-            dye.push([row[0], row[1], row[2]]);
-            base.push(profile.data.base_density[i]);
+            dye.push([
+                row[0] * -std::f64::consts::LN_10,
+                row[1] * -std::f64::consts::LN_10,
+                row[2] * -std::f64::consts::LN_10,
+            ]);
+            base.push(profile.data.base_density[i] * -std::f64::consts::LN_10);
             let light = spectral::ILLUMINANT_D65_F64[i] / normalization;
             weights.push([
                 spectral::CMF_X_F64[i] * light,
@@ -445,8 +493,11 @@ impl LightTable {
     fn xyz(&self, density: [f64; 3]) -> io::Result<[f64; 3]> {
         let mut xyz = [0.; 3];
         for i in 0..self.dye.len() {
-            let d = self.base[i] + (0..3).map(|c| density[c] * self.dye[i][c]).sum::<f64>();
-            let transmittance = 10f64.powf(-d);
+            let neg_d_ln10 = self.base[i]
+                + density[0] * self.dye[i][0]
+                + density[1] * self.dye[i][1]
+                + density[2] * self.dye[i][2];
+            let transmittance = neg_d_ln10.exp();
             if !transmittance.is_finite() {
                 return Err(invalid("Nonfinite spectral transmittance"));
             }
@@ -477,6 +528,21 @@ fn encode_srgb(xyz: [f64; 3]) -> io::Result<[u8; 3]> {
     }
     Ok(out)
 }
+const PNG_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut c = i;
+        let mut k = 0;
+        while k < 8 {
+            c = (c >> 1) ^ (0xedb88320u32.wrapping_mul(c & 1));
+            k += 1;
+        }
+        table[i as usize] = c;
+        i += 1;
+    }
+    table
+};
 // Tiny standards-compliant RGB8 PNG encoder. Stored DEFLATE blocks avoid adding
 // an Android dependency for a bounded thumbnail. CRC32 and Adler32 cover all data.
 pub(crate) fn png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
@@ -496,9 +562,13 @@ pub(crate) fn png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
         z.extend_from_slice(block);
     }
     let (mut a, mut b) = (1u32, 0u32);
-    for &v in &raw {
-        a = (a + v as u32) % 65521;
-        b = (b + a) % 65521;
+    for seg in raw.chunks(5552) {
+        for &v in seg {
+            a += v as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
     }
     z.extend_from_slice(&((b << 16) | a).to_be_bytes());
     let mut png = Vec::with_capacity(z.len() + 70);
@@ -519,10 +589,7 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend_from_slice(data);
     let mut crc = !0u32;
     for &b in kind.iter().chain(data) {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb88320u32.wrapping_mul(crc & 1));
-        }
+        crc = PNG_CRC32_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     png.extend_from_slice(&(!crc).to_be_bytes());
 }

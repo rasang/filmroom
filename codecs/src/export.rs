@@ -27,8 +27,13 @@ pub struct ExportParams {
     pub quality: Option<u8>,
     #[serde(default = "crate::output_color::default_output_color_space")]
     pub output_color_space: String,
+    #[serde(default = "default_sync_output")]
+    pub sync_output: bool,
     #[serde(flatten)]
     pub budget: Budget,
+}
+fn default_sync_output() -> bool {
+    true
 }
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -324,13 +329,15 @@ fn tiff16(
     icc: &[u8],
     progress: EncodeProgress<'_>,
 ) -> Result<u64> {
+    use rayon::prelude::*;
     let writer = CheckedWriter {
         file: out,
         cancel,
         reason: reason.clone(),
     };
-    let mut writer = BufWriter::with_capacity(65536, writer);
+    let mut writer = BufWriter::with_capacity(1024 * 1024, writer);
     let color_space = crate::output_color::OutputColorSpace::parse(&p.output_color_space)?;
+    let pool = parallel::shared_pool();
     let result = (|| -> Result<u64> {
         let mut encoder = ::tiff::encoder::TiffEncoder::new(&mut writer).map_err(tiff_error)?;
         let mut image = encoder
@@ -345,28 +352,56 @@ fn tiff16(
             .encoder()
             .write_tag(::tiff::tags::Tag::Orientation, 1u16)
             .map_err(tiff_error)?;
-        let mut clipped = 0;
+        let mut clipped = 0u64;
         let mut written_samples = 0u64;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut samples: Vec<u16> = Vec::new();
+        let convert_chunk = |raw: &[u8], dst: &mut [u16]| -> Result<u64> {
+            let mut local_clipped = 0u64;
+            for (b, slot) in raw.chunks_exact(4).zip(dst.iter_mut()) {
+                let v = f32::from_le_bytes(b.try_into().unwrap());
+                if !v.is_finite() {
+                    return Err(err("INVALID_INPUT", "encode"));
+                }
+                if v <= 0.0 {
+                    if v < 0.0 {
+                        local_clipped += 1;
+                    }
+                    *slot = 0;
+                } else if v >= 1.0 {
+                    if v > 1.0 {
+                        local_clipped += 1;
+                    }
+                    *slot = 65535;
+                } else {
+                    *slot = (color_space.encode(v) * 65535.0).round() as u16;
+                }
+            }
+            Ok(local_clipped)
+        };
         while image.next_strip_sample_count() > 0 {
             if cancel.load(Ordering::Relaxed) {
                 return Err(err("CANCELLED", "encode"));
             }
             let n = image.next_strip_sample_count() as usize;
-            let mut bytes = vec![0; n * 4];
+            bytes.resize(n * 4, 0);
             input
                 .read_exact(&mut bytes)
                 .map_err(|e| io_error(e, "encode"))?;
-            let mut samples = Vec::with_capacity(n);
-            for b in bytes.chunks_exact(4) {
-                let v = f32::from_le_bytes(b.try_into().unwrap());
-                if !v.is_finite() {
-                    return Err(err("INVALID_INPUT", "encode"));
-                }
-                if !(0. ..=1.).contains(&v) {
-                    clipped += 1;
-                }
-                samples.push((color_space.encode(v) * 65535.).round() as u16);
-            }
+            samples.resize(n, 0);
+            let strip_clipped = if let Some((pool, workers)) = pool.filter(|_| n >= 65_536) {
+                let chunk_samples = n.div_ceil(workers).max(4096);
+                pool.install(|| {
+                    bytes
+                        .par_chunks(chunk_samples * 4)
+                        .zip(samples.par_chunks_mut(chunk_samples))
+                        .try_fold(|| 0u64, |acc, (raw, dst)| Ok(acc + convert_chunk(raw, dst)?))
+                        .try_reduce(|| 0u64, |a, b| Ok(a + b))
+                })?
+            } else {
+                convert_chunk(&bytes, &mut samples)?
+            };
+            clipped += strip_clipped;
             image.write_strip(&samples).map_err(tiff_error)?;
             written_samples += n as u64;
             progress(
@@ -468,7 +503,9 @@ pub fn encode_with_progress(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "encode"));
     }
-    out.sync_all().map_err(|e| io_error(e, "encode"))?;
+    if p.sync_output {
+        out.sync_all().map_err(|e| io_error(e, "encode"))?;
+    }
     let output_bytes = out.metadata().map_err(|e| io_error(e, "encode"))?.len();
     guard.keep = true;
     progress(p.height, p.height, true);

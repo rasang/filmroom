@@ -22,14 +22,28 @@ internal object ExportSnapshotCopy {
             .takeIf { it.isRegularFile }?.fileKey()
     } catch (_: Exception) { null }
 
-    fun link(source: File, destination: File, originalKey: Any?): Boolean {
-        if (originalKey == null) return false
-        try { Files.createLink(destination.toPath(), source.toPath()) }
-        catch (_: Exception) { return false }
-        if (fileKey(destination) == originalKey) return true
+    enum class LinkResult { LINKED, ACCESS_DENIED, FAILED }
+
+    fun tryLink(source: File, destination: File, originalKey: Any?): LinkResult {
+        if (originalKey == null) return LinkResult.FAILED
+        try {
+            Files.createLink(destination.toPath(), source.toPath())
+        } catch (e: java.nio.file.AccessDeniedException) {
+            return if (fileKey(source) == originalKey) LinkResult.ACCESS_DENIED else LinkResult.FAILED
+        } catch (e: java.nio.file.FileSystemException) {
+            val msg = e.reason?.lowercase().orEmpty()
+            val denied = msg.contains("permission") || msg.contains("operation not permitted") || msg.contains("access")
+            return if (denied && fileKey(source) == originalKey) LinkResult.ACCESS_DENIED else LinkResult.FAILED
+        } catch (_: Exception) {
+            return LinkResult.FAILED
+        }
+        if (fileKey(destination) == originalKey) return LinkResult.LINKED
         Files.delete(destination.toPath())
-        return false
+        return LinkResult.FAILED
     }
+
+    fun link(source: File, destination: File, originalKey: Any?): Boolean =
+        tryLink(source, destination, originalKey) == LinkResult.LINKED
 
     fun copy(
         source: FileInputStream, target: FileOutputStream, expected: Long, job: CoroutineContext,

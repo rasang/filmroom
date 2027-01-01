@@ -47,6 +47,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -562,13 +563,94 @@ bool IsLensProfileOpcode(const dng_opcode &op) {
 	}
 }
 
-// dng_host with a small fixed worker pool for area tasks (the SDK default is
+// Direct MAP_SHARED output view. When the DNG carries a 90/270-degree orientation
+// (FlipD), dng_simple_image::Rotate swaps rowStep and colStep, making the SDK's
+// generic row-by-row Put write with a full output-row stride (e.g. 73.7 KB per pixel
+// on 50MP portrait DNGs, thrashing L1/L2 and DTLB). Override DoPut with a cache-blocked
+// 32x32 tile transpose so stores into the shared output mapping are contiguous 384-byte runs.
+class DirectMappedImage final : public dng_simple_image {
+public:
+	DirectMappedImage(dng_pixel_buffer &buffer, dng_memory_allocator &allocator)
+		: dng_simple_image(buffer, allocator) {}
+
+protected:
+	void DoPut(const dng_pixel_buffer &buffer) override {
+		if (buffer.fPixelType != ttFloat || fBuffer.fPixelType != ttFloat ||
+			buffer.fPlane != 0 || buffer.fPlanes != 3 ||
+			fBuffer.fPlane != 0 || fBuffer.fPlanes != 3 ||
+			fBuffer.fPlaneStep != 1 ||
+			(fBuffer.fRowStep != 3 && fBuffer.fRowStep != -3) ||
+			std::abs(fBuffer.fColStep) <= 3) {
+			dng_simple_image::DoPut(buffer);
+			return;
+		}
+		const dng_rect area = buffer.fArea;
+		if (area.IsEmpty()) return;
+
+		constexpr int32 kBlock = 32;
+		alignas(32) real32 tile[kBlock][kBlock][3];
+		const int32 srcColStep = buffer.fColStep;
+		const int32 srcPlaneStep = buffer.fPlaneStep;
+		const bool forwardDst = (fBuffer.fRowStep == 3);
+
+		for (int32 c0 = area.l; c0 < area.r; c0 += kBlock) {
+			const int32 bw = std::min<int32>(kBlock, area.r - c0);
+			for (int32 r0 = area.t; r0 < area.b; r0 += kBlock) {
+				const int32 bh = std::min<int32>(kBlock, area.b - r0);
+				if (srcColStep == 1) {
+					for (int32 dr = 0; dr < bh; dr++) {
+						const real32 *sr = buffer.ConstPixel_real32(r0 + dr, c0, 0);
+						const real32 *sg = sr + srcPlaneStep;
+						const real32 *sb = sg + srcPlaneStep;
+						for (int32 dc = 0; dc < bw; dc++) {
+							tile[dc][dr][0] = sr[dc];
+							tile[dc][dr][1] = sg[dc];
+							tile[dc][dr][2] = sb[dc];
+						}
+					}
+				} else {
+					for (int32 dr = 0; dr < bh; dr++) {
+						const real32 *s0 = buffer.ConstPixel_real32(r0 + dr, c0, 0);
+						for (int32 dc = 0; dc < bw; dc++) {
+							const real32 *px = s0 + (int64_t) dc * srcColStep;
+							tile[dc][dr][0] = px[0];
+							tile[dc][dr][1] = px[srcPlaneStep];
+							tile[dc][dr][2] = px[2 * srcPlaneStep];
+						}
+					}
+				}
+				if (forwardDst) {
+					const size_t runBytes = (size_t) bh * 3 * sizeof(real32);
+					for (int32 dc = 0; dc < bw; dc++) {
+						real32 *dst = fBuffer.DirtyPixel_real32(r0, c0 + dc, 0);
+						std::memcpy(dst, tile[dc], runBytes);
+					}
+				} else {
+					for (int32 dc = 0; dc < bw; dc++) {
+						real32 *dstTop = fBuffer.DirtyPixel_real32(r0, c0 + dc, 0);
+						// Iterate dr downward so writes ascend in memory address order.
+						for (int32 dr = bh - 1; dr >= 0; dr--) {
+							real32 *p = dstTop - (int64_t) dr * 3;
+							p[0] = tile[dc][dr][0];
+							p[1] = tile[dc][dr][1];
+							p[2] = tile[dc][dr][2];
+						}
+					}
+				}
+			}
+		}
+	}
+};
+
+// dng_host with a reusable fixed worker pool for area tasks (the SDK default is
 // single-threaded), Stage 3 Lensfun hook execution, and optional zero-copy
 // rendering directly into the pre-allocated output file mapping.
 class FilmHost final : public dng_host {
 public:
 	FilmHost(dng_memory_allocator *allocator, dng_abort_sniffer *sniffer, uint32 threads)
 		: dng_host(allocator, sniffer), fThreads(std::max<uint32>(1, threads)) {}
+
+	~FilmHost() override { ShutdownPool(); }
 
 	void SetApplyProfileCorrections(bool apply) { fApplyProfileCorrections = apply; }
 
@@ -647,7 +729,7 @@ public:
 				fDirectMap = nullptr;
 				dng_pixel_buffer finalBuf(dng_rect(fDirectH, fDirectW), 0, 3, ttFloat,
 										  pcInterleaved, map);
-				AutoPtr<dng_simple_image> view(new dng_simple_image(finalBuf, Allocator()));
+				AutoPtr<DirectMappedImage> view(new DirectMappedImage(finalBuf, Allocator()));
 				view->Rotate(-fDirectOrientation);
 				if (view->Bounds().Size() == bounds.Size()) {
 					fDirectImage = view.Get();
@@ -666,28 +748,51 @@ public:
 		uint32 threads = std::min(fThreads, task.MaxThreads());
 		const uint32 tileRows = area.H() == 0 ? 0 : (area.H() + tileSize.v - 1) / tileSize.v;
 		threads = std::min(threads, tileRows);
-		if (threads <= 1 || (uint64_t) area.W() * area.H() < 2ull * task.MinTaskArea()) {
+		bool expected = false;
+		if (threads <= 1 || (uint64_t) area.W() * area.H() < 2ull * task.MinTaskArea() ||
+			!fPoolBusy.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
 			dng_area_task::Perform(task, area, &Allocator(), Sniffer(), progress);
 			return;
 		}
+		struct BusyGuard {
+			std::atomic<bool> &busy;
+			~BusyGuard() { busy.store(false, std::memory_order_release); }
+		} busyGuard{fPoolBusy};
+
+		EnsurePool(threads - 1);
 		task.Start(threads, area, tileSize, &Allocator(), Sniffer());
 		std::vector<std::exception_ptr> errors(threads);
-		std::vector<std::thread> workers;
-		workers.reserve(threads);
+		std::vector<dng_rect> bands(threads);
 		for (uint32 i = 0; i < threads; i++) {
 			dng_rect band = area;
 			band.t = area.t + (int32) ((uint64_t) tileRows * i / threads) * tileSize.v;
 			band.b = std::min<int32>(area.b, area.t + (int32) ((uint64_t) tileRows * (i + 1) / threads) * tileSize.v);
-			workers.emplace_back([&, i, band] {
-				try {
-					task.ProcessOnThread(i, band, tileSize, Sniffer(), nullptr);
-				} catch (...) {
-					errors[i] = std::current_exception();
-				}
-			});
+			bands[i] = band;
 		}
-		for (auto &w : workers) {
-			w.join();
+		{
+			std::lock_guard<std::mutex> lock(fPoolMutex);
+			fJob.task = &task;
+			fJob.bands = bands.data();
+			fJob.tileSize = tileSize;
+			fJob.sniffer = Sniffer();
+			fJob.errors = errors.data();
+			fJob.activeThreads = threads;
+			fJob.remaining = threads - 1;
+			fJob.generation++;
+		}
+		fPoolCv.notify_all();
+
+		// Execute band 0 on the calling thread while workers process bands 1..threads-1.
+		try {
+			task.ProcessOnThread(0, bands[0], tileSize, Sniffer(), nullptr);
+		} catch (...) {
+			errors[0] = std::current_exception();
+		}
+
+		{
+			std::unique_lock<std::mutex> lock(fPoolMutex);
+			fPoolDoneCv.wait(lock, [&] { return fJob.remaining == 0; });
+			fJob.task = nullptr;
 		}
 		task.Finish(threads);
 		for (auto &e : errors) {
@@ -698,6 +803,73 @@ public:
 	}
 
 private:
+	struct PoolJob {
+		dng_area_task *task = nullptr;
+		const dng_rect *bands = nullptr;
+		dng_point tileSize;
+		dng_abort_sniffer *sniffer = nullptr;
+		std::exception_ptr *errors = nullptr;
+		uint32 activeThreads = 0;
+		uint32 remaining = 0;
+		uint64_t generation = 0;
+	};
+
+	void EnsurePool(uint32 neededWorkers) {
+		while (fWorkers.size() < neededWorkers) {
+			const uint32 workerIdx = (uint32) fWorkers.size() + 1;  // thread index 1..N-1
+			const uint64_t initialGen = fJob.generation;
+			fWorkers.emplace_back([this, workerIdx, initialGen] {
+				uint64_t seenGen = initialGen;
+				while (true) {
+					dng_area_task *task = nullptr;
+					dng_rect band;
+					dng_point tileSize;
+					dng_abort_sniffer *sniffer = nullptr;
+					std::exception_ptr *errors = nullptr;
+					bool run = false;
+					{
+						std::unique_lock<std::mutex> lock(fPoolMutex);
+						fPoolCv.wait(lock, [&] { return fPoolStop || fJob.generation != seenGen; });
+						if (fPoolStop) return;
+						seenGen = fJob.generation;
+						if (workerIdx < fJob.activeThreads && fJob.task) {
+							task = fJob.task;
+							band = fJob.bands[workerIdx];
+							tileSize = fJob.tileSize;
+							sniffer = fJob.sniffer;
+							errors = fJob.errors;
+							run = true;
+						}
+					}
+					if (run) {
+						try {
+							task->ProcessOnThread(workerIdx, band, tileSize, sniffer, nullptr);
+						} catch (...) {
+							errors[workerIdx] = std::current_exception();
+						}
+						std::lock_guard<std::mutex> lock(fPoolMutex);
+						if (--fJob.remaining == 0) {
+							fPoolDoneCv.notify_one();
+						}
+					}
+				}
+			});
+		}
+	}
+
+	void ShutdownPool() {
+		if (fWorkers.empty()) return;
+		{
+			std::lock_guard<std::mutex> lock(fPoolMutex);
+			fPoolStop = true;
+		}
+		fPoolCv.notify_all();
+		for (auto &w : fWorkers) {
+			if (w.joinable()) w.join();
+		}
+		fWorkers.clear();
+	}
+
 	uint32 fThreads;
 	bool fApplyProfileCorrections = true;
 	const FilmLensfunHooks *fLensfun = nullptr;
@@ -707,6 +879,13 @@ private:
 	dng_orientation fDirectOrientation;
 	uint32 fDirectSkip = 0;
 	const dng_image *fDirectImage = nullptr;
+	std::atomic<bool> fPoolBusy{false};
+	std::mutex fPoolMutex;
+	std::condition_variable fPoolCv;
+	std::condition_variable fPoolDoneCv;
+	bool fPoolStop = false;
+	PoolJob fJob;
+	std::vector<std::thread> fWorkers;
 };
 
 void SetMessage(FilmDngInfo *info, const char *text) {

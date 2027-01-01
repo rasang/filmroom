@@ -35,6 +35,9 @@ open class FilmroomApplication:Application() {
                 .getOrElse{PrivateWorkRecovery.Report(0,1)}
             Diagnostics.event(cleanup,Stage.CLEANUP,SafeInfo(cleanupRemoved=report.removed.toLong(),cleanupUnresolved=report.failed.toLong()),if(report.failed>0)ErrorCode.CLEANUP_UNCERTAIN else null)
             Diagnostics.end(cleanup,if(report.failed==0)Outcome.SUCCESS else Outcome.FAILED)
+            // Warm verified engine assets in the background so IdlePreviewPrewarmer and the
+            // first photo render never block or race on assets_not_ready.
+            processScope.launch { runCatching { dev.filmroom.engine.VersionedEngineAssets.prepare(this@FilmroomApplication) } }
             report
         }
     }
@@ -44,5 +47,6 @@ open class FilmroomApplication:Application() {
 internal fun Application.recoverPrivateWork(): PrivateWorkRecovery.Report {
     val session = getSharedPreferences("local-session", Context.MODE_PRIVATE).all
     val (sources, linearFiles) = BatchSessionStore.retained(session)
-    return PrivateWorkRecovery.recover(cacheDir, filesDir, sources, linearFiles)
+    val exportBorrowed = dev.filmroom.export.ExportJobStore.retainedBorrowedSpools(java.io.File(filesDir, "export-jobs"))
+    return PrivateWorkRecovery.recover(cacheDir, filesDir, sources, linearFiles + exportBorrowed)
 }

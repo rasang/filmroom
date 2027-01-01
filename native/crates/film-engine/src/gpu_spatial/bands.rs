@@ -133,7 +133,7 @@ impl Term {
     }
 }
 
-const OUT_CHUNK_ROWS: usize = 8;
+const OUT_CHUNK_ROWS: usize = 32;
 const MAX_OVERLAP_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Bands {
@@ -146,6 +146,7 @@ pub(crate) struct Bands {
     terms: Vec<Term>,
     pixels: u64,
     out_chunk_rows: usize,
+    double_buf_output: bool,
     overlap_cap: usize,
     pub calls: u32,
     pub peak_bytes: u64,
@@ -176,7 +177,8 @@ impl Bands {
             }
         }
         let mut plan = Self { width, height, terms, ahead, far:false, rows:0,
-            pixels:max_pixels.min(MAX_DISPATCH), out_chunk_rows:1, overlap_cap:0, calls:0, peak_bytes:0 };
+            pixels:max_pixels.min(MAX_DISPATCH), out_chunk_rows:1, double_buf_output:false,
+            overlap_cap:0, calls:0, peak_bytes:0 };
         let budget = max_pixels.checked_mul(crate::adreno::BAND_BYTES_PER_PIXEL)?;
         let mut best = None;
         for far in [false, true] {
@@ -202,8 +204,11 @@ impl Bands {
         let term_slot = u64::from(width) * u64::from(rows.min(height) + 2) * 4;
         let row_bytes = u64::from(width) * 12;
         // output_rows is allocated only after all term/pending buffers are dropped,
-        // so it reuses the budgeted term_slot without increasing peak RAM.
-        let out_chunk_rows = if row_bytes > 0 {
+        // so one or two chunk buffers reuse the budgeted term_slot at 0 extra RAM.
+        let double_buf_output = row_bytes > 0 && term_slot >= row_bytes * 2;
+        let out_chunk_rows = if double_buf_output {
+            (term_slot / (row_bytes * 2)).clamp(1, OUT_CHUNK_ROWS as u64) as usize
+        } else if row_bytes > 0 {
             (term_slot / row_bytes).clamp(1, OUT_CHUNK_ROWS as u64) as usize
         } else { 1 };
         let overlap_cap = budget.saturating_sub(peak_bytes).min(MAX_OVERLAP_BYTES as u64) as usize;
@@ -211,6 +216,7 @@ impl Bands {
             rows,
             far,
             out_chunk_rows,
+            double_buf_output,
             overlap_cap,
             calls,
             peak_bytes: peak_bytes + overlap_cap as u64,
@@ -447,6 +453,7 @@ impl History {
 
     #[allow(clippy::too_many_arguments)]
     fn evaluate(&mut self, term:Term, grid:&Input, y:u32, cover:Coverage,
+                mut term_rows: Vec<f32>, max_reuse_bytes: u64,
                 check:&mut impl FnMut()->bool, metrics:&mut PhysicalMetrics,
                 blur:&mut impl FnMut(&[f32], Dispatch)->io::Result<Vec<f32>>) -> io::Result<Vec<f32>> {
         let p = term.grid;
@@ -478,7 +485,13 @@ impl History {
         };
         let first = if p.factor == 1 {y} else {(y/p.factor).saturating_sub(1)};
         let saved = (v0-first) as usize * w;
-        let mut term_rows = zeros((v1-first) as usize*w)?;
+        let needed = (v1-first) as usize * w;
+        if term_rows.capacity() >= needed && (term_rows.capacity() as u64) * 4 <= max_reuse_bytes {
+            term_rows.resize(needed, 0.);
+        } else {
+            drop(term_rows);
+            term_rows = zeros(needed)?;
+        }
         term_rows[..saved].copy_from_slice(&self.carry[2*w-saved..]);
         if let Some(rows)=paired {
             // Forward only the live H suffix to the next pair (or ordinary
@@ -716,6 +729,14 @@ impl Bands {
         }
         let mut dst = OpenOptions::new().create_new(true).write(true).open(output)?;
         let mut owner = OwnedOutput(output.to_owned(), false);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if bytes > 0 && bytes <= libc::off_t::MAX as u64 {
+            use std::os::unix::io::AsRawFd;
+            // Best-effort contiguous extent preallocation to reduce F2FS/ext4 fragmentation.
+            unsafe {
+                let _ = libc::fallocate(dst.as_raw_fd(), 0, 0, bytes as libc::off_t);
+            }
+        }
         let mut grids = vec![Input::new(self.width,self.grid_rows(0))?];
         let mut columns = vec![Vec::new()];
         for (i, d) in [(1,2), (2,4)] {
@@ -763,10 +784,14 @@ impl Bands {
             let (band_g, band_b) = rest.split_at_mut(area);
             let band_ch: [&mut [f32]; 3] = [band_r, band_g, band_b];
             let mut pending: Option<(Term, Vec<f32>, usize)> = None;
+            let mut spare_term: Vec<f32> = Vec::new();
             for (term_idx, (state, &term)) in states.iter_mut().zip(&self.terms).enumerate() {
                 let i = term.grid.factor.trailing_zeros() as usize;
                 let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
+                let term_buf = std::mem::take(&mut spare_term);
                 let filtered = if let Some((prev_term, prev_filtered, prev_i)) = pending.take() {
+                    let prev_bytes = (prev_filtered.capacity() as u64).saturating_mul(4);
+                    let max_reuse = overlap_budget_bytes.saturating_sub(prev_bytes);
                     let cancel_flag = std::sync::atomic::AtomicBool::new(false);
                     let cancel_ref = &cancel_flag;
                     let prev_sums = &mut *band_ch[prev_term.channel as usize];
@@ -778,9 +803,10 @@ impl Bands {
                     rayon::in_place_scope(|s| {
                         let acc_res_ref = &mut acc_res;
                         let acc_done_ref = &mut acc_done;
+                        let prev_slice = prev_filtered.as_slice();
                         s.spawn(move |_| {
                             let mut c = || cancel_ref.load(std::sync::atomic::Ordering::Relaxed);
-                            *acc_res_ref = accumulate(prev_term, &prev_filtered, y, self.width, prev_sums, prev_cols, &mut c);
+                            *acc_res_ref = accumulate(prev_term, prev_slice, y, self.width, prev_sums, prev_cols, &mut c);
                             *acc_done_ref = std::time::Instant::now();
                         });
                         let mut bridged_check = || {
@@ -790,7 +816,7 @@ impl Bands {
                             }
                             stop
                         };
-                        eval_res = state.evaluate(term, &grids[i], y, cover, &mut bridged_check, &mut metrics, blur);
+                        eval_res = state.evaluate(term, &grids[i], y, cover, term_buf, max_reuse, &mut bridged_check, &mut metrics, blur);
                         if eval_res.is_err() {
                             cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -799,23 +825,42 @@ impl Bands {
                     metrics.accumulation += acc_done.saturating_duration_since(wait_start);
                     let filtered = eval_res?;
                     acc_res?;
+                    // Retain prev_filtered as scratch for the next term only if
+                    // its capacity still fits together with `filtered`.
+                    let cur_bytes = (filtered.capacity() as u64).saturating_mul(4);
+                    if cur_bytes.saturating_add(prev_bytes) <= overlap_budget_bytes {
+                        spare_term = prev_filtered;
+                    }
                     filtered
                 } else {
-                    state.evaluate(term, &grids[i], y, cover, check, &mut metrics, blur)?
+                    state.evaluate(term, &grids[i], y, cover, term_buf, term_slot_bytes, check, &mut metrics, blur)?
                 };
                 let next_fits = self.terms.get(term_idx + 1).is_some_and(|next| {
                     let next_rows = (end - y).div_ceil(next.grid.factor) + 2;
                     let next_bytes = u64::from(next.grid.width) * u64::from(next_rows) * 4;
-                    (filtered.len() as u64 * 4).saturating_add(next_bytes) <= overlap_budget_bytes
+                    let cur_bytes = (filtered.capacity() as u64).saturating_mul(4);
+                    cur_bytes.saturating_add(next_bytes) <= overlap_budget_bytes
                 });
                 if next_fits {
+                    // Drop spare_term if keeping both filtered and spare_term would
+                    // exceed overlap_budget_bytes during the next iteration.
+                    let cur_bytes = (filtered.capacity() as u64).saturating_mul(4);
+                    let spare_bytes = (spare_term.capacity() as u64).saturating_mul(4);
+                    if cur_bytes.saturating_add(spare_bytes) > overlap_budget_bytes {
+                        spare_term = Vec::new();
+                    }
                     pending = Some((term, filtered, i));
                 } else {
+                    spare_term = Vec::new();
                     let started = std::time::Instant::now();
                     accumulate(term, &filtered, y, self.width, band_ch[term.channel as usize], &columns[i], check)?;
                     metrics.accumulation += started.elapsed();
+                    if (filtered.capacity() as u64).saturating_mul(4) <= term_slot_bytes {
+                        spare_term = filtered;
+                    }
                 }
             }
+            drop(spare_term);
             if let Some((prev_term, prev_filtered, prev_i)) = pending.take() {
                 let started = std::time::Instant::now();
                 accumulate(prev_term, &prev_filtered, y, self.width, band_ch[prev_term.channel as usize], &columns[prev_i], check)?;
@@ -823,13 +868,10 @@ impl Bands {
             }
             // Keep a small, sequential output buffer without a full second RGB
             // copy. Allocated strictly after term/pending buffers are dropped so
-            // it reuses term_slot_bytes without increasing peak RAM.
+            // one or two chunk buffers reuse term_slot_bytes without increasing peak RAM.
             let grid0 = &grids[0];
-            let mut output_rows = zeros(stride * self.out_chunk_rows)?;
-            for first in (y..end).step_by(self.out_chunk_rows) {
-                cancelled(check)?;
-                let n_chunk = (end - first).min(self.out_chunk_rows as u32) as usize;
-                let chunk = &mut output_rows[..n_chunk * stride];
+            let pack_chunk = |first: u32, chunk: &mut [f32]| -> bool {
+                let n_chunk = chunk.len() / stride;
                 let pack_row = |(index, row): (usize, &mut [f32])| -> bool {
                     let at = first + index as u32;
                     let source = grid0.row(at);
@@ -853,15 +895,18 @@ impl Bands {
                     }
                     all_finite
                 };
-                let ok = if n_chunk >= 2 && width_usize >= 1024 {
+                if n_chunk >= 2 && width_usize >= 1024 {
                     chunk.par_chunks_exact_mut(stride).enumerate().all(pack_row)
                 } else {
                     chunk.chunks_exact_mut(stride).enumerate().all(pack_row)
-                };
-                if !ok {
-                    return Err(invalid("Nonfinite physical output"));
                 }
-                let raw_bytes: &[u8] = bytemuck::cast_slice(chunk);
+            };
+            let write_chunk = |dst: &mut File,
+                               proof: &mut Option<crate::film_log_reuse::RowProof<'_>>,
+                               first: u32,
+                               n_chunk: usize,
+                               raw_bytes: &[u8]|
+             -> io::Result<u64> {
                 let batch_plan = proof
                     .as_ref()
                     .filter(|p| p.can_batch_rows(first, n_chunk as u32, raw_bytes.len()))
@@ -889,7 +934,81 @@ impl Bands {
                         }
                     }
                 }
-                metrics.bytes_written += raw_bytes.len() as u64;
+                Ok(raw_bytes.len() as u64)
+            };
+            let use_double = self.double_buf_output
+                && rayon::current_num_threads() > 1
+                && (end - y) as usize > self.out_chunk_rows;
+            if use_double {
+                let mut cur_buf = zeros(stride * self.out_chunk_rows)?;
+                let mut prev_buf = zeros(stride * self.out_chunk_rows)?;
+                let mut prev_ready: Option<(u32, usize)> = None;
+                for first in (y..end).step_by(self.out_chunk_rows) {
+                    cancelled(check)?;
+                    let n_chunk = (end - first).min(self.out_chunk_rows as u32) as usize;
+                    let cur_slice = &mut cur_buf[..n_chunk * stride];
+                    let ok = if let Some((p_first, p_rows)) = prev_ready.take() {
+                        let prev_bytes: &[u8] = bytemuck::cast_slice(&prev_buf[..p_rows * stride]);
+                        let batch_plan = proof
+                            .as_ref()
+                            .filter(|p| p.can_batch_rows(p_first, p_rows as u32, prev_bytes.len()))
+                            .map(|p| p.row_digest_plan());
+                        let mut write_res: io::Result<()> = Ok(());
+                        let mut digests = Vec::new();
+                        let mut packed_ok = false;
+                        rayon::in_place_scope(|s| {
+                            let write_res_ref = &mut write_res;
+                            let dst_ref = &mut dst;
+                            s.spawn(move |_| {
+                                *write_res_ref = dst_ref.write_all(prev_bytes);
+                            });
+                            if let Some((pw, pcw)) = batch_plan {
+                                let digests_ref = &mut digests;
+                                s.spawn(move |_| {
+                                    *digests_ref = crate::film_log_reuse::hash_rows_parallel(pw, pcw, prev_bytes);
+                                });
+                            }
+                            packed_ok = pack_chunk(first, cur_slice);
+                        });
+                        write_res?;
+                        if batch_plan.is_some() {
+                            if let Some(p) = proof.as_mut() {
+                                p.commit_row_digests(p_first, p_rows as u32, &digests);
+                            }
+                        } else if let Some(p) = proof.as_mut() {
+                            let row_bytes = stride * 4;
+                            for (index, row_slice) in prev_bytes.chunks_exact(row_bytes).enumerate() {
+                                p.record_row(p_first + index as u32, row_slice);
+                            }
+                        }
+                        metrics.bytes_written += prev_bytes.len() as u64;
+                        packed_ok
+                    } else {
+                        pack_chunk(first, cur_slice)
+                    };
+                    if !ok {
+                        return Err(invalid("Nonfinite physical output"));
+                    }
+                    std::mem::swap(&mut cur_buf, &mut prev_buf);
+                    prev_ready = Some((first, n_chunk));
+                }
+                if let Some((p_first, p_rows)) = prev_ready.take() {
+                    cancelled(check)?;
+                    let prev_bytes: &[u8] = bytemuck::cast_slice(&prev_buf[..p_rows * stride]);
+                    metrics.bytes_written += write_chunk(&mut dst, &mut proof, p_first, p_rows, prev_bytes)?;
+                }
+            } else {
+                let mut output_rows = zeros(stride * self.out_chunk_rows)?;
+                for first in (y..end).step_by(self.out_chunk_rows) {
+                    cancelled(check)?;
+                    let n_chunk = (end - first).min(self.out_chunk_rows as u32) as usize;
+                    let chunk = &mut output_rows[..n_chunk * stride];
+                    if !pack_chunk(first, chunk) {
+                        return Err(invalid("Nonfinite physical output"));
+                    }
+                    let raw_bytes: &[u8] = bytemuck::cast_slice(chunk);
+                    metrics.bytes_written += write_chunk(&mut dst, &mut proof, first, n_chunk, raw_bytes)?;
+                }
             }
         }
         cancelled(check)?;

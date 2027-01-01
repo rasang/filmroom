@@ -93,4 +93,48 @@ internal object JxlDngAdmission {
             jxl
         }
     } catch (_: IOException) { false }
+
+    internal const val LARGE_DNG_MIN_BYTES = 8L * 1024 * 1024
+
+    /** Bounded check for >= 8 MiB classic-TIFF files carrying a valid root DNGVersion tag
+     * (tag 50706, BYTE[4], major == 1) so 12-50MP DNG decodes stay in RAM instead of spilling
+     * Stage 2/3 buffers to disk on high-memory devices. */
+    fun isLargeDng(input: File): Boolean = try {
+        if (input.length() < LARGE_DNG_MIN_BYTES) false else RandomAccessFile(input, "r").use { file ->
+            val length = file.length()
+            if (length < LARGE_DNG_MIN_BYTES) return@use false
+            var readBytes = 0
+            fun read(at: Long, size: Int): ByteArray {
+                if (at < 0 || size < 0 || at > length - size || size > MAX_READ_BYTES - readBytes)
+                    throw IOException("Invalid TIFF admission bounds")
+                readBytes += size
+                return ByteArray(size).also { file.seek(at); file.readFully(it) }
+            }
+            val header = read(0, 8)
+            val little = header[0] == 73.toByte() && header[1] == 73.toByte()
+            if (!little && !(header[0] == 77.toByte() && header[1] == 77.toByte())) return@use false
+            fun u16(b: ByteArray, at: Int): Int {
+                val a = b[at].toInt() and 255; val c = b[at + 1].toInt() and 255
+                return if (little) a or (c shl 8) else (a shl 8) or c
+            }
+            fun u32(b: ByteArray, at: Int): Long = if (little)
+                u16(b, at).toLong() or (u16(b, at + 2).toLong() shl 16)
+            else (u16(b, at).toLong() shl 16) or u16(b, at + 2).toLong()
+            if (u16(header, 2) != 42) return@use false
+            val offset = u32(header, 4)
+            if (offset < 8 || offset > length - 2) return@use false
+            val count = u16(read(offset, 2), 0)
+            if (count > MAX_ENTRIES) return@use false
+            val table = read(offset + 2, count * 12)
+            for (i in 0 until count) {
+                val at = i * 12
+                if (u16(table, at) == 50706) {
+                    val type = u16(table, at + 2)
+                    val n = u32(table, at + 4)
+                    return@use type == 1 && n == 4L && table[at + 8] == 1.toByte()
+                }
+            }
+            false
+        }
+    } catch (_: IOException) { false }
 }

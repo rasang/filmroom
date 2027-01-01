@@ -83,20 +83,26 @@ fn resample_mmap(
     impl Drop for Guard {
         fn drop(&mut self) {
             unsafe {
-                let _ = libc::madvise(self.0, self.1, libc::MADV_DONTNEED);
+                // Keep clean file-backed pages in the kernel page cache for subsequent
+                // zoom tiers and 1:1 detail; munmap alone releases process RSS.
                 let _ = libc::munmap(self.0, self.1);
             }
         }
     }
     let _guard = Guard(ptr, file_bytes);
     unsafe {
-        let _ = libc::madvise(ptr, file_bytes, libc::MADV_SEQUENTIAL);
+        let advice = if th.saturating_mul(2) >= h {
+            libc::MADV_SEQUENTIAL
+        } else {
+            libc::MADV_RANDOM
+        };
+        let _ = libc::madvise(ptr, file_bytes, advice);
     }
     // SAFETY: pointer alignment and file_bytes == w*h*12 (multiple of 4) were verified above.
     let src = unsafe { std::slice::from_raw_parts(ptr as *const f32, file_bytes / 4) };
     let stride = w * 3;
     let out_stride = tw * 3;
-    const CHUNK_ROWS: usize = 32;
+    const CHUNK_ROWS: usize = 64;
     let parallel = rayon::current_num_threads() > 1;
     for (chunk_idx, chunk) in dst.chunks_mut(CHUNK_ROWS * out_stride).enumerate() {
         if !active() {

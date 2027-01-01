@@ -611,7 +611,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             if(gainRange!=null)onWork("gain",1,1,true)
             trace.mark(Stage.NATIVE_ENTER)
             // Preserve lexical input for symlink rejection; native receives canonical paths after scoped validation.
-            val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
+            val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,syncOutput=false,onProgress=dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
             onWork("encode",1,1,true)
             trace.mark(Stage.NATIVE_EXIT)
             // This is the only cache boundary: complete encoder output, before any capture/GPS/time EXIF.
@@ -664,8 +664,8 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             camera.writeSpool(spool, width, height, presentation, mask, { job.ensureActive() }) {
                 onWork("gain", it.toLong(), rows, false)
             }
-            codecs.encode(spool, target, mapWidth, mapHeight, "JPEG", 98, "sRGB",
-                dev.filmroom.codec.CodecEncodeProgress { done, _, _ ->
+            codecs.encode(spool, target, mapWidth, mapHeight, "JPEG", 98, "sRGB", syncOutput = false,
+                onProgress = dev.filmroom.codec.CodecEncodeProgress { done, _, _ ->
                     onWork("gain", mapHeight.toLong() + done, rows, false)
                 })
             camera.range
@@ -942,7 +942,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 // MediaStore can return an unbuffered descriptor. Coalesce small
                 // metadata and PNG writes, keeping cancellation on every call.
                 // Flush before pending-row commit.
-                val output = CancellationOutputStream(raw.buffered(16 * 1024), job)
+                val output = CancellationOutputStream(raw.buffered(256 * 1024), job)
                 val encoded = writeEncoded(output, job)
                 job.ensureActive()
                 if (!encoded || output.bytesWritten == 0L) throw IOException("Image encoder failed")
@@ -1047,7 +1047,10 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         synchronized(journalLock) {
             val entries = pendingPreferences.getStringSet(PENDING_KEY, emptySet()).orEmpty().toMutableSet()
             entries.remove(entry)
-            pendingPreferences.edit().putStringSet(PENDING_KEY, entries).commit()
+            // Removing an already-finalized URI is non-critical: startup checks IS_PENDING==0
+            // and preserves finalized rows, so apply() avoids a synchronous SharedPreferences fsync.
+            pendingPreferences.edit().putStringSet(PENDING_KEY, entries).apply()
+            true
         }
     }.getOrDefault(false)
 

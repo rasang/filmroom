@@ -6,6 +6,10 @@ struct DirRegion {
     width: u32,
     count: u32,
     weight: f32,
+    packed: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(5) var<storage, read> core_blur: array<f32>;
@@ -23,7 +27,8 @@ fn finish_dir(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if i >= region.count { return; }
     let base = 3u * (region.start + (i / region.width) * params.width + (i % region.width));
-    output[base] = develop_channel(base, 0u);
-    output[base + 1u] = develop_channel(base + 1u, 1u);
-    output[base + 2u] = develop_channel(base + 2u, 2u);
+    let dst = select(base, 3u * i, region.packed != 0u);
+    output[dst] = develop_channel(base, 0u);
+    output[dst + 1u] = develop_channel(base + 1u, 1u);
+    output[dst + 2u] = develop_channel(base + 2u, 2u);
 }

@@ -413,12 +413,38 @@ impl TileSampler {
         Ok(Some(target))
     }
 }
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut c = i;
+        let mut k = 0;
+        while k < 8 {
+            c = (c >> 1) ^ (0xedb88320u32.wrapping_mul(c & 1));
+            k += 1;
+        }
+        table[i as usize] = c;
+        i += 1;
+    }
+    table
+};
 fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 { crc = (crc >> 1) ^ (0xedb88320u32.wrapping_mul(crc & 1)); }
+        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc
+}
+fn adler32_update(mut a: u32, mut b: u32, bytes: &[u8]) -> (u32, u32) {
+    // Largest chunk count before b can overflow u32 (zlib NMAX = 5552).
+    for chunk in bytes.chunks(5552) {
+        for &byte in chunk {
+            a += byte as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (a, b)
 }
 fn png_chunk(writer: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> io::Result<()> {
     writer.write_all(&(data.len() as u32).to_be_bytes())?; writer.write_all(kind)?; writer.write_all(data)?;
@@ -464,7 +490,7 @@ fn write_png(writer: &mut impl Write, w: u32, h: u32, pixels: &[u8], cancel: &mu
         let mut stored = [0u8; 5]; stored[0] = u8::from(position + size == raw_len);
         stored[1..3].copy_from_slice(&length.to_le_bytes()); stored[3..5].copy_from_slice(&(!length).to_le_bytes());
         write_crc(writer, &mut crc, &stored)?; write_crc(writer, &mut crc, &block[..size])?;
-        for &byte in &block[..size] { a = (a + byte as u32) % 65521; b = (b + a) % 65521; }
+        (a, b) = adler32_update(a, b, &block[..size]);
         position += size;
     }
     write_crc(writer, &mut crc, &((b << 16) | a).to_be_bytes())?;

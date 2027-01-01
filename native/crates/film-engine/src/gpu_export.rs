@@ -332,11 +332,10 @@ impl ExportSourceReader {
             let floats = unsafe { std::slice::from_raw_parts(m.ptr as *const f32, m.len / 4) };
             let full_stride = full_width as usize * 3;
             let row_offset = x as usize * 3;
-            let input = spektrafilm_gpu::ExportInput::try_fill_rows(values, stride, |i, row| {
+            let input = spektrafilm_gpu::ExportInput::par_fill_rows(values, stride, |i, row| {
                 let base = (y as usize + i) * full_stride + row_offset;
                 row.copy_from_slice(&floats[base..base + row.len()]);
-                Ok::<_, EngineError>(())
-            })?;
+            });
             if !input.all_finite() {
                 return Err(err("INVALID_PIXELS"));
             }
@@ -387,12 +386,162 @@ impl ExportSourceReader {
     }
 }
 
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+struct MappedOutput {
+    ptr: *mut u8,
+    len: usize,
+}
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+unsafe impl Send for MappedOutput {}
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+impl Drop for MappedOutput {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+/// Output tile writer backed by fallocate + MAP_SHARED on Linux/Android when
+/// physical extent allocation succeeds (preventing ENOSPC SIGBUS while
+/// eliminating ~50k-100k strided pwrite syscalls per 50MP pass), with clean
+/// fallback to standard `FileExt::write_all_at`.
+struct ExportOutputWriter {
+    // Drop mapped region BEFORE closing or returning the underlying File.
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+    mapped: Option<MappedOutput>,
+    file: File,
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+    released_bytes: usize,
+}
+
+impl ExportOutputWriter {
+    fn create(path: &Path, width: u32, height: u32, preallocate_len: bool) -> Result<Self> {
+        let total_bytes = (u64::from(width) * u64::from(height))
+            .checked_mul(12)
+            .ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(io)?;
+        let mut guard = OutputGuard { path: path.to_owned(), keep: false };
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+        let mapped = if total_bytes > 0
+            && total_bytes <= libc::off_t::MAX as u64
+            && total_bytes <= isize::MAX as u64
+        {
+            use std::os::fd::AsRawFd;
+            let fd = file.as_raw_fd();
+            // Only MAP_SHARED after fallocate physically backs every block so
+            // page-fault writes can never raise SIGBUS on ENOSPC.
+            let allocated = unsafe { libc::fallocate(fd, 0, 0, total_bytes as libc::off_t) } == 0;
+            if allocated {
+                let len = total_bytes as usize;
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd,
+                        0,
+                    )
+                };
+                if ptr == libc::MAP_FAILED || ptr.is_null() {
+                    None
+                } else {
+                    Some(MappedOutput { ptr: ptr as *mut u8, len })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+        let needs_set_len = preallocate_len && mapped.is_none();
+        #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little")))]
+        let needs_set_len = preallocate_len;
+        if needs_set_len {
+            file.set_len(total_bytes).map_err(io)?;
+        }
+        guard.keep = true;
+        Ok(Self {
+            #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+            mapped,
+            file,
+            #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+            released_bytes: 0,
+        })
+    }
+
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<()> {
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+        if let Some(m) = self.mapped.as_ref() {
+            let end = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
+            if usize::try_from(end).is_ok_and(|end| end <= m.len) {
+                // SAFETY: `self` is borrowed `&mut`, tiles write disjoint byte
+                // ranges within [0..m.len), and fallocate physically backed all blocks.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), m.ptr.add(offset as usize), bytes.len());
+                }
+                return Ok(());
+            }
+            return Err(err("INVALID_OUTPUT_SHAPE"));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, offset).map_err(io)?;
+        #[cfg(not(unix))]
+        {
+            self.file.seek(SeekFrom::Start(offset)).map_err(io)?;
+            self.file.write_all(bytes).map_err(io)?;
+        }
+        Ok(())
+    }
+
+    /// Unmap completed PTEs from process RssFile without discarding dirty
+    /// page-cache writeback on MAP_SHARED.
+    fn release_completed_pages(&mut self, done_bytes: u64) {
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+        if let Some(m) = self.mapped.as_ref() {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = if page > 0 { page as usize } else { 4096 };
+            let end = usize::try_from(done_bytes).unwrap_or(m.len).min(m.len) & !(page - 1);
+            if end > self.released_bytes {
+                unsafe {
+                    let _ = libc::madvise(
+                        m.ptr.add(self.released_bytes) as *mut libc::c_void,
+                        end - self.released_bytes,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+                self.released_bytes = end;
+            }
+        }
+        #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little")))]
+        let _ = done_bytes;
+    }
+
+    fn into_file(mut self) -> Result<File> {
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "resource-audit"), target_endian = "little"))]
+        {
+            drop(self.mapped.take());
+        }
+        self.file.flush().map_err(io)?;
+        Ok(self.file)
+    }
+}
+
 fn read_tile(path: &Path, full_width: u32, full_height: u32, rect: [u32; 4],
              values: Vec<f32>) -> Result<spektrafilm_gpu::ExportInput> {
     ExportSourceReader::open(path, full_width, full_height)?.read_tile(rect, values)
 }
 #[allow(clippy::too_many_arguments)]
-fn write_core(out:&mut File,rendered:&spektrafilm_math::image::ImageBuf,full_width:u32,left:u32,top:u32,x:u32,y:u32,right:u32,end:u32,exposure:f64,cancelled:&mut impl FnMut()->bool,mut proof:Option<&mut crate::film_log_reuse::Lease<'_>>,mut sampler:Option<&mut crate::scan_preview::TileSampler>)->Result<u64>{
+fn write_core(out:&mut ExportOutputWriter,rendered:&spektrafilm_math::image::ImageBuf,full_width:u32,left:u32,top:u32,x:u32,y:u32,right:u32,end:u32,exposure:f64,cancelled:&mut impl FnMut()->bool,mut proof:Option<&mut crate::film_log_reuse::Lease<'_>>,mut sampler:Option<&mut crate::scan_preview::TileSampler>)->Result<u64>{
     if x<left||y<top||right<=x||end<=y||right>full_width||right-left>rendered.width||end-top>rendered.height||rendered.data.len()!=rendered.width as usize*rendered.height as usize*3{return Err(err("INVALID_OUTPUT_SHAPE"));}
     // RESOURCE_PROBE_BEGIN
     #[cfg(feature="resource-audit")]
@@ -414,10 +563,7 @@ fn write_core(out:&mut File,rendered:&spektrafilm_math::image::ImageBuf,full_wid
         for v in &mut line {*v=f32::from_bits(v.to_bits().swap_bytes());}
         let bytes=bytemuck::cast_slice(&line);
         let offset=(row as u64*full_width as u64+x as u64)*12;
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::write_all_at(out,bytes,offset).map_err(io)?;
-        #[cfg(not(unix))]
-        {out.seek(SeekFrom::Start(offset)).map_err(io)?;out.write_all(bytes).map_err(io)?;}
+        out.write_at(bytes, offset)?;
         written+=bytes.len() as u64;
         if let Some(proof)=proof.as_deref_mut(){proof.record(x,row,bytes);}
     }
@@ -501,13 +647,27 @@ struct PackedCore {
 }
 
 impl PackedCore {
-    fn write(mut self, out: &mut File, stride: u32, exposure: f64,
+    fn write(mut self, out: &mut ExportOutputWriter, stride: u32, exposure: f64,
              mut proof: Option<crate::film_log_reuse::RowProof<'_>>,
              sampler: Option<&mut crate::scan_preview::TileSampler>) -> Result<u64> {
         let data = &mut self.rgb.data;
         if exposure != 1.0 {
-            for v in data.iter_mut() { *v = (f64::from(*v) * exposure) as f32; }
-            if !spektrafilm_gpu::finite_f32(data) { return Err(err("NONFINITE_OUTPUT")); }
+            if data.len() >= 65_536 && rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                let all_finite = data
+                    .par_chunks_mut(65_536)
+                    .map(|chunk| {
+                        for v in chunk.iter_mut() {
+                            *v = (f64::from(*v) * exposure) as f32;
+                        }
+                        spektrafilm_gpu::finite_f32(chunk)
+                    })
+                    .reduce(|| true, |a, b| a & b);
+                if !all_finite { return Err(err("NONFINITE_OUTPUT")); }
+            } else {
+                for v in data.iter_mut() { *v = (f64::from(*v) * exposure) as f32; }
+                if !spektrafilm_gpu::finite_f32(data) { return Err(err("NONFINITE_OUTPUT")); }
+            }
         }
         if let Some(s) = sampler {
             s.capture_f32(self.x, self.y, self.rgb.width, self.rgb.height, data);
@@ -520,10 +680,7 @@ impl PackedCore {
         for (i, line) in bytes.chunks_exact(batch).enumerate() {
             let y = self.y + i as u32;
             let offset = (u64::from(y) * u64::from(stride) + u64::from(self.x)) * 12;
-            #[cfg(unix)]
-            std::os::unix::fs::FileExt::write_all_at(out, line, offset).map_err(io)?;
-            #[cfg(not(unix))]
-            { out.seek(SeekFrom::Start(offset)).map_err(io)?; out.write_all(line).map_err(io)?; }
+            out.write_at(line, offset)?;
             if let Some(proof) = proof.as_mut() {
                 for (dy, row) in line.chunks_exact(row_len).enumerate() {
                     proof.record(self.x, y + dy as u32, row);
@@ -685,13 +842,9 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         if let Some(field)=fields.enlarger.as_ref(){crate::resource_probe::observe_vec("retained_enlarger_field_f32",&field.field);}
     }
     // RESOURCE_PROBE_END
-    let mut out=OpenOptions::new().write(true).create_new(true).open(output).map_err(io)?;
+    let mut out=ExportOutputWriter::create(output, width, height, parallel_io)?;
     // Ownership starts only after create_new succeeds; never remove a foreign collision.
     let mut owned=OutputGuard{path:output.to_owned(),keep:false};
-    if parallel_io {
-        out.set_len((u64::from(width)*u64::from(height)).checked_mul(12)
-            .ok_or_else(||err("INVALID_OUTPUT_SHAPE"))?).map_err(io)?;
-    }
     // Spread checkpoint work over the next band rather than hashing
     // 16 MiB in a burst. Leave 25% headroom to catch up at clipped edges.
     let quota = (u64::from(plan.width) * u64::from(plan.rows) * 15).max(2*1024*1024);
@@ -974,21 +1127,33 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
             report_main_tile(progress,stage,y as u64*width as u64+(end-y)as u64*right as u64,height as u64*width as u64,*tile_index,tile_total,main_fraction);
             x=right;
         }
+        let release_bytes = if let Some(stream) = rolling.as_ref() {
+            stream.done_bytes()
+        } else if parallel_io {
+            u64::from(complete_rows) * u64::from(width) * 12
+        } else if pending.is_some() {
+            u64::from(y) * u64::from(width) * 12
+        } else {
+            u64::from(end) * u64::from(width) * 12
+        };
+        out.release_completed_pages(release_bytes);
         y=end;
     }
     if previous_core.is_some() || prefetched.is_some() || written != u64::from(width)*u64::from(height)*12 {
         return Err(err("INVALID_OUTPUT_SHAPE"));
     }
     let at=Instant::now();
-    out.flush().map_err(io)?;
+    let out = out.into_file()?;
     if let Some((writer,checkpoint)) = deferred {
         if let Some(cp)=checkpoint {cp.rolling=rolling;}
         // Transfer the original descriptor for an ordered durability barrier.
         // All scoped writes are complete. No further mutation is permitted.
         *writer=Some(out);
     } else {
-        // Ephemeral ScatteredRaw is unlinked immediately after physical PSF bands complete.
-        if phase != TilePhase::ScatteredRaw {
+        // Process-local intermediates (ScatteredRaw, FilmLog, PostHalationRaw) are
+        // either unlinked immediately or discarded on restart; only final durable
+        // output files require an fsync barrier.
+        if !matches!(phase, TilePhase::ScatteredRaw | TilePhase::FilmLog | TilePhase::PostHalationRaw) {
             out.sync_all().map_err(io)?;
         }
         drop(out);
@@ -1110,7 +1275,7 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
      if let Some(writer) = deferred {
          *writer = Some(dst);
      } else {
-         dst.sync_all().map_err(io)?;
+         // Process-local FilmLog spool: flushed to OS page cache; fsync not needed.
          drop(dst);
      }
      owned_output.keep = true;
@@ -1518,7 +1683,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         || pipe.params.film_render.halation.boost_ev!=0.;
     let camera_scan=camera_plan.as_ref().is_some_and(|p| (2..=1024).contains(&p.d)
         && p.d<=front_plan.rows && p.d<=front_plan.width);
-    let maximum_scan=highlight && width.max(height)>1536;
+    let maximum_scan=highlight && width.max(height)>=1024;
     let scans=if prepass && !disk_diffusion && front_plan.width==width && front_plan.rows<height
         && enlarger_plan.is_none() && !params.gpu_render_mode.is_reference()
         && !film.is_omitted() && !paper.is_omitted() && (maximum_scan || camera_scan)
@@ -1744,7 +1909,6 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
     let mut film_log_cache=None;
     let mut film_log_guard=None;
     let mut output_writer=None;
-    let mut log_writer=None;
     let mut scan_sampler = crate::scan_preview::path(output)
         .and_then(|_| crate::scan_preview::TileSampler::new(width, height, &params.io.output_color_space).ok());
     if split {
@@ -1871,7 +2035,18 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             suffix.estimated_bytes+=a.peak_reservation(suffix.width,suffix.rows).unwrap_or(old_suffix).saturating_sub(old_suffix);
         }
         // A reusable FilmLog lease must keep its regular proof/read grid.
-        let edge = if adaptive && film_log_cache.is_none() {
+        // Physical-halation stocks already run split; rebalance their FromFilmLog
+        // suffix grid identically to shrink 50MP edge-tile overhead.
+        let suffix_adaptive = adaptive
+            || (spatial
+                && force_split.is_none()
+                && !pipe.params.gpu_render_mode.is_reference()
+                && !disk_diffusion
+                && (!global_effect || prepass)
+                && !pipe.film.is_omitted()
+                && !paper.is_omitted()
+                && (!pipe.params.io.scan_film || pipe.can_finish_export_on_device()));
+        let edge = if suffix_adaptive && film_log_cache.is_none() {
             combo::balance(width,height,suffix_halo,budget,binding,suffix,negative.as_ref(),added_split.unwrap_or(0))
                 .map(|(new,grid)| {suffix=new;grid})
         } else {None};
@@ -1885,11 +2060,9 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
             if let Some(cache)=film_log_cache.as_mut(){cache.begin_prefix(cancelled);}
             progress.begin_work("gpu_tiled_chain");let at=Instant::now();
             let before_wait=gpu.thread_batch_ms()[0];
-            let overlap_log_sync = (!spatial || spatial_bands)
-                && rayon::current_thread_index().is_some() && rayon::current_num_threads() >= 4;
             let mut build = || render_prefix(&pipe,gpu,fields.as_ref(),input,&log_path,width,height,
                 prefix_halo,prefix,spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,
-                cancelled,progress,film_log_cache.as_mut(),overlap_log_sync.then_some(&mut log_writer));
+                cancelled,progress,film_log_cache.as_mut(),None);
             let (r,w,peak) = if let Some((root, config)) = prefix_job.take() {
                 let (rendered, identity_result, finished) = with_input_identity(
                     data_dir, input, width, height, config, build, Result::is_err);
@@ -1947,27 +2120,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
         let capture_edge=negative.as_ref().map(|a|a.edge());
         let at=Instant::now();
         let before_wait=gpu.thread_batch_ms();
-        // A fresh FilmLog is read-only until the suffix joins. Its
-        // flush may overlap the suffix, but even a late I/O failure aborts
-        // the export before checkpoint or FilmLog cache publication.
-        let mut suffix_pass = || render_tiles(&pipe,gpu,fields.as_ref(),&log_path,output,width,height,suffix_halo,suffix,edge.as_ref(),TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,film_log_cache.as_mut(),checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))),scan_sampler.as_mut());
-        let suffix_result = if let Some(writer)=log_writer.take() {
-            let mut synced=Ok(());
-            let mut ms=0.;
-            let result=rayon::in_place_scope(|scope| {
-                scope.spawn(|_| {
-                    let t=Instant::now();
-                    synced=writer.sync_all().map_err(io);
-                    ms=t.elapsed().as_secs_f64()*1000.;
-                });
-                suffix_pass()
-            });
-            if result.is_ok() { output_guard.keep=false; }
-            cancel(cancelled)?;
-            synced?;
-            stages.push(StageMetrics{stage:"in_log_sync",elapsed_ms:ms});
-            result
-        } else { suffix_pass() };
+        let suffix_result = render_tiles(&pipe,gpu,fields.as_ref(),&log_path,output,width,height,suffix_halo,suffix,edge.as_ref(),TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,film_log_cache.as_mut(),checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))),scan_sampler.as_mut());
         let (r,w)=match suffix_result {
             Err(error) if hit&&error.code=="FILMLOG_CACHE_CORRUPT"=>{
                 // render_tiles' owned output guard has removed every partial
@@ -2158,8 +2311,7 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
  #[test]
  fn packed_core_keeps_stride_and_exposure_and_rejects_overflow() {
     let path=std::env::temp_dir().join(format!("gpu-pack-check-{}",std::process::id()));
-    let mut out=OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-    out.set_len(6*5*12).unwrap();
+    let mut out=ExportOutputWriter::create(&path, 6, 5, true).unwrap();
     let tile=|| PackedCore {x:2,y:1,rgb:spektrafilm_gpu::ExportRgb {
         width:3,height:3,data:(0..27).map(|k| k as f32/3.).collect()}};
     let gain=2.0f64.powf(0.35);
@@ -2677,11 +2829,11 @@ fn export_impl(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Prof
   let root=std::env::temp_dir().join(format!("gpu-tile-io-{}",std::process::id()));fs::create_dir_all(&root).unwrap();
   let input=root.join("in.rgb");let output=root.join("out.rgb");let _=fs::remove_file(&output);
   let(w,h)=(13u32,11u32);let values:Vec<f32>=(0..w*h*3).map(|n|n as f32/100.).collect();fs::write(&input,values.iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-  let mut out=OpenOptions::new().write(true).create_new(true).open(&output).unwrap();let mut written=0;
+  let mut out=ExportOutputWriter::create(&output, w, h, false).unwrap();let mut written=0;
   for y in (0..h).step_by(4){for x in (0..w).step_by(5){let right=(x+5).min(w);let end=(y+4).min(h);let left=x.saturating_sub(2);let top=y.saturating_sub(2);let ew=(right+2).min(w)-left;let eh=(end+2).min(h)-top;
    let v=read_rect(&input,w,h,left,top,ew,eh).unwrap();let rendered=spektrafilm_math::image::ImageBuf::from_data(ew,eh,v.iter().map(|&v|spektrafilm_math::precision::from_f64(v as f64)).collect());
    written+=write_core(&mut out,&rendered,w,left,top,x,y,right,end,0.5,&mut||false,None,None).unwrap();
-  }}drop(out);assert_eq!(written,w as u64*h as u64*12);
+  }}let _ = out.into_file().unwrap();assert_eq!(written,w as u64*h as u64*12);
   assert_eq!(fs::read(&output).unwrap(),values.iter().flat_map(|v|(v*0.5).to_le_bytes()).collect::<Vec<_>>());
   assert!(read_rect(&input,w,h,12,0,2,1).is_err());assert!(read_rect(&input,w,h,0,10,1,2).is_err());
   let _=fs::remove_dir_all(root);

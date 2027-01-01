@@ -264,6 +264,7 @@ class BatchPreviewActivityHostTest {
                 layout()
                 assertFalse(session.active)
                 val keep = vm.batchPhotos.take(2).map { it.id }
+                val survivingView = root.findViewWithTag<View>("batch-photo:" + keep[1])
                 hold(2)
                 val delete = menu().findViewWithTag<View>("batch-thumbnail-delete")
                 assertTrue(delete.height >= host.bpDp(48))
@@ -273,6 +274,10 @@ class BatchPreviewActivityHostTest {
                 assertNull(menu())
                 assertEquals(keep, vm.batchPhotos.map { it.id })
                 assertEquals(src.cacheKey, vm.currentPhotoId)
+                assertTrue("Removing one of 3 photos must keep expanded strip open", vm.stripExpanded)
+                assertTrue("Expanded strip must stay visible without collapsing", strip.isShown && strip.height > 0)
+                assertSame("Surviving thumbnail views must stay in place to slide smoothly",
+                    survivingView, root.findViewWithTag<View>("batch-photo:" + keep[1]))
                 return
             }
             if (checkManagement) {

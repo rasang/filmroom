@@ -32,7 +32,7 @@ fn interp_channel(xq: f32, gamma_inv_c: f32, channel: u32) -> f32 {
     let xa_last = log_exposure[k - 1u] * gamma_inv_c;
 
     // Endpoint clamps — matches Python `fast_interp` behavior.
-    if xq <= xa0 {
+    if k < 2u || !(xq > xa0) {
         return density_curves[0u * 3u + channel];
     }
     if xq >= xa_last {
@@ -43,7 +43,7 @@ fn interp_channel(xq: f32, gamma_inv_c: f32, channel: u32) -> f32 {
         // Uniform grid fast path — direct index computation.
         let step = (xa_last - xa0) / f32(k - 1u);
         let t = (xq - xa0) / step;
-        let i = u32(floor(t));
+        let i = min(u32(max(floor(t), 0.0)), k - 2u);
         let frac = t - f32(i);
         let y0 = density_curves[i * 3u + channel];
         let y1 = density_curves[(i + 1u) * 3u + channel];
@@ -63,6 +63,7 @@ fn interp_channel(xq: f32, gamma_inv_c: f32, channel: u32) -> f32 {
             hi = mid;
         }
     }
+    lo = min(lo, k - 2u);
     let xa_lo = log_exposure[lo] * gamma_inv_c;
     let xa_hi = log_exposure[lo + 1u] * gamma_inv_c;
     let dx = xa_hi - xa_lo;

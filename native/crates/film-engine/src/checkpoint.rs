@@ -202,6 +202,7 @@ impl RollingOutput {
     }
 
     pub(crate) fn pending(&self, ready: u64) -> bool { self.done != ready }
+    pub(crate) fn done_bytes(&self) -> u64 { self.done }
 
     /// Bound the amount of non-interruptible work to at most one small
     /// chunk group per dispatch, irrespective of the full image size.
