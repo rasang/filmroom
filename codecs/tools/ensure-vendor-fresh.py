@@ -27,23 +27,23 @@ def fingerprint(vendor):
     return digest.hexdigest()
 
 
-def ensure(root, target_dir, target, profile, check=False):
-    vendor = root / 'vendor/rawler-0.7.2'
+def ensure_package(root, target_dir, target, profile, package, vendor_dir, check=False):
+    vendor = root / 'vendor' / vendor_dir
     if not (vendor / 'Cargo.toml').is_file():
-        raise RuntimeError('Expected checked-in rawler vendor directory missing')
+        raise RuntimeError(f'Expected checked-in {package} vendor directory missing')
     current = fingerprint(vendor)
-    stamp = target_dir / 'filmroom-vendor-stamps' / target / profile / 'rawler.json'
+    stamp = target_dir / 'filmroom-vendor-stamps' / target / profile / f'{package}.json'
     try:
         previous = json.loads(stamp.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         previous = {}
     changed = previous.get('sha256') != current
-    report = dict(package='rawler', target=target, profile=profile,
+    report = dict(package=package, target=target, profile=profile,
                   sha256=current, invalidated=changed, marker=str(stamp))
     if not changed:
         print(json.dumps(report))
         return 0
-    command = ['cargo', 'clean', '--manifest-path', str(root / 'Cargo.toml'), '-p', 'rawler']
+    command = ['cargo', 'clean', '--manifest-path', str(root / 'Cargo.toml'), '-p', package]
     if target != 'host':
         command += ['--target', target]
     if profile == 'release':
@@ -57,12 +57,21 @@ def ensure(root, target_dir, target, profile, check=False):
     subprocess.run(command, check=True, env={**os.environ, 'CARGO_TARGET_DIR': str(target_dir)})
     stamp.parent.mkdir(parents=True, exist_ok=True)
     pending = stamp.with_suffix('.pending')
-    pending.write_text(json.dumps(dict(sha256=current, package='rawler', target=target,
+    pending.write_text(json.dumps(dict(sha256=current, package=package, target=target,
                                        profile=profile, source=str(vendor),
                                        meaning='cache invalidated; build outcome not asserted'), indent=2) + '\n')
     pending.replace(stamp)
     print(json.dumps(report))
     return 0
+
+
+def ensure(root, target_dir, target, profile, check=False):
+    rc = 0
+    for package, vendor_dir in (('rawler', 'rawler-0.7.2'), ('jpeg-encoder', 'jpeg-encoder-0.7.1')):
+        code = ensure_package(root, target_dir, target, profile, package, vendor_dir, check=check)
+        if code != 0:
+            rc = code
+    return rc
 
 
 def main():

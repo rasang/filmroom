@@ -218,6 +218,22 @@ macro_rules! add_component {
     };
 }
 
+enum HuffmanTableRef {
+    Static(&'static HuffmanTable),
+    Owned(alloc::boxed::Box<HuffmanTable>),
+}
+
+impl core::ops::Deref for HuffmanTableRef {
+    type Target = HuffmanTable;
+    #[inline(always)]
+    fn deref(&self) -> &HuffmanTable {
+        match self {
+            HuffmanTableRef::Static(t) => t,
+            HuffmanTableRef::Owned(t) => t,
+        }
+    }
+}
+
 /// # The JPEG encoder
 pub struct Encoder<W: JfifWrite> {
     writer: JfifWriter<W>,
@@ -226,7 +242,7 @@ pub struct Encoder<W: JfifWrite> {
 
     components: Vec<Component>,
     quantization_tables: [QuantizationTableType; 2],
-    huffman_tables: [(HuffmanTable, HuffmanTable); 2],
+    huffman_tables: [(HuffmanTableRef, HuffmanTableRef); 2],
 
     sampling_factor: SamplingFactor,
     chroma_subsampling_method: ChromaSubsamplingMethod,
@@ -249,12 +265,12 @@ impl<W: JfifWrite> Encoder<W> {
     pub fn new(w: W, quality: u8) -> Encoder<W> {
         let huffman_tables = [
             (
-                HuffmanTable::default_luma_dc(),
-                HuffmanTable::default_luma_ac(),
+                HuffmanTableRef::Static(HuffmanTable::default_luma_dc_ref()),
+                HuffmanTableRef::Static(HuffmanTable::default_luma_ac_ref()),
             ),
             (
-                HuffmanTable::default_chroma_dc(),
-                HuffmanTable::default_chroma_ac(),
+                HuffmanTableRef::Static(HuffmanTable::default_chroma_dc_ref()),
+                HuffmanTableRef::Static(HuffmanTable::default_chroma_ac_ref()),
             ),
         ];
 
@@ -542,6 +558,11 @@ impl<W: JfifWrite> Encoder<W> {
                 return self.encode_image_internal::<_, AVX2Operations>(image);
             }
         }
+        #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+        {
+            return self.encode_image_internal::<_, crate::neon::NeonOperations>(image);
+        }
+        #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
         self.encode_image_internal::<_, DefaultOperations>(image)
     }
 
@@ -1238,8 +1259,8 @@ impl<W: JfifWrite> Encoder<W> {
             assert!(had_ac, "Missing AC data for table {}", table);
 
             self.huffman_tables[table as usize] = (
-                HuffmanTable::new_optimized(dc_freq),
-                HuffmanTable::new_optimized(ac_freq),
+                HuffmanTableRef::Owned(alloc::boxed::Box::new(HuffmanTable::new_optimized(dc_freq))),
+                HuffmanTableRef::Owned(alloc::boxed::Box::new(HuffmanTable::new_optimized(ac_freq))),
             );
         }
     }

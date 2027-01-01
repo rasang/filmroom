@@ -3,7 +3,7 @@
  * section K.3 Typical Huffman tables for 8-bit precision luminance and chrominance
  */
 
-use alloc::vec::Vec;
+use alloc::borrow::Cow;
 
 #[derive(Copy, Clone, Debug)]
 pub enum CodingClass {
@@ -66,32 +66,41 @@ static DEFAULT_CHROMA_AC_VALUES: [u8; 162] = [
 pub struct HuffmanTable {
     lookup_table: [(u8, u16); 256],
     length: [u8; 16],
-    values: Vec<u8>,
+    values: Cow<'static, [u8]>,
 }
 
+static DEFAULT_LUMA_DC_TABLE: HuffmanTable =
+    HuffmanTable::from_static(&DEFAULT_LUMA_DC_CODE_LENGTHS, &DEFAULT_LUMA_DC_VALUES);
+static DEFAULT_LUMA_AC_TABLE: HuffmanTable =
+    HuffmanTable::from_static(&DEFAULT_LUMA_AC_CODE_LENGTHS, &DEFAULT_LUMA_AC_VALUES);
+static DEFAULT_CHROMA_DC_TABLE: HuffmanTable =
+    HuffmanTable::from_static(&DEFAULT_CHROMA_DC_CODE_LENGTHS, &DEFAULT_CHROMA_DC_VALUES);
+static DEFAULT_CHROMA_AC_TABLE: HuffmanTable =
+    HuffmanTable::from_static(&DEFAULT_CHROMA_AC_CODE_LENGTHS, &DEFAULT_CHROMA_AC_VALUES);
+
 impl HuffmanTable {
-    pub fn new(length: &[u8; 16], values: &[u8]) -> HuffmanTable {
+    const fn from_static(length: &'static [u8; 16], values: &'static [u8]) -> HuffmanTable {
         HuffmanTable {
             lookup_table: create_lookup_table(length, values),
             length: *length,
-            values: values.to_vec(),
+            values: Cow::Borrowed(values),
         }
     }
 
-    pub fn default_luma_dc() -> HuffmanTable {
-        Self::new(&DEFAULT_LUMA_DC_CODE_LENGTHS, &DEFAULT_LUMA_DC_VALUES)
+    pub fn default_luma_dc_ref() -> &'static HuffmanTable {
+        &DEFAULT_LUMA_DC_TABLE
     }
 
-    pub fn default_luma_ac() -> HuffmanTable {
-        Self::new(&DEFAULT_LUMA_AC_CODE_LENGTHS, &DEFAULT_LUMA_AC_VALUES)
+    pub fn default_luma_ac_ref() -> &'static HuffmanTable {
+        &DEFAULT_LUMA_AC_TABLE
     }
 
-    pub fn default_chroma_dc() -> HuffmanTable {
-        Self::new(&DEFAULT_CHROMA_DC_CODE_LENGTHS, &DEFAULT_CHROMA_DC_VALUES)
+    pub fn default_chroma_dc_ref() -> &'static HuffmanTable {
+        &DEFAULT_CHROMA_DC_TABLE
     }
 
-    pub fn default_chroma_ac() -> HuffmanTable {
-        Self::new(&DEFAULT_CHROMA_AC_CODE_LENGTHS, &DEFAULT_CHROMA_AC_VALUES)
+    pub fn default_chroma_ac_ref() -> &'static HuffmanTable {
+        &DEFAULT_CHROMA_AC_TABLE
     }
 
     /// Generates an optimized huffman table as described in Section K.2
@@ -216,7 +225,7 @@ impl HuffmanTable {
         HuffmanTable {
             lookup_table: create_lookup_table(&length, &values),
             length,
-            values,
+            values: Cow::Owned(values),
         }
     }
 
@@ -237,51 +246,56 @@ impl HuffmanTable {
 }
 
 // Create huffman table code sizes as defined in Figure C.1
-fn create_sizes(code_lengths: &[u8; 16]) -> [u8; 256] {
+const fn create_sizes(code_lengths: &[u8; 16]) -> [u8; 256] {
     let mut sizes = [0u8; 256];
-
-    let mut k = 0;
-
-    for (i, &length) in code_lengths.iter().enumerate() {
-        for _ in 0..length {
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < 16 {
+        let mut j = 0u8;
+        let len = code_lengths[i];
+        while j < len {
             sizes[k] = (i + 1) as u8;
             k += 1;
+            j += 1;
         }
+        i += 1;
     }
-
     sizes
 }
 
 // Create huffman table codes as defined in Figure C.2
-fn create_codes(sizes: &[u8; 256]) -> [u16; 256] {
+const fn create_codes(sizes: &[u8; 256]) -> [u16; 256] {
     let mut codes = [0u16; 256];
-
-    let mut current_code = 0;
+    let mut current_code = 0u16;
     let mut current_size = sizes[0];
-
-    for (&size, code) in sizes.iter().take_while(|s| **s != 0).zip(codes.iter_mut()) {
+    let mut i = 0usize;
+    while i < 256 {
+        let size = sizes[i];
+        if size == 0 {
+            break;
+        }
         if current_size != size {
             let size_diff = size - current_size;
             current_code <<= size_diff as usize;
             current_size = size;
         }
-
-        *code = current_code;
+        codes[i] = current_code;
         current_code += 1;
+        i += 1;
     }
-
     codes
 }
 
 // Create huffman table codes as defined in Figure C.3
-fn create_lookup_table(code_length: &[u8; 16], values: &[u8]) -> [(u8, u16); 256] {
+const fn create_lookup_table(code_length: &[u8; 16], values: &[u8]) -> [(u8, u16); 256] {
     let sizes = create_sizes(code_length);
     let codes = create_codes(&sizes);
 
     let mut lookup_table = [(0u8, 0u16); 256];
-
-    for (i, &value) in values.iter().enumerate() {
-        lookup_table[value as usize] = (sizes[i], codes[i]);
+    let mut i = 0usize;
+    while i < values.len() {
+        lookup_table[values[i] as usize] = (sizes[i], codes[i]);
+        i += 1;
     }
 
     lookup_table

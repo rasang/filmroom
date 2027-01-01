@@ -3,11 +3,34 @@
 //! those entropy bytes in order under one full-height header. The serial
 //! encoder with the same restart interval is a byte-for-byte test oracle.
 use super::*;
-use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 const WORKERS: usize = 6;
 const MAX_PADDED_PIXELS: usize = 131_072;
-const MAX_BAND_BYTES: usize = 3 * 1024 * 1024;
+// 2 MiB easily holds any worst-case Q=100 band of <=131,072 pixels + ICC header
+// while keeping 6 * (1 MiB stack + 2 MiB band + 1.5 MiB raw) = 27 MiB <= 32 MiB
+// even for landscape 8192px-wide 50MP photos.
+const MAX_BAND_BYTES: usize = 2 * 1024 * 1024;
+const INITIAL_BAND_CAPACITY: usize = 256 * 1024;
+
+pub(super) fn shared_pool() -> Option<(&'static rayon::ThreadPool, usize)> {
+    static POOL: OnceLock<Option<(rayon::ThreadPool, usize)>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().ok()?.get().min(WORKERS);
+        if count < 2 {
+            return None;
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .stack_size(1024 * 1024)
+            .build()
+            .ok()?;
+        Some((pool, count))
+    })
+    .as_ref()
+    .map(|(pool, count)| (pool, *count))
+}
 
 // 4:4:4 has one MCU per 8x8 pixels. Even at the widest admitted edge, the
 // height is a multiple of eight and the DRI count fits in a u16.
@@ -20,16 +43,16 @@ fn layout(width: u16) -> (u16, u16) {
 struct Band {
     bytes: Vec<u8>,
     raw: Vec<u8>,
-    scan: usize,
-    clipped: u64,
 }
 
-impl Write for Band {
+struct BandWriter<'a>(&'a mut Vec<u8>);
+
+impl Write for BandWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > MAX_BAND_BYTES - self.bytes.len() {
+        if buf.len() > MAX_BAND_BYTES - self.0.len() {
             return Err(io::Error::other("JPEG band limit"));
         }
-        self.bytes.extend_from_slice(buf);
+        self.0.extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
@@ -73,33 +96,46 @@ pub(super) fn try_encode(
         u64::from(p.width) * u64::from(p.height) < 1_048_576 {
         return None;
     }
-    let count = std::thread::available_parallelism().ok()?.get().min(WORKERS);
-    if count < 2 { return None; }
+    let (pool, count) = shared_pool()?;
     let (rows, _) = layout(p.width as u16);
     let band_raw_bytes = usize::from(rows) * p.width as usize * 12;
-    // Reserve before touching the destination. Up to 6 workers with 1 MiB stacks,
-    // 3 MiB output bands, and optional reusable band-read buffers stay strictly <= 32 MiB.
-    let use_band_raw = count * (1024 * 1024 + MAX_BAND_BYTES + band_raw_bytes) <= 32 * 1024 * 1024;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(count)
-        .stack_size(1024 * 1024).build().ok()?;
+    // Reserve before touching the destination. Account for worker stacks (1 MiB each),
+    // up to 2x output bands per worker (MAX_BAND_BYTES each), 1 MiB BufWriter, and
+    // reusable band-read buffers strictly within the 32 MiB budget.
+    let use_band_raw = 1024 * 1024 + count * (1024 * 1024 + 2 * MAX_BAND_BYTES + band_raw_bytes) <= 32 * 1024 * 1024;
     let mut bands = Vec::with_capacity(count);
     for _ in 0..count {
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(MAX_BAND_BYTES).ok()?;
+        bytes.try_reserve_exact(INITIAL_BAND_CAPACITY).ok()?;
         let mut raw = Vec::new();
         if use_band_raw {
             raw.try_reserve_exact(band_raw_bytes).ok()?;
             raw.resize(band_raw_bytes, 0);
         }
-        bands.push(Band { bytes, raw, scan: 0, clipped: 0 });
+        bands.push(Band { bytes, raw });
     }
-    let mut buffered = BufWriter::with_capacity(64 * 1024, out);
-    let result = encode(&pool, &mut bands, input, &mut buffered, p, cancel, icc, progress)
+    let mut buffered = BufWriter::with_capacity(1024 * 1024, out);
+    let result = encode(pool, &mut bands, input, &mut buffered, p, cancel, icc, progress)
         .and_then(|clipped| {
             buffered.flush().map_err(|e| io_error(e, "encode"))?;
             Ok(clipped)
         });
     Some(result)
+}
+
+struct FinishedBand {
+    bytes: Vec<u8>,
+    scan: usize,
+    clipped: u64,
+}
+
+struct SharedState {
+    next_idx: usize,
+    written_idx: usize,
+    free_bufs: Vec<Vec<u8>>,
+    done: BTreeMap<usize, FinishedBand>,
+    err: Option<CodecError>,
+    stop: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -111,57 +147,177 @@ fn encode(
     let height = p.height as u16;
     let row_bytes = p.width as usize * 12;
     let total = usize::from(height.div_ceil(rows));
-    let mut clipped = 0;
-    let mut first = 0;
-    while first < total {
-        let n = bands.len().min(total - first);
-        pool.install(|| bands[..n].par_iter_mut().enumerate().try_for_each(|(i, band)| -> Result<()> {
-            if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "encode")); }
-            let band_idx = first + i;
-            let start = band_idx as u16 * rows;
-            let end = height.min(start + rows);
-            let band_len = usize::from(end - start) * row_bytes;
-            band.bytes.clear();
-            let reason = Rc::new(RefCell::new(None));
-            // Only band 0 emits the header + ICC profile; later bands discard
-            // everything before SOS, so skipping ICC avoids 500+ redundant copies.
-            let band_icc = if band_idx == 0 { Some(icc) } else { None };
-            // Pre-read the whole band in one pread syscall (16x fewer syscalls,
-            // zero mmap page faults, zero TLB shootdowns, zero per-band allocs).
-            let mut raw = std::mem::take(&mut band.raw);
-            let band_slice = if raw.len() >= band_len {
-                let offset = u64::from(start) * row_bytes as u64;
-                if let Err(e) = read_at_all(input, &mut raw[..band_len], offset) {
-                    band.raw = raw;
-                    return Err(io_error(e, "encode"));
+    let workers = bands.len().min(total).max(1);
+    let window = (workers * 2).min(total.max(1));
+
+    // Pre-populate recycled band output buffers (up to 2x workers in flight).
+    let mut free_bufs = Vec::with_capacity(window);
+    for b in bands.iter_mut().take(workers) {
+        free_bufs.push(std::mem::take(&mut b.bytes));
+    }
+    while free_bufs.len() < window {
+        let mut v = Vec::new();
+        if v.try_reserve_exact(INITIAL_BAND_CAPACITY).is_err() {
+            break;
+        }
+        free_bufs.push(v);
+    }
+    let effective_window = free_bufs.len().max(1);
+    let state = Mutex::new(SharedState {
+        next_idx: 0,
+        written_idx: 0,
+        free_bufs,
+        done: BTreeMap::new(),
+        err: None,
+        stop: false,
+    });
+    let work_cv = Condvar::new();
+    let done_cv = Condvar::new();
+
+    let mut clipped = 0u64;
+    let write_res: Result<()> = pool.in_place_scope(|s| {
+        for band in bands.iter_mut().take(workers) {
+            let raw_buf = &mut band.raw;
+            let state_ref = &state;
+            let work_cv_ref = &work_cv;
+            let done_cv_ref = &done_cv;
+            s.spawn(move |_| {
+                loop {
+                    let (band_idx, mut buf) = {
+                        let mut guard = state_ref.lock().unwrap();
+                        loop {
+                            if guard.stop || guard.next_idx >= total {
+                                return;
+                            }
+                            if cancel.load(Ordering::Relaxed) {
+                                guard.err.get_or_insert_with(|| err("CANCELLED", "encode"));
+                                guard.stop = true;
+                                work_cv_ref.notify_all();
+                                done_cv_ref.notify_all();
+                                return;
+                            }
+                            if guard.next_idx < guard.written_idx + effective_window {
+                                if let Some(b) = guard.free_bufs.pop() {
+                                    let idx = guard.next_idx;
+                                    guard.next_idx += 1;
+                                    break (idx, b);
+                                }
+                            }
+                            guard = work_cv_ref.wait(guard).unwrap();
+                        }
+                    };
+
+                    let start = band_idx as u16 * rows;
+                    let end = height.min(start + rows);
+                    let band_len = usize::from(end - start) * row_bytes;
+                    buf.clear();
+                    let reason = Rc::new(RefCell::new(None));
+                    // Only band 0 emits the header + ICC profile; later bands discard
+                    // everything before SOS, so skipping ICC avoids 500+ redundant copies.
+                    let band_icc = if band_idx == 0 { Some(icc) } else { None };
+                    let band_slice = if raw_buf.len() >= band_len {
+                        let offset = u64::from(start) * row_bytes as u64;
+                        if let Err(e) = read_at_all(input, &mut raw_buf[..band_len], offset) {
+                            let mut guard = state_ref.lock().unwrap();
+                            guard.err.get_or_insert_with(|| io_error(e, "encode"));
+                            guard.stop = true;
+                            guard.free_bufs.push(buf);
+                            work_cv_ref.notify_all();
+                            done_cv_ref.notify_all();
+                            return;
+                        }
+                        Some(&raw_buf[..band_len])
+                    } else {
+                        None
+                    };
+
+                    let mut writer = BandWriter(&mut buf);
+                    let encoded = encode_rows_with_band(
+                        input, band_slice, &mut writer, p, start..end,
+                        interval, cancel, reason, band_icc, &|_, _, _| {},
+                    )
+                    .and_then(|count| {
+                        let scan = fix_header(&mut buf, height, interval)?;
+                        Ok((count, scan))
+                    });
+
+                    let mut guard = state_ref.lock().unwrap();
+                    match encoded {
+                        Ok((count, scan)) => {
+                            guard.done.insert(band_idx, FinishedBand { bytes: buf, scan, clipped: count });
+                            done_cv_ref.notify_one();
+                        }
+                        Err(e) => {
+                            guard.err.get_or_insert(e);
+                            guard.stop = true;
+                            guard.free_bufs.push(buf);
+                            work_cv_ref.notify_all();
+                            done_cv_ref.notify_all();
+                            return;
+                        }
+                    }
                 }
-                Some(&raw[..band_len])
-            } else {
-                None
+            });
+        }
+
+        // Main thread writes finished bands strictly in order as soon as each completes,
+        // overlapping disk writes with ongoing worker encoding and zero batch barriers.
+        for expected in 0..total {
+            let finished = {
+                let mut guard = state.lock().unwrap();
+                loop {
+                    if let Some(e) = guard.err.take() {
+                        guard.stop = true;
+                        work_cv.notify_all();
+                        return Err(e);
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        guard.stop = true;
+                        work_cv.notify_all();
+                        return Err(err("CANCELLED", "encode"));
+                    }
+                    if let Some(b) = guard.done.remove(&expected) {
+                        break b;
+                    }
+                    guard = done_cv.wait(guard).unwrap();
+                }
             };
-            let count = encode_rows_with_band(
-                input, band_slice, band, p, start..end,
-                interval, cancel, reason, band_icc, &|_, _, _| {},
-            );
-            band.raw = raw;
-            band.clipped = count?;
-            band.scan = fix_header(&mut band.bytes, height, interval)?;
-            Ok(())
-        }))?;
-        for band in &bands[..n] {
-            if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "encode")); }
-            if first != 0 {
-                let rst = 0xd0 + ((first - 1) % 8) as u8;
-                out.write_all(&[0xff, rst]).map_err(|e| io_error(e, "encode"))?;
+
+            let write_band = (|| -> Result<()> {
+                if expected != 0 {
+                    let rst = 0xd0 + ((expected - 1) % 8) as u8;
+                    out.write_all(&[0xff, rst]).map_err(|e| io_error(e, "encode"))?;
+                }
+                let begin = if expected == 0 { 0 } else { finished.scan };
+                let end = finished.bytes.len() - if expected + 1 == total { 0 } else { 2 };
+                out.write_all(&finished.bytes[begin..end]).map_err(|e| io_error(e, "encode"))?;
+                Ok(())
+            })();
+
+            {
+                let mut guard = state.lock().unwrap();
+                guard.written_idx = expected + 1;
+                guard.free_bufs.push(finished.bytes);
+                if write_band.is_err() {
+                    guard.stop = true;
+                }
+                work_cv.notify_all();
             }
-            let begin = if first == 0 { 0 } else { band.scan };
-            first += 1;
-            let end = band.bytes.len() - if first == total { 0 } else { 2 };
-            out.write_all(&band.bytes[begin..end]).map_err(|e| io_error(e, "encode"))?;
-            clipped += band.clipped;
-            progress((first as u32 * u32::from(rows)).min(p.height), p.height, false);
+            write_band?;
+            clipped += finished.clipped;
+            progress(((expected + 1) as u32 * u32::from(rows)).min(p.height), p.height, false);
+        }
+        Ok(())
+    });
+
+    // Return recycled Vecs to bands (useful if caller reuses bands, as in tests).
+    let mut guard = state.into_inner().unwrap();
+    for b in bands.iter_mut() {
+        if let Some(buf) = guard.free_bufs.pop() {
+            b.bytes = buf;
         }
     }
+    write_res?;
     Ok(clipped)
 }
 
@@ -174,7 +330,7 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let cancel = AtomicBool::new(false);
         let path = std::env::temp_dir().join(format!("film-jpeg-bands-{}", std::process::id()));
-        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], raw: vec![], scan: 0, clipped: 0 }).collect();
+        let mut bands: Vec<_> = (0..3).map(|_| Band { bytes: vec![], raw: vec![] }).collect();
         for (w, h, quality, space) in [
             (513, 579, 95, "sRGB"), // wrap RST7, partial MCU and final worker group
             (1024, 256, 85, "Display P3"),
@@ -183,7 +339,7 @@ mod tests {
         ] {
             let p = ExportParams {
                 width: w, height: h, quality: Some(quality), format: "JPEG".into(),
-                output_color_space: space.into(), budget: Budget::default(),
+                output_color_space: space.into(), sync_output: true, budget: Budget::default(),
             };
             let icc = crate::output_color::OutputColorSpace::parse(space).unwrap().icc().unwrap();
             let mut seed = 7u32;

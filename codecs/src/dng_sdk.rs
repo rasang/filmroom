@@ -30,7 +30,11 @@ use std::{
 const MIB: u64 = 1024 * 1024;
 /// Fixed native overhead outside SDK pixel buffers (tables, tiles, XMP, libjxl).
 const BASE: u64 = 32 * MIB;
-const THREADS: u32 = 2;
+fn worker_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6) as u32)
+        .unwrap_or(2)
+}
 pub const DEVELOPMENT_POLICY: &str = "Adobe DNG SDK 1.7.1 build 2802: stage1-3 + dng_render camera profile, \
 BaselineExposure; linear sRGB float, no tone curve, no shadow ramp, headroom-v1";
 pub const DEVELOPMENT_POLICY_LENSFUN: &str = "Adobe DNG SDK 1.7.1 build 2802 + lensfun-v3: stage1-3 + dng_render \
@@ -540,13 +544,15 @@ fn plan_buffers(info: &Info, lensfun_warp: bool, heap: u64) -> (u64, u64) {
     if info.optical_flags & FLAG_STAGE3_WARP != 0 || lensfun_warp {
         let (hw, dw) = place(s3, heap - h3);
         // Lensfun warp may also hold up to one certified <=8.5 MiB tile buffer per worker.
-        let (ht1, dt1) = if lensfun_warp { place(9 * MIB, heap - h3 - hw) } else { (0, 0) };
-        let (ht2, dt2) = if lensfun_warp && THREADS > 1 {
-            place(9 * MIB, heap - h3 - hw - ht1)
-        } else {
-            (0, 0)
-        };
-        note(h3 + hw + ht1 + ht2, d3 + dw + dt1 + dt2);
+        let (mut ht, mut dt) = (0u64, 0u64);
+        if lensfun_warp {
+            for _ in 0..worker_threads() {
+                let (h, d) = place(9 * MIB, heap - h3 - hw - ht);
+                ht += h;
+                dt += d;
+            }
+        }
+        note(h3 + hw + ht, d3 + dw + dt);
         (h3, d3) = (hw, dw);
     }
 
@@ -674,7 +680,7 @@ pub fn decode(
             heap,
             disk,
             cancel.as_ptr() as *const u8,
-            THREADS,
+            worker_threads(),
             u32::from(b.profile_corrections),
             hooks_ptr,
             &mut result,
@@ -684,7 +690,9 @@ pub fn decode(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "develop"));
     }
-    out.sync_data().map_err(|e| io_error(e, "spool"))?;
+    // Decoded float RGB spools are ephemeral cache artifacts immediately consumed
+    // via mmap/pread in the same process; avoid a 150-300 ms synchronous fdatasync
+    // stall on 604 MiB UFS writes.
     guard.keep = true;
     Ok((probe, admission))
 }

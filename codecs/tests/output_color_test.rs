@@ -60,6 +60,7 @@ fn jpeg_and_tiff_embed_matching_profiles_and_transfer() {
                 format: format.into(),
                 quality: Some(100),
                 output_color_space: space.name().into(),
+                sync_output: true,
                 budget: Budget::default(),
             };
             let report = encode(&input, &output, &p, &AtomicBool::new(false)).unwrap();
@@ -134,6 +135,7 @@ fn unknown_color_space_fails_before_output_creation() {
         format: "TIFF16".into(),
         quality: None,
         output_color_space: "Bogus RGB".into(),
+        sync_output: true,
         budget: Budget::default(),
     };
     assert_eq!(

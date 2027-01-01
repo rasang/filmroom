@@ -13,7 +13,7 @@ fn main(){
  println!("cargo:rerun-if-changed=cpp/jxl/bridge.cpp");
  let jxl_object=out.join("film_jxl_bridge.o");
  let mut jxl=Command::new(&cxx);
- jxl.args(["-std=c++17","-O2","-fPIC","-fexceptions","-fvisibility=hidden","-fvisibility-inlines-hidden","-Wall","-Wextra","-Werror","-c","cpp/jxl/bridge.cpp","-o"]).arg(&jxl_object).arg("-I").arg(prefix.join("include"));run(jxl);
+ jxl.args(["-std=c++17","-O3","-fPIC","-fexceptions","-fvisibility=hidden","-fvisibility-inlines-hidden","-Wall","-Wextra","-Werror","-c","cpp/jxl/bridge.cpp","-o"]).arg(&jxl_object).arg("-I").arg(prefix.join("include"));run(jxl);
  let mut archive=Command::new(&ar);archive.arg("crs").arg(out.join("libfilm_jxl_bridge.a")).arg(jxl_object);run(archive);
  println!("cargo:rustc-link-search=native={}",prefix.join("lib").display());
  println!("cargo:rustc-link-search=native={}",out.display());
@@ -29,7 +29,7 @@ fn main(){
  println!("cargo:rerun-if-changed={}",dir.display());
  let mut sources:Vec<_>=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path()).collect();sources.sort();
  for p in sources {println!("cargo:rerun-if-changed={}",p.display());if p.extension().and_then(|x|x.to_str())!=Some("cpp"){continue;}
-  let o=out.join(p.file_name().unwrap()).with_extension("o");let mut c=Command::new(&cxx);c.args(["-std=c++17","-O2","-fPIC","-fexceptions","-fvisibility=hidden","-fvisibility-inlines-hidden","-fno-omit-frame-pointer","-Icpp/nikon_he","-c"]).arg(&p).arg("-o").arg(&o);run(c);objects.push(o);
+  let o=out.join(p.file_name().unwrap()).with_extension("o");let mut c=Command::new(&cxx);c.args(["-std=c++17","-O3","-fPIC","-fexceptions","-fvisibility=hidden","-fvisibility-inlines-hidden","-fno-omit-frame-pointer","-Icpp/nikon_he","-c"]).arg(&p).arg("-o").arg(&o);run(c);objects.push(o);
  }
  let mut c=Command::new(ar);c.arg("crs").arg(out.join("libfilm_he.a")).args(objects);run(c);
  println!("cargo:rustc-link-search=native={}",out.display());println!("cargo:rustc-link-lib=static=film_he");
@@ -68,7 +68,7 @@ fn build_dng_sdk(out:&std::path::Path,cxx:&str,ar:&str,target:&str,jxl:&std::pat
  let plat=if android{"-DqAndroid=1"}else{"-DqLinux=1"};
  let env=if android{"-DANDROID_ENV=1"}else{"-DUNIX_ENV=1"};
  let resource=xt.join(if android{"XMPCore/resource/android"}else{"XMPCore/resource/linux"});
- let common:Vec<String>=["-O2","-fPIC","-fexceptions","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-w"].iter().map(|s|s.to_string()).collect();
+ let common:Vec<String>=["-O3","-fPIC","-fexceptions","-ffunction-sections","-fdata-sections","-fvisibility=hidden","-w"].iter().map(|s|s.to_string()).collect();
  let xmp_defs:Vec<String>=[env,"-DXMP_StaticBuild=1","-DHAVE_EXPAT_CONFIG_H=1","-DXML_STATIC=1","-DENABLE_CPP_DOM_MODEL=0","-DAdobePrivate=0","-DXMP_64=1","-DBUILDING_XMPCORE_LIB=1","-DBUILDING_XMPCORE_AS_STATIC=1","-DXMP_COMPONENT_INT_NAMESPACE=AdobeXMPCore_Int"].iter().map(|s|s.to_string()).collect();
  let inc=|p:&std::path::Path|format!("-I{}",p.display());
  let xmp_inc=vec![inc(&xt),inc(&xt.join("public/include")),inc(&expat),inc(&expat.parent().unwrap()),inc(&xt.join("third-party/zuid/interfaces")),inc(&xt.join("build")),inc(&resource),inc(&shim)];
