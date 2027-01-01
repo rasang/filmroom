@@ -29,6 +29,10 @@ pub struct ExportParams {
     pub output_color_space: String,
     #[serde(default = "default_sync_output")]
     pub sync_output: bool,
+    /// For JPEG/R only: clip scene-linear channels before SDR transfer, exactly
+    /// as the old Kotlin pass did when writing the intermediate RGB file.
+    #[serde(default)]
+    pub sdr_ceiling: Option<f32>,
     #[serde(flatten)]
     pub budget: Budget,
 }
@@ -116,6 +120,10 @@ fn read_at_all(f: &File, mut b: &mut [u8], mut offset: u64) -> io::Result<()> {
 pub type EncodeProgress<'a> = &'a dyn Fn(u32, u32, bool);
 #[path = "jpeg_quantizer.rs"]
 mod jpeg_quantizer;
+#[path = "png_rows.rs"]
+pub(crate) mod png_rows;
+#[path = "tiff_quantizer.rs"]
+mod tiff_quantizer;
 
 struct JpegRows<'a> {
     file: &'a File,
@@ -123,6 +131,7 @@ struct JpegRows<'a> {
     width: u16,
     height: u16,
     first_row: u16,
+    ceiling: f32,
     row: RefCell<Vec<u8>>,
     cancel: &'a AtomicBool,
     reason: Reason,
@@ -190,32 +199,39 @@ impl ImageBuffer for JpegRows<'_> {
         // each plane once and only fill its new suffix, keeping prior rows.
         let [luma, blue, red, _] = buffers;
         let n = usize::from(self.width);
-        let (a, b, d) = (luma.len(), blue.len(), red.len());
-        luma.resize(a + n, 0);
-        blue.resize(b + n, 0);
-        red.resize(d + n, 0);
-        for (((pix, y_out), cb_out), cr_out) in row_slice.chunks_exact(12)
-            .zip(&mut luma[a..])
-            .zip(&mut blue[b..])
-            .zip(&mut red[d..])
-        {
+        // Reserve the suffix once. Only commit its length after all elements
+        // have been initialized, including the tail of a partial MCU.
+        luma.reserve(n);
+        blue.reserve(n);
+        red.reserve(n);
+        let (ys, cbs, crs) = (luma.spare_capacity_mut(), blue.spare_capacity_mut(), red.spare_capacity_mut());
+        assert_eq!(row_slice.len(), n * 12);
+        for (index, pix) in row_slice.chunks_exact(12).enumerate() {
             let mut c = [0u8; 3];
-            for i in 0..3 {
-                let v = f32::from_le_bytes(pix[i * 4..i * 4 + 4].try_into().unwrap());
-                // Positive IEEE 754 bits are ordered. Negative values (including
-                // -0), infinities and NaNs also enter the exceptional path.
-                if v.to_bits() > 1f32.to_bits() {
-                    if !v.is_finite() {
-                        *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
-                    }
-                    clipped += u64::from(v != 0.);
+            for (sample, dst) in pix.chunks_exact(4).zip(&mut c) {
+                let mut v = f32::from_le_bytes(sample.try_into().unwrap());
+                // Never silently clamp NaN or infinity to the JPEG/R ceiling.
+                if v.to_bits() > 1f32.to_bits() && !v.is_finite() {
+                    *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
                 }
-                c[i] = self.quantizer.byte(v);
+                if v > self.ceiling {
+                    v = self.ceiling;
+                }
+                clipped += u64::from(v < 0.0 || v > 1.0);
+                *dst = self.quantizer.byte(v);
             }
             let (y, cb, cr) = rgb_to_ycbcr(c[0], c[1], c[2]);
-            *y_out = y;
-            *cb_out = cb;
-            *cr_out = cr;
+            ys[index].write(y);
+            cbs[index].write(cb);
+            crs[index].write(cr);
+        }
+        // SAFETY: both row sources are exactly width * 12 bytes, one new
+        // initialized u8 in each reserved plane per pixel. No earlier return
+        // or fallible operation between the loop and these length updates.
+        unsafe {
+            luma.set_len(luma.len() + n);
+            blue.set_len(blue.len() + n);
+            red.set_len(red.len() + n);
         }
         drop(row_guard);
         if count_clipping { *self.clipped.borrow_mut() += clipped; }
@@ -282,6 +298,7 @@ fn encode_rows_with_band(
         band_bytes,
         width: p.width as u16,
         first_row: range.start,
+        ceiling: p.sdr_ceiling.unwrap_or(f32::MAX),
         height: range.end - range.start,
         row: RefCell::new(if band_bytes.is_some() { Vec::new() } else { vec![0; p.width as usize * 12] }),
         cancel,
@@ -303,7 +320,11 @@ fn encode_rows_with_band(
             .add_icc_profile(profile)
             .map_err(|_| err("ENCODE_FAILED", "encode"))?;
     }
-    let r = encoder.encode_image(rows);
+    let r = if icc.is_none() {
+        encoder.encode_restart_band(rows)
+    } else {
+        encoder.encode_image(rows)
+    };
     if let Some(e) = reason.borrow_mut().take() {
         return Err(e);
     }
@@ -338,6 +359,9 @@ fn tiff16(
     let mut writer = BufWriter::with_capacity(1024 * 1024, writer);
     let color_space = crate::output_color::OutputColorSpace::parse(&p.output_color_space)?;
     let pool = parallel::shared_pool();
+    // Small thumbnails do not amortize building the full 16-bit transfer.
+    let quantizer = (u64::from(p.width) * u64::from(p.height) >= 1_048_576)
+        .then(|| tiff_quantizer::Quantizer::get(color_space));
     let result = (|| -> Result<u64> {
         let mut encoder = ::tiff::encoder::TiffEncoder::new(&mut writer).map_err(tiff_error)?;
         let mut image = encoder
@@ -374,7 +398,10 @@ fn tiff16(
                     }
                     *slot = 65535;
                 } else {
-                    *slot = (color_space.encode(v) * 65535.0).round() as u16;
+                    *slot = match quantizer {
+                        Some(q) => q.word(v),
+                        None => (color_space.encode(v) * 65535.0).round() as u16,
+                    };
                 }
             }
             Ok(local_clipped)
@@ -445,6 +472,9 @@ pub fn encode_with_progress(
         "TIFF16" => ("TIFF16", "image/tiff", 16),
         _ => return Err(err("UNSUPPORTED_FORMAT", "admission")),
     };
+    if p.sdr_ceiling.is_some_and(|v| format != "JPEG" || !v.is_finite() || v <= 0.0) {
+        return Err(err("INVALID_INPUT", "admission"));
+    }
     if p.quality.is_some_and(|q| q == 0 || q > 100) {
         return Err(err("INVALID_INPUT", "admission"));
     }

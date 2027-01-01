@@ -183,6 +183,7 @@ impl<W: JfifWrite> JfifWriter<W> {
         }
     }
 
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u32, size: u8) -> Result<(), EncodingError> {
         let size = size as i8;
         let value = value as usize;
@@ -360,6 +361,34 @@ impl<W: JfifWrite> JfifWriter<W> {
         end: usize,
         ac_table: &HuffmanTable,
     ) -> Result<(), EncodingError> {
+        // Sparse baseline blocks. Build the mask in independent groups so
+        // the compiler can generate vector comparisons without 63 branches.
+        if start == 1 && end == 64 && block.data[56..] == [0; 8] {
+            let mut mask = 0u64;
+            for (chunk, values) in block.data[..56].chunks_exact(8).enumerate() {
+                let mut bits = 0u8;
+                for (bit, &v) in values.iter().enumerate() {
+                    bits |= u8::from(v != 0) << bit;
+                }
+                mask |= (bits as u64) << (chunk * 8);
+            }
+            mask &= !1;
+            let mut next = 1;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let mut zeros = i - next;
+                while zeros >= 16 {
+                    self.huffman_encode(0xF0, ac_table)?;
+                    zeros -= 16;
+                }
+                let (size, value) = get_code(block.data[i]);
+                self.huffman_encode_value(size, ((zeros as u8) << 4) | size, value, ac_table)?;
+                next = i + 1;
+            }
+            if next < end { self.huffman_encode(0x00, ac_table)?; }
+            return Ok(());
+        }
         let mut zero_run = 0;
 
         for &value in &block.data[start..end] {
