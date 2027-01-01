@@ -303,6 +303,38 @@ class EncodedExportQueueHostTest {
             run(f,format);assertEquals(2,f.processor.renders);assertSettled(f,3)
         }
     }
+    @Test fun restoredJobsPinOneSpoolAcrossEditorRemovalCancelAndRetry()=runBlocking {
+        val f=setup()
+        val sourceDir=File(f.app.cacheDir,"photo-sources").apply { mkdirs() }
+        val spool=File(sourceDir,"raw-source-${java.util.UUID.randomUUID()}.rgb").apply { writeBytes(ByteArray(48)) }
+        val record=RawDevelopmentCache.recordFile(spool).apply { writeText("policy") }
+        val jobs=List(2) {
+            ExportJob(ExportJobStore.newId(),System.currentTimeMillis(),EditorState(),2,2,
+                ExportFormat.JPEG,95,state=ExportJobState.PAUSED,borrowedSourceSpool=spool.name,
+                photoMetadata=f.source.photoMetadata.toJson()).also { job ->
+                f.queue.store.directory(job.id).mkdirs()
+                f.queue.store.update(job)
+            }
+        }
+        val root=f.queue.store.root
+        assertEquals(setOf(spool.name),ExportJobStore.retainedBorrowedSpools(root) { dir,name ->
+            RawDevelopmentCache.retainForExport(dir,File(sourceDir,name))
+        })
+        // A restored editor source has no readers of its own. Reopening the queue
+        // is idempotent and must not release another job's persistent pin.
+        val source=PhotoSource(f.source.localFile,"private","image/dng",2,2,6,linearFile=spool)
+        source.discardVariantSpoolWhenUnused()
+        assertTrue(spool.exists())
+        val queue=ExportQueue(f.app,f.processor,repository=f.repository)
+        queue.cancel(jobs[0].id)
+        assertTrue(spool.exists())
+        queue.retry(jobs[1].id)
+        queue.runPending {}
+        assertEquals(ExportJobState.COMPLETED, queue.store.get(jobs[1].id)?.state)
+        assertFalse(spool.exists())
+        assertFalse(record.exists())
+    }
+
     @Test fun retryReleasesAbandonedGpuOutputBeforeStorageAdmission() = runBlocking {
         val f = setup()
         val job = f.queue.enqueue(f.source, EditorState(), ExportFormat.JPEG, null, 95)

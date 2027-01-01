@@ -655,6 +655,28 @@ class DirectOriginalHostTest {
             assertNull(exit,f.view.visibleGestureAtMs())
         }
     }
+    @Test fun visibleDemandWaitsForQueueTailAndRetirementCancelsRetry() = runBlocking {
+        for (retire in listOf(false,true)) Fixture().use { f ->
+            f.view.restoreViewerState(floatArrayOf(4f,.5f,.5f))
+            val failures=mutableListOf<DetailFailure>()
+            val c=EditorDetailController(f.fake,f.view.viewport,{},originalFailed={failures+=it},awaitIdle={true})
+            try {
+                dev.filmroom.engine.ExportWorkAdmissions.withQueueActivity {
+                    f.fake.openFailure=DetailUnavailable("WORKER_BUSY")
+                    c.bind(f.source,f.params,true,originalGrid=true,directOriginal=true)
+                    advance(1200)
+                    assertEquals(1,f.fake.openCalls)
+                    assertTrue(failures.isEmpty())
+                    f.fake.openFailure=null
+                    if(retire)c.close()
+                }
+                advance(600)
+                assertEquals(if(retire)1 else 2,f.fake.openCalls)
+                assertTrue(failures.isEmpty())
+                if(!retire)assertNotNull(c.key)
+            } finally { if(!retire)c.close() }
+        }
+    }
     @Test fun transientContentionUsesReleaseNotificationsAndCapsRetries() {
         for(stuck in listOf(false,true))Fixture().use { f->
             f.view.restoreViewerState(floatArrayOf(4f,.5f,.5f))

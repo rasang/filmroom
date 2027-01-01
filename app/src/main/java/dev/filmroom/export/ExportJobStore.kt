@@ -343,7 +343,7 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
         fun newId()=UUID.randomUUID().toString()
         private fun validId(id:String)=runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false)
         /** Collect validated borrowed linear spool basenames needed by non-terminal or resumable jobs. */
-        internal fun retainedBorrowedSpools(root:File):Set<String> {
+        internal fun retainedBorrowedSpools(root:File, pin:(File,String)->Unit = {_,_->}):Set<String> {
             val path=root.toPath()
             if(!java.nio.file.Files.isDirectory(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))return emptySet()
             val out=hashSetOf<String>()
@@ -354,7 +354,10 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
                 val job=runCatching { decode(AtomicFile(manifest).openRead().bufferedReader().use{it.readText()}) }.getOrNull() ?: return@forEach
                 val spool=job.borrowedSourceSpool ?: return@forEach
                 val retains=job.inputReady && ((job.state!=ExportJobState.COMPLETED && job.state!=ExportJobState.CANCELLED) || job.retainedBatchInput)
-                if(retains && BORROWABLE_LINEAR_SPOOL.matches(spool)) out.add(spool)
+                if(job.id==dir.name && retains && BORROWABLE_LINEAR_SPOOL.matches(spool)) {
+                    pin(dir,spool)
+                    out.add(spool)
+                }
             }
             return out
         }

@@ -64,9 +64,37 @@ internal object RawDevelopmentCache {
         }
     }
 
-    /** Only the owner of the spool may delete it and its matching record. */
+    // A PhotoSource lease only survives as long as that instance. Jobs are also
+    // pinned by their durable directory identity BEFORE the editor can restore
+    // an independent PhotoSource pointing at the same immutable spool.
+    private val exports = mutableMapOf<File, File>()
+    private val pendingDeletion = mutableSetOf<File>()
+    private fun key(file:File) = file.absoluteFile.normalize()
+
+    @Synchronized
+    fun retainForExport(jobDir: File, raw: File, orphan: Boolean = false) {
+        val file = key(raw)
+        val job = key(jobDir)
+        check(exports[job]?.let { it == file } != false)
+        exports[job] = file
+        if (orphan) pendingDeletion.add(file)
+    }
+
+    @Synchronized
+    fun releaseExport(jobDir: File) {
+        val file = exports.remove(key(jobDir)) ?: return
+        if (file in pendingDeletion) delete(file)
+    }
+
+    @Synchronized
     fun delete(raw: File) {
-        recordFile(raw).delete()
-        raw.delete()
+        val file = key(raw)
+        if (file in exports.values) {
+            pendingDeletion.add(file)
+            return
+        }
+        pendingDeletion.remove(file)
+        recordFile(file).delete()
+        file.delete()
     }
 }

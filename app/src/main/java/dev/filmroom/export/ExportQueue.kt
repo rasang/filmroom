@@ -136,7 +136,19 @@ class ExportQueue internal constructor(private val context:Context,private val p
     private val borrowedInputs=java.util.concurrent.ConcurrentHashMap<String,BorrowedInput>()
     private val pendingTrashJobs=java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
     private val captureScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
-    init {val app=context.applicationContext;BorderCatalog.initialize(app.assets){NativeWorkReservations.snapshot(app)};jobs.value.filter{it.terminal}.forEach{cleanup(it.id)};sweepCleanupTrashAsync()}
+    init {
+        val app=context.applicationContext
+        BorderCatalog.initialize(app.assets){NativeWorkReservations.snapshot(app)}
+        jobs.value.filter { it.inputReady && (!it.terminal || it.retainedAfterStop) }.forEach { job ->
+            resolveBorrowedLinear(job)?.let { RawDevelopmentCache.retainForExport(store.directory(job.id),it) }
+        }
+        jobs.value.filter{it.terminal}.forEach{cleanup(it.id)}
+        sweepCleanupTrashAsync()
+    }
+    private fun releaseBorrowed(id:String) {
+        try { borrowedInputs.remove(id)?.lease?.close() }
+        finally { RawDevelopmentCache.releaseExport(store.directory(id)) }
+    }
     private fun isBorrowableLinearSpool(file:File):Boolean = runCatching {
         val path=file.toPath()
         if(Files.isSymbolicLink(path) || !file.isFile)return@runCatching false
@@ -307,8 +319,9 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         kind!="ENCODED" && source.linearFile!=null && isBorrowableLinearSpool(sourceFile)) {
                         val lease=runCatching { source.retainDetailSource() }.getOrNull()
                         if (lease!=null) {
-                            if (ExportSnapshotCopy.fileKey(sourceFile)==sourceKey && sourceFile.length()==bytes) {
+                            if (sourceKey!=null && ExportSnapshotCopy.fileKey(sourceFile)==sourceKey && sourceFile.length()==bytes) {
                                 borrowedInputs[id]=BorrowedInput(sourceFile,lease)
+                                RawDevelopmentCache.retainForExport(dir,sourceFile)
                                 effectiveSnapshot=sourceFile
                                 borrowedSpoolName=sourceFile.name
                                 borrowed=true
@@ -387,7 +400,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }
             } catch(t:Throwable) {
                 if(!durable)withContext(NonCancellable) {
-                    borrowedInputs.remove(id)?.lease?.close()
+                    releaseBorrowed(id)
                     synchronized(timings){timings.remove(id)}
                     timing.stopped(if(t is CancellationException)Outcome.CANCELLED else Outcome.FAILED)
                     if(accepted){snapshot.delete();RawSourcePreviewStore.clear(dir);runCatching{store.change(id){old->if(old.terminal)old else if(stop?.get()==true)old.copy(state=ExportJobState.CANCELLED,message=null,messageUi=null) else old.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_e56de4bd4f96),messageUi=UiMessage.of(R.string.text_e56de4bd4f96))}}}
@@ -407,7 +420,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
         store.beginHistory(targets.filter{it.id!=activeId && !captures.containsKey(it.id)},deletePhotos)
     }}}
     suspend fun removeHistoryRecord(op:ExportHistoryOperation,snapshot:ExportHistorySnapshot):Boolean=withContext(Dispatchers.IO){storageLock.withLock{synchronized(activeLock){
-        if(snapshot.id==activeId || captures.containsKey(snapshot.id))false else store.removeHistoryRecord(op,snapshot).also{if(it){borrowedInputs.remove(snapshot.id)?.lease?.close();ExportPresentationStore.clear(context,snapshot.id)}}
+        if(snapshot.id==activeId || captures.containsKey(snapshot.id))false else store.removeHistoryRecord(op,snapshot).also{if(it){releaseBorrowed(snapshot.id);ExportPresentationStore.clear(context,snapshot.id)}}
     }}}
     suspend fun restoreHistoryReservation(op:ExportHistoryOperation):Boolean=withContext(Dispatchers.IO){storageLock.withLock{synchronized(activeLock){
         if(op.remaining.any{it.id==activeId || captures.containsKey(it.id)})false else store.restoreHistoryReservation(op)
@@ -1096,7 +1109,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
             }
         }
         if (retained == null) {
-            borrowedInputs.remove(id)?.lease?.close()
+            releaseBorrowed(id)
         }
         val dir=store.directory(id)
         val scanFile=if(current?.state==ExportJobState.COMPLETED)ScanPreviewStore.select(dir)?.name else null
