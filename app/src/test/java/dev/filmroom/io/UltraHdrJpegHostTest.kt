@@ -330,6 +330,32 @@ class UltraHdrJpegHostTest {
         }
     }
 
+    @Test fun fusedNegativeExposureIsByteIdenticalToMaterializedSdr() {
+        val w=127
+        val h=31
+        val ev=-1.37
+        val clip=UltraHdrJpeg.referenceWhite(ev)
+        val pixels=ByteBuffer.allocate(w*h*12).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(w*h*3) { i -> pixels.putFloat(when(i%7) {
+            0 -> -0.1f
+            1 -> clip
+            2 -> java.lang.Math.nextDown(clip)
+            3 -> java.lang.Math.nextUp(clip)
+            else -> (i%83)/29f
+        }) }
+        val scan=files.newFile().apply { writeBytes(pixels.array()) }
+        val sdr=files.newFile()
+        UltraHdrJpeg.writeSdrSource(scan,sdr,w,h,ev,{}){}
+        for(space in OutputColorSpace.entries) {
+            val old=files.newFile()
+            val fused=files.newFile()
+            val expected=UltraHdrJpeg.encodeGainMap(sdr,scan,w,h,space,old,{},clip){}
+            val actual=UltraHdrJpeg.encodeGainMap(scan,scan,w,h,space,fused,{},clip,sdrCeiling=clip){}
+            assertEquals(expected,actual)
+            assertArrayEquals(old.readBytes(),fused.readBytes())
+        }
+    }
+
     private fun linear(width: Int, height: Int, brightness: (Int) -> Float): File {
         val pixels = ByteBuffer.allocate(width * height * 12).order(ByteOrder.LITTLE_ENDIAN)
         repeat(height) { for (x in 0 until width) repeat(3) { pixels.putFloat(brightness(x)) } }

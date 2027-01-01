@@ -51,6 +51,7 @@ class EncodedExportQueueHostTest {
     private class Api:CodecNativeApi {
         override val available=true
         var calls=0;var legacy=false;var invalid=false
+        var ceiling:Float?=null
         override fun nativeCreate(root:String)=1L
         override fun nativeCancel(handle:Long){}
         override fun nativeDestroy(handle:Long){}
@@ -58,6 +59,7 @@ class EncodedExportQueueHostTest {
         override fun nativeDecode(handle:Long,input:String,output:String,budget:String)="{}"
         override fun nativeEncode(handle:Long,input:String,output:String,parameters:String):String {
             calls++;val p=JSONObject(parameters);val format=p.getString("format")
+            ceiling=if(p.has("sdrCeiling"))p.getDouble("sdrCeiling").toFloat() else null
             val bytes=if(format=="JPEG")jpeg()else tiff()
             File(output).writeBytes(bytes)
             if(legacy)return "{\"ok\":true}"
@@ -90,6 +92,17 @@ class EncodedExportQueueHostTest {
         return f.queue.store.get(item.id)!!.also{assertEquals(it.message,ExportJobState.COMPLETED,it.state)}
     }
     private fun bytes(f:Fixture,job:ExportJob)=File(f.app.cacheDir,"provider-${android.net.Uri.parse(job.mediaUri).lastPathSegment}.bin").readBytes().also{assertTrue("Published ${job.format} row must retain encoded bytes after thumbnail read",it.isNotEmpty())}
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun untouchedNegativeEvHdrSendsExactlyOneNativeCeiling()=runBlocking {
+        val f=setup()
+        run(f,ExportFormat.ULTRA_HDR,EditorState(brightness=-1f,outputGamut=false))
+        assertEquals(.5f,checkNotNull(f.api.ceiling),0f)
+        assertEquals(1,f.processor.hdrRenders)
+        assertEquals(0,f.processor.renders)
+        run(f,ExportFormat.ULTRA_HDR,EditorState(brightness=0f,outputGamut=false))
+        assertNull(f.api.ceiling)
+    }
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun hdrRoundTripsThroughTheQueueAsItsOwnJpegFormat()=runBlocking {

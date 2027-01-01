@@ -198,7 +198,10 @@ internal object UltraHdrJpeg {
     fun encodeGainMap(sdr: File, hdr: File, width: Int, height: Int, colorSpace: OutputColorSpace,
                       jpeg: File, checkActive: () -> Unit, referenceWhite: Float = 1f,
                       restoreAboveReferenceWhiteOnly: Boolean = false, photoMask: BooleanArray? = null,
-                      onRow: (Int) -> Unit): GainRange {
+                      sdrCeiling: Float? = null, onRow: (Int) -> Unit): GainRange {
+        val clip = sdrCeiling ?: 1f
+        require(clip > 0f && clip <= 1f)
+        require(sdrCeiling == null || (sdr == hdr && clip == referenceWhite && !restoreAboveReferenceWhiteOnly && photoMask == null))
         require(referenceWhite > 0f && referenceWhite <= 1f)
         val byteCount = LinearRgb.byteCount(width, height)
         require(sdr.length() == byteCount && hdr.length() == byteCount)
@@ -254,9 +257,9 @@ internal object UltraHdrJpeg {
                             val hr = extended[pos]
                             val hg = extended[pos + 1]
                             val hb = extended[pos + 2]
-                            val r = baseR.coerceIn(0f, 1f)
-                            val g = baseG.coerceIn(0f, 1f)
-                            val b = baseB.coerceIn(0f, 1f)
+                            val r = baseR.coerceIn(0f, clip)
+                            val g = baseG.coerceIn(0f, clip)
+                            val b = baseB.coerceIn(0f, clip)
                             val sdrY = rY * r + gY * g + bY * b
                             val hdrY = if (single && r == baseR && g == baseG && b == baseB) sdrY
                                 else rY * hr.coerceAtLeast(0f) + gY * hg.coerceAtLeast(0f) + bY * hb.coerceAtLeast(0f)

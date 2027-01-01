@@ -75,10 +75,14 @@ class PhotoCodecs(private val root: File, private val api:CodecNativeApi=NativeC
             api.nativeProbe(handle,input.canonicalPath,request.toString())
         }
     }
-    suspend fun encode(input: File, output: File, width: Int, height: Int, format: String, quality: Int, outputColorSpace:String="sRGB",syncOutput:Boolean=true,onProgress:CodecEncodeProgress?=null): JSONObject {
+    suspend fun encode(input: File, output: File, width: Int, height: Int, format: String, quality: Int, outputColorSpace:String="sRGB",syncOutput:Boolean=true,sdrCeiling:Float?=null,onProgress:CodecEncodeProgress?=null): JSONObject {
         val scope=withContext(Dispatchers.IO){CodecExportScope.select(root,exportJobsRoot,input,output)}
         val request=budget().put("width",width).put("height",height).put("format",format).put("quality",quality).put("outputColorSpace",outputColorSpace).apply {
             if(!syncOutput) put("syncOutput",false)
+            if(sdrCeiling!=null) {
+                require(format=="JPEG" && sdrCeiling>0f && sdrCeiling<=1f)
+                put("sdrCeiling",sdrCeiling.toDouble())
+            }
         }
         val reservedBytes=request.getLong("memoryBudgetMiB")*NativeMemoryPolicy.MIB
         return execute(heavyBytes=reservedBytes,operationRoot=scope,failureReason=PhotoException.Reason.EXPORT) { handle ->

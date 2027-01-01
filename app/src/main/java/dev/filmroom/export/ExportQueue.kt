@@ -622,7 +622,12 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 }else null
                 val generatedHdr=ultraHdr && cameraGain==null
                 val separateHdrRender=generatedHdr && initial.parameters.outputGamut && initial.parameters.outputColorSpace=="sRGB"
-                val needsSdrSource=generatedHdr && !separateHdrRender && (hasPresentation || initial.parameters.brightness<0f)
+                // Clip before any presentation transform. Only an untouched
+                // single-render scan can share this exact input between the
+                // gain map reader and the JPEG encoder.
+                val sdrCeiling=if(generatedHdr && !separateHdrRender && !hasPresentation && initial.parameters.brightness<0f)
+                    UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()) else null
+                val needsSdrSource=generatedHdr && !separateHdrRender && hasPresentation
                 val gainDimensions=if(ultraHdr)cameraGain?.dimensions(initial.outputWidth,initial.outputHeight)
                     ?: UltraHdrJpeg.gainMapDimensions(initial.outputWidth,initial.outputHeight) else null
                 val sourceHasher=EncodedSourceHash(initial.inputKind,
@@ -883,7 +888,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         }
                     }
                 } ?: baseSource
-                if (initial.liveEffect == null && initial.parameters.outputColorSpace == "sRGB") {
+                if (initial.liveEffect == null && sdrCeiling==null && initial.parameters.outputColorSpace == "sRGB") {
                     finalLinearPreviewSource = encodingInput
                 }
                 if(hasComposition){
@@ -939,6 +944,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         ?: finalCrop?.let(CropCompositor::map) else null,
                     hdrReferenceWhite=UltraHdrJpeg.referenceWhite(initial.parameters.brightness.toDouble()),
                     hdrRestoreAboveReferenceWhiteOnly=separateHdrRender,
+                    sdrCeiling=sdrCeiling,
                     hdrPhotoMask=hdrPhotoMask,
                     onEncodedPayload={encoded->
                         val sourceDigest=coldDigest?.await() ?: lookupDigest

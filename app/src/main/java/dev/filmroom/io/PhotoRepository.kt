@@ -597,10 +597,11 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         }finally{if(!completed)target.delete()}
     }
 
-    internal suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrReferenceWhite:Float=1f,hdrRestoreAboveReferenceWhiteOnly:Boolean=false,hdrPhotoMask:BooleanArray?=null,cameraHdr:CameraHdrJpeg.Gain?=null,cameraHdrPresentation:dev.filmroom.border.FinalImageSampling?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
+    internal suspend fun exportLinear(file:File,width:Int,height:Int,format:ExportFormat,quality:Int=95,onCommitted:(ExportResult)->Unit={},onCleanupUncertain:()->Unit={},outputColorSpace:String="sRGB",onPrepared:(ExportResult)->Unit={},photoMetadata:PhotoMetadata=PhotoMetadata.unavailable(),exportMillis:Long=System.currentTimeMillis(),onEncodedPayload:suspend (File)->Unit={},pngPixelPayload:OutputStream?=null,onMetadataWarning:(String)->Unit={},hdrSource:File?=null,hdrReferenceWhite:Float=1f,sdrCeiling:Float?=null,hdrRestoreAboveReferenceWhiteOnly:Boolean=false,hdrPhotoMask:BooleanArray?=null,cameraHdr:CameraHdrJpeg.Gain?=null,cameraHdrPresentation:dev.filmroom.border.FinalImageSampling?=null,onWork:(String,Long,Long,Boolean)->Unit={_,_,_,_->}):ExportResult = OperationTrace.run(Operation.EXPORT_ENCODE,SafeInfo(width=width,height=height,encodedPayloadCacheHit=false,metadataIssues=photoMetadata.issues,metadataPhase=MetadataIssuePhase.READ_VALIDATION,captureTimeBasis=photoMetadata.diagnosticDateBasis,gps=GpsDiagnosticInfo(phase=GpsDiagnosticPhase.EXPORT_SNAPSHOT,snapshot=photoMetadata.diagnosticGpsPresence))) { trace ->
         val colorSpace=OutputColorSpace.parse(outputColorSpace)
         require((format==ExportFormat.ULTRA_HDR)==(hdrSource!=null || cameraHdr!=null))
         require(hdrSource==null || cameraHdr==null)
+        require(sdrCeiling==null || file==hdrSource)
         val committed:(ExportResult)->Unit={result->trace.committed();onCommitted(result)}
         trace.mark(Stage.ENCODE_START)
         val gpsDiagnostic:(GpsDiagnosticInfo)->Unit={info->Diagnostics.event(trace.id,Stage.ENCODE_PROGRESS,SafeInfo(gps=info))}
@@ -621,7 +622,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
                 } else withContext(Dispatchers.IO) {
                     val job=currentCoroutineContext()
                     UltraHdrJpeg.encodeGainMap(input,privateFile(checkNotNull(hdrSource)),width,height,colorSpace,target,{job.ensureActive()},
-                        hdrReferenceWhite,hdrRestoreAboveReferenceWhiteOnly,hdrPhotoMask){
+                        hdrReferenceWhite,hdrRestoreAboveReferenceWhiteOnly,hdrPhotoMask,sdrCeiling){
                         onWork("gain",it.toLong(),height.toLong(),false)
                     }
                 }
@@ -629,7 +630,7 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
             if(gainRange!=null)onWork("gain",1,1,true)
             trace.mark(Stage.NATIVE_ENTER)
             // Preserve lexical input for symlink rejection; native receives canonical paths after scoped validation.
-            val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,syncOutput=false,onProgress=dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
+            val report=codecs.encode(file,encoded,width,height,if(format==ExportFormat.TIFF16)"TIFF16" else "JPEG",quality.coerceIn(1,100),outputColorSpace,syncOutput=false,sdrCeiling=sdrCeiling,onProgress=dev.filmroom.codec.CodecEncodeProgress { done,total,finished -> onWork("encode",done.toLong(),total.toLong(),finished) })
             onWork("encode",1,1,true)
             trace.mark(Stage.NATIVE_EXIT)
             // This is the only cache boundary: complete encoder output, before any capture/GPS/time EXIF.
