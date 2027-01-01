@@ -113,13 +113,13 @@ internal interface ExportProcessing {
 private class NativeExportProcessing(context:Context):ExportProcessing {
     private val engine=FilmEngine(context)
     override suspend fun plan(width:Int,height:Int,parameters:EditorState)=engine.planExport(width,height,parameters)
-    override suspend fun render(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,onProgress:(EngineProgress)->Unit)=engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,onProgress=onProgress)
-    override suspend fun renderReserved(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,onProgress:(EngineProgress)->Unit)=engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,onProgress=onProgress)
+    override suspend fun render(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,onProgress:(EngineProgress)->Unit)=engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,allowCommittedOutput=true,onProgress=onProgress)
+    override suspend fun renderReserved(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,onProgress:(EngineProgress)->Unit)=engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,allowCommittedOutput=true,onProgress=onProgress)
     override suspend fun planPreImaging(width:Int,height:Int,parameters:EditorState,preImaging:org.json.JSONObject)=engine.planExport(width,height,parameters,preImaging)
     override suspend fun renderPreImaging(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:org.json.JSONObject,onProgress:(EngineProgress)->Unit)=
-        engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,preImaging=preImaging,onProgress=onProgress)
+        engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,preImaging=preImaging,allowCommittedOutput=true,onProgress=onProgress)
     override suspend fun renderHdr(input:File,width:Int,height:Int,parameters:EditorState,workspace:File,diskReserveBytes:Long,preImaging:org.json.JSONObject?,checkpointed:Boolean,onProgress:(EngineProgress)->Unit)=
-        engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,preImaging=preImaging,preserveHighlights=true,checkpointed=checkpointed,onProgress=onProgress)
+        engine.exportSpool(input,width,height,parameters,workspace=workspace,progressOnMain=false,cacheDiskReserveBytes=diskReserveBytes,preImaging=preImaging,preserveHighlights=true,checkpointed=checkpointed,allowCommittedOutput=checkpointed,onProgress=onProgress)
     override fun trimCacheForReserve(bytes:Long)=engine.trimExportReuse(bytes)
     override suspend fun encodedReuseIdentity(width:Int,height:Int,parameters:EditorState)=engine.encodedReuseIdentity(width,height,parameters)
     override fun completedEncodedReuseIdentity()=engine.completedEncodedReuseIdentity()
@@ -953,7 +953,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     }
                     Diagnostics.end(diagnostic,if(saved)Outcome.SUCCESS else Outcome.FAILED)
                 }
-                output?.let(::trashOrDelete);output=null
+                deleteAttemptScratch(dir, output);output=null
                 val clean=timing.measure(ExportStageTime.CLEANUP){ cleanup(id) }
                 update{it.copy(state=ExportJobState.COMPLETED,progress=ExportDisplayProgress(8,if(clean)1 else 0,1,measured=tailWork!=null),message=listOfNotNull(if(clean)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_1bd91a7d0c53)else dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_598870cac16e),it.metadataWarning).joinToString("；"),messageUi=UiMessage.of(if(clean)R.string.text_1bd91a7d0c53 else R.string.text_598870cac16e))}
             }
@@ -987,7 +987,14 @@ class ExportQueue internal constructor(private val context:Context,private val p
         catch(t:OutOfMemoryError){negativeDiagnostics?.jobTerminal();ScanPreviewStore.clear(dir);ExportPresentationStore.clear(context,id);update{it.copy(state=ExportJobState.FAILED,message=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_84d1e185592a),messageUi=UiMessage.of(R.string.text_84d1e185592a))}}
         finally {
             trace?.let{Diagnostics.end(it,outcome,diagnosticContext.enrich(timing.finish(outcome==Outcome.SUCCESS)))}
-            negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){output?.let(::trashOrDelete);framedOutput?.let(::trashOrDelete);sdrSource?.let(::trashOrDelete);extendedOutput?.let(::trashOrDelete);hdrFramedOutput?.let(::trashOrDelete);preImagingInput?.let(::trashOrDelete);reusedPayload?.let(::trashOrDelete);cacheTicket?.close();pngCacheStream?.close()}}
+            negativeDiagnostics?.jobTerminal();reservedBytes.set(0);store.interruptedInMemory(id);withContext(NonCancellable+Dispatchers.IO){deleteAttemptScratch(dir, output);framedOutput?.let(::trashOrDelete);sdrSource?.let(::trashOrDelete);deleteAttemptScratch(dir, extendedOutput);hdrFramedOutput?.let(::trashOrDelete);preImagingInput?.let(::trashOrDelete);reusedPayload?.let(::trashOrDelete);cacheTicket?.close();pngCacheStream?.close()}}
+    }
+    /** Only deletes direct job-root scratch files; committed Stage-6 checkpoint planes under checkpoint/ survive Stage 7 retries and are cleaned with the job dir on terminal cleanup. */
+    private fun deleteAttemptScratch(dir: File, file: File?) {
+        if (file == null) return
+        val parent = runCatching { file.canonicalFile.parentFile }.getOrNull()
+        val jobDir = runCatching { dir.canonicalFile }.getOrNull()
+        if (parent != null && parent == jobDir) trashOrDelete(file)
     }
     private suspend fun populateDeferredSourcePreview(dir: File, job: ExportJob, timing: ExportAttemptTiming) {
         if (job.liveEffect != null || maxOf(job.sourceWidth, job.sourceHeight) <= 480) return

@@ -1566,7 +1566,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // Queue work continues after the editor is destroyed; its collector does not.
         viewModelScope.launch {
             dev.filmroom.engine.ExportWorkAdmissions.active.collect { active ->
-                if(active){idlePrewarmer.stop();trimRefinedCache()}else resumeDeferredRefinement()
+                if(active){idlePrewarmer.stop();engine.trimRefinedStagesForExport()}else resumeDeferredRefinement()
             }
         }
         viewModelScope.launch {

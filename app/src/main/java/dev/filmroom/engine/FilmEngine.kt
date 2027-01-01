@@ -176,6 +176,17 @@ class FilmEngine(private val context: Context) {
     internal fun trimRefinedCache() {
         CoroutineScope(Dispatchers.IO).launch { runCatching { retireRefinedCaches() } }
     }
+    /** Retire GPU stage/zoom caches when an export starts, leaving passive
+     * [refinedSources] warm unless [NativeWorkReservations] evicts it under pressure. */
+    internal fun trimRefinedStagesForExport() {
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                renderMutex.withLock {
+                    try { refinedStageCache.retire() } finally { preparedAssets.retireZoom() }
+                }
+            }
+        }
+    }
     /** Original detail needs a completed handoff before sampling the ledger.
      * Failed native acknowledgements keep their existing charges. */
     internal suspend fun retireRefinedCaches()=withContext(Dispatchers.IO) {
@@ -768,7 +779,7 @@ class FilmEngine(private val context: Context) {
                 else value
             }
     }.getOrNull()
-    private suspend fun exportWithProgress(created:Long,input:File,output:File,width:Int,height:Int,parameters:EditorState,budget:Int,trace:OperationTrace,onProgress:((EngineProgress)->Unit)?,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true):String = coroutineScope {
+    private suspend fun exportWithProgress(created:Long,input:File,output:File,width:Int,height:Int,parameters:EditorState,budget:Int,trace:OperationTrace,onProgress:((EngineProgress)->Unit)?,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true,allowCommittedOutput:Boolean=false):String = coroutineScope {
         // A warmed handle has monotonic native job IDs; only active progress is published.
         // Filename derives exclusively from this Kotlin-owned output, never a native supplied path.
         val scanPreview=scanPreviewForOutput(output,workspace)
@@ -807,7 +818,10 @@ class FilmEngine(private val context: Context) {
             val request=JSONObject(exportParameters(parameters,budget,preImaging)).apply {
                 if(preserveHighlights)put("preserveOutputHighlights",true)
                 workspace?.let {
-                    if(checkpointed)put("checkpointDirectory",File(it,"checkpoint").absolutePath)
+                    if(checkpointed) {
+                        put("checkpointDirectory",File(it,"checkpoint").absolutePath)
+                        if(allowCommittedOutput)put("allowCommittedOutputPath",true)
+                    }
                     if(cacheDiskReserveBytes>0)put("exportReuseReserveBytes",cacheDiskReserveBytes)
                 }
             }
@@ -882,12 +896,12 @@ class FilmEngine(private val context: Context) {
         finally {if(!handedOff)produced?.let {if(!it.isRecycled)it.recycle()}}
     }
 
-    /** Returns an owned, private linear-RGB output spool. Caller deletes it after encoding. */
-    suspend fun exportSpool(input: File, width:Int, height:Int, parameters:EditorState,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true,onProgress:((EngineProgress)->Unit)?=null):File = ownedFile { capture -> OperationTrace.run(Operation.EXPORT_RENDER,parameters.safeInfo(width,height)) { trace ->
+    /** Returns an owned scratch spool (or, when allowCommittedOutput=true, the committed Stage-6 checkpoint plane). */
+    suspend fun exportSpool(input: File, width:Int, height:Int, parameters:EditorState,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true,allowCommittedOutput:Boolean=false,onProgress:((EngineProgress)->Unit)?=null):File = ownedFile { capture -> OperationTrace.run(Operation.EXPORT_RENDER,parameters.safeInfo(width,height)) { trace ->
         var produced:File?=null;var handedOff=false
         try {
             cancelPrewarm()
-            val file=renderMutex.withLock { withContext(Dispatchers.IO) {
+            val (file, ownedScratch) = renderMutex.withLock { withContext(Dispatchers.IO) {
                 completedEncodedReuse=null
                 val job=currentCoroutineContext();job.ensureActive()
                 val count=width.toLong()*height
@@ -905,7 +919,7 @@ class FilmEngine(private val context: Context) {
                     requireExportSpace(plan,true,workspace.takeIf{checkpointed})
                     raw=withExportReservation(plan.workingBytes){
                         exportWithProgress(created,input,output,width,height,parameters,budget,trace,onProgress,
-                            workspace,progressOnMain,cacheDiskReserveBytes,preImaging,preserveHighlights,checkpointed)
+                            workspace,progressOnMain,cacheDiskReserveBytes,preImaging,preserveHighlights,checkpointed,allowCommittedOutput)
                     }
                 }
                 catch(t:Throwable){resetHandle();throw t}
@@ -913,16 +927,44 @@ class FilmEngine(private val context: Context) {
                 val result=JSONObject(raw)
                 trace.mark(Stage.NATIVE_EXIT,ExportExecutionInfo.fromNativeResult(result))
                 checkNativeResult(result)
-                check(output.length()==count*12){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7c774a3bd73)}
+                val reportedOutput=if(result.isNull("outputPath")) "" else result.optString("outputPath","")
+                val delivered:File
+                val isScratch:Boolean
+                if(reportedOutput.isNotEmpty()) {
+                    val ws=requireNotNull(workspace.takeIf{allowCommittedOutput && checkpointed}){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7c774a3bd73)}
+                    val cpDir=File(ws,"checkpoint")
+                    val gpuDir=File(cpDir,dev.filmroom.codec.CodecExportScope.GPU_CHECKPOINT_DIR)
+                    val stageDir=File(gpuDir,"stage-6")
+                    val expected=File(stageDir,"0.bin")
+                    val noFollow=java.nio.file.LinkOption.NOFOLLOW_LINKS
+                    check(!java.nio.file.Files.isSymbolicLink(ws.toPath()) &&
+                        !java.nio.file.Files.isSymbolicLink(cpDir.toPath()) &&
+                        !java.nio.file.Files.isSymbolicLink(gpuDir.toPath()) &&
+                        !java.nio.file.Files.isSymbolicLink(stageDir.toPath()) &&
+                        java.nio.file.Files.isRegularFile(expected.toPath(), noFollow) &&
+                        java.nio.file.Files.isRegularFile(File(gpuDir,"manifest.json").toPath(), noFollow) &&
+                        File(reportedOutput).canonicalFile == expected.canonicalFile) {
+                        dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7c774a3bd73)
+                    }
+                    check(expected.length()==count*12){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7c774a3bd73)}
+                    if(output.exists()) output.delete()
+                    produced=null
+                    delivered=expected
+                    isScratch=false
+                } else {
+                    check(output.length()==count*12){dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_a7c774a3bd73)}
+                    delivered=output
+                    isScratch=true
+                }
                 completedEncodedReuse=if(preImaging!=null || preserveHighlights)null else optionalEncodedReuse {
                     val receipt=result.optJSONObject("encodedReuse") ?: return@optionalEncodedReuse null
                     val probe=receipt.optJSONObject("probe") ?: return@optionalEncodedReuse null
                     val identity=encodedIdentity(data,width,height,parameters,budget,probe) ?: return@optionalEncodedReuse null
                     EncodedReuseIdentity(identity,receipt.toString())
                 }
-                output
+                delivered to isScratch
             } }
-            handedOff=true;capture(file);file
+            handedOff=true;if(ownedScratch)capture(file);file
         } finally {if(!handedOff)produced?.delete()}
     } }
     private suspend fun ownedFile(work:suspend ((File)->Unit)->File):File {

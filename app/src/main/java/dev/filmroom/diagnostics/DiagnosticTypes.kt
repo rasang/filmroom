@@ -507,8 +507,8 @@ data class SafeInfo(
         integer("exportAttempt", exportAttempt, Long.MAX_VALUE, 1)
         exportStageTimes.forEach { (stage, ms) -> decimal(stage.field, ms, 0.0, 604_800_000.0) }
         exportPoolStatus?.let { put("exportPoolStatus", it.id) }
-        integer("exportWorkers", exportWorkers, 4)
-        integer("exportWorkerCap", exportWorkerCap, 4)
+        integer("exportWorkers", exportWorkers, 6)
+        integer("exportWorkerCap", exportWorkerCap, 6)
         integer("exportInteractiveWaits", exportInteractiveWaits, 1_800_000_000)
         integer("exportInteractiveSerialChunks", exportInteractiveSerialChunks, 1_800_000_000)
         decimal("exportAdmissionWaitMs", exportAdmissionWaitMs, 0.0, 604_800_000.0)

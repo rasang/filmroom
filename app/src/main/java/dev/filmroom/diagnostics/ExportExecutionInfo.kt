@@ -159,12 +159,12 @@ object ExportExecutionInfo {
         return base.copy(
             exportStageTimes = stages,
             exportPoolStatus = ExportPoolStatus.entries.firstOrNull { it.id == execution.opt("poolStatus") },
-            exportWorkers = count("activePoolWorkers", 4),
+            exportWorkers = count("activePoolWorkers", 6),
             exportParallelChunks = count("parallelParticleChunks"),
             exportSerialChunks = count("serialParticleChunks"),
             exportInteractiveWaitMs = duration("interactiveWaitMs"),
             exportAdmissionWaitMs = duration("admissionWaitMs"),
-            exportWorkerCap = count("workerCap", 4),
+            exportWorkerCap = count("workerCap", 6),
             exportInteractiveWaits = count("interactiveWaits"),
             exportInteractiveSerialChunks = count("interactiveSerialChunks"),
         )

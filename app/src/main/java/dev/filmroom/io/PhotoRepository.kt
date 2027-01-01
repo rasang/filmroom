@@ -591,12 +591,13 @@ class PhotoRepository internal constructor(context: Context, private val codecs:
         if(format==ExportFormat.PNG)return@run exportLinearRgbPng(file,width,height,committed,onCleanupUncertain,outputColorSpace=outputColorSpace,onPrepared=onPrepared,photoMetadata=photoMetadata,exportMillis=exportMillis,onMetadataWarning=onMetadataWarning,pixelPayload=pngPixelPayload,onMetadataIssue=metadataIssue,onWork=onWork,onGpsDiagnostic=gpsDiagnostic)
         val input=privateFile(file)
         require(input.length()==LinearRgb.byteCount(width,height))
-        val encoded=File(input.parentFile,"codec-output-${UUID.randomUUID()}.${format.extension}")
+        val scratchDir=dev.filmroom.codec.CodecExportScope.workDirectory(input)
+        val encoded=File(scratchDir,"codec-output-${UUID.randomUUID()}.${format.extension}")
         var gainMap:File?=null
         try{
             val gainRange=if(cameraHdr!=null || hdrSource!=null) {
                 val prefix=if(cameraHdr!=null)"codec-output-" else "hdr-gain-"
-                val target=File(input.parentFile,"$prefix${UUID.randomUUID()}.jpg")
+                val target=File(scratchDir,"$prefix${UUID.randomUUID()}.jpg")
                 gainMap=target
                 if(cameraHdr!=null) {
                     encodeCameraGain(cameraHdr,width,height,cameraHdrPresentation,hdrPhotoMask,target,onWork)

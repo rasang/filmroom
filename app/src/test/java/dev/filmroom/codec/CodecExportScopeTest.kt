@@ -69,4 +69,39 @@ class CodecExportScopeTest {
         Files.createSymbolicLink(File(s.app,"files").toPath(),other.toPath())
         try{reject{s.select()}}finally{File(s.app,"files").delete();moved.renameTo(File(s.app,"files"))}
     }
+    @Test fun committedStage6PlaneIsAuthorizedOnlyWhenManifestExistsAndNoSymlinks() {
+        Sandbox().use { s ->
+            val gpu=File(s.job,"checkpoint/${CodecExportScope.GPU_CHECKPOINT_DIR}").apply{mkdirs()}
+            val stage6=File(gpu,"stage-6").apply{mkdir()}
+            val plane=File(stage6,"0.bin").apply{writeBytes(ByteArray(12))}
+            // Unpublished plane without manifest.json must be rejected.
+            reject{s.select(input=plane)}
+            val manifest=File(gpu,"manifest.json").apply{writeText("{}")}
+            assertEquals(s.job.canonicalFile,s.select(input=plane))
+            assertEquals(s.job.canonicalFile,CodecExportScope.workDirectory(plane.canonicalFile))
+            // Wrong plane name, sibling job output, or symlinked checkpoint segment must be rejected.
+            val wrongName=File(stage6,"1.bin").apply{writeBytes(ByteArray(12))}
+            reject{s.select(input=wrongName)}
+            wrongName.delete()
+            val other=File(s.jobs,UUID.randomUUID().toString()).apply{mkdir()}
+            reject{s.select(input=plane,output=File(other,s.output.name))}
+            val stageLink=File(gpu,"stage-6-target").apply{mkdir()}
+            val realPlane=File(stageLink,"0.bin").apply{writeBytes(ByteArray(12))}
+            plane.delete();stage6.delete()
+            Files.createSymbolicLink(stage6.toPath(),stageLink.toPath())
+            reject{s.select(input=File(stage6,"0.bin"))}
+            stage6.delete();realPlane.delete();stageLink.delete();manifest.delete()
+        }
+    }
+    @Test fun gpuCheckpointDirMatchesNativeAlgorithm() {
+        val candidates = listOf(
+            File("native/crates/film-engine/src/gpu_export.rs"),
+            File("../native/crates/film-engine/src/gpu_export.rs"),
+        )
+        val nativeSource = candidates.firstOrNull { it.isFile }?.readText()
+            ?: throw AssertionError("Could not locate native/crates/film-engine/src/gpu_export.rs")
+        val match = Regex("""const\s+GPU_CHECKPOINT_DIR\s*:\s*&str\s*=\s*"([^"]+)"""").find(nativeSource)
+            ?: throw AssertionError("Could not locate GPU_CHECKPOINT_DIR constant in gpu_export.rs")
+        assertEquals(match.groupValues[1], CodecExportScope.GPU_CHECKPOINT_DIR)
+    }
 }
