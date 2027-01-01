@@ -36,6 +36,7 @@ object NativeFilmBridge {
     external fun nativeSetPreviewCacheBudget(handle:Long,bytes:Long)
     external fun nativeSetRefinedCacheBudget(handle:Long,bytes:Long)
     external fun nativeCapabilities(): String
+    internal val capabilitiesJson:String by lazy { nativeCapabilities() }
     external fun nativeRenderBitmap(handle: Long, source: Bitmap, dest: Bitmap, width: Int, height: Int, paramsJson: String): String
     external fun nativeRenderLinearBitmap(handle: Long, input: ByteBuffer, dest: Bitmap, width: Int, height: Int, paramsJson: String): String
     external fun nativeRenderPickerLinearBitmap(handle: Long, input: ByteBuffer, dest: Bitmap, width: Int, height: Int, paramsJson: String): String
@@ -120,7 +121,10 @@ internal class ZoomPlanProbe {
                 (rejected && failure is EngineException && failure.failure==EngineFailure.BUDGET))
 }
 
-class FilmEngine(private val context: Context) {
+class FilmEngine internal constructor(private val context: Context, sharedInput:dev.filmroom.io.RefinedPreviewSourceOwner?) {
+    constructor(context:Context):this(context,null)
+    private val ownsSources=sharedInput==null
+    internal fun zoomPeer()=FilmEngine(context.applicationContext,refinedSources)
     @Volatile private var completedEncodedReuse:EncodedReuseIdentity?=null
     internal fun completedEncodedReuseIdentity()=completedEncodedReuse
     /** Optional read-only probe. An old/fake ABI, unavailable memory or quarantined GPU is a miss. */
@@ -140,7 +144,9 @@ class FilmEngine(private val context: Context) {
     private suspend fun <T> optionalEncodedReuse(work:suspend ()->T?):T? = try {work()}catch(c:CancellationException){throw c}catch(_:Exception){null}catch(_:LinkageError){null}catch(_:OutOfMemoryError){null}
     private suspend fun encodedIdentity(data:File,width:Int,height:Int,parameters:EditorState,budget:Int,probe:JSONObject):String? {
         val job=currentCoroutineContext()
-        val dataHash=dev.filmroom.export.EncodedPayloadCache.hashFile(File(data,".prepared-v2"),4L*1024*1024){job.ensureActive()} ?: return null
+        val marker=File(data,".prepared-v2")
+        val dataHash=VersionedEngineAssets.verifiedRevision(marker)
+            ?: dev.filmroom.export.EncodedPayloadCache.hashFile(marker,4L*1024*1024){job.ensureActive()} ?: return null
         return dev.filmroom.export.EncodedPayloadCache.key("encoded-science-v1",width.toString(),height.toString(),nativeParameters(parameters,"export",budget),dataHash,probe.toString()).digest
     }
 
@@ -157,7 +163,7 @@ class FilmEngine(private val context: Context) {
     )
     private fun supportsPreparedAssets(caps:JSONObject)=caps.opt("preparedSpectralCacheAbi")==1 &&
         caps.opt("preparedSpectralCacheBudgetBytes").let { it==PreparedAssetsOwner.BYTES || it==PreparedAssetsOwner.BYTES.toInt() }
-    private val refinedSources=dev.filmroom.io.RefinedPreviewSourceOwner(
+    private val refinedSources=sharedInput ?: dev.filmroom.io.RefinedPreviewSourceOwner(
         reserve={bytes,pressure->NativeWorkReservations.retainInput(bytes,NativeWorkReservations.snapshot(context),
             maxOf(zoomQuickSpareBytes,NativeWorkReservations.quickAdmissionBytes()),pressure)},
     )
@@ -228,7 +234,13 @@ class FilmEngine(private val context: Context) {
     fun close() {
         cancelPrewarm()
         synchronized(handleLock){if(closed)return;closed=true;if(handle!=0L)NativeFilmBridge.nativeCancel(handle)}
-        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();refinedStageCache.close();preparedAssets.close();refinedSources.close() } }
+        CoroutineScope(Dispatchers.IO).launch { renderMutex.withLock { resetHandle();previewStageCache.close();refinedStageCache.close();preparedAssets.close();if(ownsSources)refinedSources.close() } }
+    }
+    internal fun prepareHandleIfIdle(data:File) {
+        if(closed || unavailable!=null || ExportWorkAdmissions.prewarmBlocked || !renderMutex.tryLock())return
+        try {
+            if(!closed && handle==0L)ensureHandle(data)
+        } finally {renderMutex.unlock()}
     }
     private suspend fun copyData():File=VersionedEngineAssets.prepare(context)
     /** Only verified local assets and source-independent front data. Holding
@@ -336,7 +348,7 @@ class FilmEngine(private val context: Context) {
             maxOf(photo.originalWidth,photo.originalHeight)>NativeMemoryPolicy.DETAIL_PREVIEW_EDGE &&
             budget>=NativeMemoryPolicy.REFINED_MIN_BUDGET_MIB) {
             trace.previewStage(PreviewFailureStage.CAPABILITIES)
-            val capabilities=try{JSONObject(NativeFilmBridge.nativeCapabilities())}catch(_:UnsatisfiedLinkError){JSONObject()}
+            val capabilities=try{JSONObject(NativeFilmBridge.capabilitiesJson)}catch(_:UnsatisfiedLinkError){JSONObject()}
             if((if(zoomRequested)PreviewNativeContract.supportsZoomRefinedBitmap(capabilities,refinementEdge)else PreviewNativeContract.supportsRefinedBitmap(capabilities)) && (!preImaging || capabilities.optInt("preImagingAbi")==1)) {
                 try {
                     val allowCache=!preImaging && refinementEdge<=2048 && PreviewNativeContract.supportsRefinedCache(capabilities)
@@ -396,7 +408,7 @@ class FilmEngine(private val context: Context) {
         if(settled && !NativeMemoryPolicy.detailFits(width,height,budget))throw EngineException(EngineFailure.BUDGET)
         trace.previewStage(PreviewFailureStage.ASSET_PREPARATION)
         timing?.mark(PreviewTimingPoint.ASSETS_START)
-        val data=copyData();job.ensureActive()
+        val data=VersionedEngineAssets.preparePreview(context);job.ensureActive()
         timing?.mark(PreviewTimingPoint.ASSETS_READY)
         timing?.handle(synchronized(handleLock){handle==0L})
         trace.previewStage(PreviewFailureStage.METERING)
@@ -444,7 +456,7 @@ class FilmEngine(private val context: Context) {
         val created=ensureHandle(data)
         timing?.mark(PreviewTimingPoint.HANDLE_READY)
         trace.previewStage(PreviewFailureStage.CAPABILITIES)
-        val caps=try { JSONObject(NativeFilmBridge.nativeCapabilities()) } catch(_:UnsatisfiedLinkError) { throw EngineException(EngineFailure.UNAVAILABLE) }
+        val caps=try { JSONObject(NativeFilmBridge.capabilitiesJson) } catch(_:UnsatisfiedLinkError) { throw EngineException(EngineFailure.UNAVAILABLE) }
         if(!PreviewNativeContract.supportsBitmap(caps))throw EngineException(EngineFailure.UNAVAILABLE)
         if(preImaging && caps.optInt("preImagingAbi")!=1)throw EngineException(EngineFailure.UNAVAILABLE)
         trace.previewStage(PreviewFailureStage.PREPARED_CACHE)
@@ -554,7 +566,7 @@ class FilmEngine(private val context: Context) {
         if(allowCache || probeZoom)refinedStageCache.retireUnlessSource(sourceRevision) else refinedStageCache.retire()
         trace.previewStage(PreviewFailureStage.ASSET_PREPARATION)
         timing?.mark(PreviewTimingPoint.ASSETS_START)
-        val data=copyData();job.ensureActive()
+        val data=VersionedEngineAssets.preparePreview(context);job.ensureActive()
         timing?.mark(PreviewTimingPoint.ASSETS_READY)
         timing?.handle(synchronized(handleLock){handle==0L})
         trace.previewStage(PreviewFailureStage.METERING)
@@ -607,10 +619,6 @@ class FilmEngine(private val context: Context) {
                 }
                 val sourceStart=System.nanoTime()
                 refinedSources.acquire(photo,sourceEdge).use { borrowed ->
-                    // The displayed maximum tier is reused directly. Keep its
-                    // input pinned only until this borrow drains, even on error.
-                    if(frameEdge==NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE && sourceEdge>2048)
-                        refinedSources.retire(borrowed.sourceToken)
                     timing?.mark(PreviewTimingPoint.SOURCE_READY)
                     val sourceAcquireMs=(System.nanoTime()-sourceStart)/1_000_000
                     job.ensureActive()
@@ -754,7 +762,7 @@ class FilmEngine(private val context: Context) {
         } }
     }
     private fun planForHandle(created:Long,width:Int,height:Int,parameters:EditorState,budget:Int,preImaging:JSONObject?=null):NativeExportPlan {
-        if(preImaging!=null && JSONObject(NativeFilmBridge.nativeCapabilities()).optInt("preImagingAbi")!=1)throw EngineException(EngineFailure.UNAVAILABLE)
+        if(preImaging!=null && JSONObject(NativeFilmBridge.capabilitiesJson).optInt("preImagingAbi")!=1)throw EngineException(EngineFailure.UNAVAILABLE)
         val raw=JSONObject(try{NativeFilmBridge.nativePlanExport(created,width,height,exportParameters(parameters,budget,preImaging))}catch(_:LinkageError){throw EngineException(EngineFailure.UNAVAILABLE)})
         checkNativeResult(raw);val plan=raw.getJSONObject("plan")
         check(plan.getInt("width")==width && plan.getInt("height")==height)

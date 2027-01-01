@@ -17,6 +17,7 @@ open class FilmroomApplication:Application() {
     }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        dev.filmroom.io.ParkedPreviewGrids.clear()
         // UI_HIDDEN and memory pressure are best-effort boundaries, not shutdown
         // guarantees. The bounded timer also covers idle foreground diagnostics.
         processScope.launch { Diagnostics.flush() }

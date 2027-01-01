@@ -34,7 +34,7 @@ internal interface PreviewMeteringNative {
     fun measure(input:ByteBuffer,width:Int,height:Int,method:String):String
 }
 private object JniPreviewMeteringNative:PreviewMeteringNative {
-    override fun capabilities()=NativeFilmBridge.nativeCapabilities()
+    override fun capabilities()=NativeFilmBridge.capabilitiesJson
     override fun measure(input:ByteBuffer,width:Int,height:Int,method:String)=NativeFilmBridge.nativeMeasurePreview(input,width,height,method)
 }
 
@@ -54,7 +54,7 @@ internal object PreviewMetering {
             val before=stamp()
             val manifest=File(root.canonicalFile,"files/engine-data/.prepared-v2")
             // No stock/LUT affects input-space metering, but asset replacement still invalidates.
-            val data="linear-srgb-matrix-v1:"+DetailSourceFactory.sha256(manifest,job)
+            val data="linear-srgb-matrix-v1:"+(VersionedEngineAssets.verifiedRevision(manifest) ?: DetailSourceFactory.sha256(manifest,job))
             photo.previewMetering.get("$before:$data:${PreviewMeteringResult.ALGORITHM}",method) { owner ->
                 NativeWorkReservations.run(128L*1024*1024,memory) {
                     job.ensureActive()

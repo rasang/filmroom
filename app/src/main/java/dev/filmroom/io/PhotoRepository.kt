@@ -56,6 +56,21 @@ private fun deviceCodecs(context:Context):PhotoCodecs {
     },rawBatchPreference={dev.filmroom.model.RawBatchPreferences(app).mode})
 }
 
+/** Only tiny linear grids may outlive a parked photo. Keys contain a process-local
+ * generation, never the PhotoSource or the editor. Three 512² RGB grids use at most 9 MiB. */
+internal object ParkedPreviewGrids {
+    private val grids=LinkedHashMap<String,Pair<Int,LinearPreview>>()
+    @Synchronized fun put(key:String, value:Pair<Int,LinearPreview>) {
+        if(value.first !in 1..512 || value.second.buffer().capacity()>512*512*12)return
+        grids.remove(key)
+        grids[key]=value
+        if(grids.size>3)grids.remove(grids.keys.first())
+    }
+    @Synchronized fun take(key:String,edge:Int)=grids[key]?.takeIf { it.first==edge }?.also { grids.remove(key) }
+    @Synchronized fun forget(key:String) { grids.remove(key) }
+    @Synchronized fun clear() { grids.clear() }
+}
+
 /** An app-private copy: selection permissions are not needed for later decoding. */
 class PhotoSource internal constructor(
     internal val localFile: File,
@@ -94,6 +109,7 @@ class PhotoSource internal constructor(
     @Volatile internal var originalGridCache=DetailGridCache(original=true)
         private set
     private fun releaseDetailCaches(){
+        ParkedPreviewGrids.forget(previewSnapshotGeneration)
         try{detailGridCache.close()}finally{try{originalGridCache.close()}finally{originalReuse.close()}}
     }
     internal val previewMetering=dev.filmroom.engine.PreviewMeteringCache<dev.filmroom.engine.PreviewMeteringResult>()
@@ -125,9 +141,9 @@ class PhotoSource internal constructor(
         require(maxEdge in 1..dev.filmroom.engine.NativeMemoryPolicy.DETAIL_PREVIEW_EDGE)
         return previewMutex.withLock {
             currentCoroutineContext().ensureActive()
-            (cachedLinearPreview?.takeIf { it.first==maxEdge } ?: previousLinearPreview?.takeIf { it.first==maxEdge })?.second ?: withContext(Dispatchers.IO) {
+            (cachedLinearPreview?.takeIf { it.first==maxEdge } ?: previousLinearPreview?.takeIf { it.first==maxEdge })?.second ?: (ParkedPreviewGrids.take(previewSnapshotGeneration,maxEdge)?.second ?: withContext(Dispatchers.IO) {
                 LinearSpool.linearPreview(raw,originalWidth,originalHeight,maxEdge,currentCoroutineContext())
-            }.also {
+            }).also {
                 currentCoroutineContext().ensureActive()
                 synchronized(previewCacheLock){if(!previewCacheReleased){previousLinearPreview=cachedLinearPreview;cachedLinearPreview=maxEdge to it}}
             }
@@ -137,6 +153,7 @@ class PhotoSource internal constructor(
     // a tile keep their leases; do not unlink the input or retain N preview grids.
     internal fun parkPreview() {
         synchronized(previewCacheLock) {
+            (cachedLinearPreview?.takeIf{it.first<=512} ?: previousLinearPreview)?.let { ParkedPreviewGrids.put(previewSnapshotGeneration,it) }
             cachedLinearPreview = null
             previousLinearPreview = null
         }

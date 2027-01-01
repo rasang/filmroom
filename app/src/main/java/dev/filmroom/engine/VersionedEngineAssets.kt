@@ -16,11 +16,32 @@ import java.security.MessageDigest
  */
 internal object VersionedEngineAssets {
     private val mutex=Mutex()
-    private var cached:Prepared?=null
+    @Volatile private var cached:Prepared?=null
     private data class Stamp(val path:String,val size:Long,val modified:Long)
-    private data class Prepared(val key:String,val root:File,val files:List<Stamp>) {
-        fun unchanged()=root.isDirectory && files.all { val file=File(root,it.path);file.isFile && file.length()==it.size && file.lastModified()==it.modified }
+    private data class Prepared(val key:String,val root:File,val files:List<Stamp>,val application:Context,val revision:String) {
+        private val marker=files.last()
+        private val catalog=files.first { it.path=="profile_catalog.json" }
+        private fun valid(stamp:Stamp):Boolean {
+            val file=File(root, stamp.path)
+            val attrs=try { java.nio.file.Files.readAttributes(file.toPath(),
+                java.nio.file.attribute.BasicFileAttributes::class.java,java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+                catch(_:java.io.IOException) { return false }
+            return attrs.isRegularFile && attrs.size()==stamp.size && attrs.lastModifiedTime().toMillis()==stamp.modified
+        }
+        fun unchanged()=root.isDirectory && files.all(::valid)
+        fun previewReady()=root.canonicalFile==root && valid(marker) && valid(catalog)
     }
+
+    /** The installer alone writes this process-private tree, committing the marker last.
+     * Cold installation and exports still check every bundled file. */
+    suspend fun preparePreview(context:Context):File {
+        currentCoroutineContext().ensureActive()
+        cached?.takeIf { it.application===context.applicationContext && it.previewReady() }?.let { return it.root }
+        return prepare(context)
+    }
+    fun verifiedRevision(marker:File):String?=cached?.takeIf {
+        File(it.root,".prepared-v2")==marker && it.previewReady()
+    }?.revision
     /** Optional work never installs files, waits for the installer, or hashes
      * the APK. The current process already verified this immutable snapshot. */
     fun preparedForPrewarm():File? {
@@ -108,7 +129,9 @@ internal object VersionedEngineAssets {
             job.ensureActive();check(temporary.renameTo(marker))
         }finally{temporary.delete()}
         files+=Stamp(marker.name,marker.length(),marker.lastModified())
-        cached=Prepared(key,root,files)
+        val revision=MessageDigest.getInstance("SHA-256").digest(manifest.toString().toByteArray())
+            .joinToString(""){"%02x".format(it)}
+        cached=Prepared(key,root,files,app,revision)
         root
     }
     private fun hashFile(file:File,buffer:ByteArray,checkCurrent:()->Unit):ByteArray {

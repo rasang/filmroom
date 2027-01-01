@@ -59,6 +59,26 @@ class RefinedPreviewSourceOwnerTest {
         assertEquals(2,h.loads)
         h.owner.close();assertTrue(current.isRecycled);assertEquals(0L,h.reserved)
     }
+    @Test fun threeTiersStayBoundedAndOnlyAnIdleLeastRecentTierIsEvicted()=runBlocking {
+        val h=Harness()
+        val photo=linear()
+        val rev=photo.previewSourceRevision()
+        try {
+            val held=h.owner.acquire(photo,1536)
+            h.owner.prefetchLinear(photo,2048,rev)
+            h.owner.acquire(photo,3072).close()
+            h.owner.prefetchLinear(photo,1024,rev)
+            assertEquals(3,h.loads)
+            h.owner.acquire(photo,1024).close()
+            assertFalse(h.owner.ready(photo,2048,rev))
+            assertTrue(h.owner.ready(photo,1536,rev))
+            assertTrue(h.owner.ready(photo,3072,rev))
+            h.owner.retire()
+            assertFalse(held.input.bitmap!!.isRecycled)
+            held.close()
+            assertEquals(0L,h.reserved)
+        } finally { h.owner.close() }
+    }
     @Test fun maximumFrameDoesNotReplaceWarm2048OrClaimAnEvictedPrefetch()=runBlocking {
         val h=Harness();val photo=linear();val revision=photo.previewSourceRevision()
         h.owner.prefetchLinear(photo,2048,revision)
@@ -68,15 +88,18 @@ class RefinedPreviewSourceOwnerTest {
         assertTrue(first.prefetched);first.close()
         val held=h.reserved
         val max=h.owner.acquire(photo,3072)
-        assertEquals(held,h.reserved)
+        assertTrue(h.reserved>held)
         assertNotSame(first.input,max.input)
         assertTrue(h.owner.ready(photo,2048,revision))
         max.close()
-        assertTrue(max.input.bitmap!!.isRecycled)
+        assertFalse(max.input.bitmap!!.isRecycled)
         h.owner.acquire(photo,2048).use{assertSame(first.input,it.input);assertFalse(it.prefetched)}
         assertEquals(2,h.loads)
-        h.pressure.single().invoke()
+        h.pressure.first().invoke()
         assertFalse(h.owner.ready(photo,2048,revision))
+        assertTrue(h.owner.ready(photo,3072,revision))
+        h.pressure.last().invoke()
+        assertTrue(max.input.bitmap!!.isRecycled)
         assertEquals(0L,h.reserved)
         h.owner.prefetchLinear(photo,2048,revision)
         assertTrue(h.owner.ready(photo,2048,revision))
@@ -137,6 +160,18 @@ class RefinedPreviewSourceOwnerTest {
         }finally{owner.close()}
     }
 
+    @Test fun parkedQuickGridsEvictOldestAndTrimUnderPressure()=runBlocking {
+        val file=File.createTempFile("quick-input-",".linear").apply{writeBytes(ByteArray(32*24*12))}
+        ParkedPreviewGrids.clear()
+        try {
+            val sources=List(4){linear(file)}
+            val inputs=sources.map{photo->photo.linearPreview(512).also{photo.parkPreview()}}
+            assertNotSame(inputs[0],sources[0].linearPreview(512))
+            assertSame(inputs[2],sources[2].linearPreview(512))
+            ParkedPreviewGrids.clear()
+            assertNotSame(inputs[3],sources[3].linearPreview(512))
+        }finally{ParkedPreviewGrids.clear();file.delete()}
+    }
     @Test fun preparedSpoolIsBorrowedOnceThenBecomesAnOrdinaryHit()=runBlocking {
         val file=File.createTempFile("zoom-input-",".linear").apply{writeBytes(ByteArray(32*24*12))}
         val source=linear(file)
@@ -167,14 +202,15 @@ class RefinedPreviewSourceOwnerTest {
             large.close()
             h.owner.prefetchLinear(raw,2048,raw.previewSourceRevision())
             h.owner.acquire(raw,3072).use{assertSame(large.input,it.input);assertFalse(it.prefetched)}
-            assertEquals(1,h.loads)
+            assertTrue(h.owner.ready(raw,2048,raw.previewSourceRevision()))
+            assertEquals(2,h.loads)
             h.owner.retire()
             h.reject=true
             h.owner.prefetchLinear(raw,2048,raw.previewSourceRevision())
             assertEquals(0L,h.reserved)
             h.reject=false
             h.owner.acquire(raw,2048).use{assertFalse(it.prefetched)}
-            assertEquals(3,h.loads)
+            assertEquals(4,h.loads)
         } finally {h.owner.close()}
     }
     @Test fun settledReadJoinsMatchingWorkAndPreemptionReleasesUnpublishedPixels()=runTest {
