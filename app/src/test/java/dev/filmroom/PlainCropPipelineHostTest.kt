@@ -19,6 +19,20 @@ import java.nio.file.Files
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],application=android.app.Application::class)
 class PlainCropPipelineHostTest {
+    @Test fun alignedCropAndVerticalInterpolationMatchEveryScalarBit() {
+        val top=FloatArray(96*3){if(it%11==0)-0f else (it-128)/37f}
+        val bottom=FloatArray(96*3){(it-99)/53f}
+        for(settings in listOf(CropSettings(),CropSettings(CropMode.SQUARE),
+            CropSettings.fromRect(CompositionTransform.Rect(.17,.13,.61,.67),96,64))) {
+            val map=CropCompositor.map(CropSnapshot.create(96,64,settings=settings))
+            val out=FloatArray(map.x0.size*3)
+            for(fy in listOf(0.0,.1234,.5,.99999)) {
+                CropCompositor.row(map,top,bottom,fy,out)
+                for(i in out.indices)assertEquals(map.sample(top,bottom,fy,i/3,i%3).toFloat().toRawBits(),out[i].toRawBits())
+            }
+        }
+    }
+
     private fun floats(file:File)=ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().let{b->FloatArray(b.remaining()).also{b.get(it)}}
     private fun write(file:File,w:Int,h:Int,value:(Int,Int,Int)->Float){
         val b=ByteBuffer.allocate(w*h*12).order(ByteOrder.LITTLE_ENDIAN)
