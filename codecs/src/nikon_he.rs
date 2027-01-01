@@ -28,7 +28,7 @@ static SEQUENCE:AtomicU64=AtomicU64::new(0);
 fn cancelled(c:&AtomicBool)->Result<()>{if c.load(Ordering::Relaxed){Err(err("CANCELLED","decode"))}else{Ok(())}}
 #[track_caller]
 fn spool_error(e:std::io::Error)->crate::error::CodecError {match e.kind(){std::io::ErrorKind::OutOfMemory=>err("MEMORY_BUDGET","decode"),std::io::ErrorKind::InvalidData=>err("INVALID_INPUT","decode"),std::io::ErrorKind::Interrupted=>err("CANCELLED","decode"),std::io::ErrorKind::Unsupported=>err("UNSUPPORTED_CAMERA_RAW_VARIANT","decode"),_=>io_error(e,"decode")}}
-pub(crate) fn decode(output:&Path,mut c:CameraRaw,a:Admission,cancel:&AtomicBool)->Result<(Probe,Admission)>{
+pub(crate) fn decode(output:&Path,mut c:CameraRaw,mut a:Admission,cancel:&AtomicBool)->Result<(Probe,Admission)>{
  cancelled(cancel)?;let mut h=c.he.take().ok_or_else(||err("INVALID_INPUT","decode"))?;let d=&c.development;
  if matches!(h.kind,NikonStream::He(v) if !matches!(v,13|14))||h.identity!=Identity::read(&h.file)?{return Err(err("INVALID_INPUT","decode"));}
  let out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;
@@ -52,16 +52,16 @@ pub(crate) fn decode(output:&Path,mut c:CameraRaw,a:Admission,cancel:&AtomicBool
   if h.identity!=Identity::read(&h.file)?{return Err(err("INVALID_INPUT","decode"));}
  } // whole input mapping and C++ scratch released before any float development.
  let black=h.black;let white=h.white;drop(h);
- develop_spool(raw,d,output,&out,&a,black,white,cancel)?;
+ develop_spool(raw,d,output,&out,&mut a,black,white,cancel)?;
  cancelled(cancel)?;out.sync_all().map_err(|e|io_error(e,"spool"))?;cancelled(cancel)?;guard.1=true;Ok((c.probe(),a))
 }
 
 // Both ordinary NEF rows and HE reach this exact development path. The sink
 // preserves the legacy strips when no optics apply, and otherwise develops
 // the complete active image before the shared camera-RGB resampling stage.
-fn develop_spool(raw:RawSpool,d:&Development,output:&Path,out:&File,a:&Admission,
+fn develop_spool(raw:RawSpool,d:&Development,output:&Path,out:&File,a:&mut Admission,
  black:[f32;4],white:[f32;4],cancel:&AtomicBool)->Result<()> {
- let pool=rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(1024*1024).build().map_err(|_|err("MEMORY_BUDGET","decode"))?;
+ let pool=a.raw_pool("develop")?;
  let sink=crate::develop::CameraRgbSink::new(d,output)?;
  let region=sink.region(d);let mut first=region.y;
  while first<region.y+region.h {

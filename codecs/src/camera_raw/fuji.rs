@@ -197,9 +197,9 @@ impl FujiRaw {
     pub(crate) fn decode(mut self,output:&Path,b:&Budget,cancel:&AtomicBool)->Result<(Probe,Admission)>{
         self=self.with_budget(b);
         if cancel.load(Ordering::Relaxed){return Err(err("CANCELLED","decode"));}
-        let admission=self.admit(b)?;let probe=self.probe();
+        let mut admission=self.admit(b)?;let probe=self.probe();
         if self.identity!=crate::nikon_he::Identity::read(&self.file)? || plan(&self.source)?!=self.plan {return Err(invalid());}
-        let pool=rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(1024*1024).build().map_err(|_|err("MEMORY_BUDGET","decode"))?;
+        let pool=admission.raw_pool("decode")?;
         let integers=if matches!(self.plan.encoding,Encoding::Lossless|Encoding::Lossy) {
             let decoded=pool.install(||bounded("decode",||rawler::get_decoder(&self.source)?.raw_image_with_cancel(&self.source,&Default::default(),false,&||cancel.load(Ordering::Relaxed))));
             if cancel.load(Ordering::Relaxed){return Err(err("CANCELLED","decode"));}

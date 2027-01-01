@@ -1054,7 +1054,7 @@ pub fn decode(
     let input_file=File::open(input).map_err(|e|io_error(e,"probe"))?;
     let input_identity=crate::nikon_he::Identity::read(&input_file)?;
     let camera = CameraRaw::read_file(input,input_file.try_clone().map_err(|e|io_error(e,"probe"))?)?.with_budget(b);
-    let admission = camera.admit(b)?;
+    let mut admission = camera.admit(b)?;
     if camera.he.is_some(){return crate::nikon_he::decode(output,camera,admission,cancel);}
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "admission"));
@@ -1083,11 +1083,7 @@ pub fn decode(
     if rc != 0 {
         return Err(io_error(std::io::Error::from_raw_os_error(rc), "spool"));
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .stack_size(1024 * 1024)
-        .build()
-        .map_err(|_| err("MEMORY_BUDGET", "decode"))?;
+    let pool = admission.raw_pool("decode")?;
     if camera.format == "CR2" && matches!(camera.development.cpp, 1 | 3) {
         pool.install(|| canon_stream::decode(&camera,input,output,&out,&admission,cancel))?;
         if cancel.load(Ordering::Relaxed) {return Err(err("CANCELLED","spool"));}
