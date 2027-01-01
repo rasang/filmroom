@@ -67,12 +67,35 @@ internal object RawSourcePreviewStore {
         return size.width.toLong()*size.height*12 + 8L*1024*1024
     }
 
+    private data class CacheKey(val fileKey: Any, val length: Long, val modified: Long, val width: Int, val height: Int, val isLinear: Boolean)
+    private data class CachedJpeg(val bytes: ByteArray, val sha256: String, val width: Int, val height: Int)
+    private val cacheLock = Any()
+    private val recentCache = object : LinkedHashMap<CacheKey, CachedJpeg>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, CachedJpeg>?): Boolean = size > 2
+    }
+
+    private fun cacheKey(snapshot: File, job: ExportJob, isLinear: Boolean): CacheKey? {
+        val key = ExportSnapshotCopy.fileKey(snapshot) ?: return null
+        val len = snapshot.length()
+        if (len <= 0L) return null
+        return CacheKey(key, len, snapshot.lastModified(), job.sourceWidth, job.sourceHeight, isLinear)
+    }
+
     private fun writePreview(dir: File, job: ExportJob, snapshot: File, isLinear:Boolean, coroutine: CoroutineContext) {
+        val key = cacheKey(snapshot, job, isLinear)
+        val hit = key?.let { k -> synchronized(cacheLock) { recentCache[k] } }
+        if (hit != null) {
+            writeEncodedJpeg(dir, job, hit, coroutine)
+            return
+        }
         val bitmap = if (isLinear) {
-            nativePreview(snapshot, job.sourceWidth, job.sourceHeight, coroutine)
+            nativeLinearBitmap(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
                 ?: LinearSpool.preview(snapshot, job.sourceWidth, job.sourceHeight, MAX_EDGE, coroutine)
         } else decodeFile(snapshot, MAX_EDGE, coroutine)
-        writeBitmap(dir, job, bitmap, coroutine)
+        val encoded = writeBitmap(dir, job, bitmap, coroutine)
+        if (key != null && encoded != null && encoded.bytes.size <= 4 * 1024 * 1024) {
+            synchronized(cacheLock) { recentCache[key] = encoded }
+        }
     }
 
     /** Live effects also consume this image. Never publish the 480px editor
@@ -80,22 +103,34 @@ internal object RawSourcePreviewStore {
     suspend fun completeSourcePreview(dir: File, job: ExportJob, snapshot: File, isLinear:Boolean,
                                      memory: () -> NativeMemorySnapshot) {
         if (File(dir, META).isFile && File(dir, IMAGE).isFile) return
+        val key = cacheKey(snapshot, job, isLinear)
+        val hit = key?.let { k -> synchronized(cacheLock) { recentCache[k] } }
+        if (hit != null) {
+            writeEncodedJpeg(dir, job, hit, currentCoroutineContext())
+            return
+        }
         NativeWorkReservations.run(workBytes(job,isLinear), memory) {
             writePreview(dir, job, snapshot, isLinear, currentCoroutineContext())
         }
     }
 
-    private fun nativePreview(source: File, width: Int, height: Int, job: CoroutineContext): Bitmap? {
+    internal fun nativeLinearBitmap(source: File, width: Int, height: Int, maxEdge: Int, job: CoroutineContext): Bitmap? {
         if (NativeFilmBridge.loadError != null) return null
-        val size = PhotoLimits.fit(width, height, MAX_EDGE)
+        val size = PhotoLimits.fit(width, height, maxEdge)
         val dest = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
         var complete = false
         try {
-            for (y in 0 until size.height step 128) {
-                job.ensureActive()
-                if (!NativeFilmBridge.nativeExportSourcePreview(
-                    source.absolutePath, width, height, dest, y, minOf(128, size.height - y)
-                )) return null
+            job.ensureActive()
+            val singleOk = NativeFilmBridge.nativeExportSourcePreview(
+                source.absolutePath, width, height, dest, 0, size.height
+            )
+            if (!singleOk) {
+                for (y in 0 until size.height step 128) {
+                    job.ensureActive()
+                    if (!NativeFilmBridge.nativeExportSourcePreview(
+                        source.absolutePath, width, height, dest, y, minOf(128, size.height - y)
+                    )) return null
+                }
             }
             job.ensureActive()
             complete = true
@@ -110,30 +145,43 @@ internal object RawSourcePreviewStore {
     fun write(dir: File, job: ExportJob, linear: File, coroutine: CoroutineContext) =
         writeSource(dir, job, linear, true, coroutine)
 
-    private fun writeBitmap(dir: File, job: ExportJob, bitmap: Bitmap, coroutine: CoroutineContext) {
+    private fun writeEncodedJpeg(dir: File, job: ExportJob, cached: CachedJpeg, coroutine: CoroutineContext) {
         try {
             val image = AtomicFile(File(dir, IMAGE))
             val output = image.startWrite()
-            val sha256: String
             try {
-                val digest = MessageDigest.getInstance("SHA-256")
-                val hashed = java.security.DigestOutputStream(output, digest)
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, hashed))
-                hashed.flush()
+                output.write(cached.bytes)
                 coroutine.ensureActive()
                 image.finishWrite(output)
-                sha256 = digest.digest().joinToString("") { "%02x".format(it) }
             } catch (t: Throwable) { image.failWrite(output); throw t }
             check(File(dir, IMAGE).length() in 1..MAX_BYTES)
             val meta = AtomicFile(File(dir, META))
             val stream = meta.startWrite()
             try {
                 stream.write(JSONObject().put("version", 1).put("binding", binding(job))
-                    .put("width", bitmap.width).put("height", bitmap.height)
-                    .put("sha256", sha256).toString().toByteArray())
+                    .put("width", cached.width).put("height", cached.height)
+                    .put("sha256", cached.sha256).toString().toByteArray())
                 coroutine.ensureActive()
                 meta.finishWrite(stream)
             } catch (t: Throwable) { meta.failWrite(stream); throw t }
+        } catch (t: Throwable) { clear(dir); throw t }
+    }
+
+    private fun writeBitmap(dir: File, job: ExportJob, bitmap: Bitmap, coroutine: CoroutineContext): CachedJpeg? {
+        try {
+            val w = bitmap.width
+            val h = bitmap.height
+            val buffer = java.io.ByteArrayOutputStream(256 * 1024)
+            val digest = MessageDigest.getInstance("SHA-256")
+            val hashed = java.security.DigestOutputStream(buffer, digest)
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, hashed))
+            hashed.flush()
+            coroutine.ensureActive()
+            val bytes = buffer.toByteArray()
+            val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+            val encoded = CachedJpeg(bytes, sha256, w, h)
+            writeEncodedJpeg(dir, job, encoded, coroutine)
+            return encoded
         } catch (t: Throwable) { clear(dir); throw t }
         finally { bitmap.recycle() }
     }

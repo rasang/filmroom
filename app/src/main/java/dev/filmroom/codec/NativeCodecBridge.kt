@@ -47,18 +47,18 @@ object NativeCodecBridge:CodecNativeApi {
 /** One fresh handle per operation: cancellation is sticky and cannot be lost/reset. */
 class PhotoCodecs(private val root: File, private val api:CodecNativeApi=NativeCodecBridge, private val memorySnapshot:()->NativeMemorySnapshot={NativeWorkReservations.unavailableMemory}, private val exportJobsRoot:File?=null, private val rawBatchPreference:()->dev.filmroom.model.RawBatchMode={dev.filmroom.model.RawBatchMode.AUTO}, private val memoryBudgetMiB:()->Int={256}) {
     val available get() = api.available
-    private data class InputAdmission(val metadataBytes:Long=0, val jxlDng:Boolean=false)
+    private data class InputAdmission(val metadataBytes:Long=0, val jxlDng:Boolean=false, val largeDng:Boolean=false)
     private suspend fun inputAdmission(input:File):InputAdmission=withContext(Dispatchers.IO) {
         // A resource hint, not a format allowlist. Never read outside the native root.
         if(input.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()))
-            InputAdmission(RawMetadataAdmission.estimatedBytes(input),JxlDngAdmission.matches(input)) else InputAdmission()
+            InputAdmission(RawMetadataAdmission.estimatedBytes(input),JxlDngAdmission.matches(input),JxlDngAdmission.isLargeDng(input)) else InputAdmission()
     }
     fun snapshotRawBatch():RawBatchSnapshot=RawBatchSnapshot(rawBatchPreference())
     suspend fun decode(input: File, output: File, profileCorrections: Boolean = true): JSONObject {
         // Freeze before metadata IO or ledger wait. Repository carries the selection from import start.
         val batch=currentCoroutineContext()[RawBatchSnapshot] ?: snapshotRawBatch()
         val admission=inputAdmission(input)
-        val request=budget(cameraRaw=admission.metadataBytes>0,jxlDng=admission.jxlDng).put("rawBatch",batch.mode.id).apply {
+        val request=budget(cameraRaw=admission.metadataBytes>0,jxlDng=admission.jxlDng,largeDng=admission.largeDng).put("rawBatch",batch.mode.id).apply {
             if(!profileCorrections) put("profileCorrections",false)
         }
         val reservedBytes=request.getLong("memoryBudgetMiB")*NativeMemoryPolicy.MIB
@@ -75,17 +75,19 @@ class PhotoCodecs(private val root: File, private val api:CodecNativeApi=NativeC
             api.nativeProbe(handle,input.canonicalPath,request.toString())
         }
     }
-    suspend fun encode(input: File, output: File, width: Int, height: Int, format: String, quality: Int, outputColorSpace:String="sRGB",onProgress:CodecEncodeProgress?=null): JSONObject {
+    suspend fun encode(input: File, output: File, width: Int, height: Int, format: String, quality: Int, outputColorSpace:String="sRGB",syncOutput:Boolean=true,onProgress:CodecEncodeProgress?=null): JSONObject {
         val scope=withContext(Dispatchers.IO){CodecExportScope.select(root,exportJobsRoot,input,output)}
-        val request=budget().put("width",width).put("height",height).put("format",format).put("quality",quality).put("outputColorSpace",outputColorSpace)
+        val request=budget().put("width",width).put("height",height).put("format",format).put("quality",quality).put("outputColorSpace",outputColorSpace).apply {
+            if(!syncOutput) put("syncOutput",false)
+        }
         val reservedBytes=request.getLong("memoryBudgetMiB")*NativeMemoryPolicy.MIB
         return execute(heavyBytes=reservedBytes,operationRoot=scope,failureReason=PhotoException.Reason.EXPORT) { handle ->
             if(onProgress==null)api.nativeEncode(handle,input.canonicalPath,output.canonicalPath,request.toString())
             else api.nativeEncodeWithProgress(handle,input.canonicalPath,output.canonicalPath,request.toString(),onProgress)
         }
     }
-    private fun budget(metadataOnly:Boolean=false,cameraRaw:Boolean=false,jxlDng:Boolean=false):JSONObject {
-        val cap=if(jxlDng)384 else if(cameraRaw)256 else 128
+    private fun budget(metadataOnly:Boolean=false,cameraRaw:Boolean=false,jxlDng:Boolean=false,largeDng:Boolean=false):JSONObject {
+        val cap=if(metadataOnly) (if(cameraRaw) 256 else 128) else if(largeDng) 512 else if(jxlDng) 384 else if(cameraRaw) 256 else 128
         val requested=if(metadataOnly)cap else memoryBudgetMiB()
         dev.filmroom.diagnostics.ImportObservation.current()?.budget(requested,minOf(cap,requested))
         if(requested<128)throw PhotoException(PhotoException.Reason.TOO_LARGE,dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_df30ae362f2b))

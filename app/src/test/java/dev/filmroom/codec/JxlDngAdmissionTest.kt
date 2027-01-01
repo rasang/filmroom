@@ -110,4 +110,21 @@ class JxlDngAdmissionTest {
             assertEquals(listOf(384),api.budgets.toList());assertEquals(1,calls.get());assertTrue(NativeWorkReservations.detailRetryIdle())
         } finally {release.complete(Unit);holder.join();root.deleteRecursively()}
     }
+    @Test fun largeDngDecodeReceivesUpTo512ClampedByDeviceBudget()=runBlocking {
+        val root=kotlin.io.path.createTempDirectory("large-dng-budget").toFile();val api=Api()
+        val outside=kotlin.io.path.createTempDirectory("large-dng-outside").toFile()
+        try {
+            val largeDng=tiff(root,"50mp.dng",compression=7).also { java.io.RandomAccessFile(it,"rw").use { f -> f.setLength(JxlDngAdmission.LARGE_DNG_MIN_BYTES) } }
+            val largeSpoof=File(root,"spoof.dng").also { it.writeText("NOT A DNG"); java.io.RandomAccessFile(it,"rw").use { f -> f.setLength(JxlDngAdmission.LARGE_DNG_MIN_BYTES) } }
+            val outsideLargeDng=tiff(outside,"ext.dng",compression=7).also { java.io.RandomAccessFile(it,"rw").use { f -> f.setLength(JxlDngAdmission.LARGE_DNG_MIN_BYTES) } }
+            val codec512=PhotoCodecs(root,api,memorySnapshot=high,memoryBudgetMiB={512})
+            val codec256=PhotoCodecs(root,api,memorySnapshot=high,memoryBudgetMiB={256})
+            codec512.decode(largeDng,File(root,"out"))
+            codec256.decode(largeDng,File(root,"out"))
+            codec512.decode(largeSpoof,File(root,"out"))
+            codec512.decode(outsideLargeDng,File(root,"out"))
+            codec512.probe(largeDng)
+            assertEquals(listOf(512,256,128,128,128),api.budgets.toList())
+        } finally {root.deleteRecursively();outside.deleteRecursively()}
+    }
 }

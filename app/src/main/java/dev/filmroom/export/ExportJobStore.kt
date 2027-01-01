@@ -43,6 +43,9 @@ data class ExportJob(
     val batch: BatchTag? = null,
     // Set only for an explicit group stop after this input was durably captured.
     val retainedBatchInput: Boolean = false,
+    // Optional validated basename inside cache/photo-sources/ when Android SELinux
+    // denies hard-linking an immutable linear spool into the job directory.
+    val borrowedSourceSpool: String? = null,
 ) {
     /** Render app-owned messages in the current language; legacy prose is diagnostics only. */
     val localizedMessage:String? get() {
@@ -336,11 +339,29 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
     }
     @Synchronized fun next():ExportJob?=mutable.value.firstOrNull{it.state==ExportJobState.PENDING||it.state==ExportJobState.RETRY}
     companion object {
+        private val BORROWABLE_LINEAR_SPOOL=Regex("(?:raw|heic)-source-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.rgb")
         fun newId()=UUID.randomUUID().toString()
         private fun validId(id:String)=runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false)
+        /** Collect validated borrowed linear spool basenames needed by non-terminal or resumable jobs. */
+        internal fun retainedBorrowedSpools(root:File):Set<String> {
+            val path=root.toPath()
+            if(!java.nio.file.Files.isDirectory(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))return emptySet()
+            val out=hashSetOf<String>()
+            root.listFiles()?.forEach { dir ->
+                if(!validId(dir.name) || !java.nio.file.Files.isDirectory(dir.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return@forEach
+                val manifest=File(dir,"manifest.json")
+                if(!java.nio.file.Files.isRegularFile(manifest.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS))return@forEach
+                val job=runCatching { decode(AtomicFile(manifest).openRead().bufferedReader().use{it.readText()}) }.getOrNull() ?: return@forEach
+                val spool=job.borrowedSourceSpool ?: return@forEach
+                val retains=job.inputReady && ((job.state!=ExportJobState.COMPLETED && job.state!=ExportJobState.CANCELLED) || job.retainedBatchInput)
+                if(retains && BORROWABLE_LINEAR_SPOOL.matches(spool)) out.add(spool)
+            }
+            return out
+        }
         private fun encode(j:ExportJob)=JSONObject().apply {
             j.batch?.let { put("batchId",it.id); put("batchIndex",it.index); put("batchTotal",it.total) }
             if (j.retainedBatchInput) put("retainedBatchInput",true)
+            j.borrowedSourceSpool?.takeIf{BORROWABLE_LINEAR_SPOOL.matches(it)}?.let { put("borrowedSourceSpool",it) }
             put("originalUri",j.originalUri);put("outputName",j.outputName);put("border",j.border?.json());put("crop",j.crop?.json());put("photoMetadata",j.photoMetadata);put("exportMillis",j.exportMillis);put("metadataWarning",j.metadataWarning);
             put("liveEffect",j.liveEffect);if(j.livePublishedUris.isNotEmpty())put("livePublishedUris",org.json.JSONArray(j.livePublishedUris));if(j.livePublishedNames.isNotEmpty())put("livePublishedNames",org.json.JSONArray(j.livePublishedNames))
             if (j.liveExportQuality != EffectExportQuality.ORIGINAL) put("liveExportQuality", j.liveExportQuality.name)
@@ -392,6 +413,7 @@ class ExportJobStore @JvmOverloads constructor(val root:File, hasStockAtlases:Bo
                 liveOutputSize=j.optJSONObject("liveOutputSize")?.let { EffectExportSize(it.getInt("width"), it.getInt("height")) },
                 // A corrupt optional grouping field must never invalidate an otherwise recoverable job.
                 retainedBatchInput=j.optBoolean("retainedBatchInput",false),
+                borrowedSourceSpool=j.optString("borrowedSourceSpool").takeIf{it.isNotEmpty() && BORROWABLE_LINEAR_SPOOL.matches(it)},
                 batch=if (!j.has("batchId")) null else runCatching {
                     BatchTag(j.getString("batchId"), j.getInt("batchIndex"), j.getInt("batchTotal"))
                 }.getOrNull())
