@@ -2,7 +2,7 @@ package dev.filmroom.border
 
 import android.app.Application
 import android.graphics.BitmapFactory
-import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.archivalBorderFixture
 import dev.filmroom.imprint.ImprintPlan
 import dev.filmroom.imprint.ImprintSettings
 import dev.filmroom.io.OutputColorSpace
@@ -65,10 +65,9 @@ class Medium120EvidenceHostTest {
     }
 
     @Test fun bwBothRoutesRemainNeutralWithoutChangingLegacyOrangeMask(){
-        val app=ApplicationProvider.getApplicationContext<Application>()
         for(stock in added){
             val d=MediumStripDefinitions.definitions.getValue(stock)
-            val bitmap=app.assets.open(d.path).use{BitmapFactory.decodeStream(it)}!!
+            val bitmap=archivalBorderFixture(d.path).use{BitmapFactory.decodeStream(it)}!!
             val pixels=IntArray(bitmap.width*bitmap.height)
             bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height);bitmap.recycle()
             val raster=MediumStripRaster(d,pixels)

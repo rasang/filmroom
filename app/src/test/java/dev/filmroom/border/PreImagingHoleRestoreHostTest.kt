@@ -2,6 +2,7 @@ package dev.filmroom.border
 
 import android.app.Application
 import android.graphics.Bitmap
+import dev.filmroom.ArchivedToolbarBorders
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.io.LinearRgb
 import dev.filmroom.io.OutputColorSpace
@@ -13,7 +14,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -33,7 +33,11 @@ class PreImagingHoleRestoreHostTest {
             bitmap.setPixels(ints,0,s.outputWidth,0,y,s.outputWidth,1)
         }
     }
-    private fun initialize()=BorderCatalog.initialize(RuntimeEnvironment.getApplication().assets){NativeMemorySnapshot(8L*1024*1024*1024,128L*1024*1024,false)}
+    // Stock-linked artwork is archived in the source tree, outside the APK.
+    private val archived = ArchivedToolbarBorders {
+        NativeMemorySnapshot(8L*1024*1024*1024,128L*1024*1024,false)
+    }
+    @org.junit.After fun close() = archived.close()
     private fun compare(s:BorderSnapshot,raster:BorderRaster) {
         val pixels=IntArray(s.outputWidth*s.outputHeight){i->((if(i%11==0)0 else if(i%7==0)127 else 255)shl 24)or((i*17 and 255)shl 16)or((i*37 and 255)shl 8)or(i*61 and 255)}
         val a=Bitmap.createBitmap(s.outputWidth,s.outputHeight,Bitmap.Config.ARGB_8888)
@@ -42,21 +46,19 @@ class PreImagingHoleRestoreHostTest {
         try{reference(a,s,raster);PreImagingInput.restoreHoles(b,s,raster);assertTrue("Pixel mismatch: ${s.stock}/${s.assetVersion}/${s.appearance}",a.sameAs(b))}finally{a.recycle();b.recycle()}
     }
     @Test fun actualAssetsMatchReferenceAcross135And120MattesAndOrientations()=runBlocking {withContext(Dispatchers.Default){
-        initialize()
         for(stock in listOf("kodak_portra_400","cinestill_800t","kodak_doublex","ilford_hp5_plus_400"))for(medium in listOf(false,true)){
             if(medium && stock=="kodak_doublex")continue
             for(white in listOf(false,true))for(portrait in listOf(false,true))for(route in listOf("print","direct")){
                 val w=if(portrait)120 else 180;val h=if(portrait)180 else 120
                 val s=BorderCatalog.snapshot(stock,w,h,w,h,CompositionTransform(),white,route,if(medium)MediumFormat.MF66 else null,medium && portrait)
-                compare(s,BorderCatalog.resolve(s))
+                compare(s,archived.resolve(s))
             }
         }
     }}
     @Test fun zeroFullAndFractionalCoverageUseOneSampleAndMatchReference()=runBlocking {withContext(Dispatchers.Default){
-        initialize()
         for(white in listOf(false,true)){
             val s=BorderCatalog.snapshot("kodak_portra_400",90,60,90,60,CompositionTransform(),white,"print",null,false)
-            val actual=BorderCatalog.resolve(s)
+            val actual=archived.resolve(s)
             val levels=doubleArrayOf(0.0,1.0,0.000001,0.25,0.5,0.75,0.999999)
             var calls=0
             val mask=object:BorderRaster by actual {
@@ -67,9 +69,8 @@ class PreImagingHoleRestoreHostTest {
         }
     }}
     @Test fun cancellationStillCheckedOnEveryRowIncludingEmptyMasks()=runBlocking {withContext(Dispatchers.Default){
-        initialize()
         val s=BorderCatalog.snapshot("kodak_portra_400",90,60,90,60,CompositionTransform(),true,"print",null,false)
-        val actual=BorderCatalog.resolve(s)
+        val actual=archived.resolve(s)
         val mask=object:BorderRaster by actual {override fun holeCoverage(snapshot:BorderSnapshot,x:Double,y:Double)=0.0}
         val bitmap=Bitmap.createBitmap(s.outputWidth,s.outputHeight,Bitmap.Config.ARGB_8888)
         var rows=0

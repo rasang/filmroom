@@ -9,16 +9,17 @@ internal fun archivalBorderFixture(path:String)=
     listOf(File("src/main/assets"),File("app/src/main/assets"))
         .map{File(it,path)}.first{it.isFile}.inputStream()
 
-/** Only the two Activity fixtures that explicitly enable an archived film
- * border use this source. Preserve production snapshots, admission, hashes,
+/** Tests that explicitly enable an archived film border use this source.
+ * Preserve production snapshots, admission, hashes,
  * cancellation and compositing. Independent templates still use the APK. */
 internal class ArchivedToolbarBorders(private val memory:()->dev.filmroom.engine.NativeMemorySnapshot) :
     BorderProvider by BorderCatalog,AutoCloseable {
     private val fixed=lazy {
         LazyBorderRegistry(
             CandidateBorderDefinitions.definitions + CandidateBorderDefinitions.legacyDefinitions +
-                DirectBorderDefinitions.definitions,
-            CandidateBorderDefinitions.profiles
+                DirectBorderDefinitions.definitions + BwBorderDefinitions.definitions +
+                BwBorderDefinitions.legacyDefinitions + Reviewed135Definitions.definitions,
+            CandidateBorderDefinitions.profiles + BwBorderDefinitions.profiles + Reviewed135Definitions.profiles
         ) { definition,checkActive ->
             check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())
             BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,memory) {

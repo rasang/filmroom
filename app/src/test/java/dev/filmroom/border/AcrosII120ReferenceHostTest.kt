@@ -2,7 +2,7 @@ package dev.filmroom.border
 
 import android.app.Application
 import android.graphics.BitmapFactory
-import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.archivalBorderFixture
 import dev.filmroom.imprint.ImprintContent
 import dev.filmroom.imprint.ImprintPlan
 import dev.filmroom.imprint.ImprintSettings
@@ -25,9 +25,8 @@ class AcrosII120ReferenceHostTest {
     private fun snapshot(route:String,format:MediumFormat,portrait:Boolean,width:Int=181,height:Int=137)=
         BorderCatalog.snapshot(stock,width,height,width,height,CompositionTransform(),true,route,format,portrait)
     private fun raster():MediumStripRaster {
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val d=MediumStripDefinitions.definitions.getValue(stock)
-        val bytes=app.assets.open(d.path).use{it.readBytes()}
+        val bytes=archivalBorderFixture(d.path).use{it.readBytes()}
         assertEquals(d.encodedBytes,bytes.size)
         val sha=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it)}
         assertEquals(d.sha256,sha)
