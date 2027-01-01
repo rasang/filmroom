@@ -317,7 +317,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     /** Independent, explicit zoom tier; never falls back to a cosmetically enlarged preview. */
     suspend fun renderZoom(source:Bitmap,photo:PhotoSource,parameters:EditorState,edge:Int,automatic:Boolean=false):Bitmap {
         require(edge==2048 || edge==3072)
-        require(dev.filmroom.roi.ZoomFramePolicy.supportsPresentation(parameters))
+        require(dev.filmroom.roi.ZoomFramePolicy.supportsPresentation(parameters,photo))
         return try {renderInternal(source,parameters,"zoom-preview",photo,true,edge,automatic)}
         catch(_:ZoomPreempted) {
             currentCoroutineContext().ensureActive()

@@ -19,6 +19,16 @@ import java.nio.file.Files
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],application=android.app.Application::class)
 class PlainCropPipelineHostTest {
+    @Test fun hiddenExposureFieldsDoNotRecomposeAnUnframedPhoto() {
+        val saved=dev.filmroom.imprint.ImprintSettings(dateStyle="contax_t2",dateEnabled=false,exposure=true)
+        val identity=dev.filmroom.crop.CropSnapshot.create(6144,8192)
+        assertTrue(saved.enabled)
+        assertFalse(identity.needsComposition(saved))
+        assertTrue(identity.needsComposition(saved.copy(dateEnabled=true)))
+        val cropped=dev.filmroom.crop.CropSnapshot.create(6144,8192,settings=dev.filmroom.model.CropSettings(dev.filmroom.model.CropMode.SQUARE))
+        assertTrue(cropped.needsComposition(saved))
+    }
+
     @Test fun alignedCropAndVerticalInterpolationMatchEveryScalarBit() {
         val top=FloatArray(96*3){if(it%11==0)-0f else (it-128)/37f}
         val bottom=FloatArray(96*3){(it-99)/53f}

@@ -11,6 +11,9 @@ data class CropSnapshot private constructor(
 ) {
     val sourceRect get()=settings.rect(canonicalWidth,canonicalHeight)
     val isIdentity get()=settings.isIdentity(canonicalWidth,canonicalHeight)
+    // Exposure is a retained preference for film rails only. A date is
+    // the only imprint that can draw on a borderless identity frame.
+    fun needsComposition(imprint:dev.filmroom.imprint.ImprintSettings)=!isIdentity || imprint.dateEnabled
     val outputBytes get()=outputWidth.toLong()*outputHeight*12L
     init {
         require(version==1)

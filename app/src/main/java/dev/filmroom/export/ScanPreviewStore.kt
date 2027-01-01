@@ -79,7 +79,7 @@ internal object ScanPreviewStore {
                     else BorderSnapshot.authored(frozen.stock,frozen.assetVersion,original.width,original.height,frozen.canonicalWidth,frozen.canonicalHeight,frozen.composition,frozen.featherTotalAt3072)).copy(appearance=frozen.appearance)
                 val imprint=dev.filmroom.imprint.ImprintPlan.create(job.parameters.imprint,job.photoMetadata?.let(dev.filmroom.io.PhotoMetadata::fromJson) ?: dev.filmroom.io.PhotoMetadata.unavailable(),snapshot.outputWidth,snapshot.outputHeight,snapshot)
                 BorderPreview.compose(original,snapshot,raster,imprint,checkActive)
-            } ?: job.crop?.takeUnless{it.isIdentity && !job.parameters.imprint.enabled}?.let{crop->
+            } ?: job.crop?.takeIf{it.needsComposition(job.parameters.imprint)}?.let{crop->
                 val snapshot=CropSnapshot.create(original.width,original.height,crop.canonicalWidth,crop.canonicalHeight,crop.settings)
                 val imprint=dev.filmroom.imprint.ImprintPlan.create(job.parameters.imprint,job.photoMetadata?.let(dev.filmroom.io.PhotoMetadata::fromJson) ?: dev.filmroom.io.PhotoMetadata.unavailable(),snapshot.outputWidth,snapshot.outputHeight,monochromeFilm=job.parameters.isMonochromeFilm)
                 CropPreview.compose(original,snapshot,imprint,checkActive)

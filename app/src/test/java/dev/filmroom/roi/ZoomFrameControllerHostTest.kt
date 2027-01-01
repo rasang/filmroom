@@ -328,6 +328,26 @@ class ZoomFrameControllerHostTest {
             assertEquals(2,f.provider.calls.size)
         } finally {f.close()}
     }
+    @Test fun unframedZoomUsesActualCropAndKeepsSavedRailPreferences() {
+        val f=Fixture(baseWidth=1536)
+        val plain=EditorState(useGpu=true,filmBorder=false)
+        val date=plain.copy(imprint=plain.imprint.copy(dateEnabled=true))
+        val saved=plain.copy(imprint=plain.imprint.copy(dateEnabled=false,exposure=true))
+        val same=saved.copy(crop=dev.filmroom.model.CropSettings(dev.filmroom.model.CropMode.RATIO_4_3))
+        try {
+            assertTrue(ZoomFramePolicy.usesWholeFrame(date))
+            assertTrue(ZoomFramePolicy.usesWholeFrame(saved))
+            assertTrue(ZoomFramePolicy.usesWholeFrame(same,f.photo))
+            assertFalse(ZoomFramePolicy.usesWholeFrame(same,PhotoSource(File("portrait"),"portrait","image/jpeg",3000,4000,0)))
+            for(p in listOf(date,saved,same)) {
+                f.provider.calls.clear()
+                f.controller.bind(f.photo,p,f.base,true,viewportZoom=3.0)
+                pump(1000)
+                await { f.controller.bitmap?.width==3072 }
+                assertEquals(listOf(2048,3072),f.provider.calls)
+            }
+        } finally { f.close() }
+    }
     @Test fun unsupportedPresentationsAndCpuKeepExistingRoute(){
         val plain=EditorState(useGpu=true,filmBorder=false)
         val unsupported=listOf(
@@ -336,7 +356,7 @@ class ZoomFrameControllerHostTest {
             plain.copy(outputRoute="direct", independentBorder=dev.filmroom.border.IndependentBorderSelection.Template(
                 dev.filmroom.border.IndependentBorderTemplate.BARCODE_135)),
             plain.copy(crop=dev.filmroom.model.CropSettings(dev.filmroom.model.CropMode.SQUARE)),
-            plain.copy(imprint=plain.imprint.copy(dateEnabled=true))
+            plain.copy(filmBorder=true,filmBorderStage=0,imprint=plain.imprint.copy(dateEnabled=true))
         )
         assertTrue(ZoomFramePolicy.usesWholeFrame(plain))
         assertTrue(ZoomFramePolicy.usesWholeFrame(plain.copy(filmBorder=true,filmBorderStage=1)))

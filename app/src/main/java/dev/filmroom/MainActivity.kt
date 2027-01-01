@@ -1099,7 +1099,9 @@ class MainActivity:ComponentActivity() {
         // Preserve gesture state. Do not let any intermediate ownership callback
         // open the previous science or the legacy grid during this commit.
         photo.updatePresentation {
-            zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed,s.compare,s.exporting || zoomExporting,
+            // Live consumes the whole bitmap without PhotoView's stamp mask.
+            val liveStamp=live && !s.parameters.preImagingBorder && s.imprintPlan?.isEmpty==false
+            zoomFrames?.bind(s.photo,s.parameters,s.rendered,allowed && !liveStamp,s.compare,s.exporting || zoomExporting,
                 idleUpgrade=!live,viewportZoom=if(live)homeMotion!!.viewportScale.toDouble() else photo.viewport.zoom,
                 viewportMoving=if(live)homeMotionViewportMoving else photo.zoomViewportMoving)
             presentZoomFrame()
@@ -1111,6 +1113,7 @@ class MainActivity:ComponentActivity() {
         val player=homeMotion?:return
         val kind=homeMotionKind?:return
         val state=model.state.value
+        if(!state.parameters.preImagingBorder && state.imprintPlan?.isEmpty==false)return
         val detail=zoomFrames?.bitmap?:return
         if(!liveOwnsViewport() || player.isPlaying || homeMotionPreparingState!=null ||
             !HomeMotionSnapshot.matches(homeMotionState,state) || detail===homeMotionDetailBitmap || homeMotionDetailPending!=null || homeMotionDetailJob?.isActive==true)return

@@ -528,7 +528,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
     private suspend fun runOneActive(initial:ExportJob,onChanged:(ExportJob)->Unit) {
         val id=initial.id;val dir=store.directory(id)
         val ultraHdr=initial.format==ExportFormat.ULTRA_HDR
-        val finalCrop=initial.crop?.takeUnless{it.isIdentity && !initial.parameters.imprint.enabled}
+        val finalCrop=initial.crop?.takeIf{it.needsComposition(initial.parameters.imprint)}
         val hasPresentation=initial.border!=null || finalCrop!=null
         val preImaging=initial.border?.takeIf{initial.parameters.preImagingBorder}
         val renderWidth=preImaging?.outputWidth ?: initial.width
@@ -709,7 +709,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         (if(needsSdrSource || separateHdrRender)plan.outputBytes else 0L) +
                             (if(hasPresentation)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L) + 8L*1024*1024
                     } else 0L
-                    val required=inputAndNative+plan.checkpointReserveBytes+hdrDisk+(initial.border?.let{BorderExportPolicy.additionalDiskBytes(it)+(if(initial.parameters.preImagingBorder)PreImagingInput.additionalDiskBytes(it) else 0L)} ?: initial.crop?.let{CropCompositor.additionalDiskBytes(it,initial.parameters.imprint.enabled)} ?: 0L)
+                    val required=inputAndNative+plan.checkpointReserveBytes+hdrDisk+(initial.border?.let{BorderExportPolicy.additionalDiskBytes(it)+(if(initial.parameters.preImagingBorder)PreImagingInput.additionalDiskBytes(it) else 0L)} ?: finalCrop?.let{CropCompositor.additionalDiskBytes(it,initial.parameters.imprint.dateEnabled)} ?: 0L)
                     val admission=admissionBytes(dir,required)
                     encodedCache.trimForReserve(admission){android.os.StatFs(dir.path).availableBytes}
                     processing.trimCacheForReserve(admission)
@@ -852,7 +852,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     return target
                 }
                 val hdrPresentBytes=if(generatedHdr && hasComposition)LinearRgb.byteCount(initial.outputWidth,initial.outputHeight) else 0L
-                val imprintBudget=if(initial.parameters.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
+                val imprintBudget=if(initial.parameters.imprint.dateEnabled || (initial.border!=null && initial.parameters.imprint.exposure))dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L
                 val composeStarted=timing.mark()
                 val encodingInput=initial.border?.let{border->
                     // Resolve only for final legacy composition or the new clear-hole mask; no second image/border pass.
@@ -878,7 +878,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                         }
                     }
                 } ?: finalCrop?.let{crop->
-                    if(android.os.StatFs(dir.path).availableBytes<CropCompositor.additionalDiskBytes(crop,initial.parameters.imprint.enabled)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
+                    if(android.os.StatFs(dir.path).availableBytes<CropCompositor.additionalDiskBytes(crop,initial.parameters.imprint.dateEnabled)+hdrPresentBytes+64L*1024*1024)throw EngineException(EngineFailure.STORAGE)
                     val coroutine=currentCoroutineContext()
                     BorderMemoryAdmission.withBudget(CropCompositor.workingBytes(crop)+imprintBudget,{NativeWorkReservations.snapshot(context)}){
                         val imprint=dev.filmroom.imprint.ImprintPlan.create(initial.parameters.imprint,captureMetadata,crop.outputWidth,crop.outputHeight,monochromeFilm=initial.parameters.isMonochromeFilm)

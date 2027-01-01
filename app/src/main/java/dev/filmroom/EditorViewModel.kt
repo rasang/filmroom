@@ -56,7 +56,7 @@ data class EditorUiState(
     // A plain editor frame already has the crop. Decorations must be stripped by
     // using the uncropped composition source, then applying the picker's crop once.
     internal val pickerFrameCropped get() = !parameters.filmBorder &&
-        parameters.activeIndependentBorder == null && !parameters.imprint.enabled
+        parameters.activeIndependentBorder == null && !parameters.imprint.dateEnabled
     val canExport get()=!compositionEditing && editable && !updating && rendered!=null && renderedParameters==parameters &&
         (photo?.rawProfileCorrections==null || photo.rawProfileCorrections==parameters.profileCorrections)
 }
@@ -1249,8 +1249,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                                 if(newInteractive!=null)dev.filmroom.border.BorderPreview.composeWithOverlay(filmResult,border,raster,imprintPlan,checkNotNull(newInteractive)){coroutine.ensureActive()}
                                 else dev.filmroom.border.BorderPreview.compose(filmResult,border,raster,imprintPlan){coroutine.ensureActive()}
                             }
-                        } else if(crop!=null && (!crop.isIdentity || params.imprint.enabled))dev.filmroom.border.BorderPreview.owned {
-                            val bytes=(if(params.imprint.enabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L)+dev.filmroom.crop.CropCompositor.workingBytes(crop)+crop.outputWidth.toLong()*crop.outputHeight*4L
+                        } else if(crop!=null && crop.needsComposition(params.imprint))dev.filmroom.border.BorderPreview.owned {
+                            val bytes=(if(params.imprint.dateEnabled)dev.filmroom.imprint.ImprintPlan.MAX_WORKING_BYTES else 0L)+dev.filmroom.crop.CropCompositor.workingBytes(crop)+crop.outputWidth.toLong()*crop.outputHeight*4L
                             dev.filmroom.border.BorderMemoryAdmission.withBudget(bytes,borderMemorySnapshot){
                                 imprintPlan=dev.filmroom.imprint.ImprintPlan.create(params.imprint,photo.photoMetadata,crop.outputWidth,crop.outputHeight,monochromeFilm=params.isMonochromeFilm)
                                 dev.filmroom.crop.CropPreview.compose(filmResult,crop,imprintPlan){coroutine.ensureActive()}

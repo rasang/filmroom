@@ -349,7 +349,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         presentedParameters=parameters
         detailSource=source;detailParameters=parameters.copy(filmBorder=false,negativeWhiteHoles=true,composition=CompositionTransform(),crop=CropSettings())
         detailEligible=eligible;detailComparing=compareOriginal;detailPresentedBorder=framed
-        plainPhotoRequested=!parameters.filmBorder && ZoomFramePolicy.usesWholeFrame(parameters)
+        plainPhotoRequested=!parameters.filmBorder && ZoomFramePolicy.usesWholeFrame(parameters,source)
         bindDetailState()
         invalidate()
     }
@@ -517,6 +517,15 @@ class PhotoView(context: Context): View(context), AutoCloseable {
     }
     var onNextPreviewDraw:((Bitmap)->Unit)?=null
     internal var onTestHdDraw:((edge:Int,atElapsedMs:Long)->Unit)?=null
+    // The settled base already carries the exact linear-light stamps. Keep
+    // the same bounds through the transition from whole frames to 1:1 tiles.
+    private fun clipImprints(canvas:Canvas) {
+        imprintPlan?.let{plan->for(stamp in plan.stamps){
+            canvas.clipOutRect((viewport.left+stamp.left*viewport.imageWidth/plan.width).toFloat(),(viewport.top+stamp.top*viewport.imageHeight/plan.height).toFloat(),
+                (viewport.left+stamp.right*viewport.imageWidth/plan.width).toFloat(),(viewport.top+stamp.bottom*viewport.imageHeight/plan.height).toFloat())
+        }}
+    }
+
     override fun onDraw(canvas:Canvas) {
         super.onDraw(canvas);val b=bitmap?.takeUnless{it.isRecycled} ?: return
         target.set(viewport.left.toFloat(),viewport.top.toFloat(),(viewport.left+viewport.imageWidth).toFloat(),(viewport.top+viewport.imageHeight).toFloat())
@@ -524,12 +533,17 @@ class PhotoView(context: Context): View(context), AutoCloseable {
             ?.takeIf{!compositionEditing && !isLiveComposition && !imprintDraftPreview}
         // Keep the base around all filtered edges and nontrivial compositions.
         // Skip it only under a proven opaque full-viewport interior.
-        val covered=fullDetail!=null && !fullDetail.hasAlpha() && plainPhotoRequested &&
+        val keepStamps=plainPhotoRequested && imprintPlan?.isEmpty==false
+        val covered=fullDetail!=null && !keepStamps && !fullDetail.hasAlpha() && plainPhotoRequested &&
             presentation==null && cropPresentation?.isIdentity!=false && onNextPreviewDraw==null &&
             target.left<=-1f && target.top<=-1f && target.right>=width+1f && target.bottom>=height+1f
         if(!covered)canvas.drawBitmap(b,null,target,paint)
         fullDetail?.let{
-            canvas.drawBitmap(it,null,target,paint)
+            if(keepStamps) {
+                val saved=canvas.save()
+                try {clipImprints(canvas);canvas.drawBitmap(it,null,target,paint)}
+                finally {canvas.restoreToCount(saved)}
+            } else canvas.drawBitmap(it,null,target,paint)
             if(!interactionPaused && !externalBlocked && detail?.displayingOriginalGrid!=true)
                 onZoomFrameDrawn?.invoke(it)
             val observer=onTestHdDraw
@@ -581,10 +595,7 @@ class PhotoView(context: Context): View(context), AutoCloseable {
         if(key==null){if(compositionEditing)drawAlignmentGrid(canvas);if(freeEdit)drawCropHandles(canvas);return}
         val save=canvas.save()
         canvas.clipRect(0,0,width,height);canvas.clipRect(target)
-        imprintPlan?.let{plan->for(stamp in plan.stamps){
-            canvas.clipOutRect((viewport.left+stamp.left*viewport.imageWidth/plan.width).toFloat(),(viewport.top+stamp.top*viewport.imageHeight/plan.height).toFloat(),
-                (viewport.left+stamp.right*viewport.imageWidth/plan.width).toFloat(),(viewport.top+stamp.bottom*viewport.imageHeight/plan.height).toFloat())
-        }}
+        clipImprints(canvas)
         val sourceBounds=if(aperture!=null && photoRect!=null)photoRect else target
         if(aperture!=null && presentation!=null){
             // Detail cells must never overwrite the final compositor's aperture feather band.

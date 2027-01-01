@@ -41,13 +41,17 @@ interface ZoomFrameProvider : AutoCloseable {
 
 /** Reject only tiers known to be redundant or impossible before entering the renderer. */
 object ZoomFramePolicy {
-    /** The engine returns a complete frame for pre-imaging, or a bare uncropped photo.
-     * Post-imaging borders/crops/imprints are composed by the editor, not renderZoom;
-     * they must keep their existing detail route until that composition is shared. */
-    fun supportsPresentation(parameters:EditorState):Boolean = parameters.preImagingBorder ||
-        (!parameters.filmBorder && parameters.activeIndependentBorder == null &&
-            parameters.crop==dev.filmroom.model.CropSettings() && !parameters.imprint.enabled)
-    fun usesWholeFrame(parameters:EditorState):Boolean = parameters.useGpu && supportsPresentation(parameters)
+    /** Pre-imaged frames contain their own decorations. For an unframed
+     * identity crop, PhotoView keeps any post-imaged stamps on the base.
+     * No other crop or border may be replaced with a full-source frame. */
+    fun supportsPresentation(parameters:EditorState, photo:PhotoSource?=null):Boolean {
+        if(parameters.preImagingBorder)return true
+        if(parameters.filmBorder || parameters.activeIndependentBorder!=null)return false
+        return parameters.crop==dev.filmroom.model.CropSettings() ||
+            (photo!=null && parameters.crop.isIdentity(photo.originalWidth, photo.originalHeight))
+    }
+    fun usesWholeFrame(parameters:EditorState, photo:PhotoSource?=null):Boolean =
+        parameters.useGpu && supportsPresentation(parameters, photo)
     const val FIRST_EDGE=2048
     const val MAX_EDGE=3072
     const val MIN_ZOOM=1.15
@@ -216,7 +220,7 @@ class ZoomFrameController(
             fastInwardUntil=0L
             quietSince=SystemClock.uptimeMillis()
         }
-        val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters) && baseBitmap?.isRecycled==false
+        val nextAllowed=eligible && !compareOriginal && !exporting && ZoomFramePolicy.usesWholeFrame(parameters,photo) && baseBitmap?.isRecycled==false
         if(!same || (allowed && !nextAllowed)) {
             invalidate(clear=true)
         } else if(base!==baseBitmap) {

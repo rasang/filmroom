@@ -17,6 +17,8 @@ import dev.filmroom.engine.DetailUnavailable
 import dev.filmroom.engine.NativeWorkUnavailable
 import dev.filmroom.engine.OriginalBuildProgress
 import dev.filmroom.engine.OriginalRegionGrid
+import dev.filmroom.imprint.ImprintPlan
+import dev.filmroom.imprint.ImprintSettings
 import dev.filmroom.io.PhotoLimits
 import dev.filmroom.io.PhotoSource
 import dev.filmroom.model.EditorState
@@ -136,6 +138,36 @@ class DirectOriginalHostTest {
                 assertNull(f.view.detailKey)
                 f.view.draw(Canvas(output))
                 assertEquals(Color.MAGENTA,output.getPixel(110,150))
+            } finally {output.recycle()}
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun defaultCropWithPhotoDateAdmitsOriginalAndPreservesOnlyTheStampArea() {
+        Fixture().use { f->
+            val params=f.params.copy(imprint=ImprintSettings(dateStyle="contax_t2",manualDateTime="2026-12-31 15:10:00"))
+            val plan=ImprintPlan.create(params.imprint,f.source.photoMetadata,f.base.width,f.base.height)
+            val stamp=plan.stamps.single()
+            val output=Bitmap.createBitmap(f.view.width,f.view.height,Bitmap.Config.ARGB_8888)
+            try {
+                f.view.bindImprint(plan)
+                f.view.restoreViewerState(floatArrayOf(4f,1f,1f))
+                f.bind(parameters=params)
+                assertSame(f.base,f.zoom.originalBase)
+                assertTrue(f.zoom.ownsDetail)
+                await{f.view.detailStatus.phase==DetailPhase.Ready && f.view.detailStatus.readyCells>0}
+                val key=checkNotNull(f.view.detailKey)
+                assertEquals(ORIGINAL_REGION_REVISION,key.algorithmRevision)
+                assertEquals(6144,key.virtualFullWidth)
+                assertEquals(8192,key.virtualFullHeight)
+                assertTrue(f.frames.isEmpty())
+                f.view.draw(Canvas(output))
+                val v=f.view.viewport
+                val x=(v.left+(stamp.right-stamp.raster.width*.25)*v.imageWidth/plan.width).toInt()
+                val y=(v.top+(stamp.top+stamp.bottom)*.5*v.imageHeight/plan.height).toInt()
+                assertEquals(Color.MAGENTA,output.getPixel(x,y))
+                assertEquals(Color.GREEN,output.getPixel(x,(v.top+stamp.top*v.imageHeight/plan.height).toInt()-2))
+                assertEquals(Color.GREEN,output.getPixel(10,10))
             } finally {output.recycle()}
         }
     }
