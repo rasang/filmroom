@@ -381,7 +381,15 @@ class EncodedExportQueueHostTest {
     }
     private suspend fun exerciseColdPlan(seedDifferentRecipe:Boolean) {
         val digestStarted = CompletableDeferred<Unit>()
-        val f = setup { digestStarted.complete(Unit); 0L }
+        val rendered=java.util.concurrent.CountDownLatch(1)
+        val digestTimedOut=java.util.concurrent.atomic.AtomicBoolean()
+        val f = setup {
+            digestStarted.complete(Unit)
+            if(!rendered.await(5,java.util.concurrent.TimeUnit.SECONDS))digestTimedOut.set(true)
+            0L
+        }
+        var digestOverlapped=false
+        f.processor.afterRender={ digestOverlapped=digestStarted.isCompleted; rendered.countDown() }
         val job = ExportJob(ExportJobStore.newId(), System.currentTimeMillis(), EditorState(), 2, 2,
             ExportFormat.JPEG, 95, inputKind = "LINEAR_SOURCE", sourceWidth = 1024, sourceHeight = 1024,
             maxEdge = 2, requestGeneration = ExportQueue.currentGeneration(), photoMetadata = f.source.photoMetadata.toJson())
@@ -406,6 +414,7 @@ class EncodedExportQueueHostTest {
         f.queue.runPending {}
         val result = checkNotNull(f.queue.store.get(job.id))
         assertEquals(result.message, ExportJobState.COMPLETED, result.state)
+        assertTrue(digestOverlapped && !digestTimedOut.get())
         assertEquals(1, plans)
         assertEquals(0, lookups)
         assertEquals(1, f.processor.renders)

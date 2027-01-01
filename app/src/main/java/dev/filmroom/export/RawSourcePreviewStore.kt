@@ -98,6 +98,19 @@ internal object RawSourcePreviewStore {
         }
     }
 
+    /** Opportunistic overlap only. Refuse tight devices, leave room for
+     * encoding and avoid waiting or evicting hot preview caches. */
+    suspend fun tryComplete(dir:File,job:ExportJob,snapshot:File,isLinear:Boolean,memory:NativeMemorySnapshot):Boolean {
+        if(File(dir,META).isFile && File(dir,IMAGE).isFile)return true
+        if(memory.lowRamDevice || memory.lowMemory || memory.availableBytes-memory.thresholdBytes<2L*1024*1024*1024)return false
+        val caller=currentCoroutineContext()
+        caller.ensureActive()
+        return NativeWorkReservations.tryRunOptional(workBytes(job,isLinear),memory) {
+            writePreview(dir,job,snapshot,isLinear,caller)
+            true
+        }==true
+    }
+
     /** Live effects also consume this image. Never publish the 480px editor
      * thumbnail as a substitute for the full source preview. */
     suspend fun completeSourcePreview(dir: File, job: ExportJob, snapshot: File, isLinear:Boolean,
