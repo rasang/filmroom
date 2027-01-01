@@ -703,7 +703,7 @@ pub(crate) fn resident_diagnostics(gpu:&spektrafilm_gpu::wgpu_backend::WgpuBacke
 }
 /// Metadata revisions are cheap to verify and prevent reusing cached scientific
 /// assets after an installer has replaced the data snapshot on this handle.
-fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<()> {
+fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<String> {
     // `none` is a synthetic omitted medium, not an installed profile file.
     // Keep role/selection identity so toggling either medium invalidates caches,
     // while still requiring all real profiles and shared scientific assets.
@@ -723,17 +723,18 @@ fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<()> {
     // Installer commits this content-hash manifest last. It covers scientific
     // assets beyond the two selected profiles and the main spectral LUT. Keep
     // exact bytes, not only size/mtime, so same-size version changes invalidate.
-    match std::fs::File::open(engine.data_dir.join(".prepared-v2")) {
+    let installed = match std::fs::File::open(engine.data_dir.join(".prepared-v2")) {
         Ok(file)=>{
             use std::io::Read;
             let mut manifest=String::new();file.take(1024*1024+1).read_to_string(&mut manifest)
                 .map_err(|_|EngineError::new("MISSING_DATA","Bundled data manifest unreadable"))?;
             if manifest.len()>1024*1024{return Err(EngineError::new("MISSING_DATA","Bundled data manifest too large"));}
             revision.push_str("manifest:");revision.push_str(&manifest);
+            manifest
         }
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{}, // host scientific fixtures
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>String::new(), // host scientific fixtures
         Err(_)=>return Err(EngineError::new("MISSING_DATA","Bundled data manifest unavailable")),
-    }
+    };
     let mut prior=engine.cache_revision.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Cache revision unavailable"))?;
     if prior.as_ref()!=Some(&revision) {
         engine.preview_stage_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Preview cache unavailable"))?.invalidate();
@@ -742,7 +743,7 @@ fn refresh_cache_revision(engine:&Engine,params:&MobileParams)->Result<()> {
         *engine.pipeline_cache.lock().map_err(|_|EngineError::new("INTERNAL_ERROR","Pipeline cache unavailable"))?=None;
         *prior=Some(revision);
     }
-    Ok(())
+    Ok(installed)
 }
 /// Load a stock profile, serving repeats from the per-engine session cache so a
 /// slider scrub does not re-read and re-parse the same JSON every frame.
@@ -760,7 +761,7 @@ fn cached_profile(engine:&Engine,stock:&str)->Result<Profile> {
 /// covers the film/paper stocks and the full resolved RuntimeParams, so a cache hit
 /// is guaranteed to produce identical color to a fresh build.
 fn cached_pipeline(engine:&Engine,params:&MobileParams,generation:u64)->Result<Arc<Pipeline>> {
-    refresh_cache_revision(engine,params)?;
+    let manifest = refresh_cache_revision(engine,params)?;
     let film=cached_profile(engine,&params.film_stock)?;
     let print=cached_profile(engine,&params.paper_stock)?;
     let runtime=params.preview_runtime_for_film(&film);
@@ -768,7 +769,7 @@ fn cached_pipeline(engine:&Engine,params:&MobileParams,generation:u64)->Result<A
     // round-trip floats), so an identical slider state yields an identical key.
     let key=serde_json::to_string(&(params.film_stock.as_str(),params.paper_stock.as_str(),&runtime)).map_err(|_|EngineError::new("INVALID_PARAMS","Pipeline fingerprint serialization failed"))?;
     if let Ok(cache)=engine.pipeline_cache.lock(){if let Some(c)=cache.as_ref(){if c.key==key{return Ok(c.pipeline.clone());}}}
-    let revision=spektrafilm_core::prepared_spectral::SpectralAssetRevision::read(&engine.data_dir,&runtime.settings.rgb_to_raw_method);
+    let revision=spektrafilm_core::prepared_spectral::SpectralAssetRevision::from_manifest(&engine.data_dir,&runtime.settings.rgb_to_raw_method,&manifest);
     let prepared_epoch=engine.prepared_spectral_cache.stats().epoch;
     let started=Instant::now();
     let prepared=Pipeline::new_with_spectral_cached_controlled(film,print,runtime,&engine.data_dir,

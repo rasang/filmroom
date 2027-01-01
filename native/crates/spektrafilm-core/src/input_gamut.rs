@@ -11,6 +11,13 @@
 use spektrafilm_math::spectral::{self, CMF_X_F64, CMF_Y_F64, CMF_Z_F64, TcLut};
 
 use crate::gamut_compression::reinhard_knee;
+use std::sync::{Arc, Mutex};
+
+type GridKey = ([u64; 2], [u64; 3]);
+type Grid = Arc<Vec<[f64; 2]>>;
+// Only the fixed 192² scientific grid is retained. At most two distinct
+// white points / knees (1.125 MiB total), never any film's sampled values.
+static GRIDS: Mutex<Vec<(GridKey, Grid)>> = Mutex::new(Vec::new());
 
 /// CIE 1931 2° visible spectral locus as a closed xy polygon, sampled at 5 nm
 /// from 380 to 700 nm (65 vertices + the first repeated). Mirrors upstream
@@ -139,22 +146,54 @@ impl InputGamutCompress {
         }
         let size = lut.size;
         let ch = lut.channels;
-        let inv = 1.0 / (size as f64 - 1.0);
+        let scale = size as f64 - 1.0;
+        let inv = 1.0 / scale;
+        let key = (ref_xy.map(f64::to_bits), [self.knee.0, self.knee.1, self.knee.2].map(f64::to_bits));
+        let grid = if size == 192 {
+            GRIDS.lock().ok().and_then(|g| g.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+        } else { None };
+        let build = grid.is_none();
+        let mut coords = grid.unwrap_or_else(|| Arc::new(vec![[0.0; 2]; size * size]));
         let mut data = vec![0.0f64; size * size * ch];
-        for i in 0..size {
-            if !checkpoint() { return Err("Spectral preparation cancelled".into()); }
-            for j in 0..size {
-                // Step 1: tc cell → CIE xy.
-                let (x, y) = spectral::tc_to_xy(i as f64 * inv, j as f64 * inv);
-                // Step 2: compress.
-                let cxy = compress_xy_radial([x, y], ref_xy, self.knee, &self.locus);
-                // Step 3: compressed xy → tc.
-                let (tx, ty) = spectral::xy_to_tc(cxy[0], cxy[1]);
-                // Step 4: bilinear sample original LUT at (tx, ty) grid coords.
-                let sample =
-                    bilinear_sample(lut, tx * (size as f64 - 1.0), ty * (size as f64 - 1.0));
-                let base = (i * size + j) * ch;
-                data[base..base + ch].copy_from_slice(&sample[..ch]);
+        // Picker and export jobs already run under their own worker limit.
+        let bands = if rayon::current_thread_index().is_some() {
+            spektrafilm_gpu::PreviewBands::default()
+        } else {
+            spektrafilm_gpu::PreviewBands::for_pixels(size.saturating_mul(size).saturating_mul(65))
+        };
+        let rows = if bands.stripes() > 1 { 8 } else { 1 };
+        let wave = rows * bands.stripes().max(1);
+        for start in (0..size).step_by(wave) {
+            let end = (start + wave).min(size);
+            for _ in start..end {
+                if !checkpoint() { return Err("Spectral preparation cancelled".into()); }
+            }
+            if build {
+                let cells = &mut Arc::get_mut(&mut coords).expect("unpublished grid")[start * size..end * size];
+                let stripes = cells.chunks_mut(rows * size).enumerate().collect();
+                bands.run_many(stripes, |(stripe, cells)| {
+                    for (idx, dst) in cells.iter_mut().enumerate() {
+                        let i = start + stripe * rows + idx / size;
+                        let j = idx % size;
+                        let (x, y) = spectral::tc_to_xy(i as f64 * inv, j as f64 * inv);
+                        let xy = compress_xy_radial([x, y], ref_xy, self.knee, &self.locus);
+                        let (tx, ty) = spectral::xy_to_tc(xy[0], xy[1]);
+                        *dst = [tx * scale, ty * scale];
+                    }
+                });
+            }
+            for idx in start * size..end * size {
+                let [x, y] = coords[idx];
+                let sample = bilinear_sample(lut, x, y);
+                data[idx * ch..(idx + 1) * ch].copy_from_slice(&sample[..ch]);
+            }
+        }
+        if build && size == 192 {
+            if let Ok(mut g) = GRIDS.lock() {
+                if !g.iter().any(|(k, _)| *k == key) {
+                    if g.len() >= 2 { g.remove(0); }
+                    g.push((key, coords));
+                }
             }
         }
         Ok(TcLut {
@@ -264,5 +303,25 @@ mod tests {
         let lut = synthetic_lut(16);
         let out = spec.remap(&lut, [0.3127, 0.3290]);
         assert_eq!(out.data, lut.data);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_coordinates_preserve_per_film_values_and_cancellation() {
+    let compress = InputGamutCompress::build("xy", [0.85, 1.0, 2.0]).unwrap();
+    let mut lut = TcLut {size: 192, channels: 3, data: (0..192*192*3).map(|i| (i % 257) as f64 / 71.0).collect()};
+    for white in [[0.3127,0.3290], [0.3127,0.3290], [0.3324,0.3474]] {
+        let out = compress.remap(&lut, white);
+        for idx in (0..192*192).step_by(11) {
+            let inv = 1.0 / 191.0;
+            let (x,y) = spectral::tc_to_xy((idx / 192) as f64 * inv, (idx % 192) as f64 * inv);
+            let c = compress_xy_radial([x,y], white, compress.knee, &compress.locus);
+            let (x,y) = spectral::xy_to_tc(c[0], c[1]);
+            let expected = bilinear_sample(&lut, x * 191.0, y * 191.0);
+            for k in 0..3 { assert_eq!(out.data[idx*3+k].to_bits(),expected[k].to_bits()); }
+        }
+        assert!(compress.remap_controlled(&lut,white,&mut || false).is_err());
+        lut.data.rotate_left(113);
     }
 }

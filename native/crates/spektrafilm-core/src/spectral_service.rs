@@ -164,21 +164,32 @@ pub fn compute_tc_lut_controlled(spectra_lut: &SpectraLut, sensitivity: &[[f64; 
 
     let mut data = vec![0.0f64; size * size * channels];
 
-    for i in 0..size {
-        if !checkpoint() { return Err("Spectral preparation cancelled".into()); }
-        for j in 0..size {
-            let spectrum = spectra_lut.spectrum(i, j);
-            let mut raw = [0.0f64; 3];
-            for wl in 0..n_wl {
-                for c in 0..3 {
-                    raw[c] += spectrum[wl] as f64 * sensitivity[wl][c];
+    // Parallelize independent rows only. A wavelength reduction stays
+    // scalar, in source order, including on the no-window path.
+    // Picker and export jobs already run under their own worker limit.
+    let bands = if rayon::current_thread_index().is_some() {
+        spektrafilm_gpu::PreviewBands::default()
+    } else {
+        spektrafilm_gpu::PreviewBands::for_pixels(data.len().saturating_mul(n_wl))
+    };
+    let rows = if bands.stripes() > 1 { 8 } else { 1 };
+    let wave = rows * bands.stripes().max(1);
+    for (k, chunk) in data.chunks_mut(wave * size.max(1) * channels).enumerate() {
+        for _ in 0..chunk.len() / (size * channels) {
+            if !checkpoint() { return Err("Spectral preparation cancelled".into()); }
+        }
+        let items = chunk.chunks_mut(rows * size * channels).enumerate().collect();
+        bands.run_many(items, |(stripe, out)| {
+            for (pixel, dst) in out.chunks_exact_mut(channels).enumerate() {
+                let i = k * wave + stripe * rows + pixel / size;
+                let spectrum = spectra_lut.spectrum(i, pixel % size);
+                for wl in 0..n_wl {
+                    for c in 0..3 {
+                        dst[c] += spectrum[wl] as f64 * sensitivity[wl][c];
+                    }
                 }
             }
-            let base = (i * size + j) * channels;
-            data[base] = raw[0];
-            data[base + 1] = raw[1];
-            data[base + 2] = raw[2];
-        }
+        });
     }
 
     Ok(TcLut {
@@ -341,10 +352,18 @@ pub fn compute_tc_lut_with_window_controlled(
             dst[base + 2] = s2;
         }
     };
-    let bands = spektrafilm_gpu::PreviewBands::for_pixels(n_pix.saturating_mul(n_wl));
+    // Picker and export jobs already run under their own worker limit.
+    let bands = if rayon::current_thread_index().is_some() {
+        spektrafilm_gpu::PreviewBands::default()
+    } else {
+        spektrafilm_gpu::PreviewBands::for_pixels(n_pix.saturating_mul(n_wl))
+    };
     let stripes = bands.stripes();
     if stripes > 1 && n_pix >= 64 * stripes {
-        let wave_pix = 64 * stripes;
+        // 1,024 pixels per worker keeps a bounded cancellation interval
+        // without scheduling another pool join every 64 pixels.
+        const STRIPE_PIXELS: usize = 1024;
+        let wave_pix = STRIPE_PIXELS * stripes;
         for (wave_idx, wave_dst) in data.chunks_mut(wave_pix * channels).enumerate() {
             let wave_start = wave_idx * wave_pix;
             let blocks = (wave_dst.len() / channels).div_ceil(64);
@@ -354,9 +373,9 @@ pub fn compute_tc_lut_with_window_controlled(
                 }
             }
             let items: Vec<(usize, &mut [f64])> = wave_dst
-                .chunks_mut(64 * channels)
+                .chunks_mut(STRIPE_PIXELS * channels)
                 .enumerate()
-                .map(|(i, sl)| (wave_start + i * 64, sl))
+                .map(|(i, sl)| (wave_start + i * STRIPE_PIXELS, sl))
                 .collect();
             bands.run_many(items, |(start, sl)| contract_chunk(start, sl));
         }

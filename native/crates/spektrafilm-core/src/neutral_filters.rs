@@ -6,6 +6,7 @@
 /// from Python on common film/paper/illuminant combinations.
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 
@@ -14,7 +15,7 @@ type FilterDb = HashMap<String, HashMap<String, HashMap<String, [f64; 3]>>>;
 
 #[derive(Debug, Clone)]
 pub struct NeutralFilters {
-    db: FilterDb,
+    db: Arc<FilterDb>,
 }
 
 impl NeutralFilters {
@@ -22,11 +23,25 @@ impl NeutralFilters {
     /// Returns an empty database if the file is missing — matches Python's behavior.
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("filters").join("neutral_print_filters.json");
-        let db = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<RawDb>(&s).ok())
+        // Compare exact source bytes. A same-size, same-timestamp replacement
+        // must not silently reuse the previous paper's calibration.
+        static LAST: Mutex<Option<(String, Arc<FilterDb>)>> = Mutex::new(None);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self { db: Arc::default() };
+        };
+        if let Ok(last) = LAST.lock() {
+            if let Some((_, db)) = last.as_ref().filter(|(s, _)| *s == text) {
+                return Self { db: db.clone() };
+            }
+        }
+        let db = Arc::new(serde_json::from_str::<RawDb>(&text)
             .map(|raw| raw.0)
-            .unwrap_or_default();
+            .unwrap_or_default());
+        if text.len() <= 512 * 1024 {
+            if let Ok(mut last) = LAST.lock() {
+                *last = Some((text, db.clone()));
+            }
+        }
         Self { db }
     }
 

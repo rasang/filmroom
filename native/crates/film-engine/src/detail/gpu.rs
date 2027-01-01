@@ -2,7 +2,7 @@
 //! visible output uses immutable global fields, composed halos and full-grid RNG.
 //! This is not CPU exactness, full-resolution export, or an RGBA-upload shortcut.
 use super::{CancellationToken, DetailConfig, DetailError, DetailPerformance, PregrainMetrics, Rect, ResourcePlan, CELL, MIB};
-use spektrafilm_core::pipeline::{DiffusionScatteredFields, Pipeline, TileContext};
+use spektrafilm_core::pipeline::{DiffusionScatteredFields, FrozenPipeline, Pipeline, TileContext};
 use spektrafilm_gpu::{CheckedPreviewFields, PreviewOutput, wgpu_backend::WgpuBackend};
 mod reuse;
 pub(crate) mod strips;
@@ -148,7 +148,7 @@ pub(super) struct GpuDetail {
     original_grid: bool,
     proof_key: (usize, usize),
     split: Option<Mutex<crate::wide_preview::Cache>>,
-    print_front: Option<Box<Pipeline>>,
+    print_front: Option<Box<FrozenPipeline>>,
     backend: &'static WgpuBackend,
     fields: CheckedPreviewFields<DiffusionScatteredFields>,
     source_stamp: Option<reuse::Stamp>,
@@ -225,12 +225,8 @@ fn fill_window_mapped(source: &File, mapped: Option<&[f32]>, full_width: usize, 
         if let Some(m) = mapped {
             let start = (position / 4) as usize;
             let src_slice = &m[start..start + dst.len()];
-            let mut ok = true;
-            for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
-                if !s.is_finite() { ok = false; }
-                *d = s;
-            }
-            if !ok {
+            dst.copy_from_slice(src_slice);
+            if !spektrafilm_gpu::finite_f32(dst) {
                 return Err(DetailError::Processing("GPU source is nonfinite".into()));
             }
             return Ok(());
@@ -503,7 +499,7 @@ impl Drop for GpuDetail {
 }
 
 impl GpuDetail {
-    pub(super) fn build(pipe: &Pipeline, source: File, config: &DetailConfig,
+    pub(super) fn build(pipe: &FrozenPipeline, source: File, config: &DetailConfig,
                         plan: &ResourcePlan, cancel: &CancellationToken,
                         slot: Option<std::sync::Arc<ReuseSlot>>) -> Result<Self, BuildFailure> {
         check_completion(cancel)?;
@@ -523,9 +519,9 @@ impl GpuDetail {
         let (camera_plan,print_plan)=pipe.gpu_diffusion_plans(config.width,config.height);
         let serial_print=config.original_grid && crate::preview_experiment::v18() && print_plan.is_some();
         let print_front=serial_print.then(||{
-            let mut front=Box::new(pipe.clone());
+            let mut front=(**pipe).clone();
             front.params.enlarger.diffusion_filter.active=false;
-            front
+            Box::new(FrozenPipeline::new(front))
         });
         let psf=if config.original_grid {
             pipe.gpu_halation_working_bytes(config.width,config.height)
@@ -853,7 +849,7 @@ impl GpuDetail {
         cache.tiles.insert(key,CachedTile{values,touched:cache.clock});
     }
     #[allow(clippy::too_many_arguments)]
-    fn render_split_prefix(&self,pipe:&Pipeline,outer:Rect,phase:TilePhase,
+    fn render_split_prefix(&self,pipe:&FrozenPipeline,outer:Rect,phase:TilePhase,
                            cancel:&CancellationToken,performance:&mut DetailPerformance,
                            window:&mut Option<RetainedInput>,available:usize)->Result<Vec<f32>,DetailError> {
         check_completion(cancel)?;
@@ -951,7 +947,7 @@ impl GpuDetail {
         Ok(values)
     }
     #[allow(clippy::too_many_arguments)]
-    fn render_one(&self,pipe:&Pipeline,session:&spektrafilm_core::pipeline::ExportSession<'_>,
+    fn render_one(&self,pipe:&FrozenPipeline,session:&spektrafilm_core::pipeline::ExportSession<'_>,
                   core:Rect,phase:TilePhase,
                   cancel:&CancellationToken,performance:&mut DetailPerformance,
                   window:&mut Option<RetainedInput>,
@@ -1119,7 +1115,7 @@ impl GpuDetail {
             && self.patch_fits(Rect{x:0,y:0,w:(r.w+2*(self.halo+1)).min(self.width),
                 h:(r.h+2*(self.halo+1)).min(self.height)})
     }
-    pub(super) fn render_into(&self,pipe:&Pipeline,request:Rect,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<DetailPerformance,DetailError> {
+    pub(super) fn render_into(&self,pipe:&FrozenPipeline,request:Rect,sample:Rect,output:&mut[f32],cancel:&CancellationToken)->Result<DetailPerformance,DetailError> {
         check_completion(cancel)?;
         if !sample.valid(self.width,self.height) || output.len()!=sample.w*sample.h*3 {
             return Err(DetailError::InvalidGeometry("GPU detail output shape".into()));
@@ -1280,17 +1276,34 @@ impl GpuDetail {
         if let Some(batches)=batches {performance.batches=Some(batches.finish(self.backend));}
         if self.original_grid && (self.brightness!=1. || pipe.params.io.output_color_space!="sRGB") {
             let started=Instant::now();
-            for row in output.chunks_exact_mut(sample.w*3) {
+            let bands = spektrafilm_gpu::PreviewBands::for_pixels(sample.w*sample.h);
+            let space = &pipe.params.io.output_color_space;
+            let brightness = self.brightness;
+            let invalid = std::sync::atomic::AtomicBool::new(false);
+            let stride = sample.w * 3;
+            for block in output.chunks_mut(128 * stride) {
                 check_completion(cancel)?;
-                for pixel in row.chunks_exact_mut(3) {
-                    let rgb=[pixel[0] as f64,pixel[1] as f64,pixel[2] as f64];
-                    let linear=spektrafilm_core::output_color::to_linear_srgb(rgb,&pipe.params.io.output_color_space);
-                    let display=linear.map(|v|(v*self.brightness) as f32);
-                    if !display.iter().all(|v|v.is_finite()) {
-                        self.failed.store(true,Ordering::Release);
-                        return Err(DetailError::GpuExecutionFailed);
+                let rows = (block.len() / stride).div_ceil(bands.stripes());
+                let items = block.chunks_mut(rows * stride).collect();
+                bands.run_many(items, |pixels| {
+                    for row in pixels.chunks_exact_mut(stride) {
+                        if check_completion(cancel).is_err() { return; }
+                        for pixel in row.chunks_exact_mut(3) {
+                            let rgb=[pixel[0] as f64,pixel[1] as f64,pixel[2] as f64];
+                            let linear=spektrafilm_core::output_color::to_linear_srgb(rgb,space);
+                            let display=linear.map(|v|(v*brightness) as f32);
+                            if !display.iter().all(|v|v.is_finite()) {
+                                invalid.store(true,Ordering::Release);
+                                return;
+                            }
+                            pixel.copy_from_slice(&display);
+                        }
                     }
-                    pixel.copy_from_slice(&display);
+                });
+                check_completion(cancel)?;
+                if invalid.load(Ordering::Acquire) {
+                    self.failed.store(true,Ordering::Release);
+                    return Err(DetailError::GpuExecutionFailed);
                 }
             }
             *performance.result_copy_ms.get_or_insert(0.)+=started.elapsed().as_secs_f64()*1000.;
