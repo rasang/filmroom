@@ -11,12 +11,12 @@ internal class AuthoredBwBorderRaster(
     override val stock:String,override val version:String,
     private val width:Int,private val height:Int,pixels:IntArray,
     override val featherTotalAt3072:Double,private val holeMatteSrgb:Int,
-):BorderRaster {
+):BorderRaster,HoleRowIndex {
     private val geometry=requireNotNull(BwFrameGeometry.forFrozenAsset(stock,version))
     private val super8Fringe=stock=="kodak_trix" && version==BwBorderDefinitions.SUPER8_EDGE_VERSION
     private val data=pixels.copyOf()
     private val linear=DoubleArray(256){i->val v=i/255.0;if(v<=.04045)v/12.92 else ((v+.055)/1.055).pow(2.4)}
-    override val residentBytes=data.size*4L+2048
+    override val residentBytes=data.size*4L+2048+width+height
     override val supportsFixed135=false
     override val supportsAuthoredLayout=true
     override val railRatio=0.0
@@ -26,6 +26,8 @@ internal class AuthoredBwBorderRaster(
         require(data.size.toLong()==width.toLong()*height && residentBytes<=BorderCompositor.MAX_ATLAS_BYTES)
         require(holeMatteSrgb in 0..0xffffff)
     }
+    private val holeRows=AtlasHoleRows(width,height,data,1.0) {x,y-> !geometry.imageWindow(x+.5,y+.5,super8Fringe) }
+    override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=holeRows.mayContainHoles(snapshot,row)
     override fun validate(snapshot:BorderSnapshot){require(snapshot.geometryVersion==4);super.validate(snapshot)}
     private inline fun taps(s:BorderSnapshot,x:Double,y:Double,accept:(Int,Int,Double)->Unit) {
         val localX=(x-s.frameOriginX)/s.pixelsPerMm;val localY=(y-s.frameOriginY)/s.pixelsPerMm

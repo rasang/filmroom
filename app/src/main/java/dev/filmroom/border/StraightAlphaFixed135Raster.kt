@@ -30,7 +30,7 @@ class StraightAlphaFixed135Raster(
     straightArgb:IntArray,
     override val featherTotalAt3072:Double,
     private val holeMatteSrgb:Int=0xffffff,
-):BorderRaster {
+):BorderRaster,HoleRowIndex {
     companion object { const val SAMPLING_CONTRACT="straight-alpha-versioned-matte-aperture-extend-v2" }
     private val data:IntArray
     private val linear=DoubleArray(256){v->val c=v/255.0;if(c<=.04045)c/12.92 else ((c+.055)/1.055).pow(2.4)}
@@ -48,7 +48,7 @@ class StraightAlphaFixed135Raster(
         val ppm=width/38
         left=ppm;right=37*ppm;top=11*ppm/2;bottom=59*ppm/2
         val perimeter=2L*(right-left+bottom-top)
-        residentBytes=straightArgb.size*4L+perimeter*4L+linear.size*8L
+        residentBytes=straightArgb.size*4L+perimeter*4L+linear.size*8L+width+height
         require(residentBytes<=BorderCompositor.MAX_ATLAS_BYTES){"Atlas exceeds bounded resident budget"}
         require(featherTotalAt3072.isFinite() && featherTotalAt3072 in 0.0..16.0)
         data=straightArgb.copyOf()
@@ -69,6 +69,8 @@ class StraightAlphaFixed135Raster(
         leftDonors=IntArray(bottom-top){y->donor(left-1,top+y,-1,0)}
         rightDonors=IntArray(bottom-top){y->donor(right,top+y,1,0)}
     }
+    private val holeRows=AtlasHoleRows(width,height,data,width/38.0) {x,y-> x !in left until right || y !in top until bottom }
+    override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=holeRows.mayContainHoles(snapshot,row)
     override fun validate(snapshot:BorderSnapshot){require(snapshot.geometryVersion in 2..3);super.validate(snapshot)}
     private fun pixel(x:Int,y:Int):Int {
         val original=data[y*width+x]

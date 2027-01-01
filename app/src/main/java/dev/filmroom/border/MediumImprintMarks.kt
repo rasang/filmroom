@@ -142,7 +142,8 @@ internal object MediumImprintMarks {
     }
     private class Standardized(
         private val frozen:BorderSnapshot,private val original:BorderRaster,private val layout:Layout,
-    ):BorderRaster by original {
+    ):BorderRaster by original,HoleRowIndex {
+        override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=false
         // No copied pixels or photo-sized intermediate. Layout metadata is shared and immutable.
         private val monochrome=MediumStripDefinitions.registry.exact(
             MediumFormatStocks.physicalStock(frozen.stock),frozen.assetVersion).monochrome

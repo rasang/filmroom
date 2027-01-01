@@ -47,7 +47,8 @@ internal object MediumStripProvider {
         checkActive()
         return if(physical.stock==snapshot.stock)physical else Alias(snapshot.stock,physical)
     }
-    internal class Alias(override val stock:String,internal val physical:MediumStripRaster):BorderRaster by physical {
+    internal class Alias(override val stock:String,internal val physical:MediumStripRaster):BorderRaster by physical,HoleRowIndex {
+        override fun mayContainHoles(snapshot:BorderSnapshot,row:Int)=false
         override fun validate(snapshot:BorderSnapshot){require(snapshot.stock==stock);physical.validate(snapshot)}
     }
     internal fun decode(definition:MediumStripDefinitions.Definition,open:()->InputStream,checkActive:()->Unit):MediumStripRaster {
