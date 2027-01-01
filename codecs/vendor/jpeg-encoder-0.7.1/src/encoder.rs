@@ -256,6 +256,50 @@ pub struct Encoder<W: JfifWrite> {
     app_segments: Vec<(u8, Vec<u8>)>,
     // Filmroom restart bands after the first share the full-frame header.
     entropy_only: bool,
+    restart_rows: Option<[Vec<u8>; 4]>,
+}
+
+/// Reusable entropy encoder for Filmroom's independently reset YCbCr
+/// 4:4:4 continuation intervals. Each worker owns one instance. No DC or
+/// bit state survives a successful call. Drop the encoder on any error.
+#[doc(hidden)]
+pub struct RestartEncoder<W: JfifWrite> {
+    encoder: Encoder<W>,
+    tables: [QuantizationTable; 2],
+}
+
+impl<W: JfifWrite> RestartEncoder<W> {
+    pub fn new(writer: W, quality: u8, interval: u16) -> Self {
+        let mut encoder = Encoder::new(writer, quality);
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
+        encoder.set_restart_interval(interval);
+        encoder.entropy_only = true;
+        encoder.init_components(JpegColorType::Ycbcr);
+        let tables = [
+            QuantizationTable::new_with_quality(&encoder.quantization_tables[0], quality, true),
+            QuantizationTable::new_with_quality(&encoder.quantization_tables[1], quality, false),
+        ];
+        Self { encoder, tables }
+    }
+
+    pub fn writer_mut(&mut self) -> &mut W {
+        &mut self.encoder.writer.w
+    }
+
+    pub fn encode<I: ImageBuffer>(&mut self, image: I) -> Result<(), EncodingError> {
+        let mcus = u32::from(image.width()).div_ceil(8) * u32::from(image.height()).div_ceil(8);
+        if image.get_jpeg_color_type() != JpegColorType::Ycbcr || mcus == 0 ||
+            mcus > u32::from(self.encoder.restart_interval.unwrap_or(0))
+        {
+            return Err(EncodingError::Write("invalid restart interval".into()));
+        }
+        #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+        type Op = crate::neon::NeonOperations;
+        #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+        type Op = DefaultOperations;
+        self.encoder.encode_image_interleaved::<_, Op>(image, &self.tables)?;
+        self.encoder.writer.write_marker(Marker::EOI)
+    }
 }
 
 impl<W: JfifWrite> Encoder<W> {
@@ -301,6 +345,7 @@ impl<W: JfifWrite> Encoder<W> {
             optimize_huffman_table: false,
             app_segments: Vec::new(),
             entropy_only: false,
+            restart_rows: None,
         }
     }
 
@@ -790,7 +835,8 @@ impl<W: JfifWrite> Encoder<W> {
         let buffer_width = num_cols * 8 * max_h_sampling;
         let buffer_size = buffer_width * 8 * max_v_sampling;
 
-        let mut row: [Vec<_>; 4] = self.init_rows(buffer_size);
+        let mut row = self.restart_rows.take()
+            .unwrap_or_else(|| self.init_rows(buffer_size));
 
         let mut prev_dc = [0i16; 4];
 
@@ -888,6 +934,9 @@ impl<W: JfifWrite> Encoder<W> {
         }
 
         self.writer.finalize_bit_buffer()?;
+        if self.entropy_only {
+            self.restart_rows = Some(row);
+        }
 
         Ok(())
     }

@@ -1066,8 +1066,8 @@ pub fn decode(
         return sony_bayer::decode(&camera, input, output, b, &admission, cancel);
     }
     let out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+        .read(true).write(true)
+        .create_new(true).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(output)
         .map_err(|e| io_error(e, "spool"))?;
@@ -1087,7 +1087,7 @@ pub fn decode(
     if camera.format == "CR2" && matches!(camera.development.cpp, 1 | 3) {
         pool.install(|| canon_stream::decode(&camera,input,output,&out,&admission,cancel))?;
         if cancel.load(Ordering::Relaxed) {return Err(err("CANCELLED","spool"));}
-        out.sync_all().map_err(|e|io_error(e,"spool"))?;
+        out.sync_data().map_err(|e|io_error(e,"spool"))?;
         guard.1=true;
         return Ok((camera.probe(),admission));
     }
@@ -1096,7 +1096,7 @@ pub fn decode(
         if cancel.load(Ordering::Relaxed) {
             return Err(err("CANCELLED", "spool"));
         }
-        out.sync_all().map_err(|e| io_error(e, "spool"))?;
+        out.sync_data().map_err(|e| io_error(e, "spool"))?;
         guard.1 = true;
         return Ok((camera.probe(), admission));
     }
@@ -1183,7 +1183,7 @@ pub fn decode(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "spool"));
     }
-    out.sync_all().map_err(|e| io_error(e, "spool"))?;
+    out.sync_data().map_err(|e| io_error(e, "spool"))?;
     guard.1 = true;
     Ok((camera.probe(), admission))
 }

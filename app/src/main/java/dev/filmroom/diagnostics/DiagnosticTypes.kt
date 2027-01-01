@@ -303,6 +303,7 @@ data class SafeInfo(
     val gpuStage: GpuStage? = null,
     val gpuAdapterModel: Int? = null,
     val gpuBatches: Long? = null,
+    val gpuBindGroups: GpuBindGroups? = null,
     val gpuTileCoreWidth:Long?=null, val gpuTileCoreHeight:Long?=null,
     val gpuTileExpandedWidth:Long?=null, val gpuTileExpandedHeight:Long?=null,
     val gpuTilePhase:GpuTilePhase?=null, val gpuHalo:Long?=null, val gpuExpandedRatio:Double?=null, val gpuPlanBytes:Long?=null, val gpuReservedBytes:Long?=null,
@@ -397,8 +398,8 @@ data class SafeInfo(
         integer("preparedCalibrationHits", preparedCalibrationHits, 1_800_000_000)
         integer("preparedCalibrationMisses", preparedCalibrationMisses, 1_800_000_000)
         integer("preparedCalibrationBuildNanoseconds", preparedCalibrationBuildNanoseconds, 604_800_000_000_000)
-        integer("preparedCacheLiveBytes", preparedCacheLiveBytes, 8L*1024*1024)
-        integer("preparedCacheRetainedBytes", preparedCacheRetainedBytes, 8L*1024*1024)
+        integer("preparedCacheLiveBytes", preparedCacheLiveBytes, dev.filmroom.engine.PreparedAssetsOwner.BYTES)
+        integer("preparedCacheRetainedBytes", preparedCacheRetainedBytes, dev.filmroom.engine.PreparedAssetsOwner.BYTES)
         integer("preparedCalibrationRetainedBytes", preparedCalibrationRetainedBytes, 8L*1024*1024)
         integer("prewarmAttempts", prewarmAttempts, 1_800_000_000)
         integer("prewarmSkipped", prewarmSkipped, 1_800_000_000)
@@ -521,6 +522,7 @@ data class SafeInfo(
         gpuStage?.let{put("gpuStage",it.id)}
         integer("gpuAdapterModel",gpuAdapterModel?.toLong(),9999, 100)
         integer("gpuBatches",gpuBatches,1_800_000_000)
+        gpuBindGroups?.let { putAll(it.fields()) }
         integer("gpuTileCoreWidth",gpuTileCoreWidth,40000,1)
         integer("gpuTileCoreHeight",gpuTileCoreHeight,40000,1)
         integer("gpuTileExpandedWidth",gpuTileExpandedWidth,40000,1)
@@ -630,8 +632,8 @@ data class SafeInfo(
             preparedCalibrationHits=fields["preparedCalibrationHits"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000},
             preparedCalibrationMisses=fields["preparedCalibrationMisses"]?.toLongOrNull()?.takeIf{it in 0..1_800_000_000},
             preparedCalibrationBuildNanoseconds=fields["preparedCalibrationBuildNanoseconds"]?.toLongOrNull()?.takeIf{it in 0..604_800_000_000_000},
-            preparedCacheLiveBytes=fields["preparedCacheLiveBytes"]?.toLongOrNull()?.takeIf{it in 0..8L*1024*1024},
-            preparedCacheRetainedBytes=fields["preparedCacheRetainedBytes"]?.toLongOrNull()?.takeIf{it in 0..8L*1024*1024},
+            preparedCacheLiveBytes=fields["preparedCacheLiveBytes"]?.toLongOrNull()?.takeIf{it in 0..dev.filmroom.engine.PreparedAssetsOwner.BYTES},
+            preparedCacheRetainedBytes=fields["preparedCacheRetainedBytes"]?.toLongOrNull()?.takeIf{it in 0..dev.filmroom.engine.PreparedAssetsOwner.BYTES},
             preparedCalibrationRetainedBytes=fields["preparedCalibrationRetainedBytes"]?.toLongOrNull()?.takeIf{it in 0..8L*1024*1024},
             prewarmAttempts=fields["prewarmAttempts"]?.toLongOrNull(),
             prewarmSkipped=fields["prewarmSkipped"]?.toLongOrNull(),
@@ -756,6 +758,7 @@ data class SafeInfo(
             gpuStage=fields["gpuStage"]?.let{id->GpuStage.entries.firstOrNull{it.id==id}},
             gpuAdapterModel=fields["gpuAdapterModel"]?.toIntOrNull(),
             gpuBatches=fields["gpuBatches"]?.toLongOrNull(),
+            gpuBindGroups=GpuBindGroups.parse(fields),
             gpuTileCoreWidth=fields["gpuTileCoreWidth"]?.toLongOrNull(),
             gpuTileCoreHeight=fields["gpuTileCoreHeight"]?.toLongOrNull(),
             gpuTileExpandedWidth=fields["gpuTileExpandedWidth"]?.toLongOrNull(),

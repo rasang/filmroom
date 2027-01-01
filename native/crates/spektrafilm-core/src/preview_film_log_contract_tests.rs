@@ -16,7 +16,7 @@ impl ComputeBackend for Probe {
         self.ranges.lock().unwrap().push((p.start_at,p.stop_after,p.diffusion.is_some(),p.enlarger_diffusion.is_some(),p.defer_gamut_to_cpu));
         self.effects.lock().unwrap().push((p.dir_couplers.is_some(),p.grain.is_some()));
         assert!(p.diffusion_scattered.is_none() && p.enlarger_scattered.is_none());
-        Some(match p.image { ChainImage::Preview(_) => return None, ChainImage::F64(i)=>i.clone(),ChainImage::F32(v,w,h)=>ImageBuf::from_data(w,h,v.iter().map(|v|from_f64(*v as f64)).collect()) })
+        Some(match p.image { ChainImage::Preview(_) | ChainImage::Uploaded(..) => return None, ChainImage::F64(i)=>i.clone(),ChainImage::F32(v,w,h)=>ImageBuf::from_data(w,h,v.iter().map(|v|from_f64(*v as f64)).collect()) })
     }
 }
 fn pipe()->Pipeline {

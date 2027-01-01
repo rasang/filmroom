@@ -106,7 +106,7 @@ impl<W: std::io::Write + ?Sized> JfifWrite for W {
 }
 
 pub(crate) struct JfifWriter<W: JfifWrite> {
-    w: W,
+    pub(crate) w: W,
     bit_buffer: usize,
     free_bits: i8,
 }
@@ -363,9 +363,9 @@ impl<W: JfifWrite> JfifWriter<W> {
     ) -> Result<(), EncodingError> {
         // Sparse baseline blocks. Build the mask in independent groups so
         // the compiler can generate vector comparisons without 63 branches.
-        if start == 1 && end == 64 && block.data[56..] == [0; 8] {
+        if start == 1 && end == 64 {
             let mut mask = 0u64;
-            for (chunk, values) in block.data[..56].chunks_exact(8).enumerate() {
+            for (chunk, values) in block.data.chunks_exact(8).enumerate() {
                 let mut bits = 0u8;
                 for (bit, &v) in values.iter().enumerate() {
                     bits |= u8::from(v != 0) << bit;

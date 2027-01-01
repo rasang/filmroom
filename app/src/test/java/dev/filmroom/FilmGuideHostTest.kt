@@ -452,29 +452,45 @@ class FilmGuideHostTest {
         }
     }
 
-    @Test fun rebuildingOnTheLastStepRestoresTheSameStoryAndRightSwipeFinishes() {
-        Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
-            val vm = host.get().importFirstPhoto()
-            val before = vm.state.value.parameters
-            val original = host.get().root()
-            original.tap(original.required("film-stock-expand"))
-            advance(550)
-            val title = original.openDetails(vm).accessibilityPaneTitle
-            host.recreate()
-            val root = host.get().root()
-            root.layoutEditor()
-            await { root.findViewWithTag<View>("film-guide-browse")?.isShown == true }
-            root.layoutEditor()
-            val story = root.required("film-story-overlay") as FilmStoryOverlay
-            assertEquals(title, story.accessibilityPaneTitle)
-            // This sliver of the moving card is outside its original unshifted hit area.
-            story.awaitShiftedPreview()
-            root.capture("browse-shifted")
-            root.swipe(story.visibleCard, dx = 48f, startX = .04f, startY = .36f)
-            assertNotEquals(title, story.accessibilityPaneTitle)
-            assertNull(vm.filmGuide.step)
-            assertNull(root.findViewWithTag<View>("film-guide-browse"))
-            assertEquals(before, vm.state.value.parameters)
+    @Test(timeout = 120_000) fun rebuildingOnTheLastStepRestoresTheSameStoryAndRightSwipeFinishes() {
+        val paused = ShadowChoreographer.isPaused()
+        val delay = ShadowChoreographer.getFrameDelay()
+        val clock = android.view.Choreographer.getInstance()
+        val freeze = android.view.Choreographer.FrameCallback {
+            ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
+            ShadowChoreographer.setPaused(true)
+        }
+        try {
+            Robolectric.buildActivity(MainActivity::class.java).setup().use { host ->
+                val vm = host.get().importFirstPhoto()
+                val before = vm.state.value.parameters
+                val original = host.get().root()
+                original.tap(original.required("film-stock-expand"))
+                advance(550)
+                val title = original.openDetails(vm).accessibilityPaneTitle
+                // Let recreate() attach the new window, then advance each frame
+                // explicitly until teardown so a repeating animation cannot block idle().
+                clock.postFrameCallback(freeze)
+                host.recreate()
+                val root = host.get().root()
+                root.layoutEditor()
+                await { root.findViewWithTag<View>("film-guide-browse")?.isShown == true }
+                root.layoutEditor()
+                val story = root.required("film-story-overlay") as FilmStoryOverlay
+                assertEquals(title, story.accessibilityPaneTitle)
+                // This sliver of the moving card is outside its original unshifted hit area.
+                story.awaitShiftedPreview()
+                root.capture("browse-shifted")
+                root.swipe(story.visibleCard, dx = 48f, startX = .04f, startY = .36f)
+                assertNotEquals(title, story.accessibilityPaneTitle)
+                assertNull(vm.filmGuide.step)
+                assertNull(root.findViewWithTag<View>("film-guide-browse"))
+                assertEquals(before, vm.state.value.parameters)
+            }
+        } finally {
+            clock.removeFrameCallback(freeze)
+            ShadowChoreographer.setFrameDelay(delay)
+            ShadowChoreographer.setPaused(paused)
         }
     }
 

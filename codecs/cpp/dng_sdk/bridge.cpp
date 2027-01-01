@@ -20,6 +20,7 @@
 #include "dng_bottlenecks.h"
 #include "dng_camera_profile.h"
 #include "dng_color_space.h"
+#include "dng_color_spec.h"
 #include "dng_exceptions.h"
 #include "dng_file_stream.h"
 #include "dng_filter_task.h"
@@ -564,6 +565,12 @@ struct GainColumns {
 };
 thread_local GainColumns gGainColumns{};
 
+#if defined(__aarch64__)
+#include "render_neon.h"
+#include "warp_neon.h"
+#include "vignette_neon.h"
+#endif
+
 template <bool HasGamma, bool SupportOverrange>
 void FilmBaselineProfileGainTableMapImpl(const real32 *rSrcPtr, const real32 *gSrcPtr, const real32 *bSrcPtr,
 										 real32 *rDstPtr, real32 *gDstPtr, real32 *bDstPtr,
@@ -626,7 +633,18 @@ void FilmBaselineProfileGainTableMapImpl(const real32 *rSrcPtr, const real32 *gS
 		cache.spacing = mapSpacingH32;
 	}
 	real32 x = left + 0.5f;
-	for (uint32 col = 0; col < cols; col++) {
+	uint32 col = 0;
+#if defined(__aarch64__)
+	if (useCache) {
+		for (; cols - col >= 4; col += 4) {
+			film_neon::gain4<HasGamma, SupportOverrange>(
+				vld1q_f32(rSrcPtr + col), vld1q_f32(gSrcPtr + col), vld1q_f32(bSrcPtr + col),
+				rDstPtr + col, gDstPtr + col, bDstPtr + col, miw, exposureWeightGain, gamma,
+				cache.entries + col, row0, row1, yf, colStep, tableSize);
+		}
+	}
+#endif
+	for (; col < cols; col++) {
 		const auto [x0, x1, xf] = useCache ? cache.entries[col] : column(x);
 		real32 r = rSrcPtr[col];
 		real32 g = gSrcPtr[col];
@@ -760,7 +778,19 @@ void FilmBaselineHueSatMapImpl(const real32 *sPtrR, const real32 *sPtrG, const r
 	const int32 hueStep = (int32) satDivisions;
 	const int32 valStep = (int32) hueDivisions * hueStep;
 
-	for (uint32 j = 0; j < count; j++) {
+	uint32 j = 0;
+#if defined(__aarch64__)
+	if (satDivisions >= 2 && hueDivisions > 0 && tableBase &&
+		(uint64_t) hueDivisions * satDivisions <= INT32_MAX / std::max(1u, valDivisions)) {
+		for (; count - j >= 4; j += 4) {
+			if (!film_neon::hue4<Is25D, SupportOverrange, HasTable>(
+				vld1q_f32(sPtrR + j), vld1q_f32(sPtrG + j), vld1q_f32(sPtrB + j),
+				dPtrR + j, dPtrG + j, dPtrB + j, tableBase, hueDivisions, satDivisions,
+				valDivisions, encodeTable, decodeTable)) break;
+		}
+	}
+#endif
+	for (; j < count; j++) {
 		real32 r = sPtrR[j], g = sPtrG[j], b = sPtrB[j];
 		if constexpr (SupportOverrange) {
 			r = Max_real32(r, 0.0f);
@@ -902,6 +932,10 @@ void FilmBaselineHueSatMap(const real32 *sPtrR, const real32 *sPtrG, const real3
 }
 
 void InstallFastBottlenecks() {
+#if defined(__aarch64__)
+	gDNGSuite.VignetteMask16 = film_neon::vignetteMask;
+	gDNGSuite.Vignette32 = film_neon::vignette;
+#endif
 	gDNGSuite.CopyArea16_R32 = FilmCopyArea16_R32;
 	gDNGSuite.CopyAreaR32_16 = FilmCopyAreaR32_16;
 	gDNGSuite.BaselineABCtoRGB = FilmBaselineABCtoRGB;
@@ -1789,6 +1823,35 @@ public:
 		const real64 srcMinH = srcImg.l, srcMaxH = srcImg.r - 1.0;
 		const real64 srcMinV = srcImg.t, srcMaxV = srcImg.b - 1.0;
 
+#if defined(__aarch64__)
+		// Share coordinates for a common RGB warp. With lateral chromatic
+		// aberration the same kernel runs once for each plane's polynomial.
+		const auto renderVectors = [&](uint32 plane, real64 dv, real64 nv, real64 sv, real64 vv,
+									   auto *...channels) -> uint32 {
+			if (wCount != 4 || srcBuffer.fColStep != 1 || dstBuffer.fColStep != 1) return 0;
+			const film_neon::Warp warp{fParams.fRadParams.fData[plane], fTopTerm[plane],
+				fMinR2[plane], fMaxR2[plane], fTan0[plane], fTan1[plane], fIsTanNOP,
+				fIsRadNOP, fUseReciprocal, fCenter.h, fCenter.v, fInvNormRadius,
+				fNormRadius, fPixelScaleVInv, srcMinH, srcMaxH, srcMinV, srcMaxV,
+				hMin, hMax, vMin, vMax, offset};
+			int32 x = dstArea.l;
+			for (; dstArea.r - x >= 4; x += 4) {
+				film_neon::Warp::Sample samples[4];
+				if (!warp.coordinates(x, dv, nv, sv, vv, samples) ||
+					!warp.coordinates(x + 2, dv, nv, sv, vv, samples + 2)) break;
+				const real32 *src[4], *weights[4];
+				for (int k = 0; k < 4; ++k) {
+					const auto &p = samples[k];
+					weights[k] = fWeights.Weights32(dng_point(p.fy, p.fx));
+					src[k] = srcBuffer.ConstPixel_real32(p.y, p.x, plane);
+				}
+				real32 *out[] = {(channels + (x - dstArea.l))...};
+				film_neon::bicubic<sizeof...(channels)>(src, weights, srcRowStep, srcPlaneStep, out);
+			}
+			return (uint32) (x - dstArea.l);
+		};
+#endif
+
 		if (fSamePlanes && wCount == 4) {
 			const real64 *radData = fParams.fRadParams.fData[0];
 			const int32 top = fTopTerm[0];
@@ -1807,7 +1870,11 @@ public:
 				const real64 diffNormSqrV = diffNormScaledV * diffNormScaledV;
 				uint32 dstIdx = 0;
 
-				for (int32 dstCol = dstArea.l; dstCol < dstArea.r; dstCol++, dstIdx++) {
+#if defined(__aarch64__)
+				dstIdx = renderVectors(0, diffV, diffNormV, diffNormScaledV, diffNormSqrV, dPtrR, dPtrG, dPtrB);
+#endif
+				int32 dstCol = dstArea.l + (int32) dstIdx;
+				for (; dstCol < dstArea.r; dstCol++, dstIdx++) {
 					const real64 diffH = (real64) dstCol - fCenter.h;
 					const real64 diffNormH = diffH * fInvNormRadius;
 					const real64 diffNormSqrH = diffNormH * diffNormH;
@@ -1888,7 +1955,11 @@ public:
 				const real64 diffNormSqrV = diffNormScaledV * diffNormScaledV;
 				uint32 dstIdx = 0;
 
-				for (int32 dstCol = dstArea.l; dstCol < dstArea.r; dstCol++, dstIdx++) {
+#if defined(__aarch64__)
+				dstIdx = renderVectors(plane, diffV, diffNormV, diffNormScaledV, diffNormSqrV, dPtr);
+#endif
+				int32 dstCol = dstArea.l + (int32) dstIdx;
+				for (; dstCol < dstArea.r; dstCol++, dstIdx++) {
 					const real64 diffH = (real64) dstCol - fCenter.h;
 					const real64 diffNormH = diffH * fInvNormRadius;
 					const real64 diffNormSqrH = diffNormH * diffNormH;
@@ -2042,6 +2113,11 @@ public:
 	}
 };
 
+#include "linearize.h"
+#include "bayer_gains.h"
+
+#include "linear_render.h"
+
 class FilmNegative final : public dng_negative {
 public:
 	explicit FilmNegative(dng_host &host) : dng_negative(host) {}
@@ -2075,6 +2151,10 @@ public:
 	}
 
 protected:
+	dng_linearization_info *MakeLinearizationInfo() override {
+		return new FilmLinearizationInfo();
+	}
+
 	dng_mosaic_info *MakeMosaicInfo() override {
 		return new FilmMosaicInfo();
 	}
@@ -2421,7 +2501,7 @@ private:
 class FilmHost final : public dng_host {
 public:
 	FilmHost(dng_memory_allocator *allocator, dng_abort_sniffer *sniffer, uint32 threads)
-		: dng_host(allocator, sniffer), fThreads(std::max<uint32>(1, threads)) {}
+		: dng_host(allocator, sniffer), fThreads(std::clamp<uint32>(threads, 1, kMaxMPThreads)) {}
 
 	~FilmHost() override { ShutdownPool(); }
 
@@ -2480,6 +2560,7 @@ public:
 				}
 			}
 		}
+		if (image.Get() && list.Count() >= 2 && BayerGainTask::ApplyList(*this, list, negative, image)) return;
 		dng_host::ApplyOpcodeList(list, negative, image);
 		// BuildStage3Image invokes ApplyOpcodeList on fStage3Image immediately
 		// after demosaicing and releasing fStage2Image.
@@ -2559,7 +2640,7 @@ public:
 		const bool isRenderTask = (std::strcmp(task.Name(), "dng_render_task") == 0);
 		if (fDirectPwrite &&
 			area == fDirectPwrite->Bounds() &&
-			isRenderTask) {
+			(isRenderTask || std::strcmp(task.Name(), "FilmLinearRender") == 0)) {
 			bool expected = false;
 			if (fPoolBusy.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
 				struct BusyGuard {
@@ -2600,18 +2681,28 @@ public:
 
 		EnsurePool(threads - 1);
 		std::vector<std::exception_ptr> errors(threads);
-		std::vector<dng_rect> bands(threads);
-		for (uint32 i = 0; i < threads; i++) {
+		// Keep the original tile grid. For repeated patterns crossing this
+		// area retain the SDK's original per-thread partitions, since a new
+		// interior boundary can otherwise shift the tile origin.
+		const auto contains = [&](const dng_rect &tile) {
+			return tile.IsEmpty() || (tile & area) == area;
+		};
+		const bool uniform = contains(task.RepeatingTile1()) && contains(task.RepeatingTile2()) &&
+			contains(task.RepeatingTile3());
+		const uint32 count = uniform ? axisTiles : threads;
+		std::vector<dng_rect> bands(count);
+		for (uint32 i = 0; i < count; i++) {
 			dng_rect band = area;
 			if (!splitCols) {
-				band.t = area.t + (int32) ((uint64_t) tileRows * i / threads) * tileSize.v;
-				band.b = std::min<int32>(area.b, area.t + (int32) ((uint64_t) tileRows * (i + 1) / threads) * tileSize.v);
+				band.t = area.t + (int32) ((uint64_t) tileRows * i / count) * tileSize.v;
+				band.b = std::min<int32>(area.b, area.t + (int32) ((uint64_t) tileRows * (i + 1) / count) * tileSize.v);
 			} else {
-				band.l = area.l + (int32) ((uint64_t) tileCols * i / threads) * tileSize.h;
-				band.r = std::min<int32>(area.r, area.l + (int32) ((uint64_t) tileCols * (i + 1) / threads) * tileSize.h);
+				band.l = area.l + (int32) ((uint64_t) tileCols * i / count) * tileSize.h;
+				band.r = std::min<int32>(area.r, area.l + (int32) ((uint64_t) tileCols * (i + 1) / count) * tileSize.h);
 			}
 			bands[i] = band;
 		}
+		fNextStrip.store(0, std::memory_order_relaxed);
 
 		task.Start(threads, area, tileSize, &Allocator(), Sniffer());
 		TaskFinishGuard finishGuard(task, threads);
@@ -2620,6 +2711,7 @@ public:
 			std::lock_guard<std::mutex> lock(fPoolMutex);
 			fJob.task = &task;
 			fJob.bands = bands.data();
+			fJob.bandCount = (uint32) bands.size();
 			fJob.tileSize = tileSize;
 			fJob.sniffer = Sniffer();
 			fJob.errors = errors.data();
@@ -2631,9 +2723,9 @@ public:
 		}
 		fPoolCv.notify_all();
 
-		// Execute band 0 on the calling thread while workers process bands 1..threads-1.
+		// The calling thread participates in the same queue as the pool.
 		try {
-			task.ProcessOnThread(0, bands[0], tileSize, Sniffer(), nullptr);
+			ExecuteBands(0, task, bands.data(), count, tileSize, Sniffer());
 		} catch (...) {
 			errors[0] = std::current_exception();
 		}
@@ -2694,6 +2786,7 @@ private:
 	struct PoolJob {
 		dng_area_task *task = nullptr;
 		const dng_rect *bands = nullptr;
+		uint32 bandCount = 0;
 		dng_point tileSize;
 		dng_abort_sniffer *sniffer = nullptr;
 		std::exception_ptr *errors = nullptr;
@@ -2706,8 +2799,17 @@ private:
 
 	// Render strips own disjoint output ranges and each worker owns its
 	// scratch slot. Claiming work lazily avoids a slow core holding up the
-	// whole image. Ordinary SDK area tasks keep their original partitioning.
+	// whole image. Both job types are serialized by fPoolBusy.
 	std::atomic<uint32> fNextStrip{0};
+	void ExecuteBands(uint32 tid, dng_area_task &task, const dng_rect *bands,
+					  uint32 count, const dng_point &tileSize, dng_abort_sniffer *sniffer) {
+		while (true) {
+			const uint32 next = fNextStrip.fetch_add(1, std::memory_order_relaxed);
+			if (next >= count) return;
+			task.ProcessOnThread(tid, bands[next], tileSize, sniffer, nullptr);
+		}
+	}
+
 	void ExecuteDirectStrips(uint32 tid, dng_area_task &task, const dng_rect &area,
 							const dng_point &tileSize, dng_abort_sniffer *sniffer,
 							DirectPwriteImage &direct, uint32 slabLines) {
@@ -2760,7 +2862,7 @@ private:
 		if (threads <= 1) {
 			task.Start(1, area, tileSize, &Allocator(), Sniffer());
 			TaskFinishGuard finishGuard(task, 1);
-			FastRenderProfileGuard profileGuard(fDirectNegative);
+			FastRenderProfileGuard profileGuard(std::strcmp(task.Name(), "dng_render_task") == 0 ? fDirectNegative : nullptr);
 			ExecuteDirectStrips(0, task, area, tileSize, Sniffer(), direct, slab);
 			profileGuard.Clear();
 			finishGuard.Finish();
@@ -2773,11 +2875,12 @@ private:
 
 		task.Start(threads, area, tileSize, &Allocator(), Sniffer());
 		TaskFinishGuard finishGuard(task, threads);
-		FastRenderProfileGuard profileGuard(fDirectNegative);
+		FastRenderProfileGuard profileGuard(std::strcmp(task.Name(), "dng_render_task") == 0 ? fDirectNegative : nullptr);
 		{
 			std::lock_guard<std::mutex> lock(fPoolMutex);
 			fJob.task = &task;
 			fJob.bands = bands.data();
+			fJob.bandCount = (uint32) bands.size();
 			fJob.tileSize = tileSize;
 			fJob.sniffer = Sniffer();
 			fJob.errors = errors.data();
@@ -2818,7 +2921,8 @@ private:
 				uint64_t seenGen = initialGen;
 				while (true) {
 					dng_area_task *task = nullptr;
-					dng_rect band;
+					const dng_rect *bands = nullptr;
+					uint32 count = 0;
 					dng_point tileSize;
 					dng_abort_sniffer *sniffer = nullptr;
 					std::exception_ptr *errors = nullptr;
@@ -2832,7 +2936,8 @@ private:
 						seenGen = fJob.generation;
 						if (workerIdx < fJob.activeThreads && fJob.task) {
 							task = fJob.task;
-							band = fJob.bands[workerIdx];
+							bands = fJob.bands;
+							count = fJob.bandCount;
 							tileSize = fJob.tileSize;
 							sniffer = fJob.sniffer;
 							errors = fJob.errors;
@@ -2844,9 +2949,9 @@ private:
 					if (run) {
 						try {
 							if (directImg) {
-								ExecuteDirectStrips(workerIdx, *task, band, tileSize, sniffer, *directImg, slabLines);
+								ExecuteDirectStrips(workerIdx, *task, bands[workerIdx], tileSize, sniffer, *directImg, slabLines);
 							} else {
-								task->ProcessOnThread(workerIdx, band, tileSize, sniffer, nullptr);
+								ExecuteBands(workerIdx, *task, bands, count, tileSize, sniffer);
 							}
 						} catch (...) {
 							errors[workerIdx] = std::current_exception();
@@ -3320,7 +3425,7 @@ int32_t DecodeOpenedHandle(FilmDngHandle &h, int outFd, const char *scratchDir,
 			render.SetFinalPixelType(ttFloat);
 			render.SetToneCurve(dng_1d_identity::Get());
 			render.SetShadows(0.0);
-			image.Reset(render.Render());
+			image.Reset(FilmLinearRenderTask::Render(h.host, *h.negative, render));
 		}
 		h.negative.Reset();  // release stage 3 before any fallback write
 

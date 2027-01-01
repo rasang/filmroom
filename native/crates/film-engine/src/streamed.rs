@@ -231,19 +231,19 @@ pub fn export_file_with_progress(data_dir:&Path,film_stock:&str,paper_stock:&str
  export_file_checkpointed(data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,None,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
 }
 #[allow(clippy::too_many_arguments)]
-pub fn export_file_checkpointed(data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
- export_file_checkpointed_impl(None,data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,false,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
+pub fn export_file_checkpointed(data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,mut cancelled:impl FnMut()->bool,mut progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
+ export_file_checkpointed_impl(None,None,data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,false,width,height,memory_budget_mib,brightness_ev,use_gpu,&mut cancelled,&mut progress)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn export_file_checkpointed_managed(execution:&crate::export_execution::ExportPermit,data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
- export_file_checkpointed_impl(Some(execution),data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,allow_committed_output,width,height,memory_budget_mib,brightness_ev,use_gpu,cancelled,progress)
+pub(crate) fn export_file_checkpointed_managed(execution:&crate::export_execution::ExportPermit,spectral_cache:&spektrafilm_core::prepared_spectral::PreparedSpectralCache,data_dir:&Path,film_stock:&str,paper_stock:&str,params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,mut cancelled:impl FnMut()->bool,mut progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
+ export_file_checkpointed_impl(Some(execution),Some(spectral_cache),data_dir,film_stock,paper_stock,params,input_path,output_path,scratch_dir,checkpoint_dir,allow_committed_output,width,height,memory_budget_mib,brightness_ev,use_gpu,&mut cancelled,&mut progress)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::ExportPermit>,data_dir:&Path,film_stock:&str,paper_stock:&str,mut params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,mut cancelled:impl FnMut()->bool,progress:impl FnMut(ExportProgress))->Result<StreamedMetrics> {
+fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::ExportPermit>,spectral_cache:Option<&spektrafilm_core::prepared_spectral::PreparedSpectralCache>,data_dir:&Path,film_stock:&str,paper_stock:&str,mut params:RuntimeParams,input_path:&Path,output_path:&Path,scratch_dir:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,memory_budget_mib:u32,brightness_ev:f64,use_gpu:bool,mut cancelled:&mut dyn FnMut()->bool,progress:&mut dyn FnMut(ExportProgress))->Result<StreamedMetrics> {
  #[cfg(not(feature="adreno-gpu"))]
- let _ = allow_committed_output;
+ let _ = (allow_committed_output, spectral_cache);
  crate::mobile::gpu_completion_guard()?;
  let mut progress=Reporter::new(progress);
  let start=Instant::now();if !cfg!(feature="precision-f64"){return Err(error("UNSUPPORTED_PRECISION","Streamed physical export requires f64 internal precision"));}
@@ -280,7 +280,7 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
  if use_gpu {
    if checkpoint_dir.is_some_and(|root|root.join("manifest.json").exists()) {resident_fallback=Some("cpu_checkpoint_resume");}
    else {
-     let (attempt,failure)=spektrafilm_gpu::wgpu_backend::observe_resident_attempt(||crate::gpu_export::export(&params,film_stock,paper_stock,&film,&paper,data_dir,input_path,output_path,checkpoint_dir,allow_committed_output,width,height,memory_budget_mib,brightness_ev,&mut cancelled,&mut progress,&mut early_preview));
+     let (attempt,failure)=spektrafilm_gpu::wgpu_backend::observe_resident_attempt(||crate::gpu_export::export(spectral_cache,&params,film_stock,paper_stock,&film,&paper,data_dir,input_path,output_path,checkpoint_dir,allow_committed_output,width,height,memory_budget_mib,brightness_ev,&mut cancelled,&mut progress,&mut early_preview));
      if !matches!(&attempt,Ok(Ok(_))) {if let Some(ref preview)=early_preview {preview.cancel.store(true,std::sync::atomic::Ordering::Release);}}
      if let Some(failure)=failure {progress.gpu_failure(failure.stage.as_str(),failure.elapsed_ms);progress.gpu_failure_detail(failure.detail.kind.as_str(),failure.detail.submit_ms,failure.detail.poll_ms,failure.detail.map_wait_ms);if let Some(wait)=failure.wait{progress.gpu_map_snapshot(wait);}}
      crate::mobile::gpu_completion_guard()?;

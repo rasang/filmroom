@@ -482,8 +482,26 @@ mod tests {
             let print=draw(&p);
             let metrics=print.refined_plan.unwrap();
             assert_eq!(metrics.cache_mode,"negative");
-            assert_eq!(metrics.grain_us+metrics.halation_us+metrics.dir_us,0);
-            assert!(print.gpu.gpu_batches < base.gpu.gpu_batches);
+            assert!(metrics.negative_bytes>0);
+            assert_eq!([metrics.front_us,metrics.halation_us,metrics.film_density_us,
+                metrics.dir_us,metrics.grain_us],[0;5]);
+            if !mist && !zoom {
+                // Direct mapping joins the cold chain down to one submit
+                // per tile. Staging retains the intermediate fences. Print
+                // replay must finish in a single submit per tile on both.
+                let cold=base.refined_plan.unwrap();
+                assert_eq!((metrics.core_width,metrics.core_height),(cold.core_width,cold.core_height));
+                let tiles=u64::from(w.div_ceil(cold.core_width))*u64::from(h.div_ceil(cold.core_height));
+                assert_eq!(tiles,2);
+                assert_eq!(print.gpu.gpu_batches,tiles);
+                if crate::mobile::full_chain_gpu().unwrap().mappable_primary_buffers() {
+                    assert_eq!(cold_batches,tiles);
+                } else {
+                    assert!(print.gpu.gpu_batches<cold_batches);
+                }
+            } else {
+                assert!(print.gpu.gpu_batches<cold_batches);
+            }
             assert!(base.pixels != print.pixels);
             drop(base);
             p.brightness_ev=0.25;

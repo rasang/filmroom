@@ -7,6 +7,7 @@
 use super::{Axis, File, OpenOptions, OwnedOutput, Path, PhysicalBlurPlan, PhysicalMetrics,
     Read, Seek, SeekFrom, Write, cancelled, invalid, io, sample_axis};
 use spektrafilm_gpu::HalationComponentGpu;
+use spektrafilm_gpu::wgpu_backend::{PhysicalBlurStrip, WgpuBackend};
 
 const MIB: u64 = 1 << 20;
 const MAX_DISPATCH: u64 = 1024 * 1024;
@@ -671,28 +672,93 @@ impl History {
             carry:zeros(2 * p.width as usize)?, top:0 })
     }
 
+    fn slide(&mut self, top: u32, filled: u32, width: usize) {
+        let skip = (top - self.top) as usize * width;
+        self.horizontal.copy_within(skip..skip + (filled - top) as usize * width, 0);
+        self.top = top;
+    }
+
+    fn fill_channel(plane: &mut [f32], grid: &Input, first: u32, w: usize, channel: usize) {
+        let fill = |(dy, dst): (usize, &mut [f32])| {
+            let src = grid.row(first + dy as u32);
+            for (v, rgb) in dst.iter_mut().zip(src.chunks_exact(3)) { *v = rgb[channel]; }
+        };
+        if plane.len() >= 8 * w && w >= 512 {
+            use rayon::prelude::*;
+            plane.par_chunks_exact_mut(w).enumerate().for_each(fill);
+        } else {
+            plane.chunks_exact_mut(w).enumerate().for_each(fill);
+        }
+    }
+
+    /// Fuse only complete, independent horizontal/vertical pairs. Decide
+    /// admission against the existing history slices before mutating them.
+    /// A rejected pair uses the same single-axis or split-strip fallback.
+    fn reduced_batch(
+        gpu: &WgpuBackend, terms: &[Term], states: &mut [Self], grids: &[Input],
+        y: u32, end: u32, pixels: u64, check: &mut impl FnMut() -> bool,
+    ) -> io::Result<std::collections::VecDeque<Vec<f32>>> {
+        let budget = pixels * 64;
+        let mut accepted = Vec::with_capacity(terms.len());
+        let mut probes = Vec::with_capacity(terms.len());
+        for (&term, state) in terms.iter().zip(states.iter()) {
+            let p = term.grid;
+            if p.factor < 2 { break; }
+            let c = term.coverage(y, end, pixels).ok_or_else(|| invalid("Invalid strip coverage"))?;
+            if c.paired.is_none_or(|n| c.v1 - c.v0 > n) { break; }
+            let pair = Pair::window(p, c.v0, c.v1);
+            let len = (pair.hi - pair.lo) as usize * p.width as usize;
+            if pair.lo != c.top || pair.hi != c.bottom || len > state.horizontal.len() { break; }
+            probes.push(PhysicalBlurStrip {
+                data: &state.horizontal[..len], width: p.width, height: pair.hi - pair.lo, sigma: p.sigma,
+                window: [c.v0 - pair.lo, c.v1 - c.v0], history: [pair.fresh - pair.lo, pair.hi - pair.keep],
+            });
+            if !gpu.physical_strips_fit(&probes, budget) { break; }
+            accepted.push((term, c, pair, len));
+        }
+        if accepted.len() < 2 { return Ok(Default::default()); }
+        drop(probes);
+        let mut strips = Vec::with_capacity(accepted.len());
+        for ((term, c, pair, len), state) in accepted.into_iter().zip(states) {
+            cancelled(check)?;
+            let p = term.grid;
+            let w = p.width as usize;
+            state.slide(c.top, c.filled, w);
+            let data = &mut state.horizontal[..len];
+            let grid = &grids[p.factor.trailing_zeros() as usize];
+            Self::fill_channel(&mut data[(pair.fresh-pair.lo) as usize*w..], grid, pair.fresh, w, term.channel as usize);
+            strips.push(PhysicalBlurStrip {
+                data, width: p.width, height: pair.hi - pair.lo, sigma: p.sigma,
+                window: [c.v0 - pair.lo, c.v1 - c.v0], history: [pair.fresh - pair.lo, pair.hi - pair.keep],
+            });
+        }
+        let result = gpu.export_physical_blur_strips(&strips, budget, &mut || !check());
+        cancelled(check)?;
+        let results = result.filter(|v| v.len() == strips.len())
+            .ok_or_else(|| io::Error::other("Physical GPU batch failed"))?;
+        Ok(results.into())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evaluate(&mut self, term:Term, grid:&Input, y:u32, cover:Coverage,
-                mut term_rows: Vec<f32>, max_reuse_bytes: u64,
+                mut batched: Option<Vec<f32>>, mut term_rows: Vec<f32>, max_reuse_bytes: u64,
                 check:&mut impl FnMut()->bool, metrics:&mut PhysicalMetrics,
-                blur:&mut impl FnMut(&[f32], Dispatch)->io::Result<Vec<f32>>) -> io::Result<Vec<f32>> {
+                blur:&mut impl FnMut(&[f32], Dispatch, Option<Vec<f32>>)->io::Result<Vec<f32>>) -> io::Result<Vec<f32>> {
         let p = term.grid;
         let w = p.width as usize;
         let c = term.channel as usize;
         let Coverage {v0,v1,top,bottom,filled,rows_per_call,cols_per_call,paired,..} = cover;
         let pos = |row:u32| (row-top) as usize * w;
         // Slide the overlap rather than regenerating it on the next band.
-        let skip = (top - self.top) as usize * w;
-        self.horizontal.copy_within(skip..skip+pos(filled), 0);
-        self.top = top;
+        if batched.is_none() { self.slide(top, filled, w); }
         let template = Dispatch { component:term.component, channel:term.channel, sigma:p.sigma,
             axis:Axis::Horizontal, width:p.width, height:0, start:0, kept:p.width, radius:p.radius, pair:None };
-        let mut submit = |v:&[f32], job:Dispatch, check: &mut dyn FnMut()->bool| -> io::Result<Vec<f32>> {
+        let mut submit = |v:&[f32], job:Dispatch, check: &mut dyn FnMut()->bool, ready: Option<Vec<f32>>| -> io::Result<Vec<f32>> {
             let count = job.kept as usize * if job.axis==Axis::Horizontal {
                 job.height as usize
             } else { job.width as usize };
             let count=count + job.pair.map_or(0,|[_,tail]| tail as usize*w);
-            let values = blur(v,job)?;
+            let values = blur(v,job,ready)?;
             // A callback can complete while the request is cancelled. Retire
             // it without publishing or interpreting the interrupted payload.
             cancelled(&mut ||check())?;
@@ -724,19 +790,11 @@ impl History {
                 // returns. Write directly behind the retained overlap.
                 let plane = &mut self.horizontal[pos(lo)..pos(hi)];
                 let prefix = pos(fresh)-pos(lo);
-                if hi - fresh >= 8 && w >= 512 {
-                    use rayon::prelude::*;
-                    plane[prefix..].par_chunks_exact_mut(w).enumerate().for_each(|(di, dst)| {
-                        let row = fresh + di as u32;
-                        for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
-                    });
-                } else {
-                    for (dst,row) in plane[prefix..].chunks_exact_mut(w).zip(fresh..hi) {
-                        for (v,rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v=rgb[c]; }
-                    }
+                if batched.is_none() {
+                    Self::fill_channel(&mut plane[prefix..], grid, fresh, w, c);
                 }
                 let values=submit(plane, Dispatch {axis:Axis::Vertical,height:hi-lo,
-                    start:start-lo, kept:end-start, pair:Some([fresh-lo,hi-keep]), ..template},check)?;
+                    start:start-lo, kept:end-start, pair:Some([fresh-lo,hi-keep]), ..template},check,batched.take())?;
                 let (vertical,tail)=values.split_at(pos(end)-pos(start));
                 term_rows[(start-first) as usize*w..(end-first) as usize*w].copy_from_slice(vertical);
                 self.horizontal[pos(keep)..pos(hi)].copy_from_slice(tail);
@@ -757,7 +815,7 @@ impl History {
                         for (v, rgb) in dst.iter_mut().zip(grid.row(row).chunks_exact(3)) { *v = rgb[c]; }
                     }
                 }
-                let values = submit(plane,Dispatch { height:n,..template },check)?;
+                let values = submit(plane,Dispatch { height:n,..template },check,None)?;
                 plane.copy_from_slice(&values);
             }
             if v1 > v0 {
@@ -776,7 +834,7 @@ impl History {
                         &cropped[..]
                     };
                     let values = submit(plane, Dispatch { axis:Axis::Vertical, width:n as u32,
-                        height:bottom-top, start:v0-top, kept:v1-v0,..template },check)?;
+                        height:bottom-top, start:v0-top, kept:v1-v0,..template },check,None)?;
                     for (dst,src) in term_rows[saved..].chunks_exact_mut(w).zip(values.chunks_exact(n)) {
                         dst[col as usize..col as usize+n].copy_from_slice(src);
                     }
@@ -901,7 +959,7 @@ impl Bands {
     pub(crate) fn render(&self, input:&Path, output:&Path, scale:[f32;3], renormalize:bool,
         check:&mut impl FnMut()->bool,
         blur:&mut impl FnMut(&[f32], Dispatch)->io::Result<Vec<f32>>) -> io::Result<PhysicalMetrics> {
-        let (metrics, _) = self.render_inner(input, output, scale, renormalize, false, None, check, blur)?;
+        let (metrics, _) = self.render_inner(input, output, scale, renormalize, false, None, None, check, &mut |v, j, _| blur(v, j))?;
         Ok(metrics)
     }
 
@@ -916,10 +974,11 @@ impl Bands {
         scale: [f32; 3],
         renormalize: bool,
         proof: Option<crate::film_log_reuse::RowProof<'_>>,
+        device: Option<&WgpuBackend>,
         check: &mut impl FnMut() -> bool,
-        blur: &mut impl FnMut(&[f32], Dispatch) -> io::Result<Vec<f32>>,
+        blur: &mut impl FnMut(&[f32], Dispatch, Option<Vec<f32>>) -> io::Result<Vec<f32>>,
     ) -> io::Result<(PhysicalMetrics, File)> {
-        self.render_inner(input, output, scale, renormalize, true, proof, check, blur)
+        self.render_inner(input, output, scale, renormalize, true, proof, device, check, blur)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -931,8 +990,9 @@ impl Bands {
         renormalize: bool,
         emit_log10: bool,
         mut proof: Option<crate::film_log_reuse::RowProof<'_>>,
+        device: Option<&WgpuBackend>,
         check: &mut impl FnMut() -> bool,
-        blur: &mut impl FnMut(&[f32], Dispatch) -> io::Result<Vec<f32>>,
+        blur: &mut impl FnMut(&[f32], Dispatch, Option<Vec<f32>>) -> io::Result<Vec<f32>>,
     ) -> io::Result<(PhysicalMetrics, File)> {
         use rayon::prelude::*;
         let mut metrics = PhysicalMetrics::default();
@@ -985,6 +1045,45 @@ impl Bands {
         // band output packing (strictly <= term_slot_bytes), avoiding ~20x
         // multi-MiB mmap/zero-fault churn across bands.
         let mut shared_scratch: Vec<f32> = Vec::new();
+        let write_chunk = |dst: &mut File,
+                           proof: &mut Option<crate::film_log_reuse::RowProof<'_>>,
+                           first: u32,
+                           n_chunk: usize,
+                           raw_bytes: &[u8]|
+         -> io::Result<u64> {
+            let batch_plan = proof
+                .as_ref()
+                .filter(|p| p.can_batch_rows(first, n_chunk as u32, raw_bytes.len()))
+                .map(|p| p.row_digest_plan());
+            if let Some((pw, pcw)) = batch_plan {
+                let mut write_res: io::Result<()> = Ok(());
+                let mut digests = Vec::new();
+                rayon::in_place_scope(|s| {
+                    let digests_ref = &mut digests;
+                    s.spawn(move |_| {
+                        *digests_ref = crate::film_log_reuse::hash_rows_parallel(pw, pcw, raw_bytes);
+                    });
+                    write_res = dst.write_all(raw_bytes);
+                });
+                write_res?;
+                if let Some(p) = proof.as_mut() {
+                    p.commit_row_digests(first, n_chunk as u32, &digests);
+                }
+            } else {
+                dst.write_all(raw_bytes)?;
+                if let Some(p) = proof.as_mut() {
+                    let row_bytes = stride * 4;
+                    for (index, row_slice) in raw_bytes.chunks_exact(row_bytes).enumerate() {
+                        p.record_row(first + index as u32, row_slice);
+                    }
+                }
+            }
+            Ok(raw_bytes.len() as u64)
+        };
+        // Transfer the final packed rows (including their proof) into the
+        // first dispatch of the next band. This exclusively occupies the
+        // otherwise idle overlap slot until that first term is complete.
+        let mut previous_tail: Option<(u32, usize, usize, Vec<f32>)> = None;
         for y in (0..self.height).step_by(self.rows as usize) {
             let end = (y + self.rows).min(self.height);
             let band = &mut sums[..(end-y) as usize*stride];
@@ -1031,7 +1130,16 @@ impl Bands {
             let band_ch: [&mut [f32]; 3] = [band_r, band_g, band_b];
             let mut pending: Option<(Term, Vec<f32>, usize)> = None;
             let mut spare_term: Vec<f32> = std::mem::take(&mut shared_scratch);
-            for (term_idx, (state, &term)) in states.iter_mut().zip(&self.terms).enumerate() {
+            let mut ready = std::collections::VecDeque::new();
+            for (term_idx, &term) in self.terms.iter().enumerate() {
+                if ready.is_empty() && term.grid.factor > 1 && let Some(gpu) = device {
+                    let started = std::time::Instant::now();
+                    ready = History::reduced_batch(gpu, &self.terms[term_idx..], &mut states[term_idx..],
+                        &grids, y, end, self.pixels, check)?;
+                    if !ready.is_empty() { metrics.batched += started.elapsed(); }
+                }
+                let state = &mut states[term_idx];
+                let batched = ready.pop_front();
                 let i = term.grid.factor.trailing_zeros() as usize;
                 let cover = term.coverage(y,end,self.pixels).ok_or_else(||invalid("Invalid physical plan"))?;
                 let term_buf = std::mem::take(&mut spare_term);
@@ -1062,7 +1170,7 @@ impl Bands {
                             }
                             stop
                         };
-                        eval_res = state.evaluate(term, &grids[i], y, cover, term_buf, max_reuse, &mut bridged_check, &mut metrics, blur);
+                        eval_res = state.evaluate(term, &grids[i], y, cover, batched, term_buf, max_reuse, &mut bridged_check, &mut metrics, blur);
                         if eval_res.is_err() {
                             cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1078,8 +1186,21 @@ impl Bands {
                         spare_term = prev_filtered;
                     }
                     filtered
+                } else if let Some((first, rows, offset, packed)) = previous_tail.take() {
+                    debug_assert_eq!(term_idx, 0);
+                    let bytes = bytemuck::cast_slice(&packed[offset..offset + rows * stride]);
+                    let mut written = Ok(0);
+                    let filtered = rayon::in_place_scope(|scope| {
+                        let (result, dst, proof) = (&mut written, &mut dst, &mut proof);
+                        scope.spawn(move |_| *result = write_chunk(dst, proof, first, rows, bytes));
+                        state.evaluate(term, &grids[i], y, cover, batched, term_buf,
+                            term_slot_bytes, check, &mut metrics, blur)
+                    })?;
+                    metrics.bytes_written += written?;
+                    spare_term = packed;
+                    filtered
                 } else {
-                    state.evaluate(term, &grids[i], y, cover, term_buf, term_slot_bytes, check, &mut metrics, blur)?
+                    state.evaluate(term, &grids[i], y, cover, batched, term_buf, term_slot_bytes, check, &mut metrics, blur)?
                 };
                 let next_fits = self.terms.get(term_idx + 1).is_some_and(|next| {
                     let next_rows = (end - y).div_ceil(next.grid.factor) + 2;
@@ -1153,41 +1274,6 @@ impl Bands {
                     chunk.chunks_exact_mut(stride).enumerate().all(pack_row)
                 }
             };
-            let write_chunk = |dst: &mut File,
-                               proof: &mut Option<crate::film_log_reuse::RowProof<'_>>,
-                               first: u32,
-                               n_chunk: usize,
-                               raw_bytes: &[u8]|
-             -> io::Result<u64> {
-                let batch_plan = proof
-                    .as_ref()
-                    .filter(|p| p.can_batch_rows(first, n_chunk as u32, raw_bytes.len()))
-                    .map(|p| p.row_digest_plan());
-                if let Some((pw, pcw)) = batch_plan {
-                    let mut write_res: io::Result<()> = Ok(());
-                    let mut digests = Vec::new();
-                    rayon::in_place_scope(|s| {
-                        let digests_ref = &mut digests;
-                        s.spawn(move |_| {
-                            *digests_ref = crate::film_log_reuse::hash_rows_parallel(pw, pcw, raw_bytes);
-                        });
-                        write_res = dst.write_all(raw_bytes);
-                    });
-                    write_res?;
-                    if let Some(p) = proof.as_mut() {
-                        p.commit_row_digests(first, n_chunk as u32, &digests);
-                    }
-                } else {
-                    dst.write_all(raw_bytes)?;
-                    if let Some(p) = proof.as_mut() {
-                        let row_bytes = stride * 4;
-                        for (index, row_slice) in raw_bytes.chunks_exact(row_bytes).enumerate() {
-                            p.record_row(first + index as u32, row_slice);
-                        }
-                    }
-                }
-                Ok(raw_bytes.len() as u64)
-            };
             let use_double = self.double_buf_output
                 && rayon::current_num_threads() > 1
                 && (end - y) as usize > self.out_chunk_rows;
@@ -1253,8 +1339,16 @@ impl Bands {
                 }
                 if let Some((p_first, p_rows)) = prev_ready.take() {
                     cancelled(check)?;
-                    let prev_bytes: &[u8] = bytemuck::cast_slice(&prev_buf[..p_rows * stride]);
-                    metrics.bytes_written += write_chunk(&mut dst, &mut proof, p_first, p_rows, prev_bytes)?;
+                    // After every swap the most recent chunk alternates
+                    // between the two identical halves of shared_scratch.
+                    let odd = ((end - y) as usize).div_ceil(self.out_chunk_rows) % 2 != 0;
+                    let offset = if odd { 0 } else { chunk_floats };
+                    if end < self.height && shared_scratch.capacity() * 4 <= self.overlap_cap {
+                        previous_tail = Some((p_first, p_rows, offset, std::mem::take(&mut shared_scratch)));
+                    } else {
+                        let bytes = bytemuck::cast_slice(&shared_scratch[offset..offset + p_rows * stride]);
+                        metrics.bytes_written += write_chunk(&mut dst, &mut proof, p_first, p_rows, bytes)?;
+                    }
                 }
             } else {
                 let output_rows = &mut shared_scratch[..chunk_floats];
@@ -1461,6 +1555,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Vulkan adapter"]
+    fn real_gpu_grouped_film_log_and_band_tail_are_bit_exact() {
+        let gpu = WgpuBackend::new().expect("Vulkan adapter required");
+        let (w, h, pixels) = (383, 513, 256 * 1024);
+        let dir = source(w, h);
+        let input = dir.0.join("in");
+        let mut plan = Bands::plan(w, h, &film(35.), pixels, true).unwrap();
+        plan.rows = 96;
+        plan.calls = plan.cost().unwrap().calls;
+        // Test both half-buffer parities and a partial last band.
+        for rows in [16, 20] {
+            plan.out_chunk_rows = rows;
+            let run = |batched: bool| {
+                let path = dir.0.join(format!("out-{batched}-{rows}"));
+                let _scope = gpu.export_physical_scope();
+                let before = gpu.thread_submits();
+                let (metrics, file) = plan.render_film_log(&input, &path, [0.30, 0.03, 0.003],
+                    true, None, batched.then_some(&gpu), &mut || false, &mut |v, t, ready| {
+                        if let Some(data) = ready { return Ok(data); }
+                        gpu.export_physical_blur_axis(v, t.width, t.height, t.sigma,
+                            t.axis == Axis::Horizontal, [t.start, t.kept], t.pair, pixels * 64 + MIB,
+                            &mut || true, (t.component, t.channel))
+                            .ok_or_else(|| invalid("single dispatch failed"))
+                    }).unwrap();
+                drop(file);
+                assert_eq!(metrics.bytes_written, u64::from(w) * u64::from(h) * 12);
+                (gpu.thread_submits() - before, fs::read(path).unwrap())
+            };
+            let (reference, plain) = run(false);
+            let (batched, grouped) = run(true);
+            assert!(batched < reference, "no submissions eliminated ({batched}/{reference})");
+            assert_eq!(plain.len(), grouped.len());
+            assert_eq!(plain.iter().zip(grouped).position(|(a,b)| *a != b), None);
+        }
+    }
+
+    #[test]
     #[ignore="requires real Vulkan adapter"]
     fn real_gpu_streamed_physical_matches_spools() {
         compare_to_spools(173,257,65536,true);
@@ -1557,7 +1688,7 @@ mod tests {
                 }
             };
             plan.render(&input, &linear_out, scale, normalize, &mut || false, &mut run_probe).unwrap();
-            let (_metrics, file) = plan.render_film_log(&input, &log_out, scale, normalize, None, &mut || false, &mut run_probe).unwrap();
+            let (_metrics, file) = plan.render_film_log(&input, &log_out, scale, normalize, None, None, &mut || false, &mut |v, j, _| run_probe(v, j)).unwrap();
             file.sync_all().unwrap();
             drop(file);
             let lin_bytes = fs::read(&linear_out).unwrap();

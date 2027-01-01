@@ -69,7 +69,14 @@ internal object RawDevelopmentCache {
     // an independent PhotoSource pointing at the same immutable spool.
     private val exports = mutableMapOf<File, File>()
     private val pendingDeletion = mutableSetOf<File>()
-    private fun key(file:File) = file.absoluteFile.normalize()
+    // Resolve /data/user/0 and /data/data identically, even after unlink.
+    // Never canonicalize the final component: delete() may receive a symlink
+    // and must remove that link only, never the file it names.
+    private fun key(file:File):File {
+        val path=file.absoluteFile
+        require(path.name !in setOf("",".",".."))
+        return File(requireNotNull(path.parentFile).canonicalFile,path.name)
+    }
 
     @Synchronized
     fun retainForExport(jobDir: File, raw: File, orphan: Boolean = false) {

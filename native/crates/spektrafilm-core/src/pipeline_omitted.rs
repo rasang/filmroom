@@ -44,7 +44,7 @@ impl Pipeline {
         if pipe.film.is_omitted(){pipe.spectral=Arc::new(crate::prepared_spectral::PreparedSpectral::omitted_rgb());}
         if !pipe.film.is_omitted() {
             apply_film_specific_params(&pipe.film,&mut pipe.params);
-            pipe.spectral=Arc::new(crate::prepared_spectral::PreparedSpectral::build(&pipe.film,&pipe.params,data,None)?);
+            pipe.spectral=Arc::new(crate::prepared_spectral::PreparedSpectral::build(&pipe.film,&pipe.params,data,None,None)?);
         }
         let backend=spektrafilm_gpu::cpu_backend::CpuBackend;
         let negative=if !pipe.film.is_omitted() && !pipe.film.is_positive() && pipe.print.is_omitted() {

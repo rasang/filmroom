@@ -117,6 +117,9 @@ struct Session {
     data: PathBuf,
     sources: PathBuf,
     context: Mutex<Option<Arc<DetailContext>>>,
+    // One RGBA operation at a time. This is the existing planned JNI RGB
+    // output plane, owned and retired by the same session as the context.
+    rgb: Mutex<Vec<f32>>,
     #[cfg(feature="adreno-gpu")]
     reuse: Mutex<Option<Arc<super::gpu::ReuseSlot>>>,
     operations: Mutex<HashMap<u64, Arc<Operation>>>,
@@ -371,6 +374,7 @@ pub fn create(root: &Path) -> Result<u64> {
         data,
         sources,
         context: Mutex::new(None),
+        rgb: Mutex::new(Vec::new()),
         #[cfg(feature="adreno-gpu")]
         reuse: Mutex::new(None),
         operations: Mutex::new(HashMap::new()),
@@ -644,7 +648,27 @@ pub struct RegionResult {
 }
 impl RegionResult {pub fn check_publish(&self)->Result<()> {self.lease.check_publish()}}
 pub fn region_into(session:u64,operation:u64,core:super::Rect,output:&mut[f32])->Result<RegionResult> {
-    let lease=acquire(session,operation)?;
+    region_with_lease(acquire(session, operation)?, core, output)
+}
+
+pub(super) fn with_region_rgb<T>(
+    session: u64, operation: u64, core: super::Rect, samples: usize,
+    publish: impl FnOnce(&RegionResult, &[f32]) -> std::result::Result<T, &'static str>,
+) -> std::result::Result<T, &'static str> {
+    let lease = acquire(session, operation).map_err(|e| e.code())?;
+    let owner = lease.session.clone();
+    let mut rgb = owner.rgb.lock().map_err(|_| "PROCESSING_FAILED")?;
+    if rgb.capacity() < samples {
+        // No transient double plane during growth between an edge and centre.
+        *rgb = Vec::new();
+        rgb.try_reserve_exact(samples).map_err(|_| "WORKING_MEMORY_BUDGET")?;
+    }
+    rgb.resize(samples, 0.);
+    let result = region_with_lease(lease, core, &mut rgb).map_err(|e| e.code())?;
+    publish(&result, &rgb)
+}
+
+fn region_with_lease(lease: OperationLease, core: super::Rect, output: &mut [f32]) -> Result<RegionResult> {
     let context=lease.session.context.lock().map_err(|_|BridgeError::Processing)?.clone().ok_or(BridgeError::InvalidRequest)?;
     let performance=context.render_region_into_measured(core,output,&lease.operation.token).map_err(BridgeError::from)?;
     lease.check_publish()?;

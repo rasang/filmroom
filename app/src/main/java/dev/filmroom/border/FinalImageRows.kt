@@ -43,17 +43,20 @@ internal object FinalImageRows {
         require(part.canonicalFile!=source.canonicalFile);check(!part.exists()||part.delete())
         try {
             RandomAccessFile(source,"r").use{input->FileOutputStream(part).use{file->
-                val out=BufferedOutputStream(file,512*1024);val bytes=ByteArray(sourceWidth*12)
-                val samples=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                val out=BufferedOutputStream(file,512*1024)
+                val bytes=ByteBuffer.allocateDirect(sourceWidth*12).order(ByteOrder.LITTLE_ENDIAN)
+                val samples=bytes.asFloatBuffer()
                 val encoded=ByteArray(outputWidth*12)
                 val target=ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                // The same views can feed sequential rows and rotated tile slices.
-                // The cursor tracks the next byte even across a partial right edge.
-                var position=0L
+                // One positioned read per tile slice instead of seeking
+                // and then copying through a heap array for each short row.
+                val channel=input.channel
                 fun read(offset:Long,width:Int,row:FloatArray,dst:Int) {
-                    if(offset!=position)input.seek(offset)
-                    input.readFully(bytes,0,width*12)
-                    position=offset+width*12
+                    bytes.clear()
+                    bytes.limit(width*12)
+                    while(bytes.hasRemaining()) {
+                        if(channel.read(bytes,offset+bytes.position())<=0)throw EOFException()
+                    }
                     samples.position(0)
                     samples.get(row,dst,width*3)
                 }

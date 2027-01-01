@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference
 class DownloadsExportHostTest {
  class Provider:ContentProvider(){
   val rows=mutableMapOf<Uri,ContentValues>();var next=0;var refuseDelete=false;var openFailure:PhotoException?=null
+  var onPublished:()->Unit={}
   override fun onCreate()=true
   override fun getType(uri:Uri)=rows[uri]?.getAsString(MediaStore.MediaColumns.MIME_TYPE)
   override fun insert(uri:Uri,values:ContentValues?):Uri {
@@ -37,7 +38,11 @@ class DownloadsExportHostTest {
    val columns=projection?:arrayOf(MediaStore.MediaColumns.IS_PENDING,MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
    return MatrixCursor(columns).apply{rows[uri]?.let{row->addRow(columns.map{row.get(it)}.toTypedArray())}}
   }
-  override fun update(uri:Uri,values:ContentValues?,selection:String?,args:Array<out String>?):Int {val row=rows[uri]?:return 0;row.putAll(values);return 1}
+  override fun update(uri:Uri,values:ContentValues?,selection:String?,args:Array<out String>?):Int {
+   val row=rows[uri]?:return 0;row.putAll(values)
+   if(row.getAsInteger(MediaStore.MediaColumns.IS_PENDING)==0)onPublished()
+   return 1
+  }
   override fun delete(uri:Uri,selection:String?,args:Array<out String>?):Int {
    if(refuseDelete)throw java.io.IOException("synthetic cleanup refusal")
    val row=rows[uri]?:return 0

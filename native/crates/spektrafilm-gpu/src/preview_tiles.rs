@@ -88,6 +88,34 @@ impl Drop for PreviewTileScope {
 }
 
 impl WgpuBackend {
+    /// Pass completed storage through a serial prefix, where a different
+    /// plane layout or memory cap may apply. Only the suffix plan's own
+    /// admitted storage may be returned.
+    pub fn with_original_prefix<T>(
+        &self, scratch: &mut Option<OriginalScratch>, pixels: usize, run: impl FnOnce() -> T,
+    ) -> T {
+        #[cfg(feature = "resource-audit")]
+        { let _ = (scratch, pixels); run() }
+        #[cfg(not(feature = "resource-audit"))]
+        {
+            let old = scratch.take().map(|v| v.pool);
+            let (result, next) = super::export_tiles::between_phases(&self.device, true, old, run);
+            if self.is_healthy() && !self.completion_uncertain() {
+                *scratch = next.and_then(|p| p.retarget(&self.device, original_plane_limit(pixels), false))
+                    .map(|pool| OriginalScratch { pool });
+            }
+            result
+        }
+    }
+
+    /// Reuse completed slots across adjacent prefix and suffix scopes
+    /// on this thread. A physical pass retires incompatible storage.
+    #[cfg(not(feature = "resource-audit"))]
+    #[must_use]
+    pub fn export_phase_scope(&self) -> impl Drop + use<> {
+        super::export_tiles::export_phases(&self.device)
+    }
+
     /// The issuing caller holds the original execution reservation until
     /// session teardown. Slots are reused for storage only, never for pixels.
     pub fn original_tile_scope(&self, count: usize, pixels: usize, previous: Option<OriginalScratch>)

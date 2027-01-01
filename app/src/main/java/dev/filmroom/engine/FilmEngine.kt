@@ -33,6 +33,7 @@ object NativeFilmBridge {
         dest:ByteBuffer,active:java.util.function.BooleanSupplier):Boolean
     external fun nativeExportSourcePreview(path: String, width: Int, height: Int, dest: Bitmap, firstRow: Int, rows: Int): Boolean
     external fun nativeEncodedReuseProbe(paramsJson:String):String
+    external fun nativeEncodedSourceSha256(path:String,expectedBytes:Long,active:java.util.function.BooleanSupplier):String?
     external fun nativeSetPreviewCacheBudget(handle:Long,bytes:Long)
     external fun nativeSetRefinedCacheBudget(handle:Long,bytes:Long)
     external fun nativeCapabilities(): String
@@ -182,6 +183,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     internal fun trimRefinedCache() {
         CoroutineScope(Dispatchers.IO).launch { runCatching { retireRefinedCaches() } }
     }
+    internal fun forgetRefinedInputs(removed:List<PhotoSource>)=refinedSources.forget(removed)
     /** Retire GPU stage/zoom caches when an export starts, leaving passive
      * [refinedSources] warm unless [NativeWorkReservations] evicts it under pressure. */
     internal fun trimRefinedStagesForExport() {
@@ -788,6 +790,12 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             }
     }.getOrNull()
     private suspend fun exportWithProgress(created:Long,input:File,output:File,width:Int,height:Int,parameters:EditorState,budget:Int,trace:OperationTrace,onProgress:((EngineProgress)->Unit)?,workspace:File?=null,progressOnMain:Boolean=true,cacheDiskReserveBytes:Long=0,preImaging:JSONObject?=null,preserveHighlights:Boolean=false,checkpointed:Boolean=true,allowCommittedOutput:Boolean=false):String = coroutineScope {
+        // Both file and spool exports have already paid for their full
+        // working set. An optional passive lease never waits or evicts.
+        val preparedSupported=try {
+            supportsPreparedAssets(JSONObject(NativeFilmBridge.capabilitiesJson))
+        } catch(_:UnsatisfiedLinkError) {false} catch(_:org.json.JSONException) {false}
+        if(preparedSupported)preparedAssets.prepare(created)
         // A warmed handle has monotonic native job IDs; only active progress is published.
         // Filename derives exclusively from this Kotlin-owned output, never a native supplied path.
         val scanPreview=scanPreviewForOutput(output,workspace)

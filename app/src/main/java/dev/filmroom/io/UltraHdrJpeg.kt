@@ -272,6 +272,14 @@ internal object UltraHdrJpeg {
                             val recoveredY = if (restoreAboveReferenceWhiteOnly) {
                                 sdrY + (hdrY - maxOf(sdrY, referenceWhite)).coerceAtLeast(0f)
                             } else hdrY
+                            // Below both knees the existing gain curve is
+                            // exactly 1. No extra contribution can be added
+                            // when the extended and base luminances agree.
+                            if (recoveredY == sdrY && peak * inverseWhite <= HIGHLIGHT_KNEE - KNEE_HALF_WIDTH &&
+                                sdrY * inverseWhite <= HIGHLIGHT_KNEE - KNEE_HALF_WIDTH) {
+                                hdrLuminance[at] += sdrY
+                                continue
+                            }
                             val luminanceTarget = sdrY * highlightGain(sdrY * inverseWhite)
                             val targetY = maxOf(recoveredY, luminanceTarget)
                             val boundedY = targetY.coerceAtMost(MAX_GAIN_RATIO * sdrY)
@@ -307,14 +315,19 @@ internal object UltraHdrJpeg {
         }
         val bitmap = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
         try {
-            val pixels = IntArray(mapWidth)
-            for (y in 0 until mapHeight) {
-                checkActive()
-                for (x in 0 until mapWidth) {
-                    val level = (255 * stops[y * mapWidth + x] / peak).roundToInt()
-                    pixels[x] = 0xff000000.toInt() or (level * 0x010101)
+            // Amortize bitmap JNI without allocating a full gain plane.
+            val rows = minOf(16, (16384 / mapWidth).coerceAtLeast(1), mapHeight)
+            val pixels = IntArray(mapWidth * rows)
+            for (y in 0 until mapHeight step rows) {
+                val count = minOf(rows, mapHeight - y)
+                repeat(count) { row ->
+                    checkActive()
+                    for (x in 0 until mapWidth) {
+                        val level = (255 * stops[(y+row) * mapWidth + x] / peak).roundToInt()
+                        pixels[row*mapWidth+x] = 0xff000000.toInt() or (level * 0x010101)
+                    }
                 }
-                bitmap.setPixels(pixels, 0, mapWidth, 0, y, mapWidth, 1)
+                bitmap.setPixels(pixels, 0, mapWidth, 0, y, mapWidth, count)
             }
             jpeg.outputStream().buffered().use {
                 if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 98, it)) throw IOException("Gain map JPEG encoding failed")

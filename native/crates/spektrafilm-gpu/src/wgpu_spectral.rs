@@ -1,6 +1,6 @@
 //! Device-local immutable inputs and GPU-baked optical density tables.
 //! One slot per role. No image data, per-tile uniforms or borrowed pointers
-//! survive the render. Cache hits require byte equality (including table bounds).
+//! survive the render. Compare bytes unless an immutable version proves equality.
 use super::{
     AuditBindGroupDescriptor, AuditBindGroupEntry, AuditBuffer, AuditCommandEncoder,
     AuditDeviceExt, CensusDeviceExt, POINT_WORKGROUP_SIZE, TileConstant, WgpuBackend,
@@ -9,60 +9,105 @@ use crate::SpectralGrid;
 use bytemuck::{bytes_of, cast_slice};
 use wgpu::BufferBindingType::{Storage, Uniform};
 
-#[derive(Default)]
+#[cfg(not(feature = "resource-audit"))]
+#[derive(Clone)]
+struct Entry {
+    bytes: std::sync::Arc<Vec<u8>>,
+    buffer: AuditBuffer,
+    generation: Option<std::sync::Weak<()>>,
+}
+
 pub(super) struct DeviceTables {
-    // Audit owners are scoped to one chain. In that validation build, exercise
-    // the cold path on each call and never retain an owner across scopes.
+    // In validation builds no owner may outlive its audited chain.
     #[cfg(not(feature = "resource-audit"))]
-    entries: std::sync::Mutex<std::collections::HashMap<&'static str, (std::sync::Arc<Vec<u8>>, AuditBuffer)>>,
+    device: wgpu::Device,
+    #[cfg(not(feature = "resource-audit"))]
+    entries: std::sync::Mutex<std::collections::HashMap<&'static str, Entry>>,
 }
 
 impl DeviceTables {
+    pub(super) fn new(_device: &wgpu::Device) -> Self {
+        Self {
+            #[cfg(not(feature = "resource-audit"))]
+            device: _device.clone(),
+            #[cfg(not(feature = "resource-audit"))]
+            entries: Default::default(),
+        }
+    }
+
     #[cfg(all(test, not(feature = "resource-audit")))]
     pub(super) fn test_buffer(&self, slot: &str) -> Option<AuditBuffer> {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(slot)
-            .map(|(_, buffer)| buffer.clone())
+        self.entries.lock().unwrap().get(slot).map(|entry| entry.buffer.clone())
     }
 
     #[cfg(not(feature = "resource-audit"))]
-    fn snapshot(&self, slot: &'static str) -> Option<(std::sync::Arc<Vec<u8>>, AuditBuffer)> {
-        // Never hold the table mutex during large comparisons. The handle
-        // and immutable key move together even if another render repopulates
-        // this slot. Borrowed profiles may be mutated between calls.
+    fn snapshot(&self, slot: &'static str) -> Option<Entry> {
+        // Snapshot all parts of a generation atomically. Do byte comparisons,
+        // descriptor work and driver calls outside this lock.
         self.entries.lock().unwrap().get(slot).cloned()
     }
 
     #[cfg(not(feature = "resource-audit"))]
+    fn found(&self, slot: &'static str, entry: Entry) -> AuditBuffer {
+        super::export_tiles::track_table(&self.device, slot, &entry.buffer);
+        entry.buffer
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
     fn find(&self, slot: &'static str, key: &[u8]) -> Option<AuditBuffer> {
-        let (saved, buffer) = self.snapshot(slot)?;
-        (saved.as_slice() == key).then_some(buffer)
+        let entry = self.snapshot(slot)?;
+        (entry.bytes.as_slice() == key).then(|| self.found(slot, entry))
     }
 
     #[cfg(not(feature = "resource-audit"))]
     fn find_parts(&self, slot: &'static str, parts: &[&[u8]]) -> Option<AuditBuffer> {
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let (saved, buffer) = self.snapshot(slot)?;
-        if saved.len() != total {
-            return None;
-        }
-        let mut offset = 0usize;
-        for part in parts {
-            if &saved[offset..offset + part.len()] != *part {
-                return None;
-            }
-            offset += part.len();
-        }
-        Some(buffer)
+        let entry = self.snapshot(slot)?;
+        let mut rest = entry.bytes.as_slice();
+        for part in parts { rest = rest.strip_prefix(*part)?; }
+        rest.is_empty().then(|| self.found(slot, entry))
     }
 
     #[cfg(not(feature = "resource-audit"))]
     fn remember(&self, slot: &'static str, key: Vec<u8>, buffer: &AuditBuffer) {
-        let next = (std::sync::Arc::new(key), buffer.clone());
+        let next = Entry { bytes: std::sync::Arc::new(key), buffer: buffer.clone(), generation: None };
         let retired = self.entries.lock().unwrap().insert(slot, next);
         drop(retired);
+        super::export_tiles::track_table(&self.device, slot, buffer);
+    }
+
+    // Only accept a generation for an exact, immutable subobject of its
+    // owner. The Weak generation keeps its allocation identity alive but
+    // does not keep either CPU table alive after the recipe retires.
+    #[cfg(not(feature = "resource-audit"))]
+    pub(super) fn versioned(
+        &self, slots: &[&'static str], key: &[u8], owner: &crate::PreparedGpuTables,
+    ) -> Option<(&'static str, AuditBuffer)> {
+        let generation = std::sync::Arc::downgrade(&owner.generation);
+        // Check all candidate generations before comparing any payload.
+        // In particular a stale mono table must not turn a valid color
+        // generation hit into a large memcmp on every tile.
+        let known = {
+            let map = self.entries.lock().unwrap();
+            slots.iter().find_map(|&slot| {
+                let entry = map.get(slot)?;
+                entry.generation.as_ref().is_some_and(|v| v.ptr_eq(&generation))
+                    .then(|| (slot, entry.clone()))
+            })
+        };
+        if let Some((slot, entry)) = known { return Some((slot, self.found(slot, entry))); }
+        for &slot in slots {
+            let Some(mut entry) = self.snapshot(slot) else { continue; };
+            if entry.bytes.as_slice() == key {
+                entry.generation = Some(generation);
+                let mut map = self.entries.lock().unwrap();
+                if let Some(current) = map.get_mut(slot).filter(|v| v.buffer == entry.buffer) {
+                    current.generation = entry.generation.clone();
+                }
+                drop(map);
+                return Some((slot, self.found(slot, entry)));
+            }
+        }
+        None
     }
 
     #[cfg(not(feature = "resource-audit"))]
@@ -407,6 +452,8 @@ impl WgpuBackend {
                 &buffer,
                 nodes,
             );
+            #[cfg(not(feature = "resource-audit"))]
+            super::export_tiles::track_table(&self.device, slot, &buffer);
             #[cfg(not(feature = "resource-audit"))]
             pending.push(PendingGrid {
                 slot,

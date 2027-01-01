@@ -3,6 +3,35 @@ package dev.filmroom.diagnostics
 import dev.filmroom.engine.PreviewStageCacheOwner
 import org.json.JSONObject
 
+/** Export totals include requests that could not be keyed. A hit rate
+ * calculated from cacheable calls alone would hide omitted bindings. */
+class GpuBindGroups private constructor(val requests:Long,val uncacheable:Long,val hits:Long) {
+    internal fun fields():Map<String,Any> = buildMap {
+        put("gpuBindRequests",requests)
+        put("gpuBindUncacheable",uncacheable)
+        put("gpuBindHits",hits)
+        put("gpuBindMisses",requests-uncacheable-hits)
+        if(requests>0)put("gpuBindHitPct",kotlin.math.round(10000.0*hits/requests)/100.0)
+    }
+    companion object {
+        private fun checked(requests:Long?,uncacheable:Long?,hits:Long?):GpuBindGroups? {
+            if(requests==null || requests !in 0..1_800_000_000L ||
+                uncacheable==null || uncacheable !in 0..requests ||
+                hits==null || hits !in 0..(requests-uncacheable))return null
+            return GpuBindGroups(requests,uncacheable,hits)
+        }
+        internal fun read(gpu:JSONObject):GpuBindGroups? {
+            val array=gpu.optJSONArray("bindGroups") ?: return null
+            if(array.length()!=3)return null
+            fun count(i:Int)=when(val n=array.opt(i)){is Int->n.toLong();is Long->n;else->null}
+            return checked(count(0),count(1),count(2))
+        }
+        internal fun parse(fields:Map<String,String>)=checked(
+            fields["gpuBindRequests"]?.toLongOrNull(),fields["gpuBindUncacheable"]?.toLongOrNull(),
+            fields["gpuBindHits"]?.toLongOrNull())
+    }
+}
+
 /** Canonical diagnostics values only: never serialize native driver names or error text. */
 enum class GpuBackend(val id:String) { CPU("cpu"), VULKAN_ADRENO_PARTIAL("vulkan-adreno-partial"), WGPU_CHAIN("wgpu") }
 enum class GpuStage(val id:String) { DENSITY_CURVE_INTERP("density_curve_interp"), FULL_RESIDENT_CHAIN("full-resident-chain"), BANDED_CHAIN("banded-chain"), TILED_CHAIN("tiled-chain"), REFINED_LINEAR_CACHE("refined-linear-cache") }
@@ -140,7 +169,11 @@ object GpuRuntimeInfo {
         fun nanos(key:String):Long?=when(val raw=prepared?.opt(key)) {
             is Int->raw.toLong();is Long->raw;else->null
         }?.takeIf{it in 0..604_800_000_000_000L}
-        fun bytes(key:String):Long?=cache?.takeIf{strictBoolean(it,"available")==true}?.let{strictCount(it,key)}?.takeIf{it<=8L*1024*1024}
+        fun bytes(key:String):Long? {
+            val limit=if(key=="calibrationRetainedBytes")dev.filmroom.engine.PreparedAssetsOwner.CALIBRATION_BYTES
+                else dev.filmroom.engine.PreparedAssetsOwner.BYTES
+            return cache?.takeIf{strictBoolean(it,"available")==true}?.let{strictCount(it,key)}?.takeIf{it<=limit}
+        }
         val prepareMs=(prepared?.opt("pipelinePrepareMs") as? Number)?.toDouble()
             ?.takeIf{it.isFinite() && it in 0.0..604_800_000.0}?.toLong()
         return info.copy(
@@ -199,6 +232,7 @@ object GpuRuntimeInfo {
         fun tileDimension(key:String)=tiles?.let{strictCount(it,key)}?.takeIf{it in 1L..40000L}
         return prewarmInfo(result,SafeInfo(durationMs=duration(result),meteredEv=meteredEv,gpuRequested=requested,gpuActive=active,
             gpuBackend=backend,gpuStage=stage,gpuAdapterModel=adapter,gpuBatches=batches,
+            gpuBindGroups=GpuBindGroups.read(gpu),
             previewRefined=RefinedPreviewDiagnostics.fromNative(refined),
             previewScienceCacheBytes=refined?.let{result.optJSONObject("previewCache")}?.let{retainedPreviewBytes(result,it)},
             gpuHalo=refined?.let{strictCount(it,"halo")}?.takeIf{it<=40000},

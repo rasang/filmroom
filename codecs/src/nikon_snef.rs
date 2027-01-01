@@ -66,7 +66,7 @@ impl Snef {
  }
  pub fn decode(mut self,output:&Path,b:&Budget,cancel:&AtomicBool)->Result<(Probe,Admission)>{
   check(cancel)?;let admission=self.admit(b)?;if self.domain!=PixelDomain::LibRawNikonSnefLinearSrgbAlreadyBalanced || self.identity!=crate::nikon_he::Identity::read(&self.file)? {return Err(err("INVALID_INPUT","decode"));}
-  let out=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;let mut guard=OutputGuard(output,false);allocate(&out,self.probe().output_bytes)?;
+  let out=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(output).map_err(|e|io_error(e,"spool"))?;let mut guard=OutputGuard(output,false);allocate(&out,self.probe().output_bytes)?;
   let mut path=output.as_os_str().to_os_string();path.push(format!(".snef-private-{}-{}",std::process::id(),SEQUENCE.fetch_add(1,Ordering::Relaxed)));let dir=PathBuf::from(path);DirBuilder::new().mode(0o700).create(&dir).map_err(|e|io_error(e,"spool"))?;let _dir=DirGuard(dir.clone());
   let path=dir.join("rgb");let mut raw=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(|e|io_error(e,"spool"))?;let mut raw_guard=OutputGuard(&path,false);std::fs::remove_file(&path).map_err(|e|io_error(e,"spool"))?;raw_guard.1=true;drop(raw_guard);allocate(&raw,self.width as u64*self.height as u64*6)?;
   {let source=self.source.take().ok_or_else(||err("INVALID_INPUT","decode"))?;if source.buf().len()as u64!=self.input_bytes{return Err(err("INVALID_INPUT","decode"));}let bytes=source.subview(self.offset,self.bytes).map_err(|e|io_error(e,"decode"))?;
@@ -74,7 +74,7 @@ impl Snef {
    crate::snef_rows::decode_rows(bytes,self.width,self.height,cancel,&mut|y,row|{if y!=next||row.len()!=self.width{return Err(io::Error::new(io::ErrorKind::InvalidData,"row contract"));}for(i,p)in row.iter().enumerate(){for(c,v)in p.iter().enumerate(){let at=i*6+c*2;rowbytes[at..at+2].copy_from_slice(&v.to_le_bytes());}}raw.write_all(&rowbytes)?;next+=1;Ok(())}).map_err(decode_error)?;
    if next!=self.height||self.identity!=crate::nikon_he::Identity::read(&self.file)?{return Err(err("INVALID_INPUT","decode"));}
   } // entire input mapping and row decoder released before float buffers.
-  check(cancel)?;raw.sync_all().map_err(|e|io_error(e,"spool"))?;check(cancel)?;
+  check(cancel)?;// The unlinked, preallocated sensor spool is read through the same fd.
   let geometry=self.emission_geometry();let batch_rows=admission.strip_rows as usize;let mut encoded=buffer(self.width*batch_rows*6)?;
   for first in (0..self.height).step_by(batch_rows){check(cancel)?;let rows=batch_rows.min(self.height-first);let n=self.width*rows;
    raw.read_exact_at(&mut encoded[..n*6],(first*self.width*6)as u64).map_err(|e|io_error(e,"decode"))?;
@@ -82,7 +82,7 @@ impl Snef {
    for (i,p) in encoded[..n*6].chunks_exact(6).enumerate(){if i%4096==0{check(cancel)?;}pixels.push([u16::from_le_bytes([p[0],p[1]])as f32/16383.,u16::from_le_bytes([p[2],p[3]])as f32/16383.,u16::from_le_bytes([p[4],p[5]])as f32/16383.]);}
    let image=Color2D::new_with(pixels,self.width,rows);crate::develop::emit(&geometry,&out,&image,first,first,first+rows,cancel)?;
   }
-  check(cancel)?;out.sync_all().map_err(|e|io_error(e,"spool"))?;check(cancel)?;guard.1=true;Ok((self.probe(),admission))
+  check(cancel)?;out.sync_data().map_err(|e|io_error(e,"spool"))?;check(cancel)?;guard.1=true;Ok((self.probe(),admission))
  }
 }
 fn check(c:&AtomicBool)->Result<()> {if c.load(Ordering::Relaxed){Err(err("CANCELLED","decode"))}else{Ok(())}}

@@ -567,29 +567,29 @@ fn render_region_rgba(
                 return Err(e);
             }
         };
-        let mut rgb = vec![0f32; floats];
-        let result=bridge::region_into(session,operation,super::Rect{x:x as usize,y:y as usize,w:width as usize,h:height as usize},&mut rgb)
-            .map_err(|e|e.code())?;
-        result.check_publish().map_err(|e| e.code())?;
-        // Preserve the legacy Kotlin contract: non-finite output invalidates the region.
-        if !spektrafilm_gpu::finite_f32(&rgb) { return Err("INVALID_RESULT"); }
-        let (w, h) = (result.sample_rect.w, result.sample_rect.h);
-        match &target {
-            RegionTarget::Buffer(_) => {
-                // The JNI local reference pins this unpublished direct buffer.
-                let out = unsafe { std::slice::from_raw_parts_mut(ptr.ok_or("INVALID_BUFFER")?, bytes) };
-                crate::mobile::linear_srgb_to_rgba8_into(&rgb, out, w * 4, w, h);
+        let core = super::Rect { x: x as usize, y: y as usize, w: width as usize, h: height as usize };
+        bridge::with_region_rgb(session, operation, core, floats, |result, rgb| {
+            result.check_publish().map_err(|e| e.code())?;
+            // Preserve the legacy Kotlin contract: non-finite output invalidates the region.
+            if !spektrafilm_gpu::finite_f32(rgb) { return Err("INVALID_RESULT"); }
+            let (w, h) = (result.sample_rect.w, result.sample_rect.h);
+            match &target {
+                RegionTarget::Buffer(_) => {
+                    // The JNI local reference pins this unpublished direct buffer.
+                    let out = unsafe { std::slice::from_raw_parts_mut(ptr.ok_or("INVALID_BUFFER")?, bytes) };
+                    crate::mobile::linear_srgb_to_rgba8_into(rgb, out, w * 4, w, h);
+                }
+                #[cfg(target_os="android")]
+                RegionTarget::Bitmap(bitmap) => {
+                    crate::jni_bridge::detail_bitmap(env, bitmap, w, h, Some(rgb))
+                        .map_err(|_| "INVALID_BUFFER")?;
+                }
             }
-            #[cfg(target_os="android")]
-            RegionTarget::Bitmap(bitmap) => {
-                crate::jni_bridge::detail_bitmap(env, bitmap, w, h, Some(&rgb))
-                    .map_err(|_| "INVALID_BUFFER")?;
-            }
-        }
-        result.check_publish().map_err(|e| e.code())?;
-        Ok(
-            json!({"ok":true,"code":"OK","outputValid":true,"outputFormat":"srgb-rgba8","bytesWritten":bytes,"coreRect":result.core_rect,"sampleRect":result.sample_rect,"identity":result.identity,"backend":result.backend,"quality":result.backend.quality(),"detailPerformance":result.performance}),
-        )
+            result.check_publish().map_err(|e| e.code())?;
+            Ok(
+                json!({"ok":true,"code":"OK","outputValid":true,"outputFormat":"srgb-rgba8","bytesWritten":bytes,"coreRect":result.core_rect,"sampleRect":result.sample_rect,"identity":result.identity,"backend":result.backend,"quality":result.backend.quality(),"detailPerformance":result.performance}),
+            )
+        })
     })
 }
 /// Explicitly abandon an operation which the dispatcher will never invoke.

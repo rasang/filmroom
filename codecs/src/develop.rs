@@ -411,6 +411,9 @@ pub fn mapped(x: usize, y: usize, w: usize, h: usize, o: u8) -> (usize, usize) {
         _ => unreachable!(),
     }
 }
+#[path = "raw_spool_map.rs"]
+mod spool_map;
+
 pub(crate) fn emit(
     d: &Development,
     out: &File,
@@ -467,6 +470,11 @@ pub(crate) fn emit(
             write_at_all(out, &row, (oy * ow * 12) as u64).map_err(|e| io_error(e, "spool"))?;
         }
     } else {
+        #[cfg(target_endian = "little")]
+        if first < last && spool_map::transpose(
+            d, out, p, Rect { x: d.active.x, y: tile_y, w: d.active.w, h: p.height },
+            Rect { x: crop.x, y: first, w: crop.w, h: last - first }, cancel,
+        )? { return Ok(()) }
         let mut line = Vec::with_capacity((last - first) * 12);
         for x in 0..crop.w {
             if cancel.load(Ordering::Relaxed) {
@@ -532,8 +540,8 @@ fn decode_with_reserve(
         return Err(err("CANCELLED", "admission"));
     }
     let out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+        .read(true).write(true)
+        .create_new(true).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(output)
         .map_err(|e| io_error(e, "spool"))?;
@@ -682,7 +690,7 @@ fn decode_with_reserve(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "spool"));
     }
-    out.sync_all().map_err(|e| io_error(e, "spool"))?;
+    out.sync_data().map_err(|e| io_error(e, "spool"))?;
     guard.keep = true;
     Ok((d.probe(), admission))
 }
@@ -776,6 +784,10 @@ pub(crate) fn emit_region(
                 .map_err(|e| io_error(e, "spool"))?;
         }
     } else {
+        #[cfg(target_endian = "little")]
+        if spool_map::transpose(d, out, p, tile, Rect {
+            x: left, y: first, w: right - left, h: last - first,
+        }, cancel)? { return Ok(()) }
         let reverse = matches!(d.orientation, 6 | 7);
         let mut line = Vec::with_capacity((last - first) * 12);
         for x in left..right {
@@ -922,6 +934,30 @@ mod rectangle_emit_tests {
                         }
                     }
                 }
+            }
+            #[cfg(target_endian = "little")]
+            if orientation >= 5 {
+                let mut strip = d.clone();
+                strip.width = 153;
+                strip.height = 117;
+                strip.active = Rect { x: 0, y: 0, w: strip.width, h: strip.height };
+                strip.crop = Rect { x: 3, y: 7, w: 143, h: 101 };
+                let data = (0..strip.height)
+                    .flat_map(|y| (0..strip.width).map(move |x| pixel(x, y))).collect();
+                let p = rawler::pixarray::Color2D::new_with(data, strip.width, strip.height);
+                let scalar = File::create(&path).unwrap();
+                emit(&strip, &scalar, &p, 0, 7, 108, &AtomicBool::new(false)).unwrap();
+                drop(scalar);
+                let expected = std::fs::read(&path).unwrap();
+                let output = geometry::backing_file(&path, expected.len() as u64).unwrap();
+                for (y, h) in [(7, 31), (38, 70)] {
+                    let part = Rect { y, h, ..strip.crop };
+                    assert!(spool_map::transpose(&strip, &output, &p, strip.active, part,
+                        &AtomicBool::new(false)).unwrap());
+                }
+                let mut got = vec![0; expected.len()];
+                output.read_exact_at(&mut got, 0).unwrap();
+                assert!(got == expected, "mapped transpose differs, orientation {orientation}");
             }
             std::fs::remove_file(path).unwrap();
         }

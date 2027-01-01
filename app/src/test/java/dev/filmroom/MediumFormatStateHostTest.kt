@@ -41,8 +41,20 @@ class MediumFormatStateHostTest {
             assertEquals(MediumFormat.MF617,chosen.effectiveMediumFormat)
             assertTrue(chosen.effectiveMediumPortrait)
         }
-        for(stock in listOf("fujifilm_c200","fujifilm_xtra_400","kodak_ultramax_400","kodak_kodachrome_64","kodak_doublex","kodak_trix")) {
-            val chosen=p.selectFilm(stock,"kodak_portra_endura",if(stock in listOf("kodak_kodachrome_64","kodak_trix"))"direct" else "print",p.paperStock)
+        // The reviewed Kodachrome 64 v10 strip is available for the direct reversal route.
+        val reversal = p.selectFilm("kodak_kodachrome_64","kodak_portra_endura","direct",p.paperStock)
+        assertEquals("direct", reversal.outputRoute)
+        assertEquals(MediumFormat.MF617, reversal.mediumFormat)
+        assertEquals(MediumFormat.MF617, reversal.effectiveMediumFormat)
+        assertTrue(reversal.mediumPortrait && reversal.effectiveMediumPortrait)
+        assertTrue(BorderCatalog.availableMediumForRoute(reversal.frameStock, "direct"))
+        // Existing frozen assets and the editor's route policy are separate contracts.
+        val requestedPrint = reversal.selectOutputRoute("print")
+        assertEquals("direct", requestedPrint.outputRoute)
+        assertEquals("print", requestedPrint.preferredOutputRoute)
+        assertEquals(MediumFormat.MF617, requestedPrint.effectiveMediumFormat)
+        for(stock in listOf("fujifilm_c200","fujifilm_xtra_400","kodak_ultramax_400","kodak_doublex","kodak_trix")) {
+            val chosen=p.selectFilm(stock,"kodak_portra_endura",if(stock=="kodak_trix")"direct" else "print",p.paperStock)
             assertNull(chosen.mediumFormat);assertFalse(chosen.mediumPortrait)
             assertNull(chosen.effectiveMediumFormat)
         }

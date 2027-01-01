@@ -100,6 +100,7 @@ impl Drop for MappedStripSource {
 fn load(
     source: &File,
     mapped_bytes: Option<&[u8]>,
+    gpu: Option<&spektrafilm_gpu::wgpu_backend::WgpuBackend>,
     full: [u32; 2],
     limit: u64,
     [x, y, w, h]: [u32; 4],
@@ -121,6 +122,19 @@ fn load(
         || mapped_bytes.map_or_else(|| source.metadata().map(|m| m.len()), |s| Ok(s.len() as u64))? != expected_bytes
     {
         return Err(DetailError::InvalidGeometry("Original camera strip".into()));
+    }
+    if let (Some(bytes), Some(backend)) = (mapped_bytes, gpu) {
+        let samples = bytemuck::try_cast_slice::<_, f32>(bytes)
+            .map_err(|_| DetailError::InvalidGeometry("Unaligned camera strip".into()))?;
+        let stride = w as usize * 3;
+        let input = backend.preupload_export_rows(&samples[y as usize * stride..], stride,
+            w as usize, h as usize, limit * 12)
+            .ok_or_else(|| DetailError::InvalidGeometry("Original camera strip".into()))?;
+        check()?;
+        if !input.all_finite() {
+            return Err(DetailError::Processing("GPU source is nonfinite".into()));
+        }
+        return Ok(input);
     }
     let len = pixels as usize * 3;
     if data.len() < len {
@@ -184,12 +198,35 @@ pub(crate) enum Scans {
     MaximumThenCamera,
 }
 
+pub(crate) fn with_gpu_reader<T>(
+    scans: Scans, source: &File, full: [u32; 2], limit: u64, cancel: &CancellationToken,
+    backend: &spektrafilm_gpu::wgpu_backend::WgpuBackend,
+    render: impl FnOnce(Option<&mut FrontStripReader<'_>>) -> T,
+) -> Result<(T, u64), DetailError> {
+    with_reader_impl(scans, source, full, limit, cancel, Some(backend),
+        |input| backend.preupload_export(input), render)
+}
+
+#[cfg(test)]
 pub(crate) fn with_reader<T>(
     scans: Scans,
     source: &File,
     full: [u32; 2],
     limit: u64,
     cancel: &CancellationToken,
+    upload: impl Fn(ExportInput) -> ExportInput + Send,
+    render: impl FnOnce(Option<&mut FrontStripReader<'_>>) -> T,
+) -> Result<(T, u64), DetailError> {
+    with_reader_impl(scans, source, full, limit, cancel, None, upload, render)
+}
+
+fn with_reader_impl<T>(
+    scans: Scans,
+    source: &File,
+    full: [u32; 2],
+    limit: u64,
+    cancel: &CancellationToken,
+    gpu: Option<&spektrafilm_gpu::wgpu_backend::WgpuBackend>,
     upload: impl Fn(ExportInput) -> ExportInput + Send,
     render: impl FnOnce(Option<&mut FrontStripReader<'_>>) -> T,
 ) -> Result<(T, u64), DetailError> {
@@ -223,7 +260,8 @@ pub(crate) fn with_reader<T>(
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, move || {
                 for (rect, storage, release_pages) in jobs {
-                    let result = load(source, mapped_bytes, full, limit, rect, storage, check).map(&upload);
+                    let result = load(source, mapped_bytes, gpu, full, limit, rect, storage, check)
+                        .map(|input| if mapped_bytes.is_some() && gpu.is_some() { input } else { upload(input) });
                     #[cfg(all(unix, feature = "adreno-gpu", not(feature = "resource-audit"), target_endian = "little"))]
                     if release_pages && result.is_ok() {
                         if let Some(m) = mapped_ref {

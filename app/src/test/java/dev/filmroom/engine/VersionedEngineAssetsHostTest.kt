@@ -1,9 +1,13 @@
 package dev.filmroom.engine
 
+import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.io.DetailSourceFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -14,7 +18,10 @@ import java.io.File
 import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[29])
+// Synthetic roots must be the only installation owners in these tests.
+// FilmroomApplication starts a separate installation on its real filesDir,
+// which can legitimately retire the synthetic root while assertions run.
+@Config(sdk=[29],application=Application::class)
 class VersionedEngineAssetsHostTest {
     private fun contextWithFiles(files:File):Context {
         val base=ApplicationProvider.getApplicationContext<Context>()
@@ -30,16 +37,32 @@ class VersionedEngineAssetsHostTest {
         try {
             val files=File(outer,"files").apply{mkdirs()}
             val context=contextWithFiles(files)
-            val root=VersionedEngineAssets.prepare(context)
+            val roots=List(4){async(Dispatchers.IO){VersionedEngineAssets.prepare(context)}}.awaitAll()
+            val root=roots.first()
+            roots.forEach{assertSame("Concurrent callers must share one installed root",root,it)}
             assertEquals(File(files,"engine-data"),root)
             assertEquals(root.absoluteFile,root.canonicalFile)
             assertPreparedLut(root)
             val revision=PreviewAssetIdentity.revision(root,coroutineContext)
             assertEquals(64,revision.length)
+            assertSame("Verified revision should not be hashed again",revision,
+                VersionedEngineAssets.verifiedRevision(File(root,".prepared-v2")))
             val again=VersionedEngineAssets.prepare(context)
             assertSame("Warm preparation returns the verified cached root",root,again)
             assertSame(root,VersionedEngineAssets.preparedForPrewarm())
             assertEquals(revision,PreviewAssetIdentity.revision(again,coroutineContext))
+            val marker=File(root,".prepared-v2")
+            val replacement=File(root,"replacement").apply {
+                val bytes=marker.readBytes()
+                bytes[0]=(bytes[0].toInt() xor 1).toByte()
+                writeBytes(bytes)
+                setLastModified(marker.lastModified())
+            }
+            Files.move(replacement.toPath(),marker.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            assertNull(VersionedEngineAssets.verifiedRevision(marker))
+            val changed=PreviewAssetIdentity.revision(root,coroutineContext)
+            assertNotEquals(revision,changed)
+            assertEquals(DetailSourceFactory.sha256(marker,coroutineContext),changed)
         } finally {
             VersionedEngineAssets.clearMemoryForTest()
             outer.deleteRecursively()

@@ -142,9 +142,13 @@ object LinearRgbPng {
                         }
                     }
                 }
+                // The native transfer has already validated the whole
+                // bounded block. Feed zlib once per block while retaining
+                // ordered row progress and cooperative cancellation.
+                checkActive()
+                compressed.write(pixelsBlock,0,rows*stride)
                 repeat(rows) { y ->
                     checkActive()
-                    compressed.write(pixelsBlock,y*stride,stride)
                     onRowEncoded(start+y+1)
                 }
             }
@@ -250,26 +254,35 @@ object LinearRgbPng {
     }
 
     private class IdatChunks(private val output: DataOutputStream, private val checkActive: () -> Unit) : OutputStream() {
-        private val buffer = ByteArray(64 * 1024)
+        // Keep the framing in the same bounded block. One admission and
+        // one optional cache write cover a complete 64 KiB IDAT chunk.
+        private val capacity = 64 * 1024
+        private val buffer = ByteArray(capacity + 12)
+        private val frame = ByteBuffer.wrap(buffer).order(ByteOrder.BIG_ENDIAN).putInt(4,0x49444154)
+        private val crc = CRC32()
         private var used = 0
         override fun write(value: Int) {
-            if (used == buffer.size) flushChunk()
-            buffer[used++] = value.toByte()
+            if (used == capacity) flushChunk()
+            buffer[8 + used++] = value.toByte()
         }
         override fun write(bytes: ByteArray, offset: Int, length: Int) {
             var source = offset
             var left = length
             while (left > 0) {
-                if (used == buffer.size) flushChunk()
-                val count = minOf(left, buffer.size - used)
-                bytes.copyInto(buffer, used, source, source + count)
+                if (used == capacity) flushChunk()
+                val count = minOf(left, capacity - used)
+                bytes.copyInto(buffer, 8 + used, source, source + count)
                 used += count; source += count; left -= count
             }
         }
         fun finish() { if (used > 0) flushChunk() }
         private fun flushChunk() {
             checkActive()
-            writeChunk(output, "IDAT", buffer, used)
+            frame.putInt(0,used)
+            crc.reset()
+            crc.update(buffer,4,4+used)
+            frame.putInt(8+used,crc.value.toInt())
+            output.write(buffer,0,used+12)
             used = 0
         }
     }

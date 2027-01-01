@@ -149,8 +149,12 @@ fn c_max_lookup(l_in: f32, h: f32) -> f32 {
     let h_step = 2.0 * PI / f32(n_h);
     let h_idx = (h + PI) / h_step;
     let h_floor = floor(h_idx);
-    let h_lo = ((i32(h_floor) % n_h) + n_h) % n_h;
-    let h_hi = (h_lo + 1) % n_h;
+    // atan2 is bounded by ±pi. Include either side of that seam and
+    // retain negative rounding at -pi without any integer remainders.
+    let bin = i32(h_floor);
+    let wrapped = select(bin, bin + n_h, bin < 0);
+    let h_lo = select(wrapped, wrapped - n_h, wrapped >= n_h);
+    let h_hi = select(h_lo + 1, 0, h_lo + 1 == n_h);
     let h_frac = h_idx - h_floor;
 
     let l_idx = (l - l_min) / (l_max - l_min) * f32(n_l - 1);

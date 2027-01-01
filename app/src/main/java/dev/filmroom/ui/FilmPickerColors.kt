@@ -65,6 +65,11 @@ internal class FilmPickerColors private constructor(private val tables:Map<Strin
         }
     }
 
+    fun copyStock(id:String,out:IntArray) { tables.getValue(id).copyInto(out) }
+    fun applyDir(p:dev.filmroom.model.EditorState,dir:FilmPickerDir,out:IntArray,workspace:FilmPickerDir.Workspace) {
+        dir.apply(p,tables.getValue(p.filmStock),out,workspace)
+    }
+
     fun render(id:String,points:IntArray,out:IntArray) {
         render(tables.getValue(id),points,out)
     }

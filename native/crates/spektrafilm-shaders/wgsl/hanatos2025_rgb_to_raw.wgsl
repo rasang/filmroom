@@ -24,7 +24,7 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> rgb_in: array<f32>;        // [H*W*3]
-@group(0) @binding(2) var<storage, read> tc_lut: array<f32>;        // [size*size*3] or [size*size] when mono != 0
+@group(0) @binding(2) var<storage, read> tc_lut: array<vec4<f32>>; // RGB0, or four consecutive mono values
 @group(0) @binding(3) var<storage, read_write> raw_out: array<f32>; // [H*W*3]
 
 // Mitchell-Netravali B=C=1/3 branchless polynomials (partition of unity on [0,1]).
@@ -40,32 +40,36 @@ fn mitchell_outer(u: f32) -> f32 {
 
 fn sample_row_rgb(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> vec3<f32> {
     let r = y * params.lut_size;
-    let i0 = (r + x0) * 3u;
-    let i1 = (r + x1) * 3u;
-    let i2 = (r + x2) * 3u;
-    let i3 = (r + x3) * 3u;
-    return wx.x * vec3<f32>(tc_lut[i0], tc_lut[i0 + 1u], tc_lut[i0 + 2u])
-         + wx.y * vec3<f32>(tc_lut[i1], tc_lut[i1 + 1u], tc_lut[i1 + 2u])
-         + wx.z * vec3<f32>(tc_lut[i2], tc_lut[i2 + 1u], tc_lut[i2 + 2u])
-         + wx.w * vec3<f32>(tc_lut[i3], tc_lut[i3 + 1u], tc_lut[i3 + 2u]);
+    let i0 = r + x0;
+    let i1 = r + x1;
+    let i2 = r + x2;
+    let i3 = r + x3;
+    return wx.x * tc_lut[i0].xyz
+         + wx.y * tc_lut[i1].xyz
+         + wx.z * tc_lut[i2].xyz
+         + wx.w * tc_lut[i3].xyz;
+}
+
+fn mono_at(i: u32) -> f32 {
+    return tc_lut[i >> 2u][i & 3u];
 }
 
 fn sample_row_mono(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> f32 {
     let r = y * params.lut_size;
-    return wx.x * tc_lut[r + x0]
-         + wx.y * tc_lut[r + x1]
-         + wx.z * tc_lut[r + x2]
-         + wx.w * tc_lut[r + x3];
+    return wx.x * mono_at(r + x0)
+         + wx.y * mono_at(r + x1)
+         + wx.z * mono_at(r + x2)
+         + wx.w * mono_at(r + x3);
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let size_i = i32(params.lut_size);
     if size_i < 2 {
         if params.mono != 0u {
-            let v = tc_lut[0];
+            let v = tc_lut[0].x;
             return vec3<f32>(v, v, v);
         }
-        return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]);
+        return tc_lut[0].xyz;
     }
     let max_xy = f32(size_i - 1);
     let xf = select(0.0, min(lut_x, max_xy), lut_x > 0.0);
@@ -110,14 +114,7 @@ fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
          + wy.w * sample_row_rgb(y3, x0, x1, x2, x3, wx);
 }
 
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pixel_idx = gid.x;
-    let total_pixels = params.width * params.height;
-    if pixel_idx >= total_pixels {
-        return;
-    }
-
+fn hanatos(pixel_idx: u32) -> vec3<f32> {
     let base = pixel_idx * 3u;
     let rgb = vec3<f32>(rgb_in[base], rgb_in[base + 1u], rgb_in[base + 2u]);
 
@@ -126,10 +123,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = xyz.x + xyz.y + xyz.z;
 
     if b <= 1e-10 {
-        raw_out[base] = 0.0;
-        raw_out[base + 1u] = 0.0;
-        raw_out[base + 2u] = 0.0;
-        return;
+        return vec3<f32>(0.0);
     }
 
     // xy chromaticity + tc transform (Python _tri2quad). No xy clip
@@ -149,7 +143,73 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let lookup = sample_lut_bicubic(lut_x, lut_y);
 
-    raw_out[base] = lookup.x * b;
-    raw_out[base + 1u] = lookup.y * b;
-    raw_out[base + 2u] = lookup.z * b;
+    return lookup * b;
+}
+
+fn store_raw(base: u32, value: vec3<f32>) {
+    raw_out[base] = value.x;
+    raw_out[base + 1u] = value.y;
+    raw_out[base + 2u] = value.z;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= params.width * params.height { return; }
+    store_raw(gid.x * 3u, hanatos(gid.x));
+}
+
+// Compact f32 area means only. Exact f64 and boosted boxes still use the
+// original row-major host fold. Uniform is [out_w, out_h, factor, reserved].
+@group(0) @binding(4) var<uniform> area: vec4<u32>;
+
+@compute @workgroup_size(8, 8)
+fn area_mean(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= area.x || gid.y >= area.y { return; }
+    let x0 = gid.x * area.z;
+    let y0 = gid.y * area.z;
+    let x1 = min(x0 + area.z, params.width);
+    let y1 = min(y0 + area.z, params.height);
+    var sum = vec3<f32>(0.0);
+    var count = 0.0;
+    for (var y = y0; y < y1; y++) {
+        for (var x = x0; x < x1; x++) {
+            sum += hanatos(y * params.width + x);
+            count += 1.0;
+        }
+    }
+    store_raw((gid.y * area.x + gid.x) * 3u, sum * (1.0 / max(count, 1.0)));
+}
+
+// This entry uses the camera field in place of the unrelated area_mean
+// uniform. Its interpolation order matches diffusion_mix_scattered.
+struct FieldParams {
+    band_w: u32, band_h: u32, small_w: u32, small_h: u32,
+    d: u32, band_y0: u32, p_s: f32, inv_d: f32,
+    band_x0: u32, crop_x: u32, crop_y: u32, crop_w: u32,
+}
+@group(0) @binding(4) var<uniform> field: FieldParams;
+@group(0) @binding(5) var<storage, read> scattered: array<f32>;
+
+fn field_rgb(x: u32, y: u32) -> vec3<f32> {
+    let i = ((y - field.crop_y) * field.crop_w + x - field.crop_x) * 3u;
+    return vec3<f32>(scattered[i], scattered[i + 1u], scattered[i + 2u]);
+}
+
+@compute @workgroup_size(256)
+fn field_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= params.width * params.height { return; }
+    let x = gid.x % params.width;
+    let y = gid.x / params.width;
+    let fx = clamp((f32(field.band_x0 + x) + 0.5) * field.inv_d - 0.5, 0.0, f32(field.small_w - 1u));
+    let fy = clamp((f32(field.band_y0 + y) + 0.5) * field.inv_d - 0.5, 0.0, f32(field.small_h - 1u));
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, field.small_w - 1u);
+    let y1 = min(y0 + 1u, field.small_h - 1u);
+    let wx = fx - floor(fx);
+    let wy = fy - floor(fy);
+    let top = field_rgb(x0, y0) * (1.0 - wx) + field_rgb(x1, y0) * wx;
+    let bot = field_rgb(x0, y1) * (1.0 - wx) + field_rgb(x1, y1) * wx;
+    let s = top * (1.0 - wy) + bot * wy;
+    store_raw(gid.x * 3u, (1.0 - field.p_s) * hanatos(gid.x) + field.p_s * s);
 }

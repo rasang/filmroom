@@ -10,7 +10,8 @@ fn paired_cold_export_fixture() {
     let (paper_id, route, mm) = match stock.as_str() {
         "cinestill_800t" => ("kodak_2383", "print", 35.),
         "kodak_trix" => ("kodak_2302", "direct", 8.),
-        "kodak_portra_400" => ("kodak_portra_endura", "print", 35.),
+        "kodak_portra_400" | "kodak_gold_200" => ("kodak_portra_endura", "print", 35.),
+        "fujifilm_velvia_100" => ("kodak_portra_endura", "direct", 35.),
         _ => panic!("unknown test stock"),
     };
     let dir =
@@ -61,7 +62,10 @@ fn paired_cold_export_fixture() {
     m.paper_stock = paper_id.into();
     m.output_route = route.into();
     m.film_format_mm = mm;
-    m.diffusion_filter = "black_pro_mist".into();
+    // Preserve the forced split comparison for old binaries. The optional
+    // ordinary-film run exercises the same automatic plan as the app.
+    let ordinary = std::env::var_os("FILMROOM_TRIAL_STANDARD").is_some();
+    m.diffusion_filter = if ordinary { "off" } else { "black_pro_mist" }.into();
     m.diffusion_strength = 0.5;
     m.auto_exposure = true;
     let load = |s: &str| spektrafilm_core::profile::load_profile_by_name(&data, s).unwrap();
@@ -91,7 +95,7 @@ fn paired_cold_export_fixture() {
             0.,
             &mut || false,
             &mut progress,
-            Some(true),
+            (!ordinary).then_some(true),
         )
         .unwrap()
     });

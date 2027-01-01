@@ -187,6 +187,8 @@ struct Manifest {
 /// decides whether a second inode is needed. The manifest is unchanged.
 #[cfg(feature="adreno-gpu")]
 pub(crate) struct RollingOutput {
+    #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
+    mapped: Option<crate::spool_map::SpoolMap<false>>,
     staging: PathBuf,
     src: PathBuf,
     reader: File,
@@ -213,7 +215,14 @@ impl RollingOutput {
     fn open(root: &Path, src: &Path, total: u64, allow_link: bool, allow_move: bool) -> io::Result<Self> {
         let reader=File::open(src)?;
         let staging=root.join("staging-output.tmp");
-        let buf=vec![0; IO_BUFFER];
+        #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
+        // The app owns the output until commit. The writer only advances
+        // our watermark after the previous band has become immutable.
+        let mapped = unsafe { crate::spool_map::SpoolMap::open(&reader, total) };
+        #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
+        let buf = if mapped.is_none() { vec![0; IO_BUFFER] } else { Vec::new() };
+        #[cfg(not(all(unix, target_endian = "little", not(feature = "resource-audit"))))]
+        let buf = vec![0; IO_BUFFER];
         let (staging, copy, move_on_commit) = if allow_link && fs::hard_link(src, &staging).is_ok() {
             (staging, None, false)
         } else if allow_move {
@@ -223,6 +232,8 @@ impl RollingOutput {
             (staging, Some(f), false)
         };
         Ok(Self { staging, src:src.to_path_buf(), reader, copy, move_on_commit, digest:Sha256::new(),
+            #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
+            mapped,
             buf, done:0, total, worker_ms:0. })
     }
 
@@ -230,7 +241,17 @@ impl RollingOutput {
         if to>self.total || to<self.done {return Err(invalid());}
         while self.done<to {
             cancelled(cancel)?;
-            let n=(to-self.done).min(self.buf.len() as u64) as usize;
+            let n=(to-self.done).min(IO_BUFFER as u64) as usize;
+            #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
+            if let Some(map) = &mut self.mapped {
+                // [done, to) is published by the writer and never touched again.
+                let chunk = unsafe { map.frozen(self.done, n) };
+                self.digest.update(chunk);
+                if let Some(dst) = self.copy.as_mut() { dst.write_all(chunk)?; }
+                self.done += n as u64;
+                map.retire(self.done);
+                continue;
+            }
             let chunk=&mut self.buf[..n];
             self.reader.read_exact(chunk)?;
             self.digest.update(chunk);

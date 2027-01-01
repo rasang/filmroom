@@ -65,6 +65,17 @@ internal fun OriginalRegionGrid.measurePrediction(prediction:PixelRect,view:Pixe
         distance(proof.x,proof.y),coverage)
 }
 
+/** Preserve the original user/viewport start. Only the first-draw watchdog
+ * excludes a known queue hold. No native worker, mutex or bitmap is acquired. */
+internal suspend fun DetailTiming?.awaitExportForDetail() {
+    val start=SystemClock.elapsedRealtime()
+    try { dev.filmroom.engine.ExportWorkAdmissions.awaitQueueRelease() }
+    finally {
+        val elapsed=(SystemClock.elapsedRealtime()-start).coerceIn(0L,604_800_000L)
+        this?.increment(DetailNativeMetric.EXPORT_WAIT_MS,elapsed.toInt())
+    }
+}
+
 /** One current viewport, one worker. Published bitmap ownership belongs to Canvas/GC. */
 class RegionScheduler(
     private val provider: TileProvider,
@@ -114,6 +125,8 @@ class RegionScheduler(
         drawnCores.clear()
     }
     private var busyRetries=0
+    internal var exportWaits=0L
+        private set
     private var retry:kotlinx.coroutines.Job?=null
     private val retryScope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
     private fun clearRetry(){retry?.cancel();retry=null;busyRetries=0}
@@ -164,7 +177,7 @@ class RegionScheduler(
         if(k!=key || view!=demand || (alignOnResume && !paused)) {
             alignOnResume=false
             clearRetry()
-            queued?.cancelled?.set(true)
+            queued?.cancelTail()
             resetDraw()
             visiblePredictions=0
             // Delay cancelling only a possible foreground hit. Final ownership
@@ -258,7 +271,7 @@ class RegionScheduler(
         }
         paused=value
         if(paused) {
-            queued?.cancelled?.set(true)
+            queued?.cancelTail()
             // The currently rendering prediction is already paid for. Keep
             // just this one while the next motion sample decides its fate.
             if(!idleFlight || grid?.patchOnly!=true)prefetch?.finish(DetailTimingTerminal.CANCELLED)
@@ -510,6 +523,15 @@ class RegionScheduler(
 
     private class RenderCall(val key:RenderKey,val patch:OriginalPatch,val timing:DetailTiming?) {
         val cancelled=RegionCancellation()
+        // Main builds this bounded, immutable chain before handing it off.
+        var next:RenderCall?=null
+        fun cancelTail() {
+            var call:RenderCall?=this
+            while(call!=null) {
+                call.cancelled.set(true)
+                call=call.next
+            }
+        }
         val rect=patch.output
         val sample=rect.sampleRect(key)
         fun accepts(tile:TileResult)=tile.key==key && tile.coreRect==rect && tile.sampleRect==sample &&
@@ -524,6 +546,12 @@ class RegionScheduler(
             viewportTiming?.increment(DetailNativeMetric.BUSY_RETRIES)
             val delayMs=50L shl busyRetries++
             retry=retryScope.launch(start=kotlinx.coroutines.CoroutineStart.LAZY) {
+                // A publication tail may outlive every ordinary retry delay.
+                // Await its release without spending retries or holding a worker.
+                if(dev.filmroom.engine.ExportWorkAdmissions.prewarmBlocked) {
+                    exportWaits++
+                    viewportTiming.awaitExportForDetail()
+                }
                 dev.filmroom.engine.NativeWorkReservations.awaitIdle(delayMs)
                 retry=null
                 pump()
@@ -542,40 +570,48 @@ class RegionScheduler(
         if(bytes>byteBudget){fail(DetailUnavailable("BUDGET_EXCEEDED"),"Region bitmap budget");return}
         fun call(p:OriginalPatch)=RenderCall(k,p,provider.startTiming().also {
             if(plan!=null)it?.collectAsPatch()
-            it?.mark(DetailTimingPoint.RENDER_QUEUED)
         })
         val first=call(patch)
-        // One posted bitmap can wait for Main while this same serial worker
-        // starts its next immutable call. Do not spend future evictions, or
-        // overlap a second payload with a cache that has run out of room.
-        val next=if(batch==null && grid?.patchOnly==true && pending.size>1 && cache.size+2<=MAX_VISIBLE_CELLS)
-            pending.values.elementAt(1).takeIf{cacheBytes+bytes+it.output.outputBytes(k)<=byteBudget}?.let(::call)
-            else null
-        queued=next
+        // Only prepay outputs that fit *alongside* the existing cache. Do
+        // not count future evictions. A stalled Main can never accumulate
+        // more output than the display budget. Speculation stays one at a time.
+        if(batch==null && grid?.patchOnly==true && pending.size>1) {
+            var tail=first
+            var room=byteBudget-cacheBytes-bytes
+            var slots=MAX_VISIBLE_CELLS-cache.size-1
+            for(candidate in pending.values) {
+                if(candidate===patch)continue
+                val size=candidate.output.outputBytes(k)
+                if(slots<=0 || size>room)break
+                val item=call(candidate)
+                tail.next=item
+                tail=item
+                room-=size
+                slots--
+            }
+        }
+        queued=first.next
         token=first.cancelled
         flight=patch
         idleFlight=batch!=null
         fun abort(error:Throwable) {
             first.timing?.failed(error)
-            next?.timing?.failed(error)
+            queued?.cancelTail()
             flight=null;queued=null;idleFlight=false
             rejected(error,"Worker unavailable",batch==null,batch)
         }
         try {
+            first.timing?.mark(DetailTimingPoint.RENDER_QUEUED)
             worker.execute {
-                val ok=runCall(first,batch,next)
-                if(next!=null) {
-                    if(!ok || first.cancelled.get())next.cancelled.set(true)
-                    runCall(next,null,null)
-                }
+                var current:RenderCall?=first
+                while(current!=null)current=runCall(current,batch)
             }
         } catch(t:RuntimeException){abort(t)}catch(t:OutOfMemoryError){abort(t)}
     }
 
-    /** Worker reads only immutable requests and cancellation flags. Main
-     * validates ownership and adopts in post order, even when a gesture or
-     * a closed view invalidated both calls while the first was returning. */
-    private fun runCall(call:RenderCall,batch:Prefetch?,next:RenderCall?):Boolean {
+    /** One serial worker. Main alone validates and adopts in post order.
+     * No extra worker or wait for Main between budgeted visible patches. */
+    private fun runCall(call:RenderCall,batch:Prefetch?):RenderCall? {
         val k=call.key
         val patch=call.patch
         var result:TileResult?=null
@@ -596,11 +632,15 @@ class RegionScheduler(
         error?.let{call.timing?.failed(it)}
         val completed=result
         val failure=error
+        val next=if(accepted && !call.cancelled.get())call.next else null
+        // Only time dispatch when the predecessor has released the worker.
+        // Its JNI time already belongs to CHAIN_MS and cannot also be queue time.
+        next?.timing?.mark(DetailTimingPoint.RENDER_QUEUED)
         main.post {
             val promoted=batch!=null && !idleFlight && !call.cancelled.get()
             val required=batch==null || promoted
             idleFlight=false
-            queued=null
+            queued=next?.next
             flight=next?.patch
             if(next!=null)token=next.cancelled
             val valid=!closed && lastError==null && key==k && !call.cancelled.get() &&
@@ -623,7 +663,7 @@ class RegionScheduler(
                     onChanged()
                 }
             } else {
-                next?.cancelled?.set(true)
+                next?.cancelTail()
                 call.timing?.finish(DetailTimingTerminal.STALE)
                 completed?.bitmap?.takeUnless{it.isRecycled}?.recycle()
                 // Cancellation of a stale result must not conceal a lost GPU.
@@ -633,14 +673,14 @@ class RegionScheduler(
             }
             pump()
         }
-        return accepted
+        return next
     }
 
     override fun close(){
         mainOnly()
         closed=true
         clearRetry()
-        queued?.cancelled?.set(true)
+        queued?.cancelTail()
         token.set(true)
         prefetch?.finish(DetailTimingTerminal.RETIRED)
         viewportTiming?.finish(DetailTimingTerminal.RETIRED)

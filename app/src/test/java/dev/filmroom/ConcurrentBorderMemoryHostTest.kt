@@ -4,7 +4,6 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Looper
-import androidx.test.core.app.ApplicationProvider
 import dev.filmroom.border.*
 import dev.filmroom.codec.NativeCodecBridge
 import dev.filmroom.codec.PhotoCodecs
@@ -39,7 +38,6 @@ class ConcurrentBorderMemoryHostTest {
         assumeTrue(System.getenv("FILMROOM_BORDER_CONCURRENCY")=="1")
         val native=System.getenv("FILMROOM_BORDER_CONCURRENCY_NATIVE")=="1"
         if(native){assertNotNull(System.getenv("FILMROOM_HOST_JNI_DIR"));assertTrue(NativeCodecBridge.available)}
-        val app=ApplicationProvider.getApplicationContext<Application>()
         val root=File(System.getenv("FILMROOM_BORDER_CONCURRENCY_WORK") ?: "/workspace/shared/filmroom-border-webp-assessment/concurrency-work").apply{mkdirs()}
         require(root.usableSpace>=1024L*1024*1024){"At least 1 GiB free is required"}
         val job=File(root,UUID.randomUUID().toString()).apply{mkdir()}
@@ -60,7 +58,7 @@ class ConcurrentBorderMemoryHostTest {
             BorderMemoryAdmission.withBudget(BorderMemoryAdmission.DECODE_ESTIMATE_BYTES,{memory.get()}){
                 checkActive();decodeCalls.incrementAndGet();offMainDecodes.incrementAndGet()
                 if(exportActive.get())decodesWhileExport.incrementAndGet()
-                StraightAlphaBorderLoader.load(definition.spec,{app.assets.open(definition.assetPath)},checkActive)
+                StraightAlphaBorderLoader.load(definition.spec,{archivalBorderFixture(definition.assetPath)},checkActive)
             }
         }
         fun inspectCache(){val count=registry.cachedAtlasCount;maxCached.accumulateAndGet(count,::maxOf);assertTrue(count<=1)}

@@ -1,4 +1,4 @@
-// Only for bounded original-grid detail. Each workgroup still covers 16x16
+// Bounded RGB Gaussian FIR. Each workgroup covers 16x16
 // outputs, including partial groups. Four adjacent results keep independent
 // f32 sums in the same tap order as gaussian_blur_h/v. Shift *samples*, never
 // weights or partial sums: N taps now need N + 3 RGB reads instead of 4N.
@@ -24,13 +24,41 @@ fn load_rgb(base: u32, stride: u32, pos: i32, end: i32) -> vec3<f32> {
 
 fn store_rgb(pixel: u32, value: vec3<f32>) {
     let i = pixel * 3u;
-    output[i] = value.x;
-    output[i + 1u] = value.y;
-    output[i + 2u] = value.z;
+    // The vertical reflection variant appends the unmodified bounce
+    // weight and clear flag beyond the last FIR tap. The horizontal pass
+    // never reads this suffix. Preserve multiply, then add, in bounce order.
+    var out = value;
+    if ACCUMULATE {
+        let k = 2u * params.radius + 1u;
+        out = kernel_buf[k] * value;
+        if kernel_buf[k + 1u] == 0.0 {
+            out = vec3<f32>(output[i], output[i + 1u], output[i + 2u]) + out;
+        }
+    }
+    output[i] = out.x;
+    output[i + 1u] = out.y;
+    output[i + 2u] = out.z;
 }
 
 @compute @workgroup_size(WG_X, WG_Y)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // Validate all three *bound ranges* once, before any indexed access.
+    // The common dimensions fit 16 bits, so the product cannot wrap. Use
+    // division only for panoramas. The two extra words belong exclusively
+    // to the fused vertical variant. Keep these guards in sync with the
+    // module allowlist and its safety proof in create_compute_shader.
+    let w = params.width;
+    let h = params.height;
+    if w == 0u || h == 0u || params.radius > 256u { return; }
+    let available = min(arrayLength(&input), arrayLength(&output)) / 3u;
+    if (w | h) <= 65535u {
+        if w * h > available { return; }
+    } else {
+        if w > available / h { return; }
+    }
+    let required = 2u * params.radius + 1u + select(0u, 2u, ACCUMULATE);
+    if arrayLength(&kernel_buf) < required { return; }
+
     let left = params.origin_xy & 65535u;
     let top = params.origin_xy >> 16u;
     let x = left + gid.x * select(1u, 4u, HORIZONTAL);

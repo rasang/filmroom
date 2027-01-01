@@ -27,15 +27,36 @@ class RefinedPreviewSourceOwnerTest {
             AutoCloseable{reserved-=bytes}
         },{_,_->loads++;RefinedPreviewInput(bitmap=Bitmap.createBitmap(64,48,Bitmap.Config.ARGB_8888))})
     }
-    @Test fun oneInputIsReusedAndSourceChangeRetiresOldPixels()=runBlocking {
+    @Test fun batchNavigationReusesPhotosAndEvictsOnlyTheOldestIdleSource()=runBlocking {
         val h=Harness();val photo=photo()
         val first=h.owner.acquire(photo);val image=first.input.bitmap!!;first.close()
         assertFalse(image.isRecycled);assertTrue(h.reserved>0)
         h.owner.acquire(photo).use{assertSame(image,it.input.bitmap);assertEquals(first.sourceToken,it.sourceToken)}
         assertEquals(1,h.loads)
-        h.owner.acquire(photo()).use{assertNotSame(image,it.input.bitmap);assertNotEquals(first.sourceToken,it.sourceToken)}
-        assertTrue(image.isRecycled);assertEquals(2,h.loads)
-        h.owner.close();assertEquals(0L,h.reserved)
+        val second=h.owner.acquire(photo())
+        second.use{assertNotSame(image,it.input.bitmap);assertNotEquals(first.sourceToken,it.sourceToken)}
+        h.owner.acquire(photo()).close()
+        h.owner.acquire(photo).use{assertSame(image,it.input.bitmap);assertEquals(first.sourceToken,it.sourceToken)}
+        assertFalse(image.isRecycled);assertEquals(3,h.loads)
+        h.owner.acquire(photo()).close()
+        assertTrue(second.input.bitmap!!.isRecycled)
+        assertFalse(image.isRecycled)
+        h.owner.close();assertTrue(image.isRecycled);assertEquals(0L,h.reserved)
+    }
+    @Test fun removedBatchSourceIsRetiredWithoutDroppingItsNeighbors()=runBlocking {
+        val h=Harness()
+        val a=photo()
+        val b=photo()
+        val held=h.owner.acquire(a)
+        h.owner.acquire(b).close()
+        h.owner.forget(listOf(a))
+        assertFalse(h.owner.ready(a,1536,a.previewSourceRevision()))
+        assertTrue(h.owner.ready(b,1536,b.previewSourceRevision()))
+        assertFalse(held.input.bitmap!!.isRecycled)
+        held.close()
+        assertTrue(held.input.bitmap!!.isRecycled)
+        h.owner.close()
+        assertEquals(0L,h.reserved)
     }
     @Test fun pressurePinsBorrowedPixelsAndOldCallbackCannotRetireNewEntry()=runBlocking {
         val h=Harness();val first=h.owner.acquire(photo());val image=first.input.bitmap!!

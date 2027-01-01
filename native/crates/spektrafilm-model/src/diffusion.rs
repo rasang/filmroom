@@ -1158,11 +1158,39 @@ pub fn blur_scattered_field_controlled_progress(
     checkpoint: impl FnMut() -> bool,
     component_complete: impl FnMut(),
 ) -> Option<Vec<f32>> {
+    if plan.sigmas.len() > 1 {
+        if plan.sigmas.len() != plan.coeffs.len() { return None; }
+        if plan.sigmas.iter().all(|s| s.is_finite() && *s > 0.)
+            && let Some(series) = backend.gaussian_blur_series(small)
+        {
+            let mut checkpoint = checkpoint;
+            let mut component_complete = component_complete;
+            let n = (small.width as usize).checked_mul(small.height as usize)?.checked_mul(3)?;
+            if small.data.len() != n || !checkpoint() { return None; }
+            let mut acc = vec![0.; n];
+            let mut count = 0;
+            let mut valid = true;
+            let complete = series(&plan.sigmas, &mut checkpoint, &mut |src| {
+                if !valid || src.len() != n || count >= plan.coeffs.len() {
+                    valid = false;
+                    return;
+                }
+                add_gaussian(&mut acc, src, &plan.coeffs[count]);
+                count += 1;
+                component_complete();
+            });
+            if !complete || !valid || count != plan.coeffs.len() { return None; }
+            return Some(acc.into_iter().map(|v| v as f32).collect());
+        }
+        if let Some(blur) = backend.gaussian_blur_session(small) {
+            return accumulate_field(small, plan, checkpoint, component_complete, blur);
+        }
+    }
     accumulate_field(small, plan, checkpoint, component_complete,
         |sigma| backend.gaussian_blur(small, sigma))
 }
 
-/// Preview only. Reuse the immutable input upload and one set of Gaussian
+/// Preview and export reuse the immutable input upload and one set of Gaussian
 /// scratch planes. A radius still has its own fence, f64 accumulation and
 /// cancellation boundary. The session is dropped before returning.
 pub fn blur_preview_field_controlled_progress(
@@ -1171,11 +1199,6 @@ pub fn blur_preview_field_controlled_progress(
     checkpoint: impl FnMut() -> bool,
     component_complete: impl FnMut(),
 ) -> Option<Vec<f32>> {
-    if plan.sigmas.len() > 1 {
-        if let Some(blur) = backend.gaussian_blur_session(small) {
-            return accumulate_field(small, plan, checkpoint, component_complete, blur);
-        }
-    }
     blur_scattered_field_controlled_progress(backend, small, plan, checkpoint, component_complete)
 }
 
@@ -1190,12 +1213,26 @@ fn accumulate_field(
     accumulate_shape([small.width, small.height], plan, checkpoint, component_complete, blur)
 }
 
+fn add_gaussian<T: Copy + Sync + Into<f64>>(acc: &mut [f64], data: &[T], cf: &[f32; 3]) {
+    use rayon::prelude::*;
+    // Keep each channel's sigma additions in their original order. Consume
+    // either the direct f32 map or the scalar fallback without a copy.
+    const STRIP: usize = 3 * 4096;
+    acc.par_chunks_mut(STRIP).zip(data.par_chunks(STRIP))
+        .for_each(|(dst, src)| {
+            for (a, b) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                a[0] += cf[0] as f64 * b[0].into();
+                a[1] += cf[1] as f64 * b[1].into();
+                a[2] += cf[2] as f64 * b[2].into();
+            }
+        });
+}
+
 fn accumulate_shape(
     [width, height]: [u32; 2], plan: &spektrafilm_gpu::DiffusionGpuPlan,
     mut checkpoint: impl FnMut() -> bool, mut component_complete: impl FnMut(),
     mut blur: impl FnMut(f32) -> ImageBuf,
 ) -> Option<Vec<f32>> {
-    use rayon::prelude::*;
     if plan.sigmas.len() != plan.coeffs.len() || !checkpoint() { return None; }
     let mut acc = vec![0.0f64; (width as usize).checked_mul(height as usize)?.checked_mul(3)?];
     for (&sigma, cf) in plan.sigmas.iter().zip(plan.coeffs.iter()) {
@@ -1203,13 +1240,7 @@ fn accumulate_shape(
         let blur = blur(sigma);
         if blur.width != width || blur.height != height
             || blur.data.len() != acc.len() { return None; }
-        acc.par_chunks_mut(3)
-            .zip(blur.data.par_chunks(3))
-            .for_each(|(a, b)| {
-                a[0] += cf[0] as f64 * (b[0] as f64);
-                a[1] += cf[1] as f64 * (b[1] as f64);
-                a[2] += cf[2] as f64 * (b[2] as f64);
-            });
+        add_gaussian(&mut acc, &blur.data, cf);
         component_complete();
     }
     if !checkpoint() { return None; }

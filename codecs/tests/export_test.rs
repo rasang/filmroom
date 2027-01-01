@@ -148,9 +148,9 @@ fn json_params_exact() {
 fn cancel_inflight_jpeg_and_tiff_removes_partial_preserves_input() {
     use std::{
         io::Read,
-        sync::{Arc, atomic::Ordering},
+        sync::{Arc, atomic::Ordering, mpsc::sync_channel},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
     let input = temp("midcancel-input");
     let f = fs::File::create(&input).unwrap();
@@ -163,23 +163,26 @@ fn cancel_inflight_jpeg_and_tiff_removes_partial_preserves_input() {
         let mut p = params(format);
         p.width = 2048;
         p.height = 4096;
-        let job = thread::spawn(move || encode(&i, &o, &p, &c));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while fs::metadata(&output)
-            .map(|m| m.len() < 4096)
-            .unwrap_or(true)
-            && !job.is_finished()
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            fs::metadata(&output)
-                .map(|m| m.len() >= 4096)
-                .unwrap_or(false),
-            "encoder did not start writing"
-        );
+        // A fast all-black frame can finish between two 1 ms polls.
+        // Rendezvous after actual on-disk output and before the last row,
+        // then cancel on this thread while the encoder is still active.
+        let (started, first_write) = sync_channel(0);
+        let (resume, paused) = sync_channel(0);
+        let job = thread::spawn(move || {
+            film_codecs::export::encode_with_progress(&i, &o, &p, &c, &|rows, total, finished| {
+                if !finished && rows != 0 && rows < total && !c.load(Ordering::Acquire)
+                    && fs::metadata(&o).is_ok_and(|m| m.len() >= 4096)
+                    && started.send(rows).is_ok()
+                {
+                    let _ = paused.recv();
+                }
+            })
+        });
+        let rows = first_write.recv_timeout(Duration::from_secs(20)).expect("no partial output");
+        assert!(rows > 0 && rows < 4096);
+        assert!(fs::metadata(&output).unwrap().len() >= 4096);
         cancelled.store(true, Ordering::Release);
+        resume.send(()).unwrap();
         assert_eq!(job.join().unwrap().unwrap_err().code, "CANCELLED");
         assert!(!output.exists());
     }

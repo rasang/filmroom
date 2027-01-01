@@ -2693,6 +2693,12 @@ class MainActivity:ComponentActivity() {
         val index=batch.indexOfFirst{it.id==p.cacheKey}
         if(batch.size>1 && index>=0)fact(R.string.bp_position,"${index+1} / ${batch.size}")
         content.addView(facts,LinearLayout.LayoutParams(-1,-2).apply { setMargins(0,dp(14),0,dp(6)) })
+        p.developmentWarning?.takeIf { it.isNotBlank() }?.let { warning ->
+            content.addView(text(warning,13f).apply {
+                tag = "photo-development-warning"
+                setPadding(0,dp(6),0,dp(8))
+            })
+        }
         AlertDialog.Builder(this).setPositiveButton(R.string.text_de32e20193ad,null)
             .setNegativeButton(R.string.text_8824021eb6d7){_,_->photo.resetZoom()}
             .create().presentSheet(getString(R.string.text_7c3154414c11),content,.7f)

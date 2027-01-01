@@ -125,14 +125,18 @@ pub(crate) mod png_rows;
 #[path = "tiff_quantizer.rs"]
 mod tiff_quantizer;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "jpeg_neon.rs"]
+mod jpeg_neon;
+
 struct JpegRows<'a> {
     file: &'a File,
-    band_bytes: Option<&'a [u8]>,
+    first_buffered: std::cell::Cell<Option<usize>>,
     width: u16,
     height: u16,
     first_row: u16,
     ceiling: f32,
-    row: RefCell<Vec<u8>>,
+    scratch: RefCell<&'a mut [u8]>,
     cancel: &'a AtomicBool,
     reason: Reason,
     clipped: Rc<RefCell<u64>>,
@@ -152,47 +156,30 @@ impl ImageBuffer for JpegRows<'_> {
     }
     fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
         let row_bytes = usize::from(self.width) * 12;
-        let mut row_guard = None;
-        let row_slice: &[u8] = if let Some(band) = self.band_bytes {
-            if let Err(e) = check(self.cancel, &self.reason) {
-                if self.reason.borrow().is_none() {
-                    *self.reason.borrow_mut() = Some(io_error(e, "encode"));
-                }
-                for b in &mut buffers[..3] {
-                    b.extend(std::iter::repeat_n(0, self.width as usize));
-                }
-                return;
+        let mut scratch = self.scratch.borrow_mut();
+        let y_index = usize::from(y);
+        let rows_per_read = scratch.len() / row_bytes;
+        let first = y_index / rows_per_read * rows_per_read;
+        let result = check(self.cancel, &self.reason).and_then(|_| {
+            if self.first_buffered.get() != Some(first) {
+                let offset = (usize::from(self.first_row) + first) * row_bytes;
+                let size = rows_per_read.min(usize::from(self.height) - first) * row_bytes;
+                read_at_all(self.file, &mut scratch[..size], offset as u64)?;
+                self.first_buffered.set(Some(first));
             }
-            let start = usize::from(y).saturating_mul(row_bytes);
-            match start.checked_add(row_bytes).and_then(|end| band.get(start..end)) {
-                Some(s) => s,
-                None => {
-                    if self.reason.borrow().is_none() {
-                        *self.reason.borrow_mut() = Some(io_error(io::ErrorKind::UnexpectedEof.into(), "encode"));
-                    }
-                    for b in &mut buffers[..3] {
-                        b.extend(std::iter::repeat_n(0, self.width as usize));
-                    }
-                    return;
-                }
+            Ok(())
+        });
+        if let Err(e) = result {
+            if self.reason.borrow().is_none() {
+                *self.reason.borrow_mut() = Some(io_error(e, "encode"));
             }
-        } else {
-            let offset_u64 = u64::from(self.first_row + y) * u64::from(self.width) * 12;
-            let mut row = self.row.borrow_mut();
-            let good = check(self.cancel, &self.reason)
-                .and_then(|_| read_at_all(self.file, &mut row, offset_u64));
-            if let Err(e) = good {
-                if self.reason.borrow().is_none() {
-                    *self.reason.borrow_mut() = Some(io_error(e, "encode"));
-                }
-                for b in &mut buffers[..3] {
-                    b.extend(std::iter::repeat_n(0, self.width as usize));
-                }
-                return;
+            for b in &mut buffers[..3] {
+                b.extend(std::iter::repeat_n(0, self.width as usize));
             }
-            row_guard = Some(row);
-            row_guard.as_deref().unwrap()
-        };
+            return;
+        }
+        let offset = (y_index - first) * row_bytes;
+        let row_slice = &scratch[offset..offset + row_bytes];
         let count_clipping = self.last_counted_y.replace(Some(y)) != Some(y);
         let mut clipped = 0u64;
         // The encoder can append multiple scanlines to one MCU band. Grow
@@ -206,24 +193,44 @@ impl ImageBuffer for JpegRows<'_> {
         red.reserve(n);
         let (ys, cbs, crs) = (luma.spare_capacity_mut(), blue.spare_capacity_mut(), red.spare_capacity_mut());
         assert_eq!(row_slice.len(), n * 12);
-        for (index, pix) in row_slice.chunks_exact(12).enumerate() {
-            let mut c = [0u8; 3];
-            for (sample, dst) in pix.chunks_exact(4).zip(&mut c) {
-                let mut v = f32::from_le_bytes(sample.try_into().unwrap());
-                // Never silently clamp NaN or infinity to the JPEG/R ceiling.
-                if v.to_bits() > 1f32.to_bits() && !v.is_finite() {
-                    *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
-                }
-                if v > self.ceiling {
-                    v = self.ceiling;
-                }
-                clipped += u64::from(v < 0.0 || v > 1.0);
-                *dst = self.quantizer.byte(v);
+        let mut quantize = |sample: &[u8]| {
+            let mut v = f32::from_le_bytes(sample.try_into().unwrap());
+            // Never silently clamp NaN or infinity to the JPEG/R ceiling.
+            if v.to_bits() > 1f32.to_bits() && !v.is_finite() {
+                *self.reason.borrow_mut() = Some(err("INVALID_INPUT", "encode"));
             }
-            let (y, cb, cr) = rgb_to_ycbcr(c[0], c[1], c[2]);
-            ys[index].write(y);
-            cbs[index].write(cb);
-            crs[index].write(cr);
+            if v > self.ceiling {
+                v = self.ceiling;
+            }
+            clipped += u64::from(v < 0.0 || v > 1.0);
+            self.quantizer.byte(v)
+        };
+        #[cfg(target_arch = "aarch64")]
+        let first_scalar = {
+            for (group, bytes) in row_slice.chunks_exact(16 * 12).enumerate() {
+                let mut rgb = [0; 48];
+                for (dst, sample) in rgb.iter_mut().zip(bytes.chunks_exact(4)) {
+                    *dst = quantize(sample);
+                }
+                let [y, cb, cr] = jpeg_neon::ycbcr16(&rgb);
+                let first = group * 16;
+                for i in 0..16 {
+                    ys[first + i].write(y[i]);
+                    cbs[first + i].write(cb[i]);
+                    crs[first + i].write(cr[i]);
+                }
+            }
+            n & !15
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let first_scalar = 0;
+        for (i, pix) in row_slice[first_scalar * 12..].chunks_exact(12).enumerate() {
+            let (y, cb, cr) = rgb_to_ycbcr(
+                quantize(&pix[..4]), quantize(&pix[4..8]), quantize(&pix[8..]),
+            );
+            ys[first_scalar + i].write(y);
+            cbs[first_scalar + i].write(cb);
+            crs[first_scalar + i].write(cr);
         }
         // SAFETY: both row sources are exactly width * 12 bytes, one new
         // initialized u8 in each reserved plane per pixel. No earlier return
@@ -233,7 +240,7 @@ impl ImageBuffer for JpegRows<'_> {
             blue.set_len(blue.len() + n);
             red.set_len(red.len() + n);
         }
-        drop(row_guard);
+        drop(scratch);
         if count_clipping { *self.clipped.borrow_mut() += clipped; }
         if self.reason.borrow().is_none() && count_clipping {
             (self.progress)(u32::from(y) + 1, u32::from(self.height), false);
@@ -276,31 +283,38 @@ fn encode_rows(
     icc: &[u8],
     progress: EncodeProgress<'_>,
 ) -> Result<u64> {
-    encode_rows_with_band(input, None, writer, p, range, restart, cancel, reason, Some(icc), progress)
+    let mut encoder = Encoder::new(writer, p.quality.unwrap_or(95));
+    encoder.set_restart_interval(restart);
+    encoder.set_progressive(false);
+    encoder.set_optimized_huffman_tables(false);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.add_icc_profile(icc).map_err(|_| err("ENCODE_FAILED", "encode"))?;
+    let mut row = vec![0; p.width as usize * 12];
+    encode_rows_with_scratch(input, &mut row, p, range, cancel, reason, progress,
+        |rows| encoder.encode_image(rows))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_rows_with_band(
+fn encode_rows_with_scratch(
     input: &File,
-    band_bytes: Option<&[u8]>,
-    writer: &mut impl Write,
+    scratch: &mut [u8],
     p: &ExportParams,
     range: std::ops::Range<u16>,
-    restart: u16,
     cancel: &AtomicBool,
     reason: Reason,
-    icc: Option<&[u8]>,
     progress: EncodeProgress<'_>,
+    encode: impl FnOnce(JpegRows<'_>) -> std::result::Result<(), jpeg_encoder::EncodingError>,
 ) -> Result<u64> {
+    assert!(scratch.len() >= p.width as usize * 12);
     let clipped = Rc::new(RefCell::new(0));
     let rows = JpegRows {
         file: input,
-        band_bytes,
+        first_buffered: std::cell::Cell::new(None),
         width: p.width as u16,
         first_row: range.start,
         ceiling: p.sdr_ceiling.unwrap_or(f32::MAX),
         height: range.end - range.start,
-        row: RefCell::new(if band_bytes.is_some() { Vec::new() } else { vec![0; p.width as usize * 12] }),
+        scratch: RefCell::new(scratch),
         cancel,
         reason: reason.clone(),
         clipped: clipped.clone(),
@@ -310,21 +324,7 @@ fn encode_rows_with_band(
             crate::output_color::OutputColorSpace::parse(&p.output_color_space)?,
         ),
     };
-    let mut encoder = Encoder::new(writer, p.quality.unwrap_or(95));
-    encoder.set_restart_interval(restart);
-    encoder.set_progressive(false);
-    encoder.set_optimized_huffman_tables(false);
-    encoder.set_sampling_factor(SamplingFactor::F_1_1);
-    if let Some(profile) = icc {
-        encoder
-            .add_icc_profile(profile)
-            .map_err(|_| err("ENCODE_FAILED", "encode"))?;
-    }
-    let r = if icc.is_none() {
-        encoder.encode_restart_band(rows)
-    } else {
-        encoder.encode_image(rows)
-    };
+    let r = encode(rows);
     if let Some(e) = reason.borrow_mut().take() {
         return Err(e);
     }

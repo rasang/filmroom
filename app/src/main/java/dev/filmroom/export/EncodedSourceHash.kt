@@ -1,6 +1,7 @@
 package dev.filmroom.export
 
 import dev.filmroom.io.PhotoLimits
+import dev.filmroom.engine.NativeFilmBridge
 import java.io.File
 
 /** Full-content identity, never a sampled or metadata-only identity. Large linear sources
@@ -14,26 +15,57 @@ internal class EncodedSourceHash(
     private val height:Int,
     private val nanoTime:()->Long=System::nanoTime,
 ) {
-    private var remainingNanos=HASH_BUDGET_NANOS
+    // Small files retain the tight legacy budget. Give admitted 50–150 MP
+    // linear snapshots a size-based allowance, shared by both validation passes.
+    private var remainingNanos:Long?=null
 
     fun hash(file:File,checkActive:()->Unit):String? {
         checkActive()
-        val limit=sourceLimit(inputKind,width,height,file.length()) ?: return null
-        if(remainingNanos<=0)return null
+        val size=file.length()
+        val limit=sourceLimit(inputKind,width,height,size) ?: return null
+        val budget=remainingNanos ?: budgetNanos(size)
+        if(budget<=0)return null
         val started=nanoTime()
-        return try {
-            EncodedPayloadCache.hashFile(file,limit,{
-                nanoTime()-started < remainingNanos
-            },checkActive)
+        fun active()=nanoTime()-started < budget
+        try {
+            if(size>=LARGE_SOURCE_BYTES && NativeFilmBridge.loadError==null) {
+                // Keep the same non-alias and replacement checks on both paths.
+                if(!active() || file.absoluteFile!=file.canonicalFile)return null
+                fun stamp()=java.nio.file.Files.readAttributes(file.toPath(),
+                    java.nio.file.attribute.BasicFileAttributes::class.java,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                val before=stamp()
+                if(!before.isRegularFile || before.size()!=size)return null
+                val digest=try {
+                    NativeFilmBridge.nativeEncodedSourceSha256(file.absolutePath,size) {
+                        checkActive()
+                        active()
+                    }
+                } catch(_:UnsatisfiedLinkError) {
+                    // CPU-only and older host libraries have no digest ABI.
+                    // Only an absent entry point can fall back. A refused or
+                    // interrupted native digest must never be retried here.
+                    return EncodedPayloadCache.hashFile(file,limit,::active,checkActive)
+                }
+                checkActive()
+                val after=stamp()
+                return digest?.takeIf { active() && it.length==64 &&
+                    it.all { c -> c in '0'..'9' || c in 'a'..'f' } && after.isRegularFile &&
+                    after.size()==size && before.fileKey()==after.fileKey() &&
+                    before.lastModifiedTime()==after.lastModifiedTime() }
+            }
+            return EncodedPayloadCache.hashFile(file,limit,::active,checkActive)
         } finally {
-            remainingNanos=(remainingNanos-(nanoTime()-started).coerceAtLeast(0)).coerceAtLeast(0)
+            remainingNanos=(budget-(nanoTime()-started).coerceAtLeast(0)).coerceAtLeast(0)
         }
     }
 
     companion object {
-        // Optional cache work gets at most one second of measured hashing per attempt.
-        // Rendering/encoding between hashes does not consume this allowance.
+        const val LARGE_SOURCE_BYTES=8L*1024*1024
         const val HASH_BUDGET_NANOS=1_000_000_000L
+        internal fun budgetNanos(bytes:Long):Long {
+            val unit=128L*1024*1024
+            return HASH_BUDGET_NANOS*(1+(bytes-1)/unit).coerceIn(1L,14L)
+        }
         fun sourceLimit(kind:String,width:Int,height:Int,bytes:Long):Long? {
             if(kind in setOf("LINEAR","LINEAR_SOURCE","RAW")) {
                 if(!PhotoLimits.validSource(width,height))return null
@@ -45,23 +77,4 @@ internal class EncodedSourceHash(
     }
 }
 
-/** Only within one live export attempt. ctime also changes when a writer
- * restores mtime. Never use a stat as a persistent or cross-job identity. */
-internal data class SourceVersion private constructor(
-    val device:Long,val inode:Long,val bytes:Long,
-    val modified:java.nio.file.attribute.FileTime,
-    val changed:java.nio.file.attribute.FileTime
-) {
-    companion object {
-        fun capture(file:File):SourceVersion? = try {
-            val a=java.nio.file.Files.readAttributes(file.toPath(),"unix:dev,ino,size,lastModifiedTime,ctime,isRegularFile",
-                java.nio.file.LinkOption.NOFOLLOW_LINKS)
-            val ctime=a["ctime"] as java.nio.file.attribute.FileTime
-            // Some Android providers only offer seconds or milliseconds.
-            // Preserve full content revalidation on coarse/unknown filesystems.
-            if(a["isRegularFile"]!=true || ctime.toInstant().nano%1_000_000==0)null
-            else SourceVersion(a["dev"] as Long,a["ino"] as Long,a["size"] as Long,
-                a["lastModifiedTime"] as java.nio.file.attribute.FileTime,ctime)
-        } catch(_:Exception) { null }
-    }
-}
+internal typealias SourceVersion=dev.filmroom.io.SourceVersion

@@ -144,6 +144,60 @@ pub(crate) struct PreparedSpectral {
     key: Option<SpectralKey>,
     prewarmed: AtomicBool,
 }
+// Share a decoded irradiance table across handles only while some
+// admitted owner holds it. The process index itself retains no pixels.
+type SharedFront = Arc<spectral_service::SpectraLut>;
+struct FrontTable {
+    revision: SpectralAssetRevision,
+    table: SharedFront,
+}
+impl FrontTable {
+    fn bytes(&self) -> usize {
+        self.revision.heap_bytes() + std::mem::size_of::<Self>()
+            + self.table.data.capacity() * 4 + std::mem::size_of::<spectral_service::SpectraLut>() + 32
+    }
+}
+
+fn irradiance(
+    key: Option<&SpectralKey>, owner: Option<(&PreparedSpectralCache, u64)>,
+    load: impl FnOnce() -> Result<spectral_service::SpectraLut, String>,
+) -> Result<SharedFront, String> {
+    static SHARED: Mutex<Weak<FrontTable>> = Mutex::new(Weak::new());
+    let (Some(key), Some((cache, epoch))) = (key, owner) else { return load().map(Arc::new); };
+    let eligible = |s: &CacheState| s.enabled && s.epoch == epoch && cache.max_bytes >= 20 * 1024 * 1024;
+    if let Ok(state) = cache.state.lock() {
+        if eligible(&state) {
+            if let Some(t) = state.irradiance.as_ref().filter(|t| t.revision == key.revision) {
+                return Ok(t.table.clone());
+            }
+        } else {
+            drop(state);
+            return load().map(Arc::new);
+        }
+    }
+    let shared = SHARED.lock().ok().and_then(|w| w.upgrade())
+        .filter(|t| t.revision == key.revision);
+    let front = match shared {
+        Some(t) => t,
+        None => {
+            let table = Arc::new(load()?);
+            if table.size > 192 || !spektrafilm_gpu::finite_f32(&table.data)
+                || !key.revision_is_current("hanatos2025") { return Ok(table); }
+            Arc::new(FrontTable { revision: key.revision.clone(), table })
+        }
+    };
+    if let Ok(mut state) = cache.state.lock() {
+        if eligible(&state) {
+            state.irradiance = None;
+            if PreparedSpectralCache::live_bytes(&state).saturating_add(front.bytes()) <= cache.max_bytes {
+                state.irradiance = Some(front.clone());
+                if let Ok(mut shared) = SHARED.lock() { *shared = Arc::downgrade(&front); }
+            }
+        }
+    }
+    Ok(front.table.clone())
+}
+
 impl PreparedSpectral {
     pub(crate) fn omitted_rgb() -> Self {
         Self { tc_lut:None, mallett_core:Some([[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]), front_illuminant:"D65".into(), key:None, prewarmed:AtomicBool::new(false) }
@@ -151,7 +205,7 @@ impl PreparedSpectral {
     pub(crate) fn without_lut(front_illuminant: String) -> Self {
         Self { tc_lut: None, mallett_core: None, front_illuminant, key: None, prewarmed: AtomicBool::new(false) }
     }
-    pub(crate) fn build(film: &Profile, params: &RuntimeParams, data_dir: &Path, key: Option<SpectralKey>) -> Result<Self, String> {
+    pub(crate) fn build(film: &Profile, params: &RuntimeParams, data_dir: &Path, key: Option<SpectralKey>, owner: Option<(&PreparedSpectralCache, u64)>) -> Result<Self, String> {
         // Film sensitivity: Python `sensitivity = np.nan_to_num(10 ** log_sensitivity)` — f64.
         let log_sens = film.log_sensitivity_f64();
         let sensitivity: Vec<[f64; 3]> = log_sens
@@ -176,7 +230,7 @@ impl PreparedSpectral {
         let (tc_lut, mallett_core): (Option<TcLut>, Option<[[f64; 3]; 3]>) =
             match params.settings.rgb_to_raw_method.as_str() {
                 "hanatos2025" => {
-                    let spectra_lut = spectral_service::load_spectra_lut(data_dir)?;
+                    let spectra_lut = irradiance(key.as_ref(), owner, || spectral_service::load_spectra_lut(data_dir))?;
                     let window_params: Vec<f64> =
                         film.data.hanatos2025_adaptation_window_params.clone();
                     let tc_lut = if params.settings.apply_hanatos2025_adaptation_window
@@ -243,7 +297,7 @@ impl PreparedSpectral {
 
         Ok(Self { tc_lut, mallett_core, front_illuminant, key, prewarmed: AtomicBool::new(false) })
     }
-    fn build_prewarm(film: &Profile, params: &RuntimeParams, data_dir: &Path, key: Option<SpectralKey>, checkpoint: &mut dyn FnMut() -> bool) -> Result<Self, String> {
+    fn build_prewarm(film: &Profile, params: &RuntimeParams, data_dir: &Path, key: Option<SpectralKey>, owner: Option<(&PreparedSpectralCache, u64)>, checkpoint: &mut dyn FnMut() -> bool) -> Result<Self, String> {
         // Film sensitivity: Python `sensitivity = np.nan_to_num(10 ** log_sensitivity)` — f64.
         let log_sens = film.log_sensitivity_f64();
         let sensitivity: Vec<[f64; 3]> = log_sens
@@ -268,7 +322,7 @@ impl PreparedSpectral {
         let (tc_lut, mallett_core): (Option<TcLut>, Option<[[f64; 3]; 3]>) =
             match params.settings.rgb_to_raw_method.as_str() {
                 "hanatos2025" => {
-                    let spectra_lut = load_bounded_front(data_dir, "luts/spectral_upsampling/irradiance_xy_tc.npy", checkpoint)?;
+                    let spectra_lut = irradiance(key.as_ref(), owner, || load_bounded_front(data_dir, "luts/spectral_upsampling/irradiance_xy_tc.npy", checkpoint))?;
                     let window_params: Vec<f64> =
                         film.data.hanatos2025_adaptation_window_params.clone();
                     let tc_lut = if params.settings.apply_hanatos2025_adaptation_window
@@ -391,6 +445,7 @@ pub struct PreparedSpectralStats {
 }
 struct Lease { value: Weak<PreparedSpectral>, bytes: usize }
 struct CacheState {
+    irradiance: Option<Arc<FrontTable>>,
     enabled: bool,
     epoch: u64,
     calibration: Option<Box<calibration::CalibrationEntry>>,
@@ -413,11 +468,11 @@ impl PreparedSpectralCache {
         // Keep a pathological public caller from requesting an unbounded index.
         let index_entry_bytes = std::mem::size_of::<Arc<PreparedSpectral>>() + std::mem::size_of::<Lease>();
         let max_entries = max_entries.min(64).min(max_bytes / index_entry_bytes);
-        Self { state: Mutex::new(CacheState { enabled: true, epoch: 0, calibration: None, entries: Vec::with_capacity(max_entries), leases: Vec::with_capacity(max_entries), stats: PreparedSpectralStats::default() }), max_bytes, max_entries }
+        Self { state: Mutex::new(CacheState { irradiance: None, enabled: true, epoch: 0, calibration: None, entries: Vec::with_capacity(max_entries), leases: Vec::with_capacity(max_entries), stats: PreparedSpectralStats::default() }), max_bytes, max_entries }
     }
     /// Mobile starts disabled until its shared-memory owner admits the passive
     /// budget. This gate is separate from the native cache's own bounded ledger.
-    pub fn disabled() -> Self { let cache = Self::default(); cache.set_enabled(false); cache }
+    pub fn disabled() -> Self { let cache = Self::new(20 * 1024 * 1024, 4); cache.set_enabled(false); cache }
     pub fn set_enabled(&self, enabled: bool) {
         if let Ok(mut state) = self.state.lock() {
             if state.enabled != enabled {
@@ -425,7 +480,7 @@ impl PreparedSpectralCache {
                 state.enabled = enabled;
                 if !enabled {
                     Self::waste_unused(&mut state);
-                    state.entries = Vec::new(); state.calibration = None; Self::prune(&mut state);
+                    state.entries = Vec::new(); state.irradiance = None; state.calibration = None; Self::prune(&mut state);
                 } else {
                     state.entries.reserve_exact(self.max_entries);
                     let remaining = self.max_entries.saturating_sub(state.leases.len());
@@ -443,7 +498,7 @@ impl PreparedSpectralCache {
         // allocation is charged here and released when disabled and drained.
         state.entries.capacity() * std::mem::size_of::<Arc<PreparedSpectral>>() + state.leases.capacity() * std::mem::size_of::<Lease>()
     }
-    fn live_bytes(state: &CacheState) -> usize { Self::overhead(state) + state.leases.iter().map(|lease| lease.bytes).sum::<usize>() + state.calibration.as_ref().map_or(0, |v| v.storage_bytes()) }
+    fn live_bytes(state: &CacheState) -> usize { Self::overhead(state) + state.irradiance.as_ref().map_or(0, |v| v.bytes()) + state.leases.iter().map(|lease| lease.bytes).sum::<usize>() + state.calibration.as_ref().map_or(0, |v| v.storage_bytes()) }
     pub(crate) fn lookup(&self, key: &SpectralKey) -> (u64, Option<Arc<PreparedSpectral>>) { self.lookup_inner(key, true) }
     fn lookup_inner(&self, key: &SpectralKey, foreground: bool) -> (u64, Option<Arc<PreparedSpectral>>) {
         let Ok(mut state) = self.state.lock() else { return (u64::MAX, None); };
@@ -509,7 +564,7 @@ impl PreparedSpectralCache {
             let (epoch, hit) = self.lookup_inner(&key, false);
             if hit.is_some() { return Ok("already_warm"); }
             let started = std::time::Instant::now();
-            let value = Arc::new(PreparedSpectral::build_prewarm(&film, params, data_dir, Some(key.clone()), &mut checkpoint)?);
+            let value = Arc::new(PreparedSpectral::build_prewarm(&film, params, data_dir, Some(key.clone()), Some((self, epoch)), &mut checkpoint)?);
             if !checkpoint() || !key.revision_is_current(&params.settings.rgb_to_raw_method) { return Err("Prewarm cancelled or assets changed".into()); }
             value.prewarmed.store(true, Ordering::Release);
             self.publish_controlled(epoch, &value, started.elapsed().as_nanos().min(u64::MAX as u128) as u64, &mut checkpoint);
@@ -537,6 +592,7 @@ impl PreparedSpectralCache {
             state.epoch = state.epoch.wrapping_add(1);
             Self::waste_unused(&mut state);
             state.entries.clear();
+            state.irradiance = None;
             state.calibration = None;
             Self::prune(&mut state);
         }
@@ -544,7 +600,7 @@ impl PreparedSpectralCache {
     pub fn stats(&self) -> PreparedSpectralStats {
         let Ok(mut state) = self.state.lock() else { return PreparedSpectralStats { max_bytes: self.max_bytes, max_entries: self.max_entries, ..Default::default() }; };
         Self::prune(&mut state);
-        PreparedSpectralStats { calibration_retained_bytes: state.calibration.as_ref().map_or(0, |v| v.storage_bytes()), available: true, epoch: state.epoch, enabled: state.enabled, retained_entries: state.entries.len(), retained_bytes: state.entries.iter().map(|value| value.storage_bytes()).sum(),
+        PreparedSpectralStats { calibration_retained_bytes: state.calibration.as_ref().map_or(0, |v| v.storage_bytes()), available: true, epoch: state.epoch, enabled: state.enabled, retained_entries: state.entries.len(), retained_bytes: state.entries.iter().map(|value| value.storage_bytes()).sum::<usize>() + state.irradiance.as_ref().map_or(0, |v| v.bytes()),
             live_bytes: Self::live_bytes(&state), live_assets: state.leases.len(), max_bytes: self.max_bytes, max_entries: self.max_entries, ..state.stats }
     }
 }
@@ -560,6 +616,46 @@ mod cache_tests {
         let mut data = Vec::with_capacity(127); data.extend([0.1f64; 12]);
         Arc::new(PreparedSpectral { tc_lut: Some(TcLut { size: 2, channels: 3, data }), mallett_core: None, front_illuminant: "D55".into(), key: Some(key(id)), prewarmed: AtomicBool::new(false) })
     }
+    #[test]
+    fn irradiance_shared_between_handles_only_for_the_live_installer_revision() {
+        let root = std::env::temp_dir().join(format!("front-revision-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = SpectralSource::Hanatos.relative_path().unwrap();
+        std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        std::fs::write(root.join(path), [0; 4]).unwrap();
+        let install = |version| {
+            let marker = format!("assets-v2:{version}\n{path}\t4\t{}\n", "a".repeat(64));
+            std::fs::write(root.join(".prepared-v2"), marker).unwrap();
+            SpectralAssetRevision::read(&root, "hanatos2025").unwrap()
+        };
+        let mut k = key(1);
+        k.revision = install(1);
+        let load = || Ok(spectral_service::SpectraLut { size: 1, n_wavelengths: 81, data: vec![0.5; 81] });
+        let a = PreparedSpectralCache::new(20 << 20, 4);
+        let b = PreparedSpectralCache::new(20 << 20, 4);
+        let (ticket, _) = a.lookup(&k);
+        let first = irradiance(Some(&k), Some((&a, ticket)), load).unwrap();
+        assert!(a.stats().retained_bytes >= first.data.capacity() * 4);
+        k.sensitivity = vec![[2; 3]];
+        let second = irradiance(Some(&k), Some((&b, b.stats().epoch)), || panic!("duplicate decode")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        a.clear();
+        assert_eq!(a.stats().retained_bytes, 0);
+        k.revision = install(2);
+        let next = irradiance(Some(&k), Some((&b, b.stats().epoch)), load).unwrap();
+        assert!(!Arc::ptr_eq(&next, &second));
+        let late = irradiance(Some(&k), Some((&a, ticket)), load).unwrap();
+        assert!(!Arc::ptr_eq(&late, &next));
+        assert_eq!(a.stats().retained_bytes, 0);
+        b.set_enabled(false);
+        assert_eq!(b.stats().retained_bytes, 0);
+    }
+
     #[test]
     fn cold_hit_same_arc_and_capacity_accounted() {
         let cache = PreparedSpectralCache::new(8192, 2);

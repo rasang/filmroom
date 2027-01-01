@@ -77,11 +77,54 @@ pub(super) fn camera_backing(d: &Dng, reader: &Dng, input: &mut File, output: &P
     Ok(camera)
 }
 
+type TilePixels = rawler::pixarray::Color2D<f32, 3>;
+
+// Snapshot only unlinked, preallocated camera spools while their source
+// stage is immutable. Each task owns one 128x32 coordinate/pixel block.
+// Bound the result queue to the already admitted worker count and emit
+// tiles in order. The serial fallback keeps just one <=8 MiB pread window.
+fn process_tiles(
+    source: &File, width: usize, height: usize, dst: Rect, cancel: &AtomicBool,
+    compute: impl Fn(Rect, Option<&[u8]>) -> Result<TilePixels> + Sync,
+    mut emit: impl FnMut(Rect, TilePixels) -> Result<()>,
+) -> Result<()> {
+    use rayon::prelude::*;
+    let map = super::spool_map::Mapping::camera(source, width, height);
+    let workers = if map.is_some() && rayon::current_thread_index().is_some() {
+        rayon::current_num_threads().clamp(1, 8)
+    } else { 1 };
+    for y in (dst.y..dst.y + dst.h).step_by(32) {
+        let input = map.as_ref().map(|m| m.bytes());
+        let run = |col: usize| {
+            if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
+            let x = dst.x + col * 128;
+            let tile = Rect { x, y, w: 128.min(dst.x + dst.w - x), h: 32.min(dst.y + dst.h - y) };
+            compute(tile, input).map(|pixels| (tile, pixels))
+        };
+        let cols = dst.w.div_ceil(128);
+        for col in (0..cols).step_by(workers) {
+            if workers == 1 {
+                let (tile, pixels) = run(col)?;
+                emit(tile, pixels)?;
+            } else {
+                let results: Vec<_> = (col..cols.min(col + workers)).into_par_iter().map(run).collect();
+                for result in results {
+                    if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
+                    let (tile, pixels) = result?;
+                    emit(tile, pixels)?;
+                }
+            }
+        }
+        if let Some(map) = &map { map.release(); }
+    }
+    Ok(())
+}
+
 /// Bounded destination tiles enumerate every source footprint before reading.
 /// Cache positions to avoid recalculating nonlinear transforms during sampling.
 pub(super) fn resample(
     camera: &File, width: usize, height: usize,
-    position: impl Fn(usize, usize, usize) -> Result<[f64; 2]>,
+    position: impl Fn(usize, usize, usize) -> Result<[f64; 2]> + Sync,
     identity: bool, clip_unit: bool, cancel: &AtomicBool,
     emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>,
 ) -> Result<()> {
@@ -91,9 +134,9 @@ pub(super) fn resample(
 
 pub(super) fn resample_region(
     camera: &File, width: usize, height: usize, destination: Rect,
-    position: impl Fn(usize, usize, usize) -> Result<[f64; 2]>,
+    position: impl Fn(usize, usize, usize) -> Result<[f64; 2]> + Sync,
     identity: bool, clip_unit: bool, cancel: &AtomicBool,
-    mut emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>,
+    emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>,
 ) -> Result<()> {
     if width < 5 || height < 5 { return Err(err("INVALID_INPUT", "develop")); }
     if destination.w == 0 || destination.h == 0
@@ -102,11 +145,8 @@ pub(super) fn resample_region(
         return Err(err("INVALID_INPUT", "develop"));
     }
     let kernel = crate::dng_warp::CubicWeights::new();
-    for y in (destination.y..destination.y + destination.h).step_by(32) {
-        for x in (destination.x..destination.x + destination.w).step_by(128) {
-        if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
-        let tw = 128.min(destination.x + destination.w - x);
-        let th = 32.min(destination.y + destination.h - y);
+    process_tiles(camera, width, height, destination, cancel, |tile, mapped| {
+        let Rect { x, y, w: tw, h: th } = tile;
         let mut left = width; let mut top = height; let mut right = 0; let mut bottom = 0;
         let mut positions = Vec::with_capacity(tw * th);
         for yy in y..y + th {
@@ -132,16 +172,22 @@ pub(super) fn resample_region(
         let sw = right - left; let sh = bottom - top;
         let bytes = sw.checked_mul(sh).and_then(|n| n.checked_mul(12)).filter(|n| *n <= 8 * 1024 * 1024)
             .ok_or_else(|| err("MEMORY_BUDGET", "develop"))?;
-        let mut window = vec![0u8; bytes];
-        for yy in top..bottom {
-            if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
-            camera.read_exact_at(&mut window[(yy - top) * sw * 12..(yy - top + 1) * sw * 12], ((yy * width + left) * 12) as u64)
-                .map_err(|e| io_error(e, "develop"))?;
-        }
+        let mut window = Vec::new();
+        let (view, pitch, x0, y0) = if let Some(view) = mapped {
+            (view, width, 0, 0)
+        } else {
+            window.resize(bytes, 0u8);
+            for yy in top..bottom {
+                if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
+                camera.read_exact_at(&mut window[(yy - top) * sw * 12..(yy - top + 1) * sw * 12],
+                    ((yy * width + left) * 12) as u64).map_err(|e| io_error(e, "develop"))?;
+            }
+            (window.as_slice(), sw, left, top)
+        };
         let source = |sx: usize, sy: usize, channel: usize| -> Result<f32> {
             if sx < left || sx >= right || sy < top || sy >= bottom { return Err(err("INVALID_INPUT", "develop")); }
-            let i = ((sy - top) * sw + sx - left) * 12 + channel * 4;
-            let value = f32::from_le_bytes(window[i..i + 4].try_into().unwrap());
+            let i = ((sy - y0) * pitch + sx - x0) * 12 + channel * 4;
+            let value = f32::from_le_bytes(view[i..i + 4].try_into().unwrap());
             if !value.is_finite() { return Err(err("INVALID_COLOR_METADATA", "develop")); }
             Ok(value)
         };
@@ -156,28 +202,32 @@ pub(super) fn resample_region(
             }
             pixels.push(pixel);
         }
-        drop(window);
-        emit_tile(Rect { x, y, w: tw, h: th }, rawler::pixarray::Color2D::new_with(pixels, tw, th))?;
-    }}
-    Ok(())
+        Ok(TilePixels::new_with(pixels, tw, th))
+    }, emit_tile)
 }
 
 pub(super) fn map_stage(source: &File, width: usize, height: usize, map: &crate::gainmap::GainMap, cancel: &AtomicBool,
-    mut emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>) -> Result<()> {
-    for y in (0..height).step_by(32) { for x in (0..width).step_by(128) {
-        if cancel.load(Ordering::Relaxed) { return Err(err("CANCELLED", "develop")); }
-        let tw = 128.min(width - x); let th = 32.min(height - y);
-        let mut bytes = vec![0; tw * th * 12];
+    emit_tile: impl FnMut(Rect, rawler::pixarray::Color2D<f32, 3>) -> Result<()>) -> Result<()> {
+    let bounds = Rect { x: 0, y: 0, w: width, h: height };
+    process_tiles(source, width, height, bounds, cancel, |tile, mapped| {
+        let Rect { x, y, w: tw, h: th } = tile;
+        let mut row_bytes = [0; 128 * 12];
+        let mut pixels = Vec::with_capacity(tw * th);
         for row in 0..th {
-            source.read_exact_at(&mut bytes[row * tw * 12..(row + 1) * tw * 12], (((y + row) * width + x) * 12) as u64)
-                .map_err(|e| io_error(e, "develop"))?;
+            let offset = ((y + row) * width + x) * 12;
+            let data = if let Some(view) = mapped {
+                &view[offset..offset + tw * 12]
+            } else {
+                source.read_exact_at(&mut row_bytes[..tw * 12], offset as u64)
+                    .map_err(|e| io_error(e, "develop"))?;
+                &row_bytes[..tw * 12]
+            };
+            pixels.extend(data.chunks_exact(12).map(|p|
+                std::array::from_fn(|c| f32::from_le_bytes(p[c * 4..c * 4 + 4].try_into().unwrap()))));
         }
-        let mut pixels: Vec<[f32; 3]> = bytes.chunks_exact(12).map(|p| std::array::from_fn(|c| f32::from_le_bytes(p[c * 4..c * 4 + 4].try_into().unwrap()))).collect();
-        drop(bytes);
         map.apply_region(&mut pixels, width, height, x, y, tw, cancel)?;
-        emit_tile(Rect { x, y, w: tw, h: th }, rawler::pixarray::Color2D::new_with(pixels, tw, th))?;
-    }}
-    Ok(())
+        Ok(TilePixels::new_with(pixels, tw, th))
+    }, emit_tile)
 }
 
 pub(super) fn decode(d: &Dng, reader: &Dng, input: &mut File, out: &File, output: &Path,
@@ -227,5 +277,42 @@ pub(super) fn decode(d: &Dng, reader: &Dng, input: &mut File, out: &File, output
         std::io::Seek::seek(&mut file,std::io::SeekFrom::Start(0)).unwrap();
         assert_eq!(std::io::copy(&mut file,&mut dest).unwrap(),(d.active.w*d.active.h*12)as u64);
         println!("camera reference {}x{}",d.active.w,d.active.h);
+    }
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_tiles_match_pread_with_bounded_order_and_cancellation() {
+        let path = std::env::temp_dir().join(format!("film-camera-map-{}", std::process::id()));
+        let (w, h) = (397usize, 93usize);
+        let raw: Vec<_> = (0..w*h*3).flat_map(|i| ((i % 9967) as f32 / 8999.).to_le_bytes()).collect();
+        let named = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        let private = backing_file(&path, raw.len() as u64).unwrap();
+        for file in [&named, &private] { file.write_all_at(&raw, 0).unwrap(); }
+        assert!(super::super::spool_map::Mapping::camera(&named, w, h).is_none());
+        assert!(super::super::spool_map::Mapping::camera(&private, w, h).is_some());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let run = |file: &File, cancel: bool| {
+            let mut bytes = vec![];
+            let stop = AtomicBool::new(false);
+            let result = pool.install(|| resample(file, w, h,
+                |x, y, c| Ok([x as f64 * 0.96 + c as f64 * 0.1, y as f64 * 0.97]),
+                false, false, &stop, |tile, p| {
+                    bytes.push((tile.x, tile.y, p.data));
+                    if cancel { stop.store(true, Ordering::Relaxed); }
+                    Ok(())
+                }));
+            (bytes, result)
+        };
+        let (expected, a) = run(&named, false);
+        let (mapped, b) = run(&private, false);
+        a.unwrap();
+        b.unwrap();
+        assert!(expected == mapped);
+        assert_eq!(run(&private, true).1.unwrap_err().code, "CANCELLED");
+        std::fs::remove_file(path).unwrap();
     }
 }

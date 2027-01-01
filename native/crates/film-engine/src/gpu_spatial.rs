@@ -115,6 +115,7 @@ pub struct PhysicalMetrics {
     // Host interpolation and signed component accumulation, excluding
     // disk reads, writes and final RGB normalization.
     pub accumulation:std::time::Duration,
+    pub batched:std::time::Duration,
 }
 
 #[derive(Clone, Copy)]

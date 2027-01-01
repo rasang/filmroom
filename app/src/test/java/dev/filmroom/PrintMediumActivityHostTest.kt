@@ -135,9 +135,17 @@ class PrintMediumActivityHostTest {
                 assertEquals(scrollX,(tagged("strip:papers") as android.widget.HorizontalScrollView).scrollX)
                 val direct=flow.value.parameters.copy(outputRoute="direct")
                 flow.value=flow.value.copy(parameters=direct,renderedParameters=direct)
-                await{!(tagged(selectedId) as Button).isEnabled}
-                assertEquals(selectedId,flow.value.parameters.paperStock)
-                for(item in papers)assertFalse((tagged(item.getString("id")) as Button).isEnabled)
+                // Direct output keeps long-press stories available while disabling paper selection.
+                await { (tagged(selectedId) as dev.filmroom.ui.FilmStockCard).readOnlyStory }
+                for (id in papers.map { it.getString("id") } + "none") {
+                    val card = tagged(id) as dev.filmroom.ui.FilmStockCard
+                    assertTrue(card.isEnabled && card.isLongClickable && card.readOnlyStory)
+                    assertTrue(card.contentDescription.contains(a.getString(R.string.ed_read_only)))
+                    assertFalse(card.isClickable)
+                    assertFalse(card.performClick())
+                    assertEquals(direct, flow.value.parameters)
+                    assertEquals(selectedId, flow.value.parameters.paperStock)
+                }
             }
         }} finally { app.getSharedPreferences("local-session",0).edit().clear().commit();L10n.choose(app,"zh") }
     }

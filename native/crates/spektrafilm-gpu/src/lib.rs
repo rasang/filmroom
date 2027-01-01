@@ -71,6 +71,9 @@ impl FilmDensityCapture {
 /// after taking it out of this object.
 pub struct ExportInput {
     pixels: Vec<f32>,
+    // Unlike the CPU fallback, a device-only input may be consumed just
+    // once. Its sample count survives that take for shape checks.
+    samples: usize,
     finite: bool,
     #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
     ready: std::cell::Cell<Option<(wgpu::Device, wgpu::Buffer)>>,
@@ -84,7 +87,7 @@ impl From<Vec<f32>> for ExportInput {
 }
 impl ExportInput {
     fn seal(pixels: Vec<f32>, finite: bool) -> Self {
-        Self { pixels, finite, upload_ms: 0.,
+        Self { samples: pixels.len(), pixels, finite, upload_ms: 0.,
             #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
             ready: std::cell::Cell::new(None) }
     }
@@ -99,6 +102,36 @@ impl ExportInput {
             finite &= finite_f32(row);
         }
         Ok(Self::seal(pixels, finite))
+    }
+
+    /// Positional reads on the preview pool. Validate each completed row
+    /// exactly once, including any reused pixels of a previous window.
+    pub fn try_fill_preview_rows<E: Send>(
+        mut pixels: Vec<f32>,
+        row_len: std::num::NonZeroUsize,
+        fill: impl Fn(usize, &mut [f32]) -> Result<(), E> + Sync,
+    ) -> Result<Self, E> {
+        let stride = row_len.get();
+        let rows = pixels.len() / stride;
+        if rows < 3 || pixels.len() % stride != 0 {
+            return Self::try_fill_rows(pixels, row_len, fill);
+        }
+        let n = rows / 3;
+        let (a, tail) = pixels.split_at_mut(n * stride);
+        let (b, c) = tail.split_at_mut(n * stride);
+        let mut status = [Ok(true), Ok(true), Ok(true)];
+        let [i, j, k] = &mut status;
+        PreviewBands::for_pixels(stride * rows / 3).run(
+            [(0, a, i), (n, b, j), (2 * n, c, k)],
+            |(first, chunk, slot)| {
+                *slot = chunk.chunks_exact_mut(stride).enumerate().try_fold(true, |ok, (i, row)| {
+                    fill(first + i, row)?;
+                    Ok(ok & finite_f32(row))
+                });
+            },
+        );
+        let [a, b, c] = status;
+        Ok(Self::seal(pixels, a? & b? & c?))
     }
 
     /// Parallel row fill + finite validation while rows stay L1-hot, using the
@@ -147,6 +180,11 @@ impl ExportInput {
     pub fn all_finite(&self) -> bool { self.finite }
     pub fn into_pixels(self) -> Vec<f32> { self.pixels }
     pub fn capacity(&self) -> usize { self.pixels.capacity() }
+    pub fn cpu_data(&self) -> Option<&[f32]> {
+        (self.pixels.len() == self.samples).then_some(&self.pixels)
+    }
+    pub fn len(&self) -> usize { self.samples }
+    pub fn is_empty(&self) -> bool { self.samples == 0 }
 }
 
 #[cfg(test)]
@@ -225,8 +263,19 @@ pub trait FrontBoxPass {
     fn run_checked(&mut self, input: &ExportInput, extent: [u32; 2],
         checkpoint: &mut dyn FnMut() -> bool) -> Option<ImageBuf> {
         if !input.all_finite() { return None; }
-        self.run(input, extent, checkpoint)
+        self.run(input.cpu_data()?, extent, checkpoint)
     }
+
+    /// Export callers that admitted an additional mapped plane may keep
+    /// the most recently completed exact strip until the next submission.
+    fn supports_delayed_exact(&self) -> bool { false }
+
+    /// None on failure. The first submission is a successful empty result.
+    /// Every later call yields the preceding strip in order.
+    fn queue_exact(&mut self, _data: &[f32], _input: Option<&ExportInput>, _extent: [u32; 2],
+        _checkpoint: &mut dyn FnMut() -> bool) -> Option<Option<ImageBuf>> { None }
+
+    fn finish_exact(&mut self) -> Option<ImageBuf> { None }
 
     /// Optional per-strip raw maximum produced alongside exact boxes on dual passes.
     fn last_strip_maximum(&self) -> Option<f32> { None }
@@ -234,6 +283,10 @@ pub trait FrontBoxPass {
     /// Switch a dual max+exact-boxes pass to max-only once highlights exceed threshold.
     fn set_boxes_needed(&mut self, _needed: bool) {}
 }
+
+pub type GaussianSeries<'a> = Box<dyn FnOnce(
+    &[f32], &mut dyn FnMut() -> bool, &mut dyn FnMut(&[f32]),
+) -> bool + 'a>;
 
 /// Compute backend abstraction. Each method corresponds to a GPU-friendly
 /// operation in the film simulation pipeline.
@@ -250,6 +303,12 @@ pub trait ComputeBackend: Send + Sync {
     /// serial Gaussian components. No work until the first invocation.
     fn gaussian_blur_session<'a>(&'a self, _img: &'a ImageBuf)
         -> Option<Box<dyn FnMut(f32) -> ImageBuf + 'a>> { None }
+
+    /// Map complete Gaussian results in order. The consumer borrows one
+    /// f32 plane until it returns. A cancelled run drains queued work before
+    /// returning false. Empty or non-positive series use the scalar session.
+    fn gaussian_blur_series<'a>(&'a self, _img: &'a ImageBuf)
+        -> Option<GaussianSeries<'a>> { None }
 
     /// Serial components of a padded RGB tile. Each returned image contains
     /// exactly the requested [x, y, width, height] core. The support and edge
@@ -459,6 +518,19 @@ pub trait ComputeBackend: Send + Sync {
     fn try_preview_spatial_into(&self, _params: &FilmChainParams<'_>, _out: &mut PreviewOutput<'_>,
         _checkpoint: &mut dyn FnMut() -> bool) -> Option<()> { None }
 
+    /// The caller bounds the number of pending mappings independently of
+    /// ordinary synchronous tile working memory. A dropped ticket drains
+    /// the outstanding submission without publishing pixels.
+    fn try_export_pending<'a>(
+        &'a self, _params: &FilmChainParams<'_>, _core: [u32; 4], _input: &ExportInput,
+        _checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ExportSubmission<'a>> { None }
+
+    fn try_export_pending_capture<'a>(
+        &'a self, _params: &FilmChainParams<'_>, _core: [u32; 4], _input: &ExportInput,
+        _capture: &FilmDensityCapture, _checkpoint: &mut dyn FnMut() -> bool,
+    ) -> Option<ExportSubmission<'a>> { None }
+
     /// Only for FilmLog and an admitted on-device SDR finish. An
     /// implementation must return precisely the requested core or fail.
     fn try_export_rgb(
@@ -506,6 +578,8 @@ pub enum ChainImage<'a> {
     F64(&'a ImageBuf),
     /// Interleaved RGB f32, row-major, width*height*3 elements.
     F32(&'a [f32], u32, u32),
+    /// A sealed preupload whose samples may reside exclusively on the GPU.
+    Uploaded(&'a ExportInput, u32, u32),
     /// Validated full-frame view for the strided refined preview path only.
     Preview(PreviewInput<'a>),
 }
@@ -514,14 +588,14 @@ impl<'a> ChainImage<'a> {
     pub fn width(&self) -> u32 {
         match self {
             Self::F64(i) => i.width,
-            Self::F32(_, w, _) => *w,
+            Self::F32(_, w, _) | Self::Uploaded(_, w, _) => *w,
             Self::Preview(tile) => tile.rect()[2],
         }
     }
     pub fn height(&self) -> u32 {
         match self {
             Self::F64(i) => i.height,
-            Self::F32(_, _, h) => *h,
+            Self::F32(_, _, h) | Self::Uploaded(_, _, h) => *h,
             Self::Preview(tile) => tile.rect()[3],
         }
     }
@@ -533,8 +607,12 @@ impl<'a> ChainImage<'a> {
     pub fn f32_data(&self) -> Option<&'a [f32]> {
         match self {
             Self::F32(d, _, _) => Some(d),
+            Self::Uploaded(input, _, _) => input.cpu_data(),
             _ => None,
         }
+    }
+    pub fn is_f32(&self) -> bool {
+        matches!(self, Self::F32(..) | Self::Uploaded(..))
     }
     /// The f64 working image, when the input is in that form.
     pub fn f64_image(&self) -> Option<&'a ImageBuf> {
@@ -604,11 +682,60 @@ pub struct SpectralGrid {
     pub high: [f32; 3],
 }
 
+/// A mapping borrowed from one backend and completed on the submitting
+/// thread, keeping its device health and scratch accounting intact.
+#[must_use]
+pub struct ExportSubmission<'a> {
+    resolve: Option<Box<dyn FnOnce(bool, Option<&mut FilmDensityCapture>) -> Option<ExportRgb> + 'a>>,
+}
+impl ExportSubmission<'_> {
+    pub fn finish(mut self) -> Option<ExportRgb> {
+        self.resolve.take()?(true, None)
+    }
+    pub fn finish_capture(mut self, capture: &mut FilmDensityCapture) -> Option<ExportRgb> {
+        capture.result = None;
+        self.resolve.take()?(true, Some(capture))
+    }
+}
+impl Drop for ExportSubmission<'_> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.resolve.take() {
+            // A second panic during unwinding would abort the process.
+            // SubmittedWork still retires the device on uncertain completion.
+            if std::thread::panicking() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel(false, None)));
+            } else {
+                let _ = cancel(false, None);
+            }
+        }
+    }
+}
+
+/// Immutable profile inputs. A cache can only use this generation for data
+/// borrowed from these exact private copies. Unrelated caller-owned arrays
+/// (even at an allocator-reused address) always take the byte-checked path.
+#[derive(Default)]
+pub struct PreparedGpuTables {
+    tc: Option<spektrafilm_math::spectral::TcLut>,
+    cmax: Option<Vec<f64>>,
+    #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
+    generation: std::sync::Arc<()>,
+}
+impl PreparedGpuTables {
+    pub fn new(tc: Option<&spektrafilm_math::spectral::TcLut>, cmax: Option<&[f64]>) -> Self {
+        Self { tc: tc.cloned(), cmax: cmax.map(<[f64]>::to_vec), ..Self::default() }
+    }
+
+    pub fn tc_lut(&self) -> Option<&spektrafilm_math::spectral::TcLut> { self.tc.as_ref() }
+    pub fn cmax(&self) -> Option<&[f64]> { self.cmax.as_deref() }
+}
+
 /// All inputs to the GPU-resident film chain. Bundled into a struct so the
 /// trait method stays object-safe and adding more optional stages (halation,
 /// DIR couplers, …) doesn't churn every callsite.
 #[derive(Clone)]
 pub struct FilmChainParams<'a> {
+    pub prepared_tables: Option<&'a PreparedGpuTables>,
     pub print_grid: Option<SpectralGrid>,
     pub scan_grid: Option<SpectralGrid>,
     pub neutral_media: Option<NeutralMediaGpuParams>,

@@ -36,7 +36,7 @@ internal object HeicGridSpool {
                     check(dx>=0 && dy>=0 && dx.toLong()+dw<=info.displayWidth && dy.toLong()+dh<=info.displayHeight)
                     val size=Math.multiplyExact(Math.multiplyExact(dw,dh),12)
                     val buffer=scratch?.takeIf{it.capacity()>=size}
-                        ?: ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN).also {scratch=it}
+                        ?: ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN).also {scratch=it}
                     buffer.clear()
                     job[dev.filmroom.diagnostics.ImportObservation]?.memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.HEIC_PLATFORM
                     backend.decode(tile.file,tile.info,job).use { pixels ->
@@ -56,23 +56,29 @@ internal object HeicGridSpool {
                     }
                     // Release this tile's platform Bitmap before writing/decoding another tile.
                     job[dev.filmroom.diagnostics.ImportObservation]?.memoryStage=dev.filmroom.diagnostics.ImportMemoryStage.HEIC_SPOOL
-                    val bytes=buffer.array();val rowBytes=dw*12
-                    if(dw==info.displayWidth) {
+                    // Positional writes avoid seek + write and a heap-to-
+                    // native copy per row. Single-column tiles stay contiguous.
+                    val rows=if(dw==info.displayWidth)1 else dh
+                    val stride=if(rows==1)size else dw*12
+                    for(y in 0 until rows) {
                         job.ensureActive()
-                        output.seek(dy.toLong()*rowBytes)
-                        output.write(bytes,0,size)
-                        written+=size
-                    } else repeat(dh) { y ->
-                        job.ensureActive()
-                        val offset=((dy+y).toLong()*info.displayWidth+dx)*12
-                        check(offset>=0 && offset+rowBytes<=expected)
-                        output.seek(offset);output.write(bytes,y*rowBytes,rowBytes);written+=rowBytes
+                        var offset=((dy+y).toLong()*info.displayWidth+dx)*12
+                        check(offset>=0 && offset+stride<=expected)
+                        buffer.limit((y+1)*stride)
+                        buffer.position(y*stride)
+                        while(buffer.hasRemaining()) {
+                            val bytes=output.channel.write(buffer,offset)
+                            if(bytes<=0)throw IOException("Incomplete HEIF grid row")
+                            offset+=bytes
+                            written+=bytes
+                        }
                     }
                 }
             }
             job.ensureActive()
             check(written==expected)
-            output.fd.sync()
+            // One data barrier for the persisted source, independent of the tile count.
+            output.channel.force(false)
         }
         if(target.length()!=expected)throw IOException("Incomplete HEIF grid source")
     }

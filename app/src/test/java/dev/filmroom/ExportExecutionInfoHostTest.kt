@@ -69,6 +69,27 @@ class ExportExecutionInfoHostTest {
         assertEquals(info.typedFields(), SafeInfo.parse(info.fields()).typedFields())
         assertTrue(SafeInfo.parse(mapOf("exportReadMs" to "Infinity")).typedFields().isEmpty())
     }
+    @Test fun bindGroupRateIncludesUncacheableRequestsAndRejectsMalformedEvidence() {
+        fun read(values:String):SafeInfo {
+            val packet=result(JSONObject())
+            packet.getJSONObject("metrics").getJSONObject("gpu").put("bindGroups",org.json.JSONArray(values))
+            return ExportExecutionInfo.fromNativeResult(packet)
+        }
+        val info=read("[1000,100,816]")
+        val typed=info.typedFields()
+        assertEquals(1000L,typed["gpuBindRequests"])
+        assertEquals(100L,typed["gpuBindUncacheable"])
+        assertEquals(816L,typed["gpuBindHits"])
+        assertEquals(84L,typed["gpuBindMisses"])
+        assertEquals(81.6,typed["gpuBindHitPct"])
+        assertEquals(typed,SafeInfo.parse(info.fields()).typedFields())
+        assertNull(read("[0,0,0]").typedFields()["gpuBindHitPct"])
+        for(invalid in listOf("[1,1,1]","[-1,0,0]","[2,1]","[2,0,1,2]","[2,0,1.5]","[2,0,\"1\"]","[1800000001,0,0]")) {
+            assertNull(invalid,read(invalid).gpuBindGroups)
+        }
+        assertNull(ExportExecutionInfo.fromNativeResult(result(JSONObject())).gpuBindGroups)
+        assertNull(SafeInfo.parse(mapOf("gpuBindHitPct" to "100.0")).gpuBindGroups)
+    }
     @Test fun missingExecutionNeverInventsParallelUse() {
         val info=ExportExecutionInfo.fromNativeResult(JSONObject().put("gpu",JSONObject().put("active",false)))
         assertNull(info.exportPoolStatus);assertNull(info.exportWorkers);assertEquals(false,info.gpuActive)

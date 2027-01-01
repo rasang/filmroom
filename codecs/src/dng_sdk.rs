@@ -30,11 +30,17 @@ use std::{
 const MIB: u64 = 1024 * 1024;
 /// Fixed native overhead outside SDK pixel buffers (tables, tiles, XMP, libjxl).
 const BASE: u64 = 32 * MIB;
-fn worker_threads() -> u32 {
+fn worker_threads(b: &Budget) -> u32 {
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6) as u32)
+        .map(|n| n.get().clamp(2, if b.memory_budget_mi_b >= 128 { 8 } else { 6 }) as u32)
         .unwrap_or(2)
 }
+// Reserve additional non-spillable tile and stack space for cores seven
+// and eight. Large Lensfun source tiles are accounted separately by plan_buffers.
+fn fixed_bytes(threads: u32) -> u64 {
+    BASE + u64::from(threads.saturating_sub(6)) * 4 * MIB
+}
+
 pub const DEVELOPMENT_POLICY: &str = "Adobe DNG SDK 1.7.1 build 2802: stage1-3 + dng_render camera profile, \
 BaselineExposure; linear sRGB float, no tone curve, no shadow ramp, headroom-v1";
 pub const DEVELOPMENT_POLICY_LENSFUN: &str = "Adobe DNG SDK 1.7.1 build 2802 + lensfun-v3: stage1-3 + dng_render \
@@ -536,7 +542,7 @@ fn padded_buf(w: u32, h: u32, planes: u64, pix: u64) -> u64 {
 /// against `BudgetAllocator` (blocks >= 4 MiB either fit wholly in the
 /// remaining heap share or spill to a cache file).
 /// Returns `(peak_heap_used, peak_disk_spill)`.
-fn plan_buffers(info: &Info, lensfun_warp: bool, heap: u64) -> (u64, u64) {
+fn plan_buffers(info: &Info, lensfun_warp: bool, heap: u64, threads: u32) -> (u64, u64) {
     let float = info.sample_format == 3;
     let pix = if float { 4 } else { 2 };
     let raw_planes = if info.is_cfa != 0 { 1 } else { info.color_planes.max(1) as u64 };
@@ -607,7 +613,7 @@ fn plan_buffers(info: &Info, lensfun_warp: bool, heap: u64) -> (u64, u64) {
         // Lensfun warp may also hold up to one certified <=8.5 MiB tile buffer per worker.
         let (mut ht, mut dt) = (0u64, 0u64);
         if lensfun_warp {
-            for _ in 0..worker_threads() {
+            for _ in 0..threads {
                 let (h, d) = place(9 * MIB, heap - h3 - hw - ht);
                 ht += h;
                 dt += d;
@@ -624,21 +630,21 @@ fn plan_buffers(info: &Info, lensfun_warp: bool, heap: u64) -> (u64, u64) {
     (peak_heap, peak_spill)
 }
 
-fn admit(info: &Info, probe: &Probe, lensfun_warp: bool, b: &Budget) -> Result<Admission> {
+fn admit(info: &Info, probe: &Probe, lensfun_warp: bool, b: &Budget, threads: u32) -> Result<Admission> {
     let memory = b
         .memory_budget_mi_b
         .checked_mul(MIB)
         .filter(|m| (BASE..=4096 * MIB).contains(m))
         .ok_or_else(|| err("MEMORY_BUDGET", "admission"))?;
-    let heap = memory - BASE;
-    let (peak_heap, spill) = plan_buffers(info, lensfun_warp, heap);
+    let heap = memory - fixed_bytes(threads);
+    let (peak_heap, spill) = plan_buffers(info, lensfun_warp, heap, threads);
     let disk = probe.output_bytes + spill;
     if b.disk_budget_bytes < disk {
         return Err(err("DISK_BUDGET", "admission"));
     }
     Ok(Admission {
         memory_budget_bytes: memory,
-        estimated_peak_bytes: BASE + peak_heap,
+        estimated_peak_bytes: fixed_bytes(threads) + peak_heap,
         required_disk_bytes: disk,
         strip_rows: 64,
     })
@@ -657,7 +663,7 @@ pub fn probe(input: &Path, b: &Budget, metadata_only: bool) -> Result<(Probe, Op
     let admission = if metadata_only {
         None
     } else {
-        Some(admit(&info, &probe, lensfun_warp, b)?)
+        Some(admit(&info, &probe, lensfun_warp, b, worker_threads(b))?)
     };
     Ok((probe, admission))
 }
@@ -683,17 +689,18 @@ pub fn decode(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "probe"));
     }
+    let threads = worker_threads(b);
     let parse_heap = b
         .memory_budget_mi_b
         .saturating_mul(MIB)
-        .saturating_sub(BASE)
+        .saturating_sub(fixed_bytes(threads))
         .max(BASE);
-    let (info, handle) = open_for_decode(input, parse_heap, cancel, worker_threads(), b.profile_corrections)?;
+    let (info, handle) = open_for_decode(input, parse_heap, cancel, threads, b.profile_corrections)?;
     let bytes = input_len(input)?;
     let lensfun = b.profile_corrections.then(|| qualify_lensfun(input, &info, bytes)).flatten();
     let lensfun_warp = lensfun.as_ref().is_some_and(|p| p.has_warp);
     let probe = probe_of(&info, bytes, b.profile_corrections, lensfun.as_ref());
-    let admission = admit(&info, &probe, lensfun_warp, b)?;
+    let admission = admit(&info, &probe, lensfun_warp, b, threads)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "admission"));
     }
@@ -716,7 +723,7 @@ pub fn decode(
     }
     let dir = c_path(scratch)?;
     let mut result = blank();
-    let heap = admission.memory_budget_bytes - BASE;
+    let heap = admission.memory_budget_bytes - fixed_bytes(threads);
     let disk = b.disk_budget_bytes - probe.output_bytes;
 
     let lf_context = lensfun.as_ref().filter(|p| p.has_vignette || p.has_warp).map(|plan| LensfunContext {
@@ -764,6 +771,32 @@ mod tests {
     fn fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
     }
+    #[test]
+    fn eight_workers_account_for_heap_and_lensfun_tiles_on_fifty_megapixels() {
+        let mut info = blank();
+        info.width = 6144;
+        info.height = 8192;
+        info.encoded_width = info.width;
+        info.encoded_height = info.height;
+        info.active_w = info.width;
+        info.active_h = info.height;
+        info.crop_w = info.width;
+        info.crop_h = info.height;
+        info.is_cfa = 1;
+        info.color_planes = 3;
+        info.bits_per_sample = 16;
+        assert_eq!(fixed_bytes(6), 32 * MIB);
+        assert_eq!(fixed_bytes(8), 40 * MIB);
+        for budget in [128, 192, 256, 512] {
+            let memory = budget * MIB;
+            let available = memory - fixed_bytes(8);
+            let (heap, spill) = plan_buffers(&info, true, available, 8);
+            let stage3 = padded_buf(info.width, info.height, 3, 2);
+            assert!(heap + fixed_bytes(8) <= memory);
+            assert!(heap + spill >= 2 * stage3 + 8 * 9 * MIB);
+        }
+    }
+
     #[test]
     fn decodes_fixture_to_linear_float_rgb() {
         let input = fixture("RGGB.dng");

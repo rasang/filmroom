@@ -166,12 +166,8 @@ pub fn compute_tc_lut_controlled(spectra_lut: &SpectraLut, sensitivity: &[[f64; 
 
     // Parallelize independent rows only. A wavelength reduction stays
     // scalar, in source order, including on the no-window path.
-    // Picker and export jobs already run under their own worker limit.
-    let bands = if rayon::current_thread_index().is_some() {
-        spektrafilm_gpu::PreviewBands::default()
-    } else {
-        spektrafilm_gpu::PreviewBands::for_pixels(data.len().saturating_mul(n_wl))
-    };
+    // This fixed pool is independent of the Rayon export coordinator.
+    let bands = spektrafilm_gpu::PreviewBands::for_pixels(data.len().saturating_mul(n_wl));
     let rows = if bands.stripes() > 1 { 8 } else { 1 };
     let wave = rows * bands.stripes().max(1);
     for (k, chunk) in data.chunks_mut(wave * size.max(1) * channels).enumerate() {
@@ -352,12 +348,8 @@ pub fn compute_tc_lut_with_window_controlled(
             dst[base + 2] = s2;
         }
     };
-    // Picker and export jobs already run under their own worker limit.
-    let bands = if rayon::current_thread_index().is_some() {
-        spektrafilm_gpu::PreviewBands::default()
-    } else {
-        spektrafilm_gpu::PreviewBands::for_pixels(n_pix.saturating_mul(n_wl))
-    };
+    // This fixed pool is independent of the Rayon export coordinator.
+    let bands = spektrafilm_gpu::PreviewBands::for_pixels(n_pix.saturating_mul(n_wl));
     let stripes = bands.stripes();
     if stripes > 1 && n_pix >= 64 * stripes {
         // 1,024 pixels per worker keeps a bounded cancellation interval

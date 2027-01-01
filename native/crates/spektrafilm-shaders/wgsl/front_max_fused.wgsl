@@ -13,7 +13,7 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> rgb_in: array<f32>;        // [H*W*3]
-@group(0) @binding(2) var<storage, read> tc_lut: array<f32>;        // [size*size*3] or [size*size]
+@group(0) @binding(2) var<storage, read> tc_lut: array<vec4<f32>>; // RGB0, or four consecutive mono values
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>;     // [ceil(H*W / 2048)]
 
 var<workgroup> scratch: array<u32, 256>;
@@ -28,32 +28,36 @@ fn mitchell_outer(u: f32) -> f32 {
 
 fn sample_row_rgb(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> vec3<f32> {
     let r = y * params.lut_size;
-    let i0 = (r + x0) * 3u;
-    let i1 = (r + x1) * 3u;
-    let i2 = (r + x2) * 3u;
-    let i3 = (r + x3) * 3u;
-    return wx.x * vec3<f32>(tc_lut[i0], tc_lut[i0 + 1u], tc_lut[i0 + 2u])
-         + wx.y * vec3<f32>(tc_lut[i1], tc_lut[i1 + 1u], tc_lut[i1 + 2u])
-         + wx.z * vec3<f32>(tc_lut[i2], tc_lut[i2 + 1u], tc_lut[i2 + 2u])
-         + wx.w * vec3<f32>(tc_lut[i3], tc_lut[i3 + 1u], tc_lut[i3 + 2u]);
+    let i0 = r + x0;
+    let i1 = r + x1;
+    let i2 = r + x2;
+    let i3 = r + x3;
+    return wx.x * tc_lut[i0].xyz
+         + wx.y * tc_lut[i1].xyz
+         + wx.z * tc_lut[i2].xyz
+         + wx.w * tc_lut[i3].xyz;
+}
+
+fn mono_at(i: u32) -> f32 {
+    return tc_lut[i >> 2u][i & 3u];
 }
 
 fn sample_row_mono(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) -> f32 {
     let r = y * params.lut_size;
-    return wx.x * tc_lut[r + x0]
-         + wx.y * tc_lut[r + x1]
-         + wx.z * tc_lut[r + x2]
-         + wx.w * tc_lut[r + x3];
+    return wx.x * mono_at(r + x0)
+         + wx.y * mono_at(r + x1)
+         + wx.z * mono_at(r + x2)
+         + wx.w * mono_at(r + x3);
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
     let size_i = i32(params.lut_size);
     if size_i < 2 {
         if params.mono != 0u {
-            let v = tc_lut[0];
+            let v = tc_lut[0].x;
             return vec3<f32>(v, v, v);
         }
-        return vec3<f32>(tc_lut[0], tc_lut[1], tc_lut[2]);
+        return tc_lut[0].xyz;
     }
     let max_xy = f32(size_i - 1);
     let xf = select(0.0, min(lut_x, max_xy), lut_x > 0.0);
