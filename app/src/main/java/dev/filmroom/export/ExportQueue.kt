@@ -646,13 +646,17 @@ class ExportQueue internal constructor(private val context:Context,private val p
                 val version=if(cold)SourceVersion.capture(sourceSnapshot) else null
                 val initialKey=if(cold)ExportSnapshotCopy.fileKey(sourceSnapshot) else null
                 val initialTime=if(cold)sourceSnapshot.lastModified() else 0L
-                val lookupDigest=if(cold) {
+                // Only a trustworthy change stamp can prove that the bytes
+                // hashed in parallel are the bytes actually rendered. On
+                // coarse providers take the first digest *before* rendering.
+                val eagerDigest=if(version!=null) {
                     coldDigest=CoroutineScope(cacheJob).async(Dispatchers.IO) {
                         val worker=currentCoroutineContext()
                         optionalCache { validatedDigest(worker) }
                     }
                     null
                 } else optionalCache { if(presentation!=null)validatedDigest(cacheJob) else null }
+                val lookupDigest=if(cold)null else eagerDigest
                 fun stillMatches(digest:String):Boolean {
                     cacheJob.ensureActive()
                     if(version!=null)return version==SourceVersion.capture(sourceSnapshot)
@@ -895,7 +899,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     timing.elapsed(ExportStageTime.COMPOSE,composeStarted)
                     tailWork?.finish("compose")
                 }
-                val sourceDigest=if(initial.format==ExportFormat.PNG)coldDigest?.await() ?: lookupDigest else lookupDigest
+                val sourceDigest=if(initial.format==ExportFormat.PNG)coldDigest?.await() ?: eagerDigest else lookupDigest
                 if(!initial.parameters.preImagingBorder && initial.format==ExportFormat.PNG && sourceDigest!=null && (initial.inputKind=="LINEAR" || freshlyPreparedInput))optionalCache {
                     val completion=processing.completedEncodedReuseIdentity() ?: return@optionalCache null
                     if(processing.encodedReuseIdentity(initial.width,initial.height,initial.parameters)!=completion.identity)return@optionalCache null
@@ -947,7 +951,7 @@ class ExportQueue internal constructor(private val context:Context,private val p
                     sdrCeiling=sdrCeiling,
                     hdrPhotoMask=hdrPhotoMask,
                     onEncodedPayload={encoded->
-                        val sourceDigest=coldDigest?.await() ?: lookupDigest
+                        val sourceDigest=coldDigest?.await() ?: eagerDigest
                         // Old prepared spools/checkpoint resumes are not certified as a new
                         // decoding of source.image. Direct LINEAR is itself content-hashed.
                         // Reject an impossible payload before a second, potentially
@@ -986,15 +990,15 @@ class ExportQueue internal constructor(private val context:Context,private val p
             // lock as cancel before thumbnail/cleanup can observe a CANCELLED record and
             // delete its retained source and clean still. Cosmetic tail work is not cancellable.
             withContext(NonCancellable+Dispatchers.IO) {
+                // A terminal job may lose its snapshot during startup cleanup.
+                // Finish the retained source before publishing that state.
+                val history=historyPreview
+                history?.join()
+                if(history==null || history.isCancelled || !history.await())populateDeferredSourcePreview(dir, initial, timing)
                 synchronized(activeLock) { update{it.copy(state=ExportJobState.COMPLETED)} }
                 outcome=Outcome.SUCCESS
                 timing.completed()
                 tailWork?.finish("publish")
-                // Active jobs cannot be deleted by history operations. Drain
-                // optional preview reads before releasing the durable snapshot.
-                val history=historyPreview
-                history?.join()
-                if(history==null || history.isCancelled || !history.await())populateDeferredSourcePreview(dir, initial, timing)
                 store.get(id)?.mediaUri?.let { uri->
                     val diagnostic=Diagnostics.begin(Operation.FINAL_PREVIEW,diagnosticContext.enrich(SafeInfo()))
                     val saved=timing.measure(ExportStageTime.FINAL_THUMBNAIL) {

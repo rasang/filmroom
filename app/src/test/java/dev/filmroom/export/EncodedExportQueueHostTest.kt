@@ -330,9 +330,15 @@ class EncodedExportQueueHostTest {
             }
         }
         val root=f.queue.store.root
+        // Recover each job independently. Failure to restore the backup
+        // would let the first completed job delete the second job's input.
+        val legacy=f.queue.store.directory(jobs.last().id)
+        val manifest=File(legacy,"manifest.json")
+        assertTrue(manifest.renameTo(File(legacy,"manifest.json.bak")))
         assertEquals(setOf(spool.name),ExportJobStore.retainedBorrowedSpools(root) { dir,name ->
             RawDevelopmentCache.retainForExport(dir,File(sourceDir,name))
         })
+        assertTrue(manifest.isFile)
         // A restored editor source has no readers of its own. Reopening the queue
         // is idempotent and must not release another job's persistent pin.
         val source=PhotoSource(f.source.localFile,"private","image/dng",2,2,6,linearFile=spool)
@@ -396,9 +402,10 @@ class EncodedExportQueueHostTest {
         val digestStarted = CompletableDeferred<Unit>()
         val rendered=java.util.concurrent.CountDownLatch(1)
         val digestTimedOut=java.util.concurrent.atomic.AtomicBoolean()
+        var reliableStamp=false
         val f = setup {
             digestStarted.complete(Unit)
-            if(!rendered.await(5,java.util.concurrent.TimeUnit.SECONDS))digestTimedOut.set(true)
+            if(reliableStamp && !rendered.await(5,java.util.concurrent.TimeUnit.SECONDS))digestTimedOut.set(true)
             0L
         }
         var digestOverlapped=false
@@ -409,6 +416,7 @@ class EncodedExportQueueHostTest {
         val dir = f.queue.store.directory(job.id)
         check(dir.mkdirs())
         RandomAccessFile(File(dir, "source.rgb"), "rw").use { it.setLength(1024L * 1024 * 12) }
+        reliableStamp=SourceVersion.capture(File(dir,"source.rgb"))!=null
         File(dir, "input.rgb").writeBytes(ByteArray(48))
         f.queue.store.update(job)
         if(seedDifferentRecipe) {
