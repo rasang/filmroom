@@ -40,6 +40,12 @@ impl DeviceTables {
         self.entries.lock().unwrap().get(slot).map(|entry| entry.buffer.clone())
     }
 
+    #[cfg(all(test, not(feature = "resource-audit")))]
+    pub(super) fn test_owned(&self, slot: &str, t: &crate::PreparedGpuTables) -> bool {
+        self.entries.lock().unwrap().get(slot).and_then(|entry| entry.generation.as_ref())
+            .is_some_and(|v| v.ptr_eq(&std::sync::Arc::downgrade(&t.generation)))
+    }
+
     #[cfg(not(feature = "resource-audit"))]
     fn snapshot(&self, slot: &'static str) -> Option<Entry> {
         // Snapshot all parts of a generation atomically. Do byte comparisons,
@@ -59,17 +65,39 @@ impl DeviceTables {
         (entry.bytes.as_slice() == key).then(|| self.found(slot, entry))
     }
 
+    fn generation(
+        owner: Option<&crate::PreparedGpuTables>, slot: &'static str, key: &[u8],
+    ) -> Option<std::sync::Weak<()>> {
+        #[cfg(not(feature = "resource-audit"))]
+        { owner.filter(|o| o.owns_profile_key(slot, key)).map(|o| std::sync::Arc::downgrade(&o.generation)) }
+        #[cfg(feature = "resource-audit")]
+        { let _ = (owner, slot, key); None }
+    }
+
+    // Only the band or curve payload is immutable. Always compare the
+    // dynamic LUT header (normalization, bounds, size, preflash, etc.).
     #[cfg(not(feature = "resource-audit"))]
-    fn find_parts(&self, slot: &'static str, parts: &[&[u8]]) -> Option<AuditBuffer> {
+    fn find_profile(
+        &self, slot: &'static str, header: &[u8], key: &[u8], generation: &Option<std::sync::Weak<()>>,
+    ) -> Option<AuditBuffer> {
         let entry = self.snapshot(slot)?;
-        let mut rest = entry.bytes.as_slice();
-        for part in parts { rest = rest.strip_prefix(*part)?; }
-        rest.is_empty().then(|| self.found(slot, entry))
+        let tail = entry.bytes.strip_prefix(header)?;
+        if tail.len() != key.len() { return None; }
+        if !generation.as_ref().zip(entry.generation.as_ref()).is_some_and(|(a, b)| a.ptr_eq(b)) {
+            if tail != key { return None; }
+            if generation.is_some() {
+                let mut map = self.entries.lock().unwrap();
+                if let Some(current) = map.get_mut(slot).filter(|v| v.buffer == entry.buffer) {
+                    current.generation = generation.clone();
+                }
+            }
+        }
+        Some(self.found(slot, entry))
     }
 
     #[cfg(not(feature = "resource-audit"))]
-    fn remember(&self, slot: &'static str, key: Vec<u8>, buffer: &AuditBuffer) {
-        let next = Entry { bytes: std::sync::Arc::new(key), buffer: buffer.clone(), generation: None };
+    fn remember(&self, slot: &'static str, key: Vec<u8>, buffer: &AuditBuffer, generation: Option<std::sync::Weak<()>>) {
+        let next = Entry { bytes: std::sync::Arc::new(key), buffer: buffer.clone(), generation };
         let retired = self.entries.lock().unwrap().insert(slot, next);
         drop(retired);
         super::export_tiles::track_table(&self.device, slot, buffer);
@@ -123,10 +151,6 @@ impl DeviceTables {
     }
 
     #[cfg(feature = "resource-audit")]
-    fn find(&self, _: &'static str, _: &[u8]) -> Option<AuditBuffer> {
-        None
-    }
-    #[cfg(feature = "resource-audit")]
     pub(super) fn find_any(
         &self,
         _: &[&'static str],
@@ -135,11 +159,11 @@ impl DeviceTables {
         None
     }
     #[cfg(feature = "resource-audit")]
-    fn find_parts(&self, _: &'static str, _: &[&[u8]]) -> Option<AuditBuffer> {
+    fn find_profile(&self, _: &'static str, _: &[u8], _: &[u8], _: &Option<std::sync::Weak<()>>) -> Option<AuditBuffer> {
         None
     }
     #[cfg(feature = "resource-audit")]
-    fn remember(&self, _: &'static str, _: Vec<u8>, _: &AuditBuffer) {}
+    fn remember(&self, _: &'static str, _: Vec<u8>, _: &AuditBuffer, _: Option<std::sync::Weak<()>>) {}
 
     /// The conversion closure is deliberately lazy for the large f64 Hanatos table.
     pub(super) fn upload(
@@ -148,6 +172,20 @@ impl DeviceTables {
         key: &[u8],
         create: impl FnOnce() -> AuditBuffer,
     ) -> AuditBuffer {
+        self.upload_profile(None, slot, key, create)
+    }
+
+    pub(super) fn upload_profile(
+        &self, owner: Option<&crate::PreparedGpuTables>, slot: &'static str,
+        key: &[u8], create: impl FnOnce() -> AuditBuffer,
+    ) -> AuditBuffer {
+        self.upload_with_header(owner, slot, &[], key, create)
+    }
+
+    fn upload_with_header(
+        &self, owner: Option<&crate::PreparedGpuTables>, slot: &'static str,
+        header: &[u8], key: &[u8], create: impl FnOnce() -> AuditBuffer,
+    ) -> AuditBuffer {
         let limit = match slot {
             "tc_lut" | "tc_lut_mono" => 1024 * 1024,
             "gamut_cmax" => 512 * 1024,
@@ -155,46 +193,21 @@ impl DeviceTables {
             "film_curves" | "print_curves" | "dir_density_curves_0" | "grain_layers_layers" => 64 * 1024,
             _ => 32 * 1024,
         };
-        if key.len() > limit {
+        if header.len().saturating_add(key.len()) > limit {
             return create();
         }
-        if let Some(buffer) = self.find(slot, key) {
+        let generation = Self::generation(owner, slot, key);
+        if let Some(buffer) = self.find_profile(slot, header, key, &generation) {
             return buffer;
         }
         let buffer = create();
-        self.remember(slot, key.to_vec(), &buffer);
-        buffer
-    }
-
-    pub(super) fn upload_parts(
-        &self,
-        slot: &'static str,
-        parts: &[&[u8]],
-        create: impl FnOnce() -> AuditBuffer,
-    ) -> AuditBuffer {
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let limit = match slot {
-            "scan_mono1d" => 64 * 1024,
-            _ => 32 * 1024,
-        };
-        if total > limit {
-            return create();
-        }
-        if let Some(buffer) = self.find_parts(slot, parts) {
-            return buffer;
-        }
-        let buffer = create();
-        let mut key = Vec::with_capacity(total);
-        for part in parts {
-            key.extend_from_slice(part);
-        }
-        self.remember(slot, key, &buffer);
+        self.remember(slot, [header, key].concat(), &buffer, generation);
         buffer
     }
 
     pub(super) fn complete(&self, pending: Vec<PendingGrid>) {
-        for PendingGrid { slot, key, buffer } in pending {
-            self.remember(slot, key, &buffer);
+        for PendingGrid { slot, key, buffer, generation } in pending {
+            self.remember(slot, key, &buffer, generation);
         }
     }
 }
@@ -202,6 +215,7 @@ impl DeviceTables {
 // A miss must not publish a table from an unsubmitted/cancelled encoder.
 // Hits may be used while a different render replaces the same device slot.
 pub(super) struct PendingGrid {
+    generation: Option<std::sync::Weak<()>>,
     slot: &'static str,
     key: Vec<u8>,
     buffer: AuditBuffer,
@@ -223,9 +237,165 @@ struct Params {
     bw: [f32; 4],
 }
 
-pub(super) enum Projection<'a> {
+// A cache hit requires strong, immutable ownership of every source vector. In
+// particular the same table generation can be passed alongside a modified
+// FilmChainParams clone. Identity checks here must still reject that clone.
+#[derive(Default)]
+pub(crate) struct ConvertedProfile {
+    film_uniform: std::sync::OnceLock<bool>,
+    print_uniform: std::sync::OnceLock<bool>,
+    grain_mono: std::sync::OnceLock<bool>,
+    print: std::sync::OnceLock<Spectrum>,
+    scan: std::sync::OnceLock<Spectrum>,
+}
+
+const WL: usize = spektrafilm_math::spectral::CMF_X.len();
+pub(super) struct Spectrum {
+    pub(super) dyes: super::SmallF32Buf<{ WL * 3 }>,
+    pub(super) base: super::SmallF32Buf<WL>,
+    pub(super) light: super::SmallF32Buf<WL>,
+    pub(super) sensitivity: super::SmallF32Buf<{ WL * 3 }>,
+    bands: [[f32; 8]; WL],
+    valid: bool,
+    print: bool,
+    #[cfg(not(feature = "resource-audit"))]
+    pub(super) mono_channel_mode: u32,
+}
+
+impl Spectrum {
+    pub(super) fn new(
+        cd: &[[f64; 3]], bd: &[f64], light: &[f64], sensitivity: Option<&[[f64; 3]]>,
+    ) -> Self {
+        use spektrafilm_math::spectral::{CMF_X, CMF_Y, CMF_Z};
+        use super::SmallF32Buf;
+        let (dyes, base) = super::sanitize_spectral_inputs_stack(cd, bd, cd.len());
+        let light = SmallF32Buf::<WL>::from_values(light.len(), light.iter().map(|&v| v as f32));
+        let print = sensitivity.is_some();
+        let sens = sensitivity.unwrap_or_default();
+        let sensitivity = SmallF32Buf::<{ WL * 3 }>::from_values(sens.len() * 3,
+            sens.iter().flatten().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }));
+        let mut bands = [[0.0; 8]; WL];
+        let mut valid = (2..=WL).contains(&cd.len()) && light.as_slice().len() >= cd.len()
+            && (!print || sens.len() >= cd.len());
+        if valid {
+            for (i, band) in bands[..cd.len()].iter_mut().enumerate() {
+                let j = i * 3;
+                let d = &dyes.as_slice()[j..j + 3];
+                let xyz = [CMF_X[i], CMF_Y[i], CMF_Z[i]];
+                let r = if print { &sensitivity.as_slice()[j..j + 3] } else { &xyz };
+                *band = [d[0], d[1], d[2], base.as_slice()[i], r[0], r[1], r[2], light.as_slice()[i]];
+                valid &= band.iter().all(|x| x.is_finite());
+            }
+        }
+        Self {
+            dyes, base, light, sensitivity, bands, valid, print,
+            #[cfg(not(feature = "resource-audit"))]
+            mono_channel_mode: if cd.iter().all(|r| r[0] == r[1] && r[1] == r[2]) { 1 }
+                else if cd.iter().all(|r| r[1] == 0.0 && r[2] == 0.0) { 2 } else { 0 },
+        }
+    }
+
+    fn bands(&self, print: bool) -> Option<&[[f32; 8]]> {
+        (self.valid && print == self.print).then(|| &self.bands[..self.base.as_slice().len()])
+    }
+}
+
+impl crate::PreparedGpuTables {
+    pub(super) fn spectrum(&self, p: &crate::FilmChainParams<'_>, print: bool) -> Option<&Spectrum> {
+        let data = self.profile.as_ref()?;
+        let film = || std::ptr::eq(data.film_channel_density.as_slice(), p.film_channel_density)
+            && std::ptr::eq(data.film_base_density.as_slice(), p.film_base_density);
+        if print {
+            (film() && std::ptr::eq(data.print_illuminant.as_slice(), p.print_illuminant)
+                && std::ptr::eq(data.print_sens.as_slice(), p.print_sensitivity))
+                .then(|| self.converted.print.get_or_init(|| Spectrum::new(
+                    p.film_channel_density, p.film_base_density, p.print_illuminant, Some(p.print_sensitivity))))
+        } else {
+            if p.scan_film != data.scan_film || !std::ptr::eq(data.viewing_illu.as_slice(), p.viewing_illuminant) {
+                return None;
+            }
+            let (cd, bd) = if p.scan_film {
+                if !film() { return None; }
+                (p.film_channel_density, p.film_base_density)
+            } else {
+                if !std::ptr::eq(data.print_channel_density.as_slice(), p.print_channel_density)
+                    || !std::ptr::eq(data.print_base_density.as_slice(), p.print_base_density) { return None; }
+                (p.print_channel_density, p.print_base_density)
+            };
+            Some(self.converted.scan.get_or_init(|| Spectrum::new(cd, bd, p.viewing_illuminant, None)))
+        }
+    }
+
+    #[cfg(not(feature = "resource-audit"))]
+    fn owns_profile_key(&self, slot: &str, key: &[u8]) -> bool {
+        let Some(p) = self.profile.as_deref() else { return false; };
+        let owned = match slot {
+            "film_log_exp" | "dir_density_log_exp" => cast_slice(&p.film_log_exp),
+            "film_curves" => cast_slice(&p.film_curves_norm),
+            "print_log_exp" => cast_slice(&p.print_log_exp),
+            "print_curves" => cast_slice(&p.print_curves),
+            "dir_density_curves_0" => cast_slice(p.dir_curves.as_deref().unwrap_or_default()),
+            "grain_layers_axis" | "grain_layers_layers" => {
+                let Some(g) = p.grain.as_ref() else { return false; };
+                if slot == "grain_layers_axis" { cast_slice(&g.axis) } else { cast_slice(&g.layers) }
+            }
+            "print_bands" | "scan_bands" | "print_pchip" | "scan_pchip" | "scan_mono1d" => {
+                let spectrum = if slot.starts_with("print_") { &self.converted.print } else { &self.converted.scan };
+                let Some(bands) = spectrum.get().and_then(|s| s.bands(s.print)) else { return false; };
+                cast_slice(bands)
+            }
+            "film_cd" | "film_bd" | "print_illu" | "print_sens" => {
+                let Some(s) = self.converted.print.get() else { return false; };
+                cast_slice(match slot {
+                    "film_cd" => s.dyes.as_slice(),
+                    "film_bd" => s.base.as_slice(),
+                    "print_illu" => s.light.as_slice(),
+                    _ => s.sensitivity.as_slice(),
+                })
+            }
+            "scan_cd" | "scan_bd" | "view_illu" => {
+                let Some(s) = self.converted.scan.get() else { return false; };
+                cast_slice(match slot {
+                    "scan_cd" => s.dyes.as_slice(),
+                    "scan_bd" => s.base.as_slice(),
+                    _ => s.light.as_slice(),
+                })
+            }
+            _ => return false,
+        };
+        !key.is_empty() && std::ptr::eq(owned, key)
+    }
+
+    pub(super) fn uniform(owner: Option<&Self>, xs: &[f64]) -> bool {
+        if let Some(t) = owner {
+            if let Some(p) = &t.profile {
+                if std::ptr::eq(p.film_log_exp.as_slice(), xs) {
+                    return *t.converted.film_uniform.get_or_init(|| super::is_uniform(xs));
+                }
+                if std::ptr::eq(p.print_log_exp.as_slice(), xs) {
+                    return *t.converted.print_uniform.get_or_init(|| super::is_uniform(xs));
+                }
+            }
+        }
+        super::is_uniform(xs)
+    }
+
+    pub(super) fn grain_mono(owner: Option<&Self>, sl: &crate::GrainSublayersGpu) -> bool {
+        let check = || sl.axis.chunks_exact(4).chain(sl.layers.chunks_exact(4))
+            .all(|v| v[0] == v[1] && v[1] == v[2]);
+        if let Some(t) = owner {
+            if let Some(g) = t.profile.as_ref().and_then(|p| p.grain.as_ref()) {
+                if std::sync::Arc::ptr_eq(&g.axis, &sl.axis) && std::sync::Arc::ptr_eq(&g.layers, &sl.layers) {
+                    return *t.converted.grain_mono.get_or_init(check);
+                }
+            }
+        }
+        check()
+    }
+}
+
+pub(super) enum Projection {
     Print {
-        sensitivity: &'a [f32],
         preflash: [f32; 3],
     },
     Scan {
@@ -236,11 +406,10 @@ pub(super) enum Projection<'a> {
 
 pub(super) struct SpectralPass<'a> {
     pub grid: SpectralGrid,
-    pub dyes: &'a [f32],
-    pub base: &'a [f32],
-    pub light: &'a [f32],
+    pub source: &'a Spectrum,
+    pub owner: Option<&'a crate::PreparedGpuTables>,
     pub norm: f32,
-    pub projection: Projection<'a>,
+    pub projection: Projection,
 }
 
 #[cfg(not(feature = "resource-audit"))]
@@ -270,6 +439,77 @@ fn pchip_endpoint_1d(a: f64, b: f64) -> f64 {
     if slope * a > 0.0 { limited } else { 0.0 }
 }
 
+/// In the combined variant print bands are a fixed-size 2.6 KiB uniform.
+/// This frees one storage slot for C_max on devices with the WebGPU minimum
+/// of eight storage bindings. The grain taps occupy a separate 96 B uniform.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OpticalTail<'a> {
+    pub grain: Option<&'a VerticalGrain>,
+    pub gamut: Option<&'a super::GamutState>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct VerticalGrain {
+    pub size: [u32; 2],
+    pub radius: u32,
+    pub pad: u32,
+    pub rect: [u32; 4],
+    pub weights: [f32; 16],
+}
+
+const LOOKUP: &str = include_str!("../../spektrafilm-shaders/wgsl/spectral_lut.wgsl");
+const MONO_SCAN: &str = include_str!("../../spektrafilm-shaders/wgsl/scan_mono1d.wgsl");
+const PRINT_SCAN: &str = include_str!("../../spektrafilm-shaders/wgsl/fused_print_scan.wgsl");
+
+// The lookup, interpolation and color math stay single-sourced in the WGSL
+// files. Specialize only the input, output and binding declarations once.
+fn optical_source(label: &str, grain: bool, gamut: bool) -> &'static str {
+    static SOURCES: [std::sync::OnceLock<String>; 12] = [const { std::sync::OnceLock::new() }; 12];
+    let family = match label {
+        "print_pchip" | "scan_pchip" => 0,
+        "scan_mono1d" => 1,
+        "fused_print_scan" => 2,
+        _ => unreachable!("optical tail requires a lookup pass"),
+    };
+    let index = family * 4 + grain as usize * 2 + gamut as usize;
+    SOURCES[index].get_or_init(|| {
+        let mut src = [LOOKUP, MONO_SCAN, PRINT_SCAN][family].to_string();
+        let mut slot = if family == 2 { 9 } else { 5 };
+        if grain {
+            let helper = include_str!("../../spektrafilm-shaders/wgsl/grain_vertical.wgsl.inc")
+                .replace("GRAIN_SLOT", &slot.to_string());
+            slot += 1;
+            src = src
+                .replace("@compute @workgroup_size(256)", "@compute @workgroup_size(16, 8)")
+                .replace("    let i = gid.x;", r#"    let filtered = vertical_density(gid);
+    if gid.x >= grain_v.rect.z || gid.y >= grain_v.rect.w { return; }
+    let i = gid.y * grain_v.rect.z + gid.x;"#)
+                .replace("vec3<f32>(source[j], source[j+1u], source[j+2u])", "filtered")
+                .replace("vec3<f32>(source[j], source[j + 1u], source[j + 2u])", "filtered");
+            assert!(src.contains(" = filtered;") && src.contains(" = vertical_density(gid);"));
+            src.push_str(&helper);
+        }
+        if gamut {
+            let (body, _) = include_str!("../../spektrafilm-shaders/wgsl/gamut_compress.wgsl")
+                .split_once("@group(0) @binding(2)").expect("gamut image binding");
+            let body = body.replace("Params", "GamutParams")
+                .replace("@binding(0)", &format!("@binding({slot})"))
+                .replace("@binding(1)", &format!("@binding({})", slot + 1));
+            if family == 2 {
+                src = src.replace("var<storage, read> print_bands: array<Band>;",
+                    &format!("var<uniform> print_bands: array<Band, {WL}>;"))
+                    .replace("arrayLength(&print_bands)", &format!("{WL}u"));
+            }
+            let rgb = if family == 0 { "v" } else { "rgb" };
+            let pos = src.find("    result[j] =").expect("optical result");
+            src.insert_str(pos, &format!("    {rgb} = gamut_map({rgb});\n"));
+            src.push_str(&body);
+        }
+        src
+    })
+}
+
 impl WgpuBackend {
     fn dispatch_spectral(
         &self,
@@ -280,21 +520,39 @@ impl WgpuBackend {
         inputs: &[&AuditBuffer],
         dest: &AuditBuffer,
         len: u32,
+        tail: OpticalTail<'_>,
     ) {
-        let args = self
-            .device
-            .tile_constant(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: uniform,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        // Counts and ROI vary even when every spectral table is identical.
+        // Reuse a per-encoder parameter identity so the table group stays hot.
+        let args = self.device.tile_uniform(&self.queue, label, uniform);
         let mut layout = vec![Uniform];
         layout.extend(inputs.iter().map(|_| Storage { read_only: true }));
         layout.push(Storage { read_only: false });
+        let mut groups = [len.div_ceil(POINT_WORKGROUP_SIZE), 1];
+        let grain = tail.grain.map(|kernel| {
+            let mut k = *kernel;
+            if label == "print_pchip" {
+                // A separate print-density pass consumes every pixel.
+                k.rect = [0, 0, k.size[0], k.size[1]];
+            }
+            groups = [k.rect[2].div_ceil(16), k.rect[3].div_ceil(8)];
+            layout.push(Uniform);
+            self.device.tile_uniform(&self.queue, "grain_vertical", bytes_of(&k))
+        });
+        if tail.gamut.is_some() {
+            if label == "fused_print_scan" { layout[2] = Uniform; }
+            layout.extend([Uniform, Storage { read_only: true }]);
+        }
+        let shader = if grain.is_some() || tail.gamut.is_some() {
+            optical_source(label, grain.is_some(), tail.gamut.is_some())
+        } else { shader };
         let pipe = self.cached_pipeline(shader, &layout);
         let entries: Vec<_> = std::iter::once(&args)
             .chain(inputs.iter().copied())
             .chain(std::iter::once(dest))
+            .chain(grain.as_ref())
+            .chain(tail.gamut.map(|g| &g.params))
+            .chain(tail.gamut.map(|g| &g._cmax_buf))
             .enumerate()
             .map(|(i, b)| AuditBindGroupEntry {
                 binding: i as u32,
@@ -314,7 +572,7 @@ impl WgpuBackend {
         });
         pass.set_pipeline(&pipe.pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(len.div_ceil(POINT_WORKGROUP_SIZE), 1, 1);
+        pass.dispatch_workgroups(groups[0], groups[1], 1);
     }
 
     fn prepare_spectral_lut(
@@ -323,37 +581,13 @@ impl WgpuBackend {
         pending: &mut Vec<PendingGrid>,
         pass: &SpectralPass<'_>,
     ) -> Option<PreparedSpectralLut> {
-        use spektrafilm_math::spectral::{CMF_X, CMF_Y, CMF_Z};
-        let SpectralPass {
-            grid,
-            dyes,
-            base,
-            light,
-            norm,
-            projection,
-        } = pass;
+        if !self.can_prepare_spectral_lut(pass) { return None; }
+        let SpectralPass { grid, source, owner, norm, projection } = pass;
         let n = grid.size;
-        let wavelengths = base.len();
-        if !(3..=33).contains(&n)
-            || !(2..=CMF_X.len()).contains(&wavelengths)
-            || dyes.len() != 3 * wavelengths
-            || light.len() < wavelengths
-            || !(norm.is_finite() && *norm > 0.0)
-            || (0..3).any(|c| {
-                !grid.low[c].is_finite() || !grid.high[c].is_finite() || grid.high[c] <= grid.low[c]
-            })
-        {
-            return None;
-        }
+        let bands = source.bands(matches!(projection, Projection::Print { .. }))?;
+        let wavelengths = bands.len();
         let nodes = n.pow(3);
-        let bytes = u64::from(nodes) * 48; // value + three slopes per channel
-        if bytes > self.max_storage_buffer_binding_size()
-            || bytes > self.device.limits().max_buffer_size
-            || nodes.div_ceil(POINT_WORKGROUP_SIZE)
-                > self.device.limits().max_compute_workgroups_per_dimension
-        {
-            return None;
-        }
+        let bytes = u64::from(nodes) * 48;
         let mut params = Params {
             count: nodes,
             n,
@@ -368,13 +602,7 @@ impl WgpuBackend {
             bw: [0.; 4],
         };
         let (slot, light_slot) = match projection {
-            Projection::Print {
-                sensitivity,
-                preflash,
-            } => {
-                if sensitivity.len() < dyes.len() {
-                    return None;
-                }
+            Projection::Print { preflash } => {
                 params.preflash[..3].copy_from_slice(preflash);
                 ("print_pchip", "print_bands")
             }
@@ -383,45 +611,21 @@ impl WgpuBackend {
                 ("scan_pchip", "scan_bands")
             }
         };
-        let mut bands_arr = [[0.0f32; 8]; spektrafilm_math::spectral::CMF_X.len()];
-        let bands = &mut bands_arr[..wavelengths];
-        for (i, slot_band) in bands.iter_mut().enumerate() {
-            let j = i * 3;
-            let response = match projection {
-                Projection::Print { sensitivity: s, .. } => [s[j], s[j + 1], s[j + 2]],
-                Projection::Scan { .. } => [CMF_X[i], CMF_Y[i], CMF_Z[i]],
-            };
-            *slot_band = [
-                dyes[j],
-                dyes[j + 1],
-                dyes[j + 2],
-                base[i],
-                response[0],
-                response[1],
-                response[2],
-                light[i],
-            ];
-        }
-        if bands
-            .iter()
-            .flatten()
-            .chain(&params.preflash)
-            .any(|x| !x.is_finite())
-        {
-            return None;
-        }
         let band_data: &[u8] = cast_slice(bands);
-        let packed = self.tables.upload(light_slot, band_data, || {
+        let packed = self.tables.upload_profile(*owner, light_slot, band_data, || {
             self.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(light_slot),
-                    contents: band_data,
-                    usage: wgpu::BufferUsages::STORAGE,
+                    // The fixed-size print uniform must include the zero-padded
+                    // tail even for a non-standard spectrum with < WL bands.
+                    contents: if params.scan == 0 { cast_slice(&source.bands) } else { band_data },
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM,
                 })
         });
         const LUT: &str = include_str!("../../spektrafilm-shaders/wgsl/spectral_lut.wgsl");
         const SLOPES: &str = include_str!("../../spektrafilm-shaders/wgsl/spectral_slopes.wgsl");
-        let table = if let Some(existing) = self.tables.find_parts(slot, &[bytes_of(&params), band_data]) {
+        let generation = DeviceTables::generation(*owner, slot, band_data);
+        let table = if let Some(existing) = self.tables.find_profile(slot, bytes_of(&params), band_data, &generation) {
             existing
         } else {
             let storage = |label, size| {
@@ -442,6 +646,7 @@ impl WgpuBackend {
                 &[&packed, &packed, &packed],
                 &samples,
                 nodes,
+                OpticalTail::default(),
             );
             self.dispatch_spectral(
                 encoder,
@@ -451,12 +656,14 @@ impl WgpuBackend {
                 &[&samples],
                 &buffer,
                 nodes,
+                OpticalTail::default(),
             );
             #[cfg(not(feature = "resource-audit"))]
             super::export_tiles::track_table(&self.device, slot, &buffer);
             #[cfg(not(feature = "resource-audit"))]
             pending.push(PendingGrid {
                 slot,
+                generation,
                 key: [bytes_of(&params), band_data].concat(),
                 buffer: buffer.clone(),
             });
@@ -489,6 +696,7 @@ impl WgpuBackend {
         input: &AuditBuffer,
         output: &AuditBuffer,
         count: u32,
+        tail: OpticalTail<'_>,
     ) -> bool {
         let Some(mut prepared) = self.prepare_spectral_lut(encoder, pending, &pass) else {
             return false;
@@ -506,19 +714,15 @@ impl WgpuBackend {
             &[input, &prepared.packed, &prepared.table],
             output,
             count,
+            tail,
         );
         true
     }
 
-    #[cfg(not(feature = "resource-audit"))]
     fn can_prepare_spectral_lut(&self, pass: &SpectralPass<'_>) -> bool {
-        use spektrafilm_math::spectral::CMF_X;
         let n = pass.grid.size;
-        let wavelengths = pass.base.len();
         if !(3..=33).contains(&n)
-            || !(2..=CMF_X.len()).contains(&wavelengths)
-            || pass.dyes.len() != 3 * wavelengths
-            || pass.light.len() < wavelengths
+            || pass.source.bands(matches!(pass.projection, Projection::Print { .. })).is_none()
             || !(pass.norm.is_finite() && pass.norm > 0.0)
             || (0..3).any(|c| {
                 !pass.grid.low[c].is_finite()
@@ -537,22 +741,10 @@ impl WgpuBackend {
         {
             return false;
         }
-        if let Projection::Print {
-            sensitivity,
-            preflash,
-        } = pass.projection
-        {
-            if sensitivity.len() < pass.dyes.len()
-                || sensitivity.iter().chain(&preflash).any(|x| !x.is_finite())
-            {
-                return false;
-            }
+        match pass.projection {
+            Projection::Print { preflash } => preflash.iter().all(|x| x.is_finite()),
+            Projection::Scan { .. } => true,
         }
-        pass.dyes
-            .iter()
-            .chain(pass.base)
-            .chain(&pass.light[..wavelengths])
-            .all(|x| x.is_finite())
     }
 
     /// Single-pass fused print_pchip -> print_density_curve -> scan_pchip (+ optional post-scan).
@@ -569,10 +761,12 @@ impl WgpuBackend {
         input: &AuditBuffer,
         output: &AuditBuffer,
         count: u32,
+        tail: OpticalTail<'_>,
     ) -> bool {
         if print_curve.k < 2
             || post_scan > 2
             || self.device.limits().max_storage_buffers_per_shader_stage < 8
+            || (tail.gamut.is_some() && self.device.limits().max_uniform_buffer_binding_size < (WL * 32) as u32)
             || !self.can_prepare_spectral_lut(&print_pass)
             || !self.can_prepare_spectral_lut(&scan_pass)
         {
@@ -659,6 +853,7 @@ impl WgpuBackend {
             ],
             output,
             count,
+            tail,
         );
         true
     }
@@ -677,27 +872,16 @@ impl WgpuBackend {
         input: &AuditBuffer,
         output: &AuditBuffer,
         count: u32,
+        tail: OpticalTail<'_>,
     ) -> bool {
-        use spektrafilm_math::spectral::{CMF_X, CMF_Y, CMF_Z};
         const N: usize = 1024;
-        let SpectralPass {
-            grid,
-            dyes,
-            base,
-            light,
-            norm,
-            projection,
-        } = pass;
-        let Projection::Scan { matrix, bw } = projection else {
-            return false;
-        };
-        let wavelengths = base.len();
+        let SpectralPass { grid, source, owner, norm, projection } = pass;
+        let Projection::Scan { matrix, bw } = projection else { return false; };
+        let Some(bands) = source.bands(false) else { return false; };
+        let wavelengths = bands.len();
         if !(3..=33).contains(&grid.size)
             || post_scan > 2
             || channel_mode > 2
-            || !(2..=CMF_X.len()).contains(&wavelengths)
-            || dyes.len() != 3 * wavelengths
-            || light.len() < wavelengths
             || !(norm.is_finite() && norm > 0.0)
             || (0..3).any(|c| {
                 !grid.low[c].is_finite() || !grid.high[c].is_finite() || grid.high[c] <= grid.low[c]
@@ -710,26 +894,8 @@ impl WgpuBackend {
         if !(high > low) {
             return false;
         }
-        let mut bands_arr = [[0.0f32; 8]; spektrafilm_math::spectral::CMF_X.len()];
-        let bands = &mut bands_arr[..wavelengths];
-        for (i, slot_band) in bands.iter_mut().enumerate() {
-            let j = i * 3;
-            *slot_band = [
-                dyes[j],
-                dyes[j + 1],
-                dyes[j + 2],
-                base[i],
-                CMF_X[i],
-                CMF_Y[i],
-                CMF_Z[i],
-                light[i],
-            ];
-        }
-        if bands.iter().flatten().any(|x| !x.is_finite()) {
-            return false;
-        }
         let band_data: &[u8] = cast_slice(bands);
-        let packed = self.tables.upload("scan_bands", band_data, || {
+        let packed = self.tables.upload_profile(owner, "scan_bands", band_data, || {
             self.device
                 .census_create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("scan_bands"),
@@ -737,10 +903,8 @@ impl WgpuBackend {
                     usage: wgpu::BufferUsages::STORAGE,
                 })
         });
-        let low_b = low.to_le_bytes();
-        let high_b = high.to_le_bytes();
-        let norm_b = norm.to_le_bytes();
-        let knots_buf = self.tables.upload_parts("scan_mono1d", &[&low_b, &high_b, &norm_b, band_data], || {
+        let header = [low, high, norm];
+        let knots_buf = self.tables.upload_with_header(owner, "scan_mono1d", cast_slice(&header), band_data, || {
             let mut samples = [[0.0f64; 3]; N];
             let step = (high as f64 - low as f64) / (N - 1) as f64;
             for (idx, out) in samples.iter_mut().enumerate() {
@@ -833,7 +997,32 @@ impl WgpuBackend {
             &[input, &packed, &knots_buf],
             output,
             count,
+            tail,
         );
         true
+    }
+}
+
+
+#[cfg(test)]
+mod tail_tests {
+    use wgpu::naga;
+    use super::*;
+
+    #[test]
+    fn all_optical_tails_parse_validate_and_fit_eight_storage_bindings() {
+        for family in ["fused_print_scan", "scan_pchip", "scan_mono1d"] {
+            for (grain, gamut) in [(true, false), (false, true), (true, true)] {
+                let source = optical_source(family, grain, gamut);
+                let module = naga::front::wgsl::parse_str(source)
+                    .unwrap_or_else(|err| panic!("{family}: {}", err.emit_to_string(source)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module).unwrap();
+                let storage = module.global_variables.iter().filter(|(_, v)|
+                    matches!(v.space, naga::AddressSpace::Storage { .. })).count();
+                assert!(storage <= 8);
+                assert_eq!(module.entry_points[0].workgroup_size, if grain { [16, 8, 1] } else { [256, 1, 1] });
+            }
+        }
     }
 }

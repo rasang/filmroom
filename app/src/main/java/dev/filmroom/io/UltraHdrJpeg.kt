@@ -1,6 +1,7 @@
 package dev.filmroom.io
 
 import android.graphics.Bitmap
+import dev.filmroom.codec.NativeCodecBridge
 import dev.filmroom.imprint.ImprintPlan
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -194,35 +195,58 @@ internal object UltraHdrJpeg {
         }
     }
 
-    /** Compute the highlight lift at source resolution before filtering to the gain map. */
-    fun encodeGainMap(sdr: File, hdr: File, width: Int, height: Int, colorSpace: OutputColorSpace,
-                      jpeg: File, checkActive: () -> Unit, referenceWhite: Float = 1f,
-                      restoreAboveReferenceWhiteOnly: Boolean = false, photoMask: BooleanArray? = null,
-                      sdrCeiling: Float? = null, onRow: (Int) -> Unit): GainRange {
-        val clip = sdrCeiling ?: 1f
-        require(clip > 0f && clip <= 1f)
-        require(sdrCeiling == null || (sdr == hdr && clip == referenceWhite && !restoreAboveReferenceWhiteOnly && photoMask == null))
-        require(referenceWhite > 0f && referenceWhite <= 1f)
-        val byteCount = LinearRgb.byteCount(width, height)
-        require(sdr.length() == byteCount && hdr.length() == byteCount)
-        val (mapWidth, mapHeight) = gainMapDimensions(width, height)
-        val cells = mapWidth * mapHeight
-        require(photoMask == null || photoMask.size == cells)
-        val columns = IntArray(width) { mapIndex(it, width, mapWidth) }
-        val samplesPerColumn = IntArray(mapWidth)
-        val samplesPerRow = IntArray(mapHeight)
-        for (column in columns) samplesPerColumn[column]++
-        for (y in 0 until height) samplesPerRow[mapIndex(y, height, mapHeight)]++
-        val sdrLuminance = FloatArray(cells)
-        val hdrLuminance = FloatArray(cells)
-        val coloredHighlights = FloatArray(cells)
-        val peakChannel = FloatArray(cells)
-        val weights = when (colorSpace) {
-            OutputColorSpace.SRGB -> Triple(.2126f, .7152f, .0722f)
-            OutputColorSpace.DISPLAY_P3 -> Triple(.228975f, .691739f, .079287f)
-            OutputColorSpace.ADOBE_RGB -> Triple(.297345f, .627364f, .075291f)
+    /** Same accumulation as the scalar loop. Each native worker owns complete
+     * gain cells. A split row continues its sum in the next input band. */
+    internal fun accumulateNative(
+        sdr: File, hdr: File, width: Int, height: Int, mapWidth: Int, mapHeight: Int,
+        weights: FloatArray, clip: Float, white: Float, restore: Boolean, mask: BooleanArray?,
+        sdrY: FloatArray, hdrY: FloatArray, color: FloatArray, peak: FloatArray,
+        checkActive: () -> Unit, onRow: (Int) -> Unit,
+    ): Boolean {
+        if (!NativeCodecBridge.available || !(1f / white).isFinite()) return false
+        val stride = width * 12
+        val batch = minOf(64, 512 * 1024 / stride)
+        LinearSpoolInput(sdr).use { first ->
+            (if (sdr == hdr) null else LinearSpoolInput(hdr)).use { second ->
+                val firstFd = first.fdAtStart
+                val secondFd = second?.fdAtStart ?: -1
+                val base = if (firstFd < 0) ByteArray(stride * batch) else null
+                val extended = if (second != null && secondFd < 0) ByteArray(stride * batch) else null
+                for (y in 0 until height step batch) {
+                    checkActive()
+                    val rows = minOf(height - y, batch)
+                    if (base != null) first.readFully(base, 0, stride * rows)
+                    if (extended != null) second!!.readFully(extended, 0, stride * rows)
+                    val ok = try {
+                        NativeCodecBridge.nativeGainRows(base, extended, firstFd,
+                            secondFd, width, height, mapWidth, mapHeight, y, rows,
+                            weights, clip, white, restore, mask, sdrY, hdrY, color, peak)
+                    } catch (e: UnsatisfiedLinkError) {
+                        // No band published yet, so the scalar reader can start at zero.
+                        if (y == 0) return false
+                        throw e
+                    }
+                    if (!ok && y == 0) return false
+                    if (!ok) throw IOException("Invalid HDR luminance data")
+                    for (completed in y + 1..y + rows) {
+                        checkActive()
+                        onRow(completed)
+                    }
+                }
+            }
         }
+        return true
+    }
+
+    internal fun accumulateScalar(
+        sdr: File, hdr: File, width: Int, height: Int, mapWidth: Int, mapHeight: Int,
+        weights: FloatArray, clip: Float, referenceWhite: Float, restoreAboveReferenceWhiteOnly: Boolean,
+        photoMask: BooleanArray?, sdrLuminance: FloatArray, hdrLuminance: FloatArray,
+        coloredHighlights: FloatArray, peakChannel: FloatArray,
+        checkActive: () -> Unit, onRow: (Int) -> Unit,
+    ) {
         val (rY, gY, bY) = weights
+        val columns = IntArray(width) { mapIndex(it, width, mapWidth) }
         val inverseWhite = 1f / referenceWhite
         // Bulk-convert little-endian RGB instead of three or six buffer calls
         // per pixel. Share one byte buffer and retain at most half a row per
@@ -291,6 +315,43 @@ internal object UltraHdrJpeg {
                     onRow(y + 1)
                 }
             }
+        }
+    }
+
+    /** Compute the highlight lift at source resolution before filtering to the gain map. */
+    fun encodeGainMap(sdr: File, hdr: File, width: Int, height: Int, colorSpace: OutputColorSpace,
+                      jpeg: File, checkActive: () -> Unit, referenceWhite: Float = 1f,
+                      restoreAboveReferenceWhiteOnly: Boolean = false, photoMask: BooleanArray? = null,
+                      sdrCeiling: Float? = null, onRow: (Int) -> Unit): GainRange {
+        val clip = sdrCeiling ?: 1f
+        require(clip > 0f && clip <= 1f)
+        require(sdrCeiling == null || (sdr == hdr && clip == referenceWhite && !restoreAboveReferenceWhiteOnly && photoMask == null))
+        require(referenceWhite > 0f && referenceWhite <= 1f)
+        val byteCount = LinearRgb.byteCount(width, height)
+        require(sdr.length() == byteCount && hdr.length() == byteCount)
+        val (mapWidth, mapHeight) = gainMapDimensions(width, height)
+        val cells = mapWidth * mapHeight
+        require(photoMask == null || photoMask.size == cells)
+        val samplesPerColumn = IntArray(mapWidth)
+        val samplesPerRow = IntArray(mapHeight)
+        for (x in 0 until width) samplesPerColumn[mapIndex(x, width, mapWidth)]++
+        for (y in 0 until height) samplesPerRow[mapIndex(y, height, mapHeight)]++
+        val sdrLuminance = FloatArray(cells)
+        val hdrLuminance = FloatArray(cells)
+        val coloredHighlights = FloatArray(cells)
+        val peakChannel = FloatArray(cells)
+        val weights = when (colorSpace) {
+            OutputColorSpace.SRGB -> floatArrayOf(.2126f, .7152f, .0722f)
+            OutputColorSpace.DISPLAY_P3 -> floatArrayOf(.228975f, .691739f, .079287f)
+            OutputColorSpace.ADOBE_RGB -> floatArrayOf(.297345f, .627364f, .075291f)
+        }
+        if (width.toLong() * height < 1_048_576 ||
+            !accumulateNative(sdr, hdr, width, height, mapWidth, mapHeight, weights,
+                clip, referenceWhite, restoreAboveReferenceWhiteOnly, photoMask, sdrLuminance, hdrLuminance,
+                coloredHighlights, peakChannel, checkActive, onRow)) {
+            accumulateScalar(sdr, hdr, width, height, mapWidth, mapHeight, weights,
+                clip, referenceWhite, restoreAboveReferenceWhiteOnly, photoMask, sdrLuminance, hdrLuminance,
+                coloredHighlights, peakChannel, checkActive, onRow)
         }
         if (coloredHighlights.any { it > 0f }) weightColoredHighlights(coloredHighlights, sdrLuminance,
             samplesPerColumn, samplesPerRow, photoMask, checkActive)

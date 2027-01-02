@@ -11,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.ArchivedToolbarBorders
 import dev.filmroom.border.BorderCatalog
 import dev.filmroom.border.BwBorderDefinitions
 import dev.filmroom.codec.NativeCodecBridge
@@ -109,6 +110,7 @@ class Beta5RawFilmQueueHostTest {
         fixture.inputStream().use {stream->
             shadowOf(app.contentResolver).registerInputStream(inputUri,stream)
             val loaded=withTimeout(180000){repository.import(inputUri,128)}
+            val archived=ArchivedToolbarBorders()
             var reopened:LoadedPhoto?=null
             try {
                 assertEquals(mime,loaded.source.mimeType)
@@ -134,7 +136,7 @@ class Beta5RawFilmQueueHostTest {
                 assertEquals(expectedLinear,hash(checkNotNull(restored.source.linearFile)))
                 // Fixed CPU DoubleX path plus actual catalog WebP/compositor; no film/border double.
                 val parameters=EditorState(filmStock="kodak_doublex",filmBorder=true,useGpu=false,grain=0f,halation=0f)
-                val initialQueue=ExportQueue(app,startupGate=null)
+                val initialQueue=ExportQueue(app,startupGate=null,borderProvider=archived)
                 val job=initialQueue.enqueue(restored.source,parameters,ExportFormat.JPEG,maxEdge,90)
                 assertTrue(job.inputReady);assertEquals("LINEAR_SOURCE",job.inputKind)
                 assertEquals(capture,job.photoMetadata)
@@ -149,7 +151,8 @@ class Beta5RawFilmQueueHostTest {
                 }.spec.version) else currentBorder
                 BorderCatalog.verifySnapshot(pinnedBorder)
                 initialQueue.store.update(job.copy(state=ExportJobState.PAUSED,message="host persisted restart checkpoint",border=pinnedBorder))
-                val queue=ExportQueue(app,startupGate=null)
+                archived.clearCache()
+                val queue=ExportQueue(app,startupGate=null,borderProvider=archived)
                 val persisted=checkNotNull(queue.store.get(job.id))
                 assertEquals(ExportJobState.PAUSED,persisted.state)
                 assertEquals(capture,persisted.photoMetadata)
@@ -187,6 +190,7 @@ class Beta5RawFilmQueueHostTest {
                 assertEquals("Borrowed editor source survives export",expectedLinear,hash(spool))
                 assertEquals(fixtureHash,hash(fixture))
             } finally {
+                archived.close()
                 reopened?.preview?.recycle();loaded.preview.recycle();repository.discard(loaded.source)
             }
         }

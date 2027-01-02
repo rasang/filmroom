@@ -32,18 +32,19 @@ object Diagnostics {
         sharesDirectory = File(app.cacheDir, "diagnostic-shares")
         metadata = captureMetadata(app)
         store = runCatching { DiagnosticStore(File(app.filesDir, "diagnostics"), clock) }.getOrNull()
+        if(store!=null)DiagnosticRuntime.observe(app)
         // Only old exact diagnostic-share files; never package or sweep app cache.
         runCatching { DiagnosticArchive.cleanup(checkNotNull(sharesDirectory), clock.wallMs()) }
     }
 
     fun begin(operation: Operation, info: SafeInfo = SafeInfo()): OperationId =
-        runCatching { store?.begin(operation, info) }.getOrNull() ?: OperationId(0)
+        runCatching { store?.begin(operation, DiagnosticRuntime.stamp(info)) }.getOrNull() ?: OperationId(0)
 
     fun event(id: OperationId, stage: Stage, info: SafeInfo = SafeInfo(), error: ErrorCode? = null) {
-        runCatching { store?.event(id, stage, info, error) }
+        runCatching { store?.event(id, stage, DiagnosticRuntime.stamp(info), error) }
     }
 
-    fun end(id: OperationId, outcome: Outcome, info: SafeInfo = SafeInfo()) { runCatching { store?.end(id, outcome, info) } }
+    fun end(id: OperationId, outcome: Outcome, info: SafeInfo = SafeInfo()) { runCatching { store?.end(id, outcome, DiagnosticRuntime.stamp(info)) } }
 
     /** Call from IO at process background/memory-pressure boundaries; never blocks the UI. */
     fun flush() { runCatching { store?.flush() } }

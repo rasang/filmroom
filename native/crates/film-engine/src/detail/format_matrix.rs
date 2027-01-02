@@ -511,6 +511,7 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
     let mut worst_mean=0f64;
     let mut worst_srgb8=0u8;
     let mut different_codes=0usize;
+    let mut different_linear=0usize;
     let mut checked_codes=0usize;
     let mut failures=0;
     for stock in profile_catalog::catalog().profiles {
@@ -571,6 +572,10 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
                     drop(scope);
                     assert!(gpu.thread_submits()>before,"{} split={split}",label());
                     assert_eq!(reference.data.len(),out.len());
+                    // Export rounds to RGB32F on disk. Include signed zero.
+                    let changed = reference.data.iter().zip(&out)
+                        .filter(|(a,b)| (**a as f32).to_bits() != b.to_bits()).count();
+                    different_linear += changed;
                     let mut peak=0f64;
                     let mut sum=0f64;
                     let mut preview_display=Vec::with_capacity(out.len());
@@ -599,9 +604,9 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
                             checked_codes+=1;
                         }
                     }
-                    if peak>=0.002 || mean>=0.00002 || code_peak>1 {
+                    if changed!=0 || peak>=0.002 || mean>=0.00002 || code_peak!=0 {
                         failures+=1;
-                        eprintln!("mismatch {} split={split} peak={peak} mean={mean} srgb8={code_peak}",label());
+                        eprintln!("mismatch {} split={split} linear_changed={changed} peak={peak} mean={mean} srgb8={code_peak}",label());
                     }
                     worst_peak=worst_peak.max(peak);
                     worst_mean=worst_mean.max(mean);
@@ -612,12 +617,14 @@ fn real_gpu_catalog_original_matches_export_at_three_physical_pitches() {
             }
         }
     }
-    eprintln!("CATALOG_RGB {count} cases comparisons={comparisons} failures={failures} peak={worst_peak} worst_mean={worst_mean} srgb8_peak={worst_srgb8} srgb8_changed={different_codes}/{checked_codes}");
+    eprintln!("CATALOG_RGB {count} cases comparisons={comparisons} failures={failures} peak={worst_peak} worst_mean={worst_mean} srgb8_peak={worst_srgb8} srgb8_changed={different_codes}/{checked_codes} linear_changed={different_linear}/{checked_codes}");
     assert!(gpu.is_healthy());
     assert_eq!(count,216*3);
     assert_eq!(comparisons,count*2);
     assert_eq!(checked_codes,input.len()*comparisons);
-    assert!(worst_srgb8<=1);
+    assert_eq!(different_linear,0);
+    assert_eq!(different_codes,0);
+    assert_eq!(worst_srgb8,0);
     assert_eq!(failures,0);
 }
 

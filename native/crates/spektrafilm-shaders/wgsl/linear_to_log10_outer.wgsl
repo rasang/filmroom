@@ -15,6 +15,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if idx >= params.n_pixels {
         return;
     }
+    if idx >= arrayLength(&data) / 3u { return; }
     let base = idx * 3u;
     let log10_inv = 1.0 / log(10.0);
     data[base] = log(max(data[base], 0.0) + 1e-10) * log10_inv;

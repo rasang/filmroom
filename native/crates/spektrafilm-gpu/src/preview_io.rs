@@ -28,6 +28,15 @@ pub struct PreviewSource<'a> {
     size: [u32; 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    Device,
+    Export,
+    // The region cache owns pre-gamut values. Its consumer applies the
+    // same f64 gamut as export and exposure before a single f32 rounding.
+    AtDisplay,
+}
+
 #[derive(Clone, Copy)]
 pub struct PreviewInput<'a> {
     source: PreviewSource<'a>,
@@ -35,6 +44,8 @@ pub struct PreviewInput<'a> {
     // The source owns exactly rect and the destination owns exactly core.
     // Their logical coordinates still refer to the full-resolution image.
     local: bool,
+    // Full-resolution regions use the same post-scan endpoint as the export plan.
+    finish: Finish,
 }
 
 /// Reuse only the finite check of the exact immutable allocation. The field's
@@ -131,7 +142,7 @@ impl<'a> PreviewSource<'a> {
         let [width, height] = self.size;
         if pixels.len() != self.data.len() || !contains([0, 0, width, height], rect)
             || !contains(rect, core) { return None; }
-        Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false },
+        Some(PreviewOutput { input: PreviewInput { source: *self, rect, local: false, finish: Finish::Device },
             core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes: false, core_only: false })
     }
 }
@@ -141,6 +152,8 @@ impl PreviewInput<'_> {
         self.source.camera_field.is_some_and(|field| std::ptr::eq(field, values))
             || self.source.print_field.is_some_and(|field| std::ptr::eq(field, values))
     }
+
+    pub fn needs_export_finish(&self) -> bool { self.local && self.finish != Finish::Device }
 
     pub fn rect(&self) -> [u32; 4] { self.rect }
     pub fn size(&self) -> [u32; 2] { self.source.size }
@@ -244,7 +257,7 @@ impl<'a> PreviewOutput<'a> {
             || data.len() != area(rect) as usize * 3 || pixels.len() != out as usize * 3
             { return None; }
         let source = PreviewSource { data, size: full, camera_field: None, print_field: None };
-        Some(Self { input: PreviewInput { source, rect, local: true },
+        Some(Self { input: PreviewInput { source, rect, local: true, finish: Finish::Export },
             core, pixels, supports_original_patch: false, original_proof: false, scatter_boxes, core_only: false })
     }
 
@@ -254,6 +267,19 @@ impl<'a> PreviewOutput<'a> {
 
     pub fn set_print_field(&mut self, field: PreviewCameraField<'a>) {
         self.input.source.print_field = Some(field.0);
+    }
+
+    pub fn use_device_finish(&mut self) { self.input.finish = Finish::Device; }
+
+    pub fn finish_at_display(&mut self) {
+        if self.input.local && !self.scatter_boxes { self.input.finish = Finish::AtDisplay; }
+    }
+
+    pub fn keeps_pre_gamut(&self) -> bool { self.input.finish == Finish::AtDisplay }
+
+    /// Only a private, tightly packed original region can be finished on CPU.
+    pub fn export_core_mut(&mut self) -> Option<&mut [f32]> {
+        (self.input.needs_export_finish() && !self.scatter_boxes).then_some(self.pixels)
     }
 
     pub fn input(&self) -> PreviewInput<'a> { self.input }
@@ -337,42 +363,88 @@ impl<'a> PreviewOutput<'a> {
             let chunks = ch.div_ceil(rows);
             return valid[..chunks].iter().all(|&ok| ok);
         }
-        let (before, rest) = mapped.split_at((core_y - top) * w * 3);
-        let (body, after) = rest.split_at(ch * w * 3);
-        // Split only whole rows. The outer workers also validate the top
-        // and bottom halos, which never enter the destination. All three
-        // results must be available before the caller can unmap or publish.
-        let n = ch / 3;
-        let (a, rest) = body.split_at(n * w * 3);
-        let (b, c) = rest.split_at(n * w * 3);
-        let rows = &mut self.pixels[y * stride..(y + ch) * stride];
-        let (i, rest) = rows.split_at_mut(n * stride);
-        let (j, k) = rest.split_at_mut(n * stride);
-        let mut valid = [false; 3];
-        let [u, v, z] = &mut valid;
-        PreviewBands::for_pixels(mapped.len() / 3).run(
-            [(a, i, before, u), (b, j, &[][..], v), (c, k, after, z)],
-            |(src, out, halo, ok)| {
-                if !crate::finite_f32(halo) { return; }
-                for (row, dst) in src.chunks_exact(w * 3).zip(out.chunks_exact_mut(stride)) {
-                    let dst = &mut dst[x * 3..x * 3 + count];
-                    let (l, tail) = row.split_at(offset);
-                    let (core, r) = tail.split_at(count);
-                    dst.copy_from_slice(core);
-                    if !crate::finite_f32(dst) || !crate::finite_f32(l) || !crate::finite_f32(r) {
-                        return;
-                    }
-                }
-                *ok = true;
-            },
-        );
-        valid.into_iter().all(|v| v)
+        copy_checked_window(mapped, w, core_y - top, offset, count,
+            &mut self.pixels[y * stride..(y + ch) * stride], stride, x * 3)
     }
+}
+
+/// Copy the requested rows directly from the mapping. All dimensions have
+/// been checked against the containing rectangle before splitting the jobs.
+#[cfg(any(test, feature = "wgpu-backend"))]
+#[allow(clippy::too_many_arguments)]
+fn copy_checked_window(mapped: &[f32], w: usize, top_skip: usize, offset: usize,
+    count: usize, rows: &mut [f32], stride: usize, dest_offset: usize) -> bool {
+    let ch = rows.len() / stride;
+    let (before, rest) = mapped.split_at((top_skip) * w * 3);
+    let (body, after) = rest.split_at(ch * w * 3);
+    // Split only whole rows. The outer workers also validate the top
+    // and bottom halos, which never enter the destination. All three
+    // results must be available before the caller can unmap or publish.
+    let n = ch / 3;
+    let (a, rest) = body.split_at(n * w * 3);
+    let (b, c) = rest.split_at(n * w * 3);
+    let (i, rest) = rows.split_at_mut(n * stride);
+    let (j, k) = rest.split_at_mut(n * stride);
+    let mut valid = [false; 3];
+    let [u, v, z] = &mut valid;
+    PreviewBands::for_pixels(mapped.len() / 3).run(
+        [(a, i, before, u), (b, j, &[][..], v), (c, k, after, z)],
+        |(src, out, halo, ok)| {
+            if !crate::finite_f32(halo) { return; }
+            for (row, dst) in src.chunks_exact(w * 3).zip(out.chunks_exact_mut(stride)) {
+                let dst = &mut dst[dest_offset..dest_offset + count];
+                let (l, tail) = row.split_at(offset);
+                let (core, r) = tail.split_at(count);
+                dst.copy_from_slice(core);
+                if !crate::finite_f32(dst) || !crate::finite_f32(l) || !crate::finite_f32(r) {
+                    return;
+                }
+            }
+            *ok = true;
+        },
+    );
+    valid.into_iter().all(|v| v)
+}
+
+#[cfg(any(test, all(feature = "wgpu-backend", not(feature = "resource-audit"))))]
+pub(crate) fn read_export_core(mapped: &[f32], size: [u32; 2], core: [u32; 4],
+    mut out: Vec<f32>) -> Option<Vec<f32>> {
+    let [width,height] = size;
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+    if mapped.len() != len || !contains([0,0,width,height],core) { return None; }
+    let [x,y,w,h] = core.map(|v| v as usize);
+    let count = w * 3;
+    let samples = count * h;
+    if out.capacity() < samples { out = vec![0.; samples]; }
+    else { out.resize(samples, 0.); }
+    copy_checked_window(mapped, width as usize, y, x * 3, count, &mut out, count, 0)
+        .then_some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_crop_reuses_capacity_and_checks_all_four_halos() {
+        let mut src: Vec<_> = (0..5 * 7 * 3).map(|i| i as f32).collect();
+        src[24] = -0.;
+        let dst = Vec::with_capacity(30);
+        let ptr = dst.as_ptr();
+        let copy = |s: &[f32], out| read_export_core(s, [7,5], [1,1,3,3], out);
+        let result = copy(&src, dst).unwrap();
+        assert_eq!(ptr, result.as_ptr());
+        let expected: Vec<_> = [24,45,66].into_iter()
+            .flat_map(|start| src[start..start+9].iter().map(|v| v.to_bits())).collect();
+        assert_eq!(result.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected);
+        assert!(copy(&src[1..], Vec::new()).is_none());
+        assert!(read_export_core(&src,[7,5],[6,0,2,1], Vec::new()).is_none());
+        for pos in 0..src.len() {
+            let old = std::mem::replace(&mut src[pos], f32::NAN);
+            assert!(copy(&src, Vec::new()).is_none(), "sample {pos}");
+            src[pos] = old;
+        }
+    }
 
     #[test]
     fn original_point_span_preserves_the_first_proof_independent_of_geometry() {

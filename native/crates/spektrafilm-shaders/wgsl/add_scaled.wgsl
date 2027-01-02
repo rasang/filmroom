@@ -19,6 +19,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
+    if idx >= min(arrayLength(&src), arrayLength(&dst)) / 3u { return; }
     let base = idx * 3u;
     let scale = params.scale;
     if params.clear_first != 0u {

@@ -78,6 +78,14 @@ pub struct ExportInput {
     #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
     ready: std::cell::Cell<Option<(wgpu::Device, wgpu::Buffer)>>,
     pub upload_ms: f64,
+    /// Timings cross the prefetch worker boundary with their owning input.
+    /// Mapped source access (including page faults) is part of map_fill_ms.
+    pub map_acquire_ms: f64,
+    pub map_fill_ms: f64,
+    pub source_io_ms: f64,
+    pub mapping_reused: Option<bool>,
+    #[cfg(all(feature="wgpu-backend",not(feature="resource-audit")))]
+    file_primary: bool,
 }
 impl From<Vec<f32>> for ExportInput {
     fn from(pixels: Vec<f32>) -> Self {
@@ -88,6 +96,9 @@ impl From<Vec<f32>> for ExportInput {
 impl ExportInput {
     fn seal(pixels: Vec<f32>, finite: bool) -> Self {
         Self { samples: pixels.len(), pixels, finite, upload_ms: 0.,
+            map_acquire_ms: 0., map_fill_ms: 0., source_io_ms: 0., mapping_reused: None,
+            #[cfg(all(feature="wgpu-backend",not(feature="resource-audit")))]
+            file_primary: false,
             #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
             ready: std::cell::Cell::new(None) }
     }
@@ -711,6 +722,26 @@ impl Drop for ExportSubmission<'_> {
     }
 }
 
+/// Recipe-owned calibration vectors shared by all tiles. A live PreparedGpuTables
+/// holds another strong reference, so editing an Arc with make_mut detaches it.
+#[derive(Default, Clone)]
+pub struct PreparedGpuProfile {
+    pub film_log_exp: Vec<f64>,
+    pub film_curves_norm: Vec<[f64; 3]>,
+    pub film_channel_density: Vec<[f64; 3]>,
+    pub film_base_density: Vec<f64>,
+    pub print_illuminant: Vec<f64>,
+    pub print_sens: Vec<[f64; 3]>,
+    pub print_log_exp: Vec<f64>,
+    pub print_curves: Vec<[f64; 3]>,
+    pub print_channel_density: Vec<[f64; 3]>,
+    pub print_base_density: Vec<f64>,
+    pub viewing_illu: Vec<f64>,
+    pub scan_film: bool,
+    pub dir_curves: Option<std::sync::Arc<[[f64; 3]]>>,
+    pub grain: Option<GrainSublayersGpu>,
+}
+
 /// Immutable profile inputs. A cache can only use this generation for data
 /// borrowed from these exact private copies. Unrelated caller-owned arrays
 /// (even at an allocator-reused address) always take the byte-checked path.
@@ -718,12 +749,30 @@ impl Drop for ExportSubmission<'_> {
 pub struct PreparedGpuTables {
     tc: Option<spektrafilm_math::spectral::TcLut>,
     cmax: Option<Vec<f64>>,
+    #[cfg(feature = "wgpu-backend")]
+    profile: Option<std::sync::Arc<PreparedGpuProfile>>,
+    #[cfg(feature = "wgpu-backend")]
+    converted: wgpu_backend::ConvertedProfile,
     #[cfg(all(feature="wgpu-backend", not(feature="resource-audit")))]
     generation: std::sync::Arc<()>,
 }
 impl PreparedGpuTables {
     pub fn new(tc: Option<&spektrafilm_math::spectral::TcLut>, cmax: Option<&[f64]>) -> Self {
         Self { tc: tc.cloned(), cmax: cmax.map(<[f64]>::to_vec), ..Self::default() }
+    }
+
+    pub fn for_profile(
+        tc: Option<&spektrafilm_math::spectral::TcLut>,
+        cmax: Option<&[f64]>,
+        profile: std::sync::Arc<PreparedGpuProfile>,
+    ) -> Self {
+        #[cfg(not(feature = "wgpu-backend"))]
+        let _ = profile;
+        Self {
+            #[cfg(feature = "wgpu-backend")]
+            profile: Some(profile),
+            ..Self::new(tc, cmax)
+        }
     }
 
     pub fn tc_lut(&self) -> Option<&spektrafilm_math::spectral::TcLut> { self.tc.as_ref() }
@@ -1017,6 +1066,8 @@ pub struct PreviewPhysicalBlock {
     pub scale: [f32; 3],
     /// Whether to apply `1 / (1 + scale[c])` renormalization before `log10`.
     pub normalize: bool,
+    /// Return the linear blend for the export's CPU FilmLog endpoint.
+    pub linear_output: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1070,11 +1121,11 @@ pub struct GrainSublayersGpu {
     pub n_points: u32,
     /// Per curve point, per channel: `sign * normalized_density_curve[ch]`.
     /// Laid out as `n_points` consecutive `[f32; 4]` (xyz = channel, w = pad).
-    pub axis: Vec<f32>,
+    pub axis: std::sync::Arc<[f32]>,
     /// Per curve point, per sublayer, per channel:
     /// `density_curves_layers[point][sl][ch]`. Laid out as `n_points * 3`
     /// consecutive `[f32; 4]` (`point*3 + sl`, xyz = channel, w = pad).
-    pub layers: Vec<f32>,
+    pub layers: std::sync::Arc<[f32]>,
     /// Per `(channel*3 + sublayer)`: `(dmax, od_particle, particles, dmin)`.
     pub sl_params: [[f32; 4]; 9],
 }

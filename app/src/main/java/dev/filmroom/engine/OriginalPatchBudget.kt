@@ -30,6 +30,15 @@ internal object OriginalPatchBudget {
             memory.totalBytes>=5L*1024*MIB && memory.totalBytes>=memory.availableBytes)
     }
 
+    /** Only retain already-charged inputs when the largest patch plan,
+     * the full JPEG decode (128 MiB plus safety) and the largest optical
+     * reuse slot (48 MiB) still fit. QUICK and drift are included by sample. */
+    fun canKeepInputs(memory:NativeMemorySnapshot,capacity:Long,reserved:Long):Boolean {
+        val extra=128L*MIB+NativeWorkReservations.SAFETY_BYTES+48L*MIB
+        if(capacity<=extra || reserved !in 0..capacity-extra)return false
+        return sample(memory,capacity,reserved+extra).budgetMiB.toLong()==MAX_MIB
+    }
+
     fun sample(memory:NativeMemorySnapshot,capacity:Long,reserved:Long):DetailMemorySample {
         val spare=capacity-reserved-workerSpareBytes-DISPLAY_BYTES-DRIFT_BYTES
         val cap=if(!eligible(memory))0L else {

@@ -39,6 +39,8 @@ fn slope(i: u32, stride: u32, v: vec3<f32>) -> vec3<f32> {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if i >= grid.count { return; }
+    if grid.n < 3u || grid.n > 33u || grid.n * grid.n * grid.n != grid.count { return; }
+    if grid.count > arrayLength(&samples) / 3u || i >= arrayLength(&nodes) { return; }
     let v = read_value(i);
     let mx = slope(i, grid.n * grid.n, v);
     let my = slope(i, grid.n, v);

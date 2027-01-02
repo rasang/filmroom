@@ -277,6 +277,23 @@ class DetailTimingHostTest {
         assertEquals(DetailActualBackend.WGPU,out.last().backend);assertEquals(12L,out.last().confirmedSubmits);assertFalse(out.last().offsets.containsKey(DetailTimingPoint.FIRST_REGION_JNI_ENTER))
     }
 
+    @Test fun detailRecipesUseOnlySafeSharedExportLabels() {
+        val original=dev.filmroom.model.EditorState(filmStock="cinestill_800t",diffusionFilter="black_pro_mist")
+        val fields=DetailDiagnostics.recipe(original).fields()
+        assertEquals("cinestill_800t",fields["film"])
+        assertEquals("kodak_portra_endura",fields["paper"])
+        assertEquals("black_pro_mist",fields["diffusionFilter"])
+        assertEquals("print",fields["outputRoute"])
+        assertEquals("0.5",fields["diffusionStrength"])
+        assertEquals("35.0",fields["filmFormatMm"])
+        assertEquals(fields,SafeInfo.parse(fields).fields())
+        val path="/storage/SECRET.dng"
+        val untrusted=DetailDiagnostics.recipe(original.copy(filmStock=path,paperStock=path,diffusionFilter=path,
+            outputRoute=path,diffusionStrength=Float.NaN)).fields()
+        assertFalse(untrusted.toString().contains(path))
+        assertFalse("film" in untrusted || "paper" in untrusted || "diffusionStrength" in untrusted)
+    }
+
     @Test fun completeDiagnosticRecordRemainsWithinStorageLimitAndRoundTrips() {
         val detail=DetailTimingSnapshot(
             Long.MAX_VALUE,Long.MAX_VALUE,DetailAttemptKind.FIRST_PRESENTATION,
@@ -292,6 +309,14 @@ class DetailTimingHostTest {
         val line=event.line()
         assertTrue("Complete bounded detail record must fit storage: ${line.toByteArray().size}",line.toByteArray().size<=4096)
         assertEquals(event,DiagnosticEvent.parse(line))
+        val recipe=DetailDiagnostics.recipe(dev.filmroom.model.EditorState(
+            filmStock="fujifilm_superia_xtra_800",paperStock="fujifilm_crystal_archive_typeii",
+            diffusionFilter="black_pro_mist",diffusionStrength=0.91f,diffusionSize=0.81f))
+        val withRecipe=event.copy(info=recipe.copy(detailTiming=detail,
+            runtime=DiagnosticRuntime.parse(mapOf("gitSha" to "01234567","thermalStatus" to "5"))))
+        val encoded=withRecipe.line()
+        assertTrue("Detailed recipe must fit storage: ${encoded.toByteArray().size}",encoded.toByteArray().size<=4096)
+        assertEquals(withRecipe,DiagnosticEvent.parse(encoded))
     }
 
 

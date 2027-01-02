@@ -55,7 +55,7 @@ pub(crate) fn camera_window(f:&DiffusionScatteredFields,full:[u32;2],[x,y,w,h]:[
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     pipe:&Pipeline, front:&super::FrozenPipeline, gpu:&WgpuBackend, full:[u32;2],
-    pre:TilePlan, tile:TilePlan, halo:u32, staged:bool, budget:u32, main:u64,
+    pre:TilePlan, tile:TilePlan, halo:u32, staged:bool, budget:u32, main:u64, resident:bool,
     mut read:impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,
     mut check:impl FnMut()->bool,
 )->Option<DiffusionScatteredFields> {
@@ -67,22 +67,28 @@ pub(super) fn build(
     let limit=area(pre.expanded_width,pre.expanded_rows);
     let tile_limit=area(tile.expanded_width,tile.expanded_rows);
     if limit>ZOOM_DISPATCH_PIXELS || tile_limit>ZOOM_DISPATCH_PIXELS {return None;}
+    use spektrafilm_core::pipeline::OriginalDiffusion;
+    let mode = if resident { OriginalDiffusion::Resident } else { OriginalDiffusion::TiledWithPrint };
     let fields=front.original_camera_fields(full,[pre.width,pre.rows],limit,
         |x,y,a,b|if area(a,b)<=limit {read(x,y,a,b)} else {None},
-        &mut check,gpu,|_|{},None,None,true)?;
+        &mut check,gpu,|_|{},None,None,mode)?;
     check_layout(pipe,full,&fields,false)?;
     if !check() {return None;}
     let mut camera=CheckedPreviewFields::new(fields,|f|f.camera.as_ref().map(|c|&c.field))?;
     let mut acc=DownsampleAccumulator::new(w as usize,h as usize,plan.d as usize);
     let mut log=staged.then(||crate::wide_preview::Cache::new(budget,main));
     if let Some(cache)=&mut log {cache.set_visible([0,0,w,h]);}
+    // Preserve the whole shader's x-within-y order for each box.
+    let (step, rows) = if resident && tile.width < w {
+        if tile.width < plan.d { (tile.width, 1) } else { (tile.width / plan.d * plan.d, tile.rows) }
+    } else { (tile.width, tile.rows) };
     let mut y=0;
     while y<h {
-        let y1=y+tile.rows.min(h-y);
+        let y1=y+rows.min(h-y);
         let mut x=0;
         while x<w {
             if !check() {return None;}
-            let x1=x+tile.width.min(w-x);
+            let x1=x+step.min(w-x);
             let tx=x.saturating_sub(halo);
             let ty=y.saturating_sub(halo);
             let tw=x1.saturating_add(halo).min(w)-tx;
@@ -100,16 +106,21 @@ pub(super) fn build(
                     spektrafilm_gpu::ChainStop::PrintLinear,&mut check)?
             };
             if !check() {return None;}
-            acc.add_tile(&tap,tx as usize,ty as usize,[x as usize,y as usize,x1 as usize,y1 as usize])?;
+            acc.add_tile_with_rounding(&tap,tx as usize,ty as usize,
+                [x as usize,y as usize,x1 as usize,y1 as usize],resident)?;
             x=x1;
         }
         y=y1;
     }
     drop(log);
     if !check() {return None;}
-    let small=acc.finish();
+    let small=acc.finish_with_rounding(resident);
     drop(acc);
-    let field=preview_camera::blur(w.max(h),gpu,&small,&plan,&mut check,||{})?;
+    let field = if resident {
+        spektrafilm_model::diffusion::blur_resident_field(gpu,&small,&plan,&mut check,||{})?
+    } else {
+        preview_camera::blur(w.max(h),gpu,&small,&plan,&mut check,||{})?
+    };
     if !check() {return None;}
     let mut fields=camera.take();
     fields.enlarger=Some(DiffusionScattered{disk:None,field,d:plan.d,small_w:plan.small_w,

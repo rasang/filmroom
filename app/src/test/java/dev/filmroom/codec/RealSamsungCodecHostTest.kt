@@ -1,9 +1,10 @@
 package dev.filmroom.codec
 
 import android.app.ActivityManager
-import android.app.Application
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import dev.filmroom.FilmroomApplication
+import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.engine.NativeMemorySnapshot
 import dev.filmroom.engine.NativeWorkReservations
 import dev.filmroom.io.PhotoRepository
@@ -40,7 +41,9 @@ class RealSamsungCodecHostTest {
         }
         try {
             val a=originalA.copyTo(File(root,"a.not-a-raw-extension"));val b=originalB.copyTo(File(root,"b.not-a-raw-extension"));val beforeA=hash(a);val beforeB=hash(b)
-            val codec=PhotoCodecs(root,api,memorySnapshot=memory)
+            // Keep the original 128 MiB admission, cancellation and retry case
+            // explicit. Large DNGs now also have a higher default allowance.
+            val codec=PhotoCodecs(root,api,memorySnapshot=memory,memoryBudgetMiB={128})
             // DNG metadata remains the existing lightweight path (not a camera-RAW
             // heavyweight lease); actual decode admission/cancel is tested below.
             val release=CompletableDeferred<Unit>();val one=CompletableDeferred<Unit>();val two=CompletableDeferred<Unit>()
@@ -60,6 +63,15 @@ class RealSamsungCodecHostTest {
             val retry=codec.decode(a,outA);assertTrue(retry.getBoolean("ok"))
             assertEquals(System.getenv("FILMROOM_SAMSUNG_EXPECTED_LINEAR"),hash(outA))
             val jpeg=File(root,"a.jpg");assertTrue(codec.encode(outA,jpeg,retry.getInt("width"),retry.getInt("height"),"JPEG",90).getBoolean("ok"));assertTrue(jpeg.length()>100)
+            val normal=object:CodecNativeApi by NativeCodecBridge {
+                override fun nativeDecode(handle:Long,input:String,output:String,budget:String):String {
+                    assertEquals(256,org.json.JSONObject(budget).getInt("memoryBudgetMiB"))
+                    return NativeCodecBridge.nativeDecode(handle,input,output,budget)
+                }
+            }
+            val fullBudget=File(root,"default.linear")
+            assertTrue(PhotoCodecs(root,normal,memorySnapshot=memory).decode(a,fullBudget).getBoolean("ok"))
+            assertEquals("Same linear pixels at both budgets",hash(outA),hash(fullBudget))
             assertEquals(beforeA,hash(a));assertEquals(beforeB,hash(b));assertTrue(NativeWorkReservations.detailRetryIdle())
             assertFalse("Private SAMSUNG operation directories are removed",root.listFiles()!!.any{it.isDirectory})
         }finally{root.deleteRecursively()}
@@ -67,7 +79,10 @@ class RealSamsungCodecHostTest {
     @Test fun actualSamsungRepositoryImportFloatPreviewAndReopenPreserveSource()=runBlocking {
       for((inputName,hashName) in listOf("FILMROOM_SAMSUNG_SAMPLE" to "FILMROOM_SAMSUNG_EXPECTED_LINEAR","FILMROOM_SAMSUNG_B_SAMPLE" to "FILMROOM_SAMSUNG_B_EXPECTED_LINEAR","FILMROOM_SAMSUNG_50A_SAMPLE" to "FILMROOM_SAMSUNG_50A_EXPECTED_LINEAR","FILMROOM_SAMSUNG_50B_SAMPLE" to "FILMROOM_SAMSUNG_50B_EXPECTED_LINEAR")) {
         val original=input(inputName);assertTrue(NativeCodecBridge.available)
-        val app=ApplicationProvider.getApplicationContext<Application>()
+        val app=ApplicationProvider.getApplicationContext<FilmroomApplication>()
+        // Production intake opens only after startup cleanup. Do not let the
+        // test race recovery against a just-created private source copy.
+        assertTrue(app.recoveryGate.awaitAttempt() is StartupRecoveryGate.State.Ready)
         shadowOf(app.getSystemService(ActivityManager::class.java)).setMemoryInfo(ActivityManager.MemoryInfo().apply{availMem=4L*1024*mib;threshold=128*mib;lowMemory=false})
         ShadowStatFs.registerStats(app.filesDir.path,4096,1_000_000,1_000_000);ShadowStatFs.registerStats(app.cacheDir.path,4096,1_000_000,1_000_000)
         val uri=Uri.parse("content://filmroom.samsung/input");val stream=original.inputStream();shadowOf(app.contentResolver).registerInputStream(uri,stream)

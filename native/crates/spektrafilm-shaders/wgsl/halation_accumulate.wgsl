@@ -13,6 +13,7 @@ struct Params {
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.n_pixels { return; }
+    if gid.x >= min(arrayLength(&src), arrayLength(&dst)) / 3u || params.channel >= 3u { return; }
     let base = gid.x * 3u;
     if params.clear_first != 0u {
         dst[base] = 0.0;

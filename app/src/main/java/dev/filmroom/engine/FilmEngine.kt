@@ -197,9 +197,15 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     }
     /** Original detail needs a completed handoff before sampling the ledger.
      * Failed native acknowledgements keep their existing charges. */
-    internal suspend fun retireRefinedCaches()=withContext(Dispatchers.IO) {
+    internal suspend fun retireRefinedCaches(forOriginal:Boolean=false)=withContext(Dispatchers.IO) {
         renderMutex.withLock {
-            refinedSources.retire()
+            // A direct original view on a roomy device used to drop even the
+            // shared, verified inputs, forcing both 2K and 3K to be reread on
+            // return. Never retain stages here or under explicit pressure.
+            val keepInputs=forOriginal && !ownsSources && runCatching {
+                NativeWorkReservations.canKeepInputsForDetail(NativeWorkReservations.snapshot(context))
+            }.getOrDefault(false)
+            if(!keepInputs)refinedSources.retire()
             try { refinedStageCache.retire() } finally { preparedAssets.retireZoom() }
         }
     }
@@ -248,8 +254,12 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     /** Only verified local assets and source-independent front data. Holding
      * renderMutex pins this handle, while cancellation uses the separate token. */
     internal suspend fun prewarmFront(parameters:EditorState,allowed:()->Boolean):String {
-        if(!allowed() || unavailable!=null || closed || !renderMutex.tryLock())return "busy"
-        val token=prewarmGeneration.get()
+        if(!allowed())return "cancelled"
+        if(unavailable!=null || closed)return "unavailable"
+        if(!renderMutex.tryLock())return "busy"
+        // Successive idle jobs can share the handle. A foreground callback
+        // copied before the previous job retired must not cancel this one.
+        val token=prewarmGeneration.incrementAndGet()
         // A private, one-attempt executor avoids changing Default/IO pool thread
         // priority. No thread survives the attempt; all I/O stays off the UI.
         var dispatcher:ExecutorCoroutineDispatcher?=null
@@ -259,7 +269,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             return withContext(worker) {
                 if(runCatching{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)}.isFailure)return@withContext "priority_unavailable"
                 if(!allowed() || token!=prewarmGeneration.get())return@withContext "cancelled"
-                val data=VersionedEngineAssets.preparedForPrewarm() ?: return@withContext "assets_not_ready"
+                val data=VersionedEngineAssets.preparedForPrewarm(context) ?: return@withContext "assets_not_ready"
                 val created=ensureHandle(data)
                 val armed=synchronized(handleLock){
                     if(token!=prewarmGeneration.get())false else {
@@ -273,11 +283,31 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                 // here too, even if the following active admission is denied.
                 zoomQuickSpareBytes=NativeWorkReservations.quickAdmissionBytes()
                 if(!preparedAssets.prepare(created))return@withContext "passive_budget"
-                NativeWorkReservations.tryRunIdle(64L*NativeMemoryPolicy.MIB,{NativeWorkReservations.snapshot(context)},::cancelPrewarm,NativeWorkReservations.quickAdmissionBytes()) {
-                    if(!allowed() || token!=prewarmGeneration.get())return@tryRunIdle "cancelled"
-                    val result=JSONObject(NativeFilmBridge.nativePrewarmFront(created,token,nativeParameters(parameters,"preview",memoryBudgetMiB())))
-                    if(result.optBoolean("ok"))result.optString("outcome","skipped")else "cancelled_or_unavailable"
-                } ?: "active_budget"
+                val preempted=java.util.concurrent.atomic.AtomicBoolean()
+                fun preempt()=synchronized(handleLock) {
+                    // A delayed idle callback must not invalidate a new owner's ticket.
+                    if(token==prewarmGeneration.get() && prewarmOwner==created) {
+                        preempted.set(true)
+                        cancelPrewarm()
+                    }
+                }
+                try {
+                    NativeWorkReservations.tryRunIdle(64L*NativeMemoryPolicy.MIB,{NativeWorkReservations.snapshot(context)},
+                        ::preempt,NativeWorkReservations.quickAdmissionBytes(),busyAsFailure=true) {
+                        if(preempted.get())return@tryRunIdle "foreground_preempted"
+                        if(!allowed() || token!=prewarmGeneration.get())return@tryRunIdle "cancelled"
+                        val result=JSONObject(NativeFilmBridge.nativePrewarmFront(created,token,nativeParameters(parameters,"preview",memoryBudgetMiB())))
+                        when {
+                            result.opt("ok")==true->result.optString("outcome","native_rejected")
+                            preempted.get()->"foreground_preempted"
+                            token!=prewarmGeneration.get()->"cancelled"
+                            else->"native_rejected"
+                        }
+                    } ?: "active_budget"
+                } catch(busy:DetailUnavailable) {
+                    if(busy.code!="WORKER_BUSY")throw busy
+                    "busy"
+                }
             }
         } finally {
             // withContext cannot finish this finally until blocking JNI returns.
@@ -289,7 +319,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     }
     internal fun settledPreviewEdge(source:Bitmap)=
         NativeMemoryPolicy.previewEdge(memoryBudgetMiB(),true,source.width,source.height)
-    /** Start only a cancellable spool read during a real zoom gesture. The
+    /** Start only a cancellable spool read during a pinch or settled fit. The
      * settled render takes the same lock, so an unfinished read is joined once
      * instead of being aborted and repeated. The editor has its own engine. */
     internal fun zoomSourceReady(photo:PhotoSource,revision:String)=

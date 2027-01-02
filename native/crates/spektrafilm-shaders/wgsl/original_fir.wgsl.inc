@@ -1,4 +1,4 @@
-// Bounded RGB Gaussian FIR. Each workgroup covers 16x16
+// Bounded RGB Gaussian FIR. Each 128-thread workgroup covers 32x16
 // outputs, including partial groups. Four adjacent results keep independent
 // f32 sums in the same tap order as gaussian_blur_h/v. Shift *samples*, never
 // weights or partial sums: N taps now need N + 3 RGB reads instead of 4N.

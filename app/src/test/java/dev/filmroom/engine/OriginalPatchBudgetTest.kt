@@ -37,6 +37,25 @@ class OriginalPatchBudgetTest {
         }
     }
 
+    @Test fun retainOnlyChargedInputsWhenAllOriginalOwnersAndQuickStillFit()=runBlocking {
+        val l=NativeWorkLimiter()
+        val memory=NativeMemorySnapshot((1815L*2+64+128)*MIB,128*MIB,false,8192*MIB)
+        l.retain(399*MIB,memory).use {
+            assertTrue(l.canKeepInputsForDetail(memory))
+            val full=l.originalPatchBudget(memory)
+            assertEquals(551,full.budgetMiB)
+            assertFalse(l.canKeepInputsForDetail(memory.copy(lowMemory=true)))
+            assertFalse(l.canKeepInputsForDetail(memory.copy(lowRamDevice=true)))
+            assertFalse(l.canKeepInputsForDetail(memory.copy(totalBytes=0L)))
+            assertFalse(l.canKeepInputsForDetail(snapshot(512L)))
+            l.run(128*MIB,{memory}) { assertFalse(l.canKeepInputsForDetail(memory)) }
+            l.retain(360*MIB,memory).use { assertFalse(l.canKeepInputsForDetail(memory)) }
+            assertEquals(full,l.originalPatchBudget(memory))
+        }
+        assertEquals(0,l.activeCount())
+        assertEquals(0L,l.reservedBytes())
+    }
+
     @Test fun latestSnapshotAndLiveCacheChargesLimitThePlan() {
         val m=snapshot(478)
         val l=NativeWorkLimiter()

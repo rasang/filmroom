@@ -24,6 +24,7 @@ fn apply_boost(xv: f32, raw_x0: f32, max_raw: f32, a: f32, boost_scale: f32) -> 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.n_values / 3u { return; }
+    if gid.x >= arrayLength(&data) / 3u || arrayLength(&max_raw_buf) == 0u { return; }
     let base = gid.x * 3u;
     let original_max = max_raw_buf[0];
     var rgb = vec3<f32>(data[base], data[base + 1u], data[base + 2u]);

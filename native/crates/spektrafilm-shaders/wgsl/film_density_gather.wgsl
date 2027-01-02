@@ -8,7 +8,10 @@ struct Params { count: u32, _pad0: u32, _pad1: u32, _pad2: u32 }
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if i >= params.count { return; }
-    let src = offsets[i] * 3u;
+    if i >= arrayLength(&offsets) || i >= arrayLength(&samples) / 3u { return; }
+    let pixel = offsets[i];
+    if pixel >= arrayLength(&density) / 3u { return; }
+    let src = pixel * 3u;
     let dst = i * 3u;
     samples[dst] = density[src];
     samples[dst + 1u] = density[src + 1u];

@@ -18,6 +18,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
+    if idx >= arrayLength(&result) / 3u { return; }
     let base = idx * 3u;
     result[base] = result[base] * params.inv_factor.x;
     result[base + 1u] = result[base + 1u] * params.inv_factor.y;

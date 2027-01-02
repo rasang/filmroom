@@ -88,6 +88,11 @@ fn srgb_encode_scalar(x_in: f32) -> f32 {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if i >= p.count { return; }
+    if i >= arrayLength(&result) / 3u || p.wavelengths > arrayLength(&bands) { return; }
+    if p.n < 3u || p.n > 33u { return; }
+    if p.bake == 0u {
+        if i >= arrayLength(&source) / 3u || p.n * p.n * p.n > arrayLength(&nodes) { return; }
+    }
     let j = i * 3u;
     var v: vec3<f32>;
     if p.bake != 0u {

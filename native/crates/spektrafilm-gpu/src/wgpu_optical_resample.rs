@@ -37,6 +37,8 @@ pub(super) struct OpticalResampling {
     expand: DispatchJob,
     expand_window: [u32; 4],
     stride: u32,
+    factor: u32,
+    tent: bool,
     pub(super) accumulated: bool,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -95,6 +97,8 @@ impl OpticalResampling {
         Some(Self {
             expand_window,
             stride: width,
+            factor,
+            tent,
             input_offset,
             reduce: (!reuse).then(|| job(0, source, out)),
             expand: job(1, out, mix.map_or(mid, |(dst,_,_)| dst)),
@@ -102,6 +106,24 @@ impl OpticalResampling {
             width: small_width,
             height: small_height,
         })
+    }
+
+    /// RGB traffic outside the two FIR dispatches. A retained reduction
+    /// contributes no second tent load. A cropped reconstruction still
+    /// charges the final, partially clipped workgroup and any row copy.
+    pub(super) fn traffic(&self) -> u64 {
+        let area = |w: u32, h: u32| u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 256;
+        let [_, _, w, h] = self.expand_window;
+        let mut cost = if self.accumulated {
+            area(w, h) * 6 // 4 bilinear reads, old accumulator, store
+        } else {
+            area(w, h) * 5 + u64::from(self.stride) * u64::from(h) * 2
+        };
+        if self.reduce.is_some() {
+            let d = u64::from(self.factor) * if self.tent { 2 } else { 1 };
+            cost += area(self.width, self.height) * (d * d + 1);
+        }
+        cost
     }
 
     /// The FIR shader retains its usual zero-based addressing. Offset only

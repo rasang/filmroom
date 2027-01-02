@@ -146,6 +146,7 @@ pub(super) struct GpuDetail {
     mapped_source: Option<MappedDetailSource>,
     source: File,
     original_grid: bool,
+    device_finish: bool,
     proof_key: (usize, usize),
     split: Option<Mutex<crate::wide_preview::Cache>>,
     print_front: Option<Box<FrozenPipeline>>,
@@ -547,6 +548,7 @@ impl GpuDetail {
         // needs composed halos. Its construction scratch drops before the
         // main pass, which still pays for every retained field and PSF.
         let mut split=None;
+        let mut endpoints = crate::gpu_export::OriginalEndpoints::default();
         let (prepass, tile, main_bytes)=if config.original_grid {
             let print=print_plan.is_some();
             let prepass=original_prepass(pipe,[config.width,config.height],budget,binding,field_bytes)
@@ -558,12 +560,17 @@ impl GpuDetail {
             // large support otherwise consumes the entire first dispatch,
             // or leaves so few core pixels that a viewport exceeds 128 cells.
             let single=admit(halo,main);
-            let staged=if (!print || serial_print) && prefer_split(halo,single.as_ref().ok()) {
+            endpoints = crate::gpu_export::original_endpoints(pipe, config.width, config.height, pitch,
+                (config.memory_budget_bytes / MIB).min(512) as u32, binding, main);
+            let staged=if (!print || serial_print)
+                && (endpoints.physical_log || prefer_split(halo,single.as_ref().ok())) {
                 crate::wide_preview::original_plan(print_front.as_deref().unwrap_or(pipe),[config.width,config.height],budget,binding,main)
             } else {None};
             let plan=if let Some(plan)=staged {
                 halo=pipe.gpu_preview_split_halos(pitch).1;
-                split=Some(Mutex::new(crate::wide_preview::Cache::new(budget,main)));
+                let mut cache = crate::wide_preview::Cache::new(budget,main);
+                cache.export_log = endpoints.physical_log;
+                split=Some(Mutex::new(cache));
                 plan
             } else {single?};
             (prepass,plan,main)
@@ -642,8 +649,13 @@ impl GpuDetail {
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
             let result=camera.filter(|p|print.is_none() && p.small_w==small.width && p.small_h==small.height)
                 .and_then(|plan|{
-                    let field=spektrafilm_model::diffusion::preview_camera::blur(
-                        config.width.max(config.height),backend,&small,&plan,||check_completion(cancel).is_ok(),||{})?;
+                    let check = || check_completion(cancel).is_ok();
+                    let field = if endpoints.resident {
+                        spektrafilm_model::diffusion::blur_resident_field(backend,&small,&plan,check,||{})?
+                    } else {
+                        spektrafilm_model::diffusion::preview_camera::blur(
+                            config.width.max(config.height),backend,&small,&plan,check,||{})?
+                    };
                     Some(DiffusionScatteredFields{camera:Some(spektrafilm_core::pipeline::DiffusionScattered{
                         disk:None,field,small_w:plan.small_w,small_h:plan.small_h,d:plan.d,p_s:plan.p_s,crop:None,
                     }),highlight_max_raw:incoming.maximum,..Default::default()})
@@ -652,7 +664,7 @@ impl GpuDetail {
             result
         } else if let Some(front)=print_front.as_deref() {
             print_field::build(pipe,front,backend,[config.width,config.height],prepass,tile,
-                halo,split.is_some(),budget,main_bytes,read,||check_completion(cancel).is_ok())
+                halo,split.is_some(),budget,main_bytes,endpoints.resident,read,||check_completion(cancel).is_ok())
         } else if config.original_grid {
             let size=[config.width,config.height];
             let (camera,print)=pipe.gpu_diffusion_plans(config.width,config.height);
@@ -679,8 +691,10 @@ impl GpuDetail {
                     let capture=|small|if let Some(owner)=&lease {owner.capture_front(small);};
                     let check=||check_completion(cancel).is_ok();
                     let grid=[prepass.width,prepass.rows];
-                    if optimized && crate::preview_experiment::v18() {
-                        pipe.original_camera_fields(size,grid,limit,read,check,backend,capture,provider,incoming.maximum,false)
+                    if endpoints.resident || (optimized && crate::preview_experiment::v18()) {
+                        use spektrafilm_core::pipeline::OriginalDiffusion;
+                        let mode = if endpoints.resident { OriginalDiffusion::Resident } else { OriginalDiffusion::Tiled };
+                        pipe.original_camera_fields(size,grid,limit,read,check,backend,capture,provider,incoming.maximum,mode)
                     } else if optimized {
                         pipe.diffusion_scattered_fields_gpu_preview_streamed_optimized(size,grid,limit,read,
                             check,backend,capture,provider,incoming.maximum)
@@ -722,6 +736,7 @@ impl GpuDetail {
             source,
             #[cfg(all(unix, not(feature = "resource-audit"), target_endian = "little"))]
             mapped_source,
+            device_finish: endpoints.device_gamut,
             original_grid:config.original_grid, proof_key:key, backend, fields, print_front:if split.is_some() {print_front} else {None}, split, source_stamp, reuse:None,
             width:config.width as usize,height:config.height as usize,
             core_width:core_width as usize,core_height:core_height as usize,halo:halo as usize,
@@ -925,6 +940,7 @@ impl GpuDetail {
             let patch = !proof && outer.w*outer.h > crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize;
             let mut tile = PreviewOutput::for_checked_region(
                 input, full, rect(outer), rect(core), &mut values, proof, patch)?;
+            if self.device_finish {tile.use_device_finish();} else {tile.finish_at_display();}
             if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
             session.preview_from_log_into(&mut tile,self.backend,self.fields.enlarger.is_some().then_some(&*self.fields),
                 ||check_completion(cancel).is_ok())?;
@@ -1026,6 +1042,7 @@ impl GpuDetail {
                 let patch = !proof && outer.w*outer.h > crate::gpu_export::ZOOM_DISPATCH_PIXELS as usize;
                 let mut tile = PreviewOutput::for_checked_region(
                     &input, full, rect(outer), rect(core), &mut values, proof, patch)?;
+                if self.device_finish {tile.use_device_finish();} else {tile.finish_at_display();}
                 if let Some(field)=self.fields.print_field() {tile.set_print_field(field);}
                 if self.split.is_some() {
                     // No prefix and suffix buffer pools alive together.
@@ -1259,7 +1276,8 @@ impl GpuDetail {
         }
         performance.gpu_submit_delta=Some(self.backend.thread_submits().saturating_sub(before));
         if let Some(batches)=batches {performance.batches=Some(batches.finish(self.backend));}
-        if self.original_grid && (self.brightness!=1. || pipe.params.io.output_color_space!="sRGB") {
+        let cpu_gamut = !self.device_finish && pipe.can_defer_gpu_gamut();
+        if self.original_grid && (cpu_gamut || self.brightness!=1. || pipe.params.io.output_color_space!="sRGB") {
             let started=Instant::now();
             let bands = spektrafilm_gpu::PreviewBands::for_pixels(sample.w*sample.h);
             let space = &pipe.params.io.output_color_space;
@@ -1275,6 +1293,9 @@ impl GpuDetail {
                         if check_completion(cancel).is_err() { return; }
                         for pixel in row.chunks_exact_mut(3) {
                             let rgb=[pixel[0] as f64,pixel[1] as f64,pixel[2] as f64];
+                            // Preserve the pre-gamut cache across brightness edits.
+                            // Whole-frame exports multiply brightness before f32 conversion.
+                            let rgb = if cpu_gamut { pipe.finish_export_pixel(rgb) } else { rgb };
                             let linear=spektrafilm_core::output_color::to_linear_srgb(rgb,space);
                             let display=linear.map(|v|(v*brightness) as f32);
                             if !display.iter().all(|v|v.is_finite()) {
@@ -1518,6 +1539,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore="serialized Vulkan: compare original proof to exported file at residency boundaries"]
+    fn original_threshold_compare_actual_file() {
+        // 8mm fits even during construction. 35mm only fits after the
+        // prepass. At 60mm even the retained working set requires tiles.
+        for (mm, tiled) in [(8.,false), (35.,true), (60.,true)] {
+            check_original_export_boundary(mm, tiled);
+        }
+    }
+
+    fn check_original_export_boundary(mm: f64, tiled: bool) {
+        let token = CancellationToken::new();
+        let (w,h) = (1539u32, 1025u32);
+        let dir = root();
+        let (path,_input) = source(&dir.0,w,h);
+        let mut c = original_config(w,h);
+        c.original_patch_only = true;
+        c.memory_budget_bytes = 551*MIB;
+        let stock = "kodak_portra_400";
+        c.params.film_stock = stock.into();
+        c.params.output_route = "print".into();
+        c.params.film_format_mm = mm;
+        c.params.diffusion_filter = "black_pro_mist".into();
+        c.params.diffusion_strength = 0.5;
+        c.params.paper_stock = "kodak_2383".into();
+        let ctx = DetailContext::build(c.clone(),&data_dir(),&path,&dir.0,&token).unwrap();
+        let gpu = ctx.gpu.as_ref().unwrap();
+        let budget = 512;
+        assert_eq!(gpu.device_finish, tiled);
+        let output = dir.0.join("file.f32le");
+        let load = |id: &str| spektrafilm_core::profile::load_profile_by_name(&data_dir(), id).unwrap();
+        let mut progress = crate::streamed_progress::Reporter::new(|_| {});
+        let metrics = crate::gpu_export::export(
+            None, &ctx.pipe.params, stock, &c.params.paper_stock,
+            &load(stock), &load(&c.params.paper_stock), &data_dir(),
+            &path, &output, None, false, w, h, budget, c.params.brightness_ev,
+            &mut || false, &mut progress, &mut None,
+        ).unwrap();
+        assert!(metrics.gpu.active);
+        assert_eq!(metrics.metered_ev, ctx.metered_ev());
+        assert_eq!(metrics.gpu.export_counters.unwrap()[0] > 0, tiled);
+        let file = fs::read(output).unwrap();
+        assert_eq!(file.len(),w as usize*h as usize*12);
+        let proof = ctx.original_grid().unwrap().proof_rect;
+        let region = ctx.render_region(proof,&token).unwrap();
+        let a = region.sample_rect;
+        for (dy,row) in region.rgb.chunks_exact(a.w*3).enumerate() {
+            let off = ((a.y + dy) * w as usize + a.x) * 12;
+            for (value, expect) in row.iter().zip(file[off..off+a.w*12].chunks_exact(4)) {
+                assert_eq!(value.to_le_bytes().as_slice(), expect, "{mm}mm y={}", a.y+dy);
+            }
+        }
+    }
+
+    #[test]
     #[ignore="serialized Vulkan: real original source, proof, shifted ROI, export and cache eviction"]
     fn real_gpu_wide_original_matches_export_and_keeps_global_phase() {
         let token=CancellationToken::new();
@@ -1577,8 +1652,36 @@ mod tests {
             let independent=ctx.pipe.diffusion_scattered_fields_gpu_tiled_controlled(
                 w,h,w,h,read,||true,gpu.backend).unwrap();
             assert_eq!(independent.highlight_max_raw,gpu.fields.highlight_max_raw);
-            let full=ctx.pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
-                TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,Some(&independent),||true).unwrap();
+            // An actual whole-frame export builds its fields inline. Supplying
+            // a separate host prepass here would change the rounding oracle.
+            let resident = ctx.pipe.gpu_diffusion_working_bytes(w,h).is_some_and(|peak|
+                crate::gpu_export::tile_plan(w,h,0,512,gpu.backend.max_storage_buffer_binding_size(),peak)
+                    .is_ok_and(|p| p.whole));
+            let full = if resident {
+                ctx.pipe.process_gpu_resident_cpu_gamut_f32_controlled(&input,w,h,gpu.backend,||true)
+            } else {
+                ctx.pipe.process_gpu_resident_tile_f32_controlled(&input,w,h,
+                    TileContext{full_width:w,full_height:h,x:0,y:0},gpu.backend,Some(&independent),||true)
+            }.unwrap();
+            // The resident oracle above has an f64 CPU display transform.
+            // Compare device-finished patches to the actual tiled RGB32F
+            // export as well, using the same fixed metering and exposure.
+            let file_rgb = if gpu.device_finish {
+                let output = dir.0.join("tiled.f32le");
+                let load = |id: &str| spektrafilm_core::profile::load_profile_by_name(&data_dir(), id).unwrap();
+                let mut progress = crate::streamed_progress::Reporter::new(|_| {});
+                let metrics = crate::gpu_export::export(
+                    None, &ctx.pipe.params, stock, &c.params.paper_stock,
+                    &load(stock), &load(&c.params.paper_stock), &data_dir(),
+                    &path, &output, None, false, w, h, 512, c.params.brightness_ev,
+                    &mut || false, &mut progress, &mut None,
+                ).unwrap();
+                assert!(metrics.gpu.active);
+                assert_eq!(metrics.metered_ev, ctx.metered_ev());
+                let file = fs::read(output).unwrap();
+                assert_eq!(file.len(), w as usize * h as usize * 12);
+                Some(file)
+            } else { None };
             let mut levels=0u8;
             let mut max=0f32;
             let mut sum=0f64;
@@ -1594,6 +1697,16 @@ mod tests {
                 Rect{y:a.y+dy,h:(a.h-dy).min(512),..a})) {
                 let region=ctx.render_region(r,&token).unwrap();
                 let a=region.sample_rect;
+                if let Some(file) = &file_rgb {
+                    for (dy, row) in region.rgb.chunks_exact(a.w * 3).enumerate() {
+                        let off = ((a.y + dy) * w as usize + a.x) * 12;
+                        for (channel, (value, expect)) in row.iter()
+                            .zip(file[off..off + a.w * 12].chunks_exact(4)).enumerate() {
+                            assert_eq!(value.to_le_bytes().as_slice(), expect,
+                                "tiled export {stock} {w}x{h} {a:?} row={dy} sample={channel}");
+                        }
+                    }
+                }
                 let mut reference_rgb=Vec::with_capacity(region.rgb.len());
                 for y in 0..a.h {
                     for x in 0..a.w {
@@ -1622,6 +1735,14 @@ mod tests {
             eprintln!("INDEPENDENT_WIDE {stock} {mm}mm {w}x{h} print={print} samples={count} peak={max} mean={mean} srgb={levels}");
             assert!(count>0 && levels<=1);
             assert!(max<0.002 && mean<0.00002);
+            // The full resident oracle uses CPU gamut. Actual tiled
+            // on-device exports are compared separately against the file.
+            if file_rgb.is_some() {
+                eprintln!("TILED_RGB32F {stock} {w}x{h} samples={count} changed=0");
+            } else {
+                assert_eq!(max, 0., "resident export precision for {stock} {w}x{h}");
+                assert_eq!(levels, 0);
+            }
             ctx.clear_cache().unwrap();
             if let Some(state)=&gpu.split {assert!(state.lock().unwrap().empty());}
             let cut=CancellationToken::new();

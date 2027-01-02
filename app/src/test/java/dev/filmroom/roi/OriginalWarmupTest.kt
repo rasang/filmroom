@@ -342,6 +342,21 @@ class OriginalWarmupTest {
         }
     }
 
+    @Test fun focusPredictionBoundsCenterErrorAcrossBothEndsOfTheGesture() {
+        // At a fixed focus the displacement range for 2x -> [3x, 6x]
+        // is [400,800] in X. The old 3x-only guess missed by 400 at 6x.
+        val current=PixelRect(0,0,3000,2000)
+        val focus=2700.0 to 400.0
+        val hint=current.warmHint(2.0,focus)
+        val x=hint.left+hint.width/2
+        val y=hint.top+hint.height/2
+        assertTrue(current.covers(hint))
+        for(zoom in listOf(3.0,4.0,5.0,6.0)) {
+            assertTrue(kotlin.math.abs(x-(1500+1200*(1.0-2.0/zoom)))<=201.0)
+            assertTrue(kotlin.math.abs(y-(1000-600*(1.0-2.0/zoom)))<=101.0)
+        }
+    }
+
     @Test fun warmHintAlwaysFitsIncludingPanoramaAndOddEdges() {
         for(w in listOf(1,2,13,513,4095,8192,30000))for(h in listOf(1,3,511,4096,12001)) {
             val r=PixelRect(3,7,w+3,h+7)

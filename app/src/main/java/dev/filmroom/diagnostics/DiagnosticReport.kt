@@ -60,6 +60,7 @@ internal object ChineseDiagnostics {
         // Event strings remain allowlisted; public device labels are bounded and escaped. No raw JSON pass-through.
         append("{\"schemaVersion\":1,\"appVersionCode\":").append(metadata.appVersionCode)
         append(",\"engineBuildRevision\":").append(DiagnosticEngineVersion.BUILD).append(",\"engineInterfaceVersion\":").append(DiagnosticEngineVersion.INTERFACE).append(",\"androidApi\":").append(metadata.androidApi)
+        DiagnosticRuntime.buildSha?.let { append(",\"gitSha\":").append(jsonString(it)) }
         append(",\"abi\":").append(jsonString(metadata.abi.id)).append(",\"processorCount\":").append(metadata.processorCount)
         append(",\"heapMaxBytes\":").append(metadata.heapMaxBytes).append(",\"memoryClassMb\":").append(metadata.memoryClassMb)
         append(",\"deviceManufacturer\":").append(jsonString(metadata.device.manufacturer))

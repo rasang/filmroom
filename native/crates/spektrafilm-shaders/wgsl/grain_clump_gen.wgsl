@@ -38,6 +38,7 @@ fn splitmix32(x: u32) -> u32 {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
+    if idx >= arrayLength(&glare_buf) / 3u || params.tile_width == 0u { return; }
     // Seed from the GLOBAL pixel index (band-local idx + band offset) so
     // banded exports reproduce the whole-frame noise field exactly;
     // buffer addressing below stays band-local.

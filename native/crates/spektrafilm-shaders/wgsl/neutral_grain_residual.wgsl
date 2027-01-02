@@ -23,6 +23,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i=gid.x;
     if (i >= params.n_pixels) { return; }
+    if i >= min(arrayLength(&original_log_rgb), arrayLength(&image)) / 3u { return; }
     for (var c=0u; c<3u; c=c+1u) {
         let k=i*3u+c;
         if (params.restore == 0u) {

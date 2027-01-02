@@ -34,10 +34,12 @@ internal class PreviewDiagnosticRateGate {
     private var window=Long.MIN_VALUE
     private var count=0
     private var suppressed=0L
-    @Synchronized fun accept(elapsedMs:Long):Long? {
+    @Synchronized fun accept(elapsedMs:Long,dragging:Boolean=false):Long? {
         val now=elapsedMs/1000
         if(now!=window){window=now;count=0}
-        if(count>=8){suppressed=(suppressed+1).coerceAtMost(1_000_000);return null}
+        // Keep the existing eight-row cap while preserving two slots for
+        // the release and its final refinement after a burst of MOVE frames.
+        if(count>=(if(dragging)6 else 8)){suppressed=(suppressed+1).coerceAtMost(1_000_000);return null}
         count++
         return suppressed.also{suppressed=0}
     }
@@ -50,7 +52,9 @@ internal object PreviewAdoptionDiagnostics {
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     init { scope.launch {
         for(record in queue) runCatching {
-            val suppressed=(if(record.timing!=null)timingRate else rate).accept(android.os.SystemClock.elapsedRealtime()) ?: return@runCatching
+            val phase=record.timing?.slider?.phase
+            val suppressed=(if(record.timing!=null)timingRate else rate).accept(android.os.SystemClock.elapsedRealtime(),
+                phase==SliderFramePhase.MOVE || phase==SliderFramePhase.SAMPLED) ?: return@runCatching
             val info=record.safeInfo().copy(previewSuppressed=(suppressed+dropped.getAndSet(0)).coerceAtMost(1_000_000))
             val id=Diagnostics.begin(Operation.PREVIEW_PRESENTATION,info)
             Diagnostics.end(id,if(record.disposition==PreviewDisposition.CANCELLED)Outcome.CANCELLED else if(record.disposition==PreviewDisposition.FAILED)Outcome.FAILED else Outcome.SUCCESS)

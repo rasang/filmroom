@@ -2336,7 +2336,21 @@ private:
 					InterleaveForward(sr, sg, sb, dstRow + (size_t) area.l * 3, cols);
 				} else {
 					const size_t baseCol = (size_t) (fOutW - 1 - (uint32) area.l);
-					for (uint32 i = 0; i < cols; i++) {
+					uint32 i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+					auto reverse = [](const real32 *p) {
+						const auto t = vrev64q_f32(vld1q_f32(p));
+						return vextq_f32(t, t, 2);
+					};
+					for (; i + 4 <= cols; i += 4) {
+						float32x4x3_t rgb;
+						rgb.val[0] = reverse(sr + i);
+						rgb.val[1] = reverse(sg + i);
+						rgb.val[2] = reverse(sb + i);
+						vst3q_f32(dstRow + (baseCol - i - 3) * 3, rgb);
+					}
+#endif
+					for (; i < cols; ++i) {
 						real32 *dst = dstRow + (baseCol - i) * 3;
 						dst[0] = sr[i];
 						dst[1] = sg[i];
@@ -2506,6 +2520,7 @@ public:
 	~FilmHost() override { ShutdownPool(); }
 
 	void SetApplyProfileCorrections(bool apply) { fApplyProfileCorrections = apply; }
+	void SetRenderThreads(uint32 threads) { fThreads = std::clamp<uint32>(threads, 1, kMaxMPThreads); }
 
 	void ArmLensfun(const FilmLensfunHooks *hooks) { fLensfun = hooks; }
 
@@ -3541,6 +3556,12 @@ FILM_EXPORT int32_t film_dng_sdk_open(const char *path, uint64_t heap_budget,
 		SetMessage(out, "unknown exception");
 		return kInternal;
 	}
+}
+
+// Metadata parsing is complete and no area task is running. Use the exact
+// worker count selected by pixel-buffer and Lensfun scratch admission.
+FILM_EXPORT void film_dng_sdk_set_render_threads(FilmDngHandle *handle, uint32_t threads) {
+	if (handle && !handle->consumed) handle->host.SetRenderThreads(threads);
 }
 
 // Decodes an already-opened handle into an empty, preallocated output fd.

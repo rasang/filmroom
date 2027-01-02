@@ -73,6 +73,13 @@ fn paired_cold_export_fixture() {
     let paper = load(paper_id);
     let mut p = m.runtime_for_film(&film);
     p.camera.pixel_size_um_override = Some(mm as f32 * 1000. / 8192.);
+    // The streaming entry point sets this origin before the export.
+    // Without it the forced-split harness samples a different grain
+    // realization from the phone. Leave the historical small benchmark
+    // unchanged since it compares timed jobs with its original fixture.
+    if (w, h) == (6144, 8192) {
+        p.film_render.grain.coordinate_origin = Some([0, 0]);
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
@@ -109,6 +116,75 @@ fn paired_cold_export_fixture() {
         "EXPORT_TRIAL {stock} {w}x{h} {}",
         serde_json::to_string(&metrics).unwrap()
     );
+    // The small forced-split timing case deliberately uses a different
+    // physical pitch. Only the original grid models this export exactly.
+    if (w, h) == (6144, 8192) {
+        verify_original(&data, &dir, &input, &output, m, metrics.metered_ev.unwrap());
+    }
     fs::remove_dir_all(dir.join("checkpoint")).unwrap();
     fs::remove_file(input).unwrap();
+}
+
+/// Compare against the actual RGB32F file, including the one-pixel display
+/// gutters. The ordinary catalog test cannot exercise the 50 MP banded PSF.
+fn verify_original(
+    data: &Path, dir: &Path, source: &Path, export: &Path,
+    mut params: crate::mobile::MobileParams, ev: f32,
+) {
+    use crate::detail::{CancellationToken, DetailConfig, DetailContext, Rect};
+    use crate::mobile::{PreviewMetering, PREVIEW_METERING_ALGORITHM};
+    use std::io::{Read, Seek, SeekFrom};
+    params.mode = "preview".into();
+    params.preview_metering = Some(PreviewMetering {
+        algorithm: PREVIEW_METERING_ALGORITHM.into(),
+        source_revision: "trial".into(),
+        mapping_revision: "oriented-original-v1:snapshot=trial:meter-grid:192x256".into(),
+        data_revision: "fixture".into(),
+        owner: "trial".into(),
+        method: params.metering.clone(),
+        width: 192, height: 256, ev,
+    });
+    let view = Rect { x: 2372, y: 3196, w: 1400, h: 1800 };
+    let c = DetailConfig {
+        original_grid: true, original_patch_only: true, gpu_attempt: true, region_output: true,
+        initial_region: Some(view), width: 6144, height: 8192, params,
+        source_revision: "trial".into(),
+        mapping_revision: "oriented-original-v1:snapshot=trial:bilinear-center-v1:working".into(),
+        data_revision: "fixture".into(), memory_budget_bytes: 551 << 20,
+        disk_budget_bytes: 1 << 30, stage_cache_bytes: 32 << 20, spectrum_cache_bytes: 0,
+    };
+    let token = CancellationToken::new();
+    let ctx = DetailContext::build(c, data, source, dir, &token).unwrap();
+    assert_eq!(ctx.metered_ev(), Some(ev));
+    let grid = ctx.original_grid().unwrap();
+    let (w,h) = (grid.core_width, grid.core_height);
+    let mut file = File::open(export).unwrap();
+    let mut covered = 0;
+    let mut samples = 0;
+    for row in view.y/h..(view.y+view.h).div_ceil(h) {
+        for col in view.x/w..(view.x+view.w).div_ceil(w) {
+            let core = Rect { x: col*w, y: row*h, w, h };
+            let tile = ctx.render_region(core, &token).unwrap();
+            assert_eq!(core, tile.core_rect);
+            assert!(!tile.backend.cpu_fallback && tile.backend.actual_backend == "wgpu");
+            let area = tile.sample_rect;
+            let mut expected = vec![0u8; area.w*12];
+            assert_eq!(tile.rgb.len(), area.w*area.h*3);
+            for (dy, rgb) in tile.rgb.chunks_exact(area.w*3).enumerate() {
+                let offset = ((area.y+dy)*6144+area.x)*12;
+                file.seek(SeekFrom::Start(offset as u64)).unwrap();
+                file.read_exact(&mut expected).unwrap();
+                for (channel, (value, bytes)) in rgb.iter().zip(expected.chunks_exact(4)).enumerate() {
+                    assert!(value.is_finite());
+                    assert_eq!(value.to_le_bytes().as_slice(), bytes,
+                        "export mismatch in {core:?} at row {dy}, sample {channel}");
+                }
+            }
+            samples += tile.rgb.len();
+            covered += ((core.x+w).min(view.x+view.w) - core.x.max(view.x))
+                * ((core.y+h).min(view.y+view.h) - core.y.max(view.y));
+        }
+    }
+    assert_eq!(covered, view.w*view.h);
+    eprintln!("ORIGINAL_RGB32F covered={covered} samples={samples} changed=0");
 }

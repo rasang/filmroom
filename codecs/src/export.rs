@@ -120,6 +120,14 @@ fn read_at_all(f: &File, mut b: &mut [u8], mut offset: u64) -> io::Result<()> {
 pub type EncodeProgress<'a> = &'a dyn Fn(u32, u32, bool);
 #[path = "jpeg_quantizer.rs"]
 mod jpeg_quantizer;
+#[path = "hdr_rows.rs"]
+mod hdr_rows;
+#[path = "linear_spool.rs"]
+mod linear_spool;
+#[path = "photo_rows.rs"]
+mod photo_rows;
+#[path = "png_stream.rs"]
+mod png_stream;
 #[path = "png_rows.rs"]
 pub(crate) mod png_rows;
 #[path = "tiff_quantizer.rs"]

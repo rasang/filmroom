@@ -281,7 +281,7 @@ impl Bands {
 // (caller clamps >= 1e-10 and verifies finiteness). Max abs error vs f64::log10
 // across [1e-10, 1e7] is <= 5.1e-7 (< 2e-6 EV), avoiding 151M libm logf calls.
 #[inline(always)]
-fn fast_log10_f32(x: f32) -> f32 {
+pub(crate) fn fast_log10_f32(x: f32) -> f32 {
     let bits = x.to_bits();
     let adj = bits.wrapping_sub(0x3f35_04f3);
     let e = (adj as i32 >> 23) as f32;

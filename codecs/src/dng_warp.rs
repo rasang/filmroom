@@ -194,8 +194,17 @@ fn fisheye_increasing(c:[f64;4]) -> bool {
 /// camera-maker geometry may retain finite highlight values until calibration.
 pub(crate) fn sample_position(kernel:&CubicWeights,width:usize,height:usize,position:[f64;2],plane:usize,
     clip_unit:bool,mut source:impl FnMut(usize,usize,usize)->Result<f32>)->Result<f32> {
+    if plane>=3 {return Err(err("INVALID_INPUT","develop"));}
+    sample_channels(kernel,width,height,position,clip_unit,|x,y| source(x,y,plane).map(|v| [v])).map(|v| v[0])
+}
+
+/// Coincident RGB footprints share coordinate clipping, one phase lookup
+/// and one source read per tap. The reduction order within each channel is
+/// exactly the original row-major scalar order.
+pub(crate) fn sample_channels<const N: usize>(kernel:&CubicWeights,width:usize,height:usize,
+    position:[f64;2],clip_unit:bool,mut source:impl FnMut(usize,usize)->Result<[f32;N]>)->Result<[f32;N]> {
         if width<5||height<5 {return Err(err("UNSUPPORTED_DNG_OPCODE","develop"));}
-        if width>32768||height>32768||plane>=3||position.iter().any(|v|!v.is_finite()) {
+        if width>32768||height>32768||position.iter().any(|v|!v.is_finite()) {
             return Err(err("INVALID_INPUT","develop"));
         }
         let sx=position[0].clamp(0.,(width-1)as f64); let sy=position[1].clamp(0.,(height-1)as f64);
@@ -206,16 +215,18 @@ pub(crate) fn sample_position(kernel:&CubicWeights,width:usize,height:usize,posi
         // replicating individual taps. A clipped anchor resets its phase.
         let bx=ax.clamp(0,width as isize-5);let by=ay.clamp(0,height as isize-5);
         if ax!=bx {fx=0;ax=bx;} if ay!=by {fy=0;ay=by;}
-        let weights=&kernel.0[fy*32+fx];let mut sum=0f32;
+        let weights=&kernel.0[fy*32+fx];let mut sum=[0f32; N];
         for row in 0..4 {for col in 0..4 {
             let xx=(ax+col as isize) as usize;
             let yy=(ay+row as isize) as usize;
-            let value=source(xx,yy,plane)?;
-            if !value.is_finite(){return Err(err("INVALID_COLOR_METADATA","develop"));}
-            sum+=weights[row*4+col]*value;
+            let values=source(xx,yy)?;
+            for c in 0..N {
+                if !values[c].is_finite(){return Err(err("INVALID_COLOR_METADATA","develop"));}
+                sum[c]+=weights[row*4+col]*values[c];
+            }
         }}
-        if !sum.is_finite(){return Err(err("INVALID_COLOR_METADATA","develop"));}
-        Ok(if clip_unit {sum.clamp(0.,1.)} else {sum})
+        if !sum.iter().all(|v| v.is_finite()){return Err(err("INVALID_COLOR_METADATA","develop"));}
+        Ok(if clip_unit {sum.map(|v|v.clamp(0.,1.))} else {sum})
 }
 
 /// 32x32 phase bins, sixteen f32 taps. Includes f32 coefficient rounding and
@@ -239,6 +250,24 @@ impl CubicWeights {
 }
 #[cfg(test)]mod tests {
     use super::*;
+    #[test]
+    fn shared_rgb_and_separate_planes_match_at_every_phase_and_on_clipped_edges() {
+        let kernel = CubicWeights::new();
+        let source = |x: usize, y: usize, c: usize| Ok(((x*73+y*39+c*11)%121) as f32 / 51. - 0.5);
+        for clip in [false,true] {
+            for x in 0..34 { for y in 0..34 {
+                let phase = |i| if i==0 {0.} else if i==33 {10.} else {4. + (i-1) as f64 / 32.};
+                let point=[phase(x),phase(y)];
+                let combined=sample_channels(&kernel,11,11,point,clip,
+                    |x,y|Ok([source(x,y,0)?,source(x,y,1)?,source(x,y,2)?])).unwrap();
+                for (c,v) in combined.into_iter().enumerate() {
+                    let separate=sample_position(&kernel,11,11,point,c,clip,source).unwrap();
+                    assert_eq!(separate.to_bits(), v.to_bits());
+                }
+            }}
+        }
+    }
+
     #[test]fn identity_and_constant_are_preserved(){
         let w=WarpRectilinear{coefficients:vec![[1.,0.,0.,0.,0.,0.]],center:[0.5,0.5]};
         let k=CubicWeights::new();

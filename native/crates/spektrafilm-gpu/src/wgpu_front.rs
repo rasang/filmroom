@@ -267,25 +267,19 @@ impl FrontKernel {
         field: Option<&AuditBuffer>,
     ) -> AuditBindGroup {
         let uniform = if let Some(hp) = self.headroom {
-            gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
-                label: Some("front_headroom_params"),
-                contents: bytemuck::bytes_of(&FrontHeadroomParams {
+            gpu.device.tile_uniform(&gpu.queue, "front_headroom_params",
+                bytemuck::bytes_of(&FrontHeadroomParams {
                     width,
                     height,
                     ..hp
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
+                }))
         } else {
-            gpu.device.tile_constant(&wgpu::util::BufferInitDescriptor {
-                label: Some("front_params"),
-                contents: bytemuck::bytes_of(&FrontParams {
+            gpu.device.tile_uniform(&gpu.queue, "front_params",
+                bytemuck::bytes_of(&FrontParams {
                     width,
                     height,
                     ..self.params
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
+                }))
         };
         fn binding(index: u32, buffer: &AuditBuffer) -> AuditBindGroupEntry<'_> {
             AuditBindGroupEntry {

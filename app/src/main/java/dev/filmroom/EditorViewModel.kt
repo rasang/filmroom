@@ -102,12 +102,14 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private var operationJob: Job?=null
     private var generation=0L
     private data class RefinementTarget(
-        val photo:PhotoSource?,val science:String,val sliderReleasedAt:Long?=null,val filmQuickStartedAt:Long?=null
+        val photo:PhotoSource?,val science:String,val sliderReleasedAt:Long?=null,val filmQuickStartedAt:Long?=null,val slider:SliderGesture?=null
     )
     private var pendingRefinement:RefinementTarget?=null
     // Only successive uncommitted slider edits share this identity. A detached
     // control may never receive UP, so a new DOWN also ends the prior gesture.
-    internal class ParameterDrag internal constructor(internal var edited:Boolean)
+    internal class ParameterDrag internal constructor(internal var edited:Boolean) {
+        internal val slider=SliderGesture()
+    }
     private var parameterDrag:ParameterDrag?=null
     // Carry only the need to commit an interrupted edit, never its sample identity.
     internal fun beginParameterDrag()=ParameterDrag(parameterDrag?.edited==true).also{stopSwitch();parameterDrag=it}
@@ -126,7 +128,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val state=mutable.value
         if(!state.editable){parameterDrag=null;return}
         val waiting=previewDelay
-        pendingRefinement=RefinementTarget(state.photo,previewScience(state.parameters),releasedAt)
+        pendingRefinement=RefinementTarget(state.photo,previewScience(state.parameters),releasedAt,slider=drag.slider)
+        if(state.renderedParameters==state.parameters && state.rendered?.isRecycled==false)
+            state.renderedDiagnosticContext?.timing?.releaseBound(releasedAt,drag.slider)
         parameters(state.parameters,commit=true)
         // Wake the previous deadline only after committing the latest value.
         // Work already inside the engine still drains in the usual order.
@@ -136,7 +140,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     internal var cancelPreviewEngine:()->Unit = { engine.cancel() }
     internal fun trimRefinedCache()=engine.trimRefinedCache()
     private val idlePrewarmer=dev.filmroom.engine.IdlePreviewPrewarmer(application,viewModelScope,
-        prepare={parameters,allowed->engine.prewarmFront(parameters,allowed)},cancelNative=engine::cancelPrewarm,
+        prepare={parameters,allowed->
+            // Reuse an installation already needed by this import. The waiter
+            // owns no mutex or lease and is cancelled at foreground handoff.
+            preparingAssets?.join()
+            engine.prewarmFront(parameters,allowed)
+        },cancelNative=engine::cancelPrewarm,
         interactiveIdle={renderJob?.isActive!=true && !mutable.value.exporting && !mutable.value.updating && !mutable.value.previewRefining})
     private var previewForeground=true
     private var preparingAssets:Job?=null
@@ -232,16 +241,18 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 var retryable: Exception? = null
                 val deferred = mutableListOf<BatchSessionStore.Photo>()
                 reopeningGroup = true
-                beginImportPreparation(ordered.first().parameters)
                 for (item in ordered) {
                     currentCoroutineContext().ensureActive()
                     val selected = restored.isEmpty()
+                    if(selected)beginImportPreparation(item.parameters)
                     val source = item.source
                     val loaded = try {
                         // Only the selected image needs a display-sized decode. Other
                         // inputs are opened one at a time with the import thumbnail limit.
-                        repository.reopen(source.id, source.name, if (selected) ENGINE_EDGE else 152,
-                            source.raw, source.uri, profileCorrections=item.parameters.profileCorrections)
+                        idlePrewarmer.selectedDecode {
+                            repository.reopen(source.id, source.name, if (selected) ENGINE_EDGE else 152,
+                                source.raw, source.uri, profileCorrections=item.parameters.profileCorrections)
+                        }
                     } catch (c: CancellationException) { throw c }
                     catch (failure: Exception) {
                         if (firstError == null) firstError = failure
@@ -565,9 +576,11 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     var pending: LoadedPhoto? = null
                     try {
                         OperationTrace.run(Operation.IMPORT, SafeInfo(importDiagnostic = ImportDiagnosticInfo(origin))) { trace ->
-                            val loaded = repository.import(uri, if (staged.isEmpty()) ENGINE_EDGE else 152,
-                                origin, profileCorrections = importParameters.profileCorrections) { info ->
-                                trace.mark(Stage.IMPORT_INPUT, SafeInfo(importDiagnostic = info))
+                            val loaded = idlePrewarmer.selectedDecode {
+                                repository.import(uri, if (staged.isEmpty()) ENGINE_EDGE else 152,
+                                    origin, profileCorrections = importParameters.profileCorrections) { info ->
+                                    trace.mark(Stage.IMPORT_INPUT, SafeInfo(importDiagnostic = info))
+                                }
                             }
                             pending = loaded
                             val source = loaded.source
@@ -787,6 +800,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val refineOnCommit=commit && (scienceChanged || (drag?.edited==true && mutable.value.parameters==next))
         if(scienceChanged && !commit){
             if(drag==null)parameterDrag=ParameterDrag(true) else drag.edited=true
+            parameterDrag?.slider?.moved()
         }
         if(scienceChanged)detailInvalidator?.invoke()
         val drafts = mutable.value.draftsFor(next)
@@ -864,7 +878,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     fun clearMessage() { if(mutable.value.recoveryFailed)return; mutable.value=mutable.value.copy(messageUi=null,messageIsDiagnostic=false,message=null) }
     fun cancel() {
         stopSwitch()
-        idlePrewarmer.end()
+        idlePrewarmer.end(SpectralPrewarmResult.CANCELLED)
         compositionGestureActive=false
         detailInvalidator?.invoke()
         intakeCancellation?.cancel()
@@ -1072,7 +1086,10 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(!cachedPresentation)cancelPreviewEngine()
         renderJob?.cancel()
         val requestStarted=inputStarted
-        val requestTiming=PreviewTiming(requestStarted).also{it.mark(PreviewTimingPoint.SCHEDULED)}
+        val requestTiming=PreviewTiming(requestStarted).also{
+            it.mark(PreviewTimingPoint.SCHEDULED)
+            drag?.slider?.let(it::sliderMoved)
+        }
         val request=++generation
         // Resume only the exact QUICK that was adopted before the picker closed.
         // A replacement photo, generation, or presentation must use the normal path.
@@ -1187,9 +1204,13 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         if(existing!=null)processedDiagnosticContext?.originGeneration ?: request else request,
                         if(existing!=null)processedDiagnosticContext?.originKind ?: PreviewFrameKind.CACHED else if(detail)PreviewFrameKind.REFINED else PreviewFrameKind.QUICK)
                     diagnostic.timing=if(!detail && existing==null)requestTiming else PreviewTiming(requestStarted).also{it.mark(PreviewTimingPoint.DEBOUNCE_END)}
-                    if(detail)pendingRefinement?.takeIf{it.photo===activePhoto && it.science==science}?.sliderReleasedAt?.let {
-                        diagnostic.timing?.sliderReleased(it)
+                    if(existing!=null)drag?.slider?.let{diagnostic.timing?.sliderMoved(it)}
+                    fun attachRelease() {
+                        if(request!=generation)return
+                        val exact=pendingRefinement?.takeIf{it.photo===activePhoto && it.science==science} ?: return
+                        exact.sliderReleasedAt?.let { diagnostic.timing?.sliderReleased(it,exact.slider) }
                     }
+                    attachRelease()
                     if(existing!=null)diagnostic.timing?.cached()
                     var disposition=PreviewDisposition.FAILED
                     var nativeCompleted=false
@@ -1268,6 +1289,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                             disposition=PreviewDisposition.CACHE_ONLY
                             adopted=true // Keep scientifically valid cache even if this presentation became obsolete.
                             if((sample || mutable.value.parameters==params) && !compositionGestureActive){
+                                if(sample)diagnostic.timing?.sliderSampled() else attachRelease()
                                 interactiveBorderKey=layerKey;interactiveBorderCache=layer
                                 mutable.value=mutable.value.copy(rendered=rendered,renderedParameters=params,renderedDiagnosticContext=diagnostic,
                                     compositionSource=filmResult,presentation=border,cropPresentation=crop,imprintPlan=imprintPlan,interactiveBorder=layer,updating=sample)
@@ -1568,7 +1590,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         // Queue work continues after the editor is destroyed; its collector does not.
         viewModelScope.launch {
             dev.filmroom.engine.ExportWorkAdmissions.active.collect { active ->
-                if(active){idlePrewarmer.stop();engine.trimRefinedStagesForExport()}else resumeDeferredRefinement()
+                if(active){idlePrewarmer.stop(SpectralPrewarmResult.EXPORT);engine.trimRefinedStagesForExport()}else resumeDeferredRefinement()
             }
         }
         viewModelScope.launch {

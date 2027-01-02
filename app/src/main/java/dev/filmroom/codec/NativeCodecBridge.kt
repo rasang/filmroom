@@ -20,6 +20,15 @@ fun interface CodecEncodeProgress {
     fun onProgress(completedRows:Int, totalRows:Int, finished:Boolean)
 }
 
+/** Bounded buffers valid only for the duration of each synchronous call. */
+@androidx.annotation.Keep
+interface PngStream {
+    @androidx.annotation.Keep
+    fun readRows(buffer: ByteArray, length: Int)
+    @androidx.annotation.Keep
+    fun compressedRows(buffer: ByteArray, length: Int, completed: Int)
+}
+
 interface CodecNativeApi {
     val available: Boolean
     fun nativeCreate(root: String): Long
@@ -40,6 +49,19 @@ object NativeCodecBridge:CodecNativeApi {
     external override fun nativeDecode(handle: Long, input: String, output: String, budget: String): String
     external override fun nativeEncode(handle: Long, input: String, output: String, parameters: String): String
     external override fun nativeEncodeWithProgress(handle:Long,input:String,output:String,parameters:String,progress:CodecEncodeProgress):String
+    external fun nativePhotoRows(
+        fd: Int, width: Int, height: Int, columns: IntArray, fractions: DoubleArray,
+        indices: IntArray, amounts: DoubleArray, rows: Int, output: DoubleArray,
+    ): Boolean
+    external fun nativeGainRows(
+        base: ByteArray?, extended: ByteArray?, baseFd: Int, extendedFd: Int,
+        width: Int, height: Int, mapWidth: Int, mapHeight: Int,
+        row: Int, rows: Int, weights: FloatArray, clip: Float, white: Float, restore: Boolean, mask: BooleanArray?,
+        sdr: FloatArray, hdr: FloatArray, color: FloatArray, peak: FloatArray,
+    ): Boolean
+    external fun nativePngEncode(
+        width: Int, height: Int, cuts: FloatArray, first: ByteArray, io: PngStream, fd: Int,
+    ): Boolean
     external fun nativePngRows(input:ByteArray,width:Int,rows:Int,cuts:FloatArray,first:ByteArray,output:ByteArray):Boolean
     external override fun nativeCancel(handle: Long)
     external override fun nativeDestroy(handle: Long)

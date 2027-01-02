@@ -304,6 +304,9 @@ data class SafeInfo(
     val gpuAdapterModel: Int? = null,
     val gpuBatches: Long? = null,
     val gpuBindGroups: GpuBindGroups? = null,
+    val gpuExportCounters: GpuExportCounters? = null,
+    val runtime: DiagnosticRuntime? = null,
+    val spectralPrewarm: SpectralPrewarmInfo? = null,
     val gpuTileCoreWidth:Long?=null, val gpuTileCoreHeight:Long?=null,
     val gpuTileExpandedWidth:Long?=null, val gpuTileExpandedHeight:Long?=null,
     val gpuTilePhase:GpuTilePhase?=null, val gpuHalo:Long?=null, val gpuExpandedRatio:Double?=null, val gpuPlanBytes:Long?=null, val gpuReservedBytes:Long?=null,
@@ -523,6 +526,9 @@ data class SafeInfo(
         integer("gpuAdapterModel",gpuAdapterModel?.toLong(),9999, 100)
         integer("gpuBatches",gpuBatches,1_800_000_000)
         gpuBindGroups?.let { putAll(it.fields()) }
+        gpuExportCounters?.let { putAll(it.fields()) }
+        runtime?.let { putAll(it.fields()) }
+        spectralPrewarm?.let { putAll(it.fields()) }
         integer("gpuTileCoreWidth",gpuTileCoreWidth,40000,1)
         integer("gpuTileCoreHeight",gpuTileCoreHeight,40000,1)
         integer("gpuTileExpandedWidth",gpuTileExpandedWidth,40000,1)
@@ -741,7 +747,7 @@ data class SafeInfo(
             halationColor=fields["halationColor"]?.let(HalationColor::fromId),
             exportAttempt=fields["exportAttempt"]?.toLongOrNull()?.takeIf { it > 0 },
             exportStageTimes=ExportStageTime.entries.mapNotNull { key ->
-                fields[key.field]?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }?.let { key to it }
+                (fields[key.field] ?: fields[key.diskKey])?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..604_800_000.0 }?.let { key to it }
             }.toMap(),
             exportPoolStatus=fields["exportPoolStatus"]?.let { id -> ExportPoolStatus.entries.firstOrNull { it.id == id } },
             exportWorkers=fields["exportWorkers"]?.toLongOrNull(),
@@ -759,6 +765,9 @@ data class SafeInfo(
             gpuAdapterModel=fields["gpuAdapterModel"]?.toIntOrNull(),
             gpuBatches=fields["gpuBatches"]?.toLongOrNull(),
             gpuBindGroups=GpuBindGroups.parse(fields),
+            gpuExportCounters=GpuExportCounters.parse(fields),
+            runtime=DiagnosticRuntime.parse(fields),
+            spectralPrewarm=SpectralPrewarmInfo.parse(fields),
             gpuTileCoreWidth=fields["gpuTileCoreWidth"]?.toLongOrNull(),
             gpuTileCoreHeight=fields["gpuTileCoreHeight"]?.toLongOrNull(),
             gpuTileExpandedWidth=fields["gpuTileExpandedWidth"]?.toLongOrNull(),

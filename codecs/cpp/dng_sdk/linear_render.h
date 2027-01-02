@@ -85,7 +85,17 @@ class FilmLinearRenderTask final : public dng_filter_task {
 			if (fGainMap) DoBaselineProfileGainTableMap(r, g, b, r, g, b, n, y, src.fArea.l,
 														fSrcImage.Bounds(), fExposureWeight, *fGainMap, false);
 			for (auto &channel : row) {
-				for (uint32 i = 0; i < n; ++i) {
+				uint32 i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+				// Preserve ramp's <= comparison (-0 becomes +0) and
+				// SDK Min_real32's unordered result (NaN becomes 1).
+				const auto zero = vdupq_n_f32(0), one = vdupq_n_f32(1);
+				for (; i + 4 <= n; i += 4) {
+					const auto x = vld1q_f32(channel + i);
+					vst1q_f32(channel + i, vbslq_f32(vcleq_f32(x, zero), zero, NeonMinExact(x, one)));
+				}
+#endif
+				for (; i < n; ++i) {
 					const real32 x = channel[i];
 					channel[i] = x <= 0.0f ? 0.0f : Min_real32(x, 1.0f);
 				}

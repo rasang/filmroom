@@ -123,6 +123,31 @@ class OriginalPrefetchTest {
         } finally {s.close()}
     }
 
+    @Test fun aPartlyDrawnViewportPreservesItsWithdrawalReasonWithoutInventingCompletion() {
+        for(reason in listOf(DetailRetirementReason.SOURCE_CHANGED,DetailRetirementReason.BACKGROUND,
+            DetailRetirementReason.MOTION,DetailRetirementReason.INTERACTION,DetailRetirementReason.CLOSED)) {
+            val records=mutableListOf<DetailTimingSnapshot>()
+            val provider=object:TileProvider {
+                override fun startTiming()=DetailTiming(DetailAttemptKind.REGION,10L,record=records::add)
+                override fun render(k:RenderKey,rect:PixelRect,cancelled:()->Boolean)=fake.render(k,rect,cancelled)
+            }
+            val s=RegionScheduler(provider,12*bytes,worker,grid.copy(patchOnly=true))
+            s.update(key,cell.copy(right=448))
+            worker.next()
+            s.onTileDrawn(s.drawableTiles().first())
+            when(reason){
+                DetailRetirementReason.MOTION->s.setPaused(true)
+                DetailRetirementReason.INTERACTION->s.yieldToInteraction()
+                else->s.retire(reason)
+            }
+            s.close();worker.drain()
+            val row=records.single { it.kind==DetailAttemptKind.VIEWPORT }
+            assertEquals(reason,row.retirementReason)
+            assertFalse("detailRequestToCompleteMs" in row.fields())
+            assertEquals(reason,DetailTimingSnapshot.parse(row.fields().mapValues{it.value.toString()})!!.retirementReason)
+        }
+    }
+
     @Test fun busyIsBoundedAndKeepsAlreadyDisplayedPixels() {
         var remaining=1
         val provider=TileProvider{k,r,c->

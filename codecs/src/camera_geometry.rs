@@ -162,7 +162,7 @@ impl CameraRgbSink {
                 let [sx, sy] = optics::source_position(d, rx, ry, channel)?;
                 Ok([sx + (reference.x-d.active.x) as f64, sy + (reference.y-d.active.y) as f64])
             },
-            false, false, cancel, |tile, p| {
+            false, !optics::tca_active(d), false, cancel, |tile, p| {
                 let p = calibrate(p)?;
                 super::emit_region(d, out, &p,
                     Rect { x: tile.x + d.active.x, y: tile.y + d.active.y, ..tile }, cancel)

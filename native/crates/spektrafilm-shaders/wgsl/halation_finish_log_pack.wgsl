@@ -20,11 +20,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read> acc_in: array<f32>;
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>;
 
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if i >= params.count { return; }
-    let j = params.start + (i / params.out_w) * params.src_w + (i % params.out_w);
+fn region_pixel(i: u32, j: u32) {
+    if j >= min(arrayLength(&raw_in), arrayLength(&acc_in)) / 3u || i >= arrayLength(&dst) / 3u { return; }
     let src_base = j * 3u;
     var r = raw_in[src_base];
     var g = raw_in[src_base + 1u];
@@ -45,4 +42,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst[dst_base] = log(max(r, 1e-10)) * log10_inv;
     dst[dst_base + 1u] = log(max(g, 1e-10)) * log10_inv;
     dst[dst_base + 2u] = log(max(b, 1e-10)) * log10_inv;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i >= params.count || params.out_w == 0u { return; }
+    let j = params.start + (i / params.out_w) * params.src_w + (i % params.out_w);
+    region_pixel(i, j);
+}
+
+@compute @workgroup_size(16, 16)
+fn region_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.y * params.out_w + gid.x;
+    if gid.x >= params.out_w || i >= params.count { return; }
+    region_pixel(i, params.start + gid.y * params.src_w + gid.x);
 }

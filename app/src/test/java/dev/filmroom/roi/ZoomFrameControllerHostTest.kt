@@ -696,6 +696,84 @@ class ZoomFrameControllerHostTest {
             assertFalse(f.base.isRecycled)
         }finally{gate.complete(Unit);f.close()}
     }
+    @Test fun queuedBusyBeyondRetryWindowWakesOnlyTheCurrentTier()=runBlocking {
+        for(exit in listOf("hold","edit","replace","background")){
+            val f=Fixture(baseWidth=1536)
+            try {
+                dev.filmroom.engine.ExportWorkAdmissions.withQueueActivity {
+                    f.bind();f.controller.viewport(1.5)
+                    pump(5000)
+                    assertTrue(f.provider.calls.isEmpty());assertFalse(f.controller.failed)
+                    assertFalse(f.base.isRecycled);assertEquals(0,f.leases)
+                    when(exit){
+                        "edit"->f.controller.setParameterEditing(true)
+                        "replace"->f.bind(eligible=false)
+                        "background"->f.controller.foreground(false)
+                    }
+                }
+                pump(1000)
+                if(exit=="hold") {
+                    val result=checkNotNull(f.controller.bitmap)
+                    f.controller.onFrameDrawn(result)
+                    assertEquals(listOf(2048),f.provider.calls)
+                    val facts=f.observations.single().nativeMetrics
+                    assertTrue(facts.getValue(dev.filmroom.diagnostics.DetailNativeMetric.EXPORT_WAIT_MS)>=4700.0)
+                    assertEquals(2048.0,facts[dev.filmroom.diagnostics.DetailNativeMetric.REQUEST_EDGE])
+                }else {
+                    assertTrue(f.provider.calls.isEmpty())
+                    val timed=f.observations.single()
+                    assertEquals(dev.filmroom.diagnostics.DetailTimingTerminal.CANCELLED,timed.terminal)
+                    assertNotNull(timed.retirementReason)
+                }
+            } finally {f.close()}
+        }
+    }
+
+    @Test fun occupiedNativeLaneDuringSecondTierPreservesUnderlayUntilRelease()=runBlocking {
+        val f=Fixture(baseWidth=1536)
+        val memory=dev.filmroom.engine.NativeMemorySnapshot(4L*1024*1024*1024,0,false)
+        val admitted=CompletableDeferred<Unit>()
+        val release=CompletableDeferred<Unit>()
+        try {
+            f.bind();f.controller.viewport(1.5);pump(320)
+            val first=checkNotNull(f.controller.bitmap)
+            f.controller.onFrameDrawn(first)
+            val worker=launch(Dispatchers.IO) {
+                dev.filmroom.engine.NativeWorkReservations.run(64L*1024*1024,{memory}) {
+                    admitted.complete(Unit)
+                    release.await()
+                }
+            }
+            withTimeout(5000){admitted.await()}
+            f.controller.viewport(2.5)
+            pump(4500)
+            assertEquals(listOf(2048),f.provider.calls)
+            assertSame(first,f.controller.bitmap);assertFalse(first.isRecycled)
+            release.complete(Unit);worker.join()
+            await{f.controller.bitmap?.width==3072}
+            f.controller.onFrameDrawn(checkNotNull(f.controller.bitmap))
+            assertTrue(f.observations.last().nativeMetrics.getValue(dev.filmroom.diagnostics.DetailNativeMetric.WORKER_BUSY_MS)>=4200.0)
+            assertEquals(listOf(2048,3072),f.provider.calls)
+            assertEquals(1,f.leases)
+        } finally {release.complete(Unit);f.close()}
+    }
+
+    @Test fun stableFitReadsLinearInputLateAndCancelsBeforeAnEdit(){
+        val f=Fixture(baseWidth=1536)
+        val raw=linear()
+        var reads=0
+        var cancelled=false
+        f.provider.sourceReady=false
+        f.provider.prepare={_,_->reads++;try{awaitCancellation()}finally{cancelled=true}}
+        try {
+            f.controller.bind(raw,EditorState(useGpu=true),f.base,true)
+            pump(450);assertEquals(0,reads)
+            pump(30);assertEquals(1,reads);assertTrue(f.provider.calls.isEmpty())
+            f.controller.setParameterEditing(true)
+            pump(500)
+            assertTrue(cancelled);assertTrue(f.provider.calls.isEmpty())
+        } finally {f.close()}
+    }
     @Test fun transientBusyRetriesAreBoundedAndNeverDiscardTheBase(){
         val f=Fixture(baseWidth=1536)
         try {

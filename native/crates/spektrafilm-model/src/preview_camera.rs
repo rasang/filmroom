@@ -138,7 +138,7 @@ fn blur_tiles(
             // GPU can trim the readback to the pixels this tile actually owns.
             let core = [(x-left) as u32, (y-top) as u32, (next_x-x) as u32, (next_y-y) as u32];
             let (result, stride, origin) = if let Some(session) = backend.gaussian_blur_core_session(&tile, core) {
-                let result = super::accumulate_shape([core[2], core[3]], plan, &mut checkpoint,
+                let result = super::accumulate_shape::<false>([core[2], core[3]], plan, &mut checkpoint,
                     || if last { component_complete() }, session)?;
                 (result, next_x-x, 0)
             } else {

@@ -164,6 +164,42 @@ class PreviewSchedulingHostTest {
             }
         } finally {Dispatchers.resetMain()}
     }
+    @Test fun upDuringQuickLinksBothActualDrawsWithoutAdoptingAnObsoleteMove()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            vm.renderPreview={_,_,_,detail->
+                delay(if(detail)70 else 90)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            val initial=EditorState(brightness=.1f)
+            vm.parameters(initial);advanceUntilIdle()
+            val frames=mutableListOf<dev.filmroom.diagnostics.PreviewTimingSnapshot>()
+            vm.previewAdoptionSink={record->
+                if(record.disposition==dev.filmroom.diagnostics.PreviewDisposition.ADOPTED) {
+                    val timing=checkNotNull(record.context.timing)
+                    timing.mark(dev.filmroom.diagnostics.PreviewTimingPoint.NEXT_DRAW)
+                    frames+=checkNotNull(timing.snapshot(dev.filmroom.diagnostics.PreviewTimingTerminal.DRAW_CALLBACK))
+                }
+            }
+            val drag=vm.beginParameterDrag()
+            vm.moveParameterDrag(drag,initial.copy(brightness=.2f))
+            advanceTimeBy(40)
+            vm.finishParameterDrag(drag,touchUp=true)
+            advanceUntilIdle()
+            assertEquals(2,frames.size)
+            for(frame in frames) {
+                assertNotNull(frame.releaseToDrawMs)
+                assertEquals(drag.slider.id,frame.slider?.gesture)
+                assertEquals(1,frame.slider?.move)
+                assertEquals(dev.filmroom.diagnostics.SliderFramePhase.RELEASE,frame.slider?.phase)
+            }
+            assertNull(frames.first().slider?.intervalMs)
+            assertNotNull(frames.last().slider?.intervalMs)
+            assertEquals(.2f,s.value.renderedParameters!!.brightness,0f)
+            vm.cancel()
+        } finally {Dispatchers.resetMain()}
+    }
     @Test fun stableFirstMistMoveStartsEarlyAndUpUsesTheInFlightQuick()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

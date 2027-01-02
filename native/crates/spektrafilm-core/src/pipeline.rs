@@ -229,6 +229,14 @@ impl PreparedStreamedFinish {
     }
 }
 
+/// Arithmetic of the full-resolution export that an original patch mirrors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OriginalDiffusion {
+    Tiled,
+    TiledWithPrint,
+    Resident,
+}
+
 impl Pipeline {
     pub fn prepare_streamed_finish(&self,backend:&dyn ComputeBackend)->Result<PreparedStreamedFinish,String> {
         self.prepare_streamed_finish_impl(backend,false)
@@ -437,8 +445,8 @@ fn build_grain_sublayers(
     Some(spektrafilm_gpu::GrainSublayersGpu {
         sign: sign as f32,
         n_points: n_points as u32,
-        axis,
-        layers: layers_flat,
+        axis: axis.into(),
+        layers: layers_flat.into(),
         sl_params,
     })
 }
@@ -497,7 +505,7 @@ impl PendingGamut<'_> {
 }
 
 struct PreparedDirStatic {
-    curves: Vec<[f64; 3]>,
+    curves: std::sync::Arc<[[f64; 3]]>,
     matrix_f32: [[f32; 3]; 3],
     density_max: [f32; 3],
     diffusion_size_px: f32,
@@ -532,17 +540,8 @@ struct PreparedGlareStatic {
 struct ResidentStaticParams {
     tables: std::sync::OnceLock<spektrafilm_gpu::PreparedGpuTables>,
     pix_um_bits: u32,
-    film_log_exp: Vec<f64>,
-    film_curves_norm: Vec<[f64; 3]>,
-    film_channel_density: Vec<[f64; 3]>,
-    film_base_density: Vec<f64>,
-    print_sens: Vec<[f64; 3]>,
-    print_log_exp: Vec<f64>,
-    print_curves: Vec<[f64; 3]>,
+    profile: std::sync::Arc<spektrafilm_gpu::PreparedGpuProfile>,
     print_gamma_eff: f64,
-    print_channel_density: Vec<[f64; 3]>,
-    print_base_density: Vec<f64>,
-    viewing_illu: Vec<f64>,
     scan_norm: f64,
     scan_xyz_to_rgb: [[f64; 3]; 3],
     neutral_media: Option<spektrafilm_gpu::NeutralMediaGpuParams>,
@@ -648,7 +647,7 @@ impl<'p> ExportSession<'p> {
             spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
             spektrafilm_gpu::ChainStart::Rgb, backend.replaying_preview_negative(),
             Some((&self.color, &self.resident)), &mut checkpoint,
-            |_, params, check| backend.try_preview_into(params, out, check),
+            |pipe, params, check| pipe.finish_preview_tile(backend, params, out, check),
         )
     }
 
@@ -668,7 +667,7 @@ impl<'p> ExportSession<'p> {
             spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
             spektrafilm_gpu::ChainStart::FilmLog, false,
             Some((&self.color, &self.resident)), &mut checkpoint,
-            |_, params, check| backend.try_preview_into(params, out, check),
+            |pipe, params, check| pipe.finish_preview_tile(backend, params, out, check),
         )
     }
 
@@ -2086,7 +2085,7 @@ impl Pipeline {
         let tile = TileContext { full_width, full_height, x, y };
         self.preview_range(spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields, spektrafilm_gpu::ChainStart::Rgb,
             backend.replaying_preview_negative(), &mut checkpoint,
-            |_, params, check| backend.try_preview_into(params, out, check))
+            |pipe, params, check| pipe.finish_preview_tile(backend, params, out, check))
     }
 
 
@@ -2106,7 +2105,38 @@ impl Pipeline {
         let tile = TileContext { full_width, full_height, x, y };
         self.preview_range(spektrafilm_gpu::ChainImage::Preview(input), tile, backend, fields,
             spektrafilm_gpu::ChainStart::FilmLog, false, &mut checkpoint,
-            |_, params, check| backend.try_preview_into(params, out, check))
+            |pipe, params, check| pipe.finish_preview_tile(backend, params, out, check))
+    }
+
+    /// Match the CPU export endpoint without an intermediate RGB32F
+    /// gamut result. The caller may still need to apply display exposure.
+    pub fn finish_export_pixel(&self, rgb: [f64; 3]) -> [f64; 3] {
+        use spektrafilm_math::precision::{from_f64, srgb_encode};
+        let encoded = self.params.io.output_cctf_encoding;
+        let ceiling = if !encoded && self.params.io.preserve_output_highlights {
+            from_f64(f64::INFINITY)
+        } else { from_f64(1.) };
+        self.output_gamut.compress(rgb).map(|value| {
+            let linear = from_f64(value).clamp(from_f64(0.), ceiling);
+            if encoded { srgb_encode(linear) as f64 } else { linear as f64 }
+        })
+    }
+
+    fn finish_preview_tile(&self, backend: &dyn ComputeBackend,
+        params: &spektrafilm_gpu::FilmChainParams<'_>, out: &mut spektrafilm_gpu::PreviewOutput<'_>,
+        check: &mut dyn FnMut() -> bool) -> Option<()> {
+        backend.try_preview_into(params, out, check)?;
+        if !params.defer_gamut_to_cpu || out.keeps_pre_gamut() { return Some(()); }
+        if !check() { return None; }
+        use rayon::prelude::*;
+        let rgb = out.export_core_mut()?;
+        let finish = |px: &mut [f32]| {
+            let result = self.finish_export_pixel([px[0] as f64, px[1] as f64, px[2] as f64]);
+            px.copy_from_slice(&result.map(|v| v as f32));
+        };
+        if rgb.len() < 3 * 16384 { rgb.chunks_exact_mut(3).for_each(finish); }
+        else { rgb.par_chunks_exact_mut(3).with_min_len(4096).for_each(finish); }
+        (check() && spektrafilm_gpu::finite_f32(rgb)).then_some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2174,9 +2204,11 @@ impl Pipeline {
             }
         };
         if !checkpoint() { return None; }
+        let cpu_finish = matches!(image, spektrafilm_gpu::ChainImage::Preview(v) if v.needs_export_finish())
+            && !replaying_negative && pipe.can_defer_gpu_gamut();
         pipe.with_resident_params_cached(
             image, color_ref,
-            false, Some(BandContext { full_width: tile.full_width,
+            cpu_finish, Some(BandContext { full_width: tile.full_width,
                 pixel_offset: tile.y.checked_mul(tile.full_width)?.checked_add(tile.x)?, ae_ev: None }),
             spektrafilm_gpu::ChainStop::Full, entry, fields, resident_cache,
             checkpoint, |params, check| run(pipe, params, check))
@@ -2932,19 +2964,23 @@ impl Pipeline {
             read_rect, checkpoint, backend, |_, _| {}, Some(expanded_pixels), capture, strips, true, known_max, None)
     }
 
-    /// Original-resolution camera pass. Preserve the old print prepass's
-    /// f64 accumulator even for filters eligible for the f32 box shader.
+    /// Original-resolution camera pass, using the corresponding export's
+    /// box and Gaussian rounding even for a much smaller viewport.
     #[allow(clippy::too_many_arguments)]
     pub fn original_camera_fields(
         &self, [width,height]:[u32;2], [w,h]:[u32;2], expanded_pixels:u64,
         read:impl FnMut(u32,u32,u32,u32)->Option<Vec<f32>>,
         checkpoint:impl FnMut()->bool, backend:&dyn ComputeBackend,
         capture:impl FnMut(ImageBuf), strips:Option<&mut FrontStripReader<'_>>,
-        known_max:Option<f32>, for_print:bool,
+        known_max:Option<f32>, mode:OriginalDiffusion,
     ) -> Option<DiffusionScatteredFields> {
-        if self.gpu_diffusion_plans(width,height).1.is_some() { return None; }
+        // The legacy non-serial control builds both fields in this pass.
+        // In a resident export both use the same per-sigma rounding.
+        if mode != OriginalDiffusion::Resident && self.gpu_diffusion_plans(width,height).1.is_some() {
+            return None;
+        }
         self.diffusion_scattered_fields_gpu_tiled_impl(width,height,w,h,w,h,read,checkpoint,
-            backend,|_,_|{},Some(expanded_pixels),capture,strips,true,known_max,Some(for_print))
+            backend,|_,_|{},Some(expanded_pixels),capture,strips,true,known_max,Some(mode))
     }
 
     fn resident_highlight_boost(&self, diffusion_fields: Option<&DiffusionScatteredFields>)
@@ -3044,7 +3080,7 @@ impl Pipeline {
         mut checkpoint: impl FnMut() -> bool, backend: &dyn ComputeBackend,
         mut progress: impl FnMut(u64, u64), preview_limit: Option<u64>,
         mut capture: impl FnMut(ImageBuf), mut strips: Option<&mut FrontStripReader<'_>>,
-        optimized: bool, known_max: Option<f32>, original_for_print: Option<bool>,
+        optimized: bool, known_max: Option<f32>, original: Option<OriginalDiffusion>,
     ) -> Option<DiffusionScatteredFields> {
         backend.reset_thread_resident_progress();
         if width == 0 || height == 0 || core_width == 0 || core_height == 0
@@ -3055,8 +3091,10 @@ impl Pipeline {
         let highlight = (self.params.film_render.halation.boost_ev != 0.0 || self.params.film_render.halation.headroom_active());
         let pitch = self.full_image_pitch(width, height);
         let halo = if preview { self.gpu_preview_halo_pixels(pitch) } else { self.banded_halo_pixels(pitch) };
+        let resident = original == Some(OriginalDiffusion::Resident);
+        let for_print = original == Some(OriginalDiffusion::TiledWithPrint);
         let boxes = cam_plan.as_ref().map(|p| p.d).filter(|d|
-            (2..=32).contains(d) && !highlight && original_for_print != Some(true) && backend.supports_front_boxes()
+            (2..=32).contains(d) && !highlight && !for_print && backend.supports_front_boxes()
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
             && *d<=front_width && *d<=front_height);
         let [front_width,front_height]=boxes.map_or([front_width,front_height],|d| {
@@ -3077,9 +3115,9 @@ impl Pipeline {
         let export_front = !preview && optimized && enl_plan.is_none()
             && !self.film.is_omitted() && !self.print.is_omitted()
             && !self.params.gpu_render_mode.is_reference();
-        let large_exact = (original_for_print.is_some() || export_front)
+        let large_exact = (original.is_some() || export_front)
             && cam_plan.as_ref().is_some_and(|p| p.d > 32);
-        let exact_grid = cam_plan.as_ref().filter(|plan| optimized && (preview || export_front) && (highlight || large_exact || original_for_print == Some(true))
+        let exact_grid = cam_plan.as_ref().filter(|plan| !resident && optimized && (preview || export_front) && (highlight || large_exact || for_print)
             && !self.params.gpu_render_mode.is_reference() && enl_plan.is_none()
             && !(self.params.film_render.halation.headroom_active()
                 && self.params.film_render.halation.boost_ev < 0.)
@@ -3253,7 +3291,10 @@ impl Pipeline {
                 completed = completed.saturating_add(tiles(front_width, front_height));
                 progress(completed, total);
                 let progress = || { completed += 1; progress(completed, total); };
-                let field = if preview && enl_plan.is_none() {
+                let field = if resident {
+                    spektrafilm_model::diffusion::blur_resident_field(
+                        backend, &small, plan, &mut checkpoint, progress)?
+                } else if preview && enl_plan.is_none() {
                     self.preview_camera_grid(width, height).blur(
                         backend, &small, plan, &mut checkpoint, progress)?
                 } else if preview {
@@ -3311,6 +3352,11 @@ impl Pipeline {
             let (tap_width, tap_height) = if stop == spektrafilm_gpu::ChainStop::Front {
                 (front_width, front_height)
             } else { (core_width, core_height) };
+            // Keep complete horizontal boxes in row order, even when a
+            // boosted Front tap was split at the preview dispatch limit.
+            let (tap_width, tap_height) = if resident && reduced.is_none() && tap_width < width {
+                if tap_width < plan.d { (tap_width, 1) } else { (tap_width / plan.d * plan.d, tap_height) }
+            } else { (tap_width, tap_height) };
             // The export plan reserves 16 B/pixel for donor grain. When
             // absent, one preceding completed direct map fits that slot
             // (12 B/pixel, at most 12 MiB). Keep the exact front geometry.
@@ -3386,7 +3432,8 @@ impl Pipeline {
                         let data = read_rect(tx, ty, tw, th)?;
                         let tap=self.tap_gpu_resident_tile_f32_controlled(&data,tw,th,tile,backend,
                             Some(fields),stop,&mut checkpoint)?;
-                        acc.as_mut()?.add_tile(&tap,tx as usize,ty as usize,[x as usize,y as usize,x1 as usize,y1 as usize])?;
+                        acc.as_mut()?.add_tile_with_rounding(&tap,tx as usize,ty as usize,
+                            [x as usize,y as usize,x1 as usize,y1 as usize],resident)?;
                     }
                     completed += 1; progress(completed, total);
                     x = x1;
@@ -3403,10 +3450,13 @@ impl Pipeline {
             // Release all full-resolution scratch before the first Gaussian.
             drop(prepared);
             drop(recycled);
-            let small = match small { Some(s) => s, None => acc.as_ref()?.finish() };
+            let small = match small { Some(s) => s, None => acc.as_ref()?.finish_with_rounding(resident) };
             drop(acc);
             let progress = || { completed += 1; progress(completed, total); };
-            let field = if preview && stop == spektrafilm_gpu::ChainStop::Front && enl_plan.is_none() {
+            let field = if resident {
+                spektrafilm_model::diffusion::blur_resident_field(
+                    backend, &small, plan, &mut checkpoint, progress)?
+            } else if preview && stop == spektrafilm_gpu::ChainStop::Front && enl_plan.is_none() {
                 self.preview_camera_grid(width, height).blur(
                     backend, &small, plan, &mut checkpoint, progress)?
             } else if preview {
@@ -4039,7 +4089,7 @@ impl Pipeline {
             );
             let m = prepared.matrix;
             Some(PreparedDirStatic {
-                curves: prepared.curves,
+                curves: prepared.curves.into(),
                 matrix_f32: [
                     [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
                     [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
@@ -4196,17 +4246,24 @@ impl Pipeline {
         ResidentStaticParams {
             tables: Default::default(),
             pix_um_bits: pix_um.to_bits(),
-            film_log_exp,
-            film_curves_norm,
-            film_channel_density,
-            film_base_density,
-            print_sens,
-            print_log_exp,
-            print_curves,
+            profile: std::sync::Arc::new(spektrafilm_gpu::PreparedGpuProfile {
+                film_log_exp,
+                film_curves_norm,
+                film_channel_density,
+                film_base_density,
+                print_illuminant: self.print_illuminant.clone(),
+                print_sens,
+                print_log_exp,
+                print_curves,
+                print_channel_density,
+                print_base_density,
+                viewing_illu,
+                scan_film: self.params.io.scan_film,
+                dir_curves: dir_prepared.as_ref().map(|d| d.curves.clone()),
+                grain: grain_static.as_ref().and_then(Option::as_ref)
+                    .and_then(|g| g.sublayers.clone()),
+            }),
             print_gamma_eff,
-            print_channel_density,
-            print_base_density,
-            viewing_illu,
             scan_norm,
             scan_xyz_to_rgb,
             neutral_media,
@@ -4362,7 +4419,7 @@ impl Pipeline {
                 diffusion_tail_px: d.diffusion_tail_px,
                 diffusion_tail_weight: d.diffusion_tail_weight,
                 density_curves_0: &d.curves,
-                log_exposure: &st.film_log_exp,
+                log_exposure: &st.profile.film_log_exp,
                 gamma_factor: d.gamma_factor,
             }
         });
@@ -4515,8 +4572,8 @@ impl Pipeline {
         // one-shot preview keeps the existing borrowed, byte-checked route.
         let mut gamut = self.output_gamut.gpu_params();
         let prepared_tables = resident_cache.map(|_| st.tables.get_or_init(||
-            spektrafilm_gpu::PreparedGpuTables::new(self.spectral.tc_lut.as_ref(),
-                gamut.as_ref().map(|g| g.cmax))));
+            spektrafilm_gpu::PreparedGpuTables::for_profile(self.spectral.tc_lut.as_ref(),
+                gamut.as_ref().map(|g| g.cmax), st.profile.clone())));
         let front = match (prepared_tables, front) {
             (Some(tables), spektrafilm_gpu::FrontPass::Hanatos2025 { rgb_to_adapted_xyz, .. }) =>
                 spektrafilm_gpu::FrontPass::Hanatos2025 { tc_lut: tables.tc_lut()?, rgb_to_adapted_xyz },
@@ -4539,21 +4596,21 @@ impl Pipeline {
                 && image.pixel_count() > 256 * 256,
             image,
             front,
-            film_log_exposure: &st.film_log_exp,
-            film_density_curves_normalized: &st.film_curves_norm,
+            film_log_exposure: &st.profile.film_log_exp,
+            film_density_curves_normalized: &st.profile.film_curves_norm,
             film_gamma: self.params.film_render.density_curve_gamma as f64,
-            film_channel_density: &st.film_channel_density,
-            film_base_density: &st.film_base_density,
-            print_illuminant: &self.print_illuminant,
-            print_sensitivity: &st.print_sens,
+            film_channel_density: &st.profile.film_channel_density,
+            film_base_density: &st.profile.film_base_density,
+            print_illuminant: &st.profile.print_illuminant,
+            print_sensitivity: &st.profile.print_sens,
             print_normalization_factor: print_norm_factor,
-            print_log_exposure: &st.print_log_exp,
-            print_density_curves: &st.print_curves,
+            print_log_exposure: &st.profile.print_log_exp,
+            print_density_curves: &st.profile.print_curves,
             print_gamma: st.print_gamma_eff,
-            print_channel_density: &st.print_channel_density,
-            print_base_density: &st.print_base_density,
+            print_channel_density: &st.profile.print_channel_density,
+            print_base_density: &st.profile.print_base_density,
             preflash: self.preflash_raw,
-            viewing_illuminant: &st.viewing_illu,
+            viewing_illuminant: &st.profile.viewing_illu,
             scan_normalization: st.scan_norm,
             scan_xyz_to_rgb: &st.scan_xyz_to_rgb,
             bw_xyz_remap: color_ref.xyz_remap(),

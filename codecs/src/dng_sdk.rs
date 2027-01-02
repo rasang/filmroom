@@ -30,9 +30,9 @@ use std::{
 const MIB: u64 = 1024 * 1024;
 /// Fixed native overhead outside SDK pixel buffers (tables, tiles, XMP, libjxl).
 const BASE: u64 = 32 * MIB;
-fn worker_threads(b: &Budget) -> u32 {
+fn worker_threads() -> u32 {
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, if b.memory_budget_mi_b >= 128 { 8 } else { 6 }) as u32)
+        .map(|n| n.get().clamp(2, 8) as u32)
         .unwrap_or(2)
 }
 // Reserve additional non-spillable tile and stack space for cores seven
@@ -118,6 +118,7 @@ unsafe extern "C" {
         out: *mut Info,
         handle_out: *mut *mut FilmDngHandle,
     ) -> i32;
+    fn film_dng_sdk_set_render_threads(handle: *mut FilmDngHandle, threads: u32);
     fn film_dng_sdk_decode_opened(
         handle: *mut FilmDngHandle,
         out_fd: i32,
@@ -630,24 +631,26 @@ fn plan_buffers(info: &Info, lensfun_warp: bool, heap: u64, threads: u32) -> (u6
     (peak_heap, peak_spill)
 }
 
-fn admit(info: &Info, probe: &Probe, lensfun_warp: bool, b: &Budget, threads: u32) -> Result<Admission> {
-    let memory = b
-        .memory_budget_mi_b
-        .checked_mul(MIB)
+// Evaluate the actual pixel buffers, optional warp tiles and available disk
+// for each candidate. A fixed memory threshold can leave two cores idle, or
+// reject an image that would fit with fewer concurrent Lensfun tiles.
+fn admit(info: &Info, output: u64, lensfun_warp: bool, b: &Budget, available: u32) -> Result<(Admission, u32)> {
+    let memory = b.memory_budget_mi_b.checked_mul(MIB)
         .filter(|m| (BASE..=4096 * MIB).contains(m))
         .ok_or_else(|| err("MEMORY_BUDGET", "admission"))?;
-    let heap = memory - fixed_bytes(threads);
-    let (peak_heap, spill) = plan_buffers(info, lensfun_warp, heap, threads);
-    let disk = probe.output_bytes + spill;
-    if b.disk_budget_bytes < disk {
-        return Err(err("DISK_BUDGET", "admission"));
+    for threads in (2..=available.clamp(2, 8)).rev() {
+        let Some(heap) = memory.checked_sub(fixed_bytes(threads)) else { continue };
+        let (peak_heap, spill) = plan_buffers(info, lensfun_warp, heap, threads);
+        let Some(disk) = output.checked_add(spill) else { continue };
+        if b.disk_budget_bytes < disk { continue; }
+        return Ok((Admission {
+            memory_budget_bytes: memory,
+            estimated_peak_bytes: fixed_bytes(threads) + peak_heap,
+            required_disk_bytes: disk,
+            strip_rows: 64,
+        }, threads));
     }
-    Ok(Admission {
-        memory_budget_bytes: memory,
-        estimated_peak_bytes: fixed_bytes(threads) + peak_heap,
-        required_disk_bytes: disk,
-        strip_rows: 64,
-    })
+    Err(err("DISK_BUDGET", "admission"))
 }
 
 fn input_len(input: &Path) -> Result<u64> {
@@ -663,7 +666,7 @@ pub fn probe(input: &Path, b: &Budget, metadata_only: bool) -> Result<(Probe, Op
     let admission = if metadata_only {
         None
     } else {
-        Some(admit(&info, &probe, lensfun_warp, b, worker_threads(b))?)
+        Some(admit(&info, probe.output_bytes, lensfun_warp, b, worker_threads())?.0)
     };
     Ok((probe, admission))
 }
@@ -689,18 +692,15 @@ pub fn decode(
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "probe"));
     }
-    let threads = worker_threads(b);
-    let parse_heap = b
-        .memory_budget_mi_b
-        .saturating_mul(MIB)
-        .saturating_sub(fixed_bytes(threads))
-        .max(BASE);
-    let (info, handle) = open_for_decode(input, parse_heap, cancel, threads, b.profile_corrections)?;
+    // Only metadata is live until admission. Defer selecting the render
+    // workers until the actual CFA, orientation and lens profile are known.
+    let parse_heap = b.memory_budget_mi_b.saturating_mul(MIB).saturating_sub(BASE).max(BASE);
+    let (info, handle) = open_for_decode(input, parse_heap, cancel, 2, b.profile_corrections)?;
     let bytes = input_len(input)?;
     let lensfun = b.profile_corrections.then(|| qualify_lensfun(input, &info, bytes)).flatten();
     let lensfun_warp = lensfun.as_ref().is_some_and(|p| p.has_warp);
     let probe = probe_of(&info, bytes, b.profile_corrections, lensfun.as_ref());
-    let admission = admit(&info, &probe, lensfun_warp, b, threads)?;
+    let (admission, threads) = admit(&info, probe.output_bytes, lensfun_warp, b, worker_threads())?;
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "admission"));
     }
@@ -743,6 +743,7 @@ pub fn decode(
     // SAFETY: `handle` is live and non-null; `lf_context`, `lf_hooks`, and the
     // cancel flag outlive the call, and AtomicBool has the same layout as u8.
     let code = unsafe {
+        film_dng_sdk_set_render_threads(handle.0, threads);
         film_dng_sdk_decode_opened(
             handle.0,
             out.as_raw_fd(),
@@ -795,6 +796,31 @@ mod tests {
             assert!(heap + fixed_bytes(8) <= memory);
             assert!(heap + spill >= 2 * stage3 + 8 * 9 * MIB);
         }
+    }
+
+    #[test]
+    fn thread_selection_uses_actual_lensfun_and_disk_budgets() {
+        let mut info = blank();
+        info.width = 8144;
+        info.height = 6128;
+        info.encoded_width = info.width;
+        info.encoded_height = info.height;
+        info.active_w = info.width;
+        info.active_h = info.height;
+        info.crop_w = info.width;
+        info.crop_h = info.height;
+        info.color_planes = 3;
+        info.is_cfa = 1;
+        let output = info.width as u64 * info.height as u64 * 12;
+        let mut budget = Budget { memory_budget_mi_b: 80, disk_budget_bytes: 2 * 1024 * MIB, ..Budget::default() };
+        assert_eq!(admit(&info, output, true, &budget, 16).unwrap().1, 8);
+        let (six, _) = admit(&info, output, true, &budget, 6).unwrap();
+        budget.disk_budget_bytes = six.required_disk_bytes;
+        let (selected, count) = admit(&info, output, true, &budget, 8).unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(six.required_disk_bytes, selected.required_disk_bytes);
+        budget.disk_budget_bytes = output - 1;
+        assert_eq!(admit(&info, output, true, &budget, 8).unwrap_err().code, "DISK_BUDGET");
     }
 
     #[test]

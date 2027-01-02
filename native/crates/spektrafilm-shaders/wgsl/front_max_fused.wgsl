@@ -51,7 +51,13 @@ fn sample_row_mono(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) ->
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
-    let size_i = i32(params.lut_size);
+    let n = params.lut_size;
+    // One vec4 per color node, or four mono nodes per vec4. Bound
+    // n before n*n, including the three words used to round up.
+    if n == 0u || n > 65535u { return vec3<f32>(0.0); }
+    let words = select(n * n, (n * n + 3u) / 4u, params.mono != 0u);
+    if words > arrayLength(&tc_lut) { return vec3<f32>(0.0); }
+    let size_i = i32(n);
     if size_i < 2 {
         if params.mono != 0u {
             let v = tc_lut[0].x;
@@ -118,6 +124,7 @@ fn main(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index
     var value = 0u;
 
     for (var pixel_idx = block_start + lane; pixel_idx < block_end; pixel_idx += 256u) {
+        if pixel_idx >= arrayLength(&rgb_in) / 3u { break; }
         let base = pixel_idx * 3u;
         let rgb = vec3<f32>(rgb_in[base], rgb_in[base + 1u], rgb_in[base + 2u]);
         let xyz = params.rgb_to_xyz_adapted * rgb;
@@ -146,6 +153,7 @@ fn main(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index
         }
         workgroupBarrier();
     }
+    if block.x >= arrayLength(&dst) { return; }
     if lane == 0u {
         dst[block.x] = select(bitcast<f32>(scratch[0]), -1.0, scratch[0] == 0x7f800000u);
     }

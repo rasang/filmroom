@@ -63,7 +63,13 @@ fn sample_row_mono(y: u32, x0: u32, x1: u32, x2: u32, x3: u32, wx: vec4<f32>) ->
 }
 
 fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
-    let size_i = i32(params.lut_size);
+    let n = params.lut_size;
+    // One vec4 per color node, or four mono nodes per vec4. Bound
+    // n before n*n, including the three words used to round up.
+    if n == 0u || n > 65535u { return vec3<f32>(0.0); }
+    let words = select(n * n, (n * n + 3u) / 4u, params.mono != 0u);
+    if words > arrayLength(&tc_lut) { return vec3<f32>(0.0); }
+    let size_i = i32(n);
     if size_i < 2 {
         if params.mono != 0u {
             let v = tc_lut[0].x;
@@ -115,6 +121,7 @@ fn sample_lut_bicubic(lut_x: f32, lut_y: f32) -> vec3<f32> {
 }
 
 fn hanatos(pixel_idx: u32) -> vec3<f32> {
+    if pixel_idx >= arrayLength(&rgb_in) / 3u { return vec3<f32>(0.0); }
     let base = pixel_idx * 3u;
     let rgb = vec3<f32>(rgb_in[base], rgb_in[base + 1u], rgb_in[base + 2u]);
 
@@ -146,7 +153,9 @@ fn hanatos(pixel_idx: u32) -> vec3<f32> {
     return lookup * b;
 }
 
-fn store_raw(base: u32, value: vec3<f32>) {
+fn store_raw(pixel: u32, value: vec3<f32>) {
+    if pixel >= arrayLength(&raw_out) / 3u { return; }
+    let base = pixel * 3u;
     raw_out[base] = value.x;
     raw_out[base + 1u] = value.y;
     raw_out[base + 2u] = value.z;
@@ -155,7 +164,7 @@ fn store_raw(base: u32, value: vec3<f32>) {
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.width * params.height { return; }
-    store_raw(gid.x * 3u, hanatos(gid.x));
+    store_raw(gid.x, hanatos(gid.x));
 }
 
 // Compact f32 area means only. Exact f64 and boosted boxes still use the
@@ -177,7 +186,7 @@ fn area_mean(@builtin(global_invocation_id) gid: vec3<u32>) {
             count += 1.0;
         }
     }
-    store_raw((gid.y * area.x + gid.x) * 3u, sum * (1.0 / max(count, 1.0)));
+    store_raw(gid.y * area.x + gid.x, sum * (1.0 / max(count, 1.0)));
 }
 
 // This entry uses the camera field in place of the unrelated area_mean
@@ -191,15 +200,18 @@ struct FieldParams {
 @group(0) @binding(5) var<storage, read> scattered: array<f32>;
 
 fn field_rgb(x: u32, y: u32) -> vec3<f32> {
-    let i = ((y - field.crop_y) * field.crop_w + x - field.crop_x) * 3u;
+    let pixel = (y - field.crop_y) * field.crop_w + x - field.crop_x;
+    if pixel >= arrayLength(&scattered) / 3u { return vec3<f32>(0.0); }
+    let i = pixel * 3u;
     return vec3<f32>(scattered[i], scattered[i + 1u], scattered[i + 2u]);
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(16, 16)
 fn field_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= params.width * params.height { return; }
-    let x = gid.x % params.width;
-    let y = gid.x / params.width;
+    let x = gid.x;
+    let y = gid.y;
+    if x >= params.width || y >= params.height { return; }
+    let idx = y * params.width + x;
     let fx = clamp((f32(field.band_x0 + x) + 0.5) * field.inv_d - 0.5, 0.0, f32(field.small_w - 1u));
     let fy = clamp((f32(field.band_y0 + y) + 0.5) * field.inv_d - 0.5, 0.0, f32(field.small_h - 1u));
     let x0 = u32(floor(fx));
@@ -211,5 +223,5 @@ fn field_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let top = field_rgb(x0, y0) * (1.0 - wx) + field_rgb(x1, y0) * wx;
     let bot = field_rgb(x0, y1) * (1.0 - wx) + field_rgb(x1, y1) * wx;
     let s = top * (1.0 - wy) + bot * wy;
-    store_raw(gid.x * 3u, (1.0 - field.p_s) * hanatos(gid.x) + field.p_s * s);
+    store_raw(idx, (1.0 - field.p_s) * hanatos(idx) + field.p_s * s);
 }

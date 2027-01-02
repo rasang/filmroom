@@ -40,7 +40,7 @@ internal object DirectLiveExport:DirectLiveProcessing {
         val color=OutputColorSpace.parse(job.parameters.outputColorSpace)
         val profile=if(color==OutputColorSpace.SRGB)null else context.assets.open("color-profiles/${color.iccAsset}").use{it.readBytes()}
         CleanResultStore.encodePng(dir,job,coroutine) { out ->
-            linear.inputStream().buffered(256*1024).use { input ->
+            LinearSpoolInput(linear).use { input ->
                 LinearRgbPng.encode(input,job.outputWidth,job.outputHeight,out,
                     checkActive={coroutine.ensureActive()},onRowEncoded={onProgress(it.toLong(),job.outputHeight.toLong())},
                     colorSpace=color,iccProfile=profile,

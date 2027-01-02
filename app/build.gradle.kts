@@ -14,6 +14,21 @@ android {
     compileSdk = 35
     buildToolsVersion = "35.0.0"
     defaultConfig { applicationId = "dev.filmroom"; minSdk = 29; targetSdk = 35; versionCode = 122; versionName = "1.0.24.1"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    // Keep diagnostics traceable across identical app version codes. Never place
+    // arbitrary CI strings, branch names or local paths in the generated class.
+    val revision = providers.environmentVariable("GITHUB_SHA")
+        .orElse(providers.environmentVariable("CI_COMMIT_SHA"))
+        .orElse(providers.environmentVariable("GIT_COMMIT"))
+        .orElse(providers.gradleProperty("filmroomGitSha"))
+        .orNull ?: runCatching {
+            providers.exec {
+                workingDir = rootDir
+                commandLine("git", "rev-parse", "--verify", "HEAD")
+                isIgnoreExitValue = true
+            }.standardOutput.asText.get().trim()
+        }.getOrNull()
+    val shortGitSha = revision?.takeIf { it.matches(Regex("[0-9a-fA-F]{8,64}")) }?.take(8)?.lowercase().orEmpty()
+    defaultConfig.buildConfigField("String", "GIT_SHA", "\"$shortGitSha\"")
     // Opt-in side-by-side installation for UI QA. Regular builds keep the release identity.
     val previewInstall = providers.gradleProperty("filmroomUiReview").orNull == "true"
     val previewBench = providers.gradleProperty("filmroomPreviewBench").orNull == "true"

@@ -25,6 +25,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }
+    if idx >= min(min(arrayLength(&core_buf), arrayLength(&tail_buf)), arrayLength(&result)) / 3u { return; }
     let base = idx * 3u;
     let sa = params.scatter_amount;
     let atw = params.tail_weight.xyz;

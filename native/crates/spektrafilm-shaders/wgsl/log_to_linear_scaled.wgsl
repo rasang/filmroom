@@ -15,6 +15,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if idx >= params.n_pixels {
         return;
     }
+    if idx >= arrayLength(&data) / 3u { return; }
     let base = idx * 3u;
     data[base] = pow(10.0, data[base]) * params.scale;
     data[base + 1u] = pow(10.0, data[base + 1u]) * params.scale;
