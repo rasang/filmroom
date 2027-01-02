@@ -31,7 +31,7 @@ import java.io.ByteArrayOutputStream
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class BatchSessionHostTest {
     /** New owner on every launch. The previous editor really receives onCleared(). */
-    private class Session(private val app: Application) {
+    private class Session(val app: Application) {
         private val operation = EditorViewModel::class.java.getDeclaredField("operationJob").apply {
             isAccessible = true
         }
@@ -115,6 +115,9 @@ class BatchSessionHostTest {
 
     private fun restartScenario(test: suspend Session.() -> Unit) = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        if (app is FilmroomApplication) {
+            assertTrue(app.recoveryGate.awaitAttempt() is dev.filmroom.lifecycle.StartupRecoveryGate.State.Ready)
+        }
         val preferences = EditorPreferences(app)
         val previous = preferences.restoreLastPhoto
         val session = app.getSharedPreferences("local-session", 0)
@@ -220,6 +223,8 @@ class BatchSessionHostTest {
             vm.batchPhotos
         }
         val (a, b, c) = saved
+        // Remove both private names. Losing only the cache name is recoverable.
+        assertTrue(requireNotNull(b.source.sessionPin).delete())
         assertTrue(b.source.localFile.delete())
         launchEditor { vm ->
             assertEquals(listOf(a.id, c.id), vm.batchPhotos.map { it.id })
@@ -227,11 +232,82 @@ class BatchSessionHostTest {
             assertEquals(a.parameters, vm.state.value.parameters)
             select(vm, c)
         }
+        assertTrue(requireNotNull(a.source.sessionPin).delete())
         assertTrue(a.source.localFile.delete())
         launchEditor { vm ->
             assertEquals(listOf(c.id), vm.batchPhotos.map { it.id })
             assertEquals(c.id, vm.currentPhotoId)
             assertEquals(c.parameters, vm.state.value.parameters)
+        }
+    }
+
+    @Test fun cacheEvictionRecoversEntireBatchFromProtectedOriginals() = restartScenario {
+        val saved = launchEditor { vm ->
+            val (_, b, _) = importThree(vm)
+            edit(vm, .25f)
+            select(vm, b)
+            edit(vm, .5f)
+            vm.batchPhotos
+        }
+        for (entry in saved) {
+            val pin = requireNotNull(entry.source.sessionPin)
+            assertTrue(pin.isFile)
+            assertTrue(java.nio.file.Files.isSameFile(pin.toPath(), entry.source.localFile.toPath()))
+            assertTrue(entry.source.localFile.delete())
+        }
+        launchEditor { vm ->
+            assertEquals(saved.map { it.id }, vm.batchPhotos.map { it.id })
+            assertEquals(saved.map { it.parameters }, vm.batchPhotos.map { it.parameters })
+            assertEquals(saved[1].id, vm.currentPhotoId)
+            assertTrue(vm.batchPhotos.all { it.source.localFile.isFile })
+        }
+    }
+
+    @Test fun missingEntireBatchPreservesEditsAcrossWrongReselectionThenMatchesByBytes() = restartScenario {
+        val saved = launchEditor { vm ->
+            val (_, b, _) = importThree(vm)
+            edit(vm, .25f)
+            select(vm, b)
+            edit(vm, .5f)
+            vm.batchPhotos
+        }
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val original = saved[1].source.localFile.readBytes()
+        val sameName = Uri.parse(requireNotNull(saved[1].source.originalUri))
+        val wrong = Bitmap.createBitmap(97, 64, Bitmap.Config.ARGB_8888)
+        wrong.eraseColor(0xffb43115.toInt())
+        val bytes = ByteArrayOutputStream()
+        assertTrue(wrong.compress(Bitmap.CompressFormat.PNG, 100, bytes))
+        wrong.recycle()
+        val prefs = app.getSharedPreferences("local-session", 0)
+        val initial = prefs.all
+        for (entry in saved) {
+            assertTrue(requireNotNull(entry.source.sessionPin).delete())
+            assertTrue(entry.source.localFile.delete())
+        }
+        launchEditor { vm ->
+            assertTrue(vm.state.value.restoreRetryAvailable)
+            assertEquals(initial, prefs.all)
+            vm.postponeRestore()
+            shadowOf(app.contentResolver).registerInputStream(sameName, bytes.toByteArray().inputStream())
+            vm.importPhoto(sameName, ImportOrigin.UNKNOWN)
+            awaitOperation(vm)
+            assertEquals(97, vm.state.value.photo!!.originalWidth)
+            assertNotEquals(saved[1].parameters.brightness, vm.state.value.parameters.brightness)
+            assertEquals(4, BatchSessionStore.retained(prefs.all).first.size)
+        }
+        launchEditor { vm ->
+            val newUri = Uri.parse("content://batch-restart-test/other-name.png")
+            shadowOf(app.contentResolver).registerInputStream(newUri, original.inputStream())
+            vm.importPhoto(newUri, ImportOrigin.UNKNOWN)
+            awaitOperation(vm)
+            assertEquals(saved[1].parameters, vm.state.value.parameters)
+            assertEquals(4, BatchSessionStore.retained(prefs.all).first.size)
+            assertFalse(saved[1].id in BatchSessionStore.retained(prefs.all).first)
+        }
+        launchEditor { vm ->
+            assertEquals(saved[1].parameters, vm.state.value.parameters)
+            assertEquals(2, vm.batchPhotos.size)
         }
     }
 
@@ -528,5 +604,96 @@ class BatchSessionHostTest {
         } finally {
             prefs.resetOnImport = previousReset
         }
+    }
+
+    private fun Session.pin(id: String) =
+        app.noBackupFilesDir.resolve(dev.filmroom.io.SessionOriginals.DIRECTORY).resolve(id)
+
+    @Config(application = FilmroomApplication::class)
+    @Test fun enablingRestoreBySettingsBackupProtectsAndTracksTheActiveBatch() = restartScenario {
+        disableRestore()
+        launchEditor { vm ->
+            val (a, b, c) = importThree(vm)
+            assertFalse(pin(b.id).isFile)
+            // BackupSettings writes this key directly, bypassing the typed setter.
+            assertTrue(app.getSharedPreferences("editor-preferences", 0).edit()
+                .putBoolean("restore-last-photo", true).commit())
+            await { vm.batchPhotos.all { it.source.sessionPin == pin(it.id) && pin(it.id).isFile } }
+            edit(vm, .5f)
+            val prefs = app.getSharedPreferences("local-session", 0)
+            val rows = BatchSessionStore.read(prefs.all, a.id, "")
+            assertEquals(3, rows.size)
+            assertTrue(rows.all { it.source.sha != null })
+            vm.removeBatchPhoto(b.id)
+            await { !b.source.localFile.exists() && !pin(b.id).exists() }
+            assertFalse(b.id in BatchSessionStore.retained(prefs.all).first)
+            assertTrue(pin(a.id).isFile && pin(c.id).isFile)
+        }
+    }
+
+    private fun png(): ByteArray {
+        val data = ByteArrayOutputStream()
+        val image = Bitmap.createBitmap(98, 64, Bitmap.Config.ARGB_8888)
+        image.eraseColor(0xff557799.toInt())
+        assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, data))
+        image.recycle()
+        return data.toByteArray()
+    }
+
+    @Config(application = FilmroomApplication::class)
+    @Test fun enablingRestoreRetainsTheDigestForAuthorizedUriRecovery() = restartScenario {
+        disableRestore()
+        val uri = Uri.parse("content://session-test/selected.png")
+        val data = png()
+        val saved = launchEditor { vm ->
+            shadowOf(app.contentResolver).registerInputStream(uri, data.inputStream())
+            vm.importPhoto(uri, ImportOrigin.FILES_PICKER)
+            awaitOperation(vm)
+            assertTrue(app.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission })
+            EditorPreferences(app).restoreLastPhoto = true
+            await { vm.batchPhotos.single().source.sessionPin?.isFile == true }
+            edit(vm, .625f)
+            vm.batchPhotos.single()
+        }
+        shadowOf(app.contentResolver).registerInputStream(uri, data.inputStream())
+        assertTrue(pin(saved.id).delete())
+        assertTrue(saved.source.localFile.delete())
+        assertEquals(0, app.recoverPrivateWork().failed)
+        launchEditor { vm ->
+            assertEquals(saved.id, vm.currentPhotoId)
+            assertEquals(saved.parameters, vm.state.value.parameters)
+        }
+    }
+
+    private suspend fun Session.toggleDuringRead(vm: EditorViewModel, enabled: Boolean) {
+        val uri = Uri.parse("content://session-test/blocked.png")
+        val hold = java.util.concurrent.CountDownLatch(1)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        shadowOf(app.contentResolver).registerInputStream(uri, object : java.io.ByteArrayInputStream(png()) {
+            override fun read(buf: ByteArray, off: Int, len: Int): Int {
+                entered.countDown()
+                check(hold.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                return super.read(buf, off, len)
+            }
+        })
+        try {
+            vm.importPhoto(uri, ImportOrigin.UNKNOWN)
+            await { entered.count == 0L }
+            EditorPreferences(app).restoreLastPhoto = enabled
+        } finally { hold.countDown() }
+        awaitOperation(vm)
+        assertNotNull(vm.batchPhotos.single().source.sessionSha)
+        assertEquals(enabled, pin(vm.currentPhotoId).isFile)
+    }
+
+    @Config(application = FilmroomApplication::class)
+    @Test fun disablingRestoreDuringImportDoesNotLeaveAPrivateCopy() = restartScenario {
+        launchEditor { vm -> toggleDuringRead(vm, false) }
+    }
+
+    @Config(application = FilmroomApplication::class)
+    @Test fun enablingRestoreDuringImportProtectsTheNewOriginal() = restartScenario {
+        disableRestore()
+        launchEditor { vm -> toggleDuringRead(vm, true) }
     }
 }

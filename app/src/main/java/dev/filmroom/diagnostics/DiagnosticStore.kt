@@ -17,10 +17,15 @@ internal data class DiagnosticEvent(
 ) {
     fun line(): String {
         val values = info.fields()
-        val compact = info.exportStageTimes.isNotEmpty() &&
+        val compact = (info.exportStageTimes.isNotEmpty() || info.detailTiming!=null) &&
             values.entries.sumOf { it.key.length + it.value.length + 2 } > 3500
         val fields = values.entries.joinToString(";") {
-            val key = if (compact) ExportStageTime.diskKey(it.key) else it.key
+            val key = when {
+                !compact -> it.key
+                it.key.startsWith("detailTiming") -> "dt"+DetailTimingPoint.valueOf(it.key.removePrefix("detailTiming")).diskId
+                it.key.startsWith("detailNative") -> DetailNativeMetric.valueOf(it.key.removePrefix("detailNative")).diskKey
+                else -> ExportStageTime.diskKey(it.key)
+            }
             "$key=${it.value}"
         }
         val body = listOf("1", wallMs, elapsedMs, run, sequence, operationId, operation.name, stage.name,

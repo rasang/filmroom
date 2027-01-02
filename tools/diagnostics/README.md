@@ -27,3 +27,11 @@ python3 -m unittest discover -s tools/diagnostics
 滑杆按 `previewSliderPhase` 分组。`previewSliderFrameIntervalMs` 是同一手势相邻绘制回调的间隔，`previewReleaseToDrawMs` 是松手到绘制的时间。首帧没有间隔时保持缺失。`prewarm` 按进程及操作类型分别保留最近一次有效快照。`PROCESS` 为应用计数，`QUICK` 等为相应引擎的计数，`OUTCOMES` 保留首次导入结果、最近结果和上次未命中原因。切换引擎后计数可能重置，各快照不可累加。视口与打开记录都包含全局场或首块用时时，打开值保留在 `detailNative` 项，视口自己的值单列为 `viewportNative` 项。
 
 已有图像的再次绘制归入 `CACHED`，不借用上一张的配方或渲染时长。科学计算缓存、线性缓存、GPU 阶段和冷暖句柄按日志中可用的字段分组。2K 和 3K 整图的首次绘制从静置延时和上一段详情退出之后开始计时。原图 `detailUpToCompleteMs` 才能衡量从松手到整屏绘制的耗时。
+
+### Recovery, zoom admission and native stage times
+
+- `recovery` reports restore settings and outcomes, original and working-file states, grant results with import origin and cleanup counts. It excludes paths, hashes and URIs. A cleanup count alone cannot establish why a session was unavailable.
+- `wholeFrames` retains attempted edges, failures, retirements and fresh admission samples. Use this list for success and fallback rates. Only observed draws contribute to `wholeFrameDraw` latency.
+- `writePasses` on an export row decodes the optional `gpuWritePassesUs` vector. Each slash-separated row records phase, mapped flag, plan/writer/extra/peak bytes, stalls and four microsecond durations for queue wait, upload wait, writer work and drain. The report converts durations to milliseconds. A single oversized core is drained synchronously. Queue wait is included in write wait. Worker times and history overlap are diagnostics, not additional critical-path time.
+- Import fields ending in `Us` are microseconds. The SDK stages cover read, linearization, development and rendering. Development includes demosaicing when needed. `importDngWorkers` is the admitted worker limit. `importDngGainUs` measures a Stage 2 operation list containing consecutive gain maps, including other operations in that list. This interval is part of `importDngLinearizeUs` and can be reported even if the maps could not be fused. Direct output happens inside rendering, and `importDngSlabWriteUs` is summed across workers. Only a separate fallback writer reports `importDngOutputUs`.
+- `negativePreviews` reports generation results and actual draws independently. It links an event only to a unique earlier export start in the same process with the same explicit attempt number.

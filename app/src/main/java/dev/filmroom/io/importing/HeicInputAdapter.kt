@@ -24,7 +24,9 @@ internal class HeicInputAdapter(private val heicImporter: HeicImport): PhotoInpu
             val info=input.info
             job[dev.filmroom.diagnostics.ImportObservation]?.dimensions(info.displayWidth,info.displayHeight)
             HeicMemoryPolicy.estimatedBytes(info,file.length()) // Same size limit on restore; no allocation here.
-            val linear=if(existingRaw!=null && existingRaw.isFile && existingRaw.canonicalFile.parentFile==sourceDirectory.canonicalFile){
+            val linear=if(existingRaw!=null && java.nio.file.Files.isRegularFile(existingRaw.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && existingRaw.canonicalFile.parentFile==sourceDirectory.canonicalFile
+                && existingRaw.length()==LinearRgb.byteCount(info.displayWidth,info.displayHeight)){
                 existingRaw
             }else{
                 if(!allowDecode)throw PhotoException(PhotoException.Reason.UNREADABLE,dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_2f6241f58a5d))

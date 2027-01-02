@@ -27,6 +27,71 @@ class RefinedPreviewSourceOwnerTest {
             AutoCloseable{reserved-=bytes}
         },{_,_->loads++;RefinedPreviewInput(bitmap=Bitmap.createBitmap(64,48,Bitmap.Config.ARGB_8888))})
     }
+    @Test fun onlyAnAdmittedPinChangesTheActivePhotoAndConsumesThePrefetch()=runBlocking {
+        val a=linear(File("a.linear"));val b=linear(File("b.linear"))
+        val rev=b.previewSourceRevision()
+        val bytes=32*24*12
+        var leases=0
+        val owner=RefinedPreviewSourceOwner({_,_->leases++;AutoCloseable{leases--}}) { _,edge->
+            RefinedPreviewInput(linear=LinearPreview(32,24,java.nio.ByteBuffer.allocateDirect(bytes)),allowedEdge=edge)
+        }
+        try {
+            owner.acquire(a,2048).use { first->
+                owner.prefetchLinear(b,2048,rev)
+                checkNotNull(owner.pinLinear(b,2048,rev,bytes.toLong())).close()
+                assertTrue(owner.ready(a,2048,a.previewSourceRevision()))
+                checkNotNull(owner.pinLinear(b,2048,rev,bytes.toLong())).use { admitted->
+                    assertTrue(admitted.prefetched)
+                    assertNotSame(first.input,admitted.input)
+                    owner.activatePinned(admitted)
+                    assertFalse(owner.ready(a,2048,a.previewSourceRevision()))
+                    assertTrue(owner.ready(b,2048,rev))
+                    assertEquals(2,leases)
+                }
+            }
+            assertEquals(1,leases)
+            checkNotNull(owner.pinLinear(b,2048,rev,bytes.toLong())).use { assertFalse(it.prefetched) }
+        } finally { owner.close() }
+        assertEquals(0,leases)
+    }
+    @Test fun onlyAnExactPinnedLinearRevisionCanReduceTheNextZoomReservation()=runBlocking {
+        val photo=linear()
+        val bytes=32*24*12
+        val pressure=mutableListOf<()->Unit>()
+        var outstanding=0
+        val owner=RefinedPreviewSourceOwner({_,_->error("no duplicate budget")},{_,edge->
+            RefinedPreviewInput(linear=LinearPreview(32,24,java.nio.ByteBuffer.allocateDirect(bytes)),allowedEdge=edge)
+        })
+        val prepaid:(Long,()->Unit)->AutoCloseable={charge,evict->
+            assertEquals(bytes+64L*1024,charge)
+            outstanding++
+            pressure+=evict
+            AutoCloseable{outstanding--}
+        }
+        val rev=photo.previewSourceRevision()
+        val cold=owner.acquire(photo,3072,prepaid)
+        assertTrue(cold.retained)
+        assertFalse(cold.reused)
+        cold.close()
+        assertNull(owner.pinLinear(linear(),3072,rev,bytes.toLong()))
+        assertNull(owner.pinLinear(photo,2048,rev,bytes.toLong()))
+        assertNull(owner.pinLinear(photo,3072,"stale",bytes.toLong()))
+        assertNull(owner.pinLinear(photo,3072,rev,bytes+1L))
+        val pinned=checkNotNull(owner.pinLinear(photo,3072,rev,bytes.toLong()))
+        assertTrue(pinned.reused)
+        assertSame(cold.input,pinned.input)
+        pressure.first().invoke()
+        assertFalse(owner.ready(photo,3072,rev))
+        assertEquals(1,outstanding)
+        owner.acquire(photo,3072,prepaid).close()
+        pressure.first().invoke()
+        assertTrue(owner.ready(photo,3072,rev))
+        pinned.close()
+        pinned.close()
+        assertEquals(1,outstanding)
+        owner.close()
+        assertEquals(0,outstanding)
+    }
     @Test fun batchNavigationReusesPhotosAndEvictsOnlyTheOldestIdleSource()=runBlocking {
         val h=Harness();val photo=photo()
         val first=h.owner.acquire(photo);val image=first.input.bitmap!!;first.close()

@@ -436,8 +436,27 @@ struct ExportOutputWriter {
     file: File,
 }
 
+// A private, full-size spool with wide writes benefits from avoiding a
+// first shared write fault on each page. Keep the mapping for short rows,
+// small files and synchronous passes. The durability barrier is unchanged.
+fn prefer_positioned(async_writer: bool, width: u32, height: u32, core_width: u32) -> bool {
+    async_writer && core_width >= 768 && u64::from(width) * u64::from(height) >= 4 * 1024 * 1024
+}
+
 impl ExportOutputWriter {
+    #[cfg(test)]
     fn create(path: &Path, width: u32, height: u32, preallocate_len: bool) -> Result<Self> {
+        Self::open(path, width, height, preallocate_len, false)
+    }
+
+    fn is_mapped(&self) -> bool {
+        #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
+        { self.mapped.is_some() }
+        #[cfg(not(all(unix, target_endian = "little", not(feature = "resource-audit"))))]
+        { false }
+    }
+
+    fn open(path: &Path, width: u32, height: u32, preallocate_len: bool, _positioned: bool) -> Result<Self> {
         let total_bytes = (u64::from(width) * u64::from(height))
             .checked_mul(12)
             .ok_or_else(|| err("INVALID_OUTPUT_SHAPE"))?;
@@ -461,7 +480,7 @@ impl ExportOutputWriter {
             file.set_len(total_bytes).map_err(io)?;
         }
         #[cfg(all(unix, target_endian = "little", not(feature = "resource-audit")))]
-        let mapped = if allocated {
+        let mapped = if allocated && !_positioned {
             // create_new, exclusive ownership and successful fallocate.
             unsafe { crate::spool_map::SpoolMap::open(&file, total_bytes) }
         } else { None };
@@ -859,7 +878,7 @@ impl ResolvedCore {
     ) -> Result<()> {
         cancel(cancelled)?;
         accept_capture(self.capture, negative, unavailable);
-        queue.push(self.tile, allowance)
+        queue.push(self.tile, allowance, cancelled)
     }
 }
 
@@ -905,10 +924,39 @@ fn split_write_allowance(donor: u64, rgb_plane: u64, peak: Option<u64>) -> (u64,
     (donor - taps, taps)
 }
 
+// Only spend the remainder of an already selected plan, after reserving
+// fields, capture, row proofs and every other live charge. Never change the
+// grid to grow the queue. Sequential phases share a peak, not a sum.
+struct WriteBudget {
+    cap: u64,
+    peak: u64,
+    passes: Vec<crate::adreno::WritePassStats>,
+}
+
+impl WriteBudget {
+    fn new(mib: u32) -> Self {
+        Self { cap: u64::from(mib) << 20, peak: 0, passes: Vec::new() }
+    }
+
+    fn reserve(&mut self, plan: TilePlan, base: u64, asynchronous: bool) -> u64 {
+        // A packed readback may retain its expanded allocation even after
+        // cropping. Charge capacity as WriteQueue::push does, and still cap
+        // the top-up by the unused portion of this exact pass.
+        let target = u64::from(plan.expanded_width)
+            .saturating_mul(u64::from(plan.expanded_rows)).saturating_mul(24);
+        let extra = if asynchronous && !plan.whole {
+            target.saturating_sub(base).min(12 << 20).min(self.cap.saturating_sub(plan.estimated_bytes))
+        } else { 0 };
+        self.peak = self.peak.max(plan.estimated_bytes + extra);
+        extra
+    }
+}
+
 #[derive(Default)]
 struct WriteQueueState {
     queue: std::collections::VecDeque<(PackedCore, u64)>,
     in_flight_bytes: u64,
+    peak_bytes: u64,
     closed: bool,
     hashing: bool,
     aborted: bool,
@@ -938,7 +986,7 @@ impl WriteQueue {
         self.cv.notify_all();
     }
 
-    fn push(&self, tile: PackedCore, allowance: u64) -> Result<()> {
+    fn push(&self, tile: PackedCore, allowance: u64, cancelled: &mut impl FnMut() -> bool) -> Result<()> {
         let tile_bytes = tile.rgb.data.capacity() as u64 * 4;
         let wait_start = Instant::now();
         let mut waited = false;
@@ -959,7 +1007,14 @@ impl WriteQueue {
                 break;
             }
             waited = true;
-            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            let (next, wake) = self.cv.wait_timeout(s, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            s = next;
+            if wake.timed_out() {
+                drop(s);
+                cancel(cancelled)?;
+                s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            }
         }
         if waited {
             let wait_ms = ms(wait_start, Instant::now());
@@ -973,12 +1028,20 @@ impl WriteQueue {
             });
         }
         s.in_flight_bytes = s.in_flight_bytes.saturating_add(tile_bytes);
+        s.peak_bytes = s.peak_bytes.max(s.in_flight_bytes);
         s.queue.push_back((tile, tile_bytes));
         self.cv.notify_all();
         if tile_bytes > allowance {
             let drain_start = Instant::now();
             while s.in_flight_bytes > 0 && s.error.is_none() && !s.aborted {
-                s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                let (next, wake) = self.cv.wait_timeout(s, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(|e| e.into_inner());
+                s = next;
+                if wake.timed_out() {
+                    drop(s);
+                    cancel(cancelled)?;
+                    s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                }
             }
             let drain_ms = ms(drain_start, Instant::now());
             TILE_IO_MS.with(|c| {
@@ -1084,7 +1147,7 @@ impl Drop for WriteQueueAbortGuard<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
+fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend, writes: &mut WriteBudget,
     fields:Option<&spektrafilm_core::pipeline::DiffusionScatteredFields>,input:&Path,output:&Path,
     width:u32,height:u32,halo:u32,plan:TilePlan,edges:Option<&crate::gpu_edge::EdgePlan>,phase:TilePhase,exposure:f64,
     tile_index:&mut u32,tile_total:u32,main_fraction:&mut u64,submits_before:u64,start:Instant,
@@ -1150,7 +1213,11 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     } else {
         Some(0)
     };
-    let (writer_allowance, tap_allowance) = split_write_allowance(allowance, preupload_min_bytes, peak);
+    let (base, tap_allowance) = split_write_allowance(allowance, preupload_min_bytes, peak);
+    let extra_bytes = writes.reserve(plan, base, use_async_writer);
+    let writer_allowance = base + extra_bytes;
+    let pass_io = TILE_IO_MS.with(|c| c.get());
+    let pass_stalls = IO_COUNTS.with(|c| c.get()[2]);
     let mut spare = Vec::new();
     let mut prefetched: Option<([u32;4], spektrafilm_gpu::ExportInput)> = None;
     let mut previous_core: Option<PackedCore> = None;
@@ -1161,8 +1228,8 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         tile_phase:Some(match phase{TilePhase::Full=>"full",TilePhase::FilmLog=>"film_log",TilePhase::FromFilmLog=>"from_film_log",TilePhase::ScatteredRaw=>"scattered_raw",TilePhase::PostHalationRaw=>"post_halation_raw"}),
         core_width:plan.width,core_height:plan.rows,expanded_width:plan.expanded_width,expanded_height:plan.expanded_rows,halo,
         expanded_ratio:expanded_pixels as f64/(u64::from(width)*u64::from(height))as f64,
-        plan_bytes:plan.estimated_bytes,
-        reserved_bytes:plan.estimated_bytes.saturating_sub(FIXED_BYTES).saturating_sub(u64::from(plan.expanded_width)*u64::from(plan.expanded_rows)*BAND_BYTES_PER_PIXEL),
+        plan_bytes:plan.estimated_bytes + extra_bytes,
+        reserved_bytes:(plan.estimated_bytes + extra_bytes).saturating_sub(FIXED_BYTES).saturating_sub(u64::from(plan.expanded_width)*u64::from(plan.expanded_rows)*BAND_BYTES_PER_PIXEL),
         ..GpuWorkProgress::default()
     };
     // RESOURCE_PROBE_BEGIN
@@ -1172,7 +1239,10 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
         if let Some(field)=fields.enlarger.as_ref(){crate::resource_probe::observe_vec("retained_enlarger_field_f32",&field.field);}
     }
     // RESOURCE_PROBE_END
-    let mut out_slot = Some(ExportOutputWriter::create(output, width, height, parallel_io)?);
+    let positioned = prefer_positioned(use_async_writer, width, height, plan.width);
+    let writer = ExportOutputWriter::open(output, width, height, parallel_io, positioned)?;
+    let mapped = writer.is_mapped();
+    let mut out_slot = Some(writer);
     // Ownership starts only after create_new succeeds; never remove a foreign collision.
     let mut owned=OutputGuard{path:output.to_owned(),keep:false};
     // Spread checkpoint work over the next band rather than hashing
@@ -1579,7 +1649,7 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
                     TileResult::Packed(rgb) => {
                         let tile = PackedCore { rgb, x, y };
                         if let Some(q) = async_queue.as_ref() {
-                            q.push(tile, writer_allowance)?;
+                            q.push(tile, writer_allowance, cancelled)?;
                         } else {
                             let fits = tile.rgb.data.capacity() as u64 * 4 <= allowance;
                             if parallel_io && fits && (right < width || end < height) {
@@ -1681,6 +1751,20 @@ fn render_tiles(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
     record_io(2, at);
     if let Some(t) = endpoint_started {record_io(15, t);}
     if fs::metadata(output).map_err(io)?.len()!=width as u64*height as u64*12{return Err(err("INVALID_OUTPUT_SHAPE"));}
+    let io_after = TILE_IO_MS.with(|c| c.get());
+    let peak_bytes = async_queue.as_ref().map_or(0, |q|
+        q.state.lock().unwrap_or_else(|e| e.into_inner()).peak_bytes);
+    writes.passes.push(crate::adreno::WritePassStats {
+        phase: geometry.tile_phase.unwrap_or("unknown"), mapped,
+        plan_bytes: plan.estimated_bytes + extra_bytes,
+        writer_bytes: if use_async_writer { writer_allowance } else { 0 },
+        extra_bytes, peak_bytes,
+        stalls: IO_COUNTS.with(|c| c.get()[2]).saturating_sub(pass_stalls),
+        queue_wait_ms: io_after[23] - pass_io[23],
+        upload_wait_ms: io_after[7] - pass_io[7],
+        write_worker_ms: io_after[5] - pass_io[5],
+        drain_ms: io_after[11] - pass_io[11],
+    });
     owned.keep=true;
     Ok((bytes_read,written))
 }
@@ -1715,12 +1799,12 @@ fn spatial_tiles(pipe: &Pipeline, width: u32, height: u32, plan: TilePlan) -> Re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
+fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend, writes: &mut WriteBudget,
  fields:Option<&spektrafilm_core::pipeline::DiffusionScatteredFields>,input:&Path,output:&Path,
  width:u32,height:u32,halo:u32,plan:TilePlan,prefix_edges:Option<&crate::gpu_edge::EdgePlan>,spatial:bool,index:&mut u32,total:u32,fraction:&mut u64,
  submits:u64,start:Instant,cancelled:&mut impl FnMut()->bool,progress:&mut dyn ProgressSink,
  cache:Option<&mut crate::film_log_reuse::Lease<'_>>, deferred:Option<&mut Option<File>>)->Result<(u64,u64,u64)> {
- if !spatial{return render_tiles(pipe,gpu,fields,input,output,width,height,halo,plan,prefix_edges,TilePhase::FilmLog,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",cache,deferred.map(|writer|(writer,None)),None,false).map(|(r,w)|(r,w,w));}
+ if !spatial{return render_tiles(pipe,gpu,writes,fields,input,output,width,height,halo,plan,prefix_edges,TilePhase::FilmLog,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",cache,deferred.map(|writer|(writer,None)),None,false).map(|(r,w)|(r,w,w));}
  let (components,scale,renormalize)=pipe.gpu_physical_components(width,height).ok_or_else(||err("INVALID_PARAMETERS"))?;
  let max_pixels=u64::from(plan.expanded_width)*u64::from(plan.expanded_rows);
  let multiscale = !pipe.params.gpu_render_mode.is_reference();
@@ -1747,7 +1831,7 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
      scatter_plan.width=*grid.xs.iter().max().ok_or_else(||err("INVALID_OUTPUT_SHAPE"))?;
      scatter_plan.rows=*grid.ys.iter().max().ok_or_else(||err("INVALID_OUTPUT_SHAPE"))?;
  }
- let (r1,w1)=render_tiles(pipe,gpu,fields,input,&scattered,width,height,halo,scatter_plan,prefix_edges,TilePhase::ScatteredRaw,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",None,None,None,false)?;
+ let (r1,w1)=render_tiles(pipe,gpu,writes,fields,input,&scattered,width,height,halo,scatter_plan,prefix_edges,TilePhase::ScatteredRaw,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",None,None,None,false)?;
  let _scattered=OutputGuard{path:scattered.clone(),keep:false};
  // The RGB chain's conservative 272 B/expanded pixel covers scalar backend
  // 48 B/px, caller's 8 B/px, row/chunk scratch and live kernels/fields.
@@ -1847,7 +1931,7 @@ fn render_prefix(pipe:&Pipeline,gpu:&spektrafilm_gpu::wgpu_backend::WgpuBackend,
  drop(_scattered);
  let _physical=OutputGuard{path:physical.clone(),keep:false};
 
- let (r2,w2)=render_tiles(pipe,gpu,fields,&physical,output,width,height,0,plan,None,TilePhase::PostHalationRaw,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",cache,None,None,false)?;
+ let (r2,w2)=render_tiles(pipe,gpu,writes,fields,&physical,output,width,height,0,plan,None,TilePhase::PostHalationRaw,1.,index,total,fraction,submits,start,cancelled,progress,&mut None,&mut "not_applicable",cache,None,None,false)?;
  Ok((r1+r2+spatial_metrics.bytes_read,w1+w2+spatial_metrics.bytes_written,scratch))
 }
 
@@ -1932,12 +2016,23 @@ fn open_gpu_checkpoint(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn export(spectral_cache:Option<&spektrafilm_core::prepared_spectral::PreparedSpectralCache>,params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,budget:u32,brightness:f64,cancelled:&mut impl FnMut()->bool,progress:&mut dyn ProgressSink,early_preview:&mut Option<crate::early_negative_preview::PreviewHandle>)->Result<StreamedMetrics> {
-    export_impl(spectral_cache,params,film_stock,paper_stock,film,paper,data_dir,input,output,checkpoint_dir,allow_committed_output,width,height,budget,brightness,cancelled,progress,None,early_preview)
+    let mut late = None;
+    let mut metrics = export_impl(spectral_cache,params,film_stock,paper_stock,film,paper,data_dir,input,output,checkpoint_dir,allow_committed_output,width,height,budget,brightness,cancelled,progress,None,early_preview,&mut late)?;
+    // Tile, field, writer, and checkpoint scratch have all dropped. Use
+    // spare space in this permit only. The worker never delays publication.
+    if let (Some(candidate),Some(dir)) = (late,checkpoint_dir.and_then(Path::parent)) {
+        if !cancelled() {
+            let at=Instant::now();
+            *early_preview = candidate.start(input,dir,width,height);
+            metrics.stages.push(StageMetrics{stage:"negative_preview_retry",elapsed_ms:at.elapsed().as_secs_f64()*1000.});
+        }
+    }
+    Ok(metrics)
 }
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn export_with_split(params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,width:u32,height:u32,budget:u32,brightness:f64,cancelled:&mut impl FnMut()->bool,progress:&mut dyn ProgressSink,force_split:Option<bool>)->Result<StreamedMetrics> {
-    export_impl(None,params,film_stock,paper_stock,film,paper,data_dir,input,output,checkpoint_dir,false,width,height,budget,brightness,cancelled,progress,force_split,&mut None)
+    export_impl(None,params,film_stock,paper_stock,film,paper,data_dir,input,output,checkpoint_dir,false,width,height,budget,brightness,cancelled,progress,force_split,&mut None,&mut None)
 }
 /// Only called on a fresh checkpoint directory. No Android callbacks, cache
 /// lookups or mutable output can escape to the identity worker.
@@ -2070,7 +2165,7 @@ fn prepass_layout(pipe:&Pipeline, [width,height]:[u32;2], halo:u32, budget:u32,b
 }
 
 #[allow(clippy::too_many_arguments)]
-fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::PreparedSpectralCache>,params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,budget:u32,brightness:f64,mut cancelled:&mut dyn FnMut()->bool,progress:&mut dyn ProgressSink,force_split:Option<bool>,early_preview:&mut Option<crate::early_negative_preview::PreviewHandle>)->Result<StreamedMetrics> {
+fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::PreparedSpectralCache>,params:&RuntimeParams,film_stock:&str,paper_stock:&str,film:&Profile,paper:&Profile,data_dir:&Path,input:&Path,output:&Path,checkpoint_dir:Option<&Path>,allow_committed_output:bool,width:u32,height:u32,budget:u32,brightness:f64,mut cancelled:&mut dyn FnMut()->bool,progress:&mut dyn ProgressSink,force_split:Option<bool>,early_preview:&mut Option<crate::early_negative_preview::PreviewHandle>,late_preview:&mut Option<crate::early_negative_preview::LatePreview>)->Result<StreamedMetrics> {
     // Avoid cloning the complete export and all its GPU passes in the
     // binary for every caller's cancellation and progress closure types.
     let cancelled = &mut cancelled;
@@ -2256,13 +2351,24 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
     // Admit the background worker only when both GPU prepass and a possible
     // CPU fallback can retain its full allowance without waiting for it.
     let candidate_fields=fields_bytes.checked_add(preview_bytes);
-    let early_admitted=!disk_diffusion && !film.is_omitted() && preview_mib.is_some_and(|m|m<=u64::from(budget.saturating_sub(128))) && checkpoint_dir.and_then(Path::parent).is_some() && candidate_fields.is_some_and(|f|tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),fields_bytes).ok().zip(tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),f).ok()).is_some_and(|(a,b)|optional_plan_admitted(width,height,halo,a,b)));
+    let has_preview_room=preview_mib.is_some_and(|m|m<=u64::from(budget.saturating_sub(128)));
+    let preview_plans=if !disk_diffusion && !film.is_omitted() && pipe.film.info.film_type=="negative"
+        && has_preview_room && checkpoint_dir.and_then(Path::parent).is_some() {
+        candidate_fields.and_then(|f|tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),fields_bytes).ok()
+            .zip(tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),f).ok()))
+    } else {None};
+    let early_admitted=preview_plans.is_some_and(|(a,b)|optional_plan_admitted(width,height,halo,a,b));
     if early_admitted {
         if let Some(dir)=checkpoint_dir.and_then(Path::parent) {
             *early_preview=crate::early_negative_preview::spawn(input,dir,std::sync::Arc::clone(&pipe),width,height,preview_bytes).ok().flatten();
+            if early_preview.is_none() {
+                *late_preview=crate::early_negative_preview::LatePreview::prepare(dir,&pipe,budget);
+            }
         }
     }else if let Some(dir)=checkpoint_dir.and_then(Path::parent) {
-        let _=crate::negative_preview::mark_current_status(dir,if film.is_omitted(){"not_applicable"}else{"skipped_budget"},true);
+        let reason=crate::early_negative_preview::rejected_status(&pipe,disk_diffusion,preview_plans.is_some());
+        *late_preview=crate::early_negative_preview::LatePreview::prepare(dir,&pipe,budget);
+        let _=crate::negative_preview::mark_current_status(dir,reason,true);
     }
     let prepass_fields=fields_bytes.checked_add(if early_preview.is_some(){preview_bytes}else{0}).ok_or_else(||err("GPU_MEMORY_BUDGET"))?;
     // A full-chain capacity probe must not reject independently bounded Front
@@ -2532,10 +2638,10 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
             let Ok(mut candidate)=tile_plan(width,height,halo,budget,gpu.max_storage_buffer_binding_size(),with_preview) else {break};
             // Never change a whole-frame global-effect export into tiles after
             // its prepass decision: that would require fields not computed.
-            if global_effect && !prepass && !candidate.whole {break;}
+            if global_effect && !prepass && !candidate.whole {exact_unavailable="skipped_grid";break;}
             if fields.is_some(){candidate.whole=false;}
             let Some(actual)=assembly.peak_reservation(candidate.width,candidate.rows) else {break};
-            if actual<=reserve {if optional_plan_admitted(width,height,halo,plan,candidate){chosen=Some(candidate);}break;}
+            if actual<=reserve {if optional_plan_admitted(width,height,halo,plan,candidate){chosen=Some(candidate);}else{exact_unavailable="skipped_grid";}break;}
             reserve=actual;
         }
         if let Some(candidate)=chosen {
@@ -2564,6 +2670,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
     #[cfg(not(feature = "resource-audit"))]
     let phase_scope = (split && !defer_print && !disk_diffusion).then(|| gpu.export_phase_scope());
     let mut reported_plan;
+    let mut writes = WriteBudget::new(budget);
     if split {
         let (legacy_halo,suffix_halo)=pipe.gpu_split_halo_pixels(pitch);
         let prefix_halo=if spatial{pipe.gpu_scattered_raw_halo(width,height)}else{legacy_halo};
@@ -2599,7 +2706,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
             for _ in 0..8 {
                 let Ok((a,b))=make_plans(reserve) else{break};
                 let Some(actual)=assembly.peak_reservation(a.width,a.rows).zip(assembly.peak_reservation(b.width,b.rows)).map(|(a,b)|a.max(b)) else{break};
-                if actual<=reserve {if added_split.is_some() || affordable(a,b){chosen=Some((a,b));exact_unavailable="failed";}break;}
+                if actual<=reserve {if added_split.is_some() || affordable(a,b){chosen=Some((a,b));exact_unavailable="failed";}else{exact_unavailable="skipped_grid";}break;}
                 reserve=actual;
             }
             if chosen.is_none(){negative=None;}
@@ -2725,7 +2832,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
             progress.begin_work("gpu_tiled_chain");let at=Instant::now();
             let before_prefix = gpu.thread_submits();
             let before_wait=gpu.thread_batch_ms()[0];
-            let mut build = || render_prefix(&pipe,gpu,fields.as_ref(),input,&log_path,width,height,
+            let mut build = || render_prefix(&pipe,gpu,&mut writes,fields.as_ref(),input,&log_path,width,height,
                 prefix_halo,prefix,prefix_edge.as_ref(),spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,
                 cancelled,progress,film_log_cache.as_mut(),None);
             let (r,w,peak) = if let Some((root, config)) = prefix_job.take() {
@@ -2833,7 +2940,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
         let capture_edge=negative.as_ref().map(|a|a.edge());
         let at=Instant::now();
         let before_wait=gpu.thread_batch_ms();
-        let suffix_result = render_tiles(&pipe,gpu,fields.as_ref(),&log_path,output,width,height,suffix_halo,suffix,edge.as_ref(),TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,film_log_cache.as_mut(),checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))),scan_sampler.as_mut(),allow_committed_output);
+        let suffix_result = render_tiles(&pipe,gpu,&mut writes,fields.as_ref(),&log_path,output,width,height,suffix_halo,suffix,edge.as_ref(),TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,film_log_cache.as_mut(),checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))),scan_sampler.as_mut(),allow_committed_output);
         let (r,w)=match suffix_result {
             Err(error) if hit&&error.code=="FILMLOG_CACHE_CORRUPT"=>{
                 // render_tiles' owned output guard has removed every partial
@@ -2848,11 +2955,11 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
                 let fresh=film_log_attempt_path(output);
                 let total=tile_index+tile_count(width,height,prefix)*prefix_passes+tile_count(width,height,suffix)+if spatial{spatial_tiles(&pipe,width,height,prefix)?}else{0};
                 let before_retry = gpu.thread_submits();
-                let(r,w,peak)=render_prefix(&pipe,gpu,fields.as_ref(),input,&fresh,width,height,prefix_halo,prefix,None,spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,Some(&mut *cache),None)?;
+                let(r,w,peak)=render_prefix(&pipe,gpu,&mut writes,fields.as_ref(),input,&fresh,width,height,prefix_halo,prefix,None,spatial,&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,Some(&mut *cache),None)?;
                 prefix_submits += gpu.thread_submits().saturating_sub(before_retry);
                 film_log_guard=Some(OutputGuard{path:fresh.clone(),keep:false});cache.finish_prefix(cancelled);bytes_read+=r;written+=w;scratch_peak=scratch_peak.max(peak);
                 if let Some(ref mut f)=fields{f.camera=None;f.highlight_max_raw=None;}
-                render_tiles(&pipe,gpu,fields.as_ref(),&fresh,output,width,height,suffix_halo,suffix,None,TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,Some(&mut *cache),None,scan_sampler.as_mut(),false)?
+                render_tiles(&pipe,gpu,&mut writes,fields.as_ref(),&fresh,output,width,height,suffix_halo,suffix,None,TilePhase::FromFilmLog,2f64.powf(brightness),&mut tile_index,total,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,Some(&mut *cache),None,scan_sampler.as_mut(),false)?
             },other=>other?,
         };
         bytes_read+=r;written+=w;
@@ -2873,7 +2980,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
             |e| (e.xs.len()*e.ys.len()) as u32);
         let stage=if plan.whole{"gpu_full_chain"}else{"gpu_tiled_chain"};
         progress.begin_work(stage);let at=Instant::now();
-        let(r,w)=render_tiles(&pipe,gpu,fields.as_ref(),input,output,width,height,halo,plan,edge.as_ref(),TilePhase::Full,2f64.powf(brightness),&mut tile_index,count,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,None,checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))),scan_sampler.as_mut(),allow_committed_output)?;
+        let(r,w)=render_tiles(&pipe,gpu,&mut writes,fields.as_ref(),input,output,width,height,halo,plan,edge.as_ref(),TilePhase::Full,2f64.powf(brightness),&mut tile_index,count,&mut main_fraction,submits_before,start,cancelled,progress,&mut negative,&mut exact_unavailable,None,checkpoints.as_mut().map(|cp|(&mut output_writer,Some(cp))),scan_sampler.as_mut(),allow_committed_output)?;
         bytes_read+=r;written+=w;
         progress.end_work();stages.push(StageMetrics{stage,elapsed_ms:at.elapsed().as_secs_f64()*1000.});
     }
@@ -2881,7 +2988,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
     drop(phase_scope);
     // render_tiles transferred its successfully created output to this scope.
     output_guard.keep=false;
-    reported_plan.estimated_bytes=reported_plan.estimated_bytes.max(prepass_peak);
+    reported_plan.estimated_bytes=reported_plan.estimated_bytes.max(prepass_peak).max(writes.peak);
     let tile_end=gpu.thread_tile_ms();
     for (i,stage) in ["in_surface","in_optics_setup","in_dir_setup"].into_iter().enumerate() {
         stages.push(StageMetrics{stage,elapsed_ms:tile_end[i]-tile_start[i]});
@@ -2969,6 +3076,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
     cancel(cancelled)?;progress.end_work();progress.finish_stage();
     if let Some(job_dir)=checkpoint_dir.and_then(Path::parent) {
         if let Some((preview_width,preview_height,samples))=captured {
+            *late_preview=None;
             // Keep encoding inside the export permit and the capture reservation.
             // No detached worker can outlive this export's memory accounting.
             progress.begin_work("negative_preview");let at=Instant::now();
@@ -2981,6 +3089,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
             if let Err(e)=preview {if e.kind()==std::io::ErrorKind::Interrupted{return Err(io(e));}}
 
         }else{
+            if !matches!(exact_unavailable,"skipped_budget"|"skipped_grid") {*late_preview=None;}
             let _=crate::negative_preview::mark_current_status(job_dir,exact_unavailable,false);
         }
     }
@@ -3004,6 +3113,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
     drop(film_log_guard);
     let mut diagnostics=crate::mobile::resident_diagnostics(gpu,batches,if !split && plan.whole{"full-resident-chain"}else{"tiled-chain"});
     let after = gpu.thread_binding_counts();
+    diagnostics.write_passes = writes.passes;
     diagnostics.bind_groups = Some(std::array::from_fn(|i| after[i].saturating_sub(descriptors_before[i])));
     // Keep in lockstep with Android's optional exportCounters decoding.
     diagnostics.export_counters = Some([
@@ -3026,6 +3136,84 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
 
 #[cfg(test)]mod tests {
  use super::*;
+    #[test]
+    fn writer_headroom_follows_final_plan_without_spending_the_tap_budget() {
+        let mut budget=WriteBudget::new(512);
+        for (side, samples) in [(1202u32,0u64),(1042,24_576),(1260,33_672)] {
+            let p=u64::from(side).pow(2);
+            let (base,taps)=split_write_allowance(p*16,p*12,Some(samples));
+            let mut plan=TilePlan { width:1024, rows:1024, expanded_width:side, expanded_rows:side,
+                estimated_bytes:FIXED_BYTES+p*BAND_BYTES_PER_PIXEL+duplicate_capture_bytes(samples), whole:false };
+            let extra=budget.reserve(plan,base,true);
+            assert_eq!(base+extra,(24*p).min(base+(12<<20)).min(base+budget.cap-plan.estimated_bytes));
+            if side<1260 {assert_eq!(base+extra,24*p);}
+            assert_eq!(base+taps,p*16);
+            assert!(extra<=12<<20 && plan.estimated_bytes+extra<=budget.cap);
+            assert_eq!(budget.reserve(plan,base,false),0);
+            plan.estimated_bytes=budget.cap-127;
+            assert_eq!(budget.reserve(plan,base,true),127);
+            plan.estimated_bytes=budget.cap;
+            assert_eq!(budget.reserve(plan,base,true),0);
+            plan.whole=true;
+            plan.estimated_bytes=256<<20;
+            assert_eq!(budget.reserve(plan,base,true),0);
+        }
+        assert_eq!(budget.peak,budget.cap);
+        assert!(prefer_positioned(true,6144,8192,1024));
+        assert!(!prefer_positioned(false,6144,8192,1024));
+        assert!(!prefer_positioned(true,6144,8192,683));
+        assert!(!prefer_positioned(true,1024,1024,1024));
+    }
+
+    #[test]
+    fn writer_backpressure_checks_cancellation_outside_queue_lock() {
+        let q=WriteQueue::new();
+        let tile=||PackedCore{rgb:spektrafilm_gpu::ExportRgb {
+            width:2,height:1,data:vec![0.;6]},x:0,y:0};
+        q.push(tile(),48,&mut ||false).unwrap();
+        q.push(tile(),48,&mut ||false).unwrap();
+        let guard=WriteQueueAbortGuard{queue:Some(&q)};
+        let error=q.push(tile(),48,&mut ||{
+            assert_eq!(q.state.try_lock().unwrap().peak_bytes,48);
+            true
+        }).unwrap_err();
+        assert_eq!(error.code,"CANCELLED");
+        drop(guard);
+        assert!(q.state.lock().unwrap().queue.is_empty());
+    }
+
+    #[cfg(all(unix, target_endian="little",not(feature="resource-audit")))]
+    #[test]
+    fn positioned_and_eligible_mapped_output_match_on_clipped_rows() {
+        let dir=std::env::temp_dir().join(format!("spool-modes-{}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        let (w,h)=(2049u32,719u32);
+        for positioned in [false,true] {
+            let path=dir.join(if positioned {"positioned"}else{"eligible"});
+            let mut out=ExportOutputWriter::open(&path,w,h,true,positioned).unwrap();
+            if positioned { assert!(!out.is_mapped()); }
+            eprintln!("positioned={positioned} mapped={}",out.is_mapped());
+            for x in (0..w).step_by(1024) {
+                let width=(w-x).min(1024);
+                let data=(0..width*h*3).map(|i|((i+7*x)%10007) as f32/373.).collect();
+                let tile=PackedCore{rgb:spektrafilm_gpu::ExportRgb{width,height:h,data},x,y:0};
+                tile.write(&mut out,w,0.875,None,None,None).unwrap();
+            }
+            out.into_file().unwrap().sync_all().unwrap();
+        }
+        let mut a=File::open(dir.join("eligible")).unwrap();
+        let mut b=File::open(dir.join("positioned")).unwrap();
+        let mut x=vec![0;w as usize*12];let mut y=x.clone();
+        for _ in 0..h {
+            a.read_exact(&mut x).unwrap();
+            b.read_exact(&mut y).unwrap();
+            assert_eq!(x,y);
+        }
+    }
+
     #[test]
     fn slow_writer_and_deferred_taps_share_one_donor_slot() {
         // 2048 x 2860 with a 118 px halo and a 256 px negative preview.
@@ -3155,7 +3343,7 @@ fn export_impl(spectral_cache:Option<&spektrafilm_core::prepared_spectral::Prepa
                         stop.set(true);
                     }
                 });
-                render_tiles(&pipe, gpu, None, &input, output, w, h, 73, plan, None,
+                render_tiles(&pipe, gpu, &mut WriteBudget::new(512), None, &input, output, w, h, 73, plan, None,
                     TilePhase::FromFilmLog, 1., &mut 0, tile_count(w, h, plan), &mut 0,
                     gpu.thread_submits(), Instant::now(), &mut || stop.get(), &mut progress,
                     &mut None, &mut "not_applicable", None, None, None, false)

@@ -563,6 +563,7 @@ class MainActivity:ComponentActivity() {
             override suspend fun prepareSource(photo:dev.filmroom.io.PhotoSource,revision:String) {
                 zoomEngine.prepareZoomSource(photo,revision)
             }
+            override suspend fun maximumZoomSample()=zoomEngine.maximumZoomSample()
             override fun zoomSourceReady(photo:dev.filmroom.io.PhotoSource,revision:String)=
                 zoomEngine.zoomSourceReady(photo,revision)
             override suspend fun render(photo:dev.filmroom.io.PhotoSource,parameters:EditorState,baseBitmap:android.graphics.Bitmap,edge:Int,automatic:Boolean)=

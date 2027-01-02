@@ -19,10 +19,14 @@ value class RefinedPreviewDiagnostics private constructor(private val values:Map
         private const val SOURCE_MS="previewSourceAcquireMs"
         private const val PREFETCHED="previewSourcePrefetched"
 
-        fun source(acquireMs:Long,prefetched:Boolean):RefinedPreviewDiagnostics =
+        private const val REUSED="previewSourceReused"
+        private const val RETAINED="previewSourceRetained"
+        fun source(acquireMs:Long,prefetched:Boolean,reused:Boolean?=null,retained:Boolean?=null):RefinedPreviewDiagnostics =
             RefinedPreviewDiagnostics(buildMap {
                 if(acquireMs in 0..604_800_000L)put(SOURCE_MS,acquireMs)
                 put(PREFETCHED,prefetched)
+                reused?.let { put(REUSED,it) }
+                retained?.let { put(RETAINED,it) }
             })
 
         private const val MODE="previewRefinedCacheMode"
@@ -62,7 +66,7 @@ value class RefinedPreviewDiagnostics private constructor(private val values:Map
             val result=buildMap {
                 stages?.let { putAll(it.fields()) }
                 fields[SOURCE_MS]?.toLongOrNull()?.takeIf { it in 0..604_800_000L }?.let { put(SOURCE_MS,it) }
-                fields[PREFETCHED]?.toBooleanStrictOrNull()?.let { put(PREFETCHED,it) }
+                for(key in listOf(PREFETCHED,REUSED,RETAINED))fields[key]?.toBooleanStrictOrNull()?.let { put(key,it) }
             }
             return result.takeIf { it.isNotEmpty() }?.let { RefinedPreviewDiagnostics(it) }
         }

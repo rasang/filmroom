@@ -62,6 +62,44 @@ class PreviewSchedulingHostTest {
             }
         } finally {Dispatchers.resetMain()}
     }
+    @Test fun committedFilterCountsDrainAndQuickAgainstBothDeadlines()=runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val(vm,s)=setup();seed(s);vm.detailPreviewEdge={768}
+            vm.setPreviewForeground(true)
+            val calls=mutableListOf<Triple<String,Long,Boolean>>()
+            var draining=false
+            suspend fun spend(ms:Long) {
+                delay(ms)
+                org.robolectric.shadows.ShadowSystemClock.advanceBy(ms,java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+            vm.renderPreview={_,p,_,detail->
+                calls+=Triple(p.diffusionFilter,testScheduler.currentTime,detail)
+                if(detail && p.diffusionFilter=="glimmerglass") {
+                    draining=true
+                    try{awaitCancellation()}finally{withContext(NonCancellable){spend(22)};draining=false}
+                }
+                check(!draining)
+                if(!detail && p.diffusionFilter=="black_pro_mist")spend(58)
+                Bitmap.createBitmap(if(detail)768 else 512,1,Bitmap.Config.ARGB_8888)
+            }
+            vm.parameters(EditorState());advanceUntilIdle()
+            calls.clear()
+            val start=testScheduler.currentTime
+            vm.parameters(s.value.parameters.copy(diffusionFilter="glimmerglass"))
+            advanceTimeBy(70);runCurrent()
+            assertTrue(draining)
+            assertEquals(16L,calls.first().second-start)
+            val change=testScheduler.currentTime
+            vm.parameters(s.value.parameters.copy(diffusionFilter="black_pro_mist"))
+            advanceUntilIdle()
+            assertEquals(listOf(Triple("black_pro_mist",change+22,false),
+                Triple("black_pro_mist",change+80,true)),calls.takeLast(2))
+            assertEquals("black_pro_mist",s.value.renderedParameters?.diffusionFilter)
+            assertTrue(s.value.canExport)
+            vm.cancel()
+        }finally{Dispatchers.resetMain()}
+    }
     @Test fun filmSwitchStartsEarlyAndCountsQuickTimeTowardSettling()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {

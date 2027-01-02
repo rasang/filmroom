@@ -145,10 +145,12 @@ impl Area {
     /// Join adjacent full 4×4 box cells only outside the already decoded
     /// center. Reuse the exact input extent charged by the selected plan.
     fn joined_boxes(self, next:Self, full:[u32;2], source:Self, halo:u32, side:u32)->Option<Self> {
-        if self.end_x()!=next.x || self.y!=next.y || self.h!=next.h {return None;}
+        let row=self.end_x()==next.x && self.y==next.y && self.h==next.h;
+        let col=self.end_y()==next.y && self.x==next.x && self.w==next.w;
+        if !row && !col {return None;}
         let joined = Self{x:self.x*4,y:self.y*4,
             w:(next.end_x()*4).min(full[0])-self.x*4,
-            h:(self.end_y()*4).min(full[1])-self.y*4};
+            h:(next.end_y()*4).min(full[1])-self.y*4};
         let expanded=joined.expand(halo,full);
         (joined.clip(source).len()==0 && expanded.w<=side && expanded.h<=side
             && expanded.len()<=1024*1024).then_some(joined)
@@ -242,6 +244,7 @@ fn scatter_next(area:Area, prior:Option<(Area,Vec<f32>)>,
 struct Blocks {
     items: VecDeque<(Area,Vec<f32>)>,
     bytes: usize,
+    evictions: u64,
 }
 
 impl Blocks {
@@ -271,7 +274,10 @@ impl Blocks {
         let n=data.capacity()*4;
         if n>limit {return;}
         while self.bytes+n>limit || self.items.len()>=256 {
-            if let Some((_,v))=self.items.pop_back() { self.bytes-=v.capacity()*4; }
+            if let Some((_,v))=self.items.pop_back() {
+                self.bytes-=v.capacity()*4;
+                self.evictions=self.evictions.saturating_add(1);
+            }
             else {return;}
         }
         self.bytes+=n;
@@ -287,6 +293,12 @@ pub(crate) struct Work {
     pub(crate) scatter_pixels: u64,
     pub(crate) box_pixels: u64,
     pub(crate) reused_rows: u64,
+    pub(crate) box_hit_pixels: u64,
+    pub(crate) box_evictions: u64,
+    pub(crate) film_log_evictions: u64,
+    pub(crate) continuation_hit_pixels: u64,
+    pub(crate) box_cache_bytes: u64,
+    pub(crate) film_log_cache_bytes: u64,
 }
 
 // Move a checked source allocation directly to the next overlapping
@@ -305,22 +317,51 @@ pub(crate) struct Continuation {
 impl Continuation {
     pub(crate) fn bytes(&self) -> usize { self.pixels.capacity()*4 }
 
-    // A snake and its reverse have identical internal overlaps. Pick the
-    // end nearest the last real miss, ignoring log hits and tiny strips.
-    fn orient(&self,missing:&mut [Area],full:[u32;2],halo:u32) {
-        let reuse=|cell:Area| {
-            let request=cell.expand(halo,full);
-            if self.scattered {
-                request.aligned(full,4).edge_strip(self.area,12).map_or(0,|(a,_)|a.len())
-            } else if request.len()*3<=self.pixels.capacity() {
-                request.clip(self.area).len()
-            } else {0}
+    // A pan can enter at any of four corners. Compare the two snakes and
+    // their reverses, including gaps left by FilmLog hits. An RGB window
+    // can grow only by discarding its contents. RAW requires one remainder.
+    fn orient(&self,missing:&mut [Area],full:[u32;2],halo:u32,scatter_halo:u32) {
+        if missing.len()<2 {return;}
+        let cost=|cells:&[Area],reverse:bool| {
+            let mut old=self.area;
+            let mut capacity=self.pixels.capacity();
+            let mut expanded=0usize;
+            let mut fresh=0usize;
+            for i in 0..cells.len() {
+                let cell=cells[if reverse {cells.len()-1-i} else {i}];
+                let request=cell.expand(halo,full);
+                if self.scattered {
+                    let r=request.aligned(full,4);
+                    // Match scatter_next and Pass::scatter. A thinner strip
+                    // near an interior edge may need more halo than a wider
+                    // one clipped at the image boundary.
+                    if r.clip(old)!=r {
+                        let rest=r.edge_strip(old,12).map_or(r,|(_,rest)|rest);
+                        fresh+=rest.len();
+                        expanded+=rest.expand(scatter_halo,full).len();
+                    }
+                    old=r;
+                } else {
+                    fresh+=request.len();
+                    if request.len()*3<=capacity {fresh-=request.clip(old).len();}
+                    else {capacity=request.len()*3;}
+                    old=request;
+                }
+            }
+            (expanded,fresh)
         };
-        if let (Some(&first),Some(&last))=(missing.first(),missing.last())
-            && reuse(last)>reuse(first)
-        {
-            missing.reverse();
-        }
+        let mirror=|cells:&mut [Area]| {
+            for row in cells.chunk_by_mut(|a,b|a.y==b.y) {row.reverse();}
+        };
+        let forward=cost(missing,false);
+        let reverse=cost(missing,true);
+        mirror(missing);
+        let other=cost(missing,false);
+        let back=cost(missing,true);
+        if forward.min(reverse)<=other.min(back) {
+            mirror(missing);
+            if reverse<forward {missing.reverse();}
+        } else if back<other {missing.reverse();}
     }
 }
 
@@ -433,7 +474,9 @@ impl Cache {
             self.schedule=Some(plan);
             plan
         };
-        self.work=Work::default();
+        let prior_evictions=(self.log.evictions,self.boxes.evictions);
+        self.work=Work{box_cache_bytes:schedule.box_bytes as u64,
+            film_log_cache_bytes:schedule.log_bytes as u64,..Work::default()};
         let transport=crate::preview_experiment::transport();
         // Pool scalar strip buffers + immutable constants within this physical prefix.
         // Scatter and physical blocks run serially inside this scope and drop together
@@ -453,7 +496,8 @@ impl Cache {
             (None, Some(owner)) => owner.export_session(),
             _ => pipe.export_session(),
         };
-        let mut pass=Pass{export_log:self.export_log,pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
+        let unified=crate::preview_experiment::unified() && self.initial.is_some();
+        let mut pass=Pass{share_center:unified && geometry,export_log:self.export_log,pipe,session:&session,gpu,fields,field_proof,full,read,check,boxes:&mut self.boxes,scatter_halo,
             schedule,rows:&mut self.rows,work:&mut self.work,geometry,transport,raw_halo,
             v18,side:ordinary.map_or(side,|v|v.side),full_boxes:None,previous:None,
             #[cfg(not(feature = "resource-audit"))]
@@ -470,7 +514,6 @@ impl Cache {
         // A miss near the top-left can evict a later hit in the same
         // request. Copy all existing intersections before admitting misses.
         // On an empty cache (always true for HD) keep a single streaming pass.
-        let unified=crate::preview_experiment::unified() && self.initial.is_some();
         let roll_raw=geometry && transport && unified;
         let mut previous_raw=None;
         let rolling=roll_raw || (ordinary.is_some() && unified);
@@ -484,7 +527,7 @@ impl Cache {
         if rolling {
             snake(&mut missing);
             if let Some(prior)=continuation.take().filter(|v|v.scattered==roll_raw) {
-                prior.orient(&mut missing,full,if roll_raw {raw_halo} else {front});
+                prior.orient(&mut missing,full,if roll_raw {raw_halo} else {front},scatter_halo);
                 if roll_raw { previous_raw=Some((prior.area,prior.pixels)); }
                 else { pass.previous=Some((prior.area.rect(),prior.pixels)); }
             }
@@ -524,6 +567,8 @@ impl Cache {
                 pass.previous.map(|([x,y,w,h],pixels)|Continuation{area:Area{x,y,w,h},pixels,scattered:false})
             };
         }
+        pass.work.film_log_evictions=self.log.evictions.saturating_sub(prior_evictions.0);
+        pass.work.box_evictions=pass.boxes.evictions.saturating_sub(prior_evictions.1);
         Some(out)
     }
 }
@@ -579,6 +624,7 @@ struct Pass<'a> {
     v18:bool,
     side:u32,
     full_boxes:Option<Vec<f32>>,
+    share_center:bool,
     previous:PreviousSource,
     #[cfg(not(feature = "resource-audit"))]
     packed_scratch:Vec<f32>,
@@ -591,6 +637,9 @@ impl Pass<'_> {
         if r.w>self.side || r.h>self.side || !(self.check)() {return None;}
         // Avoid a realloc peak when a clipped source grows into a full tile.
         let prior=self.previous.take().filter(|(_,v)| v.capacity()>=r.len()*3);
+        if let Some(([x,y,w,h],_))=&prior {
+            self.work.continuation_hit_pixels+=r.clip(Area{x:*x,y:*y,w:*w,h:*h}).len() as u64;
+        }
         let v=(self.read)(r.rect(),prior)?;
         (v.len()==r.len()*3 && (self.check)()).then_some(v)
     }
@@ -683,7 +732,10 @@ impl Pass<'_> {
         };
         let pin=self.geometry && !self.boxes.items.is_empty();
         let missing=if pin {
-            self.boxes.collect_misses(&mut cells,self.check,&mut copy)?
+            self.boxes.collect_misses(&mut cells,self.check,|b,hit|{
+                self.work.box_hit_pixels+=b.clip(area).len() as u64;
+                copy(b,hit);
+            })?
         } else {Vec::new()};
         let mut todo = missing.into_iter().chain(cells).peekable();
         while let Some(b) = todo.next() {
@@ -691,7 +743,8 @@ impl Pass<'_> {
             if pin || self.boxes.get(b).is_none() {
                 if self.transport && self.geometry {
                     if let Some(next) = todo.peek().copied() {
-                        if let Some(joined) = b.joined_boxes(next,self.full,source,self.scatter_halo,self.side) {
+                        if (self.share_center || b.y==next.y)
+                            && let Some(joined) = b.joined_boxes(next,self.full,source,self.scatter_halo,self.side) {
                             let data = self.scatter(joined,true)?;
                             todo.next();
                             for cell in [b,next] {
@@ -711,7 +764,10 @@ impl Pass<'_> {
                 // The center already has full-resolution ScatteredRaw. Reuse
                 // it on completely covered boxes (including partial true edges).
                 let local=cell.clip(source)==cell;
-                let shared=if self.v18 && self.transport && !local {
+                // A partial true edge still has the same absolute 4x4 phase
+                // and f32 reduction order as preview_scatter_boxes. Reuse
+                // only a full strip so the rest needs at most one dispatch.
+                let shared=if (self.v18 || self.share_center) && self.transport && !local {
                     cell.shared_strip(source)
                 } else {None};
                 let data=if let Some((fragment,rest))=shared {
@@ -898,7 +954,12 @@ impl Pass<'_> {
         if self.packed_scratch.capacity()*4 > self.packed_limit {
             self.packed_scratch = Vec::new();
         }
-        let raw=scatter_next(source,prior.take(),|missing|self.scatter(missing,false))?;
+        let mut fresh=0;
+        let raw=scatter_next(source,prior.take(),|missing|{
+            fresh=missing.len();
+            self.scatter(missing,false)
+        })?;
+        self.work.continuation_hit_pixels+=(source.len()-fresh) as u64;
         let log=self.finish_raw(cell,source,&raw)?;
         if rolling {*prior=Some((source,raw));}
         Some(log)
@@ -1494,20 +1555,45 @@ mod tests {
             let prior=Continuation{area,pixels:Vec::with_capacity(area.len()*3),scattered};
             assert_eq!(prior.bytes(),prior.pixels.capacity()*4);
             let mut cells=row;
-            prior.orient(&mut cells,full,12);
+            prior.orient(&mut cells,full,12,0);
             assert_eq!(cells,[row[2],row[1],row[0]]);
-            prior.orient(&mut [],full,12);
+            prior.orient(&mut [],full,12,0);
             if !scattered { // A smaller RGB window cannot donate storage.
                 let small=Continuation{pixels:Vec::with_capacity(1),..prior};
                 let mut cells=row;
-                small.orient(&mut cells,full,12);
+                small.orient(&mut cells,full,12,0);
                 assert_eq!(cells,row);
             } else {
                 // Diagonal RAW overlap would need two scatter submissions.
                 let diagonal=Continuation{area:Area{y:area.y+12,..area},..prior};
                 let mut cells=row;
-                diagonal.orient(&mut cells,full,12);
+                diagonal.orient(&mut cells,full,12,0);
                 assert_eq!(cells,row);
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_enters_at_all_four_corners_without_losing_a_strip() {
+        let full=[512,512];
+        // Keep every donor away from true edges. A clipped RGB window
+        // cannot retain its contents when the next input needs more capacity.
+        let at=|x:u32,y|Area{x:x+64,y,w:64,h:64};
+        let route=[at(64,64),at(128,64),at(128,128),at(64,128)];
+        for scattered in [false,true] {
+            for (x,y,first) in [(0,64,0),(192,64,1),(192,128,2),(0,128,3)] {
+                let area=at(x,y).expand(12,full);
+                let prior=Continuation{area,pixels:Vec::with_capacity(area.len()*3),scattered};
+                let mut cells=route;
+                prior.orient(&mut cells,full,12,0);
+                assert_eq!(cells[0],route[first]);
+                for c in route {assert_eq!(cells.iter().filter(|&&k|k==c).count(),1);}
+                let mut prev=area;
+                for c in cells {
+                    let r=c.expand(12,full);
+                    assert_eq!(r.edge_strip(prev,12).unwrap().0.len(),24*88);
+                    prev=r;
+                }
             }
         }
     }
@@ -1598,6 +1684,7 @@ mod tests {
             &mut ||true,|cell,data|copy_rgb(data,cell,&mut out,dest)).unwrap();
         assert_eq!(missing,vec![r(0)]);
         blocks.put(r(0),vec![0.;3],24);
+        assert_eq!(blocks.evictions,1);
         assert_eq!(out,[0.,0.,0.,1.,1.,1.,2.,2.,2.]);
         let mut checks=0;
         assert!(blocks.collect_misses(Grid::fixed(1).cells(dest,[3,1]),
@@ -1630,6 +1717,13 @@ fn merged_box_strips_keep_edges_and_reject_excess_halo_or_center() {
     let full=[341,480];
     let joined=a.joined_boxes(b,full,center,20,480).unwrap();
     assert_eq!(joined,Area{x:0,y:16,w:341,h:404});
+    let transpose=|r:Area|Area{x:r.y,y:r.x,w:r.h,h:r.w};
+    let col=|next:Area,limit:u32|transpose(a).joined_boxes(transpose(next),
+        [full[1],full[0]],transpose(center),20,limit);
+    assert_eq!(col(b,480),Some(transpose(joined)));
+    assert!(col(b,439).is_none());
+    assert!(col(Area{x:38,..b},480).is_none());
+    assert!(col(Area{y:5,..b},480).is_none());
     assert!(a.joined_boxes(b,full,center,20,439).is_none());
     assert!(a.joined_boxes(b,full,Area{y:419,..center},20,480).is_none());
     assert!(a.joined_boxes(Area{x:38,..b},full,center,20,480).is_none());

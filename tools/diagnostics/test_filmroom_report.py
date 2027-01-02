@@ -29,6 +29,56 @@ def example():
 
 
 class ReportTest(unittest.TestCase):
+    def test_writer_times_recovery_and_zoom_rejections_remain_separate(self):
+        report = example()
+        gpu = report["events"][3]["info"]
+        gpu["gpuWritePassesUs"] = "film_log,0,6400,800,100,790,2,111,200,3000,55"
+        report["events"] += [
+            event(8, "RESTORE", 6, "END", restoreResult="PARTIAL", restoreRetryable=True, uri="private"),
+            event(9, "DETAIL", 7, "END", detailKind="WHOLE_FRAME", detailTerminal="RETIRED",
+                  detailFailure="MEMORY_BUDGET", detailBudgetMiB=512, detailReservedMiB=81)]
+        data = summarise([report])
+        self.assertEqual(len(data["rows"]), 1)
+        self.assertEqual(data["rows"][0]["writePasses"][0]["queueWaitMs"], .111)
+        self.assertEqual(data["wholeFrames"][0]["detailReservedMiB"], 81)
+        self.assertEqual(data["excluded"]["incomplete_whole_frame"], 1)
+        self.assertEqual(data["recovery"][0]["restoreResult"], "PARTIAL")
+        self.assertNotIn("uri", data["recovery"][0])
+        gpu["gpuWritePassesUs"] = "unknown,1,6400,800,100,790,2,111,200,3000,55"
+        bad = summarise([report])
+        self.assertNotIn("writePasses", bad["rows"][0])
+        self.assertEqual(bad["warnings"][0][-1], "invalid_write_passes")
+
+    def test_recovery_collects_standalone_start_rebuild_and_grant_events(self):
+        log = {"events": [
+            event(1, "RESTORE", 1, "START", restoreEnabled=True, restoreSessionPresent=False),
+            event(2, "RESTORE", 1, "IMPORT_INPUT", restoreSpool="REBUILT"),
+            event(3, "ARCHIVED_PHOTO_ACCESS", 2, "END", importOriginalPhotoGrant="PERSISTED",
+                  importOrigin="FILES_PICKER", uri="private"),
+            event(4, "IMPORT", 3, "START", importOrigin="SHARE")]}
+        start, rebuild, grant = summarise([log])["recovery"]
+        self.assertTrue(start["restoreEnabled"])
+        self.assertFalse(start["restoreSessionPresent"])
+        self.assertEqual("REBUILT", rebuild["restoreSpool"])
+        self.assertEqual("PERSISTED", grant["importOriginalPhotoGrant"])
+        self.assertEqual("FILES_PICKER", grant["importOrigin"])
+        self.assertNotIn("uri", grant)
+
+    def test_negative_draw_is_attributed_only_to_an_explicit_process_attempt(self):
+        sample = example()
+        sample["events"][0]["info"].update(exportAttempt=3)
+        sample["events"][3]["info"].update(exportNegativeRetryLaunchMs=3)
+        sample["events"] += [
+            event(8, "PREVIEW_PRESENTATION", 11, "START", negativePreviewOutcome="BUDGET_SKIP"),
+            event(9, "PREVIEW_PRESENTATION", 12, "START", exportAttempt=3, negativePreviewDrawn="EARLY"),
+            event(10, "PREVIEW_PRESENTATION", 13, "START", exportAttempt=5, negativePreviewDrawn="EXACT")]
+        report = summarise([sample])
+        self.assertEqual(3, report["rows"][0]["metrics"]["exportNegativeRetryLaunchMs"])
+        old, early, orphan = report["negativePreviews"]
+        self.assertNotIn("exportSequence", old)
+        self.assertEqual(1, early["exportSequence"])
+        self.assertNotIn("exportSequence", orphan)
+
     def test_embedded_and_plain_json(self):
         with tempfile.TemporaryDirectory() as root:
             p = Path(root) / "log.txt"

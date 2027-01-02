@@ -33,6 +33,8 @@ object NativeFilmBridge {
         dest:ByteBuffer,active:java.util.function.BooleanSupplier):Boolean
     external fun nativeExportSourcePreview(path: String, width: Int, height: Int, dest: Bitmap, firstRow: Int, rows: Int): Boolean
     external fun nativeEncodedReuseProbe(paramsJson:String):String
+    external fun nativeBeginExportHash(path:String,expectedBytes:Long):Long
+    external fun nativeEndExportHash(id:Long)
     external fun nativeEncodedSourceSha256(path:String,expectedBytes:Long,active:java.util.function.BooleanSupplier):String?
     external fun nativeSetPreviewCacheBudget(handle:Long,bytes:Long)
     external fun nativeSetRefinedCacheBudget(handle:Long,bytes:Long)
@@ -322,6 +324,16 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
     /** Start only a cancellable spool read during a pinch or settled fit. The
      * settled render takes the same lock, so an unfinished read is joined once
      * instead of being aborted and repeated. The editor has its own engine. */
+    // A hint only. Never spend projected evictions. The worker checks the actual
+    // reservations again after metering and before entering the native plan.
+    internal suspend fun maximumZoomSample()=withContext(Dispatchers.Default) {
+        val caps=try { JSONObject(NativeFilmBridge.capabilitiesJson) } catch(_:LinkageError){return@withContext null}
+        if(!PreviewNativeContract.supportsZoomBudget(caps))return@withContext null
+        val memory=NativeWorkReservations.snapshot(context)
+        val budget=NativeMemoryPolicy.chooseZoomBudgetMiB(memory,PreviewNativeContract.supportsStagedZoomBudget(caps),
+            PreviewNativeContract.supportsCompactZoom(caps))
+        NativeWorkReservations.zoomSample(memory,budget ?: 0)
+    }
     internal fun zoomSourceReady(photo:PhotoSource,revision:String)=
         refinedSources.ready(photo,dev.filmroom.roi.ZoomFramePolicy.FIRST_EDGE,revision)
     internal suspend fun prepareZoomSource(photo:PhotoSource,revision:String) {
@@ -387,12 +399,13 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                     val probeZoom=refinementEdge==NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE && capabilities.opt("zoomPlanAbi")==1
                     val zoomBudgetAbi=zoomRequested && PreviewNativeContract.supportsZoomBudget(capabilities)
                     val staged=probeZoom && PreviewNativeContract.supportsStagedZoomBudget(capabilities)
+                    val compact=staged && PreviewNativeContract.supportsCompactZoom(capabilities)
                     if(probeZoom && zoomBudgetAbi) {
-                        budget=NativeMemoryPolicy.chooseZoomBudgetMiB(NativeWorkReservations.snapshot(context),staged)
+                        budget=NativeMemoryPolicy.chooseZoomBudgetMiB(NativeWorkReservations.snapshot(context),staged,compact)
                             ?: throw EngineException(EngineFailure.BUDGET)
                     }
                     return@renderWork renderRefined(photo,parameters,budget,trace,timing,capture,refinementEdge,
-                        allowCache,probeZoom,zoomBudgetAbi,staged && budget>512,supportsPreparedAssets(capabilities),automatic)
+                        allowCache,probeZoom,zoomBudgetAbi,staged && budget>512,compact,supportsPreparedAssets(capabilities),automatic)
                 } catch(e:EngineException) {
                     // A large halo or other resident work can prevent the 1536 plan.
                     // Its leases have unwound. Allow one genuine 768 render, never a zoom substitute.
@@ -566,7 +579,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
      * Budget rejection may use the ordinary settled tier. Other failures keep QUICK. */
     private suspend fun renderRefined(photo:PhotoSource,parameters:EditorState,requestedBudget:Int,trace:OperationTrace,
         timing:PreviewTiming?,capture:(Bitmap)->Unit,frameEdge:Int,allowCache:Boolean,probeZoom:Boolean,
-        zoomBudgetAbi:Boolean,staged:Boolean,preparedSupported:Boolean,automatic:Boolean):Bitmap {
+        zoomBudgetAbi:Boolean,staged:Boolean,compact:Boolean,preparedSupported:Boolean,automatic:Boolean):Bitmap {
         val job=currentCoroutineContext()
         val sourceRevision=photo.previewSourceRevision()
         val zoom=frameEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE
@@ -583,12 +596,12 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
         // A fresh reading can move across a step between capability discovery
         // and idle admission. Clamp once before any native work or decode.
         // The parameter blob, lease, plan probe and result must all agree.
-        fun admission(memory:NativeMemorySnapshot):Int {
-            val current=NativeMemoryPolicy.chooseZoomBudgetMiB(memory,staged)
+        fun admission(memory:NativeMemorySnapshot,pinnedBytes:Long):Int {
+            val current=NativeMemoryPolicy.chooseZoomBudgetMiB(memory,staged,compact)
             trace.zoomAdmission(grid.width,grid.height,current?.coerceAtMost(requestedBudget))
             if(current==null || (!staged && current<requestedBudget) || (staged && current<=512))
                 throw EngineException(EngineFailure.BUDGET)
-            val budget=if(staged)NativeWorkReservations.stagedZoomBudgetMiB(memory,requestedBudget)?.takeIf(::fits)
+            val budget=if(staged)NativeWorkReservations.stagedZoomBudgetMiB(memory,requestedBudget,compact,pinnedBytes)?.takeIf(::fits)
                 ?: minOf(current,requestedBudget) else requestedBudget
             if(!fits(budget))throw EngineException(EngineFailure.BUDGET)
             trace.zoomAdmission(grid.width,grid.height,budget)
@@ -630,10 +643,14 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
         var confirmedDrain=false
         var admitted=false
         val probe=if(probeZoom)ZoomPlanProbe()else null
+        val linearBytes=if(zoom && !preImaging && photo.linearFile!=null)
+            grid.width.toLong()*grid.height*12L else 0L
+        val pinned=if(linearBytes>0L)refinedSources.pinLinear(photo,sourceEdge,sourceRevision,linearBytes)else null
+        val handoff=if(linearBytes>0L && pinned==null)ZoomInputHandoff(linearBytes)else null
         try {
             timing?.mark(PreviewTimingPoint.RESERVATION_REQUESTED)
             trace.previewStage(PreviewFailureStage.RESERVATION)
-            return withRefinedReservation(zoom,requestedBudget,created,automatic,::admission) { budget->
+            return withRefinedReservation(zoom,requestedBudget,created,automatic,pinned?.input?.bytes ?: 0L,handoff,::admission) { budget->
                 admitted=true
                 val preparationStart=System.nanoTime()
                 trace.previewStage(PreviewFailureStage.SOURCE_PREPARATION)
@@ -650,7 +667,11 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                     request
                 }
                 val sourceStart=System.nanoTime()
-                refinedSources.acquire(photo,sourceEdge).use { borrowed ->
+                val prepaid:((Long,()->Unit)->AutoCloseable)?=handoff?.let{ ticket ->
+                    { bytes,evict -> ticket.retain(bytes,NativeWorkReservations.snapshot(context),evict) }
+                }
+                if(pinned!=null)refinedSources.activatePinned(pinned)
+                (pinned ?: refinedSources.acquire(photo,sourceEdge,prepaid)).use { borrowed ->
                     timing?.mark(PreviewTimingPoint.SOURCE_READY)
                     val sourceAcquireMs=(System.nanoTime()-sourceStart)/1_000_000
                     job.ensureActive()
@@ -710,7 +731,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                     val allocationMs=(System.nanoTime()-allocationStart)/1_000_000
                     timing?.mark(PreviewTimingPoint.PREPARED)
                     trace.mark(Stage.NATIVE_ENTER,SafeInfo(width=width,height=height,memoryBudgetMiB=budget,previewPreparationMs=preparationMs,previewAllocationMs=allocationMs,
-                        previewRefined=RefinedPreviewDiagnostics.source(sourceAcquireMs,borrowed.prefetched)))
+                        previewRefined=RefinedPreviewDiagnostics.source(sourceAcquireMs,borrowed.prefetched,borrowed.reused,borrowed.retained)))
                     job.ensureActive()
                     timing?.mark(PreviewTimingPoint.JNI_ENTER)
                     trace.previewStage(PreviewFailureStage.NATIVE_RENDER)
@@ -777,7 +798,10 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
                 try{resetHandle()}catch(cleanup:Throwable){if(cleanup!==t)t.addSuppressed(cleanup)}
             }
             throw t
-        } finally {if(!delivered)rendered?.takeUnless{it.isRecycled}?.recycle()}
+        } finally {
+            pinned?.close()
+            if(!delivered)rendered?.takeUnless{it.isRecycled}?.recycle()
+        }
     }
 
     suspend fun planExport(width:Int,height:Int,parameters:EditorState,preImaging:JSONObject?=null):NativeExportPlan = OperationTrace.run(Operation.EXPORT_PLAN,parameters.safeInfo(width,height)) { trace ->
@@ -1042,12 +1066,13 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
         try {NativeWorkReservations.run(bytes,{NativeWorkReservations.snapshot(context)},work)}
         catch(_:NativeWorkUnavailable){throw EngineException(EngineFailure.BUDGET)}
     private suspend fun <T:Any> withRefinedReservation(zoom:Boolean,budget:Int,created:Long,automatic:Boolean,
-        admission:(NativeMemorySnapshot)->Int,work:suspend (Int)->T):T {
+        pinnedBytes:Long,handoff:ZoomInputHandoff?,
+        admission:(NativeMemorySnapshot,Long)->Int,work:suspend (Int)->T):T {
         if(!zoom)return withNativeReservation(budget*NativeMemoryPolicy.MIB){work(budget)}
         // Metering can itself require a normal reservation. Register idle only
         // afterwards, with a fresh snapshot and renderWork's child Job.
         val memory=NativeWorkReservations.snapshot(context)
-        val initial=admission(memory)
+        val initial=admission(memory,pinnedBytes)
         // Manual and automatic refinement can both overlap the next drag.
         if(automatic && !backgroundPreviewAllowed(context))throw ZoomPreempted()
         val spare=NativeWorkReservations.quickAdmissionBytes()
@@ -1057,7 +1082,7 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             // Never evict on a transient busy slot. A real budget miss may
             // release the smaller tier before retrying the same full frame.
             val first=try {
-                NativeWorkReservations.tryRunIdle(initial*NativeMemoryPolicy.MIB,{memory},gate::preempt,spare,busyAsFailure=true){work(initial)}
+                NativeWorkReservations.tryRunZoom(initial*NativeMemoryPolicy.MIB-pinnedBytes,memory,gate::preempt,spare,handoff){work(initial)}
             } catch(busy:DetailUnavailable) {
                 if(busy.code!="WORKER_BUSY")throw busy
                 throw ZoomPreempted()
@@ -1068,9 +1093,9 @@ class FilmEngine internal constructor(private val context: Context, sharedInput:
             preparedAssets.retireZoom()
             currentCoroutineContext().ensureActive()
             val fresh=NativeWorkReservations.snapshot(context)
-            val retry=admission(fresh)
+            val retry=admission(fresh,pinnedBytes)
             return try {
-                NativeWorkReservations.tryRunIdle(retry*NativeMemoryPolicy.MIB,{fresh},gate::preempt,spare,busyAsFailure=true){work(retry)}
+                NativeWorkReservations.tryRunZoom(retry*NativeMemoryPolicy.MIB-pinnedBytes,fresh,gate::preempt,spare,handoff){work(retry)}
                     ?: throw EngineException(EngineFailure.BUDGET)
             } catch(busy:DetailUnavailable) {
                 if(busy.code!="WORKER_BUSY")throw busy

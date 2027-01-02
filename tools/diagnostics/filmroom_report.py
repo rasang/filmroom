@@ -27,13 +27,18 @@ EXPORT = ("exportClickToMediaMs exportClickToDoneMs exportRunToMediaMs exportRen
           "exportPhysicalAccumulateMs exportMapAcquireMs exportMapFillMs exportSourceIoMs "
           "exportReadbackWaitMs exportReadbackCopyMs exportQueueCapacityMs exportReadWorkerMs "
           "exportUploadWorkerMs exportWriteWorkerMs exportOutputCommitMs gpuBatches gpuFallbacks "
+          "exportHistoryRenderOverlapMs exportHistorySaveOverlapMs exportHistoryAfterMediaMs "
+          "exportDelayedSourcePreviewMs exportNegativeRetryLaunchMs exportInputHashMs exportSourceHashMs "
+          "exportClickToCompletedMs "
           "gpuBindRequests gpuBindHits gpuBindMisses gpuBindUncacheable gpuBindHitPct").split()
 DETAIL = ("detailRequestToCenterMs detailRequestToNinetyMs detailRequestToCompleteMs "
           "detailUpWaitMs detailUpToCenterMs detailUpToNinetyMs detailUpToCompleteMs "
           "detailRequestWaitMs detailViewportCells detailProofGapCells detailTimingFIRST_DRAW "
           "detailNativeWORKER_QUEUE_MS detailNativeMAIN_HANDOFF_MS detailNativeCHAIN_MS "
           "detailNativeGPU_SUBMIT_DELTA detailNativeFILM_LOG_PIXELS detailNativeFILM_LOG_HIT_PIXELS "
-          "detailNativeGLOBAL_FIELDS_MS detailNativePROOF_TILE_MS").split()
+          "detailNativeBOX_HIT_PIXELS detailNativeBOX_PIXELS detailNativeCONTINUATION_HIT_PIXELS "
+          "detailNativeBOX_EVICTIONS detailNativeFILM_LOG_EVICTIONS detailNativeBOX_CACHE_BYTES "
+          "detailNativeFILM_LOG_CACHE_BYTES detailNativeGLOBAL_FIELDS_MS detailNativePROOF_TILE_MS").split()
 PREVIEW = ("gpuBatches gpuFallbacks previewPreparationMs previewSourceAcquireMs "
            "previewTimingNEXT_DRAW previewTimingJNI_ENTER previewTimingJNI_EXIT "
            "previewTimingADOPTED previewTimingDEBOUNCE_END previewReleaseToDrawMs "
@@ -43,7 +48,7 @@ PREVIEW = ("gpuBatches gpuFallbacks previewPreparationMs previewSourceAcquireMs 
            "preparedCacheRetainedBytes preparedCalibrationRetainedBytes").split()
 PREVIEW_GROUP = ("previewKind previewOriginKind previewSliderPhase previewTimingHandle gpuStage "
                  "gpuActive gpuFallbacks previewScienceCacheHit previewFilmLogCacheHit "
-                 "previewCorrectedDensityCacheHit previewSourcePrefetched previewRefinedCacheMode detailSourceCacheHit").split()
+                 "previewCorrectedDensityCacheHit previewSourceReused previewSourceRetained previewSourcePrefetched previewRefinedCacheMode detailSourceCacheHit").split()
 PREWARM = ("prewarmAttempts prewarmSkipped prewarmNativeAttempts prewarmPublished "
            "prewarmUsed prewarmWasted prewarmNativeSkipped prewarmCancelled").split()
 
@@ -75,6 +80,32 @@ def grid_size(info):
 def numbers(info, keys):
     return {k: v for k, v in select(info, keys).items()
             if type(v) in (float, int) and math.isfinite(v) and v >= 0}
+
+
+def write_passes(packed):
+    """Decode the journal's bounded pass vector. Never add overlapped worker time to wall time."""
+    if not isinstance(packed, str) or not packed or len(packed) > 512:
+        return []
+    passes = packed.split("/")
+    if len(passes) > 4:
+        return []
+    allowed = {"full", "film_log", "from_film_log", "scattered_raw", "post_halation_raw"}
+    keys = ["planBytes", "writerBytes", "extraBytes", "peakBytes", "stalls",
+            "queueWaitMs", "uploadWaitMs", "writeWorkerMs", "drainMs"]
+    result = []
+    for row in passes:
+        cols = row.split(",")
+        if len(cols) != 11 or cols[0] not in allowed or cols[1] not in ("0", "1"):
+            return []
+        if not all(v.isascii() and v.isdecimal() for v in cols[2:]):
+            return []
+        vals = list(map(int, cols[2:]))
+        if (max(vals[:4]) > 2**32 or vals[4] > 1_800_000_000 or max(vals[5:]) > 604_800_000_000
+                or max(vals[1:4]) > vals[0]):
+            return []
+        result.append(dict(phase=cols[0], mapped=cols[1] == "1",
+                           **dict(zip(keys, vals[:5] + [v / 1000 for v in vals[5:]]))))
+    return result
 
 
 def distribution(values, higher_is_better=False):
@@ -195,9 +226,33 @@ def joined_runs(reports, excluded, warnings):
 
 
 def summarise(reports):
-    rows, warnings, prewarm = [], [], []
+    rows, warnings, prewarm, whole_frames, recovery = [], [], [], [], []
     excluded = Counter()
+    negatives = []
     for events, sources in joined_runs(reports, excluded, warnings):
+        # Attempt ids are only unique inside this process. Older logs with
+        # no id must remain unassigned even next to a known completed export.
+        attempts = defaultdict(list)
+        for item in events:
+            attempt = item["info"].get("exportAttempt")
+            if (item["operation"] == "EXPORT_ATTEMPT" and item["stage"] == "START"
+                    and type(attempt) is int and attempt > 0):
+                attempts[attempt].append(item["sequence"])
+        for item in events:
+            if item["operation"] != "PREVIEW_PRESENTATION":
+                continue
+            details = select(item["info"], ["negativePreviewOutcome", "negativePreviewEarly",
+                                            "negativePreviewExact", "negativePreviewDrawn"])
+            if not details:
+                continue
+            seq = item["sequence"]
+            attempt = item["info"].get("exportAttempt")
+            if type(attempt) is int and attempt > 0:
+                details["exportAttempt"] = attempt
+                starts = attempts.get(attempt, [])
+                if len(starts) == 1 and starts[0] < seq:
+                    details.update(exportSequence=starts[0], exportReport=sources[starts[0]][0])
+            negatives.append(dict(report=sources[seq][0], sequence=seq, **details))
         # The Android counters belong to the process. Native counters
         # belong to one engine handle. A later export must not overwrite
         # the latest QUICK snapshot, nor can the counters be added.
@@ -207,6 +262,14 @@ def summarise(reports):
             seq = event["sequence"]
             operation = event["operation"]
             op_id = event["operationId"]
+            states = select(info, [
+                "restoreEnabled", "restoreSessionPresent", "restoreOriginal", "restoreSpool",
+                "restoreResult", "restoreRetryable", "cleanupOriginals", "cleanupSpools",
+                "cleanupDescriptors", "cleanupExportFiles", "importOriginalPhotoGrant"])
+            if states:
+                if "importOriginalPhotoGrant" in states:
+                    states.update(select(info, ["importOrigin"]))
+                recovery.append(dict(report=sources[seq][0], sequence=seq, **states))
             if operation == "PREVIEW_RENDER" and "previewKind" in info:
                 preview_kinds[op_id] = info["previewKind"]
             scope = preview_kinds.get(op_id, "WHOLE_FRAME") if operation == "PREVIEW_RENDER" else operation
@@ -249,9 +312,14 @@ def summarise(reports):
                 continue
             info = {k: v for event in span for k, v in event["info"].items()}
             if op == "IMPORT":
-                dims = select(info, ["importDecodedRawFormat", "importSuffix", "width", "height"])
+                dims = select(info, ["importDecodedRawFormat", "importSuffix", "width", "height",
+                                     "importDngDirect", "importDngWorkers"])
                 record(start, "import", dims, numbers(info, [
-                    "durationMs", "importRawDecodeMs", "importRawNativeMs", "importRawPreviewMs"]))
+                    "durationMs", "importRawDecodeMs", "importRawNativeMs", "importRawPreviewMs",
+                    "importQueryMs", "importOpenMs", "importReadMs", "importWriteMs", "importDigestMs",
+                    "importSyncMs", "importProbeMs", "importMetadataMs", "importProtectMs", "importJournalMs",
+                    "importDngReadUs", "importDngLinearizeUs", "importDngDevelopUs", "importDngRenderUs",
+                    "importDngOutputUs", "importDngGainUs", "importDngSlabWriteUs"]))
             elif op == "PREVIEW_RENDER":
                 recipe = select(info, RECIPE + ["width", "height"])
                 recipe["previewKind"] = info.get("previewKind", "WHOLE_FRAME")
@@ -297,6 +365,12 @@ def summarise(reports):
                     if t >= 0:
                         values["planToMediaMs"] = t
                 record(start, "export", recipe, values)
+                if "gpuWritePassesUs" in gpu:
+                    passes = write_passes(gpu["gpuWritePassesUs"])
+                    if passes:
+                        rows[-1]["writePasses"] = passes
+                    else:
+                        warnings.append([sources[start["sequence"]][0], start["sequence"], "invalid_write_passes"])
 
         # Whole-frame draw callbacks have their own IDs, unrelated to
         # PREVIEW_RENDER. Keep them separate even when consecutive.
@@ -318,6 +392,14 @@ def summarise(reports):
             if info.get("detailKind") in ("OPEN", "PREWARM") and "detailAttempt" in info:
                 contexts[info["detailAttempt"]] = info, previous_frame
             if info.get("detailKind") == "WHOLE_FRAME":
+                # Include refusals and cancellations in the denominator. Only actual
+                # draw callbacks can contribute to the draw-time distributions.
+                whole_frames.append(dict(report=sources[event["sequence"]][0], sequence=event["sequence"],
+                    **select(info, ["detailTerminal", "detailFailure", "detailRetirementReason",
+                                    "detailLowMemory", "detailNativeREQUEST_EDGE", "detailGridWidth",
+                                    "detailGridHeight", "detailAvailableMiB", "detailThresholdMiB",
+                                    "detailCapacityMiB", "detailReservedMiB", "detailActiveWorkers",
+                                    "detailBudgetMiB", "detailTimingFIRST_DRAW"])))
                 if info.get("detailTerminal") != "DRAW_CALLBACK" or "detailTimingFIRST_DRAW" not in info:
                     excluded["incomplete_whole_frame"] += 1
                     continue
@@ -364,7 +446,8 @@ def summarise(reports):
              for (kind, dims), fields in groups.items()]
     for summary in stats:
         summary["targets"] = assess(summary["kind"], summary["group"], summary["metrics"])
-    return dict(rows=rows, statistics=stats, prewarm=prewarm, excluded=dict(excluded), warnings=warnings)
+    return dict(rows=rows, statistics=stats, prewarm=prewarm, wholeFrames=whole_frames,
+                recovery=recovery, negativePreviews=negatives, excluded=dict(excluded), warnings=warnings)
 
 
 if __name__ == "__main__":

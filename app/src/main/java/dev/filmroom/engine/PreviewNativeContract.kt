@@ -25,6 +25,8 @@ internal object PreviewNativeContract {
             capabilities.opt("zoomPlanAbi")==1 && capabilities.opt("zoomBudgetAbi")==1
     fun supportsStagedZoomBudget(capabilities:JSONObject):Boolean =
         supportsZoomBudget(capabilities) && capabilities.opt("zoomStagedBudgetAbi")==1
+    fun supportsCompactZoom(capabilities:JSONObject):Boolean =
+        supportsStagedZoomBudget(capabilities) && capabilities.opt("zoomStagedMinMiB")==NativeMemoryPolicy.COMPACT_ZOOM_MIB
     fun supportsBitmap(capabilities:JSONObject):Boolean {
         val revision=when(val raw=capabilities.opt("nativeAbiRevision")){is Int->raw.toLong();is Long->raw;else->return false}
         return revision>=2 && capabilities.opt("bitmapPreview")==true

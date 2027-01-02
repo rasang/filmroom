@@ -177,17 +177,72 @@ pub(crate) fn spawn(input: &Path, dir: &Path, pipe: Arc<Pipeline>, width: u32, h
         Err(e) => return Err(e),
     };
     if !crate::negative_preview::valid_attempt(&attempt) { return Err(invalid("Invalid preview attempt")); }
-    let result = spawn_for_attempt(input, dir, pipe, width, height, available_preview_bytes, &attempt);
+    let result = spawn_for_attempt(input, dir, pipe, width, height, available_preview_bytes, &attempt, false);
     if result.is_err() && crate::negative_preview::same_attempt(dir, &attempt) {
         let _ = crate::negative_preview::write_early_attempt_status(dir, &attempt, "failed");
     }
     result
 }
+/// Reversal stocks have no negative. A rejected optional plan must
+/// not turn a non-applicable stage into a spurious memory failure.
+pub(crate) fn rejected_status(pipe:&Pipeline,disk:bool,has_budget:bool)->&'static str {
+    if pipe.film.is_omitted() || pipe.film.info.film_type != "negative" { "not_applicable" }
+    else if disk { "skipped_disk" }
+    else if !has_budget { "skipped_budget" }
+    else { "skipped_grid" }
+}
+
+/// A tile-grid rejection is local to the rendering phase. Keep only the
+/// current attempt and its resolved AE pipeline until that phase returns.
+/// Never launch during a fallback, failed render, retry, or successful tap.
+pub(crate) struct LatePreview {
+    attempt: String,
+    pipe: Arc<Pipeline>,
+    allowance: u64,
+}
+
+impl LatePreview {
+    pub(crate) fn prepare(dir:&Path, pipe:&Arc<Pipeline>, budget_mib:u32) -> Option<Self> {
+        let allowance = u64::from(budget_mib.saturating_sub(128))*1024*1024;
+        if pipe.film.is_omitted() || pipe.film.info.film_type != "negative"
+            || required_workspace_bytes(pipe)? > allowance { return None; }
+        let attempt = std::fs::read_to_string(dir.join("scan-preview-attempt")).ok()?;
+        if !crate::negative_preview::valid_attempt(&attempt) { return None; }
+        Some(Self { attempt, pipe:Arc::clone(pipe), allowance })
+    }
+
+    pub(crate) fn start(self, input:&Path, dir:&Path, width:u32, height:u32) -> Option<PreviewHandle> {
+        if !crate::negative_preview::same_attempt(dir,&self.attempt)
+            || dir.join("negative-preview.png").exists()
+            || dir.join(format!("negative-preview-{}.png",self.attempt)).exists()
+            || dir.join(format!("negative-preview-early-{}.png",self.attempt)).exists() {
+            return None;
+        }
+        match spawn_for_attempt(input,dir,self.pipe,width,height,self.allowance,&self.attempt,true) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _=crate::negative_preview::write_early_attempt_status(dir,&self.attempt,"failed");
+                None
+            }
+        }
+    }
+}
+
 fn spawn_for_attempt(input: &Path, dir: &Path, pipe: Arc<Pipeline>, width: u32, height: u32,
-    available_preview_bytes: u64, attempt: &str) -> io::Result<Option<PreviewHandle>> {
+    available_preview_bytes: u64, attempt: &str, late: bool) -> io::Result<Option<PreviewHandle>> {
     let attempt = attempt.to_owned();
     if !crate::negative_preview::valid_attempt(&attempt) { return Err(invalid("Invalid preview attempt")); }
-    let candidate = admitted_shape(&pipe, width, height)?;
+    if rejected_status(&pipe,false,true)=="not_applicable" {
+        crate::negative_preview::write_early_attempt_status(dir,&attempt,"not_applicable")?;
+        return Ok(None);
+    }
+    let mut candidate = admitted_shape(&pipe, width, height)?;
+    if candidate.is_none() && late {
+        // Only for the recovery pass. Keep the full physical effects and
+        // the same FFT and kernel bounds even at the smaller display edge.
+        let (w,h) = shape(width, height, 64)?;
+        if bounded_settings(&pipe, width, height, w, h) { candidate = Some((64,w,h)); }
+    }
     let required_bytes = required_workspace_bytes(&pipe).unwrap_or(u64::MAX);
     if available_preview_bytes < required_bytes {
         crate::negative_preview::write_early_attempt_status(dir, &attempt, "skipped_budget")?;
@@ -195,14 +250,14 @@ fn spawn_for_attempt(input: &Path, dir: &Path, pipe: Arc<Pipeline>, width: u32, 
     }
     let not_applicable=pipe.film.info.film_type != "negative" || (pipe.params.camera.auto_exposure && !pipe.params.camera.preview_metered_ev.is_some_and(|ev|ev.is_finite() && 2.0f32.powf(ev).is_finite())) || (pipe.params.film_render.halation.boost_ev != 0. || pipe.params.film_render.halation.headroom_active());
     if not_applicable || candidate.is_none() {
-        crate::negative_preview::write_early_attempt_status(dir, &attempt, if not_applicable{"not_applicable"}else{"skipped_budget"})?;
+        crate::negative_preview::write_early_attempt_status(dir, &attempt, if not_applicable{"not_applicable"}else{"skipped_kernel"})?;
         return Ok(None);
     }
     let (cap, _, _) = candidate.unwrap();
     let mut file = File::open(input)?;
     if file.metadata()?.len() != u64::from(width) * u64::from(height) * 12 { return Err(invalid("Invalid linear RGB spool size")); }
     if !acquire_reservation(required_bytes) {
-        crate::negative_preview::write_early_attempt_status(dir, &attempt, "skipped_budget")?;
+        crate::negative_preview::write_early_attempt_status(dir, &attempt, "skipped_busy")?;
         return Ok(None);
     }
     let handle = PreviewHandle { running: Arc::new(AtomicBool::new(true)), cancel: Arc::new(AtomicBool::new(false)), reserved_bytes: required_bytes };
@@ -342,6 +397,74 @@ mod tests {
             "note":"Separate low-resolution physical simulation. VmHWM includes process/pipeline; use fresh process per edge. A 256-edge diffusion review can exceed production admission and is not enabled by this harness."});
         std::fs::write(output.with_extension("metrics.json"),serde_json::to_vec_pretty(&metrics).unwrap()).unwrap();
         eprintln!("EARLY_NEGATIVE_REVIEW {metrics}");
+    }
+    #[test] fn tri_x_reversal_never_reports_a_negative_budget_failure() {
+        let root=std::env::temp_dir().join(format!("reversal-skip-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let token="12345678-1234-1234-1234-123456789abc";
+        std::fs::write(root.join("scan-preview-attempt"),token).unwrap();
+        let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=spektrafilm_core::profile::load_profile_by_name(&data,"kodak_trix").unwrap();
+        let paper=spektrafilm_core::profile::load_profile_by_name(&data,"kodak_2302").unwrap();
+        assert_eq!(film.info.film_type,"positive");
+        let mut params=spektrafilm_core::params::RuntimeParams::default();
+        params.camera.film_format_mm=8.;
+        params.io.scan_film=true;
+        params.camera.diffusion_filter.active=true;
+        params.camera.diffusion_filter.filter_family="black_pro_mist".into();
+        params.camera.diffusion_filter.strength=0.5;
+        let pipe=Arc::new(Pipeline::new_with_spectral(film,paper,params,&data).unwrap());
+        for disk in [false,true] {
+            for room in [false,true] {
+                assert_eq!(rejected_status(&pipe,disk,room),"not_applicable");
+            }
+        }
+        assert!(LatePreview::prepare(&root,&pipe,512).is_none());
+        assert!(spawn(&root.join("absent"),&root,pipe,6144,8192,0).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(root.join(format!("negative-preview-early-{token}.status"))).unwrap(),"not_applicable");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test] fn late_preview_respects_attempt_budget_and_resolved_ae() {
+        let root=std::env::temp_dir().join(format!("late-negative-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let token="12345678-1234-1234-1234-123456789abc";
+        let attempt=root.join("scan-preview-attempt");
+        std::fs::write(&attempt,token).unwrap();
+        let input=root.join("input.rgb");
+        std::fs::write(&input,0.18f32.to_le_bytes().repeat(64*48*3)).unwrap();
+        let data=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=spektrafilm_core::profile::load_profile_by_name(&data,"kodak_tri_x_400").unwrap();
+        let paper=spektrafilm_core::profile::load_profile_by_name(&data,"kodak_portra_endura").unwrap();
+        let mut params=spektrafilm_core::params::RuntimeParams::default();
+        params.camera.auto_exposure=true;
+        params.camera.preview_metered_ev=Some(-0.5);
+        params.camera.film_format_mm=8.;
+        params.camera.diffusion_filter.active=true;
+        params.camera.diffusion_filter.filter_family="black_pro_mist".into();
+        params.camera.diffusion_filter.strength=0.5;
+        params.film_render.halation.boost_ev=0.;
+        let pipe=Arc::new(Pipeline::new_with_spectral(film,paper,params,&data).unwrap());
+        assert!(LatePreview::prepare(&root,&pipe,128).is_none());
+        let stale=LatePreview::prepare(&root,&pipe,384).unwrap();
+        std::fs::write(&attempt,"22345678-1234-1234-1234-123456789abc").unwrap();
+        assert!(stale.start(&input,&root,64,48).is_none());
+        std::fs::write(&attempt,token).unwrap();
+        let exact=root.join(format!("negative-preview-{token}.png"));
+        std::fs::write(&exact,b"keep").unwrap();
+        assert!(LatePreview::prepare(&root,&pipe,384).unwrap().start(&input,&root,64,48).is_none());
+        assert_eq!(std::fs::read(&exact).unwrap(),b"keep");
+        std::fs::remove_file(exact).unwrap();
+        let late=LatePreview::prepare(&root,&pipe,384).unwrap().start(&input,&root,64,48).unwrap();
+        assert_eq!(late.reserved_bytes,required_workspace_bytes(&pipe).unwrap());
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        while late.running.load(Ordering::Acquire) && std::time::Instant::now()<deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(active_reservation_bytes(),0);
+        let file=root.join(format!("negative-preview-early-{token}.png"));
+        assert_eq!(std::fs::read_to_string(file.with_extension("status")).unwrap(),"ready");
+        assert!(std::fs::read(file).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test] fn shape_and_io_are_bounded() {
         assert_eq!(shape(6144,8192,MAX_EDGE).unwrap(),(192,256));

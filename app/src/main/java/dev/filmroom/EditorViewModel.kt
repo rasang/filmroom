@@ -218,23 +218,47 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     private val timeline = BatchTimeline()
     internal var stripExpanded = false
     internal var toolsCollapsed = false
+    private val sessionApplication get() = getApplication<Application>() as? FilmroomApplication
+
+    private fun checkProtectionAfterSave(startGeneration: Long?) {
+        val app = sessionApplication ?: return
+        if (app.protectionGeneration != startGeneration) app.reconcileSessionProtection()
+    }
+
     private suspend fun restoreSession() {
+        val protectionGeneration = sessionApplication?.protectionGeneration
         val application=getApplication<Application>()
         // Use one snapshot: reopening can suspend while another editor saves a photo.
-        val session = if (EditorPreferences(application).restoreLastPhoto) preferences.all else emptyMap<String,Any>()
+        val enabled = EditorPreferences(application).restoreLastPhoto
+        val session = if (enabled) preferences.all else emptyMap<String,Any>()
+        val trace = SessionRecoveryTrace(enabled, preferences.contains("source"))
         val key = session["source"] as? String
         operationJob=currentCoroutineContext()[Job]
         mutable.value=mutable.value.copy(startupReady=true,restoreRetryAvailable=false,busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=if(key!=null)dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf)else null)
-        if(key!=null) {
+        if (key == null) {
+            trace.result = if (enabled) SessionRecoveryInfo.Result.EMPTY else SessionRecoveryInfo.Result.DISABLED
+            try { trace.begin() } finally { trace.end() }
+        } else {
             val restoreLabel=dev.filmroom.i18n.L10n.text(dev.filmroom.R.string.text_b3622bcacaaf)
             mutable.value=mutable.value.copy(busyUi=dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_b3622bcacaaf),busy=restoreLabel)
             val before = mutable.value
             var allUnavailable = false
+            var opening: BatchSessionStore.Snapshot? = null
+            val verified = mutableMapOf<String, String>()
+            val regenerated = mutableListOf<PhotoSource>()
+            fun pending(item: BatchSessionStore.Photo): BatchSessionStore.Photo {
+                val sha = verified[item.source.id] ?: return item
+                return item.copy(source = item.source.copy(sha = sha))
+            }
             try {
+                trace.begin()
+                currentCoroutineContext().ensureActive()
                 val defaultName = dev.filmroom.i18n.L10n.text(R.string.text_7b50017ae47e)
-                val photos = withContext(Dispatchers.Default) {
-                    BatchSessionStore.read(session, key, defaultName)
+                val snapshot = withContext(Dispatchers.Default) {
+                    BatchSessionStore.Snapshot(session, key, defaultName)
                 }
+                opening = snapshot
+                val photos = snapshot.photos
                 val ordered = photos.sortedBy { it.source.id != key }
                 val restored = linkedMapOf<String,BatchEntry>()
                 var firstError: Exception? = null
@@ -250,18 +274,20 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                         // Only the selected image needs a display-sized decode. Other
                         // inputs are opened one at a time with the import thumbnail limit.
                         idlePrewarmer.selectedDecode {
-                            repository.reopen(source.id, source.name, if (selected) ENGINE_EDGE else 152,
-                                source.raw, source.uri, profileCorrections=item.parameters.profileCorrections)
+                            repository.reopenSession(snapshot, item, if (selected) ENGINE_EDGE else 152,
+                                verified = { verified[source.id] = it }, observe = trace::observe)
                         }
                     } catch (c: CancellationException) { throw c }
                     catch (failure: Exception) {
+                        trace.failure(failure)
                         if (firstError == null) firstError = failure
-                        if (generateSequence<Throwable>(failure) { it.cause }.take(16).any { it is RawCacheMigrationFailure }) {
+                        if (snapshot.authorizes(item)) {
                             retryable = failure
-                            deferred.add(item)
+                            deferred.add(pending(item))
                         }
                         continue
                     }
+                    if (loaded.source.rawCacheKey != source.raw) regenerated += loaded.source
                     val edits = EditHistory(item.parameters,item.drafts)
                     val thumb = if (!selected) loaded.preview else if (photos.size > 1) batchThumbnail(loaded.preview) else null
                     restored[source.id] = BatchEntry(loaded.source, edits, thumb, item.baseline)
@@ -280,29 +306,54 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 if (preferences.all != session) {
                     throw CancellationException("Newer editor session")
                 }
+                sessionWriter.defer(deferred, photos)
                 if (restored.isEmpty()) {
                     allUnavailable = true
                     throw (retryable ?: firstError ?: IllegalStateException())
                 }
-                sessionWriter.defer(deferred,photos)
                 for (item in photos) restored[item.source.id]?.let { entries[it.id] = it }
                 reopeningGroup = false
                 filmGuide.startOnce()
                 mutable.value=mutable.value.copy(busyUi=null,busy=null,batchRevision=mutable.value.batchRevision+1)
                 scheduleThumbnail()
-                // This also records any RAW policy migrations and drops only unavailable sources.
+                // Persist replacement spools with the same row's edits. A failed sibling
+                // remains in the manifest, including when it used to be the active row.
                 saveSession()
+                checkProtectionAfterSave(protectionGeneration)
+                trace.retryable = deferred.isNotEmpty()
+                trace.result = if (trace.retryable) SessionRecoveryInfo.Result.PARTIAL else SessionRecoveryInfo.Result.RESTORED
                 if (restored.size < photos.size) mutableBatchNotice.tryEmit(
                     dev.filmroom.i18n.L10n.text(R.string.batch_restore_result,restored.size,photos.size))
             } catch(c: CancellationException) {
+                trace.result = SessionRecoveryInfo.Result.CANCELLED
+                // Cancelling before the first row (or halfway through the group)
+                // cannot let the next unrelated import replace the original manifest.
+                if (!previewSchedulerClosed && entries.isEmpty() && preferences.all == session) {
+                    val snapshot = opening ?: withContext(NonCancellable + Dispatchers.Default) {
+                        BatchSessionStore.Snapshot(session, key, "")
+                    }
+                    if (!previewSchedulerClosed && preferences.all == session) {
+                        val rows = snapshot.photos.filter(snapshot::authorizes).map(::pending)
+                        sessionWriter.defer(rows, rows)
+                        trace.retryable = rows.isNotEmpty()
+                    }
+                }
                 if (reopeningGroup && !previewSchedulerClosed) {
                     generation++
                     renderJob?.cancel()
                     pendingScientificRender=null
                     pendingRefinement=null
                     clearProcessedCache()
-                    mutable.value=before.copy(busyUi=null,busy=null,updating=false)
                 }
+                // No preference references a fresh spool from an uncommitted
+                // restore. A borrowed old spool and the original remain untouched.
+                if (reopeningGroup && regenerated.isNotEmpty()) withContext(NonCancellable) {
+                    renderJob?.join()
+                    withContext(Dispatchers.IO) {
+                        for (photo in regenerated) runCatching { photo.discardVariantSpoolWhenUnused() }
+                    }
+                }
+                if (reopeningGroup && !previewSchedulerClosed) mutable.value=before.copy(busyUi=null,busy=null,updating=false)
                 throw c
             }
             catch(e: Exception) {
@@ -316,13 +367,22 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     mutable.value=before.copy(updating=false)
                 }
                 if (preferences.all != session) return
-                val retryable=allUnavailable && RawRestoreSession.retainAfterFailure(preferences,e)
+                val retryable = allUnavailable && sessionWriter.hasDeferred
+                trace.retryable = retryable
+                if (allUnavailable && !retryable) RawRestoreSession.retainAfterFailure(preferences, e)
                 val message=if(retryable)dev.filmroom.R.string.raw_restore_retry_message else dev.filmroom.R.string.text_063189730acc
                 mutable.value=mutable.value.copy(restoreRetryAvailable=retryable,busyUi=null,busy=null,
                     importFailure=if(retryable)null else dev.filmroom.i18n.UiMessage.of(message),
                     messageUi=dev.filmroom.i18n.UiMessage.of(message),message=dev.filmroom.i18n.L10n.text(message))
             }
-            finally { reopeningGroup=false;idlePrewarmer.end();if(mutable.value.busy==restoreLabel) mutable.value=mutable.value.copy(busyUi=null,busy=null) }
+            finally {
+                reopeningGroup = false
+                idlePrewarmer.end()
+                if (mutable.value.busy == restoreLabel) mutable.value = mutable.value.copy(busyUi = null, busy = null)
+                if (trace.result == SessionRecoveryInfo.Result.CANCELLED ||
+                    trace.result == SessionRecoveryInfo.Result.FAILED) checkProtectionAfterSave(protectionGeneration)
+                trace.end()
+            }
         }
     }
     fun retryRestore() {
@@ -549,6 +609,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         detailInvalidator?.invoke()
         val priorPhoto = mutable.value.photo
         val previousParameters = compositionBaseline ?: mutable.value.parameters
+        val protectionGeneration = sessionApplication?.protectionGeneration
         val reset = EditorPreferences(getApplication()).resetOnImport
         val drafts = if (reset) BorderDrafts() else mutable.value.borderDrafts
         val startingParameters = if (reset) processingPreset(previousParameters).selectFilmBorder(false) else previousParameters
@@ -561,6 +622,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 busyUi = importing, busy = importing.render(), messageUi = null, messageIsDiagnostic = false,
                 message = null, compare = false, messageAttempt = mutable.value.messageAttempt + 1)
             val staged = mutableListOf<BatchEntry>()
+            val pendingEdits = sessionWriter.matches().toMutableMap()
+            val replacements = linkedMapOf<String,String>()
+            var restoredRetiredBorder = false
             // Hold temporary picker access only. A cancelled staging pass must never
             // acquire permanent grants for inputs the editor did not adopt.
             val retainOnAdoption = mutableListOf<() -> Unit>()
@@ -577,31 +641,40 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                     try {
                         OperationTrace.run(Operation.IMPORT, SafeInfo(importDiagnostic = ImportDiagnosticInfo(origin))) { trace ->
                             val loaded = idlePrewarmer.selectedDecode {
-                                repository.import(uri, if (staged.isEmpty()) ENGINE_EDGE else 152,
-                                    origin, profileCorrections = importParameters.profileCorrections) { info ->
+                                repository.importEditor(uri, if (staged.isEmpty()) ENGINE_EDGE else 152,
+                                    origin, importParameters.profileCorrections, pendingEdits) { info ->
                                     trace.mark(Stage.IMPORT_INPUT, SafeInfo(importDiagnostic = info))
                                 }
                             }
                             pending = loaded
                             val source = loaded.source
+                            val matched = source.sessionSha?.let(pendingEdits::get)
+                            val protection = when {
+                                matched != null -> SessionRecoveryInfo.Result.RESELECTED
+                                source.sessionPin != null -> SessionRecoveryInfo.Result.PROTECTED
+                                EditorPreferences(getApplication()).restoreLastPhoto -> SessionRecoveryInfo.Result.CACHE_ONLY
+                                else -> null
+                            }
                             trace.mark(Stage.DECODE_HEADER, SafeInfo(width = source.originalWidth, height = source.originalHeight,
+                                sessionRecovery = protection?.let { SessionRecoveryInfo(result = it) },
                                 metadataIssues = source.photoMetadata.issues, metadataPhase = MetadataIssuePhase.READ_VALIDATION,
                                 captureTimeBasis = source.photoMetadata.diagnosticDateBasis))
                             val first = staged.isEmpty()
                             if (first) idlePrewarmer.end()
                             val thumb = if (!first) loaded.preview else if (entries.isEmpty() && uris.size == 1) null
                                 else batchThumbnail(loaded.preview)
-                            val entry = BatchEntry(source, EditHistory(importParameters, drafts), thumb)
+                            val entry = if (matched == null) BatchEntry(source, EditHistory(importParameters, drafts), thumb)
+                                else BatchEntry(source, EditHistory(matched.parameters, matched.drafts), thumb, matched.baseline)
                             if (first) firstPreview = loaded.preview
                             staged.add(entry)
+                            if (matched != null) {
+                                pendingEdits.remove(source.sessionSha)
+                                replacements[matched.source.id] = entry.id
+                                if (first) restoredRetiredBorder = matched.retired
+                            }
                             pending = null
                             trace.commitState()
-                            val event = trace.id
-                            retainOnAdoption.add {
-                                val grant = OriginalPhotoAccess.retain(getApplication(), uri, origin)
-                                Diagnostics.event(event, Stage.IMPORT_INPUT,
-                                    SafeInfo(importDiagnostic = ImportDiagnosticInfo(originalPhotoGrant = grant)))
-                            }
+                            retainOnAdoption.add { OriginalPhotoAccess.retainAdopted(getApplication(), uri, origin) }
                         }
                     } catch (c: CancellationException) { throw c }
                     catch (e: Exception) { failure = e }
@@ -621,22 +694,29 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 generation++
                 compositionBaseline = null
                 staged.forEach { entries[it.id] = it }
+                sessionWriter.adopt(replacements)
+                if (replacements.isNotEmpty()) sessionWriter.restoreOrder(entries)
                 stripExpanded = false
                 history = first.history
                 val partial = if (staged.size == uris.size) null else
                     dev.filmroom.i18n.L10n.text(R.string.batch_import_result, staged.size, uris.size)
                 mutable.value = EditorUiState(photo = first.source, original = firstPreview, parameters = history.current,
-                    borderDrafts = drafts, engineUnavailable = engine.unavailable,
+                    borderDrafts = history.borderDrafts, engineUnavailable = engine.unavailable,
+                    legacyBorderRetiredNotice = restoredRetiredBorder,
                     canUndo = timeline.canUndo, canRedo = timeline.canRedo,
                     batchRevision = mutable.value.batchRevision + 1, messageAttempt = mutable.value.messageAttempt)
                 adopted = true
                 saveSession()
+                checkProtectionAfterSave(protectionGeneration)
                 filmGuide.startOnce()
                 renderLoadedPhoto()
                 if (partial != null) mutableBatchNotice.tryEmit(partial)
                 // The input files are now private and usable. Keep later access to
                 // the exact original URIs without delaying first-frame rendering.
                 withContext(NonCancellable + Dispatchers.IO) {
+                    // Drain the critical membership change off Main before the grant
+                    // callbacks or process shutdown. Slider commits remain asynchronous.
+                    preferences.edit().commit()
                     retainOnAdoption.forEach { it() }
                 }
             } catch (c: CancellationException) {
@@ -773,6 +853,12 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             updating=if(cancelledPresentationWork)false else s.updating)
 
     }
+    // These controls publish a committed selection. Unlike a continuous
+    // slider, they have already settled before parameters() is called.
+    private fun EditorState.choiceChanged(next:EditorState)=
+        diffusionFilter!=next.diffusionFilter || printDiffusionFilter!=next.printDiffusionFilter ||
+        paperStock!=next.paperStock || filmFormatMm!=next.filmFormatMm ||
+        outputRoute!=next.outputRoute || autoExposure!=next.autoExposure
     private fun EditorState.firstQuickCandidate(next:EditorState):Boolean {
         if(diffusionFilter=="black_pro_mist" && diffusionFilter==next.diffusionFilter &&
             diffusionStrength!=next.diffusionStrength)return true
@@ -797,6 +883,9 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         ) && before.canExport && !before.compare && canLeadQuick(stockChange=commit) &&
             before.photo===processedPhoto && before.compositionSource===processedBitmap && processedBitmap?.isRecycled==false &&
             before.rendered?.isRecycled==false && before.parameters.profileCorrections==next.profileCorrections
+        val choice=commit && drag==null && scienceChanged && before.rendered?.isRecycled==false &&
+            !before.compare && before.parameters.profileCorrections==next.profileCorrections &&
+            before.parameters.choiceChanged(next)
         val refineOnCommit=commit && (scienceChanged || (drag?.edited==true && mutable.value.parameters==next))
         if(scienceChanged && !commit){
             if(drag==null)parameterDrag=ParameterDrag(true) else drag.edited=true
@@ -823,7 +912,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             pendingPresentationSettled=true;return
         }
         // Exact final presentation is scheduled only for committed crop edits.
-        if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted,drag=parameterDrag,earlyStart=earlyStart)
+        if(scienceChanged || commit) scheduleRender(settled=commit,requestRefinement=refineOnCommit,inputStarted=inputStarted,drag=parameterDrag,earlyStart=earlyStart,choice=choice)
         else if(processedPhoto===mutable.value.photo && processedScience==previewScience(next))scheduleRender(settled=false,presentationOnly=true,requestRefinement=false,inputStarted=inputStarted)
     }
     fun undo() = moveBatchHistory(false)
@@ -936,6 +1025,8 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val s=mutable.value;val p=s.photo ?: return
         val activeJson=(compositionBaseline ?: s.parameters).json()
         val edit=preferences.edit().putString("source",p.cacheKey).putString("rawSource",p.rawCacheKey).putString("originalUri",p.originalUri).putString("name",p.name)
+            .putString("sourceSha256", p.sessionSha).putString("sourceStamp", p.sessionStamp)
+            .putString("imprintTime", p.imprintTime).putString("spoolStamp", p.sessionSpoolStamp)
             .putString("parameters",activeJson)
             .putString("disabledBorder",s.disabledBorder?.json()?.toString())
             .putString("inactive135",s.borderDrafts.inactive135?.name)
@@ -1017,7 +1108,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         if(sameScienceAwaitingResult()){pendingPresentationSettled=true;return}
         scheduleRender(settled=true,requestRefinement=false)
     }
-    private data class PendingScientificRender(val firstMoveAt:Long,val photo:PhotoSource?,val settled:Boolean,val presentationOnly:Boolean,val requestRefinement:Boolean,val inputStarted:Long,val cachedPresentation:Boolean,val drag:ParameterDrag?)
+    private data class PendingScientificRender(val firstMoveAt:Long,val photo:PhotoSource?,val settled:Boolean,val presentationOnly:Boolean,val requestRefinement:Boolean,val inputStarted:Long,val cachedPresentation:Boolean,val drag:ParameterDrag?,val choice:Boolean,val stockLead:Boolean)
     // Main-thread, single-slot mailbox. It never owns a bitmap or a native handle.
     private var pendingScientificRender:PendingScientificRender?=null
     private var previewSchedulerClosed=false
@@ -1042,7 +1133,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
     // Import and restore have already selected a new source. There is no
     // stream of slider values to debounce while the first bitmap is missing.
     internal fun renderLoadedPhoto()=scheduleRender(initialSource=true)
-    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false,initialSource:Boolean=false,queuedMoveAt:Long?=null) {
+    private fun scheduleRender(settled:Boolean=true,presentationOnly:Boolean=false,requestRefinement:Boolean=settled,inputStarted:Long=android.os.SystemClock.elapsedRealtime(),skipScienceDebounce:Boolean=false,drag:ParameterDrag?=null,earlyStart:Boolean=false,initialSource:Boolean=false,queuedMoveAt:Long?=null,choice:Boolean=false,drained:Boolean=false) {
         idlePrewarmer.stop()
         if(previewSchedulerClosed || !mutable.value.startupReady)return
         val s=mutable.value;var source=s.original ?: return
@@ -1063,7 +1154,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
             val firstMoveAt=pendingScientificRender?.takeIf {
                 drag!=null && it.drag===drag && it.photo===activePhoto && !it.settled && !settled
             }?.firstMoveAt ?: inputStarted
-            pendingScientificRender=PendingScientificRender(firstMoveAt,activePhoto,settled,effectivePresentationOnly,requestRefinement,inputStarted,cachedPresentation,drag)
+            pendingScientificRender=PendingScientificRender(firstMoveAt,activePhoto,settled,effectivePresentationOnly,requestRefinement,inputStarted,cachedPresentation,drag,choice,settled && earlyStart)
             generation++
             mutable.value=s.copy(updating=true,previewRefining=true)
             if((activeRefinementRequest!=null || activeRedevelopRequest!=null) && renderingScience!=scienceKey && renderJob?.isActive==true){
@@ -1114,9 +1205,15 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
         val startImmediately=initialSource && !needsRawRedevelop && !cachedPresentation && s.rendered==null
         renderJob=viewModelScope.launch {
             try {
+                val committedChoice=choice && settled && !needsRawRedevelop && !effectivePresentationOnly &&
+                    !cachedPresentation && canLeadQuick(stockChange=false)
                 val debounceMs=when {
                     cachedPresentation || effectivePresentationOnly -> 16L
                     skipScienceDebounce -> 0L
+                    committedChoice -> (SLIDER_LEAD_MS-(android.os.SystemClock.elapsedRealtime()-requestStarted)
+                        .coerceAtLeast(0L)).coerceAtLeast(0L)
+                    drained && settled && !earlyStart && !needsRawRedevelop && !effectivePresentationOnly ->
+                        moveDelay(requestStarted,android.os.SystemClock.elapsedRealtime())
                     queuedMoveAt!=null && !settled && drag!=null && drag===parameterDrag &&
                         !needsRawRedevelop && PreviewExperiment.currentSchedule() ->
                         moveDelay(queuedMoveAt,android.os.SystemClock.elapsedRealtime())
@@ -1126,14 +1223,18 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 var overlapFilmSettle=startImmediately
                 if(overlapFilmSettle) {
                     yield() // allow the job owner to attach before launching QUICK
+                } else if(committedChoice) {
+                    // Overlap the stability window with QUICK only for this exact
+                    // generation. A later choice still supersedes the entire request.
+                    if(debounceMs==0L)yield() else waitForPreviewDeadline(debounceMs,activePhoto)
+                    overlapFilmSettle=request==generation && canLeadQuick(stockChange=false)
                 } else if(earlyStart && debounceMs==SCIENCE_DEBOUNCE_MS && !needsRawRedevelop) {
                     // A fresh MOVE, another gesture or an interception during this
                     // short window keeps the original deadline. Only a full deadline
                     // may be carried through the mailbox. UP can wake either wait.
                     val started=android.os.SystemClock.elapsedRealtime()
-                    // Both slider deadlines include Main-thread dispatch time.
-                    // A stock change keeps its original dispatch-relative clock.
-                    val origin=if(settled)started else requestStarted
+                    // Cancellation drain is part of the deadline, even for a stock switch.
+                    val origin=if(settled && !drained)started else requestStarted
                     val lead=if(settled)STOCK_LEAD_MS else SLIDER_LEAD_MS
                     if(waitForPreviewDeadline((lead-(started-origin)).coerceAtLeast(0L),activePhoto)){
                         if(request==generation && (settled || parameterDrag===drag) && canLeadQuick(stockChange=settled)) {
@@ -1416,6 +1517,7 @@ class EditorViewModel(application: Application): AndroidViewModel(application) {
                 // A second slider can start while the first slider's last edit is waiting.
                 scheduleRender(pending.settled,pending.presentationOnly,pending.requestRefinement,pending.inputStarted,
                     skipScienceDebounce=debounceElapsed && !enteredScience,drag=pending.drag,
+                    earlyStart=pending.stockLead,choice=pending.choice,drained=true,
                     queuedMoveAt=if(enteredScience && !settled && drag!=null && drag===pending.drag &&
                         !needsRawRedevelop && !effectivePresentationOnly)pending.firstMoveAt else null)
             }

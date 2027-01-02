@@ -1461,7 +1461,10 @@ class ExportQueueActivity : ComponentActivity() {
                         sequence.shown(shownPhase,previewClock())
                         // The fade is inside the 500ms phase, including a short remainder
                         // recovered after backgrounding, rotation or a late image decode.
-                        image.show(bitmap,version,intro,if(sequence.active)sequence.remaining(previewClock())else ExportPreviewView.FADE_DURATION_MS)
+                        val negativeFile=selection.file
+                        val onDraw:(()->Unit)?=if(shownPhase==2 && previewAttempt!=null && negativeFile!=null)
+                            ({ NegativePreviewDiagnostics.drawn(previewAttempt,negativeFile) }) else null
+                        image.show(bitmap,version,intro,if(sequence.active)sequence.remaining(previewClock())else ExportPreviewView.FADE_DURATION_MS,onDraw)
                         presentVisuals(latest ?: job);scheduleSequence(visible)
                         ownedBitmap=null // Ownership transferred only after acceptance; cached contours are never owned.
                         val shownStage=sequence.constrain(job.progress.displayStage,job.progress.displayPercent).first

@@ -3,11 +3,20 @@ package dev.filmroom.io
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import dev.filmroom.diagnostics.ImportOrigin
-import dev.filmroom.diagnostics.OriginalPhotoGrant
+import dev.filmroom.diagnostics.*
 
 /** Retain only the exact URI explicitly returned by the import picker. No cache/path substitution. */
 internal object OriginalPhotoAccess {
+    /** Runs after adoption, when IMPORT has already ended. Record the verified
+     * grant in a fresh operation instead of dropping a late event on a closed id. */
+    fun retainAdopted(context: Context, uri: Uri, origin: ImportOrigin): OriginalPhotoGrant {
+        val grant = retain(context, uri, origin)
+        val operation = Diagnostics.begin(Operation.ARCHIVED_PHOTO_ACCESS)
+        Diagnostics.end(operation, Outcome.SUCCESS,
+            SafeInfo(importDiagnostic = ImportDiagnosticInfo(origin = origin, originalPhotoGrant = grant)))
+        return grant
+    }
+
     fun retain(context: Context, uri: Uri, origin: ImportOrigin): OriginalPhotoGrant {
         if (origin != ImportOrigin.PHOTO_PICKER && origin != ImportOrigin.FILES_PICKER) return OriginalPhotoGrant.NOT_REQUESTED
         return retainRead(context, uri)

@@ -6,6 +6,7 @@ import dev.filmroom.lifecycle.PrivateWorkRecovery
 import dev.filmroom.lifecycle.StartupRecoveryGate
 import dev.filmroom.diagnostics.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 
 open class FilmroomApplication:Application() {
     private val processScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
@@ -23,6 +24,64 @@ open class FilmroomApplication:Application() {
         processScope.launch { Diagnostics.flush() }
     }
 
+    private val protectionMutex = kotlinx.coroutines.sync.Mutex()
+    private val sessionSources = java.util.WeakHashMap<dev.filmroom.io.PhotoSource, Unit>()
+    private val protectionChanges = java.util.concurrent.atomic.AtomicLong()
+    internal val protectionGeneration get() = protectionChanges.get()
+    private val restoreListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        // Settings and backup restoration both write this preference.
+        if (key == null || key == "restore-last-photo") {
+            protectionChanges.incrementAndGet()
+            reconcileSessionProtection()
+        }
+    }
+
+    internal fun observeSessionSource(source: dev.filmroom.io.PhotoSource) {
+        synchronized(sessionSources) { sessionSources[source] = Unit }
+    }
+
+    /** A switch change may happen after the current batch was already opened.
+     * Never race startup cleanup or let a delayed earlier toggle win. */
+    internal fun reconcileSessionProtection() {
+        processScope.launch {
+            if (recoveryGate.awaitAttempt() !is StartupRecoveryGate.State.Ready) return@launch
+            protectionMutex.withLock {
+                val prefs = getSharedPreferences("local-session", Context.MODE_PRIVATE)
+                val settings = dev.filmroom.model.EditorPreferences(this@FilmroomApplication)
+                val provider = dev.filmroom.io.SessionOriginals(this@FilmroomApplication)
+                val snapshot = prefs.all
+                val key = snapshot["source"] as? String ?: return@withLock
+                val enabled = settings.restoreLastPhoto
+                val job = currentCoroutineContext()
+                val manifest = snapshot[BatchSessionStore.KEY]
+                for (photo in BatchSessionStore.read(snapshot, key, "")) {
+                    job.ensureActive()
+                    if (settings.restoreLastPhoto != enabled) break
+                    if (prefs.getString("source", null) != key ||
+                        prefs.getString(BatchSessionStore.KEY, null) != manifest) {
+                        if (photo.source.id !in BatchSessionStore.retained(prefs.all).first) continue
+                    }
+                    try {
+                        val pin = provider.reconcile(photo.source, enabled, job)
+                        val current = synchronized(sessionSources) {
+                            sessionSources.keys.filter { it.cacheKey == photo.source.id }
+                        }
+                        for (source in current) {
+                            source.sessionStamp = pin?.let { dev.filmroom.io.SessionOriginals.stamp(source.localFile) }
+                            source.sessionPin = pin
+                        }
+                        // Removal can win while a fallback copy is being staged.
+                        if (pin != null && !java.io.File(cacheDir, "photo-sources/" + photo.source.id).exists() &&
+                            photo.source.id !in BatchSessionStore.retained(prefs.all).first)
+                            dev.filmroom.io.SessionOriginals.release(pin)
+                    }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* Best-effort migration. Keep the editor's original. */ }
+                }
+            }
+        }
+    }
+
     override fun onCreate(){
         super.onCreate()
         // Keep the Application base context system-owned; only UI/scoped lookup contexts override locale.
@@ -34,13 +93,15 @@ open class FilmroomApplication:Application() {
             val cleanup=Diagnostics.begin(Operation.CLEANUP)
             val report=runCatching{recoverPrivateWork()}
                 .getOrElse{PrivateWorkRecovery.Report(0,1)}
-            Diagnostics.event(cleanup,Stage.CLEANUP,SafeInfo(cleanupRemoved=report.removed.toLong(),cleanupUnresolved=report.failed.toLong()),if(report.failed>0)ErrorCode.CLEANUP_UNCERTAIN else null)
+            Diagnostics.event(cleanup,Stage.CLEANUP,SafeInfo(cleanupRemoved=report.removed.toLong(),cleanupUnresolved=report.failed.toLong(),sessionRecovery=report.categories),if(report.failed>0)ErrorCode.CLEANUP_UNCERTAIN else null)
             Diagnostics.end(cleanup,if(report.failed==0)Outcome.SUCCESS else Outcome.FAILED)
             // Warm verified engine assets in the background so IdlePreviewPrewarmer and the
             // first photo render never block or race on assets_not_ready.
             processScope.launch { runCatching { dev.filmroom.engine.VersionedEngineAssets.prepare(this@FilmroomApplication) } }
             report
         }
+        getSharedPreferences("editor-preferences", Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(restoreListener)
     }
 }
 
@@ -54,5 +115,5 @@ internal fun Application.recoverPrivateWork(): PrivateWorkRecovery.Report {
             dev.filmroom.io.RawDevelopmentCache.retainForExport(job, java.io.File(sourceRoot,name), orphan = name !in linearFiles)
         }
     }
-    return PrivateWorkRecovery.recover(cacheDir, filesDir, sources, linearFiles + exportBorrowed)
+    return PrivateWorkRecovery.recover(cacheDir, filesDir, sources, linearFiles + exportBorrowed, noBackupFilesDir)
 }

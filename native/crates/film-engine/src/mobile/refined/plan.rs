@@ -784,6 +784,38 @@ mod tests {
         }
     }
     #[test]
+    fn compact_portra_zoom_keeps_real_linear_buffers_and_staged_limits() {
+        use spektrafilm_core::{pipeline::Pipeline,profile::load_profile_by_name};
+        let mut p=crate::mobile::MobileParams::default();
+        p.zoom_refinement_edge=Some(3072);
+        p.zoom_staged_budget_abi=Some(1);
+        p.memory_budget_mi_b=624;
+        p.validate().unwrap();
+        let data=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film=load_profile_by_name(&data,&p.film_stock).unwrap();
+        let paper=load_profile_by_name(&data,&p.paper_stock).unwrap();
+        let mut runtime=p.preview_runtime_for_film(&film);
+        let pitch=runtime.camera.film_format_mm*1000./3072.;
+        runtime.camera.pixel_size_um_override=Some(pitch);
+        let pipe=Pipeline::new(film,paper,runtime);
+        let halo=pipe.gpu_preview_halo_pixels(pitch);
+        let pixels=2304u64*3072;
+        for (w,h) in [(2304,3072),(3072,2304)] {
+            let stages=Stages::new(&pipe,w,h,halo,&p,128<<20,16*pixels).unwrap();
+            let peak=stages.peak(&super::super::cache::Ticket::default());
+            eprintln!("Portra {w}x{h} halo={halo} peak={peak} pre={} main={}",stages.prepass.count,stages.main.count);
+            assert!(peak<=624<<20);
+            for stage in [stages.prepass,stages.main] {
+                assert!(stage.count<=64 && stage.expanded_pixels<=5*pixels);
+                assert!(u64::from(stage.tile.expanded_width)*u64::from(stage.tile.expanded_rows)<=crate::gpu_export::ZOOM_DISPATCH_PIXELS);
+            }
+            // External padding is rejected in preflight, before the tile optimizer.
+            assert_eq!(super::super::preflight(w as i32,h as i32,&p,16*pixels+(16<<20)).unwrap_err().code,
+                "MEMORY_BUDGET_TOO_SMALL");
+        }
+    }
+
+    #[test]
     fn staged_zoom_charges_real_frame_lifetimes_without_lifting_the_dispatch_limit() {
         use spektrafilm_core::{pipeline::Pipeline, profile::load_profile_by_name};
         let (w,h)=(2304,3072);
@@ -806,7 +838,7 @@ mod tests {
         let old=plan(&p,16*pixels).unwrap();
         assert_eq!(old.prepass_frame_reserve_bytes,None);
         p.zoom_staged_budget_abi=Some(1);
-        for mib in (640..=768).step_by(16).chain([1024]) {
+        for mib in (624..=768).step_by(16).chain([1024]) {
             p.memory_budget_mi_b=mib;
             let phases=match plan(&p,16*pixels) {
                 Ok(phases)=>phases,

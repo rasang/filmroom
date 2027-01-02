@@ -34,25 +34,28 @@ class GpuBindGroups private constructor(val requests:Long,val uncacheable:Long,v
 
 /** Positional native contract. A short, extended or partly malformed array
  * cannot be interpreted as evidence of a join, upload reuse or stall. */
-class GpuExportCounters private constructor(private val counts:LongArray) {
-    internal fun fields()=names.indices.associate { names[it] to counts[it] }
+class GpuExportCounters private constructor(private val counts:LongArray,private val writes:String?) {
+    internal fun fields()=buildMap<String,Any> {
+        for(i in names.indices)put(names[i],counts[i])
+        writes?.let{put(GpuWritePasses.KEY,it)}
+    }
     companion object {
         private val names=listOf("gpuPrepassSubmits","gpuPrefixSubmits","gpuSuffixSubmits",
             "gpuCameraJoined","gpuCameraBudgetRejected","gpuCameraOtherRejected",
             "gpuUploadAllocated","gpuUploadReused","gpuDeferredTiles","gpuQueueStalls")
-        private inline fun checked(read:(Int)->Long?):GpuExportCounters? {
+        private inline fun checked(writes:String?,read:(Int)->Long?):GpuExportCounters? {
             val counts=LongArray(names.size)
             for(index in names.indices) {
                 counts[index]=read(index)?.takeIf{it in 0..1_800_000_000L} ?: return null
             }
-            return GpuExportCounters(counts)
+            return GpuExportCounters(counts,writes)
         }
         internal fun read(gpu:JSONObject):GpuExportCounters? {
             val array=gpu.optJSONArray("exportCounters") ?: return null
             if(array.length()!=names.size)return null
-            return checked { index->when(val n=array.opt(index)){is Int->n.toLong();is Long->n;else->null} }
+            return checked(GpuWritePasses.read(gpu)) { index->when(val n=array.opt(index)){is Int->n.toLong();is Long->n;else->null} }
         }
-        internal fun parse(fields:Map<String,String>)=checked { fields[names[it]]?.toLongOrNull() }
+        internal fun parse(fields:Map<String,String>)=checked(GpuWritePasses.parse(fields[GpuWritePasses.KEY])) { fields[names[it]]?.toLongOrNull() }
     }
 }
 

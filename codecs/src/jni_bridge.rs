@@ -8,7 +8,7 @@ fn failure_json(e: &crate::error::CodecError) -> serde_json::Value {
 use crate::{
     develop::Budget,
     error::{Result, err},
-    raw::decode,
+    raw::decode_observed,
 };
 use jni::{
     JNIEnv,
@@ -111,8 +111,11 @@ fn run(id: i64, input: &str, output: Option<&str>, budget: &str) -> Value {
         let b: Budget =
             serde_json::from_value(budget_value).map_err(|_| err("INVALID_INPUT", "validate"))?;
         let input = path(&h, input, false)?;
+        let mut timing = None;
         let (probe, admission) = if let Some(output) = output {
-            let (p, a) = decode(&input, &path(&h, output, true)?, &b, &h.cancel)?;
+            let (p, a) = decode_observed(
+                &input, &path(&h, output, true)?, &b, &h.cancel, &mut timing,
+            )?;
             (p, Some(a))
         } else {
             crate::raw::probe(&input, &b, metadata_only)?
@@ -124,6 +127,9 @@ fn run(id: i64, input: &str, output: Option<&str>, budget: &str) -> Value {
         v["stage"] = json!("complete");
         v["outputValid"] = json!(output.is_some());
         v["metadataOnly"] = json!(metadata_only);
+        if let Some(stages) = timing {
+            v["dngTiming"] = json!(stages);
+        }
         Ok(v)
     })
     .unwrap_or_else(|_| Err(err("DECODE_FAILED", "decode")));

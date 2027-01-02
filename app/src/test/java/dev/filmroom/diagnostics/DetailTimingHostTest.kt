@@ -16,6 +16,15 @@ class DetailTimingHostTest {
         .put("quality",if(gpu)"ApproximateSameWorkingGrid" else "ExactSameWorkingGrid")
         .put("identity",JSONObject().put("width",1152).put("height",1536))
         .put("backend",JSONObject().put("actualBackend",if(gpu)"wgpu" else "cpu").put("requestedGpu",true).put("cpuFallback",!gpu).put("reason",reason).put("gpuBatches",if(gpu)12 else 0))
+    @Test fun wholeFrameFloorRetirementPersistsItsOwnMemorySample() {
+        val records=mutableListOf<DetailTimingSnapshot>()
+        val frame=DetailTiming(DetailAttemptKind.WHOLE_FRAME,7,record=records::add)
+        val sample=DetailMemorySample(1220,72,512,2718,221,0,false)
+        frame.admission(sample)
+        frame.finish(DetailTimingTerminal.RETIRED,DetailDiagnosticFailure.MEMORY_BUDGET)
+        val fields=records.single().fields().mapValues{it.value.toString()}
+        assertEquals(sample,DetailTimingSnapshot.parse(fields)?.memory)
+    }
     @Test fun originalBatchesSumOnlyCompletedStagesAndKeepTheLongestWait() {
         val records=mutableListOf<DetailTimingSnapshot>()
         fun patch()=DetailTiming(DetailAttemptKind.REGION,7,record=records::add)
@@ -23,6 +32,8 @@ class DetailTimingHostTest {
         for(i in 1..2) {
             val stats=JSONObject().put("stageCounts",org.json.JSONArray("[0,0,0,1,1,0,0,1]"))
                 .put("stageWaitMs",org.json.JSONArray("[0,0,0,1.25,1.5,0,0,1]"))
+                .put("boxHitPixels",100).put("boxCacheBytes",i*4096).put("filmLogCacheBytes",512)
+                .put("boxEvictions",1).put("filmLogEvictions",2).put("continuationHitPixels",10)
                 .put("longestWaitMs",2.5-i).put("cameraFieldHits",1)
             val tile=patch()
             tile.collectAsPatch()
@@ -32,6 +43,10 @@ class DetailTimingHostTest {
         viewport.drawn()
         val summary=records.single()
         val totals=summary.nativeMetrics
+        assertEquals(200.0,totals[DetailNativeMetric.BOX_HIT_PIXELS]!!,0.0)
+        assertEquals(20.0,totals[DetailNativeMetric.CONTINUATION_HIT_PIXELS]!!,0.0)
+        assertEquals(8192.0,totals[DetailNativeMetric.BOX_CACHE_BYTES]!!,0.0)
+        assertEquals(512.0,totals[DetailNativeMetric.FILM_LOG_CACHE_BYTES]!!,0.0)
         assertEquals(2.0,totals[DetailNativeMetric.GRAIN_BATCHES]!!,0.0)
         assertEquals(2.5,totals[DetailNativeMetric.DIR_WAIT_MS]!!,0.0)
         assertEquals(1.5,totals[DetailNativeMetric.LONGEST_WAIT_MS]!!,0.0)
@@ -393,6 +408,7 @@ class DetailTimingHostTest {
         assertEquals(604_800_000L,sample.fields()["detailRequestToCompleteMs"])
         assertEquals(604_800_000L,sample.fields()["detailUpToCompleteMs"])
         val line=event.line()
+        assertEquals(DetailTimingPoint.entries.size,DetailTimingPoint.entries.map{it.diskId}.distinct().size)
         assertTrue("Oversized viewport diagnostics ${line.length}",line.length<=4096)
         assertEquals(event,DiagnosticEvent.parse(line))
     }

@@ -74,11 +74,22 @@ pub fn decode(
     b: &Budget,
     cancel: &AtomicBool,
 ) -> Result<(Probe, Admission)> {
+    decode_observed(input, output, b, cancel, &mut None)
+}
+
+pub(crate) fn decode_observed(
+    input: &Path,
+    output: &Path,
+    b: &Budget,
+    cancel: &AtomicBool,
+    timing: &mut Option<crate::dng_sdk::DngTiming>,
+) -> Result<(Probe, Admission)> {
+    *timing = None;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(crate::error::err("CANCELLED", "probe"));
     }
     if is_dng(input)? {
-        crate::dng_sdk::decode(input, output, b, cancel)
+        crate::dng_sdk::decode_observed(input, output, b, cancel, timing)
     } else if let Some(d)=crate::camera_raw::fuji::FujiRaw::read(input)? {
         d.decode(output,b,cancel)
     } else if let Some(d)=crate::camera_raw::additional::AdditionalRaw::read(input)? {

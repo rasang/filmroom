@@ -616,7 +616,7 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeGetProgre
 }
 
 fn native_capabilities_json()->String {
-    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomStagedBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
+    serde_json::json!({"ok":true,"schemaVersion":1,"nativeAbiRevision":2,"previewStageCacheAbi":mobile::PREVIEW_STAGE_CACHE_ABI,"previewStageCandidateBytesPerPixel":mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL,"refinedPreviewCacheAbi":if cfg!(feature="adreno-gpu"){2}else{0},"zoomPlanAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomStagedMinMiB":if cfg!(feature="adreno-gpu"){624}else{0},"zoomStagedBudgetAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"refinedPreviewMaxEdge":mobile::refined::MAX_EDGE,"zoomRefinedPreviewAbi":if cfg!(feature="adreno-gpu"){1}else{0},"zoomRefinedPreviewMaxEdge":mobile::refined::ZOOM_MAX_EDGE,"sharedPreviewMeteringAbi":1,"preImagingAbi":1,"preparedSpectralCacheAbi":1,"preparedSpectralCacheBudgetBytes":mobile::PREPARED_ASSET_BUDGET_BYTES,"sharedPreviewMeteringAlgorithm":mobile::PREVIEW_METERING_ALGORITHM,"previewRgba8":true,"bitmapPreview":cfg!(target_os="android"),"previewLinearBitmap":cfg!(target_os="android"),"gpuResidentApproximate":cfg!(feature="adreno-gpu"),"gpuAlgorithm":spektrafilm_gpu::RESIDENT_APPROXIMATION_VERSION,"fullResolutionExport":true,"boundedGpuWait":cfg!(feature="adreno-gpu"),"maxPreviewPixels":mobile::MAX_PIXELS}).to_string()
 }
 #[cfg(test)]
 #[test]
@@ -624,6 +624,7 @@ fn corrected_density_capability_matches_active_reservation() {
     let value:serde_json::Value=serde_json::from_str(&native_capabilities_json()).unwrap();
     assert_eq!(value["previewStageCacheAbi"],3);
     assert_eq!(value["zoomBudgetAbi"],if cfg!(feature="adreno-gpu"){1}else{0});
+    assert_eq!(value["zoomStagedMinMiB"],if cfg!(feature="adreno-gpu"){624}else{0});
     assert_eq!(value["zoomStagedBudgetAbi"],if cfg!(feature="adreno-gpu"){1}else{0});
     assert_eq!(value["preImagingAbi"],1);
     assert_eq!(value["previewStageCandidateBytesPerPixel"],mobile::PREVIEW_CANDIDATE_BYTES_PER_PIXEL);
@@ -774,6 +775,25 @@ pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeExportSou
 #[cfg(feature = "adreno-gpu")]
 #[path = "input_stripe.rs"]
 mod input_stripe;
+
+#[cfg(all(unix, feature = "adreno-gpu"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeBeginExportHash(
+    mut env: JNIEnv<'_>, _this: JObject<'_>, path: JString<'_>, bytes: jlong,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        let path = string(&mut env, &path).ok()?;
+        crate::encoded_source::begin(std::path::Path::new(&path), bytes.try_into().ok()?)
+    })).ok().flatten().unwrap_or(0)
+}
+
+#[cfg(all(unix, feature = "adreno-gpu"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filmroom_engine_NativeFilmBridge_nativeEndExportHash(
+    _env: JNIEnv<'_>, _this: JObject<'_>, id: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| crate::encoded_source::end(id)));
+}
 
 /// Cache population is optional. Never publish a partial or stale digest.
 #[cfg(all(unix, feature = "adreno-gpu"))]

@@ -35,7 +35,7 @@ internal class RefinedPreviewSourceOwner(
         var disposed=false
     }
     // A new decode always gets a new token, including the same photo after eviction.
-    class Borrow internal constructor(val input:RefinedPreviewInput,val sourceToken:Long,val prefetched:Boolean,private val release:()->Unit):AutoCloseable {
+    class Borrow internal constructor(val input:RefinedPreviewInput,val sourceToken:Long,val prefetched:Boolean,val reused:Boolean,val retained:Boolean,private val release:()->Unit):AutoCloseable {
         private var closed=false
         override fun close(){synchronized(this){if(!closed){closed=true;release()}}}
     }
@@ -58,7 +58,7 @@ internal class RefinedPreviewSourceOwner(
             try {entry.input.dispose()} finally {entry.lease?.close();entry.lease=null}
         }
     }
-    private fun borrow(entry:Entry,prefetched:Boolean=false)=Borrow(entry.input,entry.token,prefetched){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
+    private fun borrow(entry:Entry,prefetched:Boolean=false,reused:Boolean=false)=Borrow(entry.input,entry.token,prefetched,reused,entry.lease!=null){synchronized(lock){entry.readers--;check(entry.readers>=0);disposeIfUnused(entry)}}
     private fun retireLocked(entry:Entry) {
         entries.remove(entry)
         entry.retired=true
@@ -84,28 +84,54 @@ internal class RefinedPreviewSourceOwner(
         if(photo.linearFile==null || photo.previewSourceRevision()!=revision)return@withLock
         decodeLocked(photo,maxEdge,revision,prefetch=true).close()
     }
-    suspend fun acquire(photo:PhotoSource,maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE):Borrow=mutex.withLock {
+    // The lease cannot be released by pressure while this reader is pinned.
+    // Only an exact linear allocation may be deducted from the next frame.
+    fun pinLinear(photo:PhotoSource,maxEdge:Int,revision:String,bytes:Long):Borrow?=synchronized(lock) {
+        val entry=matching(photo,maxEdge,revision) ?: return@synchronized null
+        if(closed || entry.input.linear==null || entry.input.bytes!=bytes || entry.lease==null)return@synchronized null
+        entry.readers++
+        borrow(entry,entry.prefetched,reused=true)
+    }
+    // A speculative pin may fail admission. Only the admitted reader consumes
+    // a prefetch and changes the active photo or recency of a retained entry.
+    suspend fun activatePinned(borrow:Borrow)=mutex.withLock {
+        currentCoroutineContext().ensureActive()
+        synchronized(lock) {
+            val entry=entries.firstOrNull { it.token==borrow.sourceToken } ?: return@withLock
+            selectPhotoLocked(entry.photo,entry.revision)
+            touchLocked(entry)
+        }
+    }
+    private fun selectPhotoLocked(photo:PhotoSource,revision:String) {
+        entries.filter {
+            if(it.photo===photo)it.revision!=revision
+            else it.maxEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE
+        }.forEach(::retireLocked)
+    }
+    private fun touchLocked(entry:Entry) {
+        entries.remove(entry)
+        entries.add(entry)
+        entry.prefetched=false
+    }
+    private fun reuse(entry:Entry):Borrow {
+        val hit=entry.prefetched
+        touchLocked(entry)
+        entry.readers++
+        return borrow(entry,hit,reused=true)
+    }
+    suspend fun acquire(photo:PhotoSource,maxEdge:Int=NativeMemoryPolicy.REFINED_PREVIEW_EDGE,
+        prepaid:((Long,()->Unit)->AutoCloseable)?=null):Borrow=mutex.withLock {
         require(maxEdge in 1..NativeMemoryPolicy.ZOOM_REFINED_MAX_EDGE)
         currentCoroutineContext().ensureActive()
         val revision=photo.previewSourceRevision()
         synchronized(lock){
             check(!closed){"Refined preview source owner closed"}
-            entries.filter {
-                if(it.photo===photo)it.revision!=revision
-                else it.maxEdge>NativeMemoryPolicy.REFINED_PREVIEW_EDGE
-            }.forEach(::retireLocked)
-            matching(photo,maxEdge,revision)?.let{
-                entries.remove(it)
-                entries.add(it)
-                it.readers++
-                val hit=it.prefetched
-                it.prefetched=false
-                return@withLock borrow(it,hit)
-            }
+            selectPhotoLocked(photo,revision)
+            matching(photo,maxEdge,revision)?.let{return@withLock reuse(it)}
         }
-        decodeLocked(photo,maxEdge,revision,prefetch=false)
+        decodeLocked(photo,maxEdge,revision,prefetch=false,prepaid=prepaid)
     }
-    private suspend fun decodeLocked(photo:PhotoSource,maxEdge:Int,revision:String,prefetch:Boolean):Borrow {
+    private suspend fun decodeLocked(photo:PhotoSource,maxEdge:Int,revision:String,prefetch:Boolean,prepaid:((Long,()->Unit)->AutoCloseable)?=null):Borrow {
         var input:RefinedPreviewInput?=null
         var handedOff=false
         try {
@@ -129,7 +155,7 @@ internal class RefinedPreviewSourceOwner(
                     }
                 }
                 val lease=if(started!=epoch || !canKeep(bytes))null
-                    else try{reserve(bytes){retire(entry.token)}}catch(_:NativeWorkUnavailable){null}
+                    else try{(prepaid ?: reserve)(bytes){retire(entry.token)}}catch(_:NativeWorkUnavailable){null}
                 entry.lease=lease
                 if(lease==null)entry.retired=true else entries.add(entry)
                 handedOff=true

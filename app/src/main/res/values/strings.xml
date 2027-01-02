@@ -778,7 +778,7 @@
     <string name="lensfun_tca_applied" formatted="false">已应用匹配镜头配置的色差校正。</string>
     <string name="lensfun_tca_not_applied" formatted="false">已匹配镜头配置，但无法应用色差校正。</string>
     <string name="raw_restore_retry_title" formatted="false">照片暂未恢复</string>
-    <string name="raw_restore_retry_message" formatted="false">原照片已保留。请检查可用空间和内存后重试，也可稍后再试。</string>
+    <string name="raw_restore_retry_message" formatted="false">编辑已保留。请检查可用空间、内存和原片访问权限后重试。若原片不可用，可稍后重新选择同一张原片。</string>
     <string name="raw_restore_retry_action" formatted="false">重试</string>
     <string name="raw_restore_later_action" formatted="false">稍后</string>
     <string name="embedded_lens_distortion_not_applied" formatted="false">检测到内嵌镜头畸变参数但未应用，可能保留畸变。</string>

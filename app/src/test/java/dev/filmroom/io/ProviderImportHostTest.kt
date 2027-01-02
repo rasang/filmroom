@@ -52,11 +52,15 @@ class ProviderImportHostTest {
         var mime: String? = null
         var sizeHint: Long? = null
         var modifiedMillis: Long? = null
+        var queryCalls=0
+        var rejectCombined=false
         var openCalls=0
         var typedCalls=0
         override fun onCreate()=true
         override fun getType(uri:Uri)=mime
         override fun query(uri:Uri,projection:Array<out String>?,selection:String?,args:Array<out String>?,order:String?):Cursor {
+            queryCalls++
+            if (rejectCombined && (projection?.size ?: 0) > 1) throw IllegalArgumentException()
             val columns=projection?:arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE)
             return MatrixCursor(columns).apply { addRow(columns.map {
                 when(it){OpenableColumns.DISPLAY_NAME->displayName;OpenableColumns.SIZE->sizeHint;android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED->modifiedMillis;else->null}
@@ -135,6 +139,31 @@ class ProviderImportHostTest {
                 assertFalse(SafeInfo(importDiagnostic=info.last()).fields().toString().contains("pretend"))
                 assertTrue(info.all{it.origin==ImportOrigin.FILES_PICKER})
             }finally{loaded.preview.recycle();repo.discard(loaded.source)}
+        }
+    }
+    @Test fun oneMetadataQueryOrPerFieldFallbackPreservesBytesAndImprint()=runBlocking {
+        val source=png()
+        for (reject in listOf(false,true)) {
+            val (provider,uri)=setup(source)
+            provider.rejectCombined=reject
+            provider.displayName="example.png"
+            provider.sizeHint=source.length()
+            provider.modifiedMillis=1_700_000_000_000L
+            val repo=PhotoRepository(app)
+            val stages=mutableListOf<ImportDiagnosticInfo>()
+            val loaded=repo.import(uri,128,ImportOrigin.FILES_PICKER){stages+=it}
+            try {
+                assertEquals(if (reject) 4 else 1,provider.queryCalls)
+                assertEquals("example.png",loaded.source.name)
+                assertEquals(source.length(),stages.last().sizeHintBytes)
+                assertNotNull(loaded.source.imprintTime)
+                assertEquals(1,stages.count{it.phase==ImportPhase.INPUT_PROBE})
+                assertEquals(setOf(ImportStageTime.QUERY, ImportStageTime.OPEN, ImportStageTime.READ,
+                    ImportStageTime.WRITE, ImportStageTime.PROBE, ImportStageTime.METADATA, ImportStageTime.JOURNAL),
+                    stages.last().preparation.keys)
+                assertTrue(stages.last().preparation.values.all { it >= 0 })
+                assertEquals(hash(source),hash(loaded.source.localFile))
+            } finally {loaded.preview.recycle();repo.discard(loaded.source)}
         }
     }
     @Test fun assetDescriptorSliceIsRespectedInsteadOfReadingWholeBackingFile()=runBlocking {

@@ -40,6 +40,52 @@ class RawSourcePreviewStoreTest {
             raw.writeBytes(data.array());block(dir,raw,job)
         } finally {dir.deleteRecursively()}
     }
+    @Test fun staggeredPreviewUsesOneEarlyWindowAndNeverStartsAtEncoderEntry() {
+        val denied=HistoryPreviewWindow(false)
+        for(stage in 1..8)assertFalse(denied.claim(stage))
+        val window=HistoryPreviewWindow(true)
+        assertFalse(window.claim(1))
+        // GPU reporting carries a native stage 6 while the projected
+        // visual counter still identifies the prepass.
+        val gpu=dev.filmroom.engine.ExportDisplayProgress(6,1,12,
+            visual=dev.filmroom.engine.ExportVisualProgress(3,33))
+        assertTrue(window.claim(gpu.displayStage))
+        assertTrue(window.start())
+        assertFalse(window.start())
+        val delayed=HistoryPreviewWindow(true)
+        assertTrue(delayed.claim(2))
+        delayed.close()
+        assertFalse(delayed.start())
+        for(stage in 2..8)assertFalse(window.claim(stage))
+        val short=HistoryPreviewWindow(true)
+        for(stage in 6..8)assertFalse(short.claim(stage))
+    }
+    @Test fun staggeredSourceRejectsPressureAndRestoredModificationTimes()=withSource {dir,raw,original->
+        val job=original.copy(sourceWidth=640,sourceHeight=320)
+        val memory=dev.filmroom.engine.NativeMemorySnapshot(4L*1024*1024*1024,0,false)
+        val black=ByteArray(640*320*12)
+        raw.writeBytes(black)
+        val mtime=raw.lastModified()
+        runBlocking {
+            assertFalse(RawSourcePreviewStore.tryComplete(dir,job,raw,true,memory.copy(lowMemory=true)))
+            assertFalse(RawSourcePreviewStore.tryComplete(dir,job,raw,true,memory.copy(lowRamDevice=true)))
+            assertFalse(RawSourcePreviewStore.tryComplete(dir,job,raw,true,memory.copy(availableBytes=1024L*1024*1024)))
+            assertNull(RawSourcePreviewStore.readDirectory(dir,job,2560))
+            assertTrue(RawSourcePreviewStore.tryComplete(dir,job,raw,true,memory))
+            val first=checkNotNull(RawSourcePreviewStore.readDirectory(dir,job,2560))
+            assertColor(Color.BLACK,first.getPixel(300,100))
+            first.recycle()
+            RawSourcePreviewStore.clear(dir)
+            val white=ByteBuffer.wrap(black).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(640*320*3){white.putFloat(1f)}
+            raw.writeBytes(black)
+            assertTrue(raw.setLastModified(mtime))
+            assertTrue(RawSourcePreviewStore.tryComplete(dir,job,raw,true,memory))
+            val second=checkNotNull(RawSourcePreviewStore.readDirectory(dir,job,2560))
+            assertColor(Color.WHITE,second.getPixel(300,100))
+            second.recycle()
+        }
+    }
     @Test fun refusedPreviewDefersTheFullEffectSourceWithoutPublishingAThumbnail() = withSource { dir, raw, original ->
         val job = original.copy(sourceWidth = 640, sourceHeight = 320)
         val input = ByteArray(640 * 320 * 12)

@@ -107,6 +107,37 @@ struct FilmDngHandle {
     _private: [u8; 0],
 }
 
+/// Device-local stage times. Gain is a subset of SDK stages. The direct
+/// path writes strips from render workers, so slab_write_us is a worker sum.
+#[repr(C)]
+#[derive(Default)]
+struct SdkTiming {
+    read_us: u64,
+    linearize_us: u64,
+    develop_us: u64,
+    render_us: u64,
+    output_us: u64,
+    gain_us: u64,
+    slab_write_us: u64,
+    direct: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DngTiming {
+    read_us: u64,
+    linearize_us: u64,
+    develop_us: u64,
+    render_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_us: Option<u64>,
+    gain_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slab_write_us: Option<u64>,
+    workers: u32,
+    direct: bool,
+}
+
 unsafe extern "C" {
     fn film_dng_sdk_probe(path: *const c_char, apply_profile_corrections: u32, out: *mut Info) -> i32;
     fn film_dng_sdk_open(
@@ -129,6 +160,7 @@ unsafe extern "C" {
         lensfun: *const LensfunHooks,
         out: *mut Info,
     ) -> i32;
+    fn film_dng_sdk_timing(handle: *const FilmDngHandle, out: *mut SdkTiming);
     fn film_dng_sdk_close(handle: *mut FilmDngHandle);
 }
 
@@ -689,6 +721,16 @@ pub fn decode(
     b: &Budget,
     cancel: &AtomicBool,
 ) -> Result<(Probe, Admission)> {
+    decode_observed(input, output, b, cancel, &mut None)
+}
+
+pub(crate) fn decode_observed(
+    input: &Path,
+    output: &Path,
+    b: &Budget,
+    cancel: &AtomicBool,
+    timing: &mut Option<DngTiming>,
+) -> Result<(Probe, Admission)> {
     if cancel.load(Ordering::Relaxed) {
         return Err(err("CANCELLED", "probe"));
     }
@@ -762,6 +804,22 @@ pub fn decode(
     // Decoded float RGB spools are ephemeral cache artifacts immediately consumed
     // via mmap/pread in the same process; avoid a 150-300 ms synchronous fdatasync
     // stall on 604 MiB UFS writes.
+    let mut stages = SdkTiming::default();
+    // SAFETY: handle owns the completed worker pool and its stage counters
+    // until the end of this call. The fixed C layout contains only u64s.
+    unsafe { film_dng_sdk_timing(handle.0, &mut stages) };
+    let direct = stages.direct == 1;
+    *timing = Some(DngTiming {
+        read_us: stages.read_us,
+        linearize_us: stages.linearize_us,
+        develop_us: stages.develop_us,
+        render_us: stages.render_us,
+        output_us: (!direct).then_some(stages.output_us),
+        gain_us: stages.gain_us,
+        slab_write_us: direct.then_some(stages.slab_write_us),
+        workers: threads,
+        direct,
+    });
     guard.keep = true;
     Ok((probe, admission))
 }
@@ -831,7 +889,19 @@ mod tests {
         assert!(a.is_some());
         let out = std::env::temp_dir().join(format!("dng-sdk-{}", std::process::id()));
         let _ = std::fs::remove_file(&out);
-        let (q, _) = decode(&input, &out, &Budget::default(), &AtomicBool::new(false)).unwrap();
+        let mut timing = None;
+        let (q, _) = decode_observed(
+            &input, &out, &Budget::default(), &AtomicBool::new(false), &mut timing,
+        ).unwrap();
+        let timing = timing.unwrap();
+        assert!((1..=8).contains(&timing.workers));
+        let fields = serde_json::to_value(&timing).unwrap();
+        assert_eq!(fields["direct"], timing.direct);
+        assert_eq!(fields.get("slabWriteUs").is_some(), timing.direct);
+        assert_eq!(fields.get("outputUs").is_some(), !timing.direct);
+        for key in ["readUs", "linearizeUs", "developUs", "renderUs", "gainUs"] {
+            assert!(fields[key].is_u64(), "{key}");
+        }
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(bytes.len() as u64, q.output_bytes);
         let finite = bytes

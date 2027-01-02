@@ -38,6 +38,9 @@ internal class RawInputAdapter(private val codecs: RawSourceDecoder): PhotoInput
                 parsed=RawMetadata.parse(result)
                 if(raw.length()!=parsed.bytes)throw PhotoException(PhotoException.Reason.UNREADABLE,dev.filmroom.i18n.UiMessage.of(dev.filmroom.R.string.text_52dca03550a9))
                 RawDevelopmentCache.write(raw,file,parsed)
+                if (parsed.format == dev.filmroom.codec.RawFormat.DNG) {
+                    observation?.dngTiming = dev.filmroom.diagnostics.DngTiming.fromNative(result)
+                }
                 observation?.rawDecodeMs=(System.nanoTime()-decodeStart)/1_000_000L
                 observation?.rawNativeMs=when(val elapsed=result.opt("elapsedMs")){
                     is Long->elapsed

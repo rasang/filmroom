@@ -262,7 +262,9 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
 
  params.camera.pixel_size_um_override=Some(pitch);params.film_render.grain.coordinate_origin=Some([0,0]);params.settings.use_enlarger_lut=true;params.settings.use_scanner_lut=true;params.settings.lut_resolution=33;
  cancel(&mut cancelled)?;progress.pass("setup",0,1);let film=if film_stock=="none"{spektrafilm_core::profile::Profile::omitted()}else{load_profile_by_name(data_dir,film_stock).map_err(|e|error("PROFILE_ERROR",e.to_string()))?};let paper=if paper_stock=="none"{spektrafilm_core::profile::Profile::omitted()}else{load_profile_by_name(data_dir,paper_stock).map_err(|e|error("PROFILE_ERROR",e.to_string()))?};
- if film.is_omitted() {
+ // Classify once before CPU, GPU fallback or a committed checkpoint can
+ // bypass the negative sampler. A reversal scan has no negative to show.
+ if film.is_omitted() || (film.is_positive() && params.io.scan_film) {
   if let Some(job_dir)=checkpoint_dir.and_then(Path::parent) {
    let _=crate::negative_preview::mark_current_status(job_dir,"not_applicable",true);
    let _=crate::negative_preview::mark_current_status(job_dir,"not_applicable",false);
@@ -465,3 +467,42 @@ fn export_file_checkpointed_impl(execution:Option<&crate::export_execution::Expo
 #[cfg(all(test,feature="precision-f64"))]
 #[path="../tests/omitted_media_stream.rs"]
 mod omitted_medium_tests;
+
+#[cfg(all(test, feature = "precision-f64"))]
+#[test]
+fn reversal_cpu_and_checkpoint_reopen_report_both_preview_statuses() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let job = std::env::temp_dir().join(format!("filmroom-reversal-{}", std::process::id()));
+    fs::create_dir_all(&job).unwrap();
+    let input = job.join("input");
+    let output = job.join("output");
+    let checkpoint = job.join("checkpoint");
+    let scratch = job.join("scratch");
+    fs::write(&input, 0.18_f32.to_le_bytes().repeat(64 * 48 * 3)).unwrap();
+    let mut params = RuntimeParams::default();
+    params.camera.auto_exposure = false;
+    params.camera.film_format_mm = 8.;
+    params.io.scan_film = true;
+    params.io.output_cctf_encoding = false;
+    let mut reference = None;
+    for i in 1..=2 {
+        let attempt = format!("12345678-1234-1234-1234-123456789ab{i}");
+        fs::write(job.join("scan-preview-attempt"), &attempt).unwrap();
+        export_file_checkpointed(
+            &data, "kodak_trix", "kodak_2302", params.clone(), &input, &output,
+            &scratch, Some(&checkpoint), 64, 48, 128, 0., false, || false, |_| {},
+        ).unwrap();
+        for prefix in ["negative-preview-", "negative-preview-early-"] {
+            let status = job.join(format!("{prefix}{attempt}.status"));
+            assert_eq!(fs::read_to_string(status).unwrap(), "not_applicable");
+        }
+        let pixels = fs::read(&output).unwrap();
+        assert_eq!(pixels.len(), 64 * 48 * 12);
+        if let Some(ref first) = reference {
+            assert_eq!(first, &pixels);
+        }
+        reference = Some(pixels);
+        fs::remove_file(&output).unwrap();
+    }
+    fs::remove_dir_all(job).unwrap();
+}

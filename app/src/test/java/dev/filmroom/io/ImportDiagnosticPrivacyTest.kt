@@ -8,6 +8,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ImportDiagnosticPrivacyTest {
+    @Test fun preparationAndDngTimingAreOptionalBoundedAndTyped() {
+        val preparation=ImportStageTime.entries.associateWith { it.ordinal.toLong() }
+        val dng=DngTiming(10,20,30,40,null,8,true,4,48)
+        val facts=ImportDiagnosticInfo(decodedRawFormat=dev.filmroom.codec.RawFormat.DNG,
+            preparation=preparation,dngTiming=dng)
+        val safe=SafeInfo(importDiagnostic=facts)
+        assertEquals(safe,SafeInfo.parse(safe.fields()))
+        assertEquals(10L,safe.typedFields()["importDngReadUs"])
+        assertEquals(48L,safe.typedFields()["importDngSlabWriteUs"])
+        assertEquals(true,safe.typedFields()["importDngDirect"])
+        assertFalse("importDngOutputUs" in safe.fields())
+        assertNull(SafeInfo.parse(safe.fields()+("importDngReadUs" to "secret")).importDiagnostic?.dngTiming)
+        assertNull(SafeInfo.parse(safe.fields()+("importDngWorkers" to "0")).importDiagnostic?.dngTiming)
+        assertNull(SafeInfo.parse(safe.fields()+("importDngDirect" to "1")).importDiagnostic?.dngTiming)
+        assertNull(SafeInfo.parse(safe.fields()+("importDecodedRawFormat" to "NEF")).importDiagnostic?.dngTiming)
+        assertTrue(SafeInfo.parse(mapOf("importDigestMs" to "-1","importSyncMs" to "86400001",
+            "importReadMs" to "content://photos/secret","importDngWorkers" to "8")).fields().isEmpty())
+    }
+
     @Test fun rawTimesRoundTripAsBoundedDurationsOnly() {
         val value=ImportDiagnosticInfo(rawDecodeMs=4800,rawNativeMs=4300,rawPreviewMs=85)
         assertEquals(value,SafeInfo.parse(SafeInfo(importDiagnostic=value).fields()).importDiagnostic)

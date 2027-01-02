@@ -44,6 +44,30 @@ class RawInputAdapterHostTest {
             } finally {loaded.preview.recycle()}
         }
     }
+    @Test fun dngNativeTimingRequiresTypedCompleteStagesAndNeverMislabelsOtherRaw()=runBlocking {
+        val direct=JSONObject().put("readUs",10).put("linearizeUs",20).put("developUs",30)
+            .put("renderUs",40).put("direct",true).put("workers",8).put("gainUs",4).put("slabWriteUs",48)
+        val separate=JSONObject(direct.toString()).put("direct",false).put("outputUs",50).apply { remove("slabWriteUs") }
+        val valid=dev.filmroom.diagnostics.DngTiming(10,20,30,40,null,8,true,4,48)
+        for ((value, expected) in listOf(
+            direct to valid, separate to valid.copy(direct=false, outputUs=50L, slabWriteUs=null),
+            JSONObject(direct.toString()).put("workers",9) to null,
+            JSONObject(direct.toString()).put("direct","true") to null,
+            JSONObject(direct.toString()).put("readUs","123") to null,
+            JSONObject(direct.toString()).put("linearizeUs",-1) to null,
+            JSONObject(direct.toString()).put("outputUs",2) to null,
+            JSONObject() to null,
+        )) {
+            val observation=dev.filmroom.diagnostics.ImportObservation()
+            val decoder=Decoder { metadata().put("dngTiming",value) }
+            val loaded=RawInputAdapter(decoder).load(request(temp.newFolder()).copy(job=coroutineContext+observation),header)
+            try {assertEquals(expected,observation.dngTiming)} finally {loaded.preview.recycle()}
+        }
+        val observation=dev.filmroom.diagnostics.ImportObservation()
+        val decoder=Decoder { metadata().put("format","NEF").put("dngTiming",direct) }
+        val loaded=RawInputAdapter(decoder).load(request(temp.newFolder()).copy(job=coroutineContext+observation),header)
+        try {assertNull(observation.dngTiming)} finally {loaded.preview.recycle()}
+    }
     @Test fun cachedPrivateSpoolProbesWithoutDecodeAndPreservesCaptureMetadata()=runBlocking {
         val dir=temp.newFolder();val cached=File(dir,"cached.rgb").apply{writeBytes(ByteArray(768))}
         val decoder=Decoder{metadata()}

@@ -1,6 +1,8 @@
 package dev.filmroom.lifecycle
 
 import dev.filmroom.io.RawDevelopmentCache
+import dev.filmroom.io.SessionOriginals
+import dev.filmroom.diagnostics.SessionRecoveryInfo
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -12,7 +14,9 @@ import java.nio.file.attribute.BasicFileAttributes
 
 /** Invoked once by Application.onCreate, before any editor worker in this process. */
 object PrivateWorkRecovery {
-    data class Report(val removed:Int,val failed:Int)
+    data class Report(val removed:Int,val failed:Int) {
+        internal var categories: SessionRecoveryInfo? = null
+    }
     private val uuid="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     private val spoolPatterns=listOf(
         Regex("codec-output-$uuid\\.(?:jpg|tif)"),
@@ -31,15 +35,23 @@ object PrivateWorkRecovery {
     fun recover(cacheDir:File,filesDir:File,retainedSourceKey:String?,retainedRawKey:String?=null):Report =
         recover(cacheDir,filesDir,setOfNotNull(retainedSourceKey),setOfNotNull(retainedRawKey))
 
-    internal fun recover(cacheDir:File,filesDir:File,retainedSourceKeys:Set<String>,retainedRawKeys:Set<String>):Report {
+    internal fun recover(cacheDir:File,filesDir:File,retainedSourceKeys:Set<String>,retainedRawKeys:Set<String>,noBackupDir:File?=null):Report {
         if(Files.isSymbolicLink(cacheDir.toPath()) || Files.isSymbolicLink(filesDir.toPath()))return Report(0,1)
         var removed=0;var failed=0
+        var originals=0;var spools=0;var descriptors=0;var exportFiles=0
         fun deleteKnown(file:File,parent:File) {
             // Unlink owned links themselves, never inspect or delete their targets.
             val path=file.toPath()
             if(file.parentFile?.canonicalFile!=parent.canonicalFile ||
                 !(Files.isRegularFile(path,NOFOLLOW_LINKS) || Files.isSymbolicLink(path)))return
-            if(file.delete())removed++ else failed++
+            if (file.delete()) {
+                removed++
+                when {
+                    sourcePattern.matches(file.name) -> originals++
+                    rawPolicyPattern.matches(file.name) || imprintPattern.matches(file.name) -> descriptors++
+                    rawPattern.matches(file.name) || spoolPatterns.any { it.matches(file.name) } -> spools++
+                }
+            } else failed++
         }
         fun deleteNativeScratch(root:File) {
             if(root.parentFile?.canonicalFile!=cacheDir.canonicalFile)return
@@ -92,7 +104,24 @@ object PrivateWorkRecovery {
                 val name=file.name
                 if(name in retained && !Files.isSymbolicLink(file.toPath()))return@forEach
                 if(sourcePattern.matches(name) || imprintPattern.matches(name) || rawPattern.matches(name) ||
-                    rawPolicyPattern.matches(name) || heicPrimaryPattern.matches(name))deleteKnown(file,sources)
+                    rawPolicyPattern.matches(name) || heicPrimaryPattern.matches(name) ||
+                    SessionOriginals.temporaryName.matches(name))deleteKnown(file,sources)
+            }
+        }
+        // No Backup contains only immutable compressed originals and interrupted copies.
+        // Never traverse links, derive names from a URI, or touch unrelated app files.
+        if (noBackupDir != null) {
+            val originalsDir = File(noBackupDir, SessionOriginals.DIRECTORY)
+            if (Files.isSymbolicLink(noBackupDir.toPath()) || Files.isSymbolicLink(originalsDir.toPath())) {
+                failed++
+            } else if (SessionOriginals.trustedDirectory(originalsDir)) {
+                val files = originalsDir.listFiles()
+                if (files == null) failed++
+                files?.forEach { file ->
+                    if (file.name in retainedSourceKeys && Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) return@forEach
+                    if (sourcePattern.matches(file.name) || SessionOriginals.temporaryName.matches(file.name))
+                        deleteKnown(file, originalsDir)
+                }
             }
         }
         val exportTrash=File(File(filesDir,"export-jobs"),".cleanup-trash")
@@ -104,7 +133,7 @@ object PrivateWorkRecovery {
             try {
                 Files.walkFileTree(exportTrash.toPath(),object:SimpleFileVisitor<Path>() {
                     override fun visitFile(path:Path,attrs:BasicFileAttributes):FileVisitResult {
-                        try {Files.delete(path);removed++} catch(_:IOException){failed++}
+                        try {Files.delete(path);removed++;exportFiles++} catch(_:IOException){failed++}
                         return FileVisitResult.CONTINUE
                     }
                     override fun visitFileFailed(path:Path,error:IOException):FileVisitResult {failed++;return FileVisitResult.CONTINUE}
@@ -120,6 +149,9 @@ object PrivateWorkRecovery {
         if(Files.isDirectory(data.toPath(),NOFOLLOW_LINKS)) data.walkTopDown().maxDepth(4).onFail{_,_->failed++}.onEnter{Files.isDirectory(it.toPath(),NOFOLLOW_LINKS)&&it.canonicalFile.toPath().startsWith(data.canonicalFile.toPath())}.forEach {file->
             if(file.isFile&&file.name.matches(Regex("asset-[A-Za-z0-9]+\\.tmp")))deleteKnown(file,file.parentFile!!)
         }
-        return Report(removed,failed)
+        return Report(removed,failed).also {
+            it.categories = SessionRecoveryInfo(originalsRemoved = originals, spoolsRemoved = spools,
+                recordsRemoved = descriptors, exportRemoved = exportFiles)
+        }
     }
 }
